@@ -144,6 +144,7 @@ pub const DELETE: i32 = 136;
 pub const RECURSIVE: i32 = 137;
 pub const ANCHOR: i32 = 138;
 pub const STEP: i32 = 139;
+pub const CONSTANT: i32 = 140;
 pub const LITERAL_NAMES: [&str; 113] = [
     "<INVALID>",
     "'type'",
@@ -259,7 +260,7 @@ pub const LITERAL_NAMES: [&str; 113] = [
     "'{'",
     "'}'",
 ];
-pub const SYMBOLIC_NAMES: [&str; 140] = [
+pub const SYMBOLIC_NAMES: [&str; 141] = [
     "<INVALID>",
     "TYPE",
     "ENUM",
@@ -400,6 +401,7 @@ pub const SYMBOLIC_NAMES: [&str; 140] = [
     "RECURSIVE",
     "ANCHOR",
     "STEP",
+    "CONSTANT",
 ];
 pub const RULE_NAMES: [&str; 159] = [
     "script",
@@ -742,12 +744,12 @@ pub const RULE_FIRST: [&[i32]; 159] = [
     &[13, 29, 30],
     &[13, 29],
     &[114],
-    &[1, 2, 5, 11, 12, 18, 27, 87, 117],
-    &[1, 2, 5, 11, 12, 18, 27, 87],
+    &[1, 2, 5, 11, 12, 18, 27, 87, 117, 140],
+    &[1, 2, 5, 11, 12, 18, 27, 87, 140],
     &[30],
-    &[1, 2, 5, 11, 12, 18, 27, 87, 117],
-    &[1, 2, 5, 11, 12, 18, 27, 87],
-    &[1, 2, 5, 11, 12, 18, 27, 87],
+    &[1, 2, 5, 11, 12, 18, 27, 87, 117, 140],
+    &[1, 2, 5, 11, 12, 18, 27, 87, 140],
+    &[1, 2, 5, 11, 12, 18, 27, 87, 140],
     &[1],
     &[66, 117],
     &[66],

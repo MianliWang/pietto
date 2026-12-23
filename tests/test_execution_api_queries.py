@@ -68,6 +68,21 @@ def load(bundle, payload=None, **changes):
     )
 
 
+def own_records(bundle, payload):
+    """load_bundle of changed bytes under the records that they give."""
+    size = len(payload).to_bytes(8, "big")
+    return load(
+        bundle,
+        payload,
+        expected_pin=hashlib.sha256(
+            b"pietto.compiled-execution.content.v1\0" + size + payload
+        ).hexdigest(),
+        accepted_producer=hashlib.sha256(
+            b"pietto.compiled-build.v2\0" + payload
+        ).hexdigest(),
+    )
+
+
 def project_with(directory, body):
     """The documented project with `body` after its shape and source; returns
     the project and its main.pietto text."""
@@ -504,17 +519,7 @@ def test_a_load_takes_only_what_an_export_writes(tmp_path):
         payload = json.dumps(
             changed, ensure_ascii=False, separators=(",", ":"), sort_keys=True
         ).encode()
-        size = len(payload).to_bytes(8, "big")
-        return load(
-            exported,
-            payload,
-            expected_pin=hashlib.sha256(
-                b"pietto.compiled-execution.content.v1\0" + size + payload
-            ).hexdigest(),
-            accepted_producer=hashlib.sha256(
-                b"pietto.compiled-build.v2\0" + payload
-            ).hexdigest(),
-        )
+        return own_records(exported, payload)
 
     def text(edit):
         def change(document):
@@ -541,6 +546,98 @@ def test_a_load_takes_only_what_an_export_writes(tmp_path):
         "Int",
     )
     assert facts(own(lambda document: None)) == facts(load(exported))
+
+
+def constants_example(directory):
+    """The documented project, whose `where` reads constants of two modules."""
+    project = variant(directory, "id > least and id < most and id != 7", kind="query")
+    main = project / "main.pietto"
+    main.write_text(
+        'from "limits.pietto" import constant least\n'
+        + main.read_text(encoding="utf-8")
+        + '\nsince: Date = "2024-01-31"\nmost: Int = 90\n',
+        encoding="utf-8",
+    )
+    (project / "limits.pietto").write_text(
+        "export constant least\n\nleast: Int = 1\nunread: Float = 1.5\n",
+        encoding="utf-8",
+    )
+    (project / "apart.pietto").write_text("elsewhere: Int = 1\n", encoding="utf-8")
+    return project
+
+
+def test_a_bundle_names_the_constants_that_were_set(tmp_path):
+    project = constants_example(tmp_path)
+
+    def build(**constants):
+        return execution.compile_query(
+            project,
+            module="main.pietto",
+            kind="query",
+            name="active_items",
+            dialect="postgres",
+            emission_contract="contract.json",
+            constants=constants,
+        )
+
+    plain = execution.export_bundle(build())
+    assert b'"constants"' not in plain.payload
+    query = build(most="1_000", least="-5", since="2024-02-29", elsewhere="2")
+    exported = execution.export_bundle(query)
+    main, limits = json.loads(exported.payload)["modules"]
+    if main["path"] != "main.pietto":
+        main, limits = limits, main
+    # The text of each value in its one spelling, and no module that the query does not import.
+    assert main.pop("constants") == [
+        {"name": "most", "value": "1000"},
+        {"name": "since", "value": "2024-02-29"},
+    ]
+    assert limits.pop("constants") == [{"name": "least", "value": "-5"}]
+    assert sorted(json.loads(plain.payload)["modules"], key=str) == sorted(
+        [main, limits], key=str
+    )
+    assert exported.producer != plain.producer and exported.pin != plain.pin
+
+    assert facts(load(exported)) == facts(query)
+    assert query.emission != build().emission
+    with pytest.raises(execution.CompileRejected, match="no top-level constant nope"):
+        build(nope="1")
+
+
+def test_a_load_refuses_constants_that_an_export_does_not_write(tmp_path):
+    project = constants_example(tmp_path)
+    exported = execution.export_bundle(
+        execution.compile_query(
+            project,
+            module="main.pietto",
+            kind="query",
+            name="active_items",
+            dialect="postgres",
+            emission_contract="contract.json",
+            constants={"most": "1000"},
+        )
+    )
+    written = b'"constants":[{"name":"most","value":"1000"}]'
+    assert exported.payload.count(written) == 1
+    for other, detail in (
+        (b"[]", "bundle_format_mismatch"),
+        (b'[{"name":"most","value":"1_000"}]', "bundle_format_mismatch"),
+        (
+            b'[{"name":"most","value":"1"},{"name":"most","value":"2"}]',
+            "bundle_format_mismatch",
+        ),
+        (b'{"most":"1000"}', "bundle_format_mismatch"),
+        (b'[{"name":"most","value":"ten"}]', "bundle_inputs_failed"),
+        (b'[{"name":"nope","value":"1000"}]', "bundle_inputs_failed"),
+        # `least` is imported here and belongs to limits.pietto.
+        (b'[{"name":"least","value":"1000"}]', "bundle_inputs_failed"),
+    ):
+        payload = exported.payload.replace(written, b'"constants":' + other)
+        assert refused(own_records, exported, payload) == ("PIE-R1008", detail), other
+    # Another value is another query, which its own producer record names.
+    changed = exported.payload.replace(b'"value":"1000"', b'"value":"1001"')
+    assert refused(load, exported, changed)[0] == "PIE-R1007"
+    assert facts(own_records(exported, changed)) == facts(load(exported))
 
 
 @pytest.mark.parametrize("dialect,most", (("postgres", 999999), ("mysql", 99999)))

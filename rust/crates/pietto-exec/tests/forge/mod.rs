@@ -130,7 +130,7 @@ pub fn emission(
         "postgres"
     };
     let Ok(context) =
-        _prepare_emission_context_at(&root, &"contract.json".into(), 1000 - 7, family)
+        _prepare_emission_context_at(&root, &"contract.json".into(), &[], 1000 - 7, family)
     else {
         panic!("no emission context for {source}")
     };

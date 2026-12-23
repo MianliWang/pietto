@@ -20,15 +20,19 @@ compatible addition.
 from pietto.compiler import SqlEmission, compile_all_sql, compile_sql
 
 compile_sql(project, *, module, kind, name, dialect, emission_contract,
-            literal_policy="preserve", rewrite_rules="off") -> SqlEmission
+            literal_policy="preserve", rewrite_rules="off",
+            constants=None) -> SqlEmission
 compile_all_sql(project, *, dialect, emission_contract, module=None,
                 kind=None, name=None, literal_policy="preserve",
-                rewrite_rules="off") -> SqlEmission
+                rewrite_rules="off", constants=None) -> SqlEmission
 ```
 
 `rewrite_rules` is `--rewrite-rules`, alpha
-([rewrite rules](../language.md#rewrite-rules)); the other names and
-keywords are frozen as above.
+([rewrite rules](../language.md#rewrite-rules)). `constants`, added after
+`0.2.7`, maps the name of each top-level constant to change to the text that
+`--set NAME=VALUE` gives it, such as `constants={"cutoff": "2024-02-29"}`
+([Constants in projects](../language.md#constants-in-projects)). The other
+names and keywords are frozen as above.
 
 `SqlEmission` is a frozen value with two fields: `status`, one of
 `VERIFIED`, `BLOCKED` and `INPUT_REJECTED`, and `document`, the complete JSON
@@ -43,7 +47,7 @@ with the argv of
 ```text
 pietto emit-sql --project PROJECT --module MODULE --kind KIND --name NAME
   --dialect DIALECT --emission-contract CONTRACT --literal-policy POLICY
-  --rewrite-rules RULES --format json
+  --rewrite-rules RULES [--set NAME=VALUE ...] --format json
 ```
 
 and `compile_all_sql` those of the same command with `--all`, where only the

@@ -543,16 +543,10 @@ const SINGLE_FILE_PARAMETER: (&str, &str, &str) = (
     constant_parameter_hint!(),
 );
 
-/// `_MODULES_CONSTANT_HINT`.
-const MODULES_CONSTANT_HINT: &str =
-    "In a project, give the query a header parameter instead, such as `query q(cutoff: Int):`.";
-
-/// `_PROJECT_CONSTANT_HINT`.
-const PROJECT_CONSTANT_HINT: &str = "A project takes such a value as a query header parameter, \
-                                     which needs `schema_version = 2` in pietto.toml.";
-
-/// `_CONSTANT_ONLY_IN_FILES`.
-const CONSTANT_ONLY_IN_FILES: &str = "Top-level constants are available only in single files.";
+/// The refusal of a constant in a `schema_version = 1` project, and its hint.
+const FLAT_CONSTANT: &str = "A `schema_version = 1` project has no top-level constants.";
+const FLAT_CONSTANT_HINT: &str =
+    "Set `schema_version = 2` in pietto.toml; its modules declare, export and import constants.";
 
 /// `_NOW_ALLOWED`: the positions a `now()` call stands in.
 const NOW_ALLOWED: [&str; 3] = ["select_items", "where_clause", "join_filters"];
@@ -784,17 +778,14 @@ pub fn unadmitted_syntax_diagnostics(
                 }
             }
         }
-        if let Some(id) = ast.cast::<ConstantDef>(raw).filter(|_| !single_file) {
-            let hint = if explicit_modules {
-                MODULES_CONSTANT_HINT
-            } else {
-                PROJECT_CONSTANT_HINT
-            };
+        if let Some(id) =
+            (ast.cast::<ConstantDef>(raw)).filter(|_| !single_file && !explicit_modules)
+        {
             found.push(diagnostic(
                 "PIE-S2392",
-                &format!("{CONSTANT_ONLY_IN_FILES} {hint}"),
+                &format!("{FLAT_CONSTANT} {FLAT_CONSTANT_HINT}"),
                 &ast.get(id).span,
-                Some(hint),
+                Some(FLAT_CONSTANT_HINT),
             ));
         }
         if let Some(id) = ast.cast::<JoinClause>(raw) {

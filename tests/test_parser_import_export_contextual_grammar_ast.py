@@ -317,8 +317,8 @@ def test_retired_module_blocks_have_precise_modern_spelling_refusals(
         (
             "export (pos)\n",
             9,
-            "Missing 'type', 'enum', 'shape', 'source', 'table', 'query', 'def' or "
-            "'relationship' before 'pos'.",
+            "Missing 'type', 'enum', 'shape', 'source', 'table', 'query', 'def', "
+            "'relationship' or 'constant' before 'pos'.",
         ),
     ),
 )
@@ -330,3 +330,17 @@ def test_a_wildcard_or_constraint_or_derive_item_is_refused_with_a_hint(
         (item.code, item.location.line, item.location.column, item.message)
         for item in result.diagnostics
     ] == [("PIE-P1000", 1, column, message)]
+
+
+def test_constant_is_an_item_kind_and_stays_a_name_everywhere_else() -> None:
+    source = (
+        'from "m.pietto" import constant constant, constant low as constant\n'
+        'from "m.pietto" import (\n    constant step,\n    shape constant as Row,\n)\n'
+        "export constant constant, query constant\n"
+        "constant: Int = 3\n"
+        "shape Item:\n    constant: Int\n"
+        'source items: Item = postgres.table("items")\n'
+        "query constant:\n    from items\n    let constant = constant + 1\n"
+        "    select:\n        constant\n        other = constant\n"
+    )
+    assert parse_source(source, path="m.pietto").diagnostics == ()

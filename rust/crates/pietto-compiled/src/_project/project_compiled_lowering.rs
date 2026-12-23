@@ -1223,8 +1223,9 @@ impl<'a> Lowering<'a> {
                 value: fact.value.clone(),
             }))
         };
-        let physical = parameters::physical(&self.family, &fact.value_type.resolved_type.name)
-            .ok_or(SchemaError::Python("KeyError"))?;
+        let physical =
+            parameters::literal_physical(&self.family, &fact.value_type.resolved_type.name)
+                .ok_or(SchemaError::Python("KeyError"))?;
         Ok(RowValue::SQLAnchor(Arc::new(SQLAnchor {
             original: Original::Compiled(original),
             physical_type: physical.to_owned(),

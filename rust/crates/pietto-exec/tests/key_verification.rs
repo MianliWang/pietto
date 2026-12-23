@@ -209,6 +209,7 @@ fn template_on(family: &str, dir: &Path) -> Arc<ExecutionTemplate> {
         &s("result"),
         family,
         &s("contract.json"),
+        &[],
         "preserve",
     )
     .expect("emitted");

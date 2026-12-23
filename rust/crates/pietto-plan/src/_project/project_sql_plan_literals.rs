@@ -1393,7 +1393,7 @@ pub fn build(
             value_type,
             tag,
         });
-        // A date value is only a single-file constant read.
+        // A date value is a constant read, which never takes a slot.
         let literal_value = ast.get(position.literal).value.clone();
         if matches!(
             literal_value,

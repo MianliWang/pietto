@@ -24,9 +24,11 @@ use pietto_cli_text::_output_file::{is_owned_by_another_user, is_read_only, open
 use pietto_cli_text::_terminal_text::_escapes;
 use pietto_cli_text::cli_json::{self, CliError, OutputStatus};
 use pietto_diag::errors::{Diagnostic, Severity, StrOrPath, path_str};
+use pietto_emit::_project::project_sql_emission_cli::{add_set_argument, settings, settings_error};
 use pietto_ir::ir::model::{FileRelationsIR, StaticValue};
 use pietto_lsp::_lsp::realpath;
 use pietto_metadata::_metadata::serializer::SemanticMetadataFailureStage;
+use pietto_project::_project::constants::ConstantSetting;
 use pietto_project_core::_project::file_relations::{FileRelations, lower_file_relations};
 use pietto_project_core::_project::project_values::ProjectValuesLiteral;
 pub use pietto_semantic::semantic::model::CheckMode;
@@ -54,7 +56,7 @@ pub const _CHECK_MODES: &[&str] = &["loose", "checked", "strict"];
 /// py: `cli.py:61`
 pub const _CHECK_MODE_HELP: &str = "check mode (default: checked)";
 /// py: `cli.py:62`
-pub const _PROJECT_EMIT_SQL_USAGE: &str = "project mode: pietto emit-sql --project PATH --module LOGICAL_MODULE --kind {table,query} --name NAME --dialect {postgres,mysql,duckdb,sqlite} --emission-contract FILE [--literal-policy {preserve,bind-safe}] [--rewrite-rules {off,v1}] [--format {text,json}] [--output FILE]. In project mode --output writes the JSON artifact in either --format. Project batch mode: pietto emit-sql --project PATH --all --dialect {postgres,mysql,duckdb,sqlite} --emission-contract FILE [--module LOGICAL_MODULE] [--kind {table,query}] [--name NAME] [--literal-policy {preserve,bind-safe}] [--rewrite-rules {off,v1}] [--format {text,json}] [--output DIR] emits every matching table and query; --output writes a new directory.";
+pub const _PROJECT_EMIT_SQL_USAGE: &str = "project mode: pietto emit-sql --project PATH --module LOGICAL_MODULE --kind {table,query} --name NAME --dialect {postgres,mysql,duckdb,sqlite} --emission-contract FILE [--literal-policy {preserve,bind-safe}] [--rewrite-rules {off,v1}] [--set NAME=VALUE] [--format {text,json}] [--output FILE]. In project mode --output writes the JSON artifact in either --format. Project batch mode: pietto emit-sql --project PATH --all --dialect {postgres,mysql,duckdb,sqlite} --emission-contract FILE [--module LOGICAL_MODULE] [--kind {table,query}] [--name NAME] [--literal-policy {preserve,bind-safe}] [--rewrite-rules {off,v1}] [--set NAME=VALUE] [--format {text,json}] [--output DIR] emits every matching table and query; --output writes a new directory.";
 
 /// py: `cli.py:74`
 fn _metadata_failure_message(stage: SemanticMetadataFailureStage) -> &'static str {
@@ -304,22 +306,6 @@ fn ns_list(namespace: &Namespace, name: &str) -> Vec<PyStr> {
         .collect()
 }
 
-fn ns_settings(namespace: &Namespace) -> Vec<(PyStr, PyStr)> {
-    let Some(Value::List(items)) = namespace.get("set") else {
-        return Vec::new();
-    };
-    items
-        .iter()
-        .filter_map(|item| match item {
-            Value::Tuple(pair) => match pair.as_slice() {
-                [Value::Str(name), Value::Str(text)] => Some((name.clone(), text.clone())),
-                _ => None,
-            },
-            _ => None,
-        })
-        .collect()
-}
-
 fn usage_error(message: impl Into<PyStr>) -> Arc<CliError> {
     Arc::new(CliError::new("usage", message, None).expect("usage is a stable kind"))
 }
@@ -350,8 +336,8 @@ pub fn _main(arguments: &[PyStr]) -> Out<i64> {
             }
         };
         let path = ns_str(&namespace, "path").map(|text| path_of(&text));
-        let settings = ns_settings(&namespace);
-        if let Some(repeated) = _settings_error(&settings) {
+        let settings = settings(&namespace);
+        if let Some(repeated) = settings_error(&settings) {
             _print_check_json(path.as_ref(), &[], &[usage_error(repeated)])?;
             return Ok(_EXIT_USAGE_ERROR);
         }
@@ -384,8 +370,8 @@ pub fn _main(arguments: &[PyStr]) -> Out<i64> {
                     + 1;
                 return _run_emit_sql_json_command(&arguments[command_end..]);
             }
-            let settings = ns_settings(&namespace);
-            if let Some(repeated) = _settings_error(&settings) {
+            let settings = settings(&namespace);
+            if let Some(repeated) = settings_error(&settings) {
                 _print_emit_sql_usage_error(repeated);
                 return Ok(_EXIT_USAGE_ERROR);
             }
@@ -405,6 +391,10 @@ pub fn _main(arguments: &[PyStr]) -> Out<i64> {
         Some("emit-change") => change::run(&namespace),
         Some("capabilities") => {
             let required = |name| ns_str(&namespace, name).expect("required argument");
+            let settings = settings(&namespace);
+            if let Some(repeated) = settings_error(&settings) {
+                return _command_usage_error(&parser, columns, "capabilities", repeated);
+            }
             let (code, report) =
                 pietto_emit::_project::project_sql_emission_cli::query_capabilities(
                     &required("project"),
@@ -412,6 +402,7 @@ pub fn _main(arguments: &[PyStr]) -> Out<i64> {
                     &required("name"),
                     &choice(&required("dialect")),
                     &required("emission_contract"),
+                    &ConstantSetting::of(&settings),
                 );
             _write_stdout_bytes(&report)?;
             Ok(code)
@@ -442,7 +433,12 @@ pub fn _main(arguments: &[PyStr]) -> Out<i64> {
         Some("lsp") => _run_lsp(),
         Some("fetch") => {
             if ns_bool(&namespace, "sources") && ns_str(&namespace, "ca_file").is_none() {
-                return _fetch_usage_error(&parser, columns, "--sources needs --ca-file");
+                return _command_usage_error(
+                    &parser,
+                    columns,
+                    "fetch",
+                    "--sources needs --ca-file",
+                );
             }
             _run_fetch(
                 &parser,
@@ -457,18 +453,22 @@ pub fn _main(arguments: &[PyStr]) -> Out<i64> {
                 },
             )
         }
-        Some("export-dbt") => _run_export_dbt(&namespace),
-        Some("export-cube") => _run_export_cube(&namespace),
+        Some("export-dbt") => _run_export_dbt(&namespace, &parser, columns),
+        Some("export-cube") => _run_export_cube(&namespace, &parser, columns),
         Some("contract") => contract::run(&namespace, &parser, columns),
         _ => Ok(0),
     }
 }
 
 /// Export only after every selected cube has passed its checks.
-fn _run_export_cube(namespace: &Namespace) -> Out<i64> {
+fn _run_export_cube(namespace: &Namespace, parser: &ArgumentParser, columns: i64) -> Out<i64> {
     use pietto_emit::_project::project_cube_export::{ExportRequest, run_export_cube};
 
     let required = |name: &str| ns_str(namespace, name).expect("export-cube requires its options");
+    let settings = settings(namespace);
+    if let Some(repeated) = settings_error(&settings) {
+        return _command_usage_error(parser, columns, "export-cube", repeated);
+    }
     let (project, contract) = (required("project"), required("emission_contract"));
     let (module, name) = (ns_str(namespace, "module"), ns_str(namespace, "name"));
     let kind = ns_str(namespace, "kind").map(|kind| choice(&kind));
@@ -477,6 +477,7 @@ fn _run_export_cube(namespace: &Namespace) -> Out<i64> {
             time_dimensions: ns_bool(namespace, "time_dimensions"),
             project: &project,
             contract: &contract,
+            settings: &ConstantSetting::of(&settings),
             module: module.as_ref(),
             kind: kind.as_deref(),
             name: name.as_ref(),
@@ -494,8 +495,12 @@ fn _run_export_cube(namespace: &Namespace) -> Out<i64> {
 
 /// `pietto export-dbt` (Phase84 X03): write the dbt package of a PostgreSQL project's VERIFIED
 /// tables and queries, all or nothing.
-fn _run_export_dbt(namespace: &Namespace) -> Out<i64> {
+fn _run_export_dbt(namespace: &Namespace, parser: &ArgumentParser, columns: i64) -> Out<i64> {
     let required = |name: &str| ns_str(namespace, name).expect("export-dbt requires its options");
+    let settings = settings(namespace);
+    if let Some(repeated) = settings_error(&settings) {
+        return _command_usage_error(parser, columns, "export-dbt", repeated);
+    }
     let (project, contract) = (required("project"), required("emission_contract"));
     let (prefix, output) = (required("prefix"), required("output"));
     let output_path = os_path(&output)?;
@@ -506,6 +511,7 @@ fn _run_export_dbt(namespace: &Namespace) -> Out<i64> {
             model_checks: ns_bool(namespace, "model_checks"),
             project: &project,
             contract: &contract,
+            settings: &ConstantSetting::of(&settings),
             prefix: &prefix,
             output: (&output, &output_path),
             module: module.as_ref(),
@@ -558,20 +564,26 @@ fn _run_fetch(parser: &ArgumentParser, columns: i64, request: FetchRequest) -> O
         FETCH.set(Some(request));
         return Ok(0);
     }
-    _fetch_usage_error(
+    _command_usage_error(
         parser,
         columns,
+        "fetch",
         "fetch needs the pietto package's native shell",
     )
 }
 
-/// `parser.error(message)` on the `fetch` subparser, as argparse reports its own errors there.
-fn _fetch_usage_error(parser: &ArgumentParser, columns: i64, message: &str) -> Out<i64> {
-    let fetch = parser.subparser("fetch").expect("the fetch subparser");
+/// `parser.error(message)` on a subparser, as argparse reports its own errors there.
+fn _command_usage_error(
+    parser: &ArgumentParser,
+    columns: i64,
+    command: &str,
+    message: impl Into<PyStr>,
+) -> Out<i64> {
+    let command = parser.subparser(command).expect("a subparser");
     _cli_exit(Exit::Error {
-        prog: fetch.prog.clone(),
-        usage: fetch.format_usage(columns),
-        message: PyStr::from(message),
+        prog: command.prog.clone(),
+        usage: command.format_usage(columns),
+        message: message.into(),
     })
 }
 
@@ -620,59 +632,30 @@ fn lsp_session() -> (i64, Option<pietto_lsp::_lsp::Unsent>) {
     }
 }
 
-/// py: `cli.py:263`
-fn _set_argument(value: &PyStr) -> Result<Value, TypeError> {
-    let points: Vec<u32> = value.code_points().collect();
-    match points.iter().position(|&point| point == u32::from('=')) {
-        Some(at) if at > 0 => Ok(Value::Tuple(vec![
-            Value::Str(
-                PyStr::from_code_points(points[..at].iter().copied()).expect("argv code points"),
-            ),
-            Value::Str(
-                PyStr::from_code_points(points[at + 1..].iter().copied())
-                    .expect("argv code points"),
-            ),
-        ])),
-        _ => Err(TypeError::ArgumentType("expected NAME=VALUE".into())),
-    }
-}
-
 /// `type=Path`: the raw text, which [`path_of`] turns into `str(Path(text))` after parsing.
 const PATH: Type = Type {
     name: "Path",
     convert: |text| Ok(Value::Str(text.clone())),
-};
-const SET_ARGUMENT: Type = Type {
-    name: "_set_argument",
-    convert: _set_argument,
 };
 const PROJECT_ROOT_ARGUMENT: Type = Type {
     name: "_project_root_argument",
     convert: _project_root_argument,
 };
 
-/// py: `cli.py:273`
+/// `--set` of a command that also reads one file.
 fn _add_set_argument(parser: &mut ArgumentParser) {
-    parser.add_argument(
-        Arg::option(&["--set"])
-            .type_(SET_ARGUMENT)
-            .append()
-            .default(Some(Value::List(Vec::new())))
-            .metavar("NAME=VALUE")
-            .help("change one top-level constant of the file (repeatable)"),
+    add_set_argument(
+        parser,
+        "change one top-level constant of the file or project (repeatable)",
     );
 }
 
-/// py: `cli.py:284`
-pub fn _settings_error(settings: &[(PyStr, PyStr)]) -> Option<PyStr> {
-    let mut seen: Vec<&PyStr> = Vec::new();
-    for (name, _) in settings {
-        if seen.contains(&name) {
-            return Some(pycat!("--set ", name, " is given more than once"));
-        }
-        seen.push(name);
-    }
-    None
+/// `--set` of a command that reads only a project.
+fn _add_project_set_argument(parser: &mut ArgumentParser) {
+    add_set_argument(
+        parser,
+        "change one top-level constant of the project (repeatable)",
+    );
 }
 
 /// py: `cli.py:295` — `script` with each `--set` value; `Err` carries the usage error.
@@ -837,6 +820,7 @@ pub fn _build_parser(columns: i64, version: &str) -> ArgumentParser {
                 .metavar("FILE")
                 .help("project-relative PostgreSQL emission contract file"),
         );
+        _add_project_set_argument(export);
         if cube {
             export.add_argument(
                 Arg::option(&["--time-dimensions"])
@@ -943,6 +927,7 @@ pub fn _build_parser(columns: i64, version: &str) -> ArgumentParser {
             .required()
             .help("project-relative emission contract file"),
     );
+    _add_project_set_argument(report);
     report.add_argument(once("--format").choices(&["json"]));
     let change = parser
         .add_parser(
@@ -1266,8 +1251,8 @@ pub fn _run_emit_sql_json_command(arguments: &[PyStr]) -> Out<i64> {
     }
     let path = ns_str(&namespace, "path").map(|text| path_of(&text));
     let dialect = ns_str(&namespace, "dialect");
-    let settings = ns_settings(&namespace);
-    if let Some(repeated) = _settings_error(&settings) {
+    let settings = settings(&namespace);
+    if let Some(repeated) = settings_error(&settings) {
         _print_emit_sql_json(
             path.as_ref(),
             dialect.as_ref(),
@@ -1494,7 +1479,7 @@ fn _run_check_command(namespace: &Namespace) -> Out<i64> {
     let output_format =
         choice(&ns_str(namespace, "format").unwrap_or_else(|| PyStr::from(_FORMAT_TEXT)));
     let check_mode = _check_mode(namespace);
-    let settings = ns_settings(namespace);
+    let settings = settings(namespace);
     if path.is_none() && project_root.is_none() {
         _print_check_usage_error("the following arguments are required: path");
         return Ok(_EXIT_USAGE_ERROR);
@@ -1507,23 +1492,23 @@ fn _run_check_command(namespace: &Namespace) -> Out<i64> {
         _print_check_usage_error("--check-mode and --project are mutually exclusive");
         return Ok(_EXIT_USAGE_ERROR);
     }
-    if project_root.is_some() && !settings.is_empty() {
-        _print_check_usage_error("--set and --project are mutually exclusive");
-        return Ok(_EXIT_USAGE_ERROR);
-    }
-    if let Some(repeated) = _settings_error(&settings) {
+    if let Some(repeated) = settings_error(&settings) {
         _print_check_usage_error(repeated);
         return Ok(_EXIT_USAGE_ERROR);
     }
     if let Some(root) = project_root {
-        return _run_project_check(&path_of(&root), &output_format);
+        return _run_project_check(&path_of(&root), &output_format, &settings);
     }
     let path = path.expect("check path was required before single-file mode");
     _run_check(&path, &output_format, check_mode, &settings)
 }
 
 /// py: `cli.py:772` — run project check in text or project JSON v2 mode.
-pub fn _run_project_check(root: &PyStr, output_format: &str) -> Out<i64> {
+pub fn _run_project_check(
+    root: &PyStr,
+    output_format: &str,
+    settings: &[(PyStr, PyStr)],
+) -> Out<i64> {
     use pietto_project::_project::check::{
         ProjectAdmission, check_project_parse_with_checks, check_project_semantics,
         with_check_diagnostics,
@@ -1531,8 +1516,12 @@ pub fn _run_project_check(root: &PyStr, output_format: &str) -> Out<i64> {
     let mut ast = Ast::new();
     let root = pietto_project::py::StrOrPath::Path(os_path(root)?);
     // Native only: a schema-4 root is checked as its package tree (package compilation).
-    let (parse_result, checks) =
-        check_project_parse_with_checks(&mut ast, &root, ProjectAdmission::PackageRoot);
+    let (parse_result, checks) = check_project_parse_with_checks(
+        &mut ast,
+        &root,
+        ProjectAdmission::PackageRoot,
+        &ConstantSetting::of(settings),
+    );
     if output_format == _FORMAT_JSON {
         if parse_result.ok() {
             reached("project-semantic");
@@ -1826,7 +1815,7 @@ fn _run_explain_command(namespace: &Namespace) -> Out<i64> {
     let output_format =
         choice(&ns_str(namespace, "format").unwrap_or_else(|| PyStr::from(_FORMAT_TEXT)));
     let check_mode = _check_mode(namespace);
-    let settings = ns_settings(namespace);
+    let settings = settings(namespace);
     if path.is_none() && project_root.is_none() {
         _print_explain_usage_error("the following arguments are required: path");
         return Ok(_EXIT_USAGE_ERROR);
@@ -1839,11 +1828,7 @@ fn _run_explain_command(namespace: &Namespace) -> Out<i64> {
         _print_explain_usage_error("--check-mode and --project are mutually exclusive");
         return Ok(_EXIT_USAGE_ERROR);
     }
-    if project_root.is_some() && !settings.is_empty() {
-        _print_explain_usage_error("--set and --project are mutually exclusive");
-        return Ok(_EXIT_USAGE_ERROR);
-    }
-    if let Some(repeated) = _settings_error(&settings) {
+    if let Some(repeated) = settings_error(&settings) {
         _print_explain_usage_error(&repeated);
         return Ok(_EXIT_USAGE_ERROR);
     }
@@ -1876,7 +1861,9 @@ fn _run_explain_command(namespace: &Namespace) -> Out<i64> {
     }
     if lineage {
         return match (project_root, path) {
-            (Some(root), _) => _run_project_lineage(&root, &output_format, module, contract, uses),
+            (Some(root), _) => {
+                _run_project_lineage(&root, &output_format, module, contract, uses, &settings)
+            }
             (None, Some(path)) => {
                 _run_file_lineage(&path, &output_format, check_mode, &settings, uses)
             }
@@ -1884,7 +1871,7 @@ fn _run_explain_command(namespace: &Namespace) -> Out<i64> {
         };
     }
     if let Some(root) = project_root {
-        return _run_project_relation_columns(&root, &output_format);
+        return _run_project_relation_columns(&root, &output_format, &settings);
     }
     let path = path.expect("explain path was required before file mode");
     _run_explain(&path, &output_format, check_mode, &settings)
@@ -2105,6 +2092,7 @@ fn _run_project_lineage(
     module: Option<PyStr>,
     contract: Option<PyStr>,
     uses: Option<PyStr>,
+    settings: &[(PyStr, PyStr)],
 ) -> Out<i64> {
     use pietto_emit::_project::project_sql_emission_lineage::physical_columns;
     use pietto_metadata::_metadata::lineage_document::lineage_json;
@@ -2127,6 +2115,7 @@ fn _run_project_lineage(
         module.as_ref(),
         uses.as_deref(),
         physical.as_ref().map(|read| read as ContractReader<'_>),
+        &ConstantSetting::of(settings),
     );
     if output_format == _FORMAT_JSON {
         _write_stdout_bytes(&lineage_json(&result.document))?;
@@ -2153,7 +2142,11 @@ fn _run_project_lineage(
 
 /// py: `cli.py:1421` — `pietto.project-relation-columns.v1` as JSON, or as text with the errors
 /// and diagnostics on stderr as `check --project` writes them.
-pub fn _run_project_relation_columns(root: &PyStr, output_format: &str) -> Out<i64> {
+pub fn _run_project_relation_columns(
+    root: &PyStr,
+    output_format: &str,
+    settings: &[(PyStr, PyStr)],
+) -> Out<i64> {
     use pietto_project::_project_explain::relation_columns::{
         RelationColumn, build_project_relation_columns, serialize_project_relation_columns,
     };
@@ -2177,7 +2170,7 @@ pub fn _run_project_relation_columns(root: &PyStr, output_format: &str) -> Out<i
             format!(" nullability={}", column.nullability)
         )
     }
-    let result = build_project_relation_columns(&os_path(root)?);
+    let result = build_project_relation_columns(&os_path(root)?, &ConstantSetting::of(settings));
     if output_format == _FORMAT_JSON {
         _write_stdout_bytes(&serialize_project_relation_columns(&result))?;
         return Ok(result.exit_code);

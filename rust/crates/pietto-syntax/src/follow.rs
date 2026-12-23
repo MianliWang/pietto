@@ -165,6 +165,7 @@ pub fn call_follow(parent: u16, child: u16) -> TS {
             RELATIONSHIP,
             DEF,
             NEWLINE,
+            CONSTANT,
         ]),
         (RULE_importItem, RULE_moduleDeclarationKind) => TS::of(&[
             LET,
@@ -242,6 +243,7 @@ pub fn call_follow(parent: u16, child: u16) -> TS {
             RELATIONSHIP,
             DEF,
             NEWLINE,
+            CONSTANT,
         ]),
         (RULE_exportItem, RULE_moduleDeclarationKind) => TS::of(&[
             LET,

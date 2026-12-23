@@ -30,7 +30,7 @@ pyo3::create_exception!(
 mod _native {
     use pietto_cli_core::cli::on_command_stack;
     use pyo3::prelude::*;
-    use pyo3::types::{PyBytes, PyInt, PyString};
+    use pyo3::types::{PyBytes, PyInt, PyMapping, PyString};
 
     /// pietto.execution's execute and its result objects (lead ruling R-W9-30).
     #[pymodule_export]
@@ -420,9 +420,9 @@ mod _native {
         use pietto_cli_core::cli;
         use pyo3::exceptions::PyValueError;
         let run: fn(&pyvalue::PyStr, &str, bool, bool) -> cli::Out<i64> = match seam {
-            "project-check" => |path, format, _, _| cli::_run_project_check(path, format),
+            "project-check" => |path, format, _, _| cli::_run_project_check(path, format, &[]),
             "project-relation-columns" => {
-                |path, format, _, _| cli::_run_project_relation_columns(path, format)
+                |path, format, _, _| cli::_run_project_relation_columns(path, format, &[])
             }
             "project-fmt" => |path, _, _, write| cli::_run_project_fmt(path, write),
             "fmt" => |path, _, check, write| cli::_run_fmt(path, check, write),
@@ -683,6 +683,28 @@ mod _native {
         })
     }
 
+    /// compile_query's `constants`: none, or a mapping of names to the text of their values;
+    /// None for any other value.
+    fn constant_values(
+        constants: &Bound<'_, PyAny>,
+    ) -> PyResult<Option<Vec<(pyvalue::PyStr, pyvalue::PyStr)>>> {
+        if constants.is_none() {
+            return Ok(Some(Vec::new()));
+        }
+        let Ok(constants) = constants.cast::<PyMapping>() else {
+            return Ok(None);
+        };
+        let mut found = Vec::new();
+        for item in constants.items()?.iter() {
+            let (name, value): (Bound<'_, PyAny>, Bound<'_, PyAny>) = item.extract()?;
+            let (Ok(name), Ok(value)) = (name.cast::<PyString>(), value.cast::<PyString>()) else {
+                return Ok(None);
+            };
+            found.push((py_str(name)?, py_str(value)?));
+        }
+        Ok(Some(found))
+    }
+
     /// compile_query's `project` as `_checked_arguments` reads it:
     /// `isinstance(project, (str, os.PathLike))` is a path (its root comes from [`root`]).
     fn project_value(project: &Bound<'_, PyAny>) -> PyResult<Value> {
@@ -866,6 +888,7 @@ mod _native {
         dialect: &Bound<'py, PyAny>,
         emission_contract: &Bound<'py, PyAny>,
         literal_policy: &Bound<'py, PyAny>,
+        constants: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let checked = project_value(project)?;
         let named = [
@@ -895,6 +918,9 @@ mod _native {
         if let Err(refusal) = _query::_checked_arguments(&checked, &arguments) {
             return request_refusal(py, &refusal);
         }
+        let Some(constants) = constant_values(constants)? else {
+            return request_refusal(py, &_query::argument_type());
+        };
         let project = match root(project, checked)? {
             Root::Path(project) => project,
             Root::Unpinned => return unpinned(py, dialect.text().unwrap_or_default()),
@@ -913,6 +939,7 @@ mod _native {
                     dialect,
                     emission_contract,
                     literal_policy,
+                    &constants,
                     &compatibility,
                 )
             })

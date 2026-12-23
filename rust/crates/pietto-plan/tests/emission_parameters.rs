@@ -232,6 +232,17 @@ fn emission_parameters_match_the_oracle() {
             assert_eq!(want, r#"["none"]"#);
             want = r#""my_uuid_bytes""#.to_owned();
         }
+        let dated = |k: usize, kind: &str| s(&arr(&args[k])[0]) == kind;
+        if f == "wire_value" && (dated(1, "date") || dated(1, "dt")) {
+            // The dump predates the constants of these types, whose wire value is a text.
+            let part = |k: usize| i(&arr(&args[1])[k]);
+            want = format!("\"{:04}-{:02}-{:02}", part(1), part(2), part(3));
+            if dated(1, "dt") {
+                let time = [4, 5, 6].map(|k| format!("{:02}", part(k))).join(":");
+                want = format!("{want} {time}.{:06}", part(7));
+            }
+            want.push('"');
+        }
         let Some(got) = call(&f, args) else {
             skipped += 1;
             continue;
@@ -420,6 +431,13 @@ mod chains {
         for line in text_all.lines() {
             let record = loads(&PyStr::from(line), &mut Hooks::default()).expect("a record");
             let (c, r) = (field(&record, "c"), field(&record, "r"));
+            if line.contains(r#"["Date", "builtin", "non_null", "known"]"#)
+                || line.contains(r#"["Timestamp", "builtin", "non_null", "known"]"#)
+            {
+                // The dump predates the constants of these types and gives the chain another
+                // value: `a_date_constant_is_a_literal_in_its_header_carrier` has theirs.
+                continue;
+            }
             let (node, leaf) = build(c);
             let nodes = p::value_nodes(&node);
             let names: Vec<Value> = nodes
@@ -496,5 +514,58 @@ mod chains {
         );
         eprintln!("{cells} cells equal");
         assert!(cells > 8000, "{cells} cells");
+    }
+
+    #[test]
+    fn a_date_constant_is_a_literal_in_its_header_carrier() {
+        let ast = Ast::new();
+        for (family, kind, value, storage, token) in [
+            (
+                "postgres",
+                "Date",
+                r#"["date", 2024, 2, 29]"#,
+                r#"{"kind": "pg_date"}"#,
+                "'2024-02-29'",
+            ),
+            (
+                "mysql",
+                "Date",
+                r#"["date", 1000, 1, 1]"#,
+                r#"{"kind": "my_date"}"#,
+                "'1000-01-01'",
+            ),
+            (
+                "postgres",
+                "Timestamp",
+                r#"["dt", 2024, 2, 29, 8, 30, 0, 250000, null]"#,
+                r#"{"kind": "pg_timestamp", "fractional_seconds": 6}"#,
+                "'2024-02-29 08:30:00.250000'",
+            ),
+            (
+                "mysql",
+                "Timestamp",
+                r#"["dt", 2024, 2, 29, 8, 30, 0, 0, null]"#,
+                r#"{"kind": "my_datetime", "fractional_seconds": 6}"#,
+                "'2024-02-29 08:30:00.000000'",
+            ),
+        ] {
+            let chain = format!(
+                r#"{{"null": false, "leaf": ["{kind}", "builtin", "non_null", "known"], "value": {value}, "signs": []}}"#
+            );
+            let chain = loads(&PyStr::from(chain), &mut Hooks::default()).expect("a chain");
+            let (node, leaf) = build(&chain);
+            assert_eq!(p::tag_of(&ast, &leaf), Some(kind));
+            let representation = p::representation(&ast, &node, family).expect("in its domain");
+            assert_eq!(
+                json_text(&representation),
+                format!(
+                    r#"{{"storage": {storage}, "nullable": false, "domain": {{"kind": "{}"}}}}"#,
+                    kind.to_lowercase()
+                )
+            );
+            let nodes = p::value_nodes(&node);
+            let leaf = nodes.last().expect("a leaf");
+            assert_eq!(p::literal_token(&ast, leaf, family), token);
+        }
     }
 }

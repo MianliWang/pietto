@@ -81,7 +81,7 @@ fn file_field_set_failures(facts: &FileFacts<'_>, built: &[Arc<Relation>]) -> Ve
 /// The outputs of a project's `built` whose values name other fields than the sets that emission
 /// compares its plans with, which it builds without the document.
 fn project_field_set_failures(root: &Path, built: &[Arc<Relation>]) -> Vec<String> {
-    let Ok((_, completed, parsed, _, _)) = checked_project(root) else {
+    let Ok((_, completed, parsed, _, _)) = checked_project(root, &[]) else {
         return vec!["the project does not check".to_owned()];
     };
     let Ok(lineage) = AuthoredLineage::new(&parsed, &completed) else {
@@ -285,7 +285,8 @@ fn every_repository_project_that_checks_has_complete_lineage() {
     let (mut checked, mut relations) = (0, 0);
     let mut failures = Vec::new();
     for root in &roots {
-        let Ok(result) = std::panic::catch_unwind(|| build_project_lineage(root, None, None, None))
+        let Ok(result) =
+            std::panic::catch_unwind(|| build_project_lineage(root, None, None, None, &[]))
         else {
             continue;
         };
@@ -379,7 +380,7 @@ fn project_lineage(name: &str, files: &[(&str, &str)], uses: Option<&str>) -> Pr
     for (file, text) in files {
         std::fs::write(root.join(file), text).expect("a module");
     }
-    let lineage = build_project_lineage(&root, None, uses, None);
+    let lineage = build_project_lineage(&root, None, uses, None, &[]);
     if let Body::Relations(built) = &lineage.document.body
         && lineage.exit_code == 0
     {

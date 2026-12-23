@@ -727,8 +727,10 @@ own validation accepts. R2 recovery still requires its caller-held checkpoint
 and fresh trust, source, value and deployment inputs.
 
 - `compile_query(project, *, module, kind, name, dialect, emission_contract,
-  literal_policy="preserve") -> CompiledQuery` takes the arguments of
-  `pietto emit-sql --project` and runs the same pipeline. When the project input
+  literal_policy="preserve", constants=None) -> CompiledQuery` takes the
+  arguments of `pietto emit-sql --project` and runs the same pipeline;
+  `constants={"cutoff": "2024-02-29"}` is `--set cutoff=2024-02-29`
+  ([Constants in projects](language.md#constants-in-projects)). When the project input
   is refused it raises `CompileRejected`: its `emission` is the command's JSON
   failure document byte for byte, its `status` that document's status and its
   `str()` the command's `--format text` report. It raises `RequestRejected`
@@ -1363,6 +1365,10 @@ The bytes are what the compiler read, not what it made of it. A
 - the full text of every module that the query's module imports, directly or
   through other modules, and of the query's own module. The text is in
   canonical form: without comments, in one formatting;
+- beside the text of a module, the constants of it that `constants` gave a
+  value, each with its name and its value in one spelling. A module without
+  one has no such member, and a constant of a module that the query does not
+  import is not named;
 - the emission contract as far as the query reads it (see `compile_query` in
   [API](#api));
 - the query's module, kind and name, the dialect, the literal policy and the

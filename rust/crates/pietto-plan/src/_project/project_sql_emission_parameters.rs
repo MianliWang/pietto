@@ -131,6 +131,15 @@ pub fn physical(family: &str, tag: &str) -> Option<&'static str> {
     lookup(PHYSICAL, family, tag)
 }
 
+/// The native carrier of a literal of `tag`: a Date or Timestamp constant is written in the
+/// carrier of a header parameter of its type and is never a bound slot.
+pub fn literal_physical(family: &str, tag: &str) -> Option<&'static str> {
+    match tag {
+        "Date" | "Timestamp" => lookup(HEADER_PHYSICAL, family, tag),
+        _ => physical(family, tag),
+    }
+}
+
 use crate::_project::project_sql_plan::{
     CompiledFixedValue, CompiledLiteralSite, CompiledLiteralSlot, CompiledSQLPort, ProjectSQLPlan,
     ProjectSQLPlanRef, ProjectSQLPort,
@@ -487,7 +496,10 @@ pub fn tag_of<'a>(ast: &Ast, original: &'a Original) -> Option<&'a str> {
     let name = value_type.resolved_type.name.as_str();
     (known_builtin
         && value_type.nullability == EffectiveNullability::NonNull
-        && matches!(name, "Bool" | "Int" | "Float" | "Text"))
+        && matches!(
+            name,
+            "Bool" | "Int" | "Float" | "Text" | "Date" | "Timestamp"
+        ))
     .then_some(name)
 }
 
@@ -889,7 +901,7 @@ pub fn build_value(
         }))
     };
     let tag = tag_of(ast, &original).ok_or_else(|| Raised::new("AssertionError", ""))?;
-    let physical_type = physical(family, tag)
+    let physical_type = literal_physical(family, tag)
         .ok_or_else(|| Raised::new("KeyError", &format!("'{tag}'")))?
         .to_owned();
     let mut value = SQLAnchorOrSQLUnary::SQLAnchor(Arc::new(SQLAnchor {
@@ -1033,6 +1045,8 @@ pub fn scalar_token(tag: &str, value: &PyValue, family: &str) -> String {
                 format!("X'{hex}'")
             }
         }
+        ("Date", PyValue::Date(date)) => format!("'{}'", date.isoformat()),
+        ("Timestamp", PyValue::Datetime(stamp)) => format!("'{}'", stamp.isoformat_micro()),
         _ => panic!("scalar_token: {tag} value outside its domain"),
     }
 }
@@ -1140,9 +1154,15 @@ pub fn literal_representation(
             "literal representation requires its exact scalar domain",
         ));
     }
-    let storage =
-        physical(family, tag).ok_or_else(|| Raised::new("KeyError", &format!("'{tag}'")))?;
+    let storage = literal_physical(family, tag)
+        .ok_or_else(|| Raised::new("KeyError", &format!("'{tag}'")))?;
+    let mut storage = vec![("kind", json_str(storage))];
     let domain = match (tag, result) {
+        ("Date", _) => json_object(vec![("kind", json_str("date"))]),
+        ("Timestamp", _) => {
+            storage.push(("fractional_seconds", J::Int(pyvalue::PyInt::from(6_u64))));
+            json_object(vec![("kind", json_str("timestamp"))])
+        }
         ("Bool", _) => json_object(vec![("kind", json_str("bool01"))]),
         ("Int", PyValue::Int(int)) => json_object(vec![
             ("kind", json_str("int_range")),
@@ -1180,7 +1200,7 @@ pub fn literal_representation(
         _ => unreachable!("value_valid admits only these"),
     };
     Ok(json_object(vec![
-        ("storage", json_object(vec![("kind", json_str(storage))])),
+        ("storage", json_object(storage)),
         ("nullable", J::Bool(false)),
         ("domain", domain),
     ]))
@@ -1195,6 +1215,12 @@ pub fn wire_value(tag: &str, value: &PyValue) -> PyValue {
         }
         ("Float", PyValue::Float(float)) => {
             PyValue::Str(pyvalue::PyStr::from(pyvalue::float::hex(*float).as_str()))
+        }
+        ("Date", PyValue::Date(date)) => {
+            PyValue::Str(pyvalue::PyStr::from(date.isoformat().as_str()))
+        }
+        ("Timestamp", PyValue::Datetime(stamp)) => {
+            PyValue::Str(pyvalue::PyStr::from(stamp.isoformat_micro().as_str()))
         }
         _ => value.clone(),
     }

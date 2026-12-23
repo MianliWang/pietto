@@ -60,7 +60,6 @@ use pietto_plan::py::{
 };
 use pietto_project_core::_project::model::ProjectResolvedTypeKind;
 use pietto_project_core::_project::module_catalog::{occ_def_name, occ_def_raw};
-use pietto_project_core::_project::trusted_source::ProjectSource;
 use pietto_project_core::py::DefinitionOrValuesRelationDefEtcab6652 as OccDef;
 use pietto_project_core::py::ProjectAggregateResultFactOrProjectAggregateLeafFact as Fact;
 use pietto_qbir::_project::project_query_block_ir::ProjectIRQueryBlockOperatorKind as QueryBlockKind;
@@ -70,6 +69,7 @@ use pietto_semantic::semantic::model::{EffectiveNullability, TypeKind, ValueType
 use pyvalue::json::{Key, Value};
 use pyvalue::{PyInt, PyStr};
 
+use crate::_project::project_sql_emission::source_record;
 use crate::_project::project_sql_emission::{diagnostic_value, failure_value, object};
 use crate::_project::project_sql_emission_ast::SOURCE_PREMISES;
 use crate::_project::project_sql_emission_contract::{
@@ -3430,7 +3430,7 @@ impl Checker<'_> {
         }
         let written = match ast.get(source.connector).arguments.first() {
             Some(Expr::LiteralExpr(id)) => match &ast.get(*id).value {
-                LiteralValue::Str(text) => Some(text.as_str()),
+                LiteralValue::Str(text) => Some(&**text),
                 _ => None,
             },
             _ => None,
@@ -4887,14 +4887,7 @@ pub fn _document(artifact: &SQLiteArtifact) -> Got<Vec<u8>> {
     let mut sources = Vec::new();
     for snapshot in &semantic.trusted_source_snapshots {
         // An overlay has no `sha256`: Python's AttributeError.
-        let ProjectSource::ProjectTrustedSourceSnapshot(snapshot) = snapshot else {
-            return Err(Missing);
-        };
-        sources.push(object(vec![
-            ("module", string(snapshot.path())),
-            ("sha256", string(&snapshot.sha256)),
-            ("byte_count", int(snapshot.byte_count)),
-        ]));
+        sources.push(source_record(snapshot).ok_or(Missing)?);
     }
     let request = object(vec![
         (

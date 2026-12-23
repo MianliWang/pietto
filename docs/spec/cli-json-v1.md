@@ -117,7 +117,9 @@ NAME=VALUE`); a name given twice (`--set NAME is given more than once`),
 reported before the file is read; and, once the file parses, a name that no
 top-level constant declares (`--set NAME: no top-level constant NAME is
 declared`) or a value that is not a literal of its type (`--set NAME: constant
-NAME has type TYPE; write FORM`). `migrate` and `fmt` take no `--set`.
+NAME has type TYPE; write FORM`). `migrate` and `fmt` take no `--set`. With
+`--project` the option has the rules of the
+[project page](project-cli-json-v2.md#project-invocation).
 
 ## Stream And Encoding Contract
 

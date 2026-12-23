@@ -33,7 +33,8 @@ order keys recorded (EQ3 B′) and, by default, no data tests (EQ4 A)
 
 ```text
 pietto export-dbt --project ROOT --emission-contract FILE --prefix NAME --output DIR
-                  [--model-checks] [--module LOGICAL_MODULE] [--kind {table,query}] [--name NAME]
+                  [--set NAME=VALUE] [--model-checks]
+                  [--module LOGICAL_MODULE] [--kind {table,query}] [--name NAME]
 ```
 
 - It runs the steps of `pietto emit-sql --project ROOT --all` with
@@ -43,7 +44,10 @@ pietto export-dbt --project ROOT --emission-contract FILE --prefix NAME --output
   exact AND filter over the module-level tables and queries (with
   `schema_version = 4`, the root package's), and each owner's emission in
   authority order, the project compiled once. It builds no batch JSON and
-  takes no `--format`, `--dialect` or `--literal-policy`.
+  takes no `--format`, `--dialect` or `--literal-policy`. `--set` changes a
+  [constant](../language.md#constants-in-projects) as it does for
+  `emit-sql --project`; the models hold the value in their SQL, and no other
+  file of the package names it.
 - `--prefix` is required. It names the dbt project and prefixes every model
   and every source ([names](#names)).
 - **All or nothing.** Any refusal, a statement that is not VERIFIED
@@ -87,7 +91,7 @@ exclusively, owner-only, with the writer and the rules of batch
 `--output DIR`, and writes `dbt_project.yml` last. A DIR without
 `dbt_project.yml` is incomplete; dbt does not load it.
 
-**Bytes.** The sources, contract, selectors, prefix and `--model-checks`
+**Bytes.** The sources, contract, `--set` values, selectors, prefix and `--model-checks`
 setting determine the tree. It uses UTF-8 without a byte order mark, LF line ends,
 two-space block YAML (but for the flow sequence of the dbt bound and an
 empty `order_by: []` or `sources: []`), a fixed key order, and no

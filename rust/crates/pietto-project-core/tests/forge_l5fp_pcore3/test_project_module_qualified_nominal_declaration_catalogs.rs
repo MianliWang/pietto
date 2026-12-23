@@ -49,6 +49,7 @@ fn module(
             scalar_callables: Vec::new(),
             exported_defs: Vec::new(),
             exported_relationships: Vec::new(),
+            constants: Vec::new(),
             imported_relationships: Vec::new(),
             imported_nodes: BTreeSet::new(),
             existence_generators: Vec::new(),

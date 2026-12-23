@@ -943,7 +943,8 @@ PIE-S2301 and PIE-S2805 rows of [diagnostics](spec/diagnostics.md).
 
 ## Naming a fixed value: top-level constants
 
-A single file names a fixed value once, at the top level, with its type:
+A single file, or a module of a `schema_version = 2` project, names a fixed
+value once, at the top level, with its type:
 
 ```pietto
 cutoff: Date = "2024-01-31"
@@ -973,16 +974,17 @@ Not this (each is refused with a hint or a diagnostic):
   `x: Bool = None`: one literal of the type (PIE-S2391).
 - `x: Decimal = 1`, `x: Int | None = 1`: a constant is `Bool`, `Int`, `Float`,
   `Text`, `Date` or `Timestamp`, without `| None` (PIE-S2391).
-- a constant named like a field, let, output, def, parameter, relation or
-  built-in function (`lower: Text = "x"`): give it a name of its own
-  (PIE-S2391).
+- a constant named like a field, let, output, def, parameter, relation, import
+  or built-in function (`lower: Text = "x"`), or like a column of a type or
+  relation that the module imports: give it a name of its own (PIE-S2391).
 - `postgres.table(table_name)` with a constant `table_name`: a source names
   what it reads with a literal written there (PIE-S2391).
 - `group by cutoff`, `order by cutoff`, an unnamed `select: cutoff`: a key reads
   a field or an output, and a SELECT item that only reads a constant names its
   output, `as_of = cutoff` (PIE-S2391).
-- a constant in a project: give the query a header parameter (PIE-S2392); and
-  `query q(cutoff: Date):` in a single file: write a constant (PIE-S2346).
+- a constant in a `schema_version = 1` project: set `schema_version = 2`
+  (PIE-S2392); and `query q(cutoff: Date):` in a single file: write a constant
+  (PIE-S2346).
 
 ## A project query's parameters
 

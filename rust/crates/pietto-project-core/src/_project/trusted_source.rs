@@ -132,6 +132,8 @@ pub struct ProjectTrustedSourceSnapshot {
     pub byte_count: i64,
     pub sha256: String,
     pub source_text: String,
+    /// The constants a `--set` gave a value, by name, each with the text of that value.
+    pub constants: Vec<(String, String)>,
     pub opened_target_state:
         std::sync::Arc<pietto_project_base::_project::path_trust::ProjectFilesystemState>,
 }
@@ -355,6 +357,7 @@ pub fn _load_trusted_source(
                 byte_count,
                 sha256,
                 source_text,
+                constants: Vec::new(),
                 opened_target_state: std::sync::Arc::new(opened_state),
             }),
         ),

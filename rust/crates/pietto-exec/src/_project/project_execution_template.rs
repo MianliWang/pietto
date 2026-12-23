@@ -235,7 +235,7 @@ fn literal_value(value: &PyValue) -> Result<LiteralValue, Raised> {
         PyValue::Str(v) => LiteralValue::Str(
             v.as_str()
                 .ok_or_else(|| Raised::new("UnicodeEncodeError", "surrogates not allowed"))?
-                .to_owned(),
+                .into(),
         ),
         _ => return Err(Raised::new("TypeError", "not a slot value")),
     })

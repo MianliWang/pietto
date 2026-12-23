@@ -940,7 +940,7 @@ pub fn mysql_join_law(
                 && matches!(&left, Some((1, Some(crate::py::BoolOrStr::Bool(false)))))
                 && matches!(literal, Some(literal @ PlanExpr::ProjectSQLLiteral(l))
                     if value_tag(literal).as_deref() == Some("Int")
-                        && matches!(ast.get(l.expression).value, LiteralValue::Int(_))
+                        && unsigned_literal(&ast.get(l.expression).value)
                         && ast.inlined_arguments(Expr::LiteralExpr(l.expression)).is_empty()
                         && written(&ast.get(l.expression).span)))
             {
@@ -1738,7 +1738,8 @@ pub fn _planned<'a>(
 
 /// py: `_project/project_sql_emission_rows.py:1477`
 /// Whether a span covers, in the trusted source text of the selected definition's module, one
-/// number token on one line; the text is split once, at the first question, into the lines
+/// number token on one line, or the name of the top-level constant that an Int literal is a
+/// read of: a read is that literal. The text is split once, at the first question, into the lines
 /// the parser reads: after a leading BOM, each ended by LF, CRLF or a lone CR.
 pub fn _mysql_number_token(plan: &ProjectSQLPlan) -> impl Fn(&Span) -> bool + '_ {
     use pietto_project_core::_project::trusted_source::ProjectSource;
@@ -1776,8 +1777,17 @@ pub fn _mysql_number_token(plan: &ProjectSQLPlan) -> impl Fn(&Span) -> bool + '_
         let end = (span.end_column as usize)
             .saturating_sub(1)
             .min(chars.len());
-        number_token(if start < end { &chars[start..end] } else { &[] })
+        let token = if start < end { &chars[start..end] } else { &[] };
+        number_token(token)
+            || token
+                .first()
+                .is_some_and(|c| *c == '_' || c.is_alphabetic())
     }
+}
+
+/// An Int literal without a sign: only a read of a constant that holds the least Int has one.
+fn unsigned_literal(value: &LiteralValue) -> bool {
+    matches!(value, LiteralValue::Int(n) if !n.decimal_unlimited().starts_with('-'))
 }
 
 /// `re.split(r"\r\n|\r|\n", text)`.
@@ -9424,7 +9434,7 @@ pub fn authored_text<'a>(
         _ => return None,
     };
     match &ast.get(literal).value {
-        LiteralValue::Str(text) => Some(text.as_str()),
+        LiteralValue::Str(text) => Some(&**text),
         _ => None,
     }
 }

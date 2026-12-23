@@ -18,6 +18,7 @@ use crate::_project::project_sql_emission_cli::{
     BATCH_PLATFORM, MAX_BATCH_BYTES, ProjectEmitResult,
 };
 use pietto_argparse::Version;
+use pietto_project::_project::constants::ConstantSetting;
 use pietto_project_core::_project::module_catalog::ProjectDeclarationOccurrence;
 use pietto_project_core::_project::project_completion::ProjectCompletionTopology;
 use pyvalue::PyStr;
@@ -40,6 +41,7 @@ pub struct ExportRequest<'a> {
     pub model_checks: bool,
     pub project: &'a PyStr,
     pub contract: &'a PyStr,
+    pub settings: &'a [ConstantSetting],
     pub prefix: &'a PyStr,
     /// `--output` as given (for the summary line) and as the filesystem path.
     pub output: (&'a PyStr, &'a Path),
@@ -119,7 +121,13 @@ pub fn _export_dbt_at(
         return report.result(Vec::new());
     }
     // The batch's frames at `load_project_config`; no Python caller sets them here.
-    let context = match _prepared(request.project, request.contract, 1000 - 9, "postgres") {
+    let context = match _prepared(
+        request.project,
+        request.contract,
+        request.settings,
+        1000 - 9,
+        "postgres",
+    ) {
         Ok(context) => context,
         Err(common) => {
             report.outcome(&common);

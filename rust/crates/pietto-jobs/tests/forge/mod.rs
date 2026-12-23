@@ -410,6 +410,7 @@ pub fn compiled_template_of(source: &str, contract: &str, refined: bool) -> Buil
         &"result".into(),
         dialect,
         &"contract.json".into(),
+        &[],
         "bind-safe",
     )
     .expect("emit_live");

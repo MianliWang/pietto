@@ -110,6 +110,7 @@ pub(crate) fn emissions(
         &name.into(),
         dialect,
         &contract.into(),
+        &[],
         policy,
     );
     let inputs = canonical(&inputs?);
@@ -572,6 +573,7 @@ fn a_package_root_gives_no_inputs() {
         &"q".into(),
         "postgres",
         &"contract.json".into(),
+        &[],
         POLICIES[0].1,
     );
     let Outcome::EmissionOutcome(outcome) = outcome else {

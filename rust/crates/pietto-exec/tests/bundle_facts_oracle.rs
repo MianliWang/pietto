@@ -165,6 +165,7 @@ fn stages(line: &Value) -> Vec<(&'static str, Value, Value)> {
         &pyvalue::PyStr::from(&field("name")),
         &field("dialect"),
         &"contract.json".into(),
+        &[],
         &field("policy"),
     )
     .expect("a POLICIES name");

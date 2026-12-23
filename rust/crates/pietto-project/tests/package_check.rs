@@ -554,7 +554,7 @@ fn a_package_root_lists_the_relation_columns_of_its_root_modules() {
         let project = scratch(&format!("columns-{name}"));
         let assets: Vec<(&str, &[u8])> = model.iter().map(|(a, t)| (*a, t.as_bytes())).collect();
         tree(&project, main.as_bytes(), &[("model", &assets)]);
-        let listed = build_project_relation_columns(&project);
+        let listed = build_project_relation_columns(&project, &[]);
         assert_eq!(listed.exit_code, 0, "{name}: {}", listing(&listed));
         let relations = listed.relations.as_ref().expect("a listing");
         let found: Vec<(&str, &str)> = relations
@@ -570,7 +570,7 @@ fn a_package_root_lists_the_relation_columns_of_its_root_modules() {
         // owners besides.
         let schema2 = scratch(&format!("columns-{name}-twin"));
         twin(&schema2, main, model);
-        let all = build_project_relation_columns(&schema2);
+        let all = build_project_relation_columns(&schema2, &[]);
         assert_eq!(all.exit_code, 0, "{name}: {}", listing(&all));
         let (root, dependency): (Vec<_>, Vec<_>) = (all.relations.iter().flatten().cloned())
             .partition(|r| r.module.as_str() == Some("main.pietto"));
@@ -582,7 +582,7 @@ fn a_package_root_lists_the_relation_columns_of_its_root_modules() {
 #[test]
 fn a_package_root_lists_no_relation_columns_when_check_refuses_it() {
     let refused = |project: &Path| {
-        let listed = build_project_relation_columns(project);
+        let listed = build_project_relation_columns(project, &[]);
         assert!(listed.relations.is_none(), "{}", listing(&listed));
         let errors: Vec<_> = (listed.cli_errors.iter())
             .map(|e| {
@@ -631,7 +631,7 @@ fn a_package_root_lists_no_relation_columns_when_check_refuses_it() {
         .replace("\n\n[capability_environment]\n", "\n");
     std::fs::write(schema3.join("pietto.toml"), config).unwrap();
     assert_eq!(
-        listing(&build_project_relation_columns(&schema3)),
+        listing(&build_project_relation_columns(&schema3, &[])),
         "{\"cli_errors\":[{\"kind\":\"config_schema\",\"message\":\"check --project reads \
          schema_version 1, 2 or 4 projects and emit-sql --project schema_version 2 or 4 ones; \
          this schema_version 3 package-root project is read by check --project, emit-sql \
@@ -744,10 +744,10 @@ fn collect_and_unnest_in_root_and_dependency_modules_check_as_in_schema_2() {
             continue;
         }
         // The root's queries list their columns, the collection column too, as in the twin.
-        let listed = build_project_relation_columns(&project);
+        let listed = build_project_relation_columns(&project, &[]);
         let text = listing(&listed);
         assert!(listed.exit_code == 0 && text.contains(collection), "{text}");
-        let all = build_project_relation_columns(&schema2);
+        let all = build_project_relation_columns(&schema2, &[]);
         let (twin_root, _): (Vec<_>, Vec<_>) = (all.relations.iter().flatten().cloned())
             .partition(|r| r.module.as_str() == Some("main.pietto"));
         assert_eq!(listed.relations.as_ref(), Some(&twin_root));

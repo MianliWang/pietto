@@ -326,9 +326,10 @@ impl<'a> _Projection<'a> {
                     LiteralValue::Float(raw) => float(*raw)?,
                     LiteralValue::Decimal(raw) => float(raw.to_f64())?,
                     LiteralValue::Bool(raw) => ("Bool", Value::Bool(*raw)),
-                    LiteralValue::Str(raw) => ("Text", text(raw)),
+                    LiteralValue::Str(raw) => ("Text", text(&**raw)),
                     LiteralValue::None => ("Null", Value::Null),
-                    LiteralValue::Date(_) | LiteralValue::DateTime(_) => return reject("TAG"),
+                    LiteralValue::Date(raw) => ("Date", text(raw.isoformat())),
+                    LiteralValue::DateTime(raw) => ("Timestamp", text(raw.isoformat())),
                 };
                 obj!(self;
                     "tag" => text("literal"),

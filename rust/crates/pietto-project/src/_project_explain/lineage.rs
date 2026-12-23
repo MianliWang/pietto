@@ -44,6 +44,7 @@ use pietto_syntax::parser_api::parse_source;
 use pyvalue::PyStr;
 
 use crate::_project::check::{_PARSED_STATUS, _parsed_input};
+use crate::_project::constants::ConstantSetting;
 use crate::_project::json_v2::{_cli_error_to_json_dict, _diagnostic_to_json_dict};
 use crate::_project_explain::relation_columns::{ProjectRelationColumnsResult, checked_project};
 
@@ -92,8 +93,8 @@ fn lossy(path: &PyStr) -> String {
 }
 
 /// Each selected module's authored script, in selected-input order, parsed again from the bytes
-/// the check read and appended to `ast`, and the import bindings of those scripts, defs' and
-/// relationships' included, bound as the check binds them (`check::_def_imports`).
+/// the check read and appended to `ast`, and the import bindings of those scripts, defs',
+/// relationships' and constants' included, bound as the check binds them (`check::_def_imports`).
 ///
 /// # Errors
 /// [`Incomplete`] when a module's bytes or bindings are not what the check had: a defect.
@@ -250,7 +251,7 @@ fn admits(namespace: Namespace, symbol: ProjectSymbolNamespace, kind: ProjectSym
         Namespace::Relationship => kind == ProjectSymbolKind::Relationship,
         Namespace::Function => kind == ProjectSymbolKind::Def,
         Namespace::Enum => kind == ProjectSymbolKind::Enum,
-        Namespace::Constant => false,
+        Namespace::Constant => kind == ProjectSymbolKind::Constant,
     }
 }
 
@@ -387,8 +388,9 @@ pub fn build_project_lineage(
     module: Option<&PyStr>,
     uses: Option<&str>,
     contract: Option<ContractReader<'_>>,
+    settings: &[ConstantSetting],
 ) -> ProjectLineage {
-    let (mut ast, completed, parsed, diagnostics, related) = match checked_project(root) {
+    let (mut ast, completed, parsed, diagnostics, related) = match checked_project(root, settings) {
         Ok(checked) => checked,
         Err(result) => return failed(result),
     };

@@ -1,8 +1,11 @@
 //! `tests/test_semantic_inline_functions.py` (base `c32efdd`).
 
+use std::sync::Arc;
+
 use indexmap::IndexMap;
-use pietto_ast::ast_nodes::{Definition, Expr};
-use pietto_semantic::semantic::inline_functions::inline_functions;
+use pietto_ast::ast_nodes::{Definition, Expr, LiteralValue, Node};
+use pietto_semantic::semantic::constants::substitute_constants;
+use pietto_semantic::semantic::inline_functions::{_tree_nodes, inline_functions};
 
 /// tests/test_semantic_inline_functions.py::test_scalar_def_does_not_consume_same_named_row_predicate
 ///
@@ -140,4 +143,43 @@ fn test_each_item_reports_its_argument_errors_without_comparing_earlier_ones() {
             assert_eq!(analysed(&source), wanted, "{item} x {items}");
         }
     }
+}
+
+/// Every read of a Text constant, one in a `def` body and its copies included, holds the text of
+/// the declaration: a long text that is read often stands in memory once.
+#[test]
+fn reads_of_a_text_constant_share_its_text() {
+    let parsed = pietto_syntax::parser_api::parse_source(
+        "long: Text = \"text\"\ndef same(x: Text) -> Bool: return x == long\n\
+         query q:\n    from rows\n    where s == long or same(s) or same(r)\n    select:\n        \
+         id\n",
+        None,
+    );
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let mut ast = parsed.nodes;
+    let script = substitute_constants(&mut ast, parsed.ast.expect("a script"), None);
+    let scope = pietto_semantic::_builtin_shadows::builtin_shadows(&ast, &[], [], &[script]);
+    let none = IndexMap::new();
+    let (script, diagnostics) = inline_functions(
+        &mut ast,
+        &scope,
+        script,
+        None,
+        &none,
+        &IndexMap::new(),
+        None,
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let texts: Vec<&Arc<str>> = _tree_nodes(&ast, script.raw())
+        .into_iter()
+        .filter_map(|node| match ast.node(node) {
+            Node::LiteralExpr(literal) => match &literal.value {
+                LiteralValue::Str(text) => Some(text),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts.len(), 3);
+    assert!(texts.iter().all(|text| Arc::ptr_eq(text, texts[0])));
 }

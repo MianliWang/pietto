@@ -36,6 +36,7 @@ use pietto_plan::_project::project_sql_plan_verification::verify_project_sql_pla
 use pietto_project::_project::check::{
     CheckInputs, ProjectAdmission, SignedInputs, parse_for_sql, read_memory_project,
 };
+use pietto_project::_project::constants::ConstantSetting;
 use pietto_project::_project_explain::lineage::AuthoredLineage;
 use pietto_project_base::_project::project_compiled_schema::CompileInputs;
 use pietto_project_base::_project::project_verification_scope::{entry, item};
@@ -54,7 +55,7 @@ use pietto_project_core::_project::project_completed_semantics::{
     ProjectCompletedSemanticResult, ProjectConcreteCompletedSemanticResult,
     build_project_completed_semantic_result_at,
 };
-use pietto_project_core::_project::trusted_source::ProjectSource;
+use pietto_project_core::_project::trusted_source::{ProjectSource, ProjectTrustedSourceSnapshot};
 use pietto_qbir::_project::project_query_block_ir::build_project_query_block_ir;
 use pietto_qbir::_project::project_query_block_ir_verification::{
     ProjectIRQueryBlockAnalysisBundle, build_project_query_block_ir_analysis_bundle,
@@ -93,13 +94,13 @@ pub const USAGE: &str =
     "usage: pietto emit-sql --project PATH --module LOGICAL_MODULE --kind {table,query}
                        --name NAME --dialect {postgres,mysql,duckdb,sqlite} --emission-contract FILE
                        [--literal-policy {preserve,bind-safe}] [--rewrite-rules {off,v1}]
-                       [--format {text,json}] [--output FILE]";
+                       [--set NAME=VALUE] [--format {text,json}] [--output FILE]";
 
 /// py: `_project/project_sql_emission_cli.py:100`
 pub const BATCH_USAGE: &str = "usage: pietto emit-sql --project PATH --all --dialect {postgres,mysql,duckdb,sqlite}
                        --emission-contract FILE [--module LOGICAL_MODULE] [--kind {table,query}] [--name NAME]
                        [--literal-policy {preserve,bind-safe}] [--rewrite-rules {off,v1}]
-                       [--format {text,json}] [--output DIR]
+                       [--set NAME=VALUE] [--format {text,json}] [--output DIR]
 ";
 
 /// py: `_project/project_sql_emission_cli.py:107`
@@ -248,6 +249,10 @@ pub fn _build_parser(batch: bool) -> _Parser {
     let policies: Vec<&str> = POLICIES.iter().map(|(name, _)| *name).collect();
     parser.add_argument(once("--literal-policy").choices(&policies));
     parser.add_argument(once("--rewrite-rules").choices(REWRITE_RULES));
+    add_set_argument(
+        &mut parser,
+        "change one top-level constant of the project (repeatable)",
+    );
     parser.add_argument(once("--format").choices(&["text", "json"]));
     if batch {
         parser.add_argument(
@@ -264,6 +269,67 @@ pub fn _build_parser(batch: bool) -> _Parser {
         "write the JSON artifact (JSON in either --format)"
     }));
     _Parser(parser)
+}
+
+/// py: `cli.py:263`
+fn set_argument(value: &PyStr) -> Result<ArgValue, TypeError> {
+    let points: Vec<u32> = value.code_points().collect();
+    let part = |points: &[u32]| {
+        PyStr::from_code_points(points.iter().copied())
+            .map(ArgValue::Str)
+            .map_err(|_| TypeError::ArgumentType("expected NAME=VALUE".into()))
+    };
+    match points.iter().position(|&point| point == u32::from('=')) {
+        Some(at) if at > 0 => Ok(ArgValue::Tuple(vec![
+            part(&points[..at])?,
+            part(&points[at + 1..])?,
+        ])),
+        _ => Err(TypeError::ArgumentType("expected NAME=VALUE".into())),
+    }
+}
+
+/// py: `cli.py:273`: the repeatable `--set NAME=VALUE`, whose [`settings`] a command reads.
+pub fn add_set_argument(parser: &mut ArgumentParser, help: &str) {
+    parser.add_argument(
+        Arg::option(&["--set"])
+            .type_(Type {
+                name: "_set_argument",
+                convert: set_argument,
+            })
+            .append()
+            .default(Some(ArgValue::List(Vec::new())))
+            .metavar("NAME=VALUE")
+            .help(help),
+    );
+}
+
+/// The `--set` values of a command line, in order.
+pub fn settings(namespace: &Namespace) -> Vec<(PyStr, PyStr)> {
+    let Some(ArgValue::List(items)) = namespace.get("set") else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| match item {
+            ArgValue::Tuple(pair) => match pair.as_slice() {
+                [ArgValue::Str(name), ArgValue::Str(text)] => Some((name.clone(), text.clone())),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// py: `cli.py:284`: the usage error of a name set more than once.
+pub fn settings_error(settings: &[(PyStr, PyStr)]) -> Option<PyStr> {
+    let mut seen: Vec<&PyStr> = Vec::new();
+    for (name, _) in settings {
+        if seen.contains(&name) {
+            return Some(pycat!("--set ", name, " is given more than once"));
+        }
+        seen.push(name);
+    }
+    None
 }
 
 /// `getattr(namespace, name)` of a str-or-None option.
@@ -305,17 +371,6 @@ pub fn run_project_emit_sql_at(
     let batch_requested = options
         .iter()
         .any(|value| *value == "--all" || value.starts_with("--all="));
-    if options
-        .iter()
-        .any(|value| *value == "--set" || value.starts_with("--set="))
-    {
-        // Phase73 C8: constants are single-file only.
-        return _usage(
-            &PyStr::from("--set and --project are mutually exclusive"),
-            text,
-            batch_requested,
-        );
-    }
     let mut parser = _build_parser(batch_requested);
     parser.0.set_python(python);
     let namespace = match parser.parse_args(arguments, columns) {
@@ -364,6 +419,11 @@ pub fn run_project_emit_sql_at(
             all,
         );
     }
+    let set = settings(&namespace);
+    if let Some(repeated) = settings_error(&set) {
+        return _usage(&repeated, text, all);
+    }
+    let set = ConstantSetting::of(&set);
     let text = choice(&namespace, "format").as_deref() == Some("text");
     let policy_name = choice(&namespace, "literal_policy").unwrap_or_else(|| "preserve".into());
     let policy = POLICIES
@@ -386,6 +446,7 @@ pub fn run_project_emit_sql_at(
             &option(&namespace, "emission_contract").expect("required"),
             policy,
             &rewrite_rules,
+            &set,
             text,
             output.as_deref(),
             python,
@@ -397,6 +458,7 @@ pub fn run_project_emit_sql_at(
         text,
         policy,
         &rewrite_rules,
+        &set,
         output.as_deref(),
     ))
 }
@@ -408,6 +470,7 @@ pub fn _run_project_emit_sql_single(
     text: bool,
     policy: ProjectSQLLiteralPolicy,
     rewrite_rules: &str,
+    settings: &[ConstantSetting],
     output: Option<&Path>,
 ) -> Arc<ProjectEmitResult> {
     entry(|| {
@@ -432,6 +495,7 @@ pub fn _run_project_emit_sql_single(
             &required("name"),
             &choice(namespace, "dialect").expect("required"),
             &required("emission_contract"),
+            settings,
             policy,
             rewrite_rules,
             false,
@@ -636,6 +700,7 @@ pub fn emit_project(
         name,
         dialect,
         contract,
+        &[],
         policy,
         "off",
         read_sources_only,
@@ -658,7 +723,17 @@ pub fn emit_project_as_main(
     policy: ProjectSQLLiteralPolicy,
 ) -> (Outcome, Option<bool>, bool) {
     let (outcome, _, main_emits, package_root) = _emit_selected(
-        project, module, kind, name, dialect, contract, policy, "off", true, true,
+        project,
+        module,
+        kind,
+        name,
+        dialect,
+        contract,
+        &[],
+        policy,
+        "off",
+        true,
+        true,
     );
     (outcome, main_emits, package_root)
 }
@@ -672,10 +747,12 @@ pub fn emit_project_with_inputs(
     name: &PyStr,
     dialect: &str,
     contract: &PyStr,
+    settings: &[(PyStr, PyStr)],
     policy: ProjectSQLLiteralPolicy,
 ) -> (Outcome, Option<bool>, bool, Option<CompileInputs>) {
     let (at, frames) = selection_depth(true);
-    let context = match selected_context(project, dialect, contract, frames, true) {
+    let settings = ConstantSetting::of(settings);
+    let context = match selected_context(project, dialect, contract, &settings, frames, true) {
         Ok(context) => context,
         Err(common) => return (Outcome::EmissionOutcome(common), None, false, None),
     };
@@ -698,9 +775,19 @@ fn verified_inputs(
     dialect: &str,
     policy: ProjectSQLLiteralPolicy,
 ) -> Option<CompileInputs> {
+    let sources = closure_sources(context, module)?;
+    let set = |source: &Arc<ProjectTrustedSourceSnapshot>| {
+        let path = source.path();
+        (source.constants.iter())
+            .map(|(name, value)| (path.clone(), name.clone(), value.clone()))
+            .collect::<Vec<_>>()
+    };
     Some(CompileInputs {
         contract: accepted_contract(outcome)?,
-        modules: closure_sources(context, module)?,
+        constants: sources.iter().flat_map(set).collect(),
+        modules: (sources.iter())
+            .map(|source| (source.path(), source.source_text.clone()))
+            .collect(),
         module: module.clone(),
         kind: kind.to_owned(),
         name: name.clone(),
@@ -726,17 +813,18 @@ fn accepted_contract(outcome: &Outcome) -> Option<Vec<u8>> {
     })
 }
 
-/// The path and text of each module in the import closure of `module`, in path order; None if one
+/// The source of each module in the import closure of `module`, in path order; None if one
 /// has no trusted text (emission refuses an overlay).
-fn closure_sources(context: &_EmissionContext, module: &PyStr) -> Option<Vec<(PyStr, String)>> {
+fn closure_sources(
+    context: &_EmissionContext,
+    module: &PyStr,
+) -> Option<Vec<Arc<ProjectTrustedSourceSnapshot>>> {
     let sources = &context.completed.semantic_result.trusted_source_snapshots;
     module_import_closure(&context.ast, &context.modules, module)
         .into_iter()
         .map(
             |module| match sources.get(usize::try_from(module.position).ok()?)? {
-                ProjectSource::ProjectTrustedSourceSnapshot(source) => {
-                    Some((source.path(), source.source_text.clone()))
-                }
+                ProjectSource::ProjectTrustedSourceSnapshot(source) => Some(Arc::clone(source)),
                 ProjectSource::ProjectOverlaySource(_) => None,
             },
         )
@@ -758,12 +846,25 @@ pub fn emit_inputs_as_main(
     let (at, frames) = selection_depth(true);
     let mut ast = Ast::new();
     let anchor_ints = matches!(inputs.dialect.as_str(), "postgres" | "mysql");
-    let context = read_memory_project(&mut ast, &inputs.modules, frames, anchor_ints)
+    let settings: Vec<ConstantSetting> = (inputs.constants.iter())
+        .map(|(module, name, value)| ConstantSetting {
+            module: Some(module.clone()),
+            name: PyStr::from(name),
+            value: PyStr::from(value),
+        })
+        .collect();
+    let context = read_memory_project(&mut ast, &inputs.modules, &settings, frames, anchor_ints)
         .map_err(|error| {
             let error = input_error("project_path", error.message);
             _emission_failure("INPUT_REJECTED", &[], &[error])
         })
         .and_then(|(parsed, signed, checks)| {
+            if !parsed.errors.is_empty() {
+                let errors: Vec<_> = (parsed.errors.iter())
+                    .map(|error| input_error(error.kind.value(), PyStr::from(&error.message)))
+                    .collect();
+                return Err(_emission_failure("INPUT_REJECTED", &[], &errors));
+            }
             analyzed_context(
                 ast,
                 &parsed,
@@ -826,13 +927,14 @@ pub fn _emit_selected(
     name: &PyStr,
     dialect: &str,
     contract: &PyStr,
+    settings: &[ConstantSetting],
     policy: ProjectSQLLiteralPolicy,
     rewrite_rules: &str,
     read_sources_only: bool,
     as_main: bool,
 ) -> (Outcome, _Protected, Option<bool>, bool) {
     let (at, frames) = selection_depth(as_main);
-    let context = match selected_context(project, dialect, contract, frames, as_main) {
+    let context = match selected_context(project, dialect, contract, settings, frames, as_main) {
         Ok(context) => context,
         Err(common) => return (Outcome::EmissionOutcome(common), vec![], None, false),
     };
@@ -854,12 +956,14 @@ fn selected_context(
     project: &PyStr,
     dialect: &str,
     contract: &PyStr,
+    settings: &[ConstantSetting],
     frames: u32,
     as_main: bool,
 ) -> Result<Arc<_EmissionContext>, Arc<EmissionOutcome>> {
     prepare_context(
         &encoded_project(project)?,
         Some(contract),
+        settings,
         frames,
         ProjectAdmission::PackageRoot,
         matches!(dialect, "postgres" | "mysql"),
@@ -1008,6 +1112,7 @@ pub fn query_capabilities(
     name: &PyStr,
     dialect: &str,
     contract: &PyStr,
+    settings: &[ConstantSetting],
 ) -> (i64, Vec<u8>) {
     entry(|| {
         let mut checked = None;
@@ -1016,6 +1121,7 @@ pub fn query_capabilities(
             prepare_context(
                 &root,
                 Some(contract),
+                settings,
                 frames,
                 ProjectAdmission::Default,
                 matches!(dialect, "postgres" | "mysql"),
@@ -1167,10 +1273,17 @@ pub fn _emission_failure(
 pub(crate) fn _prepared(
     project: &PyStr,
     contract: &PyStr,
+    settings: &[ConstantSetting],
     frames: u32,
     dialect: &str,
 ) -> Result<Arc<_EmissionContext>, Arc<EmissionOutcome>> {
-    _prepare_emission_context_at(&encoded_project(project)?, contract, frames, dialect)
+    _prepare_emission_context_at(
+        &encoded_project(project)?,
+        contract,
+        settings,
+        frames,
+        dialect,
+    )
 }
 
 fn encoded_project(project: &PyStr) -> Result<PathBuf, Arc<EmissionOutcome>> {
@@ -1244,6 +1357,7 @@ pub fn _prepare_emission_context(
     prepare_context(
         project,
         Some(contract),
+        &[],
         1000 - 7,
         ProjectAdmission::PackageRoot,
         false,
@@ -1257,12 +1371,14 @@ pub fn _prepare_emission_context(
 pub fn _prepare_emission_context_at(
     project: &Path,
     contract: &PyStr,
+    settings: &[ConstantSetting],
     frames: u32,
     dialect: &str,
 ) -> Result<Arc<_EmissionContext>, Arc<EmissionOutcome>> {
     prepare_context(
         project,
         Some(contract),
+        settings,
         frames,
         ProjectAdmission::PackageRoot,
         matches!(dialect, "postgres" | "mysql"),
@@ -1281,6 +1397,7 @@ pub fn _prepare_contract_context(
     prepare_context(
         project,
         contract,
+        &[],
         1000 - 7,
         ProjectAdmission::PackageRoot,
         matches!(dialect, "postgres" | "mysql"),
@@ -1292,6 +1409,7 @@ pub fn _prepare_contract_context(
 fn prepare_context(
     project: &Path,
     contract: Option<&PyStr>,
+    settings: &[ConstantSetting],
     frames: u32,
     admission: ProjectAdmission,
     anchor_ints: bool,
@@ -1314,6 +1432,7 @@ fn prepare_context(
         &pietto_project::py::StrOrPath::Path(project.to_path_buf()),
         frames,
         admission,
+        settings,
         anchor_ints,
     );
     let diagnostics = parsed.diagnostics.clone();
@@ -2094,11 +2213,17 @@ pub struct PreparedBatch<'a> {
 }
 
 impl<'a> PreparedBatch<'a> {
-    pub fn open(project: &Path, contract: &str, dialect: &'a str) -> Self {
+    pub fn open(
+        project: &Path,
+        contract: &str,
+        settings: &[ConstantSetting],
+        dialect: &'a str,
+    ) -> Self {
         Self {
             prepared: _prepare_emission_context_at(
                 project,
                 &PyStr::from(contract),
+                settings,
                 BATCH_FRAMES,
                 dialect,
             ),
@@ -2152,12 +2277,13 @@ pub fn _run_project_emit_sql_batch(
     contract: &PyStr,
     policy: ProjectSQLLiteralPolicy,
     rewrite_rules: &str,
+    settings: &[ConstantSetting],
     text: bool,
     output: Option<&Path>,
     python: Version,
 ) -> Result<Arc<ProjectEmitResult>, _BatchStop> {
     emit_batch(
-        || _prepared(project, contract, BATCH_FRAMES, dialect),
+        || _prepared(project, contract, settings, BATCH_FRAMES, dialect),
         module,
         kind,
         name,

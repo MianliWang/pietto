@@ -68,7 +68,8 @@ fn literal(value: &Value) -> LiteralValue {
             arr(&parts[1])
                 .iter()
                 .map(|c| char::from_u32(int(c) as u32).unwrap())
-                .collect(),
+                .collect::<String>()
+                .into(),
         ),
     }
 }

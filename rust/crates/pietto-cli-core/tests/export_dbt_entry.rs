@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const USAGE: &str = "usage: pietto export-dbt [-h] --project ROOT --emission-contract FILE
-                         [--model-checks] --prefix NAME --output DIR
-                         [--module LOGICAL_MODULE] [--kind {table,query}]
-                         [--name NAME]
+                         [--set NAME=VALUE] [--model-checks] --prefix NAME
+                         --output DIR [--module LOGICAL_MODULE]
+                         [--kind {table,query}] [--name NAME]
 ";
 
 fn bin(args: &[&str]) -> (Option<i32>, String, String) {
@@ -51,6 +51,8 @@ options:
   --project ROOT        explicit Pietto project root
   --emission-contract FILE
                         project-relative PostgreSQL emission contract file
+  --set NAME=VALUE      change one top-level constant of the project
+                        (repeatable)
   --model-checks        add dbt dependencies between selected models and tests
                         for verified column facts
   --prefix NAME         the dbt project's name, which prefixes every model and

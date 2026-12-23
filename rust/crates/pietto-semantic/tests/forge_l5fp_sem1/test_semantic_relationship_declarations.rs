@@ -216,9 +216,7 @@ fn test_row_predicate_keeps_self_join_occurrences_and_filter() {
     let Expr::LiteralExpr(active) = ast.get(right).right else {
         panic!("a literal")
     };
-    assert!(
-        matches!(&ast.get(active).value, LiteralValue::Str(value) if value.as_str() == "active")
-    );
+    assert!(matches!(&ast.get(active).value, LiteralValue::Str(value) if &**value == "active"));
     let [equality] = use_.mandatory_equalities.as_slice() else {
         panic!("one mandatory equality")
     };

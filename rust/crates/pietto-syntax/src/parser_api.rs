@@ -16,7 +16,7 @@ use crate::indentation::{
 use crate::json::J;
 use crate::lexer::{Tok, lex};
 use crate::parser::{Fail, FailKind, parse, parse_h1};
-use crate::sets::NAME;
+use crate::sets::{DECL_KINDS, NAME};
 use crate::tokens::*;
 use std::sync::Arc;
 
@@ -1262,10 +1262,23 @@ pub fn source_declares_concat(source: &str) -> bool {
         && pietto_diag::errors::declares_concat(&diag_tokens(&lexed.tokens, source))
 }
 
+// `constant` is an item's kind where a name cannot stand: not after another
+// kind and not after `as`.
+fn mark_constant_kinds(line: &mut [Tok], src: &str) {
+    let mut named = false;
+    for token in line {
+        if token.ty == IDENTIFIER && !named && token.text(src) == "constant" {
+            token.ty = CONSTANT;
+        }
+        named = token.ty == AS || DECL_KINDS.has(token.ty);
+    }
+}
+
 // Mark only structural words in the new blocks. The lexer still emits
 // IDENTIFIER for the same spelling in fields, assignments and ordinary queries.
 fn contextual_blocks(tokens: &mut [Tok], src: &str) {
     let mut change = false;
+    let mut module = false;
     let mut recursive = false;
     let mut depth = 0usize;
     for mut line in tokens.split_mut(|token| token.ty == NEWLINE) {
@@ -1282,6 +1295,12 @@ fn contextual_blocks(tokens: &mut [Tok], src: &str) {
         }
         if line.is_empty() {
             continue;
+        }
+        if depth == 0 {
+            module = matches!(line[0].ty, IMPORT | EXPORT | FROM);
+        }
+        if module {
+            mark_constant_kinds(line, src);
         }
         if depth == 0 {
             change = line[0].ty == IDENTIFIER

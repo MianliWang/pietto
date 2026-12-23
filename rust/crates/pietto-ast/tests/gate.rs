@@ -217,7 +217,7 @@ fn fixtures_match_the_oracle() {
         total += check(&ast, script, &load(&gate.join(format!("{stem}.gate.json"))))
             .unwrap_or_else(|error| panic!("{stem}: {error}"));
     }
-    assert_eq!(total, 201);
+    assert_eq!(total, 200);
 }
 
 #[test]
@@ -246,5 +246,5 @@ fn corpus_gate() {
         "{:#?}",
         &failures[..failures.len().min(5)]
     );
-    assert_eq!((sources, diagnostics), (5_636, 4_540));
+    assert_eq!((sources, diagnostics), (5_636, 4_489));
 }

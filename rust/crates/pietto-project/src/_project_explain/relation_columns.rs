@@ -37,6 +37,7 @@ use pyvalue::{PyErrorKind, PyStr, catch_type_or_value_error};
 use crate::_project::check::{
     _has_errors, ProjectAdmission, parse_with_checks, project_recursion_limit_diagnostic,
 };
+use crate::_project::constants::ConstantSetting;
 use crate::_project::json_v2::{
     _cli_error_to_json_dict, _diagnostic_to_json_dict, RelatedLocations, module_related_locations,
 };
@@ -121,8 +122,11 @@ pub struct ProjectRelationColumnsResult {
 /// py: `_project_explain/relation_columns.py:115`: list the columns of every table and query of
 /// one schema 2 project. Native only: of a schema-4 package root, those of its root package's
 /// modules; schema version 1 is refused.
-pub fn build_project_relation_columns(root: &Path) -> Arc<ProjectRelationColumnsResult> {
-    let (ast, completed, parsed, diagnostics, related) = match checked_project(root) {
+pub fn build_project_relation_columns(
+    root: &Path,
+    settings: &[ConstantSetting],
+) -> Arc<ProjectRelationColumnsResult> {
+    let (ast, completed, parsed, diagnostics, related) = match checked_project(root, settings) {
         Ok(checked) => checked,
         Err(result) => return result,
     };
@@ -147,7 +151,10 @@ pub type CheckedProject = (
 ///
 /// # Errors
 /// The failed view of a project that does not check.
-pub fn checked_project(root: &Path) -> Result<CheckedProject, Arc<ProjectRelationColumnsResult>> {
+pub fn checked_project(
+    root: &Path,
+    settings: &[ConstantSetting],
+) -> Result<CheckedProject, Arc<ProjectRelationColumnsResult>> {
     let mut ast = Ast::new();
     // 0.2.3's Python frames at `load_project_config` on the `explain --project` path, kept as the
     // depth threshold: the console script, `main`, `_main`, `_run_explain_command`,
@@ -158,6 +165,7 @@ pub fn checked_project(root: &Path) -> Result<CheckedProject, Arc<ProjectRelatio
         &crate::py::StrOrPath::Path(root.to_path_buf()),
         1000 - 9,
         ProjectAdmission::RelationColumns,
+        settings,
     );
     let mut related =
         module_related_locations(&Either::ProjectParseCheckResult(Arc::clone(&parsed)));

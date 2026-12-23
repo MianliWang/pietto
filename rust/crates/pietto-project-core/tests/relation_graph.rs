@@ -90,6 +90,7 @@ fn describe(case: &Value) -> Vec<String> {
             scalar_callables: Vec::new(),
             exported_defs: Vec::new(),
             exported_relationships: Vec::new(),
+            constants: Vec::new(),
             imported_relationships: Vec::new(),
             imported_nodes: Default::default(),
             existence_generators: Vec::new(),

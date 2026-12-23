@@ -70,6 +70,7 @@ pub fn owner_definition(
         D::TableFunctionRelationDef(node) => node.raw(),
         D::UnnestRelationDef(node) => node.raw(),
         D::RelationshipTemplate(node) => node.raw(),
+        D::ConstantDef(node) => node.raw(),
     }
 }
 

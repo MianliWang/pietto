@@ -21,6 +21,7 @@ fn inputs() -> CompileInputs {
             (PyStr::from("a.pietto"), "x\n".to_owned()),
             (PyStr::from("b.pietto"), "é \"q\"\n".to_owned()),
         ],
+        constants: Vec::new(),
         contract: br#"{"format":"pietto.emission-contract.v1","n":1}"#.to_vec(),
         module: PyStr::from("b.pietto"),
         kind: "query".to_owned(),
@@ -101,6 +102,62 @@ fn only_the_one_text_of_the_inputs_decodes() {
     }
 }
 
+fn inputs_with_constants() -> CompileInputs {
+    let set = |module: &str, name: &str, value: &str| {
+        (PyStr::from(module), name.to_owned(), value.to_owned())
+    };
+    CompileInputs {
+        constants: vec![
+            set("a.pietto", "cutoff", "2024-02-29"),
+            set("a.pietto", "label", "é \"q\""),
+            set("b.pietto", "size", "7"),
+        ],
+        ..inputs()
+    }
+}
+
+/// The values that `--set` gave are inputs of the compile: a module names its own ones, by name,
+/// and a module without one is written as before.
+#[test]
+fn the_constants_that_were_set_are_in_the_text_of_their_module() {
+    let payload = inputs_with_constants()
+        .encode(COMPATIBILITY)
+        .expect("encodes");
+    let text = String::from_utf8(payload.clone()).expect("UTF-8");
+    let set = concat!(
+        r#"{"constants":[{"name":"cutoff","value":"2024-02-29"},"#,
+        r#"{"name":"label","value":"é \"q\""}],"path":"a.pietto","source":"x\n"}"#,
+    );
+    assert_eq!(
+        text.replace(set, r#"{"path":"a.pietto","source":"x\n"}"#)
+            .replace(r#"{"constants":[{"name":"size","value":"7"}],"#, "{"),
+        TEXT
+    );
+    assert_eq!(
+        CompileInputs::decode(&payload),
+        Ok((inputs_with_constants(), COMPATIBILITY.to_owned()))
+    );
+    for (from, to) in [
+        // No constant, one out of order, one twice, one without a member and one with another type.
+        (r#"[{"name":"size","value":"7"}]"#, "[]"),
+        (r#""name":"cutoff""#, r#""name":"zone""#),
+        (r#""name":"cutoff""#, r#""name":"label""#),
+        (r#"{"name":"size","value":"7"}"#, r#"{"name":"size"}"#),
+        (r#""value":"7""#, r#""value":7"#),
+        (r#"[{"name":"size","value":"7"}]"#, r#"{"size":"7"}"#),
+        // The member in another place.
+        (
+            r#""path":"a.pietto","source":"x\n"}"#,
+            r#""path":"a.pietto","source":"x\n","constants":[]}"#,
+        ),
+    ] {
+        let edited = text.replacen(from, to, 1);
+        assert_ne!(edited, text, "{from}");
+        let error = CompileInputs::decode(edited.as_bytes()).expect_err(to);
+        assert_eq!(error.0, "bundle_format_mismatch", "{from} -> {to}");
+    }
+}
+
 #[test]
 fn inputs_that_no_text_holds_are_refused_at_the_export() {
     let refused = |edit: fn(&mut CompileInputs)| {
@@ -114,6 +171,14 @@ fn inputs_that_no_text_holds_are_refused_at_the_export() {
     refused(|inputs| inputs.contract = br#"{"n":1.5}"#.to_vec());
     refused(|inputs| inputs.contract = br#"{"n": 1}"#.to_vec());
     refused(|inputs| inputs.kind = "source".to_owned());
+    // A constant of a module that is not there, and constants out of order.
+    refused(|inputs| {
+        inputs.constants = vec![(PyStr::from("c.pietto"), "n".to_owned(), "1".to_owned())];
+    });
+    refused(|inputs| {
+        inputs.constants = inputs_with_constants().constants;
+        inputs.constants.reverse();
+    });
     // One text longer than 1 MiB, and all of them longer than the bundle's limit.
     refused(|inputs| inputs.modules[0].1 = "x".repeat((1 << 20) + 1));
     refused(|inputs| {

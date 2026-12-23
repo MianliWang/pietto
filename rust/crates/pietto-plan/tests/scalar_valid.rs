@@ -48,3 +48,30 @@ fn scalar_valid_matches_value_valid_mysql() {
         }
     }
 }
+
+/// The text of a Date or Timestamp is its one `isoformat` spelling of a civil value.
+#[test]
+fn a_date_scalar_is_its_one_spelling() {
+    for (tag, text, valid) in [
+        ("Date", "2024-02-29", true),
+        ("Date", "2023-02-29", false),
+        ("Date", "2024-2-29", false),
+        ("Date", "20240229", false),
+        ("Date", "2024-02-29T00:00:00", false),
+        ("Timestamp", "2024-02-29T08:30:00", true),
+        ("Timestamp", "2024-02-29T08:30:00.250000", true),
+        ("Timestamp", "2024-02-29T08:30:00.25", false),
+        ("Timestamp", "2024-02-29T08:30:00.000000", false),
+        ("Timestamp", "2024-02-29 08:30:00", false),
+        ("Timestamp", "2024-02-29T24:00:00", false),
+        ("Timestamp", "2024-02-29", false),
+        ("Text", "2024-02-29", true),
+        ("Int", "2024-02-29", false),
+    ] {
+        assert_eq!(
+            scalar_valid(tag, &ScalarValue::Str(text.to_owned())),
+            valid,
+            "{tag} {text}"
+        );
+    }
+}

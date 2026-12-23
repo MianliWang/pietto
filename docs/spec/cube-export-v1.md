@@ -13,7 +13,8 @@ during export.
 
 ```text
 pietto export-cube --project ROOT --emission-contract FILE
-                   [--time-dimensions] [--module MODULE] [--kind {source,table,query}] [--name NAME]
+                   [--set NAME=VALUE] [--time-dimensions]
+                   [--module MODULE] [--kind {source,table,query}] [--name NAME]
 ```
 
 The PostgreSQL 18.6 contract is read as for
@@ -24,6 +25,9 @@ to export only a query named `recent_orders`, run
 pietto export-cube --project shop --emission-contract contract.json \
     --kind query --name recent_orders
 ```
+
+`--set` changes a [constant](../language.md#constants-in-projects) as it does
+for `emit-sql --project`: the value is in the SQL of the cubes that read it.
 
 All supplied selectors must match exactly. Module paths are logical paths
 in the root package. With no selectors, export includes root sources and

@@ -17,7 +17,8 @@ use std::sync::Arc;
 
 use indexmap::{IndexMap, IndexSet};
 use pietto_ast::ast_nodes::{
-    Ast, Definition, FunctionDef, Id, ModuleDeclarationKind, ModuleStatement, Script, Span,
+    Ast, Definition, FunctionDef, Id, ImportItem, ModuleDeclarationKind, ModuleStatement, Script,
+    Span,
 };
 use pietto_ast::syntax_admission::{source_order, unadmitted_syntax_diagnostics};
 use pietto_diag::errors::{
@@ -80,6 +81,7 @@ use pietto_semantic::semantic::analyzer::name_uncallable_calls;
 use pietto_semantic::semantic::analyzer::{
     analyze_project_namespace, module_statement_diagnostics, recursion_limit_diagnostic,
 };
+use pietto_semantic::semantic::constants::substitute_constants;
 use pietto_semantic::semantic::data_rules::{
     CheckSite, check_diagnostics, hidden_queries, relation_names, without_checks,
 };
@@ -105,7 +107,7 @@ use crate::_editor_facts::{
 use crate::_project::json_v2::{RelatedLocations, module_related_locations};
 use crate::py::ProjectParseCheckResultOrProjectSemanticResult;
 use pietto_ast::ast_nodes::NodeKind;
-use pietto_project_core::_project::model::ProjectResolvedTypeKind;
+use pietto_project_core::_project::model::{ProjectResolvedTypeKind, ProjectSymbolNamespace};
 use pietto_project_core::_project::module_catalog::occ_def_raw;
 use pietto_project_core::_project::module_semantic_fact_preservation::{
     ProjectModuleCandidateBucketStatus, ProjectModuleSemanticFactEnvironment,
@@ -113,6 +115,10 @@ use pietto_project_core::_project::module_semantic_fact_preservation::{
 use pietto_project_core::py::DefinitionOrValuesRelationDefEtcab6652 as OccDef;
 use pietto_project_core::py::NameExprOrDottedNameExpr;
 
+use crate::_project::constants::{
+    ConstantModules, ConstantSetting, Declaration, ImportedConstants, imported_constants,
+    module_constant_diagnostics, set_constants, with_imported_constants,
+};
 use crate::_project::source_selection::{_SELECTED_STATUS, select_project_sources};
 use crate::py::ProjectOverlaySourceOrDiagnostic;
 
@@ -379,6 +385,7 @@ pub fn _check_pass(
         excluded,
         _PASS_FRAMES,
         ProjectAdmission::PackageRoot,
+        &[],
         Some(&mut changes),
         None,
         Some(&mut checks),
@@ -449,7 +456,7 @@ pub fn _check_pass(
 
 /// py: `_project/check.py:330`: the modules a stopped explicit-module check fails: each member of
 /// an import cycle, and each module with a discovery error or an error diagnostic other than a
-/// module import or export error (unless one of a def or relationship item).
+/// module import or export error (unless one of a def, relationship or constant item).
 pub fn _failed_modules(
     ast: &Ast,
     facts: Option<&Arc<ProjectModuleDiagnosticSet>>,
@@ -735,8 +742,8 @@ pub fn _project_editor_facts(
             continue;
         };
         let path = &module.path;
-        // The checked script has its def calls inlined; the module's authored defs are its
-        // scalar callables.
+        // The checked script has its def calls inlined and its constants read; the module's
+        // authored defs are its scalar callables.
         let mut authored = ast.get(parsed.script).clone();
         authored
             .definitions
@@ -747,6 +754,7 @@ pub fn _project_editor_facts(
                 .iter()
                 .map(|&item| Definition::FunctionDef(item)),
         );
+        authored.constants = parsed.constants.iter().map(|(item, _)| *item).collect();
         let authored = ast.push(authored);
         let ast: &Ast = ast;
         let declarations: Vec<Arc<EditorDeclaration>> = authored_declarations(ast, authored)
@@ -1119,7 +1127,16 @@ pub fn _check_project_parse_only(
     admission: ProjectAdmission,
 ) -> Arc<ProjectParseCheckResult> {
     read_project(
-        ast, root, overlays, exclude, frames, admission, None, None, None,
+        ast,
+        root,
+        overlays,
+        exclude,
+        frames,
+        admission,
+        &[],
+        None,
+        None,
+        None,
     )
 }
 
@@ -1129,8 +1146,9 @@ pub fn check_project_parse_with_checks(
     ast: &mut Ast,
     root: &crate::py::StrOrPath,
     admission: ProjectAdmission,
+    settings: &[ConstantSetting],
 ) -> (Arc<ProjectParseCheckResult>, Option<CheckInputs>) {
-    parse_with_checks(ast, root, _CHECK_FRAMES, admission)
+    parse_with_checks(ast, root, _CHECK_FRAMES, admission, settings)
 }
 
 /// [`check_project_parse_with_checks`] with `frames` at `load_project_config` (`_parse_only`).
@@ -1139,6 +1157,7 @@ pub fn parse_with_checks(
     root: &crate::py::StrOrPath,
     frames: u32,
     admission: ProjectAdmission,
+    settings: &[ConstantSetting],
 ) -> (Arc<ProjectParseCheckResult>, Option<CheckInputs>) {
     let mut checks = None;
     let result = read_project(
@@ -1148,6 +1167,7 @@ pub fn parse_with_checks(
         &BTreeSet::new(),
         frames,
         admission,
+        settings,
         None,
         None,
         Some(&mut checks),
@@ -1164,6 +1184,7 @@ pub fn parse_for_sql(
     root: &crate::py::StrOrPath,
     frames: u32,
     admission: ProjectAdmission,
+    settings: &[ConstantSetting],
     anchor_ints: bool,
 ) -> (
     Arc<ProjectParseCheckResult>,
@@ -1178,6 +1199,7 @@ pub fn parse_for_sql(
         &BTreeSet::new(),
         frames,
         admission,
+        settings,
         None,
         anchor_ints.then_some(&mut signed),
         Some(&mut checks),
@@ -1194,6 +1216,7 @@ pub fn parse_for_sql(
 pub fn read_memory_project(
     ast: &mut Ast,
     modules: &[(PyStr, String)],
+    settings: &[ConstantSetting],
     frames: u32,
     anchor_ints: bool,
 ) -> Result<
@@ -1244,6 +1267,7 @@ pub fn read_memory_project(
             byte_count: text.len() as i64,
             sha256: sha256_hexdigest(text.as_bytes()),
             source_text: text.clone(),
+            constants: Vec::new(),
             opened_target_state: state,
         }));
     }
@@ -1261,6 +1285,7 @@ pub fn read_memory_project(
         None,
         Some(&snapshots),
         &IndexMap::new(),
+        settings,
         frames,
         None,
         anchor_ints.then_some(&mut signed),
@@ -1465,6 +1490,7 @@ fn read_project(
     exclude: &BTreeSet<PyStr>,
     frames: u32,
     admission: ProjectAdmission,
+    settings: &[ConstantSetting],
     changes: Option<&mut EditorChanges>,
     signed: Option<&mut Option<SignedInputs>>,
     checks: Option<&mut Option<CheckInputs>>,
@@ -1484,32 +1510,14 @@ fn read_project(
         Some((_, snapshots)) => _package_selection(&config_result, snapshots, exclude),
         None => (select_project_sources(&config_result, exclude), Vec::new()),
     };
-    // The selection alone, with no source read.
-    let selected = |errors: &[Arc<ProjectDiscoveryError>]| {
-        Arc::new(ProjectParseCheckResult {
-            root: selection.root.clone(),
-            config_path: selection.config_path.clone(),
-            inputs: selection.inputs.clone(),
-            errors: errors.to_vec(),
-            diagnostics: Vec::new(),
-            parsed_inputs: Vec::new(),
-            compilation_mode: selection.compilation_mode,
-            modules: selection.modules.clone(),
-            pinned_root: selection.pinned_root.clone(),
-            selected_input_index: selection.selected_input_index.clone(),
-            trusted_source_snapshots: Vec::new(),
-            module_diagnostic_facts: None,
-            package_compilation: None,
-        })
-    };
     if !selection.errors.is_empty() {
-        return selected(&selection.errors);
+        return selection_error(&selection, selection.errors.clone());
     }
     if admission == ProjectAdmission::RelationColumns
         && selection.compilation_mode == ProjectCompilationMode::LegacyFlat
         && selection.selected_input_index.is_some()
     {
-        return selected(&[]);
+        return selection_error(&selection, Vec::new());
     }
     let compilation = (package.as_ref()).map(|(compilation, _)| Arc::clone(compilation));
     read_selection(
@@ -1518,6 +1526,7 @@ fn read_project(
         compilation,
         package.is_some().then_some(&snapshots),
         overlays,
+        settings,
         frames,
         changes,
         signed,
@@ -1533,6 +1542,7 @@ fn read_selection(
     package: Option<Arc<ProjectPackageCompilation>>,
     snapshots: Option<&Vec<Arc<ProjectTrustedSourceSnapshot>>>,
     overlays: &IndexMap<PyStr, String>,
+    settings: &[ConstantSetting],
     frames: u32,
     mut changes: Option<&mut EditorChanges>,
     signed: Option<&mut Option<SignedInputs>>,
@@ -1574,6 +1584,15 @@ fn read_selection(
         if stop {
             break;
         }
+    }
+    if let Err(error) = set_constants(
+        ast,
+        &mut read,
+        settings,
+        explicit_modules,
+        package.as_deref(),
+    ) {
+        return selection_error(selection, vec![error]);
     }
     if explicit_modules
         && let Some(slot) = signed
@@ -1627,6 +1646,7 @@ fn finish_project(
         HashMap::new();
     let mut templates: IndexMap<PyStr, IndexMap<String, Arc<DefTemplate>>> = IndexMap::new();
     let mut unadmitted_paths: BTreeSet<PyStr> = BTreeSet::new();
+    let mut constant_modules = ConstantModules::new(ast, &read);
     for position in _inline_order(&read, def_imports.as_ref()) {
         let _Read::Input(item) = &mut read[position] else {
             unreachable!("AssertionError: an inlined input was read")
@@ -1637,6 +1657,7 @@ fn finish_project(
         };
         let (imported, failed, blocked) =
             _imported_templates(ast, item, def_imports.as_ref(), &templates, &read);
+        let constants = imported_constants(ast, item, def_imports.as_ref(), &mut constant_modules);
         let path = item.entry.identity.path.clone();
         let relationships = def_imports
             .as_ref()
@@ -1653,6 +1674,7 @@ fn finish_project(
             &imported,
             &failed,
             blocked,
+            &constants,
             Some(&mut own),
             &relationships,
             Some(&mut captured),
@@ -2133,12 +2155,14 @@ pub fn _module_facts(
     (bindings, exports, graph, diagnostics)
 }
 
-/// py: `_project/check.py:1103`: the import and export items that only inlining and relationship
-/// binding read: a def's and a relationship's.
+/// py: `_project/check.py:1103`: the import and export items that only inlining, relationship
+/// binding and constant reads need: a def's, a relationship's and a constant's.
 fn _callable_kind(kind: ModuleDeclarationKind) -> bool {
     matches!(
         kind,
-        ModuleDeclarationKind::Def | ModuleDeclarationKind::Relationship
+        ModuleDeclarationKind::Def
+            | ModuleDeclarationKind::Relationship
+            | ModuleDeclarationKind::Constant
     )
 }
 
@@ -2147,16 +2171,21 @@ fn _callable_kind(kind: ModuleDeclarationKind) -> bool {
 pub struct _DefImports {
     pub bound: IndexMap<PyStr, IndexMap<String, (PyStr, String)>>,
     pub relationships: IndexMap<PyStr, Vec<(String, PyStr, String)>>,
+    /// The constants each module imports: the local name, the import item, and the module and
+    /// name of the declaration.
+    pub constants: IndexMap<PyStr, Vec<(String, Id<ImportItem>, PyStr, String)>>,
+    /// The types and relations each module imports, by namespace and local name.
+    pub declared: IndexMap<PyStr, IndexMap<(ProjectSymbolNamespace, String), Declaration>>,
     pub blocked: BTreeSet<PyStr>,
     pub facts: Arc<ProjectModuleDiagnosticSet>,
     pub diagnostics: Vec<Arc<Diagnostic>>,
     pub stop: bool,
 }
 
-/// py: `_project/check.py:1131`: bind the def and relationship imports of an explicit-module
-/// project whose every module parsed and passed syntax admission, each def and relationship a
-/// declaration of its module (the callable view). A project without a def or relationship import
-/// or export item has none.
+/// py: `_project/check.py:1131`: bind the def, relationship and constant imports of an
+/// explicit-module project whose every module parsed and passed syntax admission, each a
+/// declaration of its module (the callable view). A project without an import or export item of
+/// one, and without a constant, has none.
 pub fn _def_imports(
     ast: &mut Ast,
     selected_input_index: &Arc<ProjectSelectedInputIndex>,
@@ -2174,7 +2203,9 @@ pub fn _def_imports(
         || inputs
             .iter()
             .any(|item| !item.gate.is_empty() || !item.existence_diagnostics.is_empty())
-        || !inputs.iter().any(|item| _callable_items(ast, item.script))
+        || !inputs.iter().any(|item| {
+            _callable_items(ast, item.script) || !ast.get(item.script).constants.is_empty()
+        })
     {
         return None;
     }
@@ -2229,6 +2260,9 @@ pub fn _def_imports(
             .any(|issue| _callable_kind(ast.get(issue.request.source_item).declaration_kind));
     let mut bound: IndexMap<PyStr, IndexMap<String, (PyStr, String)>> = IndexMap::new();
     let mut relationships: IndexMap<PyStr, Vec<(String, PyStr, String)>> = IndexMap::new();
+    let mut constants: IndexMap<PyStr, Vec<(String, Id<ImportItem>, PyStr, String)>> =
+        IndexMap::new();
+    let mut declared: IndexMap<PyStr, IndexMap<_, Declaration>> = IndexMap::new();
     let mut blocked: BTreeSet<PyStr> = BTreeSet::new();
     let mut found: Vec<Arc<Diagnostic>> = Vec::new();
     for environment in &bindings.environments {
@@ -2237,11 +2271,19 @@ pub fn _def_imports(
             let request = &binding.request;
             let item = ast.get(request.source_item);
             let kind = item.declaration_kind;
-            if !_callable_kind(kind) {
-                continue;
-            }
             let local = &binding.identity.local_binding_name;
             let target = &binding.target_identity;
+            if !_callable_kind(kind) {
+                declared.entry(path.clone()).or_default().insert(
+                    (target.namespace, local.clone()),
+                    (
+                        target.module_path.clone(),
+                        target.namespace,
+                        target.declared_name.clone(),
+                    ),
+                );
+                continue;
+            }
             if let Some(cycle) = cycle_of.get(path)
                 && Some(cycle) == cycle_of.get(&PyStr::from(&request.target_module_path))
             {
@@ -2249,6 +2291,14 @@ pub fn _def_imports(
                 if kind == ModuleDeclarationKind::Def {
                     blocked.insert(path.clone());
                 }
+            } else if kind == ModuleDeclarationKind::Constant {
+                // A name it cannot have is refused with the module's own constants.
+                constants.entry(path.clone()).or_default().push((
+                    local.clone(),
+                    request.source_item,
+                    target.module_path.clone(),
+                    target.declared_name.clone(),
+                ));
             } else if reserved_import_name(local) {
                 found.push(_span_diagnostic(
                     "PIE-S2398",
@@ -2278,6 +2328,8 @@ pub fn _def_imports(
     Some(_DefImports {
         bound,
         relationships,
+        constants,
+        declared,
         blocked,
         facts,
         diagnostics: found,
@@ -2294,6 +2346,7 @@ pub fn _parsed_input(path: PyStr, script: Id<Script>, callable_view: bool) -> Pr
         scalar_callables: Vec::new(),
         exported_defs: Vec::new(),
         exported_relationships: Vec::new(),
+        constants: Vec::new(),
         imported_relationships: Vec::new(),
         imported_nodes: BTreeSet::new(),
         existence_generators: Vec::new(),
@@ -2303,7 +2356,8 @@ pub fn _parsed_input(path: PyStr, script: Id<Script>, callable_view: bool) -> Pr
     }
 }
 
-/// py: `_project/check.py:1246`: whether `script` imports or exports a def or a relationship.
+/// py: `_project/check.py:1246`: whether `script` imports or exports a def, a relationship
+/// or a constant.
 pub fn _callable_items(ast: &Ast, script: Id<Script>) -> bool {
     ast.get(script)
         .module_statements
@@ -2426,30 +2480,40 @@ pub fn _imported_templates(
     (imported, failed, blocked)
 }
 
-/// py: `_project/check.py:1335`: `script` without its def and relationship import and export
-/// items, which no later reader sees.
+/// py: `_project/check.py:1335`: `script` without its def, relationship and constant import
+/// and export items, which no later reader sees.
 pub fn _without_callable_items(ast: &mut Ast, script: Id<Script>) -> Id<Script> {
     if !_callable_items(ast, script) {
         return script;
     }
     let mut node = ast.get(script).clone();
-    for statement in &mut node.module_statements {
+    retain_items(ast, &mut node, |kind| !_callable_kind(kind));
+    ast.push(node)
+}
+
+/// Keep the import and export items of the kinds `keep` admits; each statement stays, so a module
+/// still depends on every module it names.
+pub(super) fn retain_items(
+    ast: &mut Ast,
+    script: &mut Script,
+    keep: impl Fn(ModuleDeclarationKind) -> bool,
+) {
+    for statement in &mut script.module_statements {
         *statement = match *statement {
             ModuleStatement::ImportStatement(id) => {
                 let mut kept = ast.get(id).clone();
                 kept.items
-                    .retain(|item| !_callable_kind(ast.get(*item).declaration_kind));
+                    .retain(|item| keep(ast.get(*item).declaration_kind));
                 ModuleStatement::ImportStatement(ast.push(kept))
             }
             ModuleStatement::ExportStatement(id) => {
                 let mut kept = ast.get(id).clone();
                 kept.items
-                    .retain(|item| !_callable_kind(ast.get(*item).declaration_kind));
+                    .retain(|item| keep(ast.get(*item).declaration_kind));
                 ModuleStatement::ExportStatement(ast.push(kept))
             }
         };
     }
-    ast.push(node)
 }
 
 /// py: `_project/check.py:1357`: the names of the declarations of `kind` that `script` exports.
@@ -2725,6 +2789,7 @@ pub fn _parse_selected_input(
                 &IndexMap::new(),
                 &IndexMap::new(),
                 false,
+                &ImportedConstants::default(),
                 None,
                 &[],
                 capture_diagnostics_out,
@@ -2855,7 +2920,7 @@ fn read_input(
     )
 }
 
-fn admit_input(
+pub(super) fn admit_input(
     ast: &mut Ast,
     selected_input: &Arc<ProjectSelectedInputEntry>,
     trusted_source: ProjectSource,
@@ -2913,6 +2978,7 @@ pub fn _finish_selected_input(
     imported: &IndexMap<String, Arc<DefTemplate>>,
     failed: &IndexMap<String, Id<FunctionDef>>,
     blocked: bool,
+    constants: &ImportedConstants,
     templates_out: Option<&mut IndexMap<String, Arc<DefTemplate>>>,
     imported_relationships: &[(String, PyStr, String)],
     capture_diagnostics_out: Option<&mut Vec<Arc<Diagnostic>>>,
@@ -2929,7 +2995,27 @@ pub fn _finish_selected_input(
     let mut parameter_positions: Vec<Arc<Diagnostic>> = Vec::new();
     let mut imported_spans: BTreeSet<Span> = BTreeSet::new();
     let mut inlined: Vec<Arc<Diagnostic>> = Vec::new();
-    let admitted = any_trace.is_some() && gate.is_empty() && existence_diagnostics.is_empty();
+    let mut admitted = any_trace.is_some() && gate.is_empty() && existence_diagnostics.is_empty();
+    // Each constant read is its literal from here on, as if written there.
+    let declaring = with_imported_constants(ast, script, constants);
+    // While one has no value, only the constants' own errors and earlier ones are reported.
+    let mut unread = constants.blocked || !ast.get(declaring).constants.is_empty();
+    if admitted && unread {
+        inlined = module_constant_diagnostics(ast, declaring, constants);
+        unread = constants.blocked || !inlined.is_empty();
+        admitted = !unread;
+        if !unread {
+            let trace = any_trace.as_mut().expect("an admitted input has a trace");
+            let before_constants = script;
+            script = substitute_constants(
+                ast,
+                declaring,
+                Some(&mut |ast: &Ast, before, after| trace.record(ast, before, after)),
+            );
+            existence_generators =
+                rebind_existence_generators(ast, before_constants, script, &existence_generators);
+        }
+    }
     if !failed.is_empty() && admitted {
         // A call of a failed def adds no error, and nor does a def that calls one; each other
         // error of this module's defs is reported.
@@ -2969,7 +3055,7 @@ pub fn _finish_selected_input(
         existence_values = collect_any_values(ast, script, trace);
     }
     let mut recursion = false;
-    if explicit_modules && inlined.is_empty() {
+    if explicit_modules && inlined.is_empty() && !unread {
         match capture_diagnostics(ast, script, frames.saturating_sub(1)) {
             Ok(found) => captures = found,
             Err(DepthExceeded) => recursion = true,
@@ -2989,7 +3075,7 @@ pub fn _finish_selected_input(
             .cloned()
             .collect();
         found.sort_by(|left, right| source_order(left).cmp(&source_order(right)));
-        if explicit_modules {
+        if explicit_modules && !unread {
             found.extend(query_parameter_diagnostics(
                 ast,
                 script,
@@ -3044,6 +3130,13 @@ pub fn _finish_selected_input(
         scalar_callables,
         exported_defs: _exported(ast, read.ast, ModuleDeclarationKind::Def),
         exported_relationships: _exported(ast, read.ast, ModuleDeclarationKind::Relationship),
+        constants: {
+            let exported = _exported(ast, read.ast, ModuleDeclarationKind::Constant);
+            let declared = ast.get(read.ast).constants.iter();
+            declared
+                .map(|item| (*item, exported.contains(&ast.get(*item).name)))
+                .collect()
+        },
         imported_relationships: imported_relationships.to_vec(),
         imported_nodes: imported_spans,
         .._parsed_input(path.clone(), script, false)
@@ -3362,21 +3455,30 @@ pub fn _root_error(
 pub fn _selection_resource_error(
     selection_result: &ProjectDiscoveryResult,
 ) -> Arc<ProjectParseCheckResult> {
+    let error = ProjectDiscoveryError {
+        kind: ProjectDiscoveryErrorKind::ProjectResource,
+        message: "Project selected-input index is unavailable.".to_owned(),
+        path: None,
+    };
+    selection_error(selection_result, vec![Arc::new(error)])
+}
+
+/// The selection alone with `errors`, and no source kept.
+fn selection_error(
+    selection: &ProjectDiscoveryResult,
+    errors: Vec<Arc<ProjectDiscoveryError>>,
+) -> Arc<ProjectParseCheckResult> {
     Arc::new(ProjectParseCheckResult {
-        root: selection_result.root.clone(),
-        config_path: selection_result.config_path.clone(),
-        inputs: selection_result.inputs.clone(),
-        errors: vec![Arc::new(ProjectDiscoveryError {
-            kind: ProjectDiscoveryErrorKind::ProjectResource,
-            message: "Project selected-input index is unavailable.".to_owned(),
-            path: None,
-        })],
+        root: selection.root.clone(),
+        config_path: selection.config_path.clone(),
+        inputs: selection.inputs.clone(),
+        errors,
         diagnostics: Vec::new(),
         parsed_inputs: Vec::new(),
-        compilation_mode: selection_result.compilation_mode,
-        modules: selection_result.modules.clone(),
-        pinned_root: selection_result.pinned_root.clone(),
-        selected_input_index: selection_result.selected_input_index.clone(),
+        compilation_mode: selection.compilation_mode,
+        modules: selection.modules.clone(),
+        pinned_root: selection.pinned_root.clone(),
+        selected_input_index: selection.selected_input_index.clone(),
         trusted_source_snapshots: Vec::new(),
         module_diagnostic_facts: None,
         package_compilation: None,

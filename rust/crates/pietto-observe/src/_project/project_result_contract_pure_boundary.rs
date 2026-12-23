@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use pyvalue::codec::{Errors, decode_utf8};
+use pyvalue::datetime::{Date, Datetime, Timespec};
 use pyvalue::json::{DumpsOptions, Key, Value, dumps, dumps_canonical};
 use pyvalue::json_read::{HookCost, Hooks, loads};
 use pyvalue::{PyError, PyErrorKind, PyInt, PyStr, float};
@@ -438,7 +439,8 @@ fn int_text(text: &PyStr) -> bool {
 
 fn literal(value: &Value) -> Checked {
     let (kind, item) = (at(value, "kind")?, at(value, "value")?);
-    require(in_set(kind, &["Int", "Float", "Bool", "Text", "Null"])?, "TAG")?;
+    let kinds = &["Int", "Float", "Bool", "Text", "Null", "Date", "Timestamp"];
+    require(in_set(kind, kinds)?, "TAG")?;
     if is_str(kind, "Int") {
         require(matches!(item, Value::Str(s) if int_text(s)), "NUMBER")
     } else if is_str(kind, "Float") {
@@ -449,6 +451,16 @@ fn literal(value: &Value) -> Checked {
         require(matches!(item, Value::Bool(_)), "NUMBER")
     } else if is_str(kind, "Null") {
         need(is_none(item))
+    } else if is_str(kind, "Date") || is_str(kind, "Timestamp") {
+        // A constant's read, in its one spelling.
+        let Value::Str(written) = item else { return fail("NUMBER") };
+        let spelled = if is_str(kind, "Date") {
+            Date::fromisoformat(written).map(|date| date.isoformat())
+        } else {
+            Datetime::fromisoformat(written)
+                .map(|moment| Datetime { utcoffset: None, ..moment }.isoformat('T', Timespec::Auto))
+        };
+        require(spelled.is_ok_and(|spelled| written.as_str() == Some(spelled.as_str())), "NUMBER")
     } else {
         text(item, true).map(drop)
     }

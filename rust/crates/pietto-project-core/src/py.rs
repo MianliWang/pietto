@@ -62,6 +62,7 @@ pub enum DefinitionOrValuesRelationDefEtcab6652 {
     UnnestRelationDef(pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::UnnestRelationDef>),
     /// Only a callable view (`check._callable_view`) lists a relationship among definitions.
     RelationshipTemplate(pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::RelationshipTemplate>),
+    ConstantDef(pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::ConstantDef>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]

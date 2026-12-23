@@ -126,7 +126,7 @@ fn connector(
         .first()
         .and_then(|first| match ast.node(first.raw()) {
             Node::LiteralExpr(literal) => match &literal.value {
-                LiteralValue::Str(text) => Some(text.clone()),
+                LiteralValue::Str(text) => Some(text.to_string()),
                 _ => None,
             },
             _ => None,

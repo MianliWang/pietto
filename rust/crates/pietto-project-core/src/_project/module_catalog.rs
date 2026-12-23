@@ -64,6 +64,7 @@ pub const _DEFINITION_TYPES: &[NodeKind] = &[
     NodeKind::DeriveDef,
     NodeKind::FunctionDef,
     NodeKind::RelationshipTemplate,
+    NodeKind::ConstantDef,
 ];
 
 /// py: `_project/module_catalog.py:82`
@@ -92,6 +93,7 @@ pub fn occ_def_raw(definition: &OccDef) -> NodeId {
         OccDef::TableFunctionRelationDef(id) => id.raw(),
         OccDef::UnnestRelationDef(id) => id.raw(),
         OccDef::RelationshipTemplate(id) => id.raw(),
+        OccDef::ConstantDef(id) => id.raw(),
     }
 }
 
@@ -105,6 +107,7 @@ pub fn occ_def_of(ast: &Ast, raw: NodeId) -> Option<OccDef> {
         NodeKind::TableFunctionRelationDef => OccDef::TableFunctionRelationDef(ast.cast(raw)?),
         NodeKind::UnnestRelationDef => OccDef::UnnestRelationDef(ast.cast(raw)?),
         NodeKind::RelationshipTemplate => OccDef::RelationshipTemplate(ast.cast(raw)?),
+        NodeKind::ConstantDef => OccDef::ConstantDef(ast.cast(raw)?),
         _ => return None,
     })
 }
@@ -119,7 +122,7 @@ fn view_occ_def(view: View) -> OccDef {
 }
 
 /// `parsed.script.definitions`; a callable view (`check._callable_view`) also lists the
-/// script's relationship templates, every item in (line, column) order.
+/// script's relationship templates and constants, every item in (line, column) order.
 pub fn script_definitions(ast: &Ast, parsed: &ProjectParsedInput) -> Vec<OccDef> {
     let script = ast.get(parsed.script);
     let mut items: Vec<OccDef> = script
@@ -127,13 +130,16 @@ pub fn script_definitions(ast: &Ast, parsed: &ProjectParsedInput) -> Vec<OccDef>
         .iter()
         .map(|d| OccDef::Definition(*d))
         .collect();
-    if parsed.callable_view && !script.relationship_templates.is_empty() {
+    if parsed.callable_view
+        && !(script.relationship_templates.is_empty() && script.constants.is_empty())
+    {
         items.extend(
             script
                 .relationship_templates
                 .iter()
                 .map(|t| OccDef::RelationshipTemplate(*t)),
         );
+        items.extend(script.constants.iter().map(|c| OccDef::ConstantDef(*c)));
         items.sort_by_key(|item| {
             let span = ast
                 .node(occ_def_raw(item))
@@ -401,6 +407,7 @@ pub fn occ_def_name<'a>(ast: &'a Ast, definition: &OccDef) -> Option<&'a str> {
         Node::TableFunctionRelationDef(n) => &n.name,
         Node::UnnestRelationDef(n) => &n.name,
         Node::RelationshipTemplate(n) => &n.name,
+        Node::ConstantDef(n) => &n.name,
         _ => return None,
     })
 }

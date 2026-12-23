@@ -57,7 +57,7 @@ fn test_the_schema_2_decision_and_the_parsed_project_come_from_one_read() {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o000)).unwrap();
         }
-        let result = build_project_relation_columns(&root);
+        let result = build_project_relation_columns(&root, &[]);
         assert_eq!(result.exit_code, 2);
         assert_eq!(
             String::from_utf8(serialize_project_relation_columns(&result)).unwrap(),

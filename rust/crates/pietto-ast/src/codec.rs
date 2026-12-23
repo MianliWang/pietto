@@ -504,7 +504,7 @@ impl Field for LiteralValue {
             Value::Bool(flag) => Self::Bool(*flag),
             Value::Int(number) => Self::Int(number.clone()),
             Value::Float(number) => Self::Float(*number),
-            Value::Str(_) => Self::Str(as_text(value)?.to_owned()),
+            Value::Str(_) => Self::Str(as_text(value)?.into()),
             Value::Object(pairs) => match pairs.as_slice() {
                 [(Key::Str(tag), iso)] if tag.as_str() == Some("date") => Self::Date(
                     Date::from_isoformat(as_text(iso)?)

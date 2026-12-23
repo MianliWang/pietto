@@ -2462,7 +2462,7 @@ pub fn resolved_arguments(
             Some(ScalarValue::Bool(flag)) => L::Bool(*flag),
             Some(ScalarValue::Int(number)) => L::Int(pyvalue::PyInt::from(*number)),
             Some(ScalarValue::Float(number)) => L::Float(*number),
-            Some(ScalarValue::Str(text)) => L::Str(text.clone()),
+            Some(ScalarValue::Str(text)) => L::Str(text.as_str().into()),
         };
         result.push((role.clone(), WindowStatic::Literal(value)));
     }
@@ -2699,7 +2699,7 @@ pub fn static_text(value: &pietto_ast::ast_nodes::LiteralValue) -> String {
         L::Int(number) => number.decimal_unlimited(),
         L::Float(number) => pyvalue::float::repr(*number),
         L::Decimal(number) => pyvalue::float::repr(number.to_f64()),
-        L::Str(text) => text.clone(),
+        L::Str(text) => text.to_string(),
         L::Date(_) | L::DateTime(_) => unreachable!("a record scalar is never a date"),
     }
 }

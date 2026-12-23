@@ -5,7 +5,8 @@ tokens {
     DEDENT,
     CONSTANT_NAME,
     CHANGE, CREATE, ALTER, ADD, COLUMN, RENAME, TO, DROP, INSERT, INTO,
-    UPDATE, SET, DELETE, RECURSIVE, ANCHOR, STEP
+    UPDATE, SET, DELETE, RECURSIVE, ANCHOR, STEP,
+    CONSTANT
 }
 
 // A run of blank lines belongs to exactly one NEWLINE loop, so no decision
@@ -27,7 +28,7 @@ definition
     | checkRuleDefinition
     ;
 
-// A single-file top-level constant, `cutoff: Date = "2024-01-31"`; semantic
+// A top-level constant, `cutoff: Date = "2024-01-31"`; semantic
 // analysis checks that the value is one literal of the declared type.  The
 // parser API gives its name the type CONSTANT_NAME only on a line that starts
 // with `name:` and holds an `=`, so no other line's parse or recovery sees it.
@@ -103,6 +104,8 @@ exportItem
     : moduleDeclarationKind identifier NEWLINE?
     ;
 
+// `constant` is a word of these items only: the parser API gives it the type
+// CONSTANT where an item's kind stands, so it stays a name everywhere else.
 moduleDeclarationKind
     : TYPE
     | ENUM
@@ -112,6 +115,7 @@ moduleDeclarationKind
     | QUERY
     | DEF
     | RELATIONSHIP
+    | CONSTANT
     ;
 
 // Pietto blocks use ':' plus NEWLINE/INDENT/DEDENT, never brace delimiters.

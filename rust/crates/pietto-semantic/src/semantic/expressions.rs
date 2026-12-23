@@ -7076,7 +7076,7 @@ pub fn _static_literal(
     }
     if let Expr::LiteralExpr(id) = expression {
         match &ast.get(id).value {
-            LiteralValue::Str(text) => return Some(StaticLiteral::Str(text.clone())),
+            LiteralValue::Str(text) => return Some(StaticLiteral::Str(text.to_string())),
             LiteralValue::Int(value) => return Some(StaticLiteral::Int(int_value(value).0)),
             _ => {}
         }

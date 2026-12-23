@@ -221,7 +221,9 @@ pub fn fixed_literal(ast: &Ast, expression: Expr) -> (bool, ProjectValuesLiteral
             LiteralValue::Decimal(value) => {
                 return (true, ProjectValuesLiteral::Float(value.to_f64()));
             }
-            LiteralValue::Str(value) => return (true, ProjectValuesLiteral::Str(value.clone())),
+            LiteralValue::Str(value) => {
+                return (true, ProjectValuesLiteral::Str(value.to_string()));
+            }
             // A date value is only a single-file constant read, never a
             // project cell (`isinstance(value, date)` holds for a datetime too).
             LiteralValue::Date(_) | LiteralValue::DateTime(_) => {}

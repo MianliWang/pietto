@@ -909,8 +909,9 @@ impl<'a, E: ExecArtifactPort> _Export<'a, E> {
                 L::Int(i) => ("Int", ScalarValue::Int(pyint(i)?)),
                 L::Float(f) => ("Float", ScalarValue::Float(*f)),
                 L::Decimal(d) => ("Float", ScalarValue::Float(d.to_f64())),
-                L::Str(t) => ("Text", ScalarValue::Str(t.clone())),
-                _ => return fail("COMPILED_EXPORT_LITERAL"),
+                L::Str(t) => ("Text", ScalarValue::Str(t.to_string())),
+                L::Date(d) => ("Date", ScalarValue::Str(d.isoformat())),
+                L::DateTime(t) => ("Timestamp", ScalarValue::Str(t.isoformat())),
             };
             let scalar = Value::Scalar(Scalar {
                 tag: tag.to_owned(),

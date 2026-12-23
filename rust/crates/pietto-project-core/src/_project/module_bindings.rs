@@ -1155,8 +1155,8 @@ pub fn _validate_builder_inputs(
 }
 
 /// py: `_project/module_bindings.py:1150`: whether a local definition named as `request`
-/// binds collides with it: a module's own def or relationship meets only a def or
-/// relationship import.
+/// binds collides with it: a module's own def, relationship or constant meets only an
+/// import of one of these kinds.
 pub fn _collides(
     ast: &Ast,
     request: &ProjectModuleImportRequest,
@@ -1165,10 +1165,10 @@ pub fn _collides(
     use pietto_ast::ast_nodes::NodeKind;
     !matches!(
         ast.kind(definition),
-        NodeKind::FunctionDef | NodeKind::RelationshipTemplate
+        NodeKind::FunctionDef | NodeKind::RelationshipTemplate | NodeKind::ConstantDef
     ) || matches!(
         request.identity.declaration_kind,
-        ProjectSymbolKind::Def | ProjectSymbolKind::Relationship
+        ProjectSymbolKind::Def | ProjectSymbolKind::Relationship | ProjectSymbolKind::Constant
     )
 }
 

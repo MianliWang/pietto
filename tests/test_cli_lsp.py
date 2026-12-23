@@ -699,6 +699,54 @@ def test_check_blocks_are_document_symbols(tmp_path: Path, project: bool) -> Non
     }
 
 
+def test_project_constants_are_outlined_and_read_across_modules(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "pietto.toml").write_text(
+        'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n', encoding="utf-8"
+    )
+    (tmp_path / "limits.pietto").write_text(
+        "export constant least\nleast: Int = 1\n", encoding="utf-8"
+    )
+    text = (
+        'from "limits.pietto" import constant least as low\n'
+        "shape Order:\n    id: Int\n    note: Text\n\n"
+        'source orders: Order = postgres.table("orders")\n\n'
+        "most: Int = 9\n\n"
+        "query q:\n    from orders\n    where id > low and id < most\n"
+        "    select:\n        id\n"
+    )
+    path = tmp_path / "main.pietto"
+    path.write_text(text, encoding="utf-8")
+    uri = path.as_uri()
+    client = ProcessClient()
+    client.send(
+        init(tmp_path, hierarchical_symbols=True),
+        notify("initialized"),
+        opened(uri, text),
+    )
+    while not publishes(client.received, uri):
+        assert client.receive() is not None
+    client.send(
+        notify("textDocument/documentSymbol", textDocument={"uri": uri}) | {"id": 1},
+        changed(uri, text.replace("id < most", "note == low"), 2),
+    )
+    while publishes(client.received, uri)[-1]["version"] != 2:
+        assert client.receive() is not None
+    assert client.finish() == 0
+    first, *_, last = publishes(client.received, uri)
+    assert first["diagnostics"] == []
+    symbols = response(client.received, 1)["result"]
+    assert [(item["name"], item["kind"], item["detail"]) for item in symbols] == [
+        ("Order", 5, "shape Order"),
+        ("orders", 13, "source orders"),
+        ("most", 14, "constant most"),
+        ("q", 5, "query q"),
+    ]
+    # The read is an Int, as the constant of the other module is.
+    assert [item["code"] for item in last["diagnostics"]] == ["PIE-S2105"]
+
+
 def _published(tmp_path: Path, text: str, schema: int | None) -> list[dict[str, Any]]:
     """The diagnostics the server publishes last for `text`, opened as a file or as the one
     module of a project of that schema version."""

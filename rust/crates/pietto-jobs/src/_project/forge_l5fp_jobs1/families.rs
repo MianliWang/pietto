@@ -277,7 +277,7 @@ pub(super) fn value(literal: &LiteralValue) -> PyValue {
         LiteralValue::Bool(b) => PyValue::Bool(*b),
         LiteralValue::Float(f) => PyValue::Float(*f),
         LiteralValue::Decimal(d) => PyValue::Float(d.to_f64()),
-        LiteralValue::Str(s) => PyValue::Str(PyStr::from(s.as_str())),
+        LiteralValue::Str(s) => PyValue::Str(PyStr::from(&**s)),
         other => panic!("not a slot value: {other:?}"),
     }
 }

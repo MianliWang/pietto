@@ -125,7 +125,7 @@ fn from_clause(ast: &Ast, body: &Body) -> Option<Id<FromClause>> {
     with_body!(ast, body, |b| ast.cast::<FromClause>(b.from_clause.raw()))
 }
 
-pub(crate) fn definition_name(ast: &Ast, item: Definition) -> &str {
+pub fn definition_name(ast: &Ast, item: Definition) -> &str {
     match item {
         Definition::TypeDef(id) => &ast.get(id).name,
         Definition::EnumDef(id) => &ast.get(id).name,

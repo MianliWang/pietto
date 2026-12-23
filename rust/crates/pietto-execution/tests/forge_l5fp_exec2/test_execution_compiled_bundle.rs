@@ -109,6 +109,7 @@ pub fn emitted(key: &str, main: impl Fn(&str) -> String) -> Option<Arc<dyn Emiss
         &PyStr::from("result"),
         "mysql",
         &PyStr::from("contract.json"),
+        &[],
         policy,
     )
     .unwrap_or_else(|e| panic!("emit_live {key}: {e:?}"));

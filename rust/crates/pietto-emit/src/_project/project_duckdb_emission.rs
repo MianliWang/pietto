@@ -75,6 +75,7 @@ use crate::_project::project_duckdb_sql::{
     Predicate, RELATION, SIGNED64, SubjectPart, Test, Token, arithmetic_holds, ast_rules_hold,
     int_bounds, literal_decimal, literal_holds, node_count, null, render, written,
 };
+use crate::_project::project_sql_emission::{literal_text_excess, source_record};
 use crate::_project::project_sql_emission_aggregation::{is_source_definition, operator_kind};
 use crate::_project::project_sql_emission_ast::SOURCE_PREMISES;
 use crate::_project::project_sql_emission_contract::{
@@ -134,6 +135,8 @@ pub const _VALUES: &[(&str, &str)] = &[
     ("Text", "str"),
     ("Bool", "bool"),
     ("Float", "float"),
+    ("Date", "date"),
+    ("Timestamp", "datetime"),
 ];
 
 /// py: `_project/project_duckdb_emission.py:107`
@@ -1909,7 +1912,7 @@ impl<'a> _Values<'a> {
         {
             return Ok(None);
         }
-        // `_VALUES[tag]` raises KeyError for a Date, Timestamp or Decimal literal.
+        // No literal and no constant is a Decimal.
         let Some((_, python_type)) = _VALUES.iter().find(|(k, _)| *k == tag) else {
             return Err(Raised::new("KeyError", &format!("'{tag}'")));
         };
@@ -2129,7 +2132,7 @@ fn py_value(value: &LiteralValue) -> PyValue {
         LiteralValue::Int(int) => PyValue::Int(int.clone()),
         LiteralValue::Float(float) => PyValue::Float(*float),
         LiteralValue::Decimal(number) => PyValue::Float(number.to_f64()),
-        LiteralValue::Str(text) => PyValue::Str(PyStr::from(text.as_str())),
+        LiteralValue::Str(text) => PyValue::Str(PyStr::from(&**text)),
         LiteralValue::Date(d) => PyValue::Date(date(d)),
         LiteralValue::DateTime(t) => PyValue::Datetime(Datetime {
             date: date(&t.date),
@@ -3027,7 +3030,7 @@ fn connector_key_is(ast: &Ast, connector: Id<CallExpr>, name: &str) -> bool {
     };
     match ast.node(first.raw()) {
         pietto_ast::ast_nodes::Node::LiteralExpr(literal) => {
-            matches!(&literal.value, LiteralValue::Str(text) if text == name)
+            matches!(&literal.value, LiteralValue::Str(text) if **text == *name)
         }
         _ => false,
     }
@@ -3982,18 +3985,16 @@ pub fn _document(ast: &Ast, artifact: &DuckDBArtifact) -> Raises<Vec<u8>> {
         .trusted_source_snapshots
         .iter()
         .map(|snapshot| {
-            let (path, sha256, byte_count) = match snapshot {
-                ProjectSource::ProjectTrustedSourceSnapshot(s) => {
-                    (s.identity().path.clone(), s.sha256.clone(), s.byte_count)
-                }
-                ProjectSource::ProjectOverlaySource(s) => {
-                    (s.identity().path.clone(), s.sha256(), s.byte_count())
-                }
+            if let Some(record) = source_record(snapshot) {
+                return record;
+            }
+            let ProjectSource::ProjectOverlaySource(s) = snapshot else {
+                unreachable!("every other source has a record")
             };
             object([
-                ("module", string(&path)),
-                ("sha256", string(&sha256)),
-                ("byte_count", int(byte_count)),
+                ("module", string(&s.identity().path)),
+                ("sha256", string(s.sha256())),
+                ("byte_count", int(s.byte_count())),
             ])
         })
         .collect();
@@ -4388,13 +4389,6 @@ pub fn emit_duckdb_sql(
         }
         DuckDBContractOrList::DuckDBContract(contract) => contract,
     };
-    let rules = _Rules::new(ast, checked, &contract, policy, rewrites)?;
-    let blockers = rules.blockers();
-    if !blockers.is_empty() {
-        let mut outcome = DuckDBEmission::new("BLOCKED", diagnostics);
-        outcome.blockers = blockers;
-        return Ok(Arc::new(outcome));
-    }
     let blocked = |code: &str, detail: &str| {
         let mut outcome = DuckDBEmission::new("BLOCKED", diagnostics);
         outcome.blockers = vec![Arc::new(Blocker::new(
@@ -4405,6 +4399,19 @@ pub fn emit_duckdb_sql(
         ))];
         Ok(Arc::new(outcome))
     };
+    let limits = ResourceLimits::route(COLUMNS, MAX_PARAMETERS).bound(&contract.premises);
+    if let PlanOrUnavailable::ProjectSQLPlan(plan) = &checked.plan
+        && let Some(detail) = literal_text_excess(ast, plan, &limits)
+    {
+        return blocked("PIE-B1007", detail);
+    }
+    let rules = _Rules::new(ast, checked, &contract, policy, rewrites)?;
+    let blockers = rules.blockers();
+    if !blockers.is_empty() {
+        let mut outcome = DuckDBEmission::new("BLOCKED", diagnostics);
+        outcome.blockers = blockers;
+        return Ok(Arc::new(outcome));
+    }
     let plan = verified_plan(checked)?;
     let select = match &rules.stages {
         Some(stages) => stages.select(&plan),

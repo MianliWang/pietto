@@ -506,9 +506,33 @@ def test_batch_keeps_every_outcome_and_rejects_an_empty_match(tmp_path: Path) ->
     assert document["failure"]["cli_errors"][0]["kind"] == "usage"
 
 
+def test_constants_are_the_set_values_of_the_command(tmp_path: Path) -> None:
+    root, _ = project(tmp_path, "postgres")
+    with (root / "main.pietto").open("a", encoding="utf-8") as main:
+        main.write('\nleast: Int = 1\nnote: Text = "a"\n')
+    given = {"least": "7", "note": " --name=b = 'c'"}
+    options = [f"--set={name}={value}" for name, value in given.items()]
+    values = single("postgres")
+    emission = compile_sql(root, **values, constants=given)
+    code, out, err = run([*space_argv(root, values, batch=False), *options])
+    assert (emission.document, code, err) == (out, 0, "")
+    assert json.loads(out)["request"]["sources"][0]["constants"] == [
+        {"name": name, "value": value} for name, value in given.items()
+    ]
+    assert compile_sql(root, **values, constants={}) == compile_sql(root, **values)
+
+    refused = compile_sql(root, **values, constants={"most": "1"})
+    assert refused.status == "INPUT_REJECTED"
+    (error,) = json.loads(refused.document)["cli_errors"]
+    assert error["message"] == "--set most: no top-level constant most is declared"
+    for name in ("", "least=1"):
+        with pytest.raises(ValueError, match="is not the name of a constant"):
+            compile_sql(root, **values, constants={name: "1"})
+
+
 def test_the_frozen_names_signatures_and_fields_are_exact() -> None:
-    # The freeze inventory of 0.2.3 and the alpha lineage(): a later compatible
-    # addition updates it.
+    # The freeze inventory of 0.2.3, the alpha lineage() and `constants` of the two
+    # calls: a later compatible addition updates it.
     assert compiler.__all__ == (
         "SqlEmission",
         "compile_all_sql",
@@ -521,11 +545,15 @@ def test_the_frozen_names_signatures_and_fields_are_exact() -> None:
     ] == [
         "(project: str | os.PathLike[str], *, module: str, kind: str, name: str,"
         " dialect: str, emission_contract: str, literal_policy: str = 'preserve',"
-        " rewrite_rules: str = 'off') -> pietto.compiler.SqlEmission",
+        " rewrite_rules: str = 'off',"
+        " constants: collections.abc.Mapping[str, str] | None = None)"
+        " -> pietto.compiler.SqlEmission",
         "(project: str | os.PathLike[str], *, dialect: str, emission_contract: str,"
         " module: str | None = None, kind: str | None = None,"
         " name: str | None = None, literal_policy: str = 'preserve',"
-        " rewrite_rules: str = 'off') -> pietto.compiler.SqlEmission",
+        " rewrite_rules: str = 'off',"
+        " constants: collections.abc.Mapping[str, str] | None = None)"
+        " -> pietto.compiler.SqlEmission",
     ]
     assert [field.name for field in dataclasses.fields(SqlEmission)] == [
         "status",
@@ -554,6 +582,9 @@ class _BytesPath:
         (compile_all_sql, {"dialect": None}),
         (compile_all_sql, {"name": 7}),
         (compile_all_sql, {"module": Path("main.pietto")}),
+        (compile_sql, {"constants": ["least=1"]}),
+        (compile_sql, {"constants": {"least": 1}}),
+        (compile_all_sql, {"constants": {b"least": "1"}}),
     ),
 )
 def test_wrong_python_types_raise_before_the_project_is_read(

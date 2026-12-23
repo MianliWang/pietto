@@ -1418,7 +1418,9 @@ impl<'a> Emission<'a> {
         };
         let physical = match civil {
             Some(tag) => parameters::parameter_physical(self.family(), tag),
-            None => parameters::physical(self.family(), &fact.value_type.resolved_type.name),
+            None => {
+                parameters::literal_physical(self.family(), &fact.value_type.resolved_type.name)
+            }
         }
         .ok_or(SchemaError::Python("KeyError"))?;
         need(

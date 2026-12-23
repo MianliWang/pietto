@@ -206,6 +206,7 @@ fn outcome(frames: usize, shape_name: &str, policy: &str, n: usize) -> (String, 
         &s("postgres"),
         &s("contract.json"),
         &s(policy),
+        &[],
         &supported,
     );
     let _ = std::fs::remove_dir_all(&root);

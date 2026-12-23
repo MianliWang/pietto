@@ -3359,3 +3359,35 @@ files already emit.
   day and returned wrong rows.
 - `in` and `not in` take a `Date` value over a list and over a relation.
 - D73.08 stands: `check` starts no new test of `Text` compared with these types.
+
+## Top-level constants in projects, 2026-12-21
+
+The owner approved every recommendation of decision sheet v4 on 2026-12-21 in
+Toronto ("approve all your recommendations"). This entry covers its question
+Q36, option A.
+
+- A module of a project with explicit modules declares top-level constants with
+  exactly the meaning that a single file gives them: a literal of a declared
+  type, and each read is that literal. Only SQL bytes change, never a semantic
+  fact. A single file with constants is, unchanged, a project of one module.
+- Modules export and import a constant as they do a `def`. The kind on the item
+  is `constant`, a word of the language only there.
+- `check`, `emit-sql`, `explain`, `capabilities`, `export-dbt` and
+  `export-cube` take `--set NAME=VALUE` for a project, and `compile_sql`,
+  `compile_all_sql` and `compile_query` take `constants`. NAME is a name that
+  exactly one module of the root project declares. A dependency package's
+  constants are part of the bytes that its pin names and cannot be set.
+- A set value is a compile input. The module's source record holds it in one
+  spelling, beside the digest of the text that it changes: the `sources` of an
+  SQL emission document and the modules of a query bundle name it, so another
+  value is another producer, and a load compiles with the value that the bundle
+  names. A record without a set value is what it was.
+- `Date` and `Timestamp` constants reach project SQL as typed literals on every
+  target, and never as a bound value of `bind-safe`.
+- This replaces, for explicit modules, the rule of the language page that
+  constants exist only in single files and the PIE-S2392 that enforced it. This
+  file had no entry about it. A `schema_version = 1` project keeps PIE-S2392.
+- Not taken: constants in single files only, with a repair that rewrites them
+  to header parameters (B), and the state before (C). A constant is chosen at
+  compile time, where the database sees a literal; a header parameter is chosen
+  at each execution. A project has both.

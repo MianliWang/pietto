@@ -103,7 +103,8 @@ fn compiled_root(
 }
 
 /// py: `_project/project_public_execution.py:21`
-/// The shared emission outcome, over the contract's sources the query reads, and whether
+/// The shared emission outcome, with each constant of `settings` given its value, over the
+/// contract's sources the query reads, and whether
 /// `main` emits it too (None unless the statement is a VERIFIED MySQL one), which R2 reads; native
 /// only (PC6), whether the project is a package root, whose queries the routes that export or
 /// save a record refuse (PC2.02), and (Q17) the inputs of a VERIFIED statement of another project.
@@ -117,13 +118,14 @@ pub fn emit_live(
     name: &PyStr,
     dialect: &str,
     contract: &PyStr,
+    settings: &[(PyStr, PyStr)],
     policy: &str,
 ) -> Result<(Outcome, Option<bool>, bool, Option<CompileInputs>), Raised> {
     let policy = (POLICIES.iter().find(|(key, _)| *key == policy))
         .ok_or_else(|| Raised::new("KeyError", &format!("'{policy}'")))?
         .1;
     Ok(emit_project_with_inputs(
-        project, module, kind, name, dialect, contract, policy,
+        project, module, kind, name, dialect, contract, settings, policy,
     ))
 }
 

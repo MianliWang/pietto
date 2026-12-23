@@ -29,10 +29,11 @@ use pietto_plan::_project::project_sql_plan_literals::{
 };
 use pietto_plan::_project::project_sql_plan_windows::ProjectSQLWindowPolicy;
 use pietto_project_base::_project::project_compiled_schema::{
-    Address, BLOCK_READ_OPERATORS, COLLECT_OPERATOR, Description, FIELDS, Record, Records,
+    Address, BLOCK_READ_OPERATORS, COLLECT_OPERATOR, Description, FIELDS, Record, Records, Scalar,
     ScalarValue, SchemaError, Value, declaration_values, row_bindings,
 };
 use pietto_project_core::_project::module_catalog::ProjectDeclarationOccurrence;
+use pietto_project_core::_project::project_completed_semantics::_scalar_value;
 use pietto_project_core::ports::PyValue;
 
 use super::{RELATIONS, at, items, length, need, nth, raise, verify_description};
@@ -110,34 +111,10 @@ fn owner_values(owner: &ProjectDeclarationOccurrence) -> Vec<Value> {
     )
 }
 
-fn scalar_py(value: &ScalarValue) -> PyValue {
-    match value {
-        ScalarValue::Bool(b) => PyValue::Bool(*b),
-        ScalarValue::Int(i) => PyValue::Int((*i).into()),
-        ScalarValue::Float(f) => PyValue::Float(*f),
-        ScalarValue::Str(t) => PyValue::Str(pyvalue::PyStr::from(t.as_str())),
-    }
-}
-
-fn literal_py(value: &pietto_ast::ast_nodes::LiteralValue) -> R<PyValue> {
-    use pietto_ast::ast_nodes::LiteralValue as L;
-    Ok(match value {
-        L::None => PyValue::None,
-        L::Bool(b) => PyValue::Bool(*b),
-        L::Int(i) => PyValue::Int(i.clone()),
-        L::Float(f) => PyValue::Float(*f),
-        L::Decimal(d) => PyValue::Float(d.to_f64()),
-        L::Str(t) => PyValue::Str(pyvalue::PyStr::from(t.as_str())),
-        // shortcut: date literals never reach a compiled literal record (Python compares them
-        // unequal to every scalar); upgrade if a site holds one.
-        _ => return Ok(PyValue::None),
-    })
-}
-
 /// `type(value) is Scalar and same_value(value.value, expected)`.
 fn same_scalar(value: &Value, expected: &PyValue) -> R<bool> {
     match value {
-        Value::Scalar(scalar) => same_value(&scalar_py(&scalar.value), expected)
+        Value::Scalar(scalar) => same_value(&_scalar_value(scalar), expected)
             .map_err(|_| SchemaError::Python("TypeError")),
         _ => Ok(false),
     }
@@ -1390,8 +1367,12 @@ impl<'a> Check<'a> {
                         None => matches!(cell, Value::None),
                         Some(expected) => match cell {
                             Value::Scalar(c) => {
+                                let expected = Scalar {
+                                    tag: c.tag.clone(),
+                                    value: expected,
+                                };
                                 c.tag == column.realization.tag
-                                    && same_value(&scalar_py(&c.value), &scalar_py(&expected))
+                                    && same_value(&_scalar_value(c), &_scalar_value(&expected))
                                         .map_err(|_| SchemaError::Python("TypeError"))?
                             }
                             _ => false,
@@ -2207,7 +2188,7 @@ pub fn verify_export<E: ExecArtifactPort>(
         }
         need(literals.len() == 1, "EXPORT_SITE_LITERAL")?;
         let literal = literals[0];
-        let value = literal_py(&ast.get(p.literal).value)?;
+        let value = PyValue::from(&ast.get(p.literal).value);
         let ok = (literal.address.kind == "null_literal" && matches!(value, PyValue::None))
             || (literal.address.kind == "literal"
                 && scalar_value_same(literal.get("value")?, &value)?);
@@ -2227,7 +2208,7 @@ pub fn verify_export<E: ExecArtifactPort>(
             "EXPORT_SLOT",
         )?;
         let literal = at(&records, record.get("literal")?)?;
-        let value = literal_py(&ast.get(slot.site.position.literal).value)?;
+        let value = PyValue::from(&ast.get(slot.site.position.literal).value);
         need(
             same_scalar(literal.get("value")?, &value)?,
             "EXPORT_LITERAL",

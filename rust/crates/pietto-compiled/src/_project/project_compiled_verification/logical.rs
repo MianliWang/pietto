@@ -98,9 +98,9 @@ fn literal_matches(record: &Record, raw: &LiteralValue) -> R<Option<bool>> {
         ),
         LiteralValue::Float(f) => ("Float", ScalarValue::Float(*f)),
         LiteralValue::Decimal(d) => ("Float", ScalarValue::Float(d.to_f64())),
-        LiteralValue::Str(t) => ("Text", ScalarValue::Str(t.clone())),
-        // assert not isinstance(raw, date): only a single-file constant read
-        _ => return raise("AssertionError"),
+        LiteralValue::Str(t) => ("Text", ScalarValue::Str(t.to_string())),
+        LiteralValue::Date(d) => ("Date", ScalarValue::Str(d.isoformat())),
+        LiteralValue::DateTime(t) => ("Timestamp", ScalarValue::Str(t.isoformat())),
     };
     if record.address.kind != "literal" {
         return Ok(Some(false));

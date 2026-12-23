@@ -313,6 +313,7 @@ fn expected_display_name(token_type: i32) -> Option<&'static str> {
         p::IDENTIFIER => Some("a name"),
         p::NUMBER => Some("a number"),
         p::STRING => Some("a string"),
+        p::CONSTANT => Some("'constant'"),
         _ => None,
     }
 }

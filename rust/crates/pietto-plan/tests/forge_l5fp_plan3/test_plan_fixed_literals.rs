@@ -659,7 +659,7 @@ fn test_payload_shapes_are_closed_primitives() {
     let plan = &product.plan;
     let values = &plan.fixed_envelope.values;
     let changed = forge::with_entry(values, 0, |v| {
-        graft_arc!(v, value = LiteralValue::Str("1".to_owned()))
+        graft_arc!(v, value = LiteralValue::Str("1".into()))
     });
     let bad = graft!(
         plan,

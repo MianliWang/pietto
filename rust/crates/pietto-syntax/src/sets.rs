@@ -138,7 +138,17 @@ pub const OPERAND: TS = PRIMARY.union(TS::of(&[PLUS, MINUS]));
 pub const EXPR: TS = OPERAND.union(TS::of(&[NOT]));
 pub const COMPARE_OPS: TS = TS::of(&[EQ, NE, LT, LE, GT, GE, LIKE]);
 pub const JOIN_KINDS: TS = TS::of(&[INNER, LEFT, CROSS, RIGHT, FULL, SEMI, ANTI]);
-pub const DECL_KINDS: TS = TS::of(&[TYPE, ENUM, SHAPE, SOURCE, TABLE, QUERY, DEF, RELATIONSHIP]);
+pub const DECL_KINDS: TS = TS::of(&[
+    TYPE,
+    ENUM,
+    SHAPE,
+    SOURCE,
+    TABLE,
+    QUERY,
+    DEF,
+    RELATIONSHIP,
+    CONSTANT,
+]);
 pub const LAYOUT: TS = TS::of(&[EOF, NEWLINE, INDENT, DEDENT]);
 /// FIRST(definition | relationshipDefinition | moduleStatement), errors.py _DECLARATION_FIRST.
 pub const DECLARATION: TS = TS::of(&[

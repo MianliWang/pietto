@@ -515,7 +515,8 @@ def test_legacy_single_file_forms_are_unchanged(
         "pietto emit-sql --project PATH --all --dialect {postgres,mysql,duckdb,sqlite}"
         " --emission-contract FILE [--module LOGICAL_MODULE] [--kind {table,query}]"
         " [--name NAME] [--literal-policy {preserve,bind-safe}]"
-        " [--rewrite-rules {off,v1}] [--format {text,json}] [--output DIR]"
+        " [--rewrite-rules {off,v1}] [--set NAME=VALUE] [--format {text,json}]"
+        " [--output DIR]"
     )
     # Compared without whitespace: the wrap may also break inside `emit-sql`.
     squeezed = b"".join(run(["emit-sql", "--help"])[1].split())

@@ -990,8 +990,7 @@ source-ordered local catalog. Imports, aliases, exports, and re-exports retain
 exact declaration kind, owner, target, occurrence, and source order.
 
 Module source uses Python-style lists with an explicit kind on every item.
-For example, a module may import and re-export all eight admitted kinds,
-`def` and `relationship` among them since `0.1.10`:
+For example, a module may import and re-export all nine admitted kinds:
 
 ```pietto PIE-S2708 PIE-S2708
 from "models.pietto" import (
@@ -1003,6 +1002,7 @@ from "models.pietto" import (
     query report as ImportedReport,
     def is_active,
     relationship SameUser,
+    constant page_size,
 )
 export (
     type UserId,
@@ -1013,6 +1013,7 @@ export (
     query ImportedReport,
     def is_active,
     relationship SameUser,
+    constant page_size,
 )
 ```
 
@@ -1040,11 +1041,12 @@ suggestions there are only targets the importing module can write.
 The target module must export the requested declarations, with the kind they
 are exported as; a module may re-export an imported declaration, and such
 re-exports chain through any number of modules. Kinds are `type`, `enum`,
-`shape`, `source`, `table`, `query`, `def` and `relationship` in an
+`shape`, `source`, `table`, `query`, `def`, `relationship` and `constant` in an
 EXPLICIT_MODULES project, and across packages in a package-root project;
 `constraint` and `derive` declarations are not importable or exportable.
 Through `0.2.4` a package module refused each `def` or `relationship` item
-(PIE-S2707).
+(PIE-S2707). [Constants in projects](language.md#constants-in-projects) gives
+the rules of a constant.
 A relationship call uses the exact declared shapes and actual row occurrences,
 including identities reached through imported shape/source aliases. A table or
 query row binds by its output columns, as in a single file, also one imported
@@ -1055,7 +1057,7 @@ the same condition written out is. It does not
 create a public link object, infer a FROM input or grant a foreign-key promise.
 
 Put the declarations that several modules share, their shapes, sources,
-`def`s and relationships among them, in a module that those modules import,
+`def`s, relationships and constants among them, in a module that those modules import,
 and import each under the kind it is exported as. Never put them in a hub
 module that imports those modules: a module cannot import from a module that
 imports it (PIE-S2703), and a copy declared in each module is a declaration
@@ -1329,7 +1331,8 @@ if emission.status == "VERIFIED":
 ```
 
 `emission.document` is byte for byte what `emit-sql --project ... --format json`
-prints for the same arguments, and `emission.status` is its `status`.
+prints for the same arguments, `constants={"cutoff": "2024-02-29"}` is
+`--set cutoff=2024-02-29`, and `emission.status` is its `status`.
 `compile_all_sql(...)` is `--all`, with optional `module`, `kind` and `name`
 selectors. Only a wrong Python argument type raises `TypeError`; rejected
 values, absent selectors, BLOCKED and the batch limit are returned documents.

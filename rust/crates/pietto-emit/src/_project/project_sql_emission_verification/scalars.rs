@@ -102,7 +102,7 @@ pub fn _verify_value(
     let Some(tag) = tag else {
         return Ok(false);
     };
-    let physical = parameters::physical(&request.family, &tag);
+    let physical = parameters::literal_physical(&request.family, &tag);
     let cast = match civil {
         Some(civil) if tag == "Text" => parameters::parameter_physical(&request.family, civil),
         Some(_) => None,
@@ -154,8 +154,9 @@ pub fn _verify_value(
         L::SQLLiteral(leaf) => {
             // A literal stays a literal under PRESERVE, and under BIND_SAFE only in a
             // specialized position or a retained call argument the extraction rule never
-            // admits as a slot; that eligibility is re-derived from the original role and
-            // ancestry, never from the builder's disposition alone.
+            // admits as a slot, or as a Date or Timestamp constant, whose type no slot has;
+            // that eligibility is re-derived from the original role, ancestry and value,
+            // never from the builder's disposition alone.
             let E::ProjectSQLLiteral(literal) = &original else {
                 return Ok(false);
             };
@@ -174,6 +175,9 @@ pub fn _verify_value(
                                     &request.layout,
                                     Node::LiteralExpr(site.position.literal),
                                 )?))
+                        || (reason == Some("not_an_admitted_builtin")
+                            && policy == "bind_safe_literals"
+                            && matches!(&authored, PyValue::Date(_) | PyValue::Datetime(_)))
                         || (reason == Some("call_argument_subtree")
                             && policy == "bind_safe_literals"
                             && ["select", "let", "where", "on", "satisfying", "qualify"]

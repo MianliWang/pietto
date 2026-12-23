@@ -941,7 +941,7 @@ pub fn _table_name(ast: &Ast, source: Id<SourceDef>) -> String {
         && let Some(Expr::LiteralExpr(first)) = ast.get(call).arguments.first()
         && let LiteralValue::Str(value) = &ast.get(*first).value
     {
-        return value.clone();
+        return value.to_string();
     }
     ".".to_owned()
 }

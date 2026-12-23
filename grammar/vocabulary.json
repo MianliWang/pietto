@@ -379,7 +379,8 @@
       "DELETE",
       "RECURSIVE",
       "ANCHOR",
-      "STEP"
+      "STEP",
+      "CONSTANT"
     ],
     "literalNames": [
       "<INVALID>",

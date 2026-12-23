@@ -596,8 +596,8 @@ pub enum LiteralValue {
     /// A number written with a dot, its digits and scale as written: `0.10` is (10, 2).
     /// Its type is `Float`, and its value [`LiteralValue::binary64`].
     Decimal(PyDecimal),
-    /// `str`.
-    Str(String),
+    /// `str`, which every read of one constant and every copy of a `def` body share.
+    Str(Arc<str>),
     /// `datetime.date`.
     Date(Date),
     /// `datetime.datetime` (naive).
@@ -813,6 +813,7 @@ str_enum! {
         Query = "query",
         Def = "def",
         Relationship = "relationship",
+        Constant = "constant",
     }
 }
 

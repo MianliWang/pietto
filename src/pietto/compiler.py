@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import os
 import shutil
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from pietto import _native
@@ -51,10 +52,14 @@ def compile_sql(
     emission_contract: str,
     literal_policy: str = "preserve",
     rewrite_rules: str = "off",
+    constants: Mapping[str, str] | None = None,
 ) -> SqlEmission:
-    """Compile one ``table`` or ``query``, as ``emit-sql --project`` does."""
+    """Compile one ``table`` or ``query``, as ``emit-sql --project`` does.
+    ``constants`` holds the ``--set`` value of each top-level constant to
+    change, as that option's text."""
     return _emit(
         project,
+        *_settings(constants),
         module=module,
         kind=kind,
         name=name,
@@ -75,19 +80,38 @@ def compile_all_sql(
     name: str | None = None,
     literal_policy: str = "preserve",
     rewrite_rules: str = "off",
+    constants: Mapping[str, str] | None = None,
 ) -> SqlEmission:
     """Compile every module-level table and query, exported or not, that the
-    given exact selectors match, as ``emit-sql --project ... --all`` does."""
+    given exact selectors match, as ``emit-sql --project ... --all`` does.
+    ``constants`` is compile_sql()'s."""
     selectors = {"module": module, "kind": kind, "name": name}
     return _emit(
         project,
         "--all",
+        *_settings(constants),
         **{key: value for key, value in selectors.items() if value is not None},
         dialect=dialect,
         emission_contract=emission_contract,
         literal_policy=literal_policy,
         rewrite_rules=rewrite_rules,
     )
+
+
+def _settings(constants: Mapping[str, str] | None) -> list[str]:
+    if constants is None:
+        return []
+    if not isinstance(constants, Mapping):
+        raise TypeError("constants must map str names to str values")
+    settings = []
+    for name, value in constants.items():
+        if not isinstance(name, str) or not isinstance(value, str):
+            raise TypeError("constants must map str names to str values")
+        # "=" ends the name in the option's text.
+        if not name or "=" in name:
+            raise ValueError(f"{name!r} is not the name of a constant")
+        settings.append(f"--set={str.__str__(name)}=" + str.__str__(value))
+    return settings
 
 
 def _emit(project: str | os.PathLike[str], *flags: str, **options: str) -> SqlEmission:

@@ -212,6 +212,11 @@ fn refuse(code: &str, detail: &str) -> RequestRejected {
     RequestRejected::new(failure(code, Some(detail), None, None, None))
 }
 
+/// The refusal of a compile argument of another type.
+pub fn argument_type() -> RequestRejected {
+    refuse("PIE-R1002", "PUBLIC_COMPILE_ARGUMENT")
+}
+
 /// py: `execution/_query.py:174`: `values` are compile_query's named arguments, in its order.
 pub fn _checked_arguments(
     project: &Value,
@@ -257,10 +262,11 @@ pub fn compile_query_at(
     dialect: &Value,
     emission_contract: &Value,
     literal_policy: &Value,
+    constants: &[(pyvalue::PyStr, pyvalue::PyStr)],
     supported: &[CompiledValue],
 ) -> Result<std::sync::Arc<crate::execution::_query::CompiledQuery>, CompileQueryError> {
     pietto_semantic::semantic::type_aliases::with_caller_frames(frames, || {
-        compile_query(
+        compile_query_with(
             project,
             module,
             kind,
@@ -268,6 +274,7 @@ pub fn compile_query_at(
             dialect,
             emission_contract,
             literal_policy,
+            constants,
             supported,
         )
     })
@@ -286,6 +293,32 @@ pub fn compile_query(
     dialect: &Value,
     emission_contract: &Value,
     literal_policy: &Value,
+    supported: &[CompiledValue],
+) -> Result<std::sync::Arc<crate::execution::_query::CompiledQuery>, CompileQueryError> {
+    compile_query_with(
+        project,
+        module,
+        kind,
+        name,
+        dialect,
+        emission_contract,
+        literal_policy,
+        &[],
+        supported,
+    )
+}
+
+/// [`compile_query`] with each constant that `constants` names given its value, as `--set` does.
+#[allow(clippy::too_many_arguments)] // compile_query's arguments and the constants
+fn compile_query_with(
+    project: &Value,
+    module: &Value,
+    kind: &Value,
+    name: &Value,
+    dialect: &Value,
+    emission_contract: &Value,
+    literal_policy: &Value,
+    constants: &[(pyvalue::PyStr, pyvalue::PyStr)],
     supported: &[CompiledValue],
 ) -> Result<std::sync::Arc<crate::execution::_query::CompiledQuery>, CompileQueryError> {
     _checked_arguments(
@@ -318,6 +351,7 @@ pub fn compile_query(
             &text(name),
             &dialect,
             &text(emission_contract),
+            constants,
             &choice(literal_policy),
         );
         let refused = |error: &PlanRaised, preparing| {

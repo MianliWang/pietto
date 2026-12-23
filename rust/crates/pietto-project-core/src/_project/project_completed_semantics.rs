@@ -6178,12 +6178,18 @@ fn _realization_json(realization: &crate::ports::Realization) -> pyvalue::json::
 }
 
 /// A record `Scalar`'s Python value.
-fn _scalar_value(
-    value: &pietto_project_base::_project::project_compiled_schema::ScalarValue,
+pub fn _scalar_value(
+    scalar: &pietto_project_base::_project::project_compiled_schema::Scalar,
 ) -> crate::ports::PyValue {
     use crate::ports::PyValue;
+    use pietto_ast::ast_nodes::{Date, DateTime, LiteralValue};
     use pietto_project_base::_project::project_compiled_schema::ScalarValue;
-    match value {
+    match &scalar.value {
+        ScalarValue::Str(text) if scalar.tag == "Date" => {
+            Date::from_isoformat(text).map_or(PyValue::None, |d| (&LiteralValue::Date(d)).into())
+        }
+        ScalarValue::Str(text) if scalar.tag == "Timestamp" => DateTime::from_isoformat(text)
+            .map_or(PyValue::None, |t| (&LiteralValue::DateTime(t)).into()),
         ScalarValue::Bool(flag) => PyValue::Bool(*flag),
         ScalarValue::Int(number) => PyValue::Int(pyvalue::PyInt::from(*number)),
         ScalarValue::Float(number) => PyValue::Float(*number),
@@ -6192,8 +6198,8 @@ fn _scalar_value(
 }
 
 /// A literal value as the AST's literal (`resolved_literal_value_type` reads its type); a
-/// compiled literal holds only a `Scalar`'s bool, int, float or str (`value_valid` admits no
-/// other), so any other value reads as unknown, as Python's does.
+/// compiled literal holds only a `Scalar`'s bool, int, float, str, date or naive datetime
+/// (`value_valid` admits no other), so any other value reads as unknown, as Python's does.
 fn _literal_value(value: &crate::ports::PyValue) -> pietto_ast::ast_nodes::LiteralValue {
     use crate::ports::PyValue;
     use pietto_ast::ast_nodes::LiteralValue;
@@ -6201,9 +6207,29 @@ fn _literal_value(value: &crate::ports::PyValue) -> pietto_ast::ast_nodes::Liter
         PyValue::Bool(flag) => LiteralValue::Bool(*flag),
         PyValue::Int(number) => LiteralValue::Int(number.clone()),
         PyValue::Float(number) => LiteralValue::Float(*number),
-        PyValue::Str(text) => LiteralValue::Str(text.as_str().unwrap_or_default().to_owned()),
+        PyValue::Str(text) => LiteralValue::Str(text.as_str().unwrap_or_default().into()),
+        PyValue::Date(date) => ast_date(date).map_or(LiteralValue::None, LiteralValue::Date),
+        PyValue::Datetime(stamp) if stamp.utcoffset.is_none() => ast_date(&stamp.date)
+            .and_then(|date| {
+                Some(pietto_ast::ast_nodes::DateTime {
+                    date,
+                    hour: stamp.hour.try_into().ok()?,
+                    minute: stamp.minute.try_into().ok()?,
+                    second: stamp.second.try_into().ok()?,
+                    microsecond: stamp.microsecond,
+                })
+            })
+            .map_or(LiteralValue::None, LiteralValue::DateTime),
         _ => LiteralValue::None,
     }
+}
+
+fn ast_date(date: &crate::ports::Date) -> Option<pietto_ast::ast_nodes::Date> {
+    pietto_ast::ast_nodes::Date::new(
+        date.year.try_into().ok()?,
+        date.month.try_into().ok()?,
+        date.day.try_into().ok()?,
+    )
 }
 
 /// An int value within i64, or None.
@@ -6565,7 +6591,7 @@ pub fn derive_compiled_semantics(
                 value = replacements
                     .get(&Value::Address((*r).clone()))
                     .cloned()
-                    .unwrap_or_else(|| _scalar_value(&original.value));
+                    .unwrap_or_else(|| _scalar_value(original));
                 if !port.value_valid(&original.tag, &value, family) {
                     return _compiled_fail("COMPILED_BINDING_VALUE");
                 }
@@ -8012,7 +8038,7 @@ fn _window_default(
             port._text_literal(text, family)
         }
         Some((_, WindowStatic::Literal(literal))) => Some(match literal {
-            LiteralValue::Str(text) => text.clone(),
+            LiteralValue::Str(text) => text.to_string(),
             LiteralValue::Int(number) => number.decimal_unlimited(),
             LiteralValue::Bool(flag) => if *flag { "True" } else { "False" }.to_owned(),
             LiteralValue::Float(number) => pyvalue::float::repr(*number),
@@ -8472,7 +8498,7 @@ pub fn verify_compiled_semantics(
                 expected_value = replacements
                     .get(&at_current)
                     .cloned()
-                    .unwrap_or_else(|| _scalar_value(&original.value));
+                    .unwrap_or_else(|| _scalar_value(original));
                 typed = resolved_literal_value_type(&_literal_value(&expected_value));
                 realization = if physical_required {
                     let tag = _compiled_str(get("tag")?)?;

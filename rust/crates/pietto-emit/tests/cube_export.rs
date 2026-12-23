@@ -32,6 +32,7 @@ fn export_typed(
             time_dimensions,
             project: &PyStr::from(root.to_str().expect("UTF-8")),
             contract: &PyStr::from("contract.json"),
+            settings: &[],
             module: module.map(PyStr::from).as_ref(),
             kind,
             name: name.map(PyStr::from).as_ref(),

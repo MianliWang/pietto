@@ -6,7 +6,8 @@ use std::sync::{Arc, LazyLock};
 use indexmap::IndexMap;
 use pietto_ast::ast_nodes::{
     Ast, ConstantDef, Date, DateTime, Definition, Expr, GroupByItem, Id, LiteralExpr, LiteralValue,
-    NameExpr, Node, NodeId, Nullability, OrderItem, Script, SelectItem, Span, TypeExpr, UnaryExpr,
+    ModuleDeclarationKind, NameExpr, Node, NodeId, Nullability, OrderItem, Script, SelectItem,
+    Span, TypeExpr, UnaryExpr, ValuesRow,
 };
 use pietto_diag::errors::{Diagnostic, Severity, SourceLocation};
 use pyvalue::{PyInt, PyStr};
@@ -369,8 +370,29 @@ pub fn _set_value(type_name: &str, text: &PyStr) -> Option<_Value> {
             _ => false,
         }),
         "Float" => _number(text, true),
-        "Text" => Some(LiteralValue::Str(text.to_owned())),
+        "Text" => Some(LiteralValue::Str(text.into())),
         _ => _temporal(type_name, text),
+    }
+}
+
+/// The text of a constant's value: `_set_value` reads it back as the same value.
+pub fn value_text(value: &_Value) -> String {
+    match value {
+        LiteralValue::Bool(true) => "True".to_owned(),
+        LiteralValue::Bool(false) => "False".to_owned(),
+        LiteralValue::Int(value) => value.decimal_unlimited(),
+        LiteralValue::Float(value) => {
+            let text = value.to_string();
+            if text.contains('.') {
+                text
+            } else {
+                text + ".0"
+            }
+        }
+        LiteralValue::Str(value) => value.to_string(),
+        LiteralValue::Date(value) => value.isoformat(),
+        LiteralValue::DateTime(value) => value.isoformat().replacen('T', " ", 1),
+        _ => String::new(),
     }
 }
 
@@ -470,7 +492,7 @@ pub fn override_constants(
                 .clone();
             // As written in source: a Date or Timestamp is a Text literal.
             let value = if matches!(type_name.as_str(), "Date" | "Timestamp") {
-                literal(ast, LiteralValue::Str(utf8.to_owned()), &span)
+                literal(ast, LiteralValue::Str(utf8.into()), &span)
             } else {
                 _expression(ast, &type_name, &value, &span)
             };
@@ -641,20 +663,29 @@ pub fn substitute_constants(
     if ast.get(script).constants.is_empty() {
         return script;
     }
-    let mut values: IndexMap<String, (String, _Value)> = IndexMap::new();
+    // One literal is read as it is: a project whose SQL casts a literal before its sign holds the
+    // minimum Int so.
+    let mut values: IndexMap<String, (String, _Value, bool)> = IndexMap::new();
     for constant in ast.get(script).constants.clone() {
         let constant = ast.get(constant);
         let type_name = _admitted_type(ast, constant.r#type).expect("an admitted type");
         let value = _source_value(ast, &type_name, constant.value).expect("a literal value");
-        values.insert(constant.name.clone(), (type_name, value));
+        let one = matches!(constant.value, Expr::LiteralExpr(_));
+        values.insert(constant.name.clone(), (type_name, value, one));
     }
 
     let mut visit = |ast: &mut Ast, original: NodeId, rebuilt: NodeId| -> NodeId {
-        let _ = original;
+        // A VALUES cell takes a fixed literal only: a name there keeps its refusal.
+        if ast.cast::<ValuesRow>(original).is_some() {
+            return original;
+        }
         if let Some(name) = ast.cast::<NameExpr>(rebuilt)
-            && let Some((type_name, value)) = values.get(&ast.get(name).name)
+            && let Some((type_name, value, one)) = values.get(&ast.get(name).name)
         {
             let span = ast.get(name).span.clone();
+            if *one {
+                return literal(ast, value.clone(), &span).raw();
+            }
             return _expression(ast, type_name, value, &span).raw();
         }
         rebuilt
@@ -723,12 +754,21 @@ pub fn _declared_names(ast: &Ast, script: Id<Script>) -> BTreeSet<String> {
             Node::ConstraintDef(node) => Some(&node.name),
             Node::DeriveDef(node) => Some(&node.name),
             Node::EnumDef(node) => Some(&node.name),
-            Node::ExportItem(node) => Some(&node.local_name),
+            // An export of a constant names it, and declares nothing.
+            Node::ExportItem(node) => (node.declaration_kind != ModuleDeclarationKind::Constant)
+                .then_some(&node.local_name),
             Node::FieldDef(node) => Some(&node.name),
             Node::FromClause(node) => node.binding_name.as_ref(),
             Node::FunctionDef(node) => Some(&node.name),
             Node::GeneratorExpr(node) => Some(&node.binding_name),
-            Node::ImportItem(node) => node.local_name.as_ref(),
+            // The import itself refuses the name of a def, a relationship or a constant.
+            Node::ImportItem(node) => (!matches!(
+                node.declaration_kind,
+                ModuleDeclarationKind::Def
+                    | ModuleDeclarationKind::Relationship
+                    | ModuleDeclarationKind::Constant
+            ))
+            .then(|| node.local_name.as_ref().unwrap_or(&node.exported_name)),
             Node::IndexDef(node) => Some(&node.name),
             Node::JoinClause(node) => Some(&node.target_binding_name),
             Node::LetBinding(node) => Some(&node.name),

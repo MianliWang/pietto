@@ -1153,6 +1153,7 @@ fn symbol_definition(definition: &SymbolDefinition) -> NodeId {
         SymbolDefinition::TableFunctionRelationDef(id) => id.raw(),
         SymbolDefinition::UnnestRelationDef(id) => id.raw(),
         SymbolDefinition::RelationshipTemplate(id) => id.raw(),
+        SymbolDefinition::ConstantDef(id) => id.raw(),
     }
 }
 

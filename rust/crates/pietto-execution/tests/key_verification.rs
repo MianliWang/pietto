@@ -160,6 +160,7 @@ fn emit(
         &s("result"),
         dialect,
         &s("contract.json"),
+        &[],
         "preserve",
     )
     .expect("emitted");

@@ -1079,30 +1079,28 @@ def test_gate_diagnostics_precede_header_diagnostics_in_each_file(
 
 
 @pytest.mark.parametrize(
-    ("schema", "hint"),
+    ("schema", "messages"),
     [
-        (
-            2,
-            "In a project, give the query a header parameter instead, such as "
-            "`query q(cutoff: Int):`.",
-        ),
+        (2, []),
         (
             1,
-            "A project takes such a value as a query header parameter, which needs "
-            "`schema_version = 2` in pietto.toml.",
+            [
+                "A `schema_version = 1` project has no top-level constants. Set "
+                "`schema_version = 2` in pietto.toml; its modules declare, export and import "
+                "constants."
+            ],
         ),
     ],
     ids=["explicit_modules", "legacy_flat"],
 )
-def test_a_top_level_constant_is_refused_in_a_project(
-    tmp_path: Path, schema: int, hint: str
+def test_a_top_level_constant_needs_explicit_modules(
+    tmp_path: Path, schema: int, messages: list[str]
 ) -> None:
     body = (
         "cutoff: Int = 3\n"
         "query q:\n    from rows\n    where id > cutoff\n    select:\n        id\n"
     )
-    message = f"Top-level constants are available only in single files. {hint}"
     assert _check(_project(tmp_path, body, schema=schema), messages=True) == (
-        1,
-        [("PIE-S2392", message, 1, 1)],
+        len(messages),
+        [("PIE-S2392", message, 1, 1) for message in messages],
     )

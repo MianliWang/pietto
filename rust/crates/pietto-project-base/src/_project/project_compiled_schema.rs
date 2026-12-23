@@ -9,6 +9,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::LazyLock;
 
 use indexmap::IndexMap;
+use pietto_ast::ast_nodes::{Date, DateTime};
 use pyvalue::json::{Key, Value as Json, dumps_canonical};
 use pyvalue::json_read::{HookCost, Hooks};
 use pyvalue::{PyInt, PyStr};
@@ -414,7 +415,7 @@ impl Address {
     }
 }
 
-/// A `Scalar` payload: `bool | int | float | str`.
+/// A `Scalar` payload: `bool | int | float | str`; a Date or Timestamp is its `isoformat` text.
 #[derive(Debug, Clone)]
 pub enum ScalarValue {
     Bool(bool),
@@ -650,14 +651,17 @@ pub fn at<'a>(records: &'a Records, value: &Value) -> Result<&'a Record, SchemaE
 }
 
 /// `value_valid(tag, value, "mysql")` of `project_sql_emission_parameters` over a scalar's
-/// `bool | int | float | str` payload: the four header tags (`Decimal`, `Date`, `Timestamp`,
-/// `UUID`) never have such a payload, and a Rust `str` always encodes.
+/// `bool | int | float | str` payload: a Decimal or UUID never has such a payload, and a Rust
+/// `str` always encodes. The text of a Date or Timestamp constant is its one `isoformat`
+/// spelling; the range of the civil value is checked where the value is read.
 #[doc(hidden)] // public only for pietto-plan's cross-check against `value_valid`
 pub fn scalar_valid(tag: &str, value: &ScalarValue) -> bool {
     match (tag, value) {
         ("Bool", ScalarValue::Bool(_))
         | ("Int", ScalarValue::Int(_))
         | ("Text", ScalarValue::Str(_)) => true,
+        ("Date", ScalarValue::Str(text)) => Date::from_isoformat(text).is_some(),
+        ("Timestamp", ScalarValue::Str(text)) => DateTime::from_isoformat(text).is_some(),
         ("Float", ScalarValue::Float(f)) => f.is_finite(),
         _ => false,
     }
@@ -967,6 +971,9 @@ fn members_of<'a, const N: usize>(value: &'a Json, names: &[&str; N]) -> Option<
 pub struct CompileInputs {
     /// The path and source text of each module in the query's import closure, in path order.
     pub modules: Vec<(PyStr, String)>,
+    /// The constants of those modules that `--set` gave a value, in module and name order: the
+    /// module, the name and the text of the value.
+    pub constants: Vec<(PyStr, String, String)>,
     /// The emission contract trimmed to what the query reads, as canonical JSON.
     pub contract: Vec<u8>,
     pub module: PyStr,
@@ -993,10 +1000,17 @@ impl CompileInputs {
         };
         let modules = (self.modules.iter())
             .map(|(path, source)| {
-                object(vec![
-                    ("path", Json::Str(path.clone())),
-                    ("source", text(source)),
-                ])
+                let constants: Vec<Json> = (self.constants.iter())
+                    .filter(|(module, _, _)| module == path)
+                    .map(|(_, name, value)| {
+                        object(vec![("name", text(name)), ("value", text(value))])
+                    })
+                    .collect();
+                let mut members = vec![("path", Json::Str(path.clone())), ("source", text(source))];
+                if !constants.is_empty() {
+                    members.insert(0, ("constants", Json::Array(constants)));
+                }
+                object(members)
             })
             .collect();
         let document = object(vec![
@@ -1060,15 +1074,36 @@ impl CompileInputs {
         else {
             return None;
         };
+        let mut constants = Vec::new();
         let modules = (modules.iter())
             .map(|module| {
-                let [at, source] = members_of(module, &["path", "source"])?;
+                let (at, source) = match members_of(module, &["path", "source"]) {
+                    Some([at, source]) => (at, source),
+                    None => {
+                        let [Json::Array(set), at, source] =
+                            members_of(module, &["constants", "path", "source"])?
+                        else {
+                            return None;
+                        };
+                        let first = constants.len();
+                        for constant in set {
+                            let [name, value] = members_of(constant, &["name", "value"])?;
+                            constants.push((path(at)?, owned(name)?, owned(value)?));
+                        }
+                        let set = constants.get(first..)?;
+                        if set.is_empty() || !set.is_sorted_by(|left, right| left.1 < right.1) {
+                            return None;
+                        }
+                        (at, source)
+                    }
+                };
                 Some((path(at)?, owned(source)?))
             })
             .collect::<Option<Vec<_>>>()?;
         let [kind, module, name] = members_of(query, &["kind", "module", "name"])?;
         let inputs = Self {
             modules,
+            constants,
             contract: dumps_canonical(contract).ok()?,
             module: path(module)?,
             kind: owned(kind)?,

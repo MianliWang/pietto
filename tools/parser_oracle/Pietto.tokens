@@ -137,6 +137,7 @@ DELETE=136
 RECURSIVE=137
 ANCHOR=138
 STEP=139
+CONSTANT=140
 'type'=1
 'enum'=2
 'constraint'=3

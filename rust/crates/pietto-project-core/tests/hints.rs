@@ -157,6 +157,7 @@ fn run_case(case: &Value) -> Result<Vec<String>, String> {
             scalar_callables,
             exported_defs: strings(field(module, "exported_defs")),
             exported_relationships: strings(field(module, "exported_relationships")),
+            constants: Vec::new(),
             imported_relationships: Vec::new(),
             imported_nodes: Default::default(),
             existence_generators: Vec::new(),

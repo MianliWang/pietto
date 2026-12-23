@@ -5,6 +5,7 @@ caller's own trust records."""
 from __future__ import annotations
 
 from pietto import _native as _extension
+from collections.abc import Mapping
 from dataclasses import dataclass
 import os
 import re
@@ -165,6 +166,7 @@ def compile_query(
     dialect: str,
     emission_contract: str,
     literal_policy: str = "preserve",
+    constants: Mapping[str, str] | None = None,
 ) -> CompiledQuery:
     """Compile one ``table`` or ``query`` of an explicit-module project.
 
@@ -172,6 +174,8 @@ def compile_query(
     root, the logical module, the declaration kind and name, the dialect
     (``postgres``, ``mysql``, ``duckdb`` or ``sqlite``), the project-relative emission
     contract and the literal policy (``preserve`` or ``bind-safe``).
+    ``constants`` gives top-level constants of the project the values that
+    the command's ``--set NAME=VALUE`` gives them, each as that option's text.
     Compiling reads the project files and the installed Pietto code.
     It never connects to a database or reads a schema. The
     whole contract is checked as the command checks it; the query is then
@@ -193,6 +197,7 @@ def compile_query(
             dialect,
             emission_contract,
             literal_policy,
+            constants,
         )
     )
 

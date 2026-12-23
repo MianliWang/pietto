@@ -22,8 +22,12 @@ selection for the SQL.
 
 ```text
 pietto capabilities --project ROOT --module MODULE --kind query --name NAME \
-    --dialect {postgres,mysql,duckdb,sqlite} --emission-contract FILE [--format json]
+    --dialect {postgres,mysql,duckdb,sqlite} --emission-contract FILE \
+    [--set NAME=VALUE] [--format json]
 ```
+
+`--set` changes a [constant](../language.md#constants-in-projects) for the
+report, as it does for `emit-sql`; a refused one is a `usage` error.
 
 The project must use explicit modules (`schema_version = 2`). Specify a
 nonempty root and give the module and contract paths relative to it.

@@ -14,15 +14,15 @@
 use std::sync::Arc;
 
 use indexmap::IndexMap;
-use pietto_ast::ast_nodes::{Ast, Span};
+use pietto_ast::ast_nodes::{Ast, LiteralValue, Span};
 use pietto_diag::errors::Diagnostic;
 use pietto_plan::_project::project_sql_plan_verification::ProjectSQLPlanVerification;
 use pyvalue::json::{Key, Value};
 use pyvalue::{PyError, PyInt, PyStr};
 
 use crate::_project::project_sql_emission_contract::{
-    Blocker, BlockerSubject, CODES, InputError, Preparation, PreparedEmission, canonical,
-    canonical_bytes, prepare_project_sql_emission,
+    Blocker, BlockerSubject, CODES, InputError, Preparation, PreparedEmission, ResourceLimits,
+    canonical, canonical_bytes, prepare_project_sql_emission,
 };
 use std::collections::HashMap;
 
@@ -47,6 +47,7 @@ use pietto_plan::_project::project_sql_emission_parameters::{
     Slot, ValueNode, representation, tag_of, value_nodes, wire_value,
 };
 use pietto_plan::_project::project_sql_plan::{ProjectSQLPlan, ProjectSQLPlanRef as Ref};
+use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression;
 use pietto_plan::_project::project_sql_plan_literals::{
     ProjectSQLFixedLiteralValue, ProjectSQLLiteralSlot,
 };
@@ -377,6 +378,34 @@ fn one(code: &str, detail: &str) -> Vec<Arc<Blocker>> {
     ))]
 }
 
+/// The size limit that the texts of the plan's Text literals pass by themselves. A read of a
+/// constant shares its text up to the plan; the SQL tree copies it for each read, which could
+/// take gigabytes before the SQL is measured.
+pub(crate) fn literal_text_excess(
+    ast: &Ast,
+    plan: &ProjectSQLPlan,
+    limits: &ResourceLimits,
+) -> Option<&'static str> {
+    let (mut written, mut bound) = (0, 0);
+    for expression in &plan.expressions {
+        let (literal, total) = match expression {
+            ProjectSQLExpression::ProjectSQLLiteral(e) => (e.expression, &mut written),
+            ProjectSQLExpression::ProjectSQLBoundLiteral(e) => (e.expression, &mut bound),
+            _ => continue,
+        };
+        if let LiteralValue::Str(text) = &ast.get(literal).value {
+            *total += text.len() as i64;
+        }
+    }
+    if written > limits.sql_bytes {
+        Some("sql_byte_limit_exceeded")
+    } else if bound > limits.artifact_bytes {
+        Some("artifact_byte_limit_exceeded")
+    } else {
+        None
+    }
+}
+
 /// A malformed tree cannot produce a partial artifact or be treated as
 /// a size refusal eligible for a rewrite fallback.
 fn render_failure(
@@ -494,12 +523,19 @@ pub fn _realize_prepared_sql(
     let _frame = crate::frames::enter("_realize_prepared_sql");
     use crate::_project::project_sql_emission_ast::{
         build_requirements, build_sql_ast, emission_blockers, projection_chain_shape,
+        resource_limits,
     };
     use crate::_project::project_sql_emission_rendering::render_sql;
     use crate::_project::project_sql_emission_verification::verify_sql_ast;
     use crate::py::{SQLColumnOrSQLLiteralColumn as C, SQLSelectOrSQLRowQueryOrSQLJoinQuery as Q};
     use pietto_plan::_project::project_sql_emission_parameters::{ValueNode, value_nodes};
     let diagnostics = &request.verification.completed.diagnostics;
+    let limits = resource_limits(request);
+    if let Some(detail) =
+        (request.plan().ok()).and_then(|plan| literal_text_excess(ast, &plan, &limits))
+    {
+        return blocked(diagnostics, one("PIE-B1007", detail));
+    }
     // Test seam: Python's tests patch the names this module imported.
     #[cfg(feature = "forge-hooks")]
     let emission_blockers = crate::_project::forge_hooks::hook::<
@@ -732,6 +768,31 @@ fn optional<T>(value: Option<T>, make: impl FnOnce(T) -> Value) -> Value {
 }
 
 /// A dict literal, keys in source order (`canonical` sorts them).
+/// One `request.sources` record: the module, its text's digest and size, and each constant that
+/// `--set` gave a value, when one did. None for an overlay, whose text is no file's.
+pub(crate) fn source_record(
+    source: &pietto_project_core::_project::trusted_source::ProjectSource,
+) -> Option<Value> {
+    use pietto_project_core::_project::trusted_source::ProjectSource;
+    let ProjectSource::ProjectTrustedSourceSnapshot(snapshot) = source else {
+        return None;
+    };
+    let string = |text: &str| Value::Str(PyStr::from(text));
+    let mut record = vec![
+        ("module", Value::Str(snapshot.path())),
+        ("sha256", string(&snapshot.sha256)),
+        ("byte_count", Value::Int(snapshot.byte_count.into())),
+    ];
+    if !snapshot.constants.is_empty() {
+        let constants = snapshot.constants.iter();
+        let constants = constants
+            .map(|(name, value)| object(vec![("name", string(name)), ("value", string(value))]))
+            .collect();
+        record.push(("constants", Value::Array(constants)));
+    }
+    Some(object(record))
+}
+
 pub(crate) fn object(items: Vec<(&str, Value)>) -> Value {
     Value::Object(
         items
@@ -2325,15 +2386,8 @@ pub fn _document(
         .trusted_source_snapshots
         .iter()
         .map(|snapshot| {
-            use pietto_project_core::_project::trusted_source::ProjectSource;
-            let ProjectSource::ProjectTrustedSourceSnapshot(snapshot) = snapshot else {
-                panic!("AttributeError: an overlay snapshot has no sha256")
-            };
-            object(vec![
-                ("module", string(snapshot.path())),
-                ("sha256", string(&snapshot.sha256)),
-                ("byte_count", int(snapshot.byte_count)),
-            ])
+            source_record(snapshot)
+                .unwrap_or_else(|| panic!("AttributeError: an overlay snapshot has no sha256"))
         })
         .collect();
     let parameterized = !plan.parameters.is_empty();

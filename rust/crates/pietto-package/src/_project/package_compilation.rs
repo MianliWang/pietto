@@ -355,6 +355,7 @@ pub fn load_package_compilation(
                 .map(|byte| format!("{byte:02x}"))
                 .collect(),
             source_text: source_text.to_owned(),
+            constants: Vec::new(),
             opened_target_state: state,
         }));
     }

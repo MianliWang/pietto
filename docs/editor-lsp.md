@@ -32,7 +32,8 @@ JOIN relation and relationship calls; in a project, the field and `let` reads
 of `let` values, `select` items and `where` of a relation without JOIN, and a
 `from` that reads a relation let. The outline lists named top-level
 declarations in source order, including `def` functions, relationship templates
-and single-file constants. Other reads, `def` calls and parameters,
+and constants. A read of a constant has no hover or definition, as a `def` call
+has none. Other reads, `def` calls and parameters,
 relationship parameters, and a `from` that reads a table-function input have no
 hover or definition, and neither does any other type reference: the shape a
 source declares, a query header parameter's type, the type of a constant, of a

@@ -142,6 +142,8 @@ pub fn _eligible_export_kind(
         // bound, in a view of the modules that later readers never see.
         M::Def => (N::Callable, K::Def),
         M::Relationship => (N::Callable, K::Relationship),
+        // As a def: each read of it is its literal before a later reader sees it.
+        M::Constant => (N::Callable, K::Constant),
     }
 }
 
@@ -160,6 +162,7 @@ pub fn _is_eligible_namespace_kind(
         M::Query,
         M::Def,
         M::Relationship,
+        M::Constant,
     ]
     .into_iter()
     .any(|m| _eligible_export_kind(m) == (namespace, kind))

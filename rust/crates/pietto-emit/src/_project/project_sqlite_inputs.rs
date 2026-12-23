@@ -95,7 +95,9 @@ pub(super) fn literal_rows(
                             LiteralValue::Int(n.clone())
                         }
                         ("Float", V::Float(f)) if f.is_finite() => LiteralValue::Float(*f),
-                        ("Text", V::Str(s)) if !s.contains('\0') => LiteralValue::Str(s.clone()),
+                        ("Text", V::Str(s)) if !s.contains('\0') => {
+                            LiteralValue::Str(s.as_str().into())
+                        }
                         ("Bool", V::Bool(b)) => LiteralValue::Bool(*b),
                         (_, V::None) if field.nullable => LiteralValue::None,
                         _ => return None,

@@ -103,18 +103,18 @@ Phase 8 adds no command or option to this baseline.
 To check a project, inspect columns or generate query SQL, use these forms.
 
 ```bash
-pietto check --project ROOT
-pietto check --project ROOT --format json
-pietto explain --project ROOT
-pietto explain --project ROOT --format json
+pietto check --project ROOT [--set NAME=VALUE]
+pietto check --project ROOT --format json [--set NAME=VALUE]
+pietto explain --project ROOT [--set NAME=VALUE]
+pietto explain --project ROOT --format json [--set NAME=VALUE]
 pietto emit-sql --project ROOT --module LOGICAL_MODULE --kind {table,query} \
     --name NAME --dialect {postgres,mysql,duckdb,sqlite} --emission-contract FILE \
     [--literal-policy {preserve,bind-safe}] [--rewrite-rules {off,v1}] \
-    [--format {text,json}] [--output FILE]
+    [--set NAME=VALUE] [--format {text,json}] [--output FILE]
 pietto emit-sql --project ROOT --all --dialect {postgres,mysql,duckdb,sqlite} \
     --emission-contract FILE [--module LOGICAL_MODULE] [--kind {table,query}] \
     [--name NAME] [--literal-policy {preserve,bind-safe}] [--rewrite-rules {off,v1}] \
-    [--format {text,json}] [--output DIR]
+    [--set NAME=VALUE] [--format {text,json}] [--output DIR]
 ```
 
 The argument rules are:
@@ -123,10 +123,17 @@ The argument rules are:
 - `--project ROOT` and the positional single-file `path` are mutually
   exclusive;
 - omitting both is a usage error for `check` and `emit-sql`;
-- `--set NAME=VALUE` is single-file only. Together with `--project ROOT` it is
-  the usage error `--set and --project are mutually exclusive` with exit `2`:
+- `--set NAME=VALUE`, repeatable, changes one top-level constant of the
+  project for the run ([Constants in projects](../language.md#constants-in-projects)).
+  A value without `=` and a name given twice are errors of the arguments:
   argparse-style text on stderr for `check` and `explain`, and a `usage` CLI
-  error in the selected format for project `emit-sql`;
+  error in the selected format for project `emit-sql`. After the modules are
+  read, a name that no module of the project declares (`--set NAME: no
+  top-level constant NAME is declared`), a name that several declare (`--set
+  NAME: constant NAME is declared by A and B; give each constant to set a name
+  of its own`) and a value that is not a literal of the constant's type (`--set
+  NAME: constant NAME has type TYPE; write FORM`) are a `usage` CLI error with
+  `path` null, in either format, with exit `2` and no diagnostics;
 - `--check-mode` is single-file only. Together with `--project ROOT` it is a
   usage error with exit `2`, reported the same way as a positional `path`
   together with `--project ROOT`: `check` and `explain` write argparse-style
@@ -376,7 +383,7 @@ single-file stream rules.
   stdout is closed or cannot be written, exiting `2`.
 
 Argument parsing can fail before a project check runs. For example, combining
-`--project` with a positional path or with `--set` gives exit 2, usage on stderr
+`--project` with a positional path gives exit 2, usage on stderr
 and empty stdout even with `--format json`. A project loading error after
 parsing gives exit 2 and a JSON document with `cli_errors`.
 
@@ -497,7 +504,11 @@ owner approved this additive failure-document revision after 0.1.6: BLOCKED
 bytes change and older strict readers must be upgraded. VERIFIED documents and
 `cli_errors` gain no field. Existing v1/v2 format names, blocker codes,
 subjects, locations, ordering and first-occurrence deduplication remain
-unchanged. A batch embeds the exact current single-owner document, including
+unchanged. After `0.2.7`, a VERIFIED document of a run whose `--set` gave a
+constant a value names it: the entry of the declaring module in
+`request.sources` has a `constants` member, a list of `{"name", "value"}`
+objects in name order, each value in one spelling (`1_000` is `1000`). No
+other document has the member. A batch embeds the exact current single-owner document, including
 these suggestions.
 
 A generated requirement's `evidence` may end with

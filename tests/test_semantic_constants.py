@@ -250,6 +250,9 @@ def test_a_constant_name_has_one_meaning_and_reads_only_as_a_value() -> None:
         "query r:\n    from events\n    let n = id\n    select:\n        m = n\n\n",
     ):
         assert _errors("n: Int = 2\n\n" + other)[0][3] == taken.replace("id", "n")
+    # Its export names the constant and declares nothing.
+    exported = check("export constant n\n\nn: Int = 2\n")
+    assert [item.code for item in exported] == ["PIE-S2708"]
 
 
 def test_a_constant_is_no_builtin_call_name_and_no_source_connector_argument() -> None:

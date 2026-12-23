@@ -130,7 +130,7 @@ pub(crate) fn static_value(value: &LiteralValue) -> StaticValue {
         ),
         LiteralValue::Float(value) => StaticValue::Float(*value),
         LiteralValue::Decimal(value) => StaticValue::Decimal(value.clone()),
-        LiteralValue::Str(value) => StaticValue::Str(value.clone()),
+        LiteralValue::Str(value) => StaticValue::Str(value.to_string()),
         LiteralValue::Date(date) => StaticValue::Date(
             i32::from(date.year),
             u32::from(date.month),

@@ -3890,6 +3890,84 @@ reproducer = "tests/test_sql_emission_verification.py::test_mysql_sets_of_float_
 reason = "A MySQL project emits union distinct, intersect and except, distinct and all, over rows that hold a Float: the UNION ALL of the operands grouped by x + 0e0 and the other columns, the Float shown by ANY_VALUE(x). The programs were BLOCKED with PIE-B1003 set_row_equivalence_domain_unsupported (now set_row_types_not_admitted). PostgreSQL's cells do not change."
 
 [[row]]
+id = "RG-P90-Q36-1"
+category = "R-OPEN"
+between = "anchor~current"
+cells = [
+    "project.check.check::json-tree::harvest-project/96dc593ec5e52001::E0",
+    "project.check.check::text-tree::harvest-project/96dc593ec5e52001::E0",
+    "project.explain::json-tree::harvest-project/96dc593ec5e52001::E0",
+    "project.explain::text-tree::harvest-project/96dc593ec5e52001::E0",
+]
+match = { count = 4, ids_sha256 = "d2a7cb91a7bcd9b6aeaf864a4c425f7128856b259e1434a2de3d1a4ed3fe6e55" }
+approved = { by = "lead", record = "c1 landing dispatch trainy2 2026-12-22: approved for the integration tree (lane const, sheet v4 Q36 option A, rounds 1-2, b-const/register-rows.toml)" }
+authority = "DECISIONS-v4 Q36 option A, owner 2026-12-21 (Toronto)"
+reproducer = "tests/test_project_constants.py::test_a_single_file_is_the_same_program_as_a_project_of_one_module"
+reason = "A module of a schema_version = 2 project may now declare a top-level constant (`cutoff: Int = 3`), which 0.2.3 refused with PIE-S2392. `check --project` and `explain --project` accept the project, exit 0; the constant means what it means in a single file."
+
+[[row]]
+id = "RG-P90-Q36-2"
+category = "KNOWN_DIFFERENCE"
+between = "anchor~current"
+cells = [
+    "project.check.check::json-tree::harvest-project/6cc1f2c8ebd15586::E0",
+    "project.check.check::text-tree::harvest-project/6cc1f2c8ebd15586::E0",
+]
+match = { count = 2, ids_sha256 = "c92132aebc2130726083a72a0bac46ce9ab1da26c21b9ac2268a151af614b809" }
+approved = { by = "lead", record = "c1 landing dispatch trainy2 2026-12-22: approved for the integration tree (lane const, sheet v4 Q36 option A, rounds 1-2, b-const/register-rows.toml)" }
+reproducer = "tests/test_project_query_parameters.py::test_a_top_level_constant_needs_explicit_modules"
+reason = "PIE-S2392 stays for a constant of a schema_version = 1 project; its text now says that schema_version = 2 has constants, where 0.2.3 named a query header parameter as the only way. Code, location and exit are unchanged."
+
+[[row]]
+id = "RG-P90-Q36-3"
+category = "KNOWN_DIFFERENCE"
+between = "anchor~current"
+cells = [
+    "file.check::json::harvest-file/02ecdb9b85154f2c.pietto::E0",
+    "file.check::json::harvest-file/0f74b7ddb9c04624.pietto::E0",
+    "file.check::json::harvest-file/2a0f295e1821de8d.pietto::E0",
+    "file.check::json::harvest-file/518c0f9ffc3014ab.pietto::E0",
+    "file.check::json::harvest-file/5bae85d480c85a24.pietto::E0",
+    "file.check::text::harvest-file/02ecdb9b85154f2c.pietto::E0",
+    "file.check::text::harvest-file/0f74b7ddb9c04624.pietto::E0",
+    "file.check::text::harvest-file/2a0f295e1821de8d.pietto::E0",
+    "file.check::text::harvest-file/518c0f9ffc3014ab.pietto::E0",
+    "file.check::text::harvest-file/5bae85d480c85a24.pietto::E0",
+    "file.emit-sql.mysql::json::harvest-file/02ecdb9b85154f2c.pietto::E0",
+    "file.emit-sql.mysql::json::harvest-file/0f74b7ddb9c04624.pietto::E0",
+    "file.emit-sql.mysql::json::harvest-file/2a0f295e1821de8d.pietto::E0",
+    "file.emit-sql.mysql::json::harvest-file/518c0f9ffc3014ab.pietto::E0",
+    "file.emit-sql.mysql::json::harvest-file/5bae85d480c85a24.pietto::E0",
+    "file.emit-sql.postgres::json::harvest-file/02ecdb9b85154f2c.pietto::E0",
+    "file.emit-sql.postgres::json::harvest-file/0f74b7ddb9c04624.pietto::E0",
+    "file.emit-sql.postgres::json::harvest-file/2a0f295e1821de8d.pietto::E0",
+    "file.emit-sql.postgres::json::harvest-file/518c0f9ffc3014ab.pietto::E0",
+    "file.emit-sql.postgres::json::harvest-file/5bae85d480c85a24.pietto::E0",
+]
+match = { count = 20, ids_sha256 = "0e2662cfeb55fd0e0c0ed90751851958e9e4c8fbf62cebcbcd49eb7e74e88199" }
+approved = { by = "lead", record = "c1 landing dispatch trainy2 2026-12-22: approved for the integration tree (lane const, sheet v4 Q36 option A, rounds 1-2, b-const/register-rows.toml)" }
+reproducer = "tests/test_parser_import_export_contextual_grammar_ast.py::test_constant_is_an_item_kind_and_stays_a_name_everywhere_else"
+reason = "`constant` is a ninth kind of an import or export item, so the PIE-P1000 that lists the kinds expected there lists 'constant' last (12 more bytes per message). Code, location and exit are unchanged."
+
+[[row]]
+id = "RG-P90-Q36-4"
+category = "KNOWN_DIFFERENCE"
+between = "anchor~current"
+cells = [
+    "api.cli::check-help::cli/none::E0",
+    "api.cli::h-22b1e2301f30::harvest/b306bff0a2342ed4::E0",
+    "api.cli::h-af3d5bd781b9::harvest/7716c54e6b0a7ac1::E0",
+    "api.cli::h-b65f7a3c4111::cli/none::E0",
+    "api.cli::h-c329855941fb::harvest/7716c54e6b0a7ac1::E0",
+    "api.cli::set-emit-project::cli/none::E0",
+    "api.cli::set-text-check-project::cli/none::E0",
+]
+match = { count = 7, ids_sha256 = "0fb70920bf63493ab457f060cb94fffd71e3a162f91b3c6345e62759cfc7dd7d" }
+approved = { by = "lead", record = "c1 landing dispatch trainy2 2026-12-22: approved for the integration tree (lane const, sheet v4 Q36 option A, rounds 1-2, b-const/register-rows.toml)" }
+reproducer = "tests/test_cli_constants.py::test_a_project_command_sets_a_constant_by_its_declared_name"
+reason = "`check`, `emit-sql` and `explain` take `--set` with `--project`. The help of `check` says so; a command that 0.2.3 refused because it had both options (`--set and --project are mutually exclusive`) goes on to read the project and reports that this directory has none (kind config_read), exit 2 as before."
+
+[[row]]
 id = "RG-P95-1"
 category = "R-OPEN"
 between = "anchor~current"

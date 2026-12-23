@@ -731,7 +731,8 @@ large relation, filter the relation itself.
 
 ### Top-level constants
 
-A single file may declare a constant at the top level:
+A single file, or a module of a project with explicit modules, may declare a
+constant at the top level:
 
 ```pietto
 cutoff: Date = "2024-01-31"
@@ -755,9 +756,9 @@ a source reads is part of its identity, so `postgres.table(name)` with a
 constant `name` is PIE-S2391. Each read is the constant's literal at the
 read, typed as declared: a `Date` constant is a `Date` (so `year(cutoff)` and
 `date_of(at) == cutoff` work, and comparing it with a Text field is a type
-error), and PostgreSQL and MySQL SQL write it as `DATE '2024-01-31'` /
-`TIMESTAMP '2024-01-31 08:30:00.250000'`. MySQL writes a `Timestamp` with
-all six fractional digits, also when they are zero
+error), and single-file PostgreSQL and MySQL SQL write it as
+`DATE '2024-01-31'` / `TIMESTAMP '2024-01-31 08:30:00.250000'`. MySQL writes
+a `Timestamp` with all six fractional digits, also when they are zero
 (`TIMESTAMP '2024-01-31 08:30:00.000000'`), because it types the literal by
 its digits and a `Timestamp` field is a `DATETIME(6)`; PostgreSQL writes
 them only when they are not zero. `Bool`, `Int`, `Float` and `Text` reads
@@ -765,14 +766,16 @@ emit exactly the literal written. A constant changes only SQL bytes,
 never a semantic fact. `explain` shows each read after substitution: a
 projection that only reads a constant is a `literal` of the declared type. So
 that a name has one meaning, a constant named like any other name declared in
-the file (definition, field, parameter, let, output, window, binding, import)
+the file or module (definition, field, parameter, let, output, window, binding,
+import)
 or like a built-in function (`lower`, `count`, `Float`, ...) is PIE-S2391; a
 constant alone is never a GROUP BY or ORDER BY key (a key computed from one is
 checked as the same key written with the literal), and a SELECT item that
 only reads a constant names its output (`as_of = cutoff`).
 
 `--set NAME=VALUE` on `check`, `emit-sql` and `explain` (repeatable) changes
-one constant for that run. The VALUE is read as a literal of the declared
+one constant for that run; project commands take it too
+([Constants in projects](#constants-in-projects)). The VALUE is read as a literal of the declared
 type, never as source text: `True`/`true`/`False`/`false`; digits with
 optional `_` and a leading `-` (`Float` needs a decimal point, and an `Int`
 lies from -9223372036854775808 to 9223372036854775807); any UTF-8
@@ -780,18 +783,122 @@ text for `Text` (no quotes); `YYYY-MM-DD` and `YYYY-MM-DD HH:MM:SS[.ffffff]`.
 The SQL is byte-identical to writing the value in the file. `--set` never
 decides whether the file is valid: an initializer that is not one literal of
 its type keeps its own error (PIE-S2391, or PIE-S2387 for `now()`). Usage errors
-(exit 2): a name set twice, a name no constant declares, a value that is not
-a literal of the type, and `--set` with `--project`; `migrate` and `fmt` take
-no `--set`.
+(exit 2): a name set twice, a name no constant declares, and a value that is
+not a literal of the type; `migrate` and `fmt` take no `--set`.
 
 A top-level line is a constant when it starts with `name:` and holds an `=`
 outside parentheses; any other top-level line parses as it did before
 constants existed.
 
-Constants exist only in single files. In an EXPLICIT_MODULES project a
-constant is PIE-S2392 pointing to a query header parameter; in a LEGACY_FLAT
-project PIE-S2392 points to `schema_version = 2`. A single-file query header
-parameter stays PIE-S2346, whose message now points to constants.
+A single-file query header parameter is PIE-S2346, whose message points to
+constants. A `schema_version = 1` project has no constants: each one is
+PIE-S2392, which points to `schema_version = 2`.
+
+#### Constants in projects
+
+In a project with explicit modules (`schema_version = 2`, or `4` for a package
+tree) a constant means what it means in a single file, and each module declares
+its own. A module exports a constant and another imports it as they do a
+`def`, with the kind `constant` on the item:
+
+```pietto PIE-S2708
+export constant cutoff, constant page_size
+
+cutoff: Date = "2024-01-31"
+
+page_size: Int = 50
+```
+
+```pietto PIE-S2708 PIE-S2102 PIE-S2307
+from "limits.pietto" import constant cutoff as since, constant page_size
+
+shape Order:
+    id: Int
+    placed: Date
+
+source orders: Order = postgres.table("app.orders")
+
+query recent:
+    from orders
+    where placed >= since
+    select:
+        id
+    order by id
+    limit page_size
+```
+
+- The importing module reads the value under the name that its import binds.
+  A re-export chains as any other, and a package imports a constant that a
+  module of a direct dependency exports. A constant that is not exported stays
+  private to its module; a `def` or relationship that another module imports
+  still reads the constants of its own module.
+- An imported name follows the rule for the names of constants, in the
+  importing module. One that equals a top-level declaration or another import
+  there is PIE-S2706 at the import item, as for a `def`; one that equals a
+  field, parameter, let, output, window or binding there or a built-in function
+  is PIE-S2391 at the import item.
+- A constant, declared or imported, may not have the name of a column that an
+  import of a type or relation may bring into its module, whether or not the
+  module reads that column: a field of the shape or source, an output of the
+  table or query, or an output of a relation `let` that it, or a relation that
+  it reads, collects. That is PIE-S2391 at the constant or its import item. The
+  other names of the exporting module stay free: a field that a query reads and
+  does not select, and what the module does not export.
+- An import or export item that names no constant or names it under another kind
+  gets the errors of every other kind (PIE-S2704, PIE-S2705). A constant without
+  a valid value has its own error only: the reads of it, in its module and in
+  others, add none.
+- `constant` is a word of the language only as the kind of an import or export
+  item, where a name cannot stand; it stays a free name everywhere else, also
+  for a constant (`export constant constant`).
+
+`check`, `emit-sql` (one declaration or `--all`), `explain` (`--lineage` too),
+`capabilities`, `export-dbt` and `export-cube` take `--set NAME=VALUE` with
+`--project`, and [`compile_sql`, `compile_all_sql`](spec/python-compile-api-v1.md)
+and [`compile_query`](execution.md) take the same values as
+`constants={"NAME": "VALUE"}`. NAME is the name that the constant is declared
+with, never an import's alias, and every module that reads the constant gets
+the value. One module of the project must declare it: a name that several
+modules declare is a usage error that names them, and a constant of a
+dependency package cannot be set, because the package's own pin holds its
+value. The SQL is byte-identical to the SQL of the source with that value.
+Where a value was set, the compile records say so: the module's entry in the
+`sources` of an [SQL emission document](spec/project-cli-json-v2.md#emit-sql-result),
+and in the modules of a query bundle, lists each constant's `name` and `value`.
+Without a set value a record is what it was.
+
+Project SQL writes a `Bool`, `Int`, `Float` or `Text` read exactly as it
+writes that literal, a bound value under `--literal-policy bind-safe`
+included. A `Date` or `Timestamp` read is a typed literal,
+`CAST('2024-01-31' AS pg_catalog.date)` and
+`CAST('2024-01-31 08:30:00.250000' AS pg_catalog.timestamp)` for PostgreSQL,
+`CAST('2024-01-31' AS DATE)` and `CAST('...' AS DATETIME(6))` for MySQL,
+`CAST('2024-01-31' AS DATE)` and `CAST('...' AS TIMESTAMP)` for DuckDB and
+text for SQLite, whose dates are text. It stays a literal under `bind-safe`,
+and it stands wherever a field or a
+[header parameter](#query-header-parameters-in-explicit-module-projects) of
+its type may stand beside the operation: what an operation refuses for
+`Date` operands on a target, such as `quarter`, stays refused.
+The argument of an aggregate or window function is another matter, in a single
+file too: it takes a field, or a literal or constant of `Bool`, `Text`, `Int`
+or `Float` where the function admits one, and refuses a `Date` or `Timestamp`
+constant, as in `max(cutoff)` and `lag(cutoff, 1)` (PIE-S2104 or PIE-S2315).
+`execute()` runs a query that selects a `Date` constant as an output. It
+refuses one that selects a `Timestamp` constant or a value computed from such
+constants alone, such as `date_trunc("minute", since)`, as it refuses a
+PostgreSQL `Timestamp` parameter there (PIE-R1004 `QUERY_NOT_EXECUTABLE`,
+detail `MEANING_OUTPUT`).
+
+A long `Text` constant costs its length once in `check`, however often it is
+read. The SQL holds its text at each read, so a statement whose `Text` literals
+alone pass the `sql_bytes` limit, 8 MiB, is refused before it is built
+(PIE-B1007 `sql_byte_limit_exceeded`; with bound values,
+`artifact_byte_limit_exceeded`), as its only blocker. The default of a `lag` or
+`lead` counts only when the finished SQL is measured.
+
+A constant is one value for the whole project, chosen when the SQL is
+compiled. A value that changes from one execution to the next is a query
+header parameter, which the database gets beside the SQL.
 
 ### Feature support by target
 
@@ -820,7 +927,7 @@ and [DuckDB projects](spec/duckdb-arrow-route-v1.md#admission).
 | Always-null numbers, D-12 ([Expressions](#expressions)) | typed NULL casts | typed NULL casts | `Int` arithmetic with `None`; `Float` and `Decimal` refused | as PostgreSQL |
 | `Float` equality ([Float values](#float-values)) | comparisons, GROUP BY and direct-column DISTINCT on one source, set forms in projects only | comparisons and GROUP BY. GROUP BY beside a wide `Text` key may split `-0.0` and `0.0` | comparisons, GROUP BY, DISTINCT, ORDER BY, every set form, window `partition by` and `order by`, `string_agg` order keys and FULL JOIN equalities, also over a window `percent_rank` or `cume_dist` result | comparisons with a literal or header parameter, ordering inequalities, `in` and `not in` (a literal list only when its value or all of its options read no row, a read of a let with `capture` lines only as a SELECT item (since `0.1.12`)), `nullif`, relation ORDER BY, single-column DISTINCT on a finite DOUBLE and every set form, that one also over a window `percent_rank` or `cume_dist` result; `==`, `!=` and `same_value` of two `Float` fields in the qualified same-row, JOIN and `not any(...)` forms, and GROUP BY of one to three keys in the qualified one-source forms, of [Float values](#float-values), and `same_value` in the null-safe JOIN statements of [Expressions](#expressions); the other forms refused (PIE-B1003) |
 | JOIN aggregates without fan-out ([Aggregates](#aggregates-and-grouping)) | accepted | accepted | accepted | accepted; `sum(Int)` stays PIE-B1004 outside the guarded `SUM` of the [MySQL project sum(Int) forms](#mysql-project-sumint-forms), the S03 JOIN and two-level forms and MC's JOIN families among them |
-| Top-level constants and `--set` ([Top-level constants](#top-level-constants)) | literals; `DATE '...'`, `TIMESTAMP '...'` | as PostgreSQL; a `Timestamp` always with six fractional digits, a `DATETIME(6)` | refused (PIE-S2392) | refused (PIE-S2392) |
+| Top-level constants and `--set` ([Top-level constants](#top-level-constants)) | literals; `DATE '...'`, `TIMESTAMP '...'` | as PostgreSQL; a `Timestamp` always with six fractional digits, a `DATETIME(6)` | literals; `CAST('...' AS pg_catalog.date)`, `CAST('...' AS pg_catalog.timestamp)` ([Constants in projects](#constants-in-projects)) | literals; `CAST('...' AS DATE)`, `CAST('...' AS DATETIME(6))` |
 | Project aggregate arguments ([Aggregates](#aggregates-and-grouping)): `count`/`count_distinct` of `Text`, `Bool`, `Float`, `Decimal`; `min`/`max` of `Float`, `Decimal`; `sum`/`avg` of `Float`; a row expression argument (`sum(qty * 2)`) | emitted (unchanged) | emitted (unchanged) | emitted, also an argument holding a scalar call over JOIN rows (`count(lower(r.label))`); direct `sum(Decimal(p, s))` emits as checked `numeric(p + 19, s)` only for `p + 19 <= 65`; Decimal `avg` and other Decimal sum shapes stay PIE-B1004 | as PostgreSQL for a single finite DOUBLE in `count_distinct` and for signed integer arithmetic such as `sum(qty * 2)`. Float `sum` and `avg` of a column are [Float totals](#float-totals). Decimal `sum` requires a single whole-source sum, a non-null unique `Int` key and `p <= 43`. A direct `sum(Int)` needs a [guarded form](#mysql-project-sumint-forms) |
 | `count_distinct(a, b, ...)` ([Aggregates](#aggregates-and-grouping)) | `COUNT(DISTINCT CASE WHEN a IS NOT NULL AND b IS NOT NULL THEN ROW(a, b) END)` | `COUNT(DISTINCT a, b)` | as PostgreSQL single file, `schema_version = 2` (PIE-S2334 in a `schema_version = 1` project), also over JOIN rows | `COUNT(DISTINCT a, b)` on direct signed `Int`, `Bool` and binary-collated NO PAD `Text` fields |
 | `len(c.xs)`, `sum(o.f for o in c.xs ...)`, `any(t for o in c.xs)` ([Nested relations](#nested-relations-collect-and-unnest)) | `sum` and `any` refused at check (PIE-S2334; a single file collects no list); `len(c.xs)` has no list to read (PIE-S2102 for an unknown field, or only the Collect's own refusals) | as PostgreSQL | the count column; `sum` and `any` a scalar subquery over `pg_catalog.unnest` of the list's arrays | refused (PIE-B1003 `collect_not_admitted`) |
@@ -3648,13 +3755,13 @@ never from a named relation or source. Each column is `name: Type`, never
 None, or `name: Type | None`, with Type one of `Bool`, `Int`, `Float` or `Text`
 (PIE-S2361 otherwise; a repeated name is PIE-S2001). Each row has one cell per
 column (PIE-S2362). A cell is a fixed literal, a signed number included; a
-name, parameter, call or other expression is PIE-S2363. A cell matches its
-column's declared type and nullability: an `Int` is within the signed 64-bit
-range, an integer literal is not a `Float`, and `None` appears only in a
-nullable column (PIE-S2364). A body has at most 1,000 rows and 64 columns
-(PIE-S2365). Rows keep their order and duplicates, and the header alone is a
-zero-row relation with its complete schema. A VALUES body has no key, no
-functional dependency and an unknown grain.
+name, a constant's included, parameter, call or other expression is PIE-S2363.
+A cell matches its column's declared type and nullability: an `Int` is within
+the signed 64-bit range, an integer literal is not a `Float`, and `None`
+appears only in a nullable column (PIE-S2364). A body has at most 1,000 rows
+and 64 columns (PIE-S2365). Rows keep their order and duplicates, and the
+header alone is a zero-row relation with its complete schema. A VALUES body has
+no key, no functional dependency and an unknown grain.
 
 Project SQL writes every VALUES column alias and every cell, `NULL` included,
 inside a CAST to its column's declared type, so no column name or type is left
@@ -8985,7 +9092,7 @@ importing module can write. Elsewhere `package:` starts an ordinary path. See
 [Compiling a package-root project](project-package.md#compiling-a-package-root-project).
 
 The admitted kinds are `type`, `enum`, `shape`, `source`, `table`, `query`,
-`def` and `relationship`. An import must name the kind that the target exports: `shape customers` for an
+`def`, `relationship` and `constant`. An import must name the kind that the target exports: `shape customers` for an
 exported `source customers` is PIE-S2705, which names the exported kind.
 Re-exports chain through any number of modules. Module resolution preserves declaring identity, visibility, every collision,
 dependency evidence, provenance and lineage; it never chooses a first or last

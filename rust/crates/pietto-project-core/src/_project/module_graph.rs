@@ -1788,12 +1788,14 @@ pub fn _diagnostic_fact_from_binding_collision(
         .chain(requests.iter().map(|item| _import_binding_span(ast, item)))
         .map(|span| _location(&span, owner))
         .collect();
-    // The hint names the first def or relationship item of the bindings.
+    // The hint names the first def, relationship or constant item of the bindings.
     for item in &requests {
         let kind = ast.get(item.source_item).declaration_kind;
         if matches!(
             kind,
-            ModuleDeclarationKind::Def | ModuleDeclarationKind::Relationship
+            ModuleDeclarationKind::Def
+                | ModuleDeclarationKind::Relationship
+                | ModuleDeclarationKind::Constant
         ) {
             message += &format!("; import {} {} as <name>", kind.value(), item.exported_name);
             break;
@@ -2203,16 +2205,16 @@ fn _another_kind(
     Some(message)
 }
 
-/// [`_another_kind`] of a relation or type import of a def or relationship of `target`, which
-/// the binder's catalogs leave out (the callable view binds them), so it finds no entry.
+/// [`_another_kind`] of a relation or type import of a def, relationship or constant of `target`,
+/// which the binder's catalogs leave out (the callable view binds them), so it finds no entry.
 fn _callable_kind(
     ast: &Ast,
     target: &ProjectParsedInput,
     name: &str,
     imported: &str,
 ) -> Option<String> {
-    use ProjectSymbolKind::{Def, Relationship};
-    let found = |found: [(ProjectSymbolKind, bool); 2]| -> HashSet<ProjectSymbolKind> {
+    use ProjectSymbolKind::{Constant, Def, Relationship};
+    let found = |found: [(ProjectSymbolKind, bool); 3]| -> HashSet<ProjectSymbolKind> {
         found
             .into_iter()
             .filter_map(|(kind, found)| found.then_some(kind))
@@ -2233,6 +2235,13 @@ fn _callable_kind(
                 .iter()
                 .any(|item| ast.get(*item).name == name),
         ),
+        (
+            Constant,
+            target
+                .constants
+                .iter()
+                .any(|(item, _)| ast.get(*item).name == name),
+        ),
     ]);
     let exported = found([
         (Def, target.exported_defs.iter().any(|item| item == name)),
@@ -2242,6 +2251,13 @@ fn _callable_kind(
                 .exported_relationships
                 .iter()
                 .any(|item| item == name),
+        ),
+        (
+            Constant,
+            target
+                .constants
+                .iter()
+                .any(|(item, exported)| *exported && ast.get(*item).name == name),
         ),
     ]);
     _another_kind(imported, name, &exported, &declared)

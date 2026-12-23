@@ -1274,7 +1274,7 @@ fn within(a: &[Arc<ProjectSQLSourceAssociation>], b: &[Arc<ProjectSQLSourceAssoc
 /// tests/test_plan_source_maps.py::test_literal_transport_reverse_identity_and_exact_coordinates
 #[test]
 fn test_literal_transport_reverse_identity_and_exact_coordinates() {
-    let wanted = |v: &LiteralValue| matches!(v, LiteralValue::Str(s) if s == "é\n😀");
+    let wanted = |v: &LiteralValue| matches!(v, LiteralValue::Str(s) if &**s == "é\n😀");
     for policy in [BIND, PRESERVE] {
         let product = product("literal_tags", policy);
         let (plan, value, view, ast) = (

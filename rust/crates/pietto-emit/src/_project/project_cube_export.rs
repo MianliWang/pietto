@@ -7,6 +7,7 @@ use super::project_sql_emission_ast::{field_premise_problems, resolved_represent
 use super::project_sql_emission_sets::NULLABILITY;
 use pietto_argparse::Version;
 use pietto_ast::ast_nodes::{Definition, Expr};
+use pietto_project::_project::constants::ConstantSetting;
 use pietto_project_core::_project::model::ProjectResolvedTypeKind;
 use pietto_project_core::_project::module_package_compilation::_dependency_package;
 use pietto_project_core::_project::project_ir_relational_properties::ProjectIROutputFieldOccurrence;
@@ -31,6 +32,7 @@ pub struct ExportRequest<'a> {
     pub time_dimensions: bool,
     pub project: &'a PyStr,
     pub contract: &'a PyStr,
+    pub settings: &'a [ConstantSetting],
     pub module: Option<&'a PyStr>,
     pub kind: Option<&'a str>,
     pub name: Option<&'a PyStr>,
@@ -526,7 +528,13 @@ impl Cube {
 /// Validate the entire selection before creating any stdout bytes.
 pub fn run_export_cube(request: &ExportRequest<'_>, _python: Version) -> Arc<ProjectEmitResult> {
     let mut report = Report::new("cube");
-    let context = match _prepared(request.project, request.contract, 1000 - 9, "postgres") {
+    let context = match _prepared(
+        request.project,
+        request.contract,
+        request.settings,
+        1000 - 9,
+        "postgres",
+    ) {
         Ok(context) => context,
         Err(common) => {
             report.outcome(&common);

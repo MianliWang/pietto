@@ -852,14 +852,7 @@ pub fn _matching_aggregate_let_output(
 
 /// py: `semantic/satisfying.py:690`
 pub fn _literal_value_type(ast: &Ast, expression: Id<LiteralExpr>) -> Arc<ValueType> {
-    let name = match ast.get(expression).value {
-        LiteralValue::Bool(_) => "Bool",
-        LiteralValue::Str(_) => "Text",
-        LiteralValue::Int(_) => "Int",
-        LiteralValue::Float(_) | LiteralValue::Decimal(_) => "Float",
-        _ => return Arc::clone(&_UNKNOWN_VALUE_TYPE),
-    };
-    _builtin_value_type(name, EffectiveNullability::NonNull)
+    crate::semantic::expressions::resolved_literal_value_type(&ast.get(expression).value)
 }
 
 /// py: `semantic/satisfying.py:703`

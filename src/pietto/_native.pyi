@@ -1,7 +1,7 @@
 # The extension returns tagged tuples. The public Python wrappers unwrap
 # these into records or exceptions and supply the defaults for most calls.
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from os import PathLike
 from typing import BinaryIO, Literal, Never
 
@@ -130,6 +130,7 @@ def compile_query(
     dialect: str,
     emission_contract: str,
     literal_policy: str,
+    constants: Mapping[str, str] | None,
 ) -> _Query | _Compile: ...
 def export_bundle(
     template: CompiledTemplate,

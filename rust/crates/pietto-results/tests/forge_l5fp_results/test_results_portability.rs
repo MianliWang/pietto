@@ -58,6 +58,46 @@ fn test_document_limit_is_not_the_arrow_field_limit() {
     verify_result_contract(&ast, &contract, &verification).expect("contract");
 }
 
+/// A constant's read is a literal of its declared type in the document, a date included, which no
+/// source text writes.
+#[test]
+fn a_date_constant_is_a_literal_of_the_document() {
+    let text = "earliest: Date = \"2024-01-31\"\nlatest: Timestamp = \"2024-01-31 08:30:00.25\"\n\
+        type Day = Date:\n    ensure self >= earliest\n\
+        type Moment = Timestamp:\n    ensure self <= latest\n\
+        shape Row:\n    day: Day\n    moment: Moment\n\
+        source rows: Row = postgres.table(\"rows\")\n\
+        table result:\n    from rows\n    select:\n        day\n        moment\n";
+    let (ast, verification, contract) = contract(build_neutral("date_constant", text));
+    let exported =
+        export_result_contract(&ast, &contract, &verification, DocumentLimits::default())
+            .expect("export");
+    let bytes = String::from_utf8_lossy(exported.canonical_bytes()).into_owned();
+    for (kind, value) in [
+        ("Date", "2024-01-31"),
+        ("Timestamp", "2024-01-31T08:30:00.250000"),
+    ] {
+        assert_eq!(bytes.matches(&format!("\"kind\":\"{kind}\"")).count(), 1);
+        assert_eq!(bytes.matches(&format!("\"value\":\"{value}\"")).count(), 1);
+    }
+    decode_contract(bytes.as_bytes(), DocumentLimits::default()).expect("decoded");
+    for (written, other) in [
+        ("2024-01-31\"", "2024-02-30\""),
+        ("2024-01-31\"", "20240131\""),
+        ("08:30:00.250000", "08:30:00.25"),
+        ("08:30:00.250000", "08:30:00+00:00"),
+    ] {
+        assert_py_err!(
+            decode_contract(
+                bytes.replace(written, other).as_bytes(),
+                DocumentLimits::default()
+            ),
+            ContractDocumentError,
+            "NUMBER"
+        );
+    }
+}
+
 /// tests/test_results_portability.py::test_equivalent_file_construction_order_and_reference_limit
 #[test]
 fn test_equivalent_file_construction_order_and_reference_limit() {

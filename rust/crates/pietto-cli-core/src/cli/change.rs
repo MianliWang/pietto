@@ -68,7 +68,7 @@ impl Report {
         let root = pietto_project::py::StrOrPath::Path(path);
         let mut ast = Ast::new();
         let (project, checks) =
-            check_project_parse_with_checks(&mut ast, &root, ProjectAdmission::Default);
+            check_project_parse_with_checks(&mut ast, &root, ProjectAdmission::Default, &[]);
         let (semantic, ok, related) = if project.ok() {
             let (semantic, ok, related) = check_project_semantics(&mut ast, &project);
             let (semantic, ok) = with_check_diagnostics(&mut ast, checks, semantic, ok);

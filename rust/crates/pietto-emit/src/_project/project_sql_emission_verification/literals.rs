@@ -146,6 +146,7 @@ impl<'a> Tokens<'a> {
                 ValueNode::SQLAnchor(anchor) => {
                     let sql_type = parameters::SQL_TYPES
                         .iter()
+                        .chain(parameters::HEADER_SQL_TYPES)
                         .find(|(physical, _)| *physical == anchor.physical_type)
                         .ok_or("KeyError")?
                         .1;
@@ -209,6 +210,14 @@ fn decode_literal(token: &str, tag: &str, family: &str) -> Check<PyValue> {
                 return Err("ValueError: noncanonical binary64 spelling");
             }
             Ok(PyValue::Float(decoded))
+        }
+        "Date" | "Timestamp" => {
+            let text = token
+                .strip_prefix('\'')
+                .and_then(|t| t.strip_suffix('\''))
+                .ok_or("ValueError: civil literal token")?;
+            parameters::parameter_value(tag, &PyValue::Str(pyvalue::PyStr::from(text)))
+                .map_err(|_| "ValueError")
         }
         _ if family == "postgres" => {
             let body = token

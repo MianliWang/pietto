@@ -366,7 +366,7 @@ fn test_computed_literal_call_and_nested_partition_shapes_use_pie_s2103() {
                     });
                     Expr::WindowExpr(replaced(ast, outer, |window| window.spec = spec))
                 }
-                _ => literal(ast, LiteralValue::Str("id".to_owned())),
+                _ => literal(ast, LiteralValue::Str("id".into())),
             }
         });
         outcome.assert_unsupported("PIE-S2103");

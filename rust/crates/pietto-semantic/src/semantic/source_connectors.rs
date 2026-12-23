@@ -104,7 +104,7 @@ pub fn check_table_names(
         let forms = _table_name_forms(&connector_name);
         let text = match argument {
             Expr::LiteralExpr(literal) => match &ast.get(literal).value {
-                LiteralValue::Str(text) => Some(text.as_str()),
+                LiteralValue::Str(text) => Some(&**text),
                 _ => None,
             },
             _ => None,

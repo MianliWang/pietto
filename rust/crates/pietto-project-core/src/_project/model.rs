@@ -80,6 +80,8 @@ pub enum ProjectDiscoveryErrorKind {
     ProjectResource,
     /// `SOURCE_READ`
     SourceRead,
+    /// `USAGE`: a `--set` that the project cannot take.
+    Usage,
 }
 impl ProjectDiscoveryErrorKind {
     pub const ALL: &'static [Self] = &[
@@ -91,6 +93,7 @@ impl ProjectDiscoveryErrorKind {
         Self::ProjectGlob,
         Self::ProjectResource,
         Self::SourceRead,
+        Self::Usage,
     ];
     pub fn value(self) -> &'static str {
         match self {
@@ -102,6 +105,7 @@ impl ProjectDiscoveryErrorKind {
             Self::ProjectGlob => "project_glob",
             Self::ProjectResource => "project_resource",
             Self::SourceRead => "source_read",
+            Self::Usage => "usage",
         }
     }
 }
@@ -144,6 +148,12 @@ pub struct ProjectParsedInput {
     pub scalar_callables: Vec<pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::FunctionDef>>,
     pub exported_defs: Vec<String>,
     pub exported_relationships: Vec<String>,
+    /// Each constant the module declares, and whether it exports it: each read of one is its
+    /// literal in `script`, which declares none.
+    pub constants: Vec<(
+        pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::ConstantDef>,
+        bool,
+    )>,
     pub imported_relationships: Vec<(String, pyvalue::PyStr, String)>,
     pub imported_nodes: std::collections::BTreeSet<pietto_ast::ast_nodes::Span>,
     pub existence_generators:
@@ -152,9 +162,8 @@ pub struct ProjectParsedInput {
         Vec<std::sync::Arc<pietto_semantic::semantic::existence_generators::AnyValueInfo>>,
     pub authored_script: Option<pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::Script>>,
     /// Rust only: `script` is `check._callable_view(script)`, whose `definitions`
-    /// also hold the script's relationship templates in (line, column) order. A
-    /// Rust `Script` cannot hold a `RelationshipTemplate` among its definitions,
-    /// so the view is this flag; `module_catalog::script_definitions` reads it.
+    /// also hold the script's relationship templates and constants in (line, column)
+    /// order. A Rust `Script` cannot hold either among its definitions, so the view is this flag; `module_catalog::script_definitions` reads it.
     pub callable_view: bool,
 }
 impl ProjectParsedInput {
@@ -627,6 +636,8 @@ pub enum ProjectSymbolKind {
     Def,
     /// `RELATIONSHIP`
     Relationship,
+    /// `CONSTANT`
+    Constant,
 }
 impl ProjectSymbolKind {
     pub const ALL: &'static [Self] = &[
@@ -640,6 +651,7 @@ impl ProjectSymbolKind {
         Self::Derive,
         Self::Def,
         Self::Relationship,
+        Self::Constant,
     ];
     pub fn value(self) -> &'static str {
         match self {
@@ -653,6 +665,7 @@ impl ProjectSymbolKind {
             Self::Derive => "derive",
             Self::Def => "def",
             Self::Relationship => "relationship",
+            Self::Constant => "constant",
         }
     }
 }
@@ -5059,6 +5072,7 @@ pub fn _classify_project_definition(
         D::Definition(Definition::DeriveDef(_)) => (N::Callable, K::Derive),
         D::Definition(Definition::FunctionDef(_)) => (N::Callable, K::Def),
         D::RelationshipTemplate(_) => (N::Callable, K::Relationship),
+        D::ConstantDef(_) => (N::Callable, K::Constant),
         // `raise AssertionError(f"Unsupported project definition: ...")`; a check block never
         // reaches a project's semantics (`check::admit_input` reads it apart, and the lineage's
         // import bindings are built without it).

@@ -138,8 +138,9 @@ pub const DELETE: u16 = 136;
 pub const RECURSIVE: u16 = 137;
 pub const ANCHOR: u16 = 138;
 pub const STEP: u16 = 139;
+pub const CONSTANT: u16 = 140;
 pub const EOF: u16 = 0xFFFF;
-pub const SYMBOLIC: [&str; 140] = [
+pub const SYMBOLIC: [&str; 141] = [
     "<INVALID>",
     "TYPE",
     "ENUM",
@@ -280,6 +281,7 @@ pub const SYMBOLIC: [&str; 140] = [
     "RECURSIVE",
     "ANCHOR",
     "STEP",
+    "CONSTANT",
 ];
 pub const LITERAL: [&str; 113] = [
     "<INVALID>",

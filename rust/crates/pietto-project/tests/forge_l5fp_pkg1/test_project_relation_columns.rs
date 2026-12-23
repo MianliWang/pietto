@@ -46,7 +46,7 @@ fn test_a_completion_that_raises_is_reported_without_relations() {
             "project_completed_semantics.build_project_completed_semantic_result",
             raising,
         );
-        let result = build_project_relation_columns(flat("").path());
+        let result = build_project_relation_columns(flat("").path(), &[]);
         assert_eq!(result.exit_code, 2);
         assert!(result.diagnostics.is_empty() && result.relations.is_none());
         let errors: Vec<_> = (result.cli_errors.iter())
@@ -54,7 +54,7 @@ fn test_a_completion_that_raises_is_reported_without_relations() {
             .collect();
         assert_eq!(errors, [UNAVAILABLE]);
     }
-    let result = build_project_relation_columns(flat("").path());
+    let result = build_project_relation_columns(flat("").path(), &[]);
     assert_eq!(result.exit_code, 0);
     assert!(result.cli_errors.is_empty() && result.relations.is_some());
 }
@@ -74,7 +74,7 @@ fn an_aggregate_over_a_predicate_of_an_unknown_relation_reports_it() {
             ),
         ],
     );
-    let result = build_project_relation_columns(project.path());
+    let result = build_project_relation_columns(project.path(), &[]);
     assert_eq!(result.exit_code, 1);
     assert!(result.cli_errors.is_empty() && result.relations.is_none());
     let found: Vec<_> = (result.diagnostics.iter())
@@ -179,7 +179,7 @@ fn test_an_enum_whose_declaring_module_is_not_proven_is_unavailable() {
             "{case}"
         );
     }
-    let refused = build_project_relation_columns(flat("        nothing = None\n").path());
+    let refused = build_project_relation_columns(flat("        nothing = None\n").path(), &[]);
     assert_eq!(refused.exit_code, 2);
     assert!(refused.relations.is_none());
     let errors: Vec<_> = (refused.cli_errors.iter())

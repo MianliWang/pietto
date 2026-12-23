@@ -54,6 +54,7 @@ fn test_complete_admitted_family_correspondence() {
                 &PyStr::from("result"),
                 "mysql",
                 &PyStr::from("contract.json"),
+                &[],
                 "preserve",
             )
             .expect("live emission");

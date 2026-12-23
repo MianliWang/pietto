@@ -14,7 +14,7 @@ physical column of each source field. The JSON document is
 
 ```text
 pietto explain --lineage PATH [--check-mode MODE] [--set NAME=VALUE] [--uses SOURCE.FIELD] [--format text|json|openlineage]
-pietto explain --lineage --project ROOT [--module MODULE] [--emission-contract FILE] [--uses SOURCE.FIELD] [--format text|json|openlineage]
+pietto explain --lineage --project ROOT [--module MODULE] [--emission-contract FILE] [--set NAME=VALUE] [--uses SOURCE.FIELD] [--format text|json|openlineage]
 ```
 
 The Python call `pietto.compiler.lineage(path=None, *, project=None,
@@ -43,7 +43,10 @@ refuses JOIN relations there (`PIE-I1000`) and points here.
 `--module`, `--emission-contract`, `--uses` and `--format openlineage` need
 `--lineage`; `--module` and `--emission-contract` need `--project`; `--uses`
 and `--format openlineage` exclude each other.
-`--check-mode` and `--set` keep their file meaning. A project reads as
+`--check-mode` keeps its file meaning, and `--set` changes a constant of the
+file or, with `--project`, [of the project](../language.md#constants-in-projects).
+A `--set` that a project refuses is in `cli_errors`, as for
+`explain --project`. The Python call takes no constants. A project reads as
 `explain --project` reads it ([dispatch](project-relation-columns-v1.md#dispatch)):
 a `schema_version = 2` project or a `schema_version = 4` package root.
 
