@@ -1341,6 +1341,238 @@ def test_mysql_compares_a_not_any_beside_an_any_that_it_may_run_again(
     assert sql.count(") = 1)") == compared
 
 
+# Each asof JOIN reads a LATERAL table that MySQL fills again for each row of the relation
+# before it.
+PRICED = """shape Order:
+    id: Int
+    kind: Int
+    day: Timestamp
+    cost: Int | None
+shape Price:
+    price_key = unique(kind, day)
+    kind: Int
+    day: Timestamp
+    price: Int
+source orders: Order = mysql.table("app.orders")
+source parts: Order = mysql.table("app.parts")
+source prices: Price = mysql.table("app.prices")
+table priced:
+    from orders
+    asof left join prices on prices.kind == orders.kind and prices.day <= orders.day
+    select:
+        id = orders.id
+        price = prices.price
+table partly:
+    from orders
+    left join parts on parts.id == orders.id
+    select:
+        id = orders.id
+        kind = orders.kind
+        day = orders.day
+        cost = parts.cost
+table asked:
+    from orders
+    where any(p.id == orders.id for p in parts)
+    select:
+        id
+        kind
+        day
+table charged:
+    from orders
+    asof inner join prices on prices.kind == orders.kind and prices.day <= orders.day
+    select:
+        id = orders.id
+        price = prices.price
+"""
+LATEST = (
+    "    asof left join prices on prices.kind == {0}.kind and prices.day <= {0}.day\n"
+)
+ASOF = LATEST.format("orders")
+PART = "    {} join parts on parts.id == orders.id\n"
+LEFTS = "".join(
+    f"    let p{n} = parts\n    left join p{n} on p{n}.id == orders.id\n"
+    for n in range(3)
+)
+LEFTS_TESTED = "    where p0.cost > 1 and p1.cost > 1 and p2.cost > 1\n"
+
+
+@pytest.mark.parametrize(
+    ("body", "having", "limits"),
+    [
+        pytest.param(
+            "    from orders\n" + PART.format("inner") + ASOF, 1, 0, id="inner"
+        ),
+        pytest.param("    from orders\n" + PART.format("left") + ASOF, 0, 0, id="left"),
+        pytest.param(
+            "    from orders\n" + ASOF + PART.format("inner"), 1, 0, id="after"
+        ),
+        # MySQL makes an INNER JOIN of a LEFT JOIN whose row without a match a later condition
+        # drops, and the LIMIT keeps that condition out of the LEFT JOIN.
+        pytest.param(
+            "    from orders\n"
+            + PART.format("left")
+            + ASOF
+            + "    where parts.cost > 1\n",
+            0,
+            1,
+            id="left, then a condition on it",
+        ),
+        pytest.param(
+            "    from orders\n"
+            + ASOF
+            + PART.format("left")
+            + "    where parts.cost > 1\n",
+            1,
+            0,
+            id="a left after it, then a condition on it",
+        ),
+        pytest.param(
+            "    from orders\n"
+            + PART.format("left")
+            + ASOF
+            + "    where orders.cost > 1\n",
+            0,
+            0,
+            id="left, then another condition",
+        ),
+        pytest.param(
+            "    from partly\n"
+            + LATEST.format("partly")
+            + "    where partly.cost > 1\n",
+            0,
+            1,
+            id="a condition on a LEFT JOIN in a relation",
+        ),
+        pytest.param(
+            "    from orders\n"
+            + ASOF
+            + "    where any(p.id == orders.id for p in parts)\n",
+            1,
+            0,
+            id="an any after it",
+        ),
+        pytest.param(
+            "    from orders\n"
+            + ASOF
+            + "    where not any(p.id == orders.id for p in parts)\n",
+            0,
+            0,
+            id="a not any after it",
+        ),
+        pytest.param(
+            "    from asked\n" + LATEST.format("asked"), 1, 0, id="an any before it"
+        ),
+        pytest.param(
+            "    from orders\n    inner join priced on priced.id == orders.id\n",
+            1,
+            0,
+            id="in a relation that a JOIN reads",
+        ),
+        pytest.param(
+            "    from orders\n    left join priced on priced.id == orders.id\n",
+            0,
+            0,
+            id="in a relation that a LEFT JOIN reads",
+        ),
+        # Each read has its own copy of the relation's SQL, and the relation keeps its own.
+        pytest.param(
+            "    from priced\n    let other = priced\n"
+            "    inner join other on other.id == priced.id\n",
+            3,
+            0,
+            id="in a relation that is read twice",
+        ),
+        pytest.param(
+            "    from orders\n    inner join parts on parts.id == orders.id"
+            " and any(c.id == orders.id for c in charged)\n",
+            1,
+            0,
+            id="in the any of an INNER JOIN",
+        ),
+        pytest.param(
+            "    from orders\n    where any(\n        p.id == orders.id and"
+            " any(c.id == p.id for c in charged) for p in parts\n    )\n",
+            1,
+            0,
+            id="in the any of an any",
+        ),
+        # Under the RIGHT JOIN MySQL makes no semijoin of the outer `any`, but one of the inner.
+        pytest.param(
+            "    from orders\n    where any(\n        c.id == orders.id and"
+            " any(p.id == c.id for p in parts) for c in charged\n    )\n"
+            "    right join partly on partly.id == orders.id\n",
+            1,
+            0,
+            id="beside the any of an any before a RIGHT JOIN",
+        ),
+        # One relation holds all of the LEFT JOINs, or the asof JOIN before them.
+        pytest.param(
+            "    from orders\n" + LEFTS + ASOF + LEFTS_TESTED,
+            0,
+            1,
+            id="several lefts, then a condition on them",
+        ),
+        pytest.param(
+            "    from orders\n" + ASOF + LEFTS + LEFTS_TESTED,
+            1,
+            0,
+            id="several lefts after it, then a condition on them",
+        ),
+    ],
+)
+def test_mysql_keeps_a_lateral_table_apart_from_the_joins_beside_it(
+    tmp_path: Path, body: str, having: int, limits: int
+) -> None:
+    """MySQL 8.4.12 joins an asof JOIN's rows to the wrong rows where a hash JOIN that feeds
+    it goes to disk: the other JOINs of such a SELECT, a required `any` among them, stand
+    in a relation that MySQL does not merge, and outer JOINs, which it runs right, stay."""
+    source = f"{PRICED}query result:\n{body}    select:\n        a = 1\n"
+    run = cli_public.emit_sql(tmp_path, source, "mysql", "--format", "json")
+
+    assert run.code == 0, run.json
+    sql = run.json["artifacts"][-1]["sql"]
+    assert sql.count("\nHAVING TRUE\n)") == having
+    assert sql.count("\nLIMIT 18446744073709551615\n)") == limits
+
+
+def test_mysql_keeps_an_ordered_relation_apart_from_a_join_by_the_limit(
+    tmp_path: Path,
+) -> None:
+    """No HAVING can follow the ORDER BY of the relation with the asof JOIN."""
+    source = (
+        PRICED + "    order by:\n        orders.id\nquery result:\n    from orders\n"
+        "    inner join charged on charged.id == orders.id\n    select:\n        a = 1\n"
+    )
+    run = cli_public.emit_sql(tmp_path, source, "mysql", "--format", "json")
+
+    assert run.code == 0, run.json
+    sql = run.json["artifacts"][-1]["sql"]
+    assert "HAVING TRUE" not in sql
+    assert sql.count("\nLIMIT 18446744073709551615\n)") == 1
+
+
+def test_mysql_refuses_a_value_that_each_table_doubles_over_an_outer_join(
+    tmp_path: Path,
+) -> None:
+    """A column of a LEFT JOIN that each of 40 tables reads twice stays one column of it to
+    the rule above, and the relation is refused for its size."""
+    source = (
+        PRICED
+        + "table t0:\n    from partly\n"
+        + LATEST.format("partly")
+        + "    select:\n        id = partly.id\n        x = partly.cost\n"
+        + "".join(
+            f"table t{n}:\n    from t{n - 1}\n    select:\n        id\n        x = x + x\n"
+            for n in range(1, 40)
+        )
+        + "query result:\n    from t39\n    where x > 3\n    select a = id\n"
+    )
+    run = cli_public.emit_sql(tmp_path, source, "mysql", "--format", "json")
+
+    assert (run.code, set(run.codes)) == (1, {"PIE-B1000"})
+    assert "100000 expression nodes" in run.json["diagnostics"][0]["message"]
+
+
 @pytest.mark.parametrize("name", ["__pietto_chain", "__pietto_full"])
 @pytest.mark.parametrize("join", ["right", "full"])
 def test_mysql_derived_tables_take_no_name_of_a_relation(

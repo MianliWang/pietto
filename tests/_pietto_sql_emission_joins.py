@@ -10,12 +10,16 @@ from _pietto_sql_emission_state import _State
 
 class _Joins(_State):
     def every_row(self, block, body):
-        """MySQL's largest LIMIT, which keeps MySQL from merging the relation."""
+        """MySQL's largest LIMIT, which keeps MySQL from merging the relation, or a HAVING,
+        which does so too but takes a reader's conditions."""
         if self.peek() == "every_row":
             self.take("syntax", "every_row", " LIMIT 18446744073709551615", block)
             body["every_row"] = "no outer JOIN needs it"
             for column in body["outgoing"]:
                 column["limited"] = True
+        elif self.peek() == "kept_apart":
+            self.take("syntax", "kept_apart", " HAVING TRUE", block)
+            body["kept_apart"] = "no LATERAL table needs it"
 
     def never_null(self, column):
         nullable = column["realization"]["nullable"]

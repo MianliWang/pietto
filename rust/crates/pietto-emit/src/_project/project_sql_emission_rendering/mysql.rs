@@ -305,12 +305,8 @@ fn rerun_relations(
         }
         let right = &join.inputs.1.producer;
         if join.membership.is_some() && !rowless(join) {
-            let condition = join.predicate.as_ref();
-            rerun(
-                right,
-                condition.filter(|_| !nullable.contains(unit)),
-                Place::Rerun,
-            );
+            // Also where it compares with 1: the tests inside it are semijoins still.
+            rerun(right, join.predicate.as_ref(), Place::Rerun);
         } else if lateral_body(join).is_some() {
             rerun(right, None, Place::Once);
         }
@@ -417,6 +413,321 @@ pub(super) fn limited(unit: &Unit) -> bool {
     matches!(unit, Unit::Result(body) if body.limit.is_some())
 }
 
+/// The units that MySQL must not merge beside a LATERAL table: `mysql_laterals::kept_apart` of
+/// the statement, each with whether it ends in the LIMIT that keeps every row, and in
+/// `HAVING TRUE` otherwise. `nullable` are its `nullable_units`, and `stored` the units that end
+/// in that LIMIT anyway.
+pub fn laterals_apart(
+    ast: &Ast,
+    units: &[Unit],
+    nullable: &HashSet<Unit>,
+    stored: &HashSet<Unit>,
+) -> HashMap<Unit, bool> {
+    let mut laterals = Laterals {
+        ast,
+        nullable,
+        stored,
+        selects: Vec::new(),
+        at: HashMap::new(),
+        filled: HashMap::new(),
+    };
+    for unit in units {
+        laterals.unit(unit);
+    }
+    let found = mysql_laterals::kept_apart(&laterals.selects);
+    (laterals.at.into_iter())
+        .filter_map(|(unit, at)| {
+            // No HAVING can follow an ORDER BY.
+            let ordered = matches!(&unit, Unit::Result(body) if body.order.is_some());
+            let limit = *found.get(&at)? || ordered;
+            Some((unit, limit))
+        })
+        .collect()
+}
+
+/// Reads the units of a statement as the SELECTs of `mysql_laterals`.
+struct Laterals<'a> {
+    ast: &'a Ast,
+    nullable: &'a HashSet<Unit>,
+    stored: &'a HashSet<Unit>,
+    selects: Vec<Select>,
+    at: HashMap<Unit, usize>,
+    /// The outer JOINs that may fill a column with NULL, by its terminal.
+    filled: HashMap<PlanRef, BTreeSet<usize>>,
+}
+
+impl Laterals<'_> {
+    fn unit(&mut self, unit: &Unit) {
+        for root in row_value_roots(std::slice::from_ref(unit)) {
+            let ValueRoot::Value(value) = root else {
+                continue;
+            };
+            for node in spliced_value_nodes(&[value]) {
+                if let RowValue::SQLBlockRead(read) = &node {
+                    let mut select = Select::default();
+                    self.test(read, &mut select);
+                    self.selects.push(select);
+                }
+            }
+        }
+        let mut select = match unit {
+            Unit::Join(join) => self.join(join, !self.nullable.contains(unit)),
+            Unit::Row(body) => {
+                let mut select = Select::default();
+                if let Some(read) = scanned(body) {
+                    self.relation(&Producer::Unit(read), &mut select, true, true);
+                }
+                if let Some(predicate) = &body.predicate {
+                    select.tested.extend(self.columns(&predicate.value, true));
+                    if !self.nullable.contains(unit) {
+                        self.tests(&predicate.value, where_place(body), &mut select);
+                    }
+                }
+                select
+            }
+            Unit::Result(body) => {
+                let mut select = Select::default();
+                let read = Producer::Unit(Unit::Row(body.scan.body.clone()));
+                self.relation(&read, &mut select, true, true);
+                select
+            }
+            Unit::Set(_) | Unit::Values(_) => return,
+        };
+        select.merges = merged_inputs(unit).is_some() && !self.stored.contains(unit);
+        self.at.insert(unit.clone(), self.selects.len());
+        if select.merges {
+            self.publish(unit);
+        }
+        self.selects.push(select);
+    }
+
+    fn join(&mut self, join: &JoinBody, bare: bool) -> Select {
+        use AuthoredJoinKind::{Cross, Inner};
+        let (left, right) = &join.inputs;
+        let on = join.predicate.as_ref();
+        let inner = matches!(join.kind(), Inner | Cross);
+        // An outer JOIN drops rows of the input that it fills with NULL alone.
+        let sides = join_sides(join);
+        let drops = |scope: Option<&Arc<SQLSymbol>>| {
+            inner
+                || scope.is_none_or(|scope| {
+                    (sides.iter())
+                        .any(|(input, extended, _)| *extended && Arc::ptr_eq(scope, &input.symbol))
+                })
+        };
+        let mut select = Select::default();
+        self.relation(&left.producer, &mut select, true, bare);
+        let mut tested: BTreeSet<usize> = (join.equalities.iter())
+            .flat_map(|pair| {
+                [
+                    (&pair.left_scope, &pair.left),
+                    (&pair.right_scope, &pair.right),
+                ]
+            })
+            .filter(|(scope, _)| join.membership.is_some() || drops(scope.as_ref()))
+            .flat_map(|(_, column)| self.fills(&column.terminal))
+            .collect();
+        if let Some(membership) = join.membership {
+            let mut test = Select {
+                tested,
+                ..Select::default()
+            };
+            self.relation(&right.producer, &mut test, true, true);
+            if let Some(on) = on {
+                test.tested.extend(self.columns(on, true));
+                self.tests(on, Place::Rerun, &mut test);
+            }
+            if bare && membership == "exists" && !rowless(join) {
+                select.joins = true;
+                select.reads.extend(test.reads);
+                select.tested.extend(test.tested);
+            } else {
+                self.selects.push(test);
+            }
+            return select;
+        }
+        for read in on.map_or(Vec::new(), read_columns) {
+            if drops(read.scope.as_ref()) {
+                tested.extend(self.fills(&read.column.terminal));
+            }
+        }
+        select.tested.extend(tested);
+        if let Some(on) = on.filter(|_| bare && inner) {
+            self.tests(on, Place::Once, &mut select);
+        }
+        if let Some(body) = lateral_body(join)
+            && self.refilled(body)
+        {
+            let mut table = Select::default();
+            self.relation(&right.producer, &mut table, true, bare && inner);
+            self.selects.push(table);
+            select.refills = true;
+            return select;
+        }
+        // MySQL merges the conditions of a LATERAL body into the ON.
+        self.relation(&right.producer, &mut select, inner, bare && inner);
+        select.outer = !inner;
+        select.joins |= inner;
+        select
+    }
+
+    /// Whether MySQL keeps the rows of a LATERAL body in a table that it fills for each outer row.
+    fn refilled(&self, body: &Unit) -> bool {
+        self.stored.contains(body)
+            || (inline_chain(body).iter()).any(|level| merged_inputs(level).is_none())
+    }
+
+    /// What a read of a producer in a FROM brings into the SELECT that reads it, whose rows a
+    /// condition of a let's body drops too where `captured`. `bare`: no outer JOIN takes the tests
+    /// of that body.
+    fn relation(&mut self, producer: &Producer, select: &mut Select, captured: bool, bare: bool) {
+        let relation = relation_read(producer);
+        select
+            .reads
+            .extend(relation.and_then(|unit| self.at.get(&unit)));
+        let Producer::Unit(body) = producer else {
+            return;
+        };
+        if !inline_body(body) {
+            return;
+        }
+        let merges = !self.refilled(body);
+        for level in inline_chain(body) {
+            if let Unit::Row(level) = &level
+                && let Some(predicate) = &level.predicate
+            {
+                (select.tested).extend(self.columns(&predicate.value, captured));
+                if bare {
+                    self.tests(&predicate.value, Place::Rerun, select);
+                }
+            }
+            if merges {
+                self.publish(&level);
+            }
+        }
+    }
+
+    /// The semijoins that MySQL makes of a condition's tests.
+    fn tests(&mut self, condition: &RowValue, place: Place, select: &mut Select) {
+        for (read, semijoin) in split_tests(self.ast, Some(condition), place).1 {
+            if semijoin {
+                select.joins = true;
+                self.test(&read, select);
+            }
+        }
+    }
+
+    /// What the SQL of a test brings into the SELECT that MySQL merges it into.
+    fn test(&mut self, read: &SQLBlockRead, select: &mut Select) {
+        self.relation(&read.target.producer, select, true, true);
+        // An `in` compares the one column of its relation.
+        if let Producer::Unit(relation) = &read.target.producer
+            && matches!(read.kind.as_str(), "in" | "not_in")
+        {
+            // `filled` holds the columns of a relation that MySQL merges.
+            for (column, _) in self.published(relation) {
+                select.tested.extend(self.fills(&column));
+            }
+        }
+        if let Some(predicate) = &read.predicate {
+            select.tested.extend(self.columns(predicate, true));
+            self.tests(predicate, Place::Test, select);
+        }
+    }
+
+    fn fills(&self, terminal: &PlanRef) -> BTreeSet<usize> {
+        self.filled.get(terminal).cloned().unwrap_or_default()
+    }
+
+    /// The outer JOINs that may fill with NULL a column that a value reads outside its
+    /// subqueries, those of a row that a let captures too where `captured`.
+    fn columns(&self, value: &RowValue, captured: bool) -> BTreeSet<usize> {
+        (read_columns(value).into_iter())
+            .filter(|read| captured || !read.captured)
+            .flat_map(|read| self.fills(&read.column.terminal))
+            .collect()
+    }
+
+    fn publish(&mut self, unit: &Unit) {
+        let columns = self.published(unit);
+        self.filled.extend(columns);
+    }
+
+    /// The columns of a unit that MySQL merges, each with the outer JOINs that may fill it.
+    fn published(&self, unit: &Unit) -> Vec<(PlanRef, BTreeSet<usize>)> {
+        use crate::py::ResultColumnOrResultGroupColumn as R;
+        let terminal = |column: &StageColumn| column.terminal.clone();
+        match unit {
+            Unit::Row(body) => (body.columns.iter())
+                .filter_map(|column| match column {
+                    RowColumn::Carry(c) => {
+                        Some((terminal(&c.column), self.fills(&c.read.terminal)))
+                    }
+                    RowColumn::Value(c) => {
+                        Some((terminal(&c.column), self.columns(&c.value, true)))
+                    }
+                    _ => None,
+                })
+                .collect(),
+            Unit::Result(body) => (body.columns.iter())
+                .filter_map(|column| match column {
+                    R::ResultColumn(c) => Some((terminal(&c.column), self.fills(&c.read.terminal))),
+                    R::ResultGroupColumn(_) => None,
+                })
+                .collect(),
+            Unit::Join(join) => (join_sides(join).into_iter())
+                .flat_map(|(_, extended, columns)| columns.into_iter().map(move |c| (c, extended)))
+                .map(|(c, extended)| {
+                    let mut outers = self.fills(&c.read.terminal);
+                    outers.extend(self.at.get(unit).filter(|_| extended));
+                    (terminal(&c.column), outers)
+                })
+                .collect(),
+            Unit::Set(_) | Unit::Values(_) => Vec::new(),
+        }
+    }
+}
+
+/// A column that a value reads, with the alias of its input in a SELECT with more than one, and
+/// whether it is one of a row that a let captures.
+struct ReadColumn {
+    scope: Option<Arc<SQLSymbol>>,
+    column: Arc<StageColumn>,
+    captured: bool,
+}
+
+/// The columns that a value reads outside its subqueries, an `in`'s own value included.
+fn read_columns(value: &RowValue) -> Vec<ReadColumn> {
+    let nodes = rows::rendered_value_nodes(value);
+    let (mut found, mut at) = (Vec::new(), 0);
+    while let Some(node) = nodes.get(at) {
+        match node {
+            RowValue::SQLStageReference(read) => {
+                found.push(ReadColumn {
+                    scope: read.scope.clone(),
+                    column: read.column.clone(),
+                    captured: false,
+                });
+            }
+            RowValue::SQLCapturedReference(read) => {
+                found.push(ReadColumn {
+                    scope: Some(read.scope.clone()),
+                    column: read.column.clone(),
+                    captured: true,
+                });
+            }
+            RowValue::SQLBlockRead(read) => {
+                found.extend(read.operands.iter().flat_map(read_columns));
+                at += rows::rendered_value_nodes(node).len();
+                continue;
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    found
+}
+
 /// Blocker details of `mysql_repeated_read`.
 pub const MYSQL_STORED_READ_TWICE: &str = "relation_read_limit_exceeded";
 pub const MYSQL_EVERY_ROW_READ_TWICE: &str = "outer_relation_read_limit_exceeded";
@@ -424,7 +735,7 @@ pub const MYSQL_JOIN_CHAIN_READ_LIMIT: &str = "outer_join_chain_read_limit_excee
 
 /// Whether MySQL stores a CTE unit in a temporary table instead of merging it into its readers:
 /// None when it merges it, else whether the table can hold more than one row. `limited` is a
-/// unit that ends in `every_row`.
+/// unit that ends in `every_row` or `kept_apart`.
 fn mysql_stored(unit: &Unit, limited: bool) -> Option<bool> {
     let subquery = |column: &RowColumn| {
         let RowColumn::Value(column) = column else {
@@ -458,12 +769,17 @@ fn mysql_stored(unit: &Unit, limited: bool) -> Option<bool> {
 
 /// The units that read, at once or through relations that MySQL merges, a relation that MySQL
 /// keeps in a table of its own. MySQL can look up the rows of such a table by a value, and it
-/// tells `-0.0` from `0.0` there when the session's temporary tables use MEMORY.
-pub(super) fn stored_readers(units: &[Unit], limited: &HashSet<Unit>) -> HashSet<Unit> {
+/// tells `-0.0` from `0.0` there when the session's temporary tables use MEMORY. Those kept `apart`
+/// are among them, as MySQL stores each of them for its readers.
+pub(super) fn stored_readers(
+    units: &[Unit],
+    limited: &HashSet<Unit>,
+    apart: &HashMap<Unit, bool>,
+) -> HashSet<Unit> {
     let mut found = HashSet::new();
     // Readers follow what they read.
     for unit in units {
-        if reads_stored(unit, &found, limited) {
+        if apart.contains_key(unit) || reads_stored(unit, &found, limited) {
             found.insert(unit.clone());
         }
     }
@@ -497,8 +813,9 @@ pub(super) fn keeps(input: &Producer, readers: &HashSet<Unit>, limited: &HashSet
 }
 
 /// What a MySQL statement's tokens say of its CTEs: the CTEs that each body reads, by name or
-/// by a copy of its SQL, the final body last; the CTEs that end in `every_row`; the CTEs whose
-/// SQL stands in a copy; the bodies that hold a parameter; and those that pick among tied rows.
+/// by a copy of its SQL, the final body last; the CTEs that end in `every_row` or `kept_apart`;
+/// the CTEs whose SQL stands in a copy; the bodies that hold a parameter; and those that pick
+/// among tied rows.
 struct Reads {
     reads: Vec<Vec<usize>>,
     limited: HashSet<usize>,
@@ -543,7 +860,7 @@ fn reads_of(ctes: &[Unit], sql: &[u8], events: &[Arc<RenderingEvent>]) -> Reads 
         match event.role.as_str() {
             "cte_name" => body = named(event).unwrap_or(last),
             "with_body" => body = last,
-            "cte_body_close" if previous == "every_row" => {
+            "cte_body_close" if matches!(previous, "every_row" | "kept_apart") => {
                 found.limited.insert(body);
             }
             "copy_open" => {
@@ -621,10 +938,15 @@ pub(super) fn mysql_copies(units: &[Unit], w: &_Writer<'_>) -> HashSet<Unit> {
     times[ctes.len()] = 1;
     for reader in (0..=ctes.len()).rev() {
         // Two copies cost about twice the shared table at most, three up to 3.3 times: r5/cost-limit.json.
+        // MySQL computes a relation of `laterals_apart` for each read that it merges anyway.
         if reader < ctes.len()
-            && times[reader] == 2
-            && stored(reader) == Some(true)
-            && copyable(reader)
+            && if w.apart.contains_key(&ctes[reader])
+                && mysql_stored(&ctes[reader], false).is_none()
+            {
+                (2..=COPIES).contains(&times[reader]) && !found.parameters.contains(&reader)
+            } else {
+                times[reader] == 2 && stored(reader) == Some(true) && copyable(reader)
+            }
         {
             copied.insert(reader);
         }
@@ -635,7 +957,7 @@ pub(super) fn mysql_copies(units: &[Unit], w: &_Writer<'_>) -> HashSet<Unit> {
             times[reader]
         };
         for &read in &found.reads[reader] {
-            times[read] = (times[read] + each).min(3);
+            times[read] = (times[read] + each).min(COPIES + 1);
         }
     }
     copied.into_iter().map(|i| ctes[i].clone()).collect()
@@ -708,7 +1030,7 @@ pub fn mysql_repeated_read(
     });
     let detail = if other.is_none() {
         MYSQL_JOIN_CHAIN_READ_LIMIT
-    } else if found.limited.contains(&twice) && !rerun.contains(&ctes[twice]) {
+    } else if kept.contains(&ctes[twice]) && !rerun.contains(&ctes[twice]) {
         MYSQL_EVERY_ROW_READ_TWICE
     } else {
         MYSQL_STORED_READ_TWICE
@@ -722,16 +1044,29 @@ pub fn mysql_repeated_read(
 /// input that is NULL only for a missing row; the set holds the relations without such a column.
 /// Such a relation ends in a LIMIT, so MySQL stores it, and the map takes its outputs as stored,
 /// as it takes those of the other units that end in the same LIMIT (`unmerged_lets`,
-/// `rerun_relations`), which the set holds too.
+/// `rerun_relations`, `laterals_apart`), which the set holds too. The last map is `laterals_apart`.
+#[allow(clippy::type_complexity)] // the three maps of a statement
 pub(super) fn null_extensions(
     ast: &Ast,
     units: &[Unit],
     merged: &HashSet<Unit>,
-) -> (HashMap<PlanRef, Arc<StageColumn>>, HashSet<Unit>) {
+) -> (
+    HashMap<PlanRef, Arc<StageColumn>>,
+    HashSet<Unit>,
+    HashMap<Unit, bool>,
+) {
     let mut stored = kept_apart(ast, units, merged);
     stored.extend(rerun_relations(ast, units, merged, &stored));
+    let apart = laterals_apart(ast, units, merged, &stored);
+    stored.extend(limited_units(&apart));
     let (markers, _) = extension_pass(ast, units, merged, &stored);
-    (markers, stored)
+    (markers, stored, apart)
+}
+
+/// The units of `laterals_apart` that end in the LIMIT.
+pub fn limited_units(apart: &HashMap<Unit, bool>) -> impl Iterator<Item = Unit> {
+    let limited = apart.iter().filter(|(_, limit)| **limit);
+    limited.map(|(unit, _)| unit.clone())
 }
 
 /// The units that a LIMIT keeps MySQL from merging for their values: `null_extensions`.

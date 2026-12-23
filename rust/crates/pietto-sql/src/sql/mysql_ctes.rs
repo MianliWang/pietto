@@ -28,6 +28,7 @@ use crate::sql::joins::{_exists_keyword, ConditionOf, full_join_key, joined_test
 use crate::sql::mysql_expressions::{
     _FUNCTION_ARITIES, is_choice, is_mysql_double, render_mysql_expression, with_reader,
 };
+use crate::sql::mysql_laterals::{Select, kept_apart};
 use crate::sql::mysql_relations::{_join_aliases, _relation_input_sql};
 use crate::sql::relations::{
     _exists_reads, _relation_uses_qualified_fields, Relations, Sources, casefold, generated,
@@ -43,7 +44,13 @@ pub struct Ctes {
     pub kept: HashSet<Arc<SymbolId>>,
     /// Those of them that only `Ctes::rerun` keeps.
     pub rerun: HashSet<Arc<SymbolId>>,
+    /// What MySQL must not merge beside a LATERAL table, each with whether it ends in the LIMIT,
+    /// and in `KEPT_APART` otherwise (`mysql_laterals`).
+    pub apart: HashMap<Part, bool>,
 }
+
+/// A relation, or the inputs before its last JOINs, as many as are given.
+pub type Part = (Arc<SymbolId>, Option<usize>);
 
 /// What MySQL makes of one relation, in whichever statement.
 #[derive(Debug)]
@@ -211,10 +218,17 @@ impl Ctes {
             rerun.extend(self.rerun(&written));
             kept.extend(rerun.iter().cloned());
         }
-        if kept.len() > self.kept.len() {
+        let mut apart = self.apart.clone();
+        if kept.len() == self.kept.len() {
+            for (part, limit) in self.laterals(&written) {
+                *apart.entry(part).or_default() |= limit;
+            }
+        }
+        if kept.len() > self.kept.len() || apart != self.apart {
             return Err(Box::new(Self {
                 kept,
                 rerun,
+                apart,
                 ..Self::default()
             }));
         }
@@ -255,7 +269,9 @@ impl Ctes {
         // a column of that table, which is no constant to MySQL.
         let joins = written.joins.len();
         let constant = |field: &FieldRefIR| reader.column(field, joins).constant.is_some();
-        let merges = merges(&written, &constant) && !self.kept.contains(&relation.symbol);
+        let merges = merges(&written, &constant)
+            && !self.kept.contains(&relation.symbol)
+            && !self.apart.contains_key(&(relation.symbol.clone(), None));
         let columns = (written.projections.iter())
             .filter_map(|item| Some((item.name.clone()?, reader.output(&item.expression, merges))))
             .collect();
@@ -281,7 +297,12 @@ impl Ctes {
             ctes: self,
             relation,
             from,
-            chains: self.chains(relation, false, &|input| self.joins(input)).0,
+            chains: (self
+                .chains(relation, false, &|input| self.joins(input))
+                .0
+                .iter())
+            .map(|(position, _)| *position)
+            .collect(),
             removed: HashMap::new(),
             rejected: HashSet::new(),
             keys: OnceCell::new(),
@@ -318,12 +339,17 @@ impl Ctes {
         (statement.iter())
             .flat_map(|item| &self.described[&item.symbol].limited)
             .chain(&self.kept)
+            .chain(
+                (self.apart.iter()).filter_map(|((relation, inputs), limit)| {
+                    (*limit && inputs.is_none()).then_some(relation)
+                }),
+            )
             .cloned()
             .collect()
     }
 
     /// The CTEs that MySQL may merge into the NULL-extended side of an outer JOIN of one of
-    /// `statement`, at once or through another such CTE.
+    /// `statement`, at once or through another such CTE, those of `apart` among them.
     pub fn nullable(&self, statement: &[Arc<RelationIR>]) -> HashSet<Arc<SymbolId>> {
         let mut found = HashSet::new();
         for reader in statement.iter().rev() {
@@ -336,8 +362,7 @@ impl Ctes {
             for (position, (target, kind)) in from.chain(joined).enumerate() {
                 let extended = is_extended(reader, position, kind);
                 let row = kind.is_none_or(|kind| _exists_keyword(kind).is_none());
-                let merges = self.described.get(target).is_some_and(|cte| cte.merges);
-                if row && merges && (nullable || extended) {
+                if row && self.merged(target) && (nullable || extended) {
                     found.insert(target.clone());
                 }
             }
@@ -351,9 +376,16 @@ impl Ctes {
         cte.map_or(NO_JOINS, |cte| cte.joins)
     }
 
-    /// The position of the first RIGHT or FULL JOIN of `relation` whose earlier inputs its SQL
-    /// reads from a derived table of their own.
-    pub fn chain(&self, relation: &RelationIR) -> Option<usize> {
+    /// Whether MySQL would merge the CTE of `relation`, `apart` or not.
+    fn merged(&self, relation: &Arc<SymbolId>) -> bool {
+        self.merges(relation)
+            || self.apart.contains_key(&(relation.clone(), None)) && !self.kept.contains(relation)
+    }
+
+    /// The position of the first JOIN of `relation` whose earlier inputs its SQL reads from a
+    /// derived table of their own, that after the last JOIN for the WHERE, and whether the
+    /// derived table ends in a LIMIT.
+    pub fn chain(&self, relation: &RelationIR) -> Option<(usize, bool)> {
         let (chains, _) = self.chains(relation, false, &|input| self.joins(input));
         chains.first().copied()
     }
@@ -362,19 +394,24 @@ impl Ctes {
     /// with its semijoins and antijoins where its tests are not compared (`tests`). MySQL runs the
     /// earlier inputs of a RIGHT JOIN once per row of the joined one, and those of a FULL JOIN in
     /// the second part of its emulation, so where these JOINs are ones that it `misruns` they end
-    /// in a LIMIT. `joins` gives those that an input brings.
+    /// in a LIMIT. The inputs of `apart` end as it says. `joins` gives those that an input brings.
     fn chains(
         &self,
         relation: &RelationIR,
         tests: bool,
         joins: &dyn Fn(&SymbolId) -> Joins,
-    ) -> (Vec<usize>, Joins) {
-        let extends =
-            |join: &Arc<JoinIR>| matches!(join.kind, JoinKindIR::Right | JoinKindIR::Full);
+    ) -> (Vec<(usize, bool)>, Joins) {
+        // A later part of the relation's SQL holds its last JOINs.
+        let apart = |position: usize| {
+            let after = relation.joins.len() - position;
+            let part = (relation.symbol.clone(), Some(after));
+            self.apart.get(&part).copied().filter(|_| position > 0)
+        };
         let (mut found, mut count) = (Vec::new(), joins(&relation.source.target));
         for (position, join) in relation.joins.iter().enumerate() {
-            if extends(join) && misruns(count) {
-                found.push(position);
+            let rerun = extends(join) && misruns(count);
+            if rerun || apart(position).is_some() {
+                found.push((position, rerun || apart(position) == Some(true)));
                 count = NO_JOINS;
             }
             if join.kind == JoinKindIR::Full {
@@ -382,7 +419,7 @@ impl Ctes {
                 count = NO_JOINS;
                 continue;
             }
-            let bare = tests && !relation.joins[position..].iter().any(extends);
+            let bare = tests && !relation.joins[position..].iter().any(|join| extends(join));
             let input = joins(&relation.inputs[join.target_input as usize].target);
             let tested = |of| condition_joins(join.condition.as_ref(), of, joins);
             if _exists_keyword(join.kind).is_some() {
@@ -399,6 +436,10 @@ impl Ctes {
                 count = both(count, tested(ConditionOf::Statement));
             }
         }
+        if let Some(limit) = apart(relation.joins.len()) {
+            found.push((relation.joins.len(), limit));
+            count = NO_JOINS;
+        }
         if tests {
             let filter = relation.filter.as_ref().map(|item| &item.expression);
             count = both(
@@ -407,6 +448,35 @@ impl Ctes {
             );
         }
         (found, count)
+    }
+
+    /// What `mysql_laterals` keeps apart in `statement`.
+    fn laterals(&self, statement: &[Arc<RelationIR>]) -> HashMap<Part, bool> {
+        let latest = |item: &Arc<RelationIR>| item.joins.iter().any(|join| join.latest.is_some());
+        if !statement.iter().any(latest) {
+            return HashMap::new();
+        }
+        let mut laterals = Laterals::default();
+        let nullable = self.nullable(statement);
+        for item in statement {
+            let merges = self.merged(&item.symbol);
+            // The inputs that end in a LIMIT anyway.
+            let part = |position| (item.symbol.clone(), Some(item.joins.len() - position));
+            let (chains, _) = self.chains(item, false, &|input| self.joins(input));
+            let (apart, limited): (Vec<_>, Vec<_>) = (chains.iter().map(|(position, _)| *position))
+                .partition(|position| self.apart.contains_key(&part(*position)));
+            laterals.relation(
+                item,
+                merges,
+                !nullable.contains(&item.symbol),
+                &limited,
+                &apart,
+            );
+        }
+        let found = kept_apart(&laterals.selects);
+        (found.into_iter())
+            .filter_map(|(select, limit)| Some((laterals.parts.remove(&select)?, limit)))
+            .collect()
     }
 
     /// The CTEs of `statement` whose JOINs MySQL `misruns` once merged, as an outer JOIN
@@ -505,7 +575,7 @@ impl Ctes {
                             stored.contains(&item.inputs[join.target_input as usize].target)
                         })
                 };
-                // The derived table of a chain ends in a LIMIT, so MySQL stores it.
+                // MySQL stores the derived table of a chain.
                 let rows = stored.contains(&item.source.target)
                     || reads(false)
                     || self.chain(item).is_some()
@@ -625,6 +695,176 @@ impl Ctes {
                 *item = Arc::new(apart);
             }
         }
+    }
+}
+
+/// Reads the relations of a statement as the SELECTs of `mysql_laterals`: the inputs through each
+/// JOIN of a relation, and the relation.
+#[derive(Default)]
+struct Laterals {
+    selects: Vec<Select>,
+    parts: HashMap<usize, Part>,
+    /// The SELECT of each relation.
+    at: HashMap<Arc<SymbolId>, usize>,
+    /// The outer JOINs that may fill an output of a relation that MySQL merges with NULL.
+    outputs: HashMap<(Arc<SymbolId>, String), BTreeSet<usize>>,
+    /// Those of the relation at hand, by the input that they fill.
+    inputs: HashMap<i64, BTreeSet<usize>>,
+}
+
+impl Laterals {
+    /// `bare`: no outer JOIN of a reader takes its tests. `limited` and `apart` are the positions
+    /// of its JOINs whose earlier inputs a derived table holds.
+    fn relation(
+        &mut self,
+        relation: &Arc<RelationIR>,
+        merges: bool,
+        bare: bool,
+        limited: &[usize],
+        apart: &[usize],
+    ) {
+        for test in _exists_reads(relation) {
+            let mut select = Select::default();
+            self.test(&test, &mut select);
+            self.selects.push(select);
+        }
+        self.inputs.clear();
+        let mut read = self.at.get(&relation.source.target).copied();
+        for (position, join) in relation.joins.iter().enumerate() {
+            let mut select = Select {
+                reads: read.into_iter().collect(),
+                merges: join.kind != JoinKindIR::Full && !limited.contains(&(position + 1)),
+                ..Select::default()
+            };
+            // An outer JOIN after it takes its tests, unless a derived table holds it.
+            let later = (position + 1..relation.joins.len())
+                .take_while(|next| !limited.contains(next) && !apart.contains(next))
+                .any(|next| extends(&relation.joins[next]));
+            self.join(relation, join, bare && !later, &mut select);
+            let index = self.selects.len();
+            for input in join.null_extends.iter().filter(|_| select.outer) {
+                self.inputs.entry(*input).or_default().insert(index);
+            }
+            let after = relation.joins.len() - position - 1;
+            let part = (relation.symbol.clone(), Some(after));
+            self.parts.insert(index, part);
+            self.selects.push(select);
+            read = Some(index);
+        }
+        let mut select = Select {
+            reads: read.into_iter().collect(),
+            merges,
+            ..Select::default()
+        };
+        if let Some(filter) = &relation.filter {
+            self.condition(&filter.expression, &|_| true, &mut select);
+            if bare {
+                self.tests(&filter.expression, ConditionOf::Statement, &mut select);
+            }
+        }
+        for item in relation.projections.iter().filter(|_| merges) {
+            let mut output = Select::default();
+            self.condition(&item.expression, &|_| true, &mut output);
+            if let Some(name) = &item.name {
+                let name = (relation.symbol.clone(), name.clone());
+                self.outputs.insert(name, output.tested);
+            }
+        }
+        let index = self.selects.len();
+        self.at.insert(relation.symbol.clone(), index);
+        self.parts.insert(index, (relation.symbol.clone(), None));
+        self.selects.push(select);
+    }
+
+    fn join(&mut self, relation: &RelationIR, join: &JoinIR, bare: bool, select: &mut Select) {
+        let mut input = Select::default();
+        (input.reads).extend(
+            self.at
+                .get(&relation.inputs[join.target_input as usize].target),
+        );
+        let test = _exists_keyword(join.kind).is_some();
+        select.outer = join.latest.is_none() && !join.null_extends.is_empty();
+        // An outer JOIN drops rows of the inputs that it fills with NULL alone.
+        let outer = select.outer;
+        let drops = |field: &FieldRefIR| {
+            let input = field.field.as_ref().and_then(|field| field.input);
+            !outer || input.is_none_or(|input| join.null_extends.contains(&input))
+        };
+        for equality in join.hops.iter().flat_map(|hop| &hop.equalities) {
+            for field in [&equality.left, &equality.right] {
+                let field = ExpressionIR::FieldRefIR(field.clone());
+                self.condition(&field, &drops, &mut input);
+            }
+        }
+        if let Some(condition) = &join.condition {
+            self.condition(condition, &drops, &mut input);
+            let of = if test {
+                ConditionOf::Rerun
+            } else {
+                ConditionOf::Statement
+            };
+            // The condition of a test that compares with 1 has its own.
+            if test || bare && !outer {
+                self.tests(condition, of, &mut input);
+            }
+        }
+        if join.latest.is_some() {
+            select.refills = true;
+        } else if !test || join.kind == JoinKindIR::Semi && bare && !rowless(join) {
+            select.joins = input.joins || !outer;
+            select.reads.extend(input.reads);
+            select.tested = input.tested;
+            return;
+        }
+        self.selects.push(input);
+    }
+
+    /// The outer JOINs whose rows filled with NULL a condition may drop, by the fields outside
+    /// its tests that `drops` such rows.
+    fn condition(
+        &self,
+        condition: &ExpressionIR,
+        drops: &dyn Fn(&FieldRefIR) -> bool,
+        select: &mut Select,
+    ) {
+        let mut pending = vec![condition];
+        while let Some(item) = pending.pop() {
+            if !matches!(item, ExpressionIR::ExistsIR(_)) {
+                pending.extend(item.nested_expressions());
+            }
+            let output = match item {
+                ExpressionIR::FieldRefIR(field) if drops(field) => {
+                    let id = field.field.as_ref();
+                    let input = id.and_then(|field| self.inputs.get(&field.input?));
+                    select.tested.extend(input.into_iter().flatten());
+                    id.and_then(|field| field.owner.clone())
+                        .map(|owner| (owner, field.name.clone()))
+                }
+                ExpressionIR::AnyFieldIR(field) => {
+                    Some((field.relation.clone(), field.name.clone()))
+                }
+                _ => None,
+            };
+            let below = output.and_then(|output| self.outputs.get(&output));
+            select.tested.extend(below.into_iter().flatten());
+        }
+    }
+
+    /// The semijoins that MySQL makes of a condition's tests.
+    fn tests(&self, condition: &ExpressionIR, of: ConditionOf, select: &mut Select) {
+        for (test, semijoin) in joined_tests(condition, of) {
+            if semijoin {
+                select.joins = true;
+                self.test(test, select);
+            }
+        }
+    }
+
+    /// What the SQL of a test brings into the SELECT that MySQL merges it into.
+    fn test(&self, test: &ExistsIR, select: &mut Select) {
+        select.reads.extend(self.at.get(&test.target));
+        self.condition(&test.predicate, &|_| true, select);
+        self.tests(&test.predicate, ConditionOf::Any, select);
     }
 }
 
@@ -1594,6 +1834,11 @@ fn unqualified(expression: &ExpressionIR) -> Option<String> {
 /// The SQL of an expression that no statement holds, which the output limit does not count.
 fn aside(expression: &ExpressionIR) -> Option<String> {
     statement(0, usize::MAX, || render_mysql_expression(expression)).ok()
+}
+
+/// Whether a JOIN NULL-extends the inputs before it.
+fn extends(join: &JoinIR) -> bool {
+    matches!(join.kind, JoinKindIR::Right | JoinKindIR::Full)
 }
 
 fn is_field(expression: &ExpressionIR) -> bool {

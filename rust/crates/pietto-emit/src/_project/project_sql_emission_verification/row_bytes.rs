@@ -7,7 +7,9 @@ use crate::_project::project_sql_emission_ast::{
 };
 use crate::_project::project_sql_emission_joins::{NATIVE_KINDS, SENTINEL, null_rejected_ports};
 use crate::_project::project_sql_emission_nested::{CollectLateral, CollectOrdinal};
-use crate::_project::project_sql_emission_rendering::{MysqlNeeds, OPERATORS, operator_token};
+use crate::_project::project_sql_emission_rendering::{
+    MysqlNeeds, OPERATORS, laterals_apart, limited_units, operator_token,
+};
 use crate::_project::project_sql_emission_results::RowResultBody;
 use crate::_project::project_sql_emission_rows::{
     PlanRef, SQLBlockRead, SQLListOperation, SQLOperation, SQLParameterRead,
@@ -19,6 +21,7 @@ use crate::_project::project_sql_emission_windows::{
     WindowColumn, WindowSpecification, WindowStage,
 };
 use pietto_ast::ast_nodes::{AuthoredJoinKind, SetOperationKind, SetOperationQuantifier};
+use pietto_sql::sql::mysql_laterals::COPIES;
 
 mod aggregates;
 mod calls;
@@ -109,6 +112,7 @@ pub(super) fn verify(
         equated: HashSet::new(),
         markers: HashMap::new(),
         stored: HashSet::new(),
+        apart: HashMap::new(),
         body: 0,
         names: HashMap::new(),
         reads: Vec::new(),
@@ -138,8 +142,10 @@ pub(super) fn verify(
         // none of their values again either.
         stored.extend(unmerged_bodies(units));
         stored.extend(rerun_units(ast, units, &r.extended, &stored));
+        r.apart = laterals_apart(ast, units, &r.extended, &stored);
+        stored.extend(limited_units(&r.apart));
         (r.markers, _) = extended_values(ast, units, &r.extended, &stored);
-        r.kept = kept_rows(units, &stored);
+        r.kept = kept_rows(units, &stored, &r.apart);
         r.stored = stored;
         r.equated = equated_types(ast, units);
     }
@@ -174,17 +180,23 @@ pub(super) fn verify(
     r.body = ctes.len();
     r.unhinted = family == "mysql";
     r.unit_select(last)?;
-    let stored = |i: usize| stored_rows(&ctes[i], r.stored.contains(&ctes[i]));
+    let apart = |i: usize| r.apart.contains_key(&ctes[i]);
+    let stored = |i: usize| stored_rows(&ctes[i], r.stored.contains(&ctes[i]) || apart(i));
     if family == "mysql" {
         let (parameters, tied) = body_facts(ctes, rendered);
-        let copyable = |i: usize| {
+        let copyable = |i: usize, times: usize| {
+            // MySQL would compute a relation of `laterals_apart` for each read that it merges.
+            if apart(i) && stored_rows(&ctes[i], false).is_none() {
+                return times <= COPIES && !parameters.contains(&i);
+            }
             // What a copy reads is computed again for each copy: none may pick among tied rows.
             let mut pending = vec![i];
             let mut seen = HashSet::from([i]);
             while let Some(body) = pending.pop() {
                 pending.extend(r.reads[body].iter().filter(|&&read| seen.insert(read)));
             }
-            seen.is_disjoint(&tied)
+            times == 2
+                && seen.is_disjoint(&tied)
                 && match &ctes[i] {
                     Unit::Set(set) => {
                         set.kind == pietto_ast::ast_nodes::SetOperationKind::Union
@@ -229,8 +241,10 @@ struct RowBytes<'a> {
     /// `extended_values` of a MySQL statement.
     markers: HashMap<PlanRef, Arc<StageColumn>>,
     /// The units that end in a LIMIT which keeps every row: those of `extended_values`, the
-    /// LATERAL bodies of `unmerged_bodies` and the CTEs of `rerun_units`.
+    /// LATERAL bodies of `unmerged_bodies`, the CTEs of `rerun_units` and those of `apart`.
     stored: HashSet<Unit>,
+    /// `laterals_apart`: the units that end in that LIMIT or in HAVING TRUE.
+    apart: HashMap<Unit, bool>,
     /// The CTE whose body is read (the final body: the CTE count), each CTE's position by its
     /// name, and the CTEs that each body reads by name or by a copy of their SQL.
     body: usize,
@@ -333,7 +347,11 @@ impl RowBytes<'_> {
         self.unit_select(unit)?;
         (self.outer, self.compared) = (outer, compared);
         // A copy ends in a LIMIT, so that MySQL pushes no reader's condition into it.
-        if !(self.stored.contains(unit) || matches!(unit, Unit::Result(u) if u.limit.is_some())) {
+        // One that is only kept apart takes them.
+        if !(self.stored.contains(unit)
+            || self.apart.contains_key(unit)
+            || matches!(unit, Unit::Result(u) if u.limit.is_some()))
+        {
             self.syn("copy_limit", &block, " LIMIT 18446744073709551615")?;
         }
         self.syn("copy_close", &block, ")")?;
@@ -445,6 +463,8 @@ impl RowBytes<'_> {
         if self.stored.contains(unit) {
             let limit = " LIMIT 18446744073709551615";
             self.syn("every_row", &unit_subject(unit)?, limit)?;
+        } else if self.apart.contains_key(unit) {
+            self.syn("kept_apart", &unit_subject(unit)?, " HAVING TRUE")?;
         }
         Ok(())
     }

@@ -3732,3 +3732,72 @@ lead approves the design and the result.
   a parameter stays refused outside its cells.
 - R2 keeps D77.67: on MySQL it refuses a query whose parameter has a type or a
   position that `0.1.11` refused.
+
+## MySQL JOINs beside a LATERAL table, 2026-12-22
+
+A repair of wrong rows under PL.150, in SQL that released versions wrote as
+VERIFIED. The reduced statement:
+
+```sql
+SELECT o.id, l.price
+FROM orders AS o
+INNER JOIN parts AS p ON p.id = o.part_id
+LEFT JOIN LATERAL (SELECT f.price FROM offers AS f WHERE f.kind = p.kind
+                   ORDER BY f.price LIMIT 2) AS l ON TRUE
+```
+
+MySQL 8.4.12 at its default settings, no index: 76,538 rows instead of 53,270
+with 40,000 orders and 40,000 parts, and 7,919 instead of 7,993 with 6,000 of
+each. With `join_buffer_size` at 1 GiB, or an index on `parts.id`, the rows
+were right.
+
+- MySQL keeps the rows of a LATERAL table that it does not merge until it reads
+  the next outer row. Under an inner hash JOIN that goes to disk, or a semijoin,
+  it returns the outer rows in another order without computing the table again.
+  Outer hash JOINs and antijoins compute it again and were right in every
+  measurement.
+- A SELECT with such a table therefore reads one other table, outer JOINs and
+  antijoins aside, once MySQL has merged what it can. The other JOIN stands in a
+  relation that ends in `HAVING TRUE`, which MySQL neither merges nor loses in a
+  view, and into which it still pushes a condition. The LIMIT that keeps every
+  row takes its place after an ORDER BY, and where the relation holds an outer
+  JOIN and a later condition reads its NULL-extended side: pushed in, `id = 5`
+  made MySQL compare each pair of rows.
+- Of several outer JOINs that a later condition makes inner ones, one relation
+  holds all: that of the last one before the LATERAL table, or, where they come
+  after it, that of the LATERAL table. A relation for each took up to three times
+  as long (0.95 against 0.32 seconds for four LEFT JOINs at 40,000 rows).
+- The rule reads the statement alone, in one function that both modes and the
+  verifier use. It does not know indexes, so a statement whose JOIN has one pays
+  the cost as well.
+- A view keeps the `HAVING TRUE` of its relations, but MySQL merges its last
+  SELECT into a reader. Pietto cannot tell a view from a table, and at the end of
+  every statement the HAVING would change SQL whose rows are right, so the
+  language page tells who makes such a view to add it.
+- Not taken, each measured: the hint `NO_BNL` (a scan of every pair of rows
+  without an index, and MySQL drops hints from a view), `NO_MERGE` (dropped from
+  a view too), a condition in the LATERAL body on each table of the JOIN (every
+  pair of rows without an index), a larger `join_buffer_size` in the hint (it
+  moves the size from which the rows are wrong), `duplicateweedout=off` (it
+  chooses other plans of the same fault), and the LATERAL table before the
+  other JOIN (it computes the table for rows that the JOIN drops, and needs the
+  same separation).
+- Measured: 458 generated programs of both modes beside PostgreSQL 18.6. At 40,000
+  rows without an index and the default settings, 47 returned wrong rows before; at
+  6,000 rows, with and without indexes, under 14 settings (join buffers from 128
+  bytes, each semijoin strategy, batched key access), the repair left none but
+  three `exists` with such a table in their own SQL, a `let` that is read and not
+  joined: such a test compares with 1 instead.
+  Statements that took longer than 8 seconds, as MySQL compared each pair of rows,
+  were not judged there; at 1,500 rows each of the 458 was judged with a small join
+  buffer.
+- A second plan of 254 programs adds several outer JOINs, the LATERAL tables without
+  a limit and tests inside tests. At 6,000 rows without an index, 71 of them returned
+  wrong rows before under four of the settings; the repair left none under all 14,
+  with and without indexes, and none at 40,000 rows under four.
+- `save_recoverable`, `recover` and R2 capture write no LATERAL table: they refuse a
+  query with one before any connection. Every other execution runs the emitted SQL.
+- At 100,000 rows, the better of two runs each: 0.8 to 2.6 times the earlier time
+  where the earlier rows were right (25 pairs of a statement and its tables);
+  1.7, 0.8 and 0.4 seconds for three that had not ended in 8 seconds; the first ten
+  rows of an asof JOIN by an index 0.43 seconds instead of 8 milliseconds.

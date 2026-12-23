@@ -23,6 +23,7 @@ from _pietto_sql_emission_document import (
     _scan_occurrences,
 )
 from _pietto_sql_emission_joins import _Joins
+from _pietto_sql_emission_laterals import _Laterals
 from _pietto_sql_emission_mysql import _Mysql
 from _pietto_sql_emission_parameters import _fixed_payload, decoded_arguments
 from _pietto_sql_emission_requirements import _decode_row_denominators
@@ -40,6 +41,7 @@ class _FixedDecoder(
     _Scalars,
     _Collect,
     _Mysql,
+    _Laterals,
     _Windows,
     _Aggregates,
     _Stages,
@@ -560,14 +562,15 @@ class _FixedDecoder(
                 "tests compare with 1 exactly inside a MySQL outer JOIN, beside a semijoin "
                 "or over rows that MySQL stores for each tested row",
             )
-        for self.name in self.rerun_ctes() if self.family == "mysql" else ():
-            _need(
-                self.row_ctes[self.name].pop("every_row", None),
-                "a relation whose JOINs MySQL would run again keeps every row",
-            )
+        if self.family == "mysql":
+            self.kept_relations()
         _need(
             not any(body.get("every_row") for body in self.row_bodies),
-            "a relation keeps every row by a LIMIT only for an outer JOIN",
+            "a relation keeps every row by a LIMIT only for an outer JOIN or a LATERAL table",
+        )
+        _need(
+            not any(body.get("kept_apart") for body in self.row_bodies),
+            "a relation ends in HAVING TRUE only for a LATERAL table",
         )
         # A single stage body emits no WITH, so the selected plan is not a range
         # subject there; the selected definition's own last body carries the owner.
@@ -1077,8 +1080,9 @@ class _FixedDecoder(
         _, name, tokens, ranges, _ = copy[0]
         self.take("syntax", "copy_open", "(", block)
         self.repeated_tokens(tokens, ranges)
-        # A copy ends in a LIMIT, so that MySQL pushes no reader's condition into it.
-        if tokens[-1][0]["role"] not in {"every_row", "limit_value"}:
+        # A copy ends in a LIMIT, so that MySQL pushes no reader's condition into it, but one
+        # that only a LATERAL table keeps apart.
+        if tokens[-1][0]["role"] not in {"every_row", "kept_apart", "limit_value"}:
             self.take("syntax", "copy_limit", " LIMIT 18446744073709551615", block)
         self.take("syntax", "copy_close", ")", block)
         return name, True
@@ -1451,10 +1455,6 @@ class _FixedDecoder(
             self.values_select(final_block, True, None)
         else:
             self.row_select(final_block, True, None)
-        _need(
-            self.family != "mysql" or not self.stored_read_twice(),
-            "a stored relation read twice",
-        )
         self.canonical_zeros()
 
 

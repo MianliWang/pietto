@@ -10,7 +10,7 @@
 #![allow(clippy::upper_case_acronyms)] // Python names kept (RS-6)
 #![allow(clippy::mutable_key_type)] // plan objects hash by identity (their address), not by interior state
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use indexmap::IndexMap;
@@ -59,6 +59,7 @@ use crate::_project::project_sql_emission_windows::{
 use crate::py::StageColumnOrNestedRead;
 use pietto_plan::py::SQLNullOrSQLAnchorOrSQLUnary as Constant;
 use pietto_project_core::py::BoolOrStr;
+use pietto_sql::sql::mysql_laterals::{self, COPIES, KEPT_APART, Select};
 pub use pietto_sql::sql::mysql_render::{
     MYSQL_HINT, MYSQL_PINS, MysqlNeeds, mysql_hint, mysql_needs,
 };
@@ -85,7 +86,7 @@ pub use collect::{_carriers, _collect_lateral, _ordinal, _unnest_rows};
 pub use joins::{_join_condition, _join_relation, _join_select};
 pub use mysql::{
     MYSQL_EVERY_ROW_READ_TWICE, MYSQL_JOIN_CHAIN_READ_LIMIT, MYSQL_STORED_READ_TWICE,
-    MYSQL_TIED_WINDOWS, mysql_repeated_read,
+    MYSQL_TIED_WINDOWS, laterals_apart, limited_units, mysql_repeated_read,
 };
 use mysql::{
     Place, keeps, lateral_body, limited, mysql_copies, null_extensions, nullable_units,
@@ -261,8 +262,11 @@ pub struct _Writer<'a> {
     markers: HashMap<PlanRef, Arc<StageColumn>>,
     /// The units that a LIMIT keeps MySQL from merging, so that it pushes no condition into them
     /// and computes none of their values again for a missing row: those of `null_extensions`,
-    /// among them the LATERAL bodies of `unmerged_lets` and the CTEs of `rerun_relations`.
+    /// among them the LATERAL bodies of `unmerged_lets`, the CTEs of `rerun_relations` and those
+    /// of `apart` that end in it.
     stored: HashSet<Unit>,
+    /// `laterals_apart` of a MySQL statement.
+    apart: HashMap<Unit, bool>,
     /// `nullable_units` of a MySQL statement, and its `mysql_copies`.
     nullable: HashSet<Unit>,
     copied: HashSet<Unit>,
@@ -372,6 +376,7 @@ impl<'a> _Writer<'a> {
             equated: HashSet::new(),
             markers: HashMap::new(),
             stored: HashSet::new(),
+            apart: HashMap::new(),
             nullable: HashSet::new(),
             copied: HashSet::new(),
             readers: HashSet::new(),
@@ -529,7 +534,10 @@ impl<'a> _Writer<'a> {
             (self.outer, self.compared) = (outer, compared);
             // MySQL pushes a reader's condition into no relation with a LIMIT, as into none that
             // two reads share, so the copy keeps the shared relation's plan: r5/limit1.json.
-            if !(self.stored.contains(unit) || matches!(unit, Unit::Result(u) if u.limit.is_some()))
+            // The conditions of one that is only kept apart go into it as into the relation.
+            if !(self.stored.contains(unit)
+                || self.apart.contains_key(unit)
+                || matches!(unit, Unit::Result(u) if u.limit.is_some()))
             {
                 self.syntax(" LIMIT 18446744073709551615", "copy_limit", &block)?;
             }

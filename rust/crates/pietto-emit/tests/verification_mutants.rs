@@ -745,6 +745,38 @@ fn row_verifier_refuses_a_relation_that_mysql_would_run_again() {
     }
 }
 
+/// A relation with a JOIN beside a LATERAL table that MySQL fills again ends in the HAVING that
+/// keeps MySQL from merging it, or in the LIMIT where a condition drops the rows that an outer JOIN
+/// in it fills with NULL; the LATERAL table alone, or beside an outer JOIN, needs neither.
+#[test]
+fn row_verifier_refuses_a_lateral_table_that_mysql_would_join_with_another() {
+    let program = |join: &str, end: &str| {
+        format!(
+            "query result:\n    let last:\n        capture rows\n        from others\n        where others.id == rows.id\n        select id\n        limit 1\n    from rows\n    let o = others\n    {join} join o on o.id == rows.key\n    let l = last\n    left join l on True\n{end}    select id = rows.id, other = l.id\n"
+        )
+    };
+    let condition = "    where o.id > 1\n";
+    let refused = |name: &str, body: &str, splices: &[(&str, Option<&str>, &str)]| {
+        refuses_rewritten_tokens("mysql", name, body, splices);
+    };
+    let inner = program("inner", "");
+    refused("verification_apart", &inner, &[("kept_apart", None, "")]);
+    let dropped = program("left", condition);
+    refused(
+        "verification_apart_dropped",
+        &dropped,
+        &[("every_row", None, "")],
+    );
+    let having = [("every_row", None, " HAVING TRUE")];
+    refused("verification_apart_having", &dropped, &having);
+    let needless = [("cte_body_close", None, " HAVING TRUE)")];
+    refused(
+        "verification_apart_needless",
+        &program("left", ""),
+        &needless,
+    );
+}
+
 /// The statement of `result` (see `artifact_of`) verifies as the renderer writes it, and
 /// no longer once every token of each role that `splices` names, with that text (any for `None`),
 /// is rewritten, each later token moved.

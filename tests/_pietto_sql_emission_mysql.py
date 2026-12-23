@@ -235,6 +235,27 @@ class _Mysql(_State):
                 counts[name] = 0, 0, 0
         return found
 
+    def kept_relations(self):
+        """Each reason for a CTE to end in a LIMIT that keeps every row or in HAVING TRUE,
+        then the reads of the CTEs that MySQL stores."""
+        for name in self.rerun_ctes():
+            _need(
+                self.row_ctes[name].get("every_row"),
+                "a relation whose JOINs MySQL would run again keeps every row",
+            )
+            self.row_ctes[name]["every_row"] = None
+        ctes = self.row_ctes.items()
+        stored = {name for name, body in ctes if body.get("every_row", "") is None}
+        apart = self.laterals_apart(stored)
+        for name, limit in apart.items():
+            end = "every_row" if limit else "kept_apart"
+            _need(
+                self.row_ctes[name].get(end),
+                "a relation with a JOIN stays apart from a LATERAL table",
+            )
+            self.row_ctes[name][end] = None
+        _need(not self.stored_read_twice(apart), "a stored relation read twice")
+
     def repeated_tokens(self, tokens, ranges, *, right_join=None, join=" RIGHT JOIN "):
         """Check one repeated SQL fragment and all nested byte ranges."""
         bounds = {}
@@ -306,6 +327,7 @@ class _Mysql(_State):
             table = self.row_ctes[read]
             if (
                 "every_row" in table
+                or "kept_apart" in table
                 or table.get("stored") is not None
                 or read in kept
                 or (read, "windowed") in kept
@@ -328,18 +350,20 @@ class _Mysql(_State):
                 "canonical Float zeros",
             )
 
-    def stored_read_twice(self):
+    def stored_read_twice(self, apart):
         """Whether the statement reads a CTE that MySQL stores in one temporary table with
         more than one row more than once, once each merged CTE stands in its readers, but
         through two copies of its SQL: a read through a merged CTE counts once for each read
         of it, and a copy is a read where it stands. A copied CTE is a UNION, a set read as
         groups or holds no parameter, and nothing reads it by name. MySQL 8.4.12 loses
         rows of a second read of such a table once it leaves memory; it computes each copy
-        apart."""
+        apart, as it computes each read of a relation that it merges: one that stays
+        ``apart`` from a LATERAL table is copied for each of up to 61 reads."""
 
         def stored(name):
             body = self.row_ctes[name]
-            return True if "every_row" in body else body.get("stored")
+            kept = "every_row" in body or "kept_apart" in body
+            return True if kept else body.get("stored")
 
         reads = {name: [] for name in [*self.row_ctes, None]}
         named, copied, parameters, tied = set(), set(), set(), set()
@@ -386,7 +410,7 @@ class _Mysql(_State):
                 else times[reader]
             )
             for read in reads[reader]:
-                times[read] = min(times[read] + each, 3)
+                times[read] = min(times[read] + each, 62)
 
         def reach(name):
             seen, pending = {name}, [name]
@@ -401,6 +425,8 @@ class _Mysql(_State):
             if name not in copied:
                 return stored(name) is not True or times[name] <= 1
             body = self.row_ctes[name]
+            if name in apart:
+                return times[name] <= 61 and name not in parameters
             # What a copy reads is computed again for each copy: none may pick among tied rows.
             return (
                 stored(name) is True

@@ -202,13 +202,380 @@ def test_a_mysql_join_tests_a_row_of_a_let_that_mysql_keeps_apart(
         assert emission_public.decode_public(raw) == document
 
 
-def test_the_replay_refuses_a_mysql_join_without_its_row_test(tmp_path: Path) -> None:
-    _, raw = _top_k(tmp_path, "mysql", "cross")
+# MySQL fills the table of `m` again for each row before it: a LATERAL let with a limit.
+_FIRST = TOP_K.partition("    from lhs\n")[0].removeprefix("query result:\n")
+_JOIN_M = "    let m1 = m\n    left join m1 on True\n"
+_RHS = "    let j = rhs\n    {} join j on j.id == lhs.id\n"
+_READ = "    select:\n        a = lhs.id\n        b = m1.v\n"
+_FILLED = f"""table filled:
+{_FIRST}    from lhs
+{_JOIN_M}    select:
+        id = lhs.id
+        v = m1.v
+"""
+
+
+def _over(relation: str) -> str:
+    """A query with the let over ``relation``, which it reads in place of lhs."""
+    return f"query result:\n{_FIRST}    from lhs\n{_JOIN_M}{_READ}".replace(
+        "lhs", relation
+    )
+
+
+_ORDER = "        order by:\n            key desc\n            id\n"
+_IDS = "table ids:\n    from rhs\n    select id\n"
+# With an INNER JOIN of the let, which MySQL may run once per outer row.
+_FILLED_IN = _FILLED.replace("left join m1", "inner join m1")
+_FILLED_IDS = f"{_FILLED_IN}table ids:\n    from filled\n    select id\n"
+_KEYS = (
+    _FILLED.replace(_JOIN_M, _RHS.format("left") + _JOIN_M).replace(
+        "        v = m1.v\n", "        v = m1.v\n        key = j.key\n"
+    )
+    + "table keys:\n    from filled\n    select key\n"
+)
+# A let whose WHERE reads `ids`, and the JOIN of it.
+_NEAR = """query result:
+    let near:
+        capture lhs
+        from rhs
+        where rhs.key == lhs.key and rhs.id in ids
+        select id
+{}    from lhs
+    let n = near
+    {} join n on True
+    select:
+        a = lhs.id
+        b = n.id
+"""
+_ORDERED = "        order by id\n        limit 2\n"
+
+
+def _joins(count: int) -> str:
+    return "".join(
+        f"    let j{n} = rhs\n    left join j{n} on j{n}.id == lhs.id\n"
+        for n in range(count)
+    )
+
+
+_TESTED = "    where j0.key > 1 and j1.key > 1 and j2.key > 1\n"
+
+# A program, and how many of its SQL's relations MySQL keeps apart by a HAVING TRUE and by
+# the LIMIT that keeps every row.
+_APART = {
+    "inner": (
+        f"query result:\n{_FIRST}    from lhs\n{_RHS.format('inner')}{_JOIN_M}{_READ}",
+        (1, 0),
+    ),
+    "left": (
+        f"query result:\n{_FIRST}    from lhs\n{_RHS.format('left')}{_JOIN_M}{_READ}",
+        (0, 0),
+    ),
+    "inner after it": (
+        f"query result:\n{_FIRST}    from lhs\n{_JOIN_M}{_RHS.format('inner')}{_READ}",
+        (1, 0),
+    ),
+    "a let that MySQL merges": (
+        f"query result:\n{_FIRST}    from lhs\n{_RHS.format('inner')}{_JOIN_M}{_READ}".replace(
+            "        limit 2\n", ""
+        ),
+        (0, 0),
+    ),
+    # MySQL makes an INNER JOIN of a LEFT JOIN whose row without a match a later condition
+    # drops, and the LIMIT keeps that condition out of the LEFT JOIN.
+    "left, then a condition on it": (
+        f"query result:\n{_FIRST}    from lhs\n{_RHS.format('left')}{_JOIN_M}"
+        f"    where j.key > 1\n{_READ}",
+        (0, 1),
+    ),
+    "a left after it, then a condition on it": (
+        f"query result:\n{_FIRST}    from lhs\n{_JOIN_M}{_RHS.format('left')}"
+        f"    where j.key > 1\n{_READ}",
+        (1, 0),
+    ),
+    "left, then another condition": (
+        f"query result:\n{_FIRST}    from lhs\n{_RHS.format('left')}{_JOIN_M}"
+        f"    where lhs.key > 1\n{_READ}",
+        (0, 0),
+    ),
+    "an any after it": (
+        f"{_FILLED}query result:\n    from filled\n"
+        "    where any(j.id == filled.id for j in rhs)\n    select b = v\n",
+        (1, 0),
+    ),
+    "a not any after it": (
+        f"{_FILLED}query result:\n    from filled\n"
+        "    where not any(j.id == filled.id for j in rhs)\n    select b = v\n",
+        (0, 0),
+    ),
+    "an in after it": (
+        f"table ids:\n    from rhs\n    select id\nquery result:\n{_FIRST}"
+        f"    from lhs\n{_JOIN_M}    where lhs.id in ids\n{_READ}",
+        (1, 0),
+    ),
+    "a relation with an any": (
+        "table some:\n    from lhs\n    where any(j.id == lhs.id for j in rhs)\n"
+        f"    select:\n        id\n        key\n{_over('some')}",
+        (1, 0),
+    ),
+    "a relation with a not any": (
+        "table none:\n    from lhs\n    where not any(j.id == lhs.id for j in rhs)\n"
+        f"    select:\n        id\n        key\n{_over('none')}",
+        (0, 0),
+    ),
+    "a relation with an any and groups": (
+        "table some:\n    from lhs\n    where any(j.id == lhs.id for j in rhs)\n"
+        "    group by:\n        lhs.id\n    select:\n        id = lhs.id\n"
+        f"        key = max(lhs.key)\n{_over('some')}",
+        (0, 0),
+    ),
+    "in a relation that a join reads": (
+        f"{_FILLED}query result:\n    from lhs\n"
+        "    inner join filled on filled.id == lhs.id\n    select b = filled.v\n",
+        (1, 0),
+    ),
+    "in a relation that a left join reads": (
+        f"{_FILLED}query result:\n    from lhs\n"
+        "    left join filled on filled.id == lhs.id\n    select b = filled.v\n",
+        (0, 0),
+    ),
+    # Each read has a copy of the relation's SQL, and the relation keeps its own.
+    "in a relation that is read three times": (
+        f"{_FILLED}query result:\n    from filled\n    let f = filled\n"
+        "    inner join f on f.id == filled.id\n    let g = filled\n"
+        "    inner join g on g.id == filled.id\n    select b = g.v\n",
+        (4, 0),
+    ),
+    "in a relation that is read six times": (
+        _FILLED
+        + "".join(
+            f"table t{n}:\n    from filled\n    let j = rhs\n"
+            f"    inner join j on j.id == filled.id\n    where filled.id > {n}\n"
+            "    select v = filled.v\n"
+            for n in range(6)
+        )
+        + f"table every:\n    union all {', '.join(f't{n}' for n in range(6))}\n"
+        "query result:\n    from every\n    select b = v\n",
+        (7, 0),
+    ),
+    # The let itself ends in the second LIMIT, as a value of it reads both a field and a
+    # relation: MySQL does not merge it.
+    "a let without a limit that reads a relation": (
+        _IDS
+        + f"query result:\n{_FIRST}    from lhs\n{_RHS.format('inner')}{_JOIN_M}"
+        f"{_READ}".replace(_ORDER + "        limit 2\n", "").replace(
+            "v = rhs.key", "v = id in ids"
+        ),
+        (1, 1),
+    ),
+    # No HAVING can follow an ORDER BY.
+    "in a relation with an order by": (
+        f"{_FILLED}    order by:\n        lhs.id\nquery result:\n    from lhs\n"
+        "    inner join filled on filled.id == lhs.id\n    select b = filled.v\n",
+        (0, 1),
+    ),
+    "in the any of an inner join": (
+        f"{_FILLED}query result:\n    from lhs\n    let j = rhs\n"
+        "    inner join j on j.id == lhs.id and any(f.id == lhs.id for f in filled)\n"
+        "    select b = j.id\n",
+        (1, 0),
+    ),
+    "in the any of an any": (
+        f"{_FILLED_IN}query result:\n    from lhs\n    where any(\n"
+        "        j.id == lhs.id and any(f.id == j.id for f in filled) for j in rhs\n"
+        "    )\n    select b = lhs.id\n",
+        (1, 0),
+    ),
+    # Under the RIGHT JOIN MySQL makes no semijoin of the outer `any`, but one of the inner.
+    "beside the any of an any before a right join": (
+        f"{_FILLED_IN}query result:\n    from lhs\n    let r = rhs\n    where any(\n"
+        "        f.id == lhs.id and any(j.id == f.id for j in rhs) for f in filled\n"
+        "    )\n    right join r on r.id == lhs.id\n    select b = r.id\n",
+        (1, 0),
+    ),
+    "in the in of a let": (_FILLED_IDS + _NEAR.format("", "inner"), (1, 0)),
+    "in the in of a let with a limit": (
+        _FILLED_IDS + _NEAR.format(_ORDERED, "inner"),
+        (1, 0),
+    ),
+    # MySQL makes no semijoin of an `in` under a LEFT JOIN.
+    "in the in of a let with a limit that a left join reads": (
+        _FILLED_IDS + _NEAR.format(_ORDERED, "left"),
+        (0, 0),
+    ),
+    # The condition of an `in` drops the rows without a match of the LEFT JOIN whose column it
+    # compares, and that of an `in` in a SELECT may.
+    "in an in over a column of a left join": (
+        f"{_KEYS}query result:\n    from rhs\n    where 3 in keys\n    select b = id\n",
+        (0, 1),
+    ),
+    "in an in of a select over a column of a left join": (
+        f"{_KEYS}query result:\n    from rhs\n    select b = 3 in keys\n",
+        (0, 1),
+    ),
+    "in a relation with an inner join, a left join and an in over it": (
+        _KEYS.replace(
+            _JOIN_M, "    let i = rhs\n    inner join i on i.id == lhs.id\n" + _JOIN_M
+        )
+        + "query result:\n    from rhs\n    where rhs.key in keys\n    select b = id\n",
+        (1, 1),
+    ),
+    "a let that captures the row of a left join": (
+        f"query result:\n{_FIRST}    let near:\n        capture j\n        from rhs\n"
+        "        where rhs.id == j.key\n        select id\n"
+        f"    from lhs\n{_RHS.format('left')}{_JOIN_M}    let n = near\n"
+        f"    inner join n on True\n{_READ}".replace(_ORDER, ""),
+        (0, 1),
+    ),
+    # One relation holds all of the LEFT JOINs, or the LATERAL table before them.
+    "several lefts, then a condition on them": (
+        f"query result:\n{_FIRST}    from lhs\n{_joins(3)}{_JOIN_M}{_TESTED}{_READ}",
+        (0, 1),
+    ),
+    "several lefts after it, then a condition on them": (
+        f"query result:\n{_FIRST}    from lhs\n{_JOIN_M}{_joins(3)}{_TESTED}{_READ}",
+        (1, 0),
+    ),
+}
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("shape", _APART)
+def test_mysql_keeps_a_lateral_table_apart_from_the_joins_beside_it(
+    tmp_path: Path, target: str, shape: str
+) -> None:
+    """MySQL 8.4.12 joins the rows of a LATERAL table that it fills again to the wrong rows
+    where a hash JOIN that feeds it goes to disk: the other JOINs of such a SELECT, a
+    required `any` or `in` among them, stand in a relation that MySQL does not merge, and
+    outer JOINs, which it runs right, stay."""
+    body, kept = _APART[shape]
+    item = probe.join_witness(target, body)
+    _, raw = probe.compile_case(
+        tmp_path, item["source"], item["contract"], item["policy"]
+    )
     document = json.loads(raw)
-    tokens = [r for r in document["ranges"] if r["role"].startswith("lateral_row_")]
+    assert document["status"] == "VERIFIED", document["blockers"]
+    ends = (
+        document["sql"].count(" HAVING TRUE)"),
+        document["sql"].count(" LIMIT 18446744073709551615)"),
+    )
+    assert ends == (kept if target == "mysql" else (0, 0))
+    assert emission_public.decode_public(raw) == document
+
+
+def test_mysql_refuses_a_value_that_each_table_doubles_over_an_outer_join(
+    tmp_path: Path,
+) -> None:
+    """A column of a LEFT JOIN that each of 40 tables reads twice stays one column of it to
+    the rule above, and the statement is refused for its size."""
+    body = (
+        f"table t0:\n    from lhs\n{_RHS.format('left')}"
+        "    select:\n        id = lhs.id\n        x = j.key\n"
+        + "".join(
+            f"table t{n}:\n    from t{n - 1}\n    select:\n        id\n        x = x + x\n"
+            for n in range(1, 40)
+        )
+        + "query result:\n    from t39\n    where x > 3\n    select b = id\n"
+    )
+    item = probe.join_witness("mysql", body)
+    _, raw = probe.compile_case(
+        tmp_path, item["source"], item["contract"], item["policy"]
+    )
+    (blocker,) = json.loads(raw)["blockers"]
+    assert blocker["subject"]["detail"] == "merged_expression_limit_exceeded"
+
+
+def test_mysql_refuses_a_62nd_read_of_a_relation_apart_from_a_lateral_table(
+    tmp_path: Path,
+) -> None:
+    """Each read has a copy of the relation's SQL, 61 at most, also in the parts of a UNION ALL."""
+    names = [f"t{n}" for n in range(62)]
+    body = (
+        _FILLED
+        + "".join(
+            f"table {name}:\n    from filled\n    let j = rhs\n"
+            "    inner join j on j.id == filled.id\n    select v = filled.v\n"
+            for name in names
+        )
+        + f"table every:\n    union all {', '.join(names)}\n"
+        "query result:\n    from every\n    select b = v\n"
+    )
+    item = probe.join_witness("mysql", body)
+    _, raw = probe.compile_case(
+        tmp_path, item["source"], item["contract"], item["policy"]
+    )
+    (blocker,) = json.loads(raw)["blockers"]
+    assert blocker["subject"]["detail"] == "relation_read_limit_exceeded"
+    assert "61" in blocker["suggestion"]
+
+
+def test_a_mysql_relation_with_a_parameter_beside_a_lateral_table_is_read_once(
+    tmp_path: Path,
+) -> None:
+    """MySQL reads a copy of such a relation's SQL for each read, and a copy would repeat its
+    parameter: a second read is refused."""
+    filled = _FILLED.replace("v = m1.v", "v = m1.v + 7")
+    twice = (
+        f"{filled}query result:\n    from filled\n    let f = filled\n"
+        "    inner join f on f.id == filled.id\n    select b = f.v\n"
+    )
+    details = []
+    for policy in ("preserve_literals", "bind_safe_literals"):
+        item = probe.join_witness("mysql", twice, policy=policy)
+        directory = tmp_path / policy
+        directory.mkdir()
+        _, raw = probe.compile_case(
+            directory, item["source"], item["contract"], item["policy"]
+        )
+        blockers = json.loads(raw).get("blockers", [])
+        details.append([(b["code"], b["subject"]["detail"]) for b in blockers])
+    assert details == [[], [("PIE-B1003", "relation_read_limit_exceeded")]]
+
+
+def test_a_mysql_relation_that_it_stores_anyway_is_not_copied_with_tied_rows(
+    tmp_path: Path,
+) -> None:
+    """MySQL stores a relation with a test of its row in the select list, so its reads share
+    one choice among tied rows, where two copies could make two: a second read is refused."""
+    marked = (
+        f"{_FILLED}table few:\n    from filled\n    where filled.id <= 1\n    select v\n"
+        "table marked:\n    from filled\n    select:\n        id\n        known = v in few\n"
+    )
+    details = []
+    for again in ("", "    let m = marked\n    inner join m on m.id == marked.id\n"):
+        body = (
+            f"{marked}query result:\n    from marked\n{again}    select b = marked.id\n"
+        )
+        item = probe.join_witness("mysql", body)
+        directory = tmp_path / str(len(details))
+        directory.mkdir()
+        _, raw = probe.compile_case(
+            directory, item["source"], item["contract"], item["policy"]
+        )
+        blockers = json.loads(raw).get("blockers", [])
+        details.append([(b["code"], b["subject"]["detail"]) for b in blockers])
+    assert details == [[], [("PIE-B1003", "relation_read_limit_exceeded")]]
+
+
+@pytest.mark.parametrize(
+    ("shape", "role", "text"),
+    [
+        (TOP_K_SHAPES["cross"], "lateral_row_", ROW_TEST),
+        (_APART["inner"][0], "kept_apart", " HAVING TRUE"),
+    ],
+    ids=["row test", "having"],
+)
+def test_the_replay_refuses_a_mysql_lateral_join_without_its_token(
+    tmp_path: Path, shape: str, role: str, text: str
+) -> None:
+    item = probe.join_witness("mysql", shape, policy="bind_safe_literals")
+    _, raw = probe.compile_case(
+        tmp_path, item["source"], item["contract"], item["policy"]
+    )
+    document = json.loads(raw)
+    tokens = [r for r in document["ranges"] if r["role"].startswith(role)]
     start, end = tokens[0]["start"], tokens[-1]["end"]
     sql = document["sql"].encode()
-    assert sql[start:end].decode() == ROW_TEST
+    assert sql[start:end].decode() == text
     document["sql"] = (sql[:start] + sql[end:]).decode()
     document["ranges"] = [
         {**r, **{k: r[k] - (end - start) for k in ("start", "end") if r[k] >= end}}

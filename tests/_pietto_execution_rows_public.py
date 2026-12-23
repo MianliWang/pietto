@@ -475,6 +475,75 @@ def float_division(target: str, variant: str) -> tuple[str, dict]:
     return source.partition("    let prior")[0] + f"    {body}\n", contract
 
 
+# `lateral_rows` (kind, part) and the fewer `lateral_parts` (id, size), which MySQL reads first
+# and which no small join buffer holds; one kind of three has `lateral_prices` (kind, price).
+LATERAL_ROWS = [(i * i % 60, i * 7 % 4000) for i in range(4000)]
+LATERAL_PARTS = [(i, i % 9) for i in range(3000)]
+LATERAL_PRICES = [(kind, 10 * kind + n) for kind in range(0, 60, 3) for n in range(4)]
+
+
+def _mysql_lateral_beside_join() -> tuple[str, dict]:
+    """How many rows have each lowest price of their kind, which a LATERAL let reads beside
+    a hash JOIN that goes to disk."""
+    import _pietto_sql_emission as emission
+
+    source = """shape Row:
+    kind: Int
+    part: Int
+shape Part:
+    id: Int
+    size: Int
+shape Price:
+    kind: Int
+    price: Int
+source rows: Row = mysql.table("lateral_rows")
+source parts: Part = mysql.table("lateral_parts")
+source prices: Price = mysql.table("lateral_prices")
+table priced:
+    let lowest:
+        capture rows
+        from prices
+        where prices.kind == rows.kind
+        select price
+        order by price
+        limit 1
+    from rows
+    inner join parts on parts.id == rows.part
+    let l = lowest
+    left join l on True
+    select price = l.price
+query result:
+    from priced
+    group by price
+    select price, n = count()
+"""
+    contract = json.loads(emission.fixture("mysql")["contract"])
+    contract["environment"].append(
+        dict(
+            key="identifier_case",
+            scope="statement",
+            value="lower_case_table_names=0",
+        )
+    )
+    contract["sources"] = [
+        emission._declared_source(
+            "mysql",
+            name,
+            "lateral_" + name,
+            [
+                emission._int_field("mysql", f, f, nullable=False, low=0, high=4000)
+                for f in fields
+            ],
+        )
+        for name, fields in (
+            ("rows", ("kind", "part")),
+            ("parts", ("id", "size")),
+            ("prices", ("kind", "price")),
+        )
+    ]
+    return source, contract
+
+
 def case_names(target: str) -> tuple[tuple[str, str], ...]:
     from _pietto_execution_source_assurance_cases import CASES
 
@@ -532,6 +601,7 @@ def case_names(target: str) -> tuple[tuple[str, str], ...]:
                 ("calendar", "preserve_literals"),
                 ("calendar", "bind_safe_literals"),
                 ("limited_shift", "top"),
+                ("lateral_beside_join", "top"),
             )
             + (
                 ("arithmetic", "preserve_literals"),
@@ -577,6 +647,10 @@ def write_cases(
         if case in {"numeric_windows", "float_division"}:
             build = numeric_windows if case == "numeric_windows" else float_division
             source, declaration = build(target, variant)
+            files = {"main.pietto": source}
+            contract, policy = json.dumps(declaration), "preserve_literals"
+        elif case == "lateral_beside_join":
+            source, declaration = _mysql_lateral_beside_join()
             files = {"main.pietto": source}
             contract, policy = json.dumps(declaration), "preserve_literals"
         elif case == "fractions":
@@ -1065,6 +1139,16 @@ def run(directory: Path, *, python: Path, targets=("postgres", "mysql")) -> dict
                         "(12,5,NULL,1.0000000000000002e0),(13,5,NULL,1e0),"
                         "(14,5,NULL,NULL),(15,5,NULL,NULL)",
                     )
+                    for table, columns, rows in (
+                        ("rows", "kind BIGINT, part BIGINT", LATERAL_ROWS),
+                        ("parts", "id BIGINT, size BIGINT", LATERAL_PARTS),
+                        ("prices", "kind BIGINT, price BIGINT", LATERAL_PRICES),
+                    ):
+                        table = "phase66.lateral_" + table
+                        manager(resource, f"CREATE TABLE {table} ({columns})")
+                        listed = ", ".join(map(str, rows))
+                        manager(resource, f"INSERT INTO {table} VALUES {listed}")
+                    manager(resource, "SET GLOBAL join_buffer_size = 128")
                     for variant, (precision, scale, values, _) in MYSQL_SUMS.items():
                         table = "phase66.amount_" + variant
                         required = " NOT NULL" if variant == "carry" else ""
@@ -1265,6 +1349,10 @@ def expected(target: str, case: str, variant: str, columns: list[dict]) -> tuple
         ], True
     if case == "limited_shift":
         return [(date(2024, 1, 31), date(2024, 2, 29))], True
+    if case == "lateral_beside_join":
+        lowest = {kind: price for kind, price in reversed(LATERAL_PRICES)}
+        found = Counter(lowest.get(kind) for kind, part in LATERAL_ROWS if part < 3000)
+        return list(found.items()), False
     if case == "calendar":
         return [
             (
@@ -1511,6 +1599,8 @@ def expected_schema(case: str, variant: str, columns: list[dict]) -> list[list[A
         ]
     if case == "limited_shift":
         return [["d", "date32[day]", False], ["moved", "date32[day]", False]]
+    if case == "lateral_beside_join":
+        return [["price", "int64", True], ["n", "int64", False]]
     if case == "calendar":
         return [
             ["first_day", "date32[day]", True],
@@ -1709,6 +1799,7 @@ def judge_target(target: str, facts: dict) -> dict[str, Any]:
                 "analytics",
                 "calendar",
                 "limited_shift",
+                "lateral_beside_join",
                 "arithmetic",
                 "rounding",
                 "documents",

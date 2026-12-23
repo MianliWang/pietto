@@ -620,6 +620,27 @@ table wide:
     select:
         rid
         z
+table picked:
+    from sa
+    where any(o.rid == sa.rid for o in sb)
+    select:
+        rid
+        z = ratio
+table filled:
+    let near:
+        capture picked
+        from sb
+        where sb.rid == picked.rid
+        select:
+            rid = sb.rid
+        order by:
+            rid
+        limit 1
+    from picked
+    let n = near
+    left join n on True
+    select:
+        z = picked.z
 query result:
 """
 _EQUAL_FLOATS = {
@@ -779,6 +800,12 @@ _EQUAL_FLOATS = {
     "any of a stored literal": (
         "    from sa\n    where any(o.z == 0.0 for o in few)\n"
         "    select:\n        r = sa.ratio\n",
+        2,
+    ),
+    # MySQL stores `picked` too, which ends in HAVING TRUE for the LATERAL table beside it.
+    "any of a relation apart from a LATERAL table": (
+        "    from filled\n    where any(o.z == 0.0 for o in picked)\n"
+        "    select:\n        r = filled.z\n",
         2,
     ),
     "any beside a stored literal": (
@@ -1212,6 +1239,13 @@ _RERUN = {
         _ANY.format(
             "not ", "c.id == lhs.key and any(r.key == c.id for r in rhs)", "outer"
         ),
+        1,
+    ),
+    # Also where the outer `any` compares with 1, before a RIGHT JOIN.
+    "nested any before a right join": (
+        "from lhs\n    let c = rhs\n    where any(\n"
+        "        o.id == lhs.key and any(r.key == o.id for r in rhs) for o in outer\n"
+        "    )\n    right join c on c.id == lhs.key\n    select a = c.id, b = lhs.id",
         1,
     ),
     "tested any": (_ANY.format("", "c.id == lhs.key", "tested"), 1),

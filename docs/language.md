@@ -756,7 +756,9 @@ the plain SQL:
 
 The same LIMIT ends a relation, or a derived table `__pietto_chain`, with
 [an outer JOIN or a `not any` filter beside another JOIN](#mysql-relations-with-an-outer-join-and-another-join)
-that MySQL would run once per row of its reader.
+that MySQL would run once per row of its reader, or with a JOIN
+[beside a LATERAL table](#mysql-joins-beside-a-lateral-table), which can end in
+`HAVING TRUE` as well.
 
 MySQL computes a relation that ends with that LIMIT as a whole before the query
 reads it, without the indexes of its tables. If the query needs few rows of a
@@ -1480,8 +1482,9 @@ the sums with zero, which are `0.0` for both zeros. A project writes
 ``(`o`.`x` + 0.0) = (`a`.`x` + 0.0)``. That holds
 
 - over the rows of a relation that MySQL stores
-  ([which ones](#mysql-relations-that-a-statement-reads-twice)), read at once or
-  through relations that MySQL merges, for each `==`, `!=`, `same_value`, `in`
+  ([which ones](#mysql-relations-that-a-statement-reads-twice), and those kept
+  [apart from a LATERAL table](#mysql-joins-beside-a-lateral-table)), read at once
+  or through relations that MySQL merges, for each `==`, `!=`, `same_value`, `in`
   or `not in` that reads one of their Float values, also beside a literal or a
   parameter, and for a range that reads one, `a <= x <= b` or `x <= a <= y`,
   which MySQL looks up where both bounds are one value;
@@ -3143,6 +3146,109 @@ reads it more often is refused
 on indexes, which Pietto does not know: a primary key on the column of the inner
 JOIN prevented the wrong rows in all measurements, but another index did not.
 
+### MySQL JOINs beside a LATERAL table
+
+MySQL 8.4.12 can return wrong rows, without an error, where a statement JOINs
+tables beside a LATERAL table that it does not merge:
+
+- a joined `let` with `capture` lines and a `limit`;
+- a joined `let` with `capture` lines and no limit, where a selected value reads
+  both a field and another relation, such as `known = customer_id in known_ids`,
+  or is an `lpad` with a calculated text or width
+  ([in full](#relation-blocks-in-projects));
+- an `asof` JOIN of a single file.
+
+MySQL computes such a table for one row and keeps its rows until it reads the
+next one. A JOIN for which it uses no index holds the columns that it needs of
+one side in memory. When they outgrow `join_buffer_size`, 256 KiB by default,
+MySQL writes the rows to disk and returns them in another order, without
+computing the LATERAL table again. MySQL adds bytes of its own to each row there,
+so few columns are no protection: with two integer columns, about 100 KB of
+values, the rows were right with 5,500 rows in each table and wrong with 6,000.
+Here each order gets the two lowest offers for the kind of its part. With 40,000
+orders and as many parts, MySQL returned 76,538 rows instead of 53,270, and
+with 6,000 of each still 7,919 instead of 7,993:
+
+```pietto PIE-S2345 PIE-S2351
+shape Order:
+    id: Int
+    part_id: Int
+
+shape Part:
+    id: Int
+    kind: Int
+
+shape Offer:
+    kind: Int
+    price: Int
+
+source orders: Order = mysql.table("orders")
+
+source parts: Part = mysql.table("parts")
+
+source offers: Offer = mysql.table("offers")
+
+query order_offers:
+    let lowest:
+        capture parts
+        from offers
+        where offers.kind == parts.kind
+        select price
+        order by price
+        limit 2
+    from orders
+    inner join parts on parts.id == orders.part_id
+    let l = lowest
+    left join l on True
+    select id = orders.id, price = l.price
+```
+
+On MySQL, `emit-sql` therefore ends the relation that holds the other JOIN in
+`HAVING TRUE`. MySQL merges no relation with a HAVING, so it stores the rows of
+that JOIN, with a later condition applied to them, and computes the LATERAL table
+for one stored row after the other. Where the LATERAL table comes first, its
+relation ends in `HAVING TRUE` and the later JOIN reads its rows. A relation with
+an `order by`, which no HAVING can follow, ends in `LIMIT 18446744073709551615`
+instead. These count as another JOIN, in the relation itself or in one that MySQL
+merges with it:
+
+- an `inner join` or `cross join`, also one inside another relation;
+- an `any`, `exists` or `in` that a WHERE or an ON requires;
+- a `left join` or `right join` of which a later condition drops the rows without
+  a partner, such as `where parts.kind > 5`, as MySQL makes an inner JOIN of it.
+  Where it comes before the LATERAL table, the relation up to the last such JOIN
+  ends in `LIMIT 18446744073709551615`, which keeps the condition out of it.
+
+Any other outer JOIN beside the table is right and keeps its SQL, and so does a
+`not any(...)` or `not in`. In a single file the inputs before the JOIN stand in
+a derived table `__pietto_chain`, named as in the section above.
+
+All of this holds in a view made from the SQL as long as the view is read alone.
+A query that JOINs the view, or reads it in an `any`, `exists` or `in`, brings
+another JOIN beside a LATERAL table of the view's own last SELECT, and Pietto
+cannot tell a view from a table. End the SQL of such a view in `HAVING TRUE`, or,
+where it ends in an `ORDER BY`, in `LIMIT 18446744073709551615`; without it,
+a JOIN of such a view over 40,000 rows with a table of 10,000 returned 68,238
+rows instead of 53,410.
+
+MySQL stores the rows of the other JOIN before it returns the first one. With
+100,000 rows in each table, whole results took 0.8 to 2.6 times as long as before
+where the earlier SQL was right, and some that had run longer than 8 seconds
+without an index took 0.4 to 2.4 seconds. The cost is largest for a query that
+needs few rows and could take them from an index: the first ten rows of an `asof`
+JOIN went from 8 milliseconds to 0.5 seconds. Such a query is faster when a
+relation chooses its rows before the JOINs: put the `where`, or the `order by` and
+`limit`, into a table that the query reads.
+
+A statement that reads such a relation more than once reads a copy of its SQL
+for each read; MySQL computed it for each read before too. A 62nd read is refused,
+also where the reads stand in the parts of a `union all`: PIE-B1003
+`relation_read_limit_exceeded` in a project. A second read is refused where the
+SQL of the relation itself holds a parameter, which a copy would repeat, and
+where [the next section](#mysql-relations-that-a-statement-reads-twice) refuses it
+for a relation that MySQL stores anyway, such as one with a test in its `select`.
+A second declaration under another name is a relation of its own.
+
 ### MySQL relations that a statement reads twice
 
 With the [switches](#mysqls-optimizer-switches) that a statement pins, MySQL 8.4
@@ -3289,7 +3395,9 @@ query order_prices:
   `asof inner join` of a single file, outside the seven qualified forms below,
   adds a test of the joined time that every row passes, ``NULLIF(`price`.`valid_from`, `price`.`valid_from`) IS NULL``:
   without one MySQL 8.4 applies a later `order by` and `limit` before the JOIN
-  drops rows. In a single file a `Text` key compares under the column's
+  drops rows. Another JOIN of the single file is kept apart from the `LATERAL`
+  row ([MySQL JOINs beside a LATERAL table](#mysql-joins-beside-a-lateral-table)).
+  In a single file a `Text` key compares under the column's
   collation, as in any MySQL JOIN, so the declared unique must hold under it (a
   MySQL `UNIQUE` index on those columns ensures that). A single file refuses
   an asof JOIN in a relation with a FULL JOIN, which MySQL emulates with UNION
@@ -4011,7 +4119,10 @@ column, `WHERE NULLIF(m<n>.c0, m<n>.c0) IS NULL`, which every row passes. A let
 without LIMIT needs it only where a selected value reads both a field and another
 relation, such as `known = customer_id in known_ids`, or is an `lpad` with a
 calculated text or width: MySQL SQL then also ends
-the let in `LIMIT 18446744073709551615`, which keeps every row.
+the let in `LIMIT 18446744073709551615`, which keeps every row. A let that ends
+in either LIMIT keeps other JOINs of the query apart from it on MySQL, which
+costs time for a query that reads few rows
+([MySQL JOINs beside a LATERAL table](#mysql-joins-beside-a-lateral-table)).
 
 A let read by `scalar`, `in` or `not in` may end in `order by` and `limit` the
 same way: for each outer row, duplicates included, the read

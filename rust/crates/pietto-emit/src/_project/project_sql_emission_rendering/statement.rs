@@ -249,6 +249,12 @@ pub fn _unit_select(w: &mut _Writer<'_>, unit: &Unit) -> Raises<()> {
             "every_row",
             &unit_subject(unit)?,
         )?;
+    } else if w.apart.contains_key(unit) {
+        w.syntax(
+            &format!(" {KEPT_APART}"),
+            "kept_apart",
+            &unit_subject(unit)?,
+        )?;
     }
     Ok(())
 }
@@ -268,8 +274,8 @@ fn render_units(w: &mut _Writer<'_>, units: &[Unit]) -> Raises<()> {
     if w.family() == "mysql" {
         w.nullable = nullable_units(units);
         w.equated = equated_types(w.ast, units);
-        (w.markers, w.stored) = null_extensions(w.ast, units, &w.nullable);
-        w.readers = stored_readers(units, &w.stored);
+        (w.markers, w.stored, w.apart) = null_extensions(w.ast, units, &w.nullable);
+        w.readers = stored_readers(units, &w.stored, &w.apart);
     }
     if !cte_units.is_empty() {
         let scope = w.scope()?;

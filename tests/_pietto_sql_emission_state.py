@@ -118,9 +118,12 @@ class _State:
     join_select: Any
     joined: Any
     key: Any
+    kept_relations: Any
     keys: Any
     kind: Any
     lateral_row: Any
+    laterals_apart: Any
+    lexed: Any
     lexical: Any
     limits: Any
     literal_evidence: Any

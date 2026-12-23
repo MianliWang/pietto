@@ -1043,15 +1043,20 @@ additive `ranges` roles are the `syntax` roles `null_extension_open` (`IF(`),
 and `null_extension_column`. A relation that has no column to test ends in the
 `syntax` role `every_row` (` LIMIT 18446744073709551615`), and so does one with
 [an outer JOIN or a `not any` filter beside another JOIN](../language.md#mysql-relations-with-an-outer-join-and-another-join)
-that MySQL would run once per row of its reader.
+that MySQL would run once per row of its reader. A relation that MySQL must keep
+[apart from a LATERAL table](../language.md#mysql-joins-beside-a-lateral-table)
+ends in the additive `syntax` role `kept_apart` (` HAVING TRUE`), or in
+`every_row` where it has an `order by` or holds an outer JOIN whose columns a
+later condition reads.
 
 A MySQL project that reads twice a relation that MySQL stores in one temporary
-table writes each read as a copy of the relation's SQL
+table, or more than once one that ends in `kept_apart`, writes each read as a
+copy of the relation's SQL
 ([why](../language.md#mysql-relations-that-a-statement-reads-twice)): the
 additive `syntax` roles `copy_open` (`(`) and `copy_close` (`)`) around tokens
 that repeat those of the relation's CTE, each with its own range, then
-`copy_limit` (` LIMIT 18446744073709551615`) unless the CTE ends in a LIMIT,
-and after the read's alias `copy_columns_open` (` (`), the CTE's
+`copy_limit` (` LIMIT 18446744073709551615`) unless the CTE ends in a LIMIT or in
+`kept_apart`, and after the read's alias `copy_columns_open` (` (`), the CTE's
 `terminal_column` tokens and `copy_columns_close` (`)`). The CTE stays in the
 `WITH` list.
 

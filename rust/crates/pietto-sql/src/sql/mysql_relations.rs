@@ -28,6 +28,7 @@ use crate::sql::mysql_expressions::{
     mysql_float_fields, mysql_rounded_float_fields, render_mysql_aggregate_window_call,
     render_mysql_expression, render_mysql_window_call, render_mysql_window_components, with_reader,
 };
+use crate::sql::mysql_laterals::COPIES;
 use crate::sql::mysql_render::{
     MYSQL_ALIAS_MAX_CHARACTERS, MYSQL_IDENTIFIER_MAX_CHARACTERS, mysql_error, quote,
     quote_identifier,
@@ -49,6 +50,9 @@ use crate::sql::window_strategy::{
 
 /// py: `sql/mysql_relations.py:81`: MySQL's largest LIMIT, which keeps every row.
 pub const _EVERY_ROW: &str = "\nLIMIT 18446744073709551615";
+
+/// native: `KEPT_APART` after a relation's SQL.
+const _KEPT_APART: &str = "\nHAVING TRUE";
 
 /// py: `sql/mysql_relations.py:84`: each emulated FULL JOIN repeats the inputs before it in
 /// both UNION ALL branches, so the SQL doubles with each one.
@@ -444,7 +448,7 @@ fn relation_sql(
         }
     }
     if let Some(chain) = emission.facts.chain(relation)
-        && full.is_none_or(|full| chain <= full)
+        && full.is_none_or(|full| chain.0 <= full)
     {
         let sql = render_mysql_chain(relation, chain, sources, relations, _derived, emission)?;
         return _with_dependencies(&sql, relation, &dependencies, sources, relations, emission);
@@ -693,7 +697,7 @@ pub fn _with_dependencies(
     let limited = emission.facts.limited(&statement);
     let nullable = emission.facts.nullable(&statement);
     let mut bodies = Vec::new();
-    let mut stored = Vec::new();
+    let (mut stored, mut apart) = (Vec::new(), Vec::new());
     for (item, cte) in dependencies
         .iter()
         .zip(alias_cte_outputs(dependencies, relation)?)
@@ -707,9 +711,16 @@ pub fn _with_dependencies(
             dropped(|| _cte_sql(item, sources, relations, emission))?;
             sql_text = render_mysql_relation(&cte, sources, relations, emission, false, None)?;
         }
-        if (item.qualify.is_some() || limited.contains(&item.symbol)) && item.limit.is_none() {
+        let kept_apart = (emission.facts.apart).contains_key(&(item.symbol.clone(), None))
+            && !emission.facts.kept.contains(&item.symbol);
+        // No HAVING can follow an ORDER BY.
+        let limited = limited.contains(&item.symbol) || kept_apart && !item.order_by.is_empty();
+        if (item.qualify.is_some() || limited) && item.limit.is_none() {
             sql_text.push_str(_EVERY_ROW);
+        } else if kept_apart {
+            sql_text.push_str(_KEPT_APART);
         }
+        apart.push(kept_apart);
         quote(&item.name, "relation identifier")?;
         stored.push(sql_text.ends_with(_EVERY_ROW) || !emission.facts.merges(&item.symbol));
         bodies.push(sql_text);
@@ -745,7 +756,7 @@ pub fn _with_dependencies(
         return Err(mysql_error(unnamed));
     }
     let mut sql = sql.to_owned();
-    copy_reads(dependencies, &stored, &mut bodies, &mut sql)?;
+    copy_reads(dependencies, &stored, &apart, &mut bodies, &mut sql)?;
     let rerun = &emission.facts.rerun;
     if let Some(twice) = stored_read_twice(dependencies, &stored, rerun, &bodies, &sql) {
         let mut message = format!(
@@ -797,11 +808,14 @@ fn relation_reads(text: &str, quoted: &str) -> Vec<(usize, usize, bool)> {
 /// computes and stores apart, were right there, at most twice the time). A copy's own reads
 /// count once for each copy, so the relations that it reads may need copies too. A copy ends
 /// in a LIMIT, so that MySQL pushes a reader's condition into it no more than into the shared
-/// relation. The definitions stay, read nowhere; each body reads only earlier ones. Copies of
-/// copies can double at each relation, so each is counted before it is written.
+/// relation. The definitions stay, read nowhere; each body reads only earlier ones. One that is
+/// kept `apart` from a LATERAL table is copied for each of its reads, as MySQL computes it for
+/// each read that it merges, and ends as it is. Copies of copies can double at each relation, so
+/// each is counted before it is written.
 fn copy_reads(
     dependencies: &[Arc<RelationIR>],
     stored: &[bool],
+    apart: &[bool],
     bodies: &mut [String],
     sql: &mut String,
 ) -> SqlResultOf<()> {
@@ -831,7 +845,11 @@ fn copy_reads(
             let reads = relation_reads(&bodies[j], &quoted[i]).len();
             times.saturating_add(reads.saturating_mul(each[j]))
         });
-        copied[i] = stored[i] && !one_row(&dependencies[i]) && times == 2 && !tied(i);
+        copied[i] = if apart[i] {
+            (2..=COPIES).contains(&times)
+        } else {
+            stored[i] && !one_row(&dependencies[i]) && times == 2 && !tied(i)
+        };
         each[i] = if stored[i] && !copied[i] {
             times.min(1)
         } else {
@@ -840,7 +858,7 @@ fn copy_reads(
     }
     for i in (0..count).filter(|&i| copied[i]) {
         let mut copy = bodies[i].clone();
-        if dependencies[i].limit.is_none() && !copy.ends_with(_EVERY_ROW) {
+        if dependencies[i].limit.is_none() && !apart[i] && !copy.ends_with(_EVERY_ROW) {
             copy.push_str(_EVERY_ROW);
         }
         let write = |text: &mut String| -> SqlResultOf<()> {
@@ -1430,12 +1448,13 @@ fn hold_ports(name: &str, ports: IndexMap<String, Arc<FieldRefIR>>) {
     hold_numbers(name, fields.iter().map(|(port, field)| (&**port, field)));
 }
 
-/// native: the inputs before the RIGHT or FULL JOIN at `position` as one derived table that ends
-/// in a LIMIT, which the rest of the relation reads. MySQL would run them once per row of the
-/// joined input, with wrong rows (`Ctes::chains`).
+/// native: the inputs before the JOIN at `position`, or before the WHERE, as one derived table
+/// that the rest of the relation reads, and that ends in a LIMIT or else in `KEPT_APART`. MySQL
+/// would run those before a RIGHT or FULL JOIN once per row of the joined input, or join a LATERAL
+/// table among the others, with wrong rows (`Ctes::chain`).
 fn render_mysql_chain(
     relation: &Arc<RelationIR>,
-    position: usize,
+    (position, limit): (usize, bool),
     sources: &Sources,
     relations: &Relations,
     derived: Option<&str>,
@@ -1462,13 +1481,14 @@ fn render_mysql_chain(
         parts.push(format!("WHERE {}", render_conjunction_sql(&tests)));
     }
     hold_ports(&name, ports);
+    let end = if limit { _EVERY_ROW } else { _KEPT_APART };
     render_mysql_relation(
         &Arc::new(outer),
         sources,
         relations,
         emission,
         false,
-        Some(&(parts.join("\n") + _EVERY_ROW)),
+        Some(&(parts.join("\n") + end)),
     )
 }
 

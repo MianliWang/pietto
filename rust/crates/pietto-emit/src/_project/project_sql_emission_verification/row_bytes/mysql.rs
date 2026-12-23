@@ -106,7 +106,7 @@ fn reads_subquery(node: &RowValue) -> bool {
 
 /// Whether MySQL stores a CTE unit in a temporary table: None when it merges the unit into
 /// its readers, else whether the table can hold more than one row (`every_row`: the unit ends
-/// in that LIMIT).
+/// in that LIMIT or in HAVING TRUE).
 pub(super) fn stored_rows(unit: &Unit, every_row: bool) -> Option<bool> {
     let subquery = |column: &RowColumn| match column {
         RowColumn::Value(c) => rows::value_nodes(&c.value).iter().any(reads_subquery),
@@ -135,16 +135,16 @@ pub(super) fn stored_rows(unit: &Unit, every_row: bool) -> Option<bool> {
 /// Whether no CTE that MySQL stores with more than one row is read more than once once the
 /// merged CTEs stand in their readers, but through copies of its SQL, each a read where it
 /// stands: then the statement reads it twice, by copies only, it is a UNION or a relation
-/// whose SQL holds no parameter, nothing it reads picks among tied rows, and a CTE that copies
-/// stand for is itself read nowhere. `reads` lists the CTEs that each body reads, the final
-/// body last. MySQL 8.4.12 loses rows of a second read of such a table once it leaves memory;
+/// whose SQL holds no parameter, nothing it reads picks among tied rows (`copyable`, which takes
+/// the count of the reads), and a CTE that copies stand for is itself read nowhere. `reads` lists
+/// the CTEs that each body reads, the final body last. MySQL 8.4.12 loses rows of a second read of such a table once it leaves memory;
 /// two copies were right where it did, at about twice the time at most (the lane's REPORT.md,
 /// rounds 4 and 5).
 pub(super) fn reads_hold(
     reads: &[Vec<usize>],
     copied: &HashSet<usize>,
     stored: impl Fn(usize) -> Option<bool>,
-    copyable: impl Fn(usize) -> bool,
+    copyable: impl Fn(usize, usize) -> bool,
 ) -> bool {
     let last = reads.len() - 1;
     let mut times = vec![0usize; reads.len()];
@@ -158,11 +158,11 @@ pub(super) fn reads_hold(
             times[reader]
         };
         for &read in &reads[reader] {
-            times[read] = (times[read] + each).min(3);
+            times[read] = (times[read] + each).min(COPIES + 1);
         }
     }
     (0..last).all(|i| match stored(i) {
-        Some(true) if copied.contains(&i) => times[i] == 2 && copyable(i),
+        Some(true) if copied.contains(&i) => times[i] > 1 && copyable(i, times[i]),
         Some(true) => times[i] <= 1,
         _ => !copied.contains(&i),
     })
@@ -465,7 +465,8 @@ pub(super) fn rerun_units(
         let extends = matches!(kind, AuthoredJoinKind::Left | AuthoredJoinKind::Full);
         let body = matches!(right, Producer::Unit(unit) if _inline_body(unit));
         if join.membership.is_some() {
-            let on = (join.predicate.as_ref()).filter(|_| !extended.contains(unit));
+            // The tests of a semi JOIN's own condition, which no outer JOIN compares with 1.
+            let on = join.predicate.as_ref();
             if !reads_no_left(join) {
                 reads.push((right.clone(), joined_tests(ast, on, Of::Rerun), false));
             }
@@ -549,11 +550,18 @@ pub(super) fn rerun_units(
 
 /// The units whose rows can come from a table that MySQL fills for the statement: a relation
 /// that it stores (`every_row`: one that ends in that LIMIT), a window's, a LATERAL body or an
-/// array's rows, which the unit reads itself or through relations that MySQL merges.
-pub(super) fn kept_rows(units: &[Unit], every_row: &HashSet<Unit>) -> HashSet<Unit> {
+/// array's rows, which the unit reads itself or through relations that MySQL merges; and those
+/// kept `apart`, which MySQL stores as they end in `KEPT_APART`.
+pub(super) fn kept_rows(
+    units: &[Unit],
+    every_row: &HashSet<Unit>,
+    apart: &HashMap<Unit, bool>,
+) -> HashSet<Unit> {
     let mut found = HashSet::new();
     for unit in units {
-        if (inputs_of(unit).iter()).any(|input| kept_input(input, &found, every_row)) {
+        if apart.contains_key(unit)
+            || (inputs_of(unit).iter()).any(|input| kept_input(input, &found, every_row))
+        {
             found.insert(unit.clone());
         }
     }
