@@ -178,19 +178,28 @@ fn format_source_with(
 /// breaks in parentheses, spacing, indentation, line ends or BOM `source` has: the formatter's
 /// output with each logical line on one line and no comment.
 ///
-/// Refuses what [`format_source`] refuses, a source that does not parse, and one whose canonical
-/// text would have other tokens or would not be its own canonical text.
+/// Refuses a source that does not parse, and one whose canonical text would be too large, would
+/// have other tokens or would not be its own canonical text. The size of the comments does not
+/// count.
 pub fn canonical_source(source: &str) -> Result<String, FormatRefusedError> {
-    let formatted = format_source(source, None)?.source;
-    let text = formatted.and_then(|formatted| canonical_text(&formatted));
-    text.filter(|text| is_canonical_source(text))
+    let respelled = || {
+        let mut trees: Vec<ParseTree> = Vec::new();
+        let parsed = parser_api::_parse_contained(source, None, Reading::MODERN, Some(&mut trees));
+        if _has_errors(&parsed.diagnostics) {
+            return None;
+        }
+        let body = source.strip_prefix('\u{feff}').unwrap_or(source);
+        let (edits, ..) = _respellings(&_tokens(body).0, body, &trees.pop()?.cst());
+        canonical_text(source, &edits)
+    };
+    (respelled().filter(|text| is_canonical_source(text)))
         .ok_or_else(|| FormatRefusedError("the source has no canonical text".to_owned()))
 }
 
 /// Whether `source` is its own [`canonical_source`], at a third of that call's cost.
 #[must_use]
 pub fn is_canonical_source(source: &str) -> bool {
-    canonical_text(source).as_deref() == Some(source)
+    canonical_text(source, &Edits::new()).as_deref() == Some(source)
 }
 
 /// Whether a `(` after the token opens its arguments: a name, or a keyword used like one.
@@ -212,11 +221,11 @@ fn called(ty: u16) -> bool {
     )
 }
 
-fn canonical_text(source: &str) -> Option<String> {
+/// The canonical text of `source` with the respellings `edits`.
+fn canonical_text(source: &str, edits: &Edits) -> Option<String> {
     let body = source.strip_prefix('\u{feff}').unwrap_or(source);
-    let edits = Edits::new();
     let (_, joined, errors) = _tokens(body);
-    let expected = _effective_tokens(&joined, errors, body, &edits)?;
+    let expected = _effective_tokens(&joined, errors, body, edits)?;
     let mut text = String::with_capacity(body.len());
     let mut depth = 0usize;
     let mut before = NEWLINE;
@@ -242,7 +251,7 @@ fn canonical_text(source: &str) -> Option<String> {
         before = *ty;
     }
     let (_, joined, errors) = _tokens(&text);
-    if _effective_tokens(&joined, errors, &text, &edits)? != expected {
+    if _effective_tokens(&joined, errors, &text, &Edits::new())? != expected {
         return None;
     }
     format_source(&text, None).ok()?.source

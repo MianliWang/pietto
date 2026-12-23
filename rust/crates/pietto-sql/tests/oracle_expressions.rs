@@ -140,6 +140,7 @@ fn expressions_match_the_oracle() {
                     SqlErrorKind::IdentifierTooLongError => "IdentifierTooLongError",
                     SqlErrorKind::MySqlRenderError => "MySqlRenderError",
                     SqlErrorKind::SqliteRenderError => "SqliteRenderError",
+                    SqlErrorKind::OutputLimit => "OutputLimit",
                 };
                 format!("{class}: {}", error.message)
             });

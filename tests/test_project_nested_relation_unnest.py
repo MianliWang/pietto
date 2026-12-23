@@ -1121,3 +1121,41 @@ def test_unnest_checks_are_independent_of_their_order(
     ]
     assert forward == backward[::-1]
     assert all(items for items in forward)
+
+
+# --- A collected list has no order ---
+
+
+@pytest.mark.parametrize(
+    ("lines", "name", "line"),
+    [
+        (("group by nested", "select nested, n = count()"), "nested", 26),
+        (("group by id, nested", "select id, y = nested, n = count()"), "y", 26),
+        (("group by nested", "select id = nested, n = count()"), "id", 26),
+        (("select y = nested, id",), "y", 25),
+    ],
+    ids=["key", "renamed-key", "key-named-as-a-field", "renamed-field"],
+)
+def test_an_order_by_an_output_that_shows_a_list_is_refused(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    lines: tuple[str, ...],
+    name: str,
+    line: int,
+) -> None:
+    """A grouped one ended `check` with a traceback."""
+    # A list is a group key only where its order never ties.
+    keyed = "    total: Int\n    order_key = unique(id)\n"
+    head = HEAD.replace("    total: Int\n", keyed)
+    body = _query("from parent", *lines, f"order by {name}")
+    assert _located(_checked(capsys, tmp_path, {"main.pietto": head + body})) == [
+        (
+            "PIE-S2805",
+            line,
+            14,
+            f"Nested relation field {name} cannot be read in ORDER BY: a collected "
+            "relation has no comparison, ordering, grouping or scalar value.",
+        )
+    ]
+    unordered = {"main.pietto": head + _query("from parent", *lines)}
+    assert not _checked(capsys, tmp_path / "unordered", unordered)

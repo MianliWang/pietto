@@ -12,10 +12,9 @@ use pietto_ir::ir::model::{
 };
 
 use crate::sql::failures::DATE_OUT_OF_RANGE;
-use crate::sql::postgres::OUTPUT_LIMIT_BYTES;
 use crate::sql::render::{
     EXPRESSION_OVER_LIMIT, SqlResultOf, quote_identifier, quote_qualified_identifier,
-    render_literal, value_error,
+    render_literal, value_error, write_expression, write_items,
 };
 use crate::sql::window_strategy::{
     WindowTargetDialect, decide_inline_window_target, range_offset_refusal,
@@ -240,11 +239,10 @@ pub fn expression_uses_qualified_field(expression: &ExpressionIR) -> bool {
 
 /// py: `sql/expressions.py:240`
 pub fn _render_expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String> {
-    let sql = expression_sql(expression, nested)?;
-    if sql.len() > OUTPUT_LIMIT_BYTES {
-        return Err(value_error(EXPRESSION_OVER_LIMIT));
-    }
-    Ok(sql)
+    write_expression(
+        || expression_sql(expression, nested),
+        || value_error(EXPRESSION_OVER_LIMIT),
+    )
 }
 
 fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String> {
@@ -877,16 +875,15 @@ pub fn render_window_components_sql(
     if !partition_by.is_empty() {
         let partitions = partition_by
             .iter()
-            .map(|partition| _render_expression_sql(partition, true))
-            .collect::<SqlResultOf<Vec<_>>>()?;
-        clauses.push(format!("PARTITION BY {}", partitions.join(", ")));
+            .map(|partition| _render_expression_sql(partition, true));
+        clauses.push(format!(
+            "PARTITION BY {}",
+            write_items(partitions)?.join(", ")
+        ));
     }
     if !order_by.is_empty() {
-        let items = order_by
-            .iter()
-            .map(_render_window_order_item)
-            .collect::<SqlResultOf<Vec<_>>>()?;
-        clauses.push(format!("ORDER BY {}", items.join(", ")));
+        let items = order_by.iter().map(_render_window_order_item);
+        clauses.push(format!("ORDER BY {}", write_items(items)?.join(", ")));
     }
     if let Some(frame) = frame {
         if frame.unit == WindowFrameUnitIR::Groups

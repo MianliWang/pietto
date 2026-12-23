@@ -1118,7 +1118,12 @@ these SQLite facts:
   give rows on SQLite, or the other way round.
 - **Depth.** Each check repeats its operands. SQLite reads at most 1,000
   levels in one expression, and a checked operation takes three, so a chain of
-  more than about 320 operations is refused.
+  more than about 320 operations is refused. SQLite moves each `on`, and the
+  tests of a `having` that read only keys, to the `where`, so these share its
+  levels: each takes one more there. SQLite's parser also holds at most 2,500
+  symbols at once. Tests of a checked operation that are nested on the right of
+  one another reach that first, so about 350 `b and (...)`, or 120
+  `1 + (1 if n <= m <= (...) else 0)`, are the most.
 - **Order.** The language leaves the place of NULL in an order to the target,
   and SQLite's own default puts NULL first in ascending order. SQLite SQL
   writes `NULLS LAST` after every ascending key and `NULLS FIRST` after every
@@ -4160,7 +4165,8 @@ reader of the relation may read it with `from` or a JOIN, test it with
 (in WHERE, JOIN ON, a row `let`, `having`, a window, `qualify`, `order by`, a
 SELECT expression, `any(...)`, `scalar` or `in`) other than as the list of
 `len`, `sum` or `any` (below), `select distinct` with a
-Collect item, and a set operation over it are PIE-S2805. A table or query
+Collect item, and a set operation over it are PIE-S2805. An `order by` key that
+names a SELECT output showing the field reads it too. A table or query
 without JOIN inputs, a window or QUALIFY may group by it and deduplicate it: a
 GROUP BY key that is the nested field as written (`group by xs`,
 `group by p.xs`), a SELECT item that names that key, and a `select distinct`
@@ -8945,7 +8951,11 @@ query review_order:
 ```
 
 The value of `lag`, `lead`, `first_value`, `last_value` or `nth_value` and a
-`lag`/`lead` default is a direct field or a literal: a `let` name there whose
+`lag`/`lead` default is a direct field or a literal. DuckDB project SQL and a
+PostgreSQL or MySQL single file write a literal as that value; PostgreSQL and
+MySQL project SQL has no rule for one there and refuses it with PIE-B1001
+(`window_value_not_admitted`): select the literal under a name in an earlier
+table or query and read that column. A `let` name there whose
 value is a field, such as with `k = amount`, is that field, and one whose value
 is no field, such as with `k = amount + 1` or `k = 1`, is PIE-S2104 at the
 call, naming the `let` (``value must be a direct field or Bool, Text, Int,

@@ -1457,9 +1457,10 @@ one class where a key of the partition is computed, and for a group over the
 window. A form that computes with a `min`, `max`, `sum` or `avg` of Floats, as
 `max({x}) * 2.0` does, gets no class: each sign of a zero and each rounding counts
 as a difference, the report says so, and the plan then needs programs of its own.
-A `Program` of your own names such columns in `merged` and `sums` and may give the
-query in `members`; without it, all the values of the fields that the program
-names are one class, which is right for a sum of plain fields alone.
+A `Program` of your own names such columns in `merged` and `sums`, counted from 0,
+and may give the query in `members`; without it, all the values of the fields that
+the program names are one class, which is right for a sum of plain fields alone. A
+column that the statement does not have leaves that program unjudged.
 
 Three outcomes judge nothing: `left to the plan`, where one engine fails to
 compute a value that a plan may leave uncomputed; `left to the row order`, where

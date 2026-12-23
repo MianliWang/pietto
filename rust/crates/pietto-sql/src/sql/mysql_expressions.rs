@@ -37,9 +37,8 @@ use crate::sql::failures::{
 };
 use crate::sql::joins::{ConditionOf, compared_existence};
 use crate::sql::mysql_render::{mysql_error, quote, quote_qualified_identifier, render_literal};
-use crate::sql::postgres::OUTPUT_LIMIT_BYTES;
 use crate::sql::relations::{Relations, source_order};
-use crate::sql::render::{EXPRESSION_OVER_LIMIT, SqlResultOf};
+use crate::sql::render::{EXPRESSION_OVER_LIMIT, SqlResultOf, write_expression, write_items};
 use crate::sql::window_strategy::{
     MYSQL_EXCLUDE_REFUSAL, MYSQL_GROUPS_OFFSET_REFUSAL, WindowTargetDialect,
     decide_inline_window_target, range_offset_refusal,
@@ -293,11 +292,10 @@ pub fn render_mysql_expression(expression: &ExpressionIR) -> SqlResultOf<String>
 
 /// py: `sql/mysql_expressions.py:164`
 pub fn _render_mysql_expression(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String> {
-    let sql = expression_sql(expression, nested)?;
-    if sql.len() > OUTPUT_LIMIT_BYTES {
-        return Err(mysql_error(EXPRESSION_OVER_LIMIT));
-    }
-    Ok(sql)
+    write_expression(
+        || expression_sql(expression, nested),
+        || mysql_error(EXPRESSION_OVER_LIMIT),
+    )
 }
 
 fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String> {
@@ -796,16 +794,17 @@ pub fn render_mysql_window_components(
     if !partition_by.is_empty() {
         let partitions = partition_by
             .iter()
-            .map(|partition| _render_mysql_expression(partition, true))
-            .collect::<SqlResultOf<Vec<_>>>()?;
-        clauses.push(format!("PARTITION BY {}", partitions.join(", ")));
+            .map(|partition| _render_mysql_expression(partition, true));
+        clauses.push(format!(
+            "PARTITION BY {}",
+            write_items(partitions)?.join(", ")
+        ));
     }
     if !order_by.is_empty() {
         let items = order_by
             .iter()
-            .map(|item| _render_mysql_window_order_item(item))
-            .collect::<SqlResultOf<Vec<_>>>()?;
-        clauses.push(format!("ORDER BY {}", items.join(", ")));
+            .map(|item| _render_mysql_window_order_item(item));
+        clauses.push(format!("ORDER BY {}", write_items(items)?.join(", ")));
     }
     if let Some(frame) = frame {
         clauses.push(_render_mysql_window_frame(frame)?);

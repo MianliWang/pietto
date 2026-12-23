@@ -342,6 +342,10 @@ pub const _ACTIONS: &[(&str, &str)] = &[
         "Give this window a partition or order key, or count a field that is never NULL: count() without a key reads no field, and this target has no rule for such a window.",
     ),
     (
+        "window_value_not_admitted",
+        "Name a field as the value of this window: this target has no rule for a literal there. To shift or repeat a constant, select it under a name in an earlier table or query and name that column.",
+    ),
+    (
         "merged_expression_limit_exceeded",
         "The server puts each table, query and let into every read of it, so a value that each step reads twice doubles at each step, here past 100000 expression nodes in one SELECT. Read the repeated value once, aggregate between the steps, or split the query.",
     ),

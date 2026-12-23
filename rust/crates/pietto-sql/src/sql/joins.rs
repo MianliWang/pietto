@@ -10,7 +10,7 @@ use pietto_ir::ir::model::{
 };
 
 use crate::sql::expressions::{refuse_text_null_condition, render_expression_sql};
-use crate::sql::render::{SqlError, SqlResultOf, quote_identifier, value_error};
+use crate::sql::render::{SqlError, SqlResultOf, quote_identifier, value_error, within_output};
 
 /// py: `sql/joins.py:28`
 pub fn _join_keyword(kind: JoinKindIR) -> Option<&'static str> {
@@ -71,6 +71,7 @@ pub fn render_join_sql(
 ) -> SqlResultOf<(Vec<String>, Vec<String>)> {
     let mut lines = vec![format!("FROM {}", inputs[0])];
     let mut pending: Vec<String> = Vec::new();
+    let mut bytes = 0;
     for (position, join) in relation.joins.iter().enumerate() {
         let mut kind = join.kind;
         if kind == JoinKindIR::Full {
@@ -126,6 +127,7 @@ pub fn render_join_sql(
                 (target.render)(&compared_existence(condition, outer && on, of))?
             });
         }
+        bytes = within_output(bytes + conjuncts.iter().map(String::len).sum::<usize>())?;
         let joined = &inputs[join.target_input as usize];
         if let Some(latest) = &join.latest {
             if !target.native_full

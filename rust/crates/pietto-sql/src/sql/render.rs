@@ -1,6 +1,10 @@
 //! Mirror of `pietto.sql.render` (`src/pietto/sql/render.py`, 66 lines; Pietto 191f0eed).
 
+use std::cell::Cell;
+
 use pietto_ir::ir::model::StaticValue;
+
+use crate::sql::postgres::OUTPUT_LIMIT_BYTES;
 
 /// Why an expression longer than `OUTPUT_LIMIT_BYTES` is refused as it is written: a call can
 /// write several copies of an operand, so nested calls would fill the memory before their file
@@ -20,6 +24,8 @@ pub enum SqlErrorKind {
     /// `MySqlRenderError` (`sql/mysql_render.py:13`), the MySQL renderer's fail-closed refusal;
     /// `mysql.py` turns only it into a diagnostic.
     MySqlRenderError,
+    /// The parts of one relation pass `OUTPUT_LIMIT_BYTES` together: the emitters refuse the file.
+    OutputLimit,
 }
 
 /// A raised `TypeError` / `ValueError` and its `str()`.
@@ -49,6 +55,63 @@ pub fn type_error(message: impl Into<String>) -> SqlError {
 }
 
 pub type SqlResultOf<T> = Result<T, SqlError>;
+
+thread_local! {
+    /// The bytes of the operands that are written and wait to be joined, in the expression being
+    /// written and in each one around it; `None` outside an expression.
+    static WAITING: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+/// Leaves `WAITING` as an expression found it, or with the SQL of that expression added.
+struct Around(Option<usize>);
+
+impl Drop for Around {
+    fn drop(&mut self) {
+        WAITING.set(self.0);
+    }
+}
+
+/// The SQL of one expression, which `write` gives: `refusal` once it and the operands that wait
+/// around it pass the output limit, before the operands still to come fill the memory.
+pub fn write_expression(
+    write: impl FnOnce() -> SqlResultOf<String>,
+    refusal: impl FnOnce() -> SqlError,
+) -> SqlResultOf<String> {
+    let mut around = Around(WAITING.get());
+    let before = around.0.unwrap_or(0);
+    WAITING.set(Some(before));
+    let sql = write()?;
+    let waiting = before + sql.len();
+    if waiting > OUTPUT_LIMIT_BYTES {
+        return Err(refusal());
+    }
+    around.0 = around.0.map(|_| waiting);
+    Ok(sql)
+}
+
+/// `bytes`, the SQL written so far for one clause: past the output limit the writing stops, before
+/// the parts fill the memory.
+pub fn within_output(bytes: usize) -> SqlResultOf<usize> {
+    if bytes > OUTPUT_LIMIT_BYTES {
+        return Err(SqlError {
+            kind: SqlErrorKind::OutputLimit,
+            message: String::new(),
+        });
+    }
+    Ok(bytes)
+}
+
+/// The items of one clause, within the output limit together.
+pub fn write_items(items: impl Iterator<Item = SqlResultOf<String>>) -> SqlResultOf<Vec<String>> {
+    let mut bytes = 0;
+    items
+        .map(|item| {
+            let item = item?;
+            bytes = within_output(bytes + item.len())?;
+            Ok(item)
+        })
+        .collect()
+}
 
 /// A `TypeError` / `ValueError` a ported dependency raised, as the emitter catches it.
 pub fn from_py_error(error: pyvalue::PyError) -> SqlError {

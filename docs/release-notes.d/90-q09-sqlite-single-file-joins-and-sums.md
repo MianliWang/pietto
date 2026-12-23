@@ -50,7 +50,8 @@ Still refused with PIE-B1000: `/` of two `Int` values (write `Float(a) / b`),
 `%`, arithmetic over an aggregate, windows, asof JOINs, a relation `any(...)`,
 a table or query that reads another, more than 64 joined tables, and an
 expression past SQLite's 1,000 levels, which a chain of about 320 checked
-operations reaches. A FULL JOIN takes only equalities of `Int` fields, as on
+operations reaches, or past what its parser holds, which about 350 nested tests
+reach. A FULL JOIN takes only equalities of `Int` fields, as on
 the other targets ([SQLite single files](../language.md#sqlite-single-files)).
 
 | Surface | Before | Now |

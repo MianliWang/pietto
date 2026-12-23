@@ -9,5 +9,10 @@ of 2,000 chained queries wrote 103 MB in 68 seconds.
 | --- | --- | --- |
 | `pietto emit-sql FILE --dialect D`, text or JSON, with or without `--output` | every artifact, whatever its size | `PIE-B1000` at the relation that passes the limit, no artifact, no file written, exit 1 |
 
+The writing stops at the value that passes the limit, so many files that repeat
+a value with long SQL are refused before that SQL fills the memory. A `let` of
+thousands of operations read by hundreds of columns can still fill the memory
+before any SQL is written.
+
 A file under the limit emits the same SQL as before. Split a larger file,
 or compile it as a project and select its queries.

@@ -8917,6 +8917,8 @@ pub fn _no_join_relation_ordering(
                 || facts[0].status != ProjectModuleCandidateBucketStatus::Concrete
                 || facts[0].target_occurrences.len() != 1
                 || facts[0].target_fields.len() != 1
+                // A collected list may be a group key, but has no order.
+                || is_nested_relation_field(facts[0].target_fields.first())
             {
                 let diagnostic =
                     pietto_semantic::semantic::group_by::_grouped_order_by_unsupported_diagnostic(

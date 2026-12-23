@@ -103,6 +103,9 @@ fn emit(
                     sql,
                 }));
             }
+            Err(error) if error.kind == SqlErrorKind::OutputLimit => {
+                return Ok(over_output_limit("MySQL", definition, diagnostics));
+            }
             Err(error) if error.kind == SqlErrorKind::MySqlRenderError => {
                 diagnostics.push(_unsupported_definition_diagnostic(
                     definition,

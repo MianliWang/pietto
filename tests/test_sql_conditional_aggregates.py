@@ -10,6 +10,7 @@ import pytest
 
 import _pietto_sql_emission_public as emission_public
 import _pietto_sql_emission_worlds as emission_worlds
+from _pietto_sql_emission import compile_case
 
 
 @pytest.mark.parametrize("form", sorted(emission_worlds.G7_FORMS))
@@ -38,3 +39,47 @@ def test_mysql_g7_test_literals_stay_under_bind_safe_literals(tmp_path, form):
     mysql = emission_public.decode_public(mysql)
     for target, document in (("postgres", postgres), ("mysql", mysql)):
         assert document["sql"] == emission_worlds.G7_FORM_SQL[form, target]
+
+
+_LEVELS = """table per:
+    from orders
+    let i = items
+    left join i on i.order_id == orders.id
+    group by orders.id, orders.customer
+    select:
+        id = orders.id
+        customer = orders.customer
+        qty = sum(i.qty)
+query result:
+    from per
+    group by customer
+    select:
+        customer
+        total = sum(qty)
+"""
+
+
+_ORDERED = emission_worlds.S03_FORMS["C1"] + "    order by customer\n"
+
+
+@pytest.mark.parametrize("body", (_ORDERED, _LEVELS))
+def test_a_mysql_sum_reads_only_the_sources_of_its_query(tmp_path, body):
+    """The project and the contract may hold a source of the same name in a module
+    that the query does not read."""
+    root = tmp_path / "alone"
+    _, alone = emission_worlds.s03_world(root, "mysql", body)
+    contract = json.loads((root / "contract.json").read_text(encoding="utf-8"))
+    for source in list(contract["sources"]):
+        twin = json.loads(json.dumps(source))
+        twin["selector"]["module"] = "archive.pietto"
+        twin["relation"]["name"] += " archive"
+        contract["sources"].append(twin)
+    files = {
+        "main.pietto": (root / "main.pietto").read_text(encoding="utf-8"),
+        "archive.pietto": emission_worlds.S03_HEADER.format(target="mysql"),
+    }
+    _, beside = compile_case(tmp_path / "beside", files, json.dumps(contract))
+    assert (
+        emission_public.decode_public(beside)["sql"]
+        == emission_public.decode_public(alone)["sql"]
+    )

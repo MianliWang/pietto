@@ -26,7 +26,7 @@ use crate::sql::expressions::{
 use crate::sql::joins::{JoinTarget, POSTGRESQL, render_conjunction_sql, render_join_sql};
 use crate::sql::render::{
     SqlResultOf, from_py_error, quote_identifier, quote_qualified_identifier, render_literal,
-    value_error,
+    value_error, write_items,
 };
 use crate::sql::window_strategy::{
     NamedWindowLoweringDecision, NamedWindowLoweringStrategy, WindowTargetDialect,
@@ -263,21 +263,17 @@ pub(crate) fn render_file_relation(
         relation = qualify_alias_captured_order_fields(&relation, &qualifier, false)?;
     }
     let positions = order_output_positions(&relation, false);
-    let projection_sql = relation
-        .projections
-        .iter()
-        .map(|projection| {
-            Ok(format!(
-                "    {}",
-                _render_projection(
-                    &projection.expression,
-                    projection.name.as_deref(),
-                    named_decision.as_deref()
-                )?
-            ))
-        })
-        .collect::<SqlResultOf<Vec<_>>>()?
-        .join(",\n");
+    let projections = relation.projections.iter().map(|projection| {
+        Ok(format!(
+            "    {}",
+            _render_projection(
+                &projection.expression,
+                projection.name.as_deref(),
+                named_decision.as_deref()
+            )?
+        ))
+    });
+    let projection_sql = write_items(projections)?.join(",\n");
     let mut lines = vec![select_keyword(&relation).to_owned(), projection_sql];
     if join_lines.is_empty() {
         lines.push(format!(
@@ -315,31 +311,22 @@ pub(crate) fn render_file_relation(
                 | NamedWindowLoweringStrategy::NativeReorder
         )
     {
-        let declarations = decision
-            .emission_declarations
-            .iter()
-            .map(|declaration| {
-                Ok(format!(
-                    "    {}",
-                    _render_named_declaration(declaration, &decision.emission_declarations)?
-                ))
-            })
-            .collect::<SqlResultOf<Vec<_>>>()?;
-        lines.extend(["WINDOW".to_owned(), declarations.join(",\n")]);
+        let declarations = decision.emission_declarations.iter().map(|declaration| {
+            Ok(format!(
+                "    {}",
+                _render_named_declaration(declaration, &decision.emission_declarations)?
+            ))
+        });
+        lines.extend(["WINDOW".to_owned(), write_items(declarations)?.join(",\n")]);
     }
     if !relation.order_by.is_empty() {
-        let items = relation
-            .order_by
-            .iter()
-            .enumerate()
-            .map(|(index, item)| {
-                Ok(format!(
-                    "    {}",
-                    _render_order_item(item, positions.get(&index).copied())?
-                ))
-            })
-            .collect::<SqlResultOf<Vec<_>>>()?;
-        lines.extend(["ORDER BY".to_owned(), items.join(",\n")]);
+        let items = relation.order_by.iter().enumerate().map(|(index, item)| {
+            Ok(format!(
+                "    {}",
+                _render_order_item(item, positions.get(&index).copied())?
+            ))
+        });
+        lines.extend(["ORDER BY".to_owned(), write_items(items)?.join(",\n")]);
     }
     if let Some(limit) = &relation.limit {
         lines.push(format!("LIMIT {}", _render_limit(limit.value)?));
@@ -366,21 +353,21 @@ pub fn _with_dependencies(
     if dependencies.is_empty() {
         return Ok(sql.to_owned());
     }
-    let mut definitions = Vec::new();
-    for (item, cte) in dependencies
+    let definitions = dependencies
         .iter()
         .zip(alias_cte_outputs(dependencies, relation)?)
-    {
-        if !Arc::ptr_eq(&cte, item) {
-            // A relation that refuses an output without an alias refuses here.
-            render_relation_sql(item, sources, relations, false)?;
-        }
-        let sql_text = render_file_relation(&cte, sources, relations, false, blocks)?;
-        definitions.push(format!(
-            "{} AS (\n{sql_text}\n)",
-            quote_identifier(&item.name)?
-        ));
-    }
+        .map(|(item, cte)| {
+            if !Arc::ptr_eq(&cte, item) {
+                // A relation that refuses an output without an alias refuses here.
+                render_relation_sql(item, sources, relations, false)?;
+            }
+            let sql_text = render_file_relation(&cte, sources, relations, false, blocks)?;
+            Ok(format!(
+                "{} AS (\n{sql_text}\n)",
+                quote_identifier(&item.name)?
+            ))
+        });
+    let definitions = write_items(definitions)?;
     if let Some((cte, table)) = hidden_table_read(relation, dependencies, sources, relations, false)
     {
         return Err(value_error(format!(
@@ -542,9 +529,8 @@ pub fn _render_qualify_relation_sql(
     if !order_by.is_empty() {
         let items = order_by
             .iter()
-            .map(|item| Ok(format!("    {}", _render_order_item(item, None)?)))
-            .collect::<SqlResultOf<Vec<_>>>()?;
-        lines.extend(["ORDER BY".to_owned(), items.join(",\n")]);
+            .map(|item| Ok(format!("    {}", _render_order_item(item, None)?)));
+        lines.extend(["ORDER BY".to_owned(), write_items(items)?.join(",\n")]);
     }
     if let Some(limit) = &relation.limit {
         lines.push(format!("LIMIT {}", _render_limit(limit.value)?));

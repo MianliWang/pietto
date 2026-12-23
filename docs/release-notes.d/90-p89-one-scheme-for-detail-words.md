@@ -28,10 +28,16 @@ execution errors (`PIE-R`) keep their words.
 - Some old words named one cause, so they are one word now.
 - PostgreSQL and MySQL project SQL still refuses a `count()` window without a
   partition or order key. Its word is now `window_key_missing`, with a
-  suggestion that names the way past it.
+  suggestion that names the way past it. The same holds for a literal as the
+  value of `lag`, `lead`, `first_value`, `last_value` or `nth_value`, whose
+  word is now `window_value_not_admitted`.
 - An enum name such as `order` or `group` was the word of a plan that Pietto
   could not complete; it is now `order_by_evidence_missing`,
   `group_by_evidence_missing` and so on.
+- `check --project` ended with a traceback for an `order by` key that names a
+  group key holding a collected list, such as `order by xs` after
+  `group by xs`, and accepted `order by y` after `select y = xs`, which no
+  target emits. Both now report PIE-S2805 at the key.
 
 | Word before | Word now |
 | --- | --- |

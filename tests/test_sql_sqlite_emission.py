@@ -412,6 +412,58 @@ def test_bindings_that_sqlite_reads_as_one_name_are_renamed(
     assert "`O`.`region` AS `first`,\n    `o_2`.`region` AS `second`" in sql
 
 
+def _nested(first: str, step: str, levels: int) -> str:
+    """The row lets `v0` to `v<levels>`, each the step over the one before."""
+    values = [first, *(step.format(f"v{level}") for level in range(levels))]
+    return "".join(f"let v{level} = {let}\n    " for level, let in enumerate(values))
+
+
+def test_a_float_negation_takes_one_level(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """That of an Int is checked, and takes three of SQLite's 1000."""
+    query = "query q:\n    from items\n    {}select x = v380\n"
+    assert _emit(tmp_path, capsys, query.format(_nested("f", "-{}", 380)))[0]
+    refused = _emit(tmp_path, capsys, query.format(_nested("qty", "-{}", 380)))
+    assert refused == ("", _LEVELS)
+
+
+def test_only_the_conditions_that_sqlite_joins_share_its_levels(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """It moves each ON, and the tests of a HAVING that read only keys, to the WHERE
+    condition: a SELECT item, or a WHERE beside tests of an aggregate, stays as long."""
+    long = " + ".join(["qty"] * 320)
+    query = (
+        "query q:\n    from items\n    {}group by order_id\n    select:\n"
+        "        k = order_id\n        n = {}\n    having {}\n"
+    )
+    keys, counts = (" and ".join(f"{name} != {i}" for i in range(30)) for name in "kn")
+    where = f"where {long} > 3\n    "
+    assert _emit(tmp_path, capsys, query.format("", f"sum({long})", keys))[0]
+    assert _emit(tmp_path, capsys, query.format(where, "count()", counts))[0]
+    refused = _emit(tmp_path, capsys, query.format(where, "count()", keys))
+    assert refused == ("", _LEVELS)
+    joined = "query q:\n    from items\n    " + "".join(
+        f"let o{n} = orders\n    left join o{n} on o{n}.id == items.order_id\n    "
+        for n in range(30)
+    )
+    long = " + ".join(["items.qty"] * 320)
+    assert _emit(tmp_path, capsys, f"{joined}select x = {long}\n")[0]
+    refused = _emit(
+        tmp_path, capsys, f"{joined}where {long} > 3\n    select items.qty\n"
+    )
+    assert refused == ("", _LEVELS)
+
+
+_LEVELS = (
+    "SQLite reads at most 1000 levels in one expression, and each checked operation "
+    "takes three; write a shorter expression"
+)
+_DEEP = (
+    "SQLite's parser cannot read tests and operations nested this deep in one another; "
+    "write a shorter expression"
+)
 _YET = "SQLite single-file SQL has no {} yet"
 _NO_RELATION = (
     "SQLite single-file SQL reads a sqlite.table source directly; "
@@ -453,8 +505,18 @@ _NO_RELATION = (
         ),
         (
             f"select x = {' + '.join(['qty'] * 340)}",
-            "SQLite reads at most 1000 levels in one expression, and each checked "
-            "operation takes three; write a shorter expression",
+            _LEVELS,
+        ),
+        (_nested("qty + 1 > 2", "(f > 1.0 and {})", 370) + "select x = v370", _DEEP),
+        (
+            _nested("qty + 1 > 2", "(f > 1.0 or {})", 370)
+            + "where v370\n    select qty",
+            _DEEP,
+        ),
+        (
+            _nested("qty", "1 + (1 if qty <= order_id <= {} else 0)", 130)
+            + "select x = v130",
+            _DEEP,
         ),
     ],
 )

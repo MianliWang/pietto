@@ -10,6 +10,7 @@ use pietto_ir::ir::model::{DefinitionIR, ScriptIR};
 
 use crate::sql::model::{SqlArtifact, SqlArtifactKind, SqlResult};
 use crate::sql::postgres::{OUTPUT_LIMIT_BYTES, definition_facts, over_output_limit};
+use crate::sql::render::SqlErrorKind;
 use crate::sql::sqlite_relations::render_sqlite_relation;
 use crate::sql::sqlite_render::sqlite_error;
 
@@ -128,6 +129,9 @@ pub fn emit_sqlite_sql_within(
                     kind: SqlArtifactKind::Relation,
                     sql,
                 }));
+            }
+            Err(error) if error.kind == SqlErrorKind::OutputLimit => {
+                return over_output_limit("SQLite", definition, diagnostics);
             }
             Err(error) => diagnostics.push(_unsupported_definition_diagnostic(
                 definition,

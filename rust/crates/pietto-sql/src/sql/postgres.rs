@@ -148,6 +148,9 @@ pub fn emit_postgres_file_within(
                     sql,
                 }));
             }
+            Err(error) if error.kind == SqlErrorKind::OutputLimit => {
+                return over_output_limit("PostgreSQL", definition, diagnostics);
+            }
             Err(error) => diagnostics.push(_unsupported_definition_diagnostic(
                 definition,
                 Some(&error.message),

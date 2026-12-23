@@ -761,7 +761,7 @@ CARRIERS: dict[str, tuple[tuple[str, ...], dict[str, Any]]] = {
         {"kind": "decimal", "precision": 9, "scale": 2},
     ),
     # An enum has no admitted storage: any that the contract's reader takes serves.
-    "Mood": (("pg_json", "my_json"), {"kind": "json"}),
+    "Mood": (("pg_json", "my_json", "arrow_json_utf8"), {"kind": "json"}),
 }
 
 
@@ -864,8 +864,12 @@ ITEMS = "    select:\n        id\n        n = "
 BOTH = ("postgres", "mysql")
 RANKED = "table ranked:\n    from rows\n    select:\n        id\n        part = percent_rank() window(order by id)\n\n"
 RUNNING = "sum(part) window(order by id)"
+FIRST = "first_value(1) window(order by id)"
 LAG = "lag(rows.price, 1, rows.price) window(order by rows.id)"
 READ = "query a:\n    from rows\n    inner join others on others.id is None\n"
+SIDES = "".join(
+    f"table {name}:\n    from rows\n    select id, mood\n\n" for name in "ab"
+)
 WINDOW = "the item that holds the window |"
 UNPLACED = "its blocker has no location"
 DECLARED = "on SQLite it stands at the declaration of the selected query"
@@ -886,6 +890,13 @@ PLACES: tuple[tuple[tuple[str, ...], str, str, str, str | None], ...] = (
         "window_key_missing",
         UNPLACED,
         None,
+    ),
+    (
+        BOTH,
+        f"{ROWS}{ITEMS}{FIRST}\n",
+        "window_value_not_admitted",
+        WINDOW,
+        f"n = {FIRST}",
     ),
     (
         BOTH,
@@ -942,6 +953,13 @@ PLACES: tuple[tuple[tuple[str, ...], str, str, str, str | None], ...] = (
         "select_expression_not_admitted",
         "on DuckDB also the refused part of a `let`",
         "price % price",
+    ),
+    (
+        ("duckdb",),
+        f"{SIDES}query result:\n    union all a, b\n",
+        "select_expression_not_admitted",
+        "for a set operation that is also refused with `query_shape_not_admitted` |",
+        "query result:",
     ),
     (
         ("duckdb",),

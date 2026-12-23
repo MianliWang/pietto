@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 from typing import cast
 
@@ -658,37 +660,172 @@ def test_emit_sql_refuses_sql_past_the_output_limit(
     assert captured.err == f"{path}:{line + 1}:1 PIE-B1000 error: {message}\n"
 
 
+def _rows(target: str) -> str:
+    return (
+        "shape Row:\n    id: Int\n    name: Text\n    size: Float\n\n"
+        f'source rows: Row = {target}.table("rows")\n\n'
+    )
+
+
+def _nested(first: str, call: str, levels: int) -> str:
+    """The row lets `v1` to `v<levels>`, each `call` over the one before."""
+    values = [first, *(call.format(f"v{n}") for n in range(levels))]
+    return "    from rows\n" + "".join(
+        f"    let v{n} = {value}\n" for n, value in enumerate(values)
+    )
+
+
+def _many(count: int, text: str, between: str = "") -> str:
+    return between.join(text.format(n=n) for n in range(count))
+
+
+_LPAD = 'lpad({}, 9, "x")'
+_CONTAINS = '("x" if contains("ab", {}) else name)'
+_STARTS = '("x" if starts_with("ab", {}) else name)'
+_TWICE = "{0} / {0}"
+_REPEATED = (
+    "One expression exceeds the 64 MiB output limit, as nested calls repeat "
+    "their operands; compute a part of it in another table\n"
+)
+_CHECKED = (
+    "One expression exceeds the 64 MiB output limit, as each checked operation "
+    "repeats its operands; write a shorter expression\n"
+)
+_WHOLE = (
+    "Emitted SQL exceeds the 64 MiB output limit; split the file so that it "
+    "emits less SQL\n"
+)
+
+
 @pytest.mark.parametrize(
-    ("target", "call", "levels"),
+    ("target", "first", "call", "levels", "reason"),
     [
-        ("postgres", 'lpad({}, 9, "x")', 16),
-        ("mysql", '("x" if contains("ab", {}) else name)', 22),
-        ("mysql", '("x" if starts_with("ab", {}) else name)', 22),
+        ("postgres", "name", _LPAD, 16, _REPEATED),
+        ("mysql", "name", _CONTAINS, 22, _REPEATED),
+        ("mysql", "name", _STARTS, 22, _REPEATED),
+        ("sqlite", "Float(id)", _TWICE, 15, _CHECKED),
     ],
 )
 def test_emit_sql_stops_at_an_expression_past_the_output_limit(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     target: str,
+    first: str,
     call: str,
     levels: int,
+    reason: str,
 ) -> None:
-    """These calls write an operand two or three times, so nested ones grow with a
-    power of their depth: the writing stops at the limit and not when the memory ends."""
-    lets = "".join(
-        f"    let v{n + 1} = {call.format(f'v{n}')}\n" for n in range(levels)
-    )
-    path = _write(
-        tmp_path,
-        "nested.pietto",
-        "shape Row:\n    id: Int\n    name: Text\n\n"
-        f'source rows: Row = {target}.table("rows")\n\n'
-        f"query q:\n    from rows\n    let v0 = name\n{lets}    select id, v{levels}\n",
-    )
+    """These write an operand two or three times, so nested ones grow with a power of
+    their depth: the writing stops at the limit and not when the memory ends."""
+    text = f"query q:\n{_nested(first, call, levels)}    select id, v{levels}\n"
+    path = _write(tmp_path, "nested.pietto", _rows(target) + text)
     assert cli.main(["emit-sql", str(path), "--dialect", target]) == 1
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert captured.err.endswith(
-        "One expression exceeds the 64 MiB output limit, as nested calls repeat "
-        "their operands; compute a part of it in another table\n"
+    assert captured.err.endswith(reason)
+
+
+# The lets of a value of some MiB of SQL, its name, and how many of them take 700 MiB.
+_LONG = {
+    "postgres": (_nested("name", _LPAD, 10), "v10", 400),
+    "mysql": (_nested("name", _CONTAINS, 14), "v14", 400),
+    "sqlite": (_nested("Float(id)", "{} * v0", 150), "v150", 200),
+}
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="reads VmHWM of /proc")
+@pytest.mark.parametrize("target", _LONG)
+@pytest.mark.parametrize("shape", ["columns", "operands"])
+def test_emit_sql_stops_at_values_past_the_output_limit_together(
+    tmp_path: Path, target: str, shape: str
+) -> None:
+    """Each is below the limit: the writing stops at the one that passes it."""
+    lets, value, count = _LONG[target]
+    reason = _WHOLE
+    if shape == "columns":
+        selected = _many(count, f"c{{n}} = {value}", ", ")
+    else:
+        selected = f"c = coalesce({_many(count, value, ', ')})"
+        reason = _CHECKED if target == "sqlite" else _REPEATED
+    text = f"query q:\n{lets}    select {selected}\n"
+    _refused_in_little_memory(tmp_path, target, text, reason)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="reads VmHWM of /proc")
+@pytest.mark.parametrize(("target", "count"), [("postgres", 150), ("mysql", 120)])
+@pytest.mark.parametrize(
+    "clause",
+    ["windows", "totals", "partition", "window order", "qualify order", "tables"],
+)
+def test_emit_sql_stops_at_a_clause_past_the_output_limit(
+    tmp_path: Path, target: str, count: int, clause: str
+) -> None:
+    lets, value, _ = _LONG[target]
+    lets += f"    let k = (1 if {value} == name else 0)\n"
+    keys = lets + _many(count, "    let k{n} = k + {n}\n")
+    listed = _many(count, "k{n}", ", ")
+    named = "    select:\n        c = count(id) window w\n"
+    query = {
+        "windows": lets
+        + _many(count, "    let w{n} = window(partition by k order by id)\n")
+        + "    select:\n"
+        + _many(count, "        c{n} = count(id) window w{n}\n"),
+        # MySQL declares the window of a Float total, which reads it twice.
+        "totals": keys
+        + "    select:\n"
+        + _many(count, "        c{n} = sum(size) window(partition by k{n})\n"),
+        "partition": f"{keys}    let w = window(partition by {listed})\n{named}",
+        "window order": f"{keys}    let w = window(order by {listed})\n{named}",
+        "qualify order": f"{keys}    select:\n        id\n"
+        "        c = row_number() window(order by id)\n    qualify c > 0\n"
+        f"    order by {listed}\n",
+        # The query reads tables that the file writes after it, each through the last.
+        "tables": "    from p1\n    select id\n\n"
+        + "".join(
+            f"table p{n}:\n{lets.replace('rows', f'p{n + 1}' if n < 30 else 'rows')}"
+            f"    select id, name, {_many(6, 'c{n} = k', ', ')}\n\n"
+            for n in range(1, 31)
+        ),
+    }[clause]
+    # MySQL's windows of the totals alone take 180 MiB, over 140 for the rest.
+    most = 250 if clause == "totals" else 600
+    _refused_in_little_memory(tmp_path, target, f"query q:\n{query}", _WHOLE, most)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="reads VmHWM of /proc")
+def test_emit_sql_stops_at_join_conditions_past_the_output_limit_together(
+    tmp_path: Path,
+) -> None:
+    key = "rows.name"
+    for _ in range(10):
+        key = _LPAD.format(key)
+    joins = _many(
+        150,
+        f"    let j{{n}} = rows\n    left join j{{n}} on j{{n}}.name == {key}\n",
     )
+    query = f"query q:\n    from rows\n{joins}    select name = rows.name\n"
+    _refused_in_little_memory(tmp_path, "postgres", query, _WHOLE)
+
+
+def _refused_in_little_memory(
+    tmp_path: Path, target: str, text: str, reason: str, most: int = 600
+) -> None:
+    path = _write(tmp_path, "wide.pietto", _rows(target) + text)
+    script = (
+        "import resource as r, sys\n"
+        "r.setrlimit(r.RLIMIT_AS, (4 << 30, 4 << 30))\n"
+        "from pietto.cli import main\n"
+        "code = main(sys.argv[1:])\n"
+        # Not ru_maxrss, which starts at the peak of the process that ran this one.
+        "peak = open('/proc/self/status').read().split('VmHWM:')[1].split()[0]\n"
+        "print(int(peak) >> 10)\n"
+        "sys.exit(code)\n"
+    )
+    held = subprocess.run(
+        [sys.executable, "-c", script, "emit-sql", str(path), "--dialect", target],
+        capture_output=True,
+        text=True,
+    )
+    assert held.returncode == 1, held.stderr
+    assert held.stderr.endswith(reason), held.stderr
+    assert int(held.stdout) < most  # MiB; the whole relation takes more than that

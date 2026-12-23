@@ -61,6 +61,9 @@ Totals and averages keep their values, but for these:
   MySQL's 65 digits still becomes the largest number of 65 digits without an error,
   which only `DECIMAL` values of more than 46 digits can reach: a column that wide, or
   a computed value, such as a product of two narrower columns.
+- Over a PostgreSQL integer column that a single file declares `Float`, a `sum` is
+  now a `numeric`, `4294967298.0` where it was the `bigint` `4294967298`, and an
+  `avg` of large `bigint` values can show one more decimal place.
 
 Near 1e308 a partial sum can still leave binary64 where the total or the mean is
 finite. It depends on the order in which the database adds the rows, so one

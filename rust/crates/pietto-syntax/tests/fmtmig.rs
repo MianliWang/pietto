@@ -191,6 +191,12 @@ fn canonical_text_is_a_function_of_the_tokens() {
     }
     assert_eq!(canonical_source("").as_deref(), Ok(""));
     assert_eq!(canonical_source("# only\n").as_deref(), Ok(""));
+    // The formatter's four spaces take these comments past its limit, and no comment is kept.
+    let comments = "        # c\n".repeat(90_000);
+    let commented = canonical.replace("    select:\n", &format!("    select:\n{comments}"));
+    let commented = commented.replace("    ", " ");
+    assert!(format_source(&commented, None).is_err());
+    assert_eq!(canonical_source(&commented).as_deref(), Ok(canonical));
     for refused in [
         "query q:\n",
         "query q:\n\tfrom a\n",

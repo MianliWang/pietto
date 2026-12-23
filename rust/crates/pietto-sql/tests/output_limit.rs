@@ -8,6 +8,9 @@ use pietto_ir::oracle_codec::{dec_ScriptIR, get, lookup, parse};
 use pietto_sql::sql::model::SqlResult;
 use pietto_sql::sql::mysql::{emit_mysql_sql, emit_mysql_sql_within};
 use pietto_sql::sql::postgres::{OUTPUT_LIMIT_BYTES, emit_postgres_file_within, emit_postgres_sql};
+use pietto_sql::sql::render::{
+    SqlErrorKind, SqlResultOf, value_error, write_expression, write_items,
+};
 use pietto_sql::sql::server_limits::{
     Excess, MAX_NESTING, MAX_NODES, MAX_WINDOWS, Size, excess, size, value_spaces,
 };
@@ -84,6 +87,46 @@ fn artifacts_past_the_output_limit_refuse_the_whole_file() {
         |script| Some(emit_sqlite_sql(script, None)),
         |script, limit| emit_sqlite_sql_within(script, None, limit),
     );
+}
+
+/// The writing of a clause ends at the item that passes the limit, before the others fill memory.
+#[test]
+fn the_items_of_a_clause_stop_at_the_output_limit() {
+    let half = "x".repeat(OUTPUT_LIMIT_BYTES / 2);
+    let mut written = 0;
+    let mut items = std::iter::repeat_with(|| {
+        written += 1;
+        Ok(half.clone())
+    });
+    assert_eq!(write_items(items.by_ref().take(2)).unwrap().len(), 2);
+    let error = write_items(items.take(9)).unwrap_err();
+    assert_eq!((error.kind, written), (SqlErrorKind::OutputLimit, 2 + 3));
+}
+
+/// So does the writing of an expression at an operand that passes it with those that wait to be
+/// joined, in that expression and in each one around it. None of them counts for the next one.
+#[test]
+fn the_operands_of_an_expression_stop_at_the_output_limit() {
+    fn nested(operands: usize, written: &mut usize) -> SqlResultOf<String> {
+        let refusal = || value_error("");
+        write_expression(
+            || {
+                *written += 1;
+                let third = || Ok("x".repeat(OUTPUT_LIMIT_BYTES / 3));
+                let left = write_expression(third, refusal)?;
+                if operands > 1 {
+                    nested(operands - 1, written)?;
+                }
+                Ok(left)
+            },
+            refusal,
+        )
+    }
+    for (operands, passes, most) in [(3, true, 3), (9, false, 4), (3, true, 3)] {
+        let mut written = 0;
+        assert_eq!(nested(operands, &mut written).is_ok(), passes);
+        assert_eq!(written, most);
+    }
 }
 
 /// `steps` CTEs `t1`, `t2`, ..., each `step` over the one before it (`@`), then `last` over the

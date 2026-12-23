@@ -1,7 +1,7 @@
-//! Q17: a compiled query is a function of its `CompileInputs`. For a query that a project emits,
-//! the in-memory emission of the canonical text of its import closure gives the disk emission's
-//! document but for the positions and digests of the sources and the diagnostics of modules
-//! outside that closure.
+//! Q17: a compiled query is a function of its `CompileInputs`. The in-memory emission of the
+//! canonical text of the query's import closure gives the disk emission's document, whatever
+//! modules, comments and layout the project has beside it, but for the positions and digests of the
+//! sources, the list of the modules read and the warnings in modules outside the closure.
 
 use std::path::{Path, PathBuf};
 
@@ -488,6 +488,25 @@ fn compile_inputs_hold_the_closure_and_no_other_module_or_layout_changes_them() 
                 .collect();
             assert_eq!(inputs(&project(dialect, &relaid), dialect, policy), alone);
         }
+    }
+}
+
+/// The least integer has a reading of its own on PostgreSQL and MySQL. `main`, whose answer opens
+/// the R2 route, emits no MySQL statement that holds it.
+#[test]
+fn the_least_integer_is_read_from_memory_as_from_disk() {
+    for (dialect, main_emits) in [("postgres", None), ("mysql", Some(false))] {
+        let mut modules = closure(dialect);
+        modules.retain(|(path, _)| *path == "base.pietto");
+        let query = "from \"base.pietto\" import source t\n\nquery q:\n    from t\n    \
+                     where qty > -9223372036854775808\n    select id\n";
+        modules.push(("main.pietto", query.to_owned()));
+        let root = project(dialect, &modules);
+        let owner = ("main.pietto", "query", "q");
+        let (_, disk, _) = emissions(&root, owner, dialect, "contract.json", "preserve")
+            .unwrap_or_else(|| panic!("{dialect}: not VERIFIED"));
+        assert_eq!(disk.1, main_emits, "{dialect}");
+        inputs(&root, dialect, "preserve");
     }
 }
 

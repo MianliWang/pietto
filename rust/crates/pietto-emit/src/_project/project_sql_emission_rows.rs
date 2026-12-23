@@ -292,7 +292,7 @@ pub fn mysql_s03_operand(value: &Realization) -> bool {
         && !value.binding
 }
 
-use crate::_project::project_sql_emission_contract::PreparedEmission;
+use crate::_project::project_sql_emission_contract::{BoundSource, PreparedEmission};
 use pietto_ast::ast_nodes::{
     Ast, Expr, FromClause, Id, JoinClause, LiteralValue, Node, NodeId, QueryLetDeclaration, Span,
 };
@@ -6026,6 +6026,31 @@ fn s03_def(ast: &Ast, definition: NodeId) -> Option<S03Def<'_>> {
     }
 }
 
+/// The name and the contract source of each source that the statement reads. The contract can
+/// describe a source of the same name in a module that it does not read.
+fn read_sources<'a>(
+    ast: &Ast,
+    plan: &ProjectSQLPlan,
+    request: &'a PreparedEmission,
+) -> Vec<(String, &'a std::sync::Arc<BoundSource>)> {
+    use pyvalue::json::Value::Str;
+    (request.sources.iter())
+        .filter_map(|source| {
+            let selector = std::str::from_utf8(&source.selector).expect("UTF-8");
+            let selector = json_value(selector).expect("a contract selector is JSON");
+            let [Some(Str(module)), Some(Str(name))] =
+                ["module", "name"].map(|key| object_get(&selector, key))
+            else {
+                panic!("KeyError: 'name'");
+            };
+            let name = name.as_str().expect("a str");
+            (plan.sources.iter())
+                .any(|read| read.module.path == *module && ast.get(read.declaration).name == name)
+                .then(|| (name.to_owned(), source))
+        })
+        .collect()
+}
+
 /// py: `_project/project_sql_emission_rows.py:4638`
 /// S03: whether this MySQL statement, as written over its bound contract, is one of the paired
 /// sum forms or (MC s03n) one of the neighbours that `sum_forms.paired` opens (see the Python
@@ -6144,12 +6169,7 @@ pub fn mysql_s03_statement(ast: &Ast, request: &PreparedEmission) -> bool {
     let mut tokens: std::collections::HashMap<String, Lv> = std::collections::HashMap::new();
     let text = |bytes: &[u8]| std::str::from_utf8(bytes).expect("UTF-8").to_owned();
     let lv = |value: Option<String>| value.map_or(Lv::None, Lv::Str);
-    for source in &request.sources {
-        let selector = json_value(&text(&source.selector)).expect("a contract selector is JSON");
-        let name = match object_get(&selector, "name") {
-            Some(pyvalue::json::Value::Str(s)) => s.as_str().expect("a str").to_owned(),
-            _ => panic!("KeyError: 'name'"),
-        };
+    for (name, source) in read_sources(ast, plan, request) {
         let value = if carriers.contains_key(&name) {
             std::collections::HashMap::new()
         } else {
@@ -7892,12 +7912,7 @@ pub fn mysql_g8_statement(ast: &Ast, request: &PreparedEmission) -> bool {
     }
     let text = |bytes: &[u8]| std::str::from_utf8(bytes).expect("UTF-8").to_owned();
     let mut carriers: HashMap<String, HashMap<String, (i64, Option<String>)>> = HashMap::new();
-    for source in &request.sources {
-        let selector = json_value(&text(&source.selector)).expect("a contract selector is JSON");
-        let name = match object_get(&selector, "name") {
-            Some(pyvalue::json::Value::Str(s)) => s.as_str().expect("a str").to_owned(),
-            _ => panic!("KeyError: 'name'"),
-        };
+    for (name, source) in read_sources(ast, plan, request) {
         let value = if carriers.contains_key(&name) {
             HashMap::new()
         } else {

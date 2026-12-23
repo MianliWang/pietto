@@ -806,17 +806,27 @@ def _postgres(program: Any, sql: dict, index: int | str, held: tuple) -> dict:
     return one
 
 
+# What PostgreSQL leaves unjudged on a table.
+_UNREAD = (
+    "timeout",
+    "more rows than are read",
+    "fewer columns than `merged` and `sums` name",
+)
+
+
 def _reference(job: tuple[int, list[int]]) -> list[dict]:
     """PostgreSQL's result of a statement on each of the tables: its kind of
     failure, or the hash of its rows."""
     number, indices = job
     program, sql = _HOLD["statements"][number]
-    seen = []
+    named, seen = (*program.merged, *program.sums), []
     for index in indices:
         text = _spelled("postgres", sql["postgres"], index)
         one = _asked("postgres", _session("postgres"), text)
         if len(one.get("rows", ())) > plans.MAX_ROWS:
-            one = {"fails": "more rows than are read"}
+            one = {"fails": _UNREAD[1]}
+        elif one.get("rows") and max(named, default=0) >= len(one["rows"][0]):
+            one = {"fails": _UNREAD[2]}
         elif "rows" in one:
             one = {"key": _hash(plans.canonical(program, one["rows"]))}
         seen.append(one)
@@ -1047,7 +1057,7 @@ def _references(
         plan, program, mode, _ = statements[number]
         wanted[number] = []
         for i, one in zip(indices, results):
-            if one.get("fails") in ("timeout", "more rows than are read"):
+            if one.get("fails") in _UNREAD:
                 where = [program.clause, program.beside, mode, data[i][1].name]
                 unjudged.append([plan, *where, one["fails"]])
             else:

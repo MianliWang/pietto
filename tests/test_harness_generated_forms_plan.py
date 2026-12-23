@@ -57,6 +57,11 @@ ADDED_WINDOW = Plan(
     expression="sum({x}) window(partition by {a}, {k})",
     kind="window",
 )
+ADDED_ALONE = replace(
+    ADDED_WINDOW,
+    form="a Float window sum of one row",
+    expression="sum({x}) window(partition by {a}, {id})",
+)
 
 
 @pytest.mark.parametrize("plan", (INT, SUM, RUNNING, ACROSS), ids=lambda p: p.form)
@@ -283,12 +288,14 @@ def test_the_template_names_the_columns_that_show_a_sum_or_an_average() -> None:
         assert {clause: columns for clause, columns in held.items() if columns} == named
 
 
-@pytest.mark.parametrize("plan", (ADDED, ADDED_WINDOW), ids=lambda p: p.form)
+@pytest.mark.parametrize(
+    "plan", (ADDED, ADDED_WINDOW, ADDED_ALONE), ids=lambda p: p.form
+)
 def test_the_members_of_a_sum_are_the_rows_that_it_added(plan: Plan) -> None:
     """Not those that the neighbour's test left out, nor another partition's: a
     wider class would excuse the sign of a zero that no row of its own has."""
     duck, checked = _Duck(plan, {"zeros", "mixed"}), Counter()
-    besides = ("", "WHERE", "any", "not in", "LEFT JOIN")
+    besides = ("", plans.WIDE, "WHERE", "any", "not in", "LEFT JOIN")
     for program in plans.programs(plan):
         twice = program.clause == "relation, read twice"
         assert program.sums == {"one group": (0,)}.get(
@@ -457,6 +464,7 @@ def test_a_plan_with_a_mistake_is_refused_before_a_hold() -> None:
         ({"expression": ""}, "neither an expression nor programs"),
         ({"programs": (_flagged("sums"),)}, "`sums` are tuples of columns"),
         ({"programs": (_flagged("merged"),)}, "`sums` are tuples of columns"),
+        ({"programs": (Program("own", "", sums=(0, -1)),)}, "of columns, from 0"),
     ):
         with pytest.raises(ValueError, match=why):
             plans.checked(replace(INT, **wrong))
@@ -484,6 +492,16 @@ def test_a_value_that_its_column_would_not_give_back_is_refused() -> None:
     good = {"a": (2**63 - 1, -(2**63), None), "n": (-(2**31),), "x": (-0.0, 5e-324)}
     good |= {"k": ("z" * 64,), "p": (True,), "m": (Decimal("-9999999999.99"),)}
     assert plans.checked(replace(INT, edge=good))
+    # More digits than a Decimal computes with: the tool's own values, and the largest.
+    for places in (2, 20):
+        fields = (*plans.FIELDS[:-1], ("m", f"Decimal(38, {places})", True))
+        wide = Plan(form="wide", expression="{m}", type="Decimal", fields=fields)
+        assert plans.checked(wide)
+        largest = "9" * (38 - places) + "." + "9" * places
+        assert plans.checked(replace(wide, edge={"m": (Decimal(largest),)}))
+        for past in (largest + "1", "1" + "0" * (38 - places)):
+            with pytest.raises(ValueError, match="wide: m, .*, cannot hold"):
+                plans.checked(replace(wide, edge={"m": (Decimal(past),)}))
     own = Data("own", ((1, 0),), ())
     plan = Plan(form="own", expression="{x}", data=(own,), fields=(FIELD_ID, FIELD_X))
     with pytest.raises(ValueError, match="own: x, Float, cannot hold 0"):
@@ -741,6 +759,11 @@ def test_sums_that_round_alike_may_change_places_in_their_order() -> None:
     assert _words(rows, far, **held) == "order"
     late = [(1, one), (2, one), (3, 5.0), (5, None), (4, None)]
     assert _words(rows, late, **held) == "order"
+    # Not for the rounding of a third class.
+    huge = [(6, 1e308), (6, -1e308), (6, 0.1), (6, 1e300)]
+    beside = held | {"members": (["a", "member"], [(7, 3.0), *tail, *huge])}
+    rows_of = [(7, 3.0), (3, 5.0), (6, 1e300)]
+    assert _words(rows_of, [rows_of[i] for i in (1, 0, 2)], **beside) == "order"
     # By a key beside the sum, every place counts, that of a second key too.
     keyed = held | {"null_key": 0}
     assert _words(rows, [(2, one), (1, two), *tail], **keyed) == "order"
@@ -979,7 +1002,7 @@ def engines(monkeypatch):
                 key, few = diff._hash(rows[1:]), {"warnings": [1292]}
                 return few | {"key": key} | ({} if key in known else {"rows": rows[1:]})
         key = diff._hash(rows)
-        names = ["id", "a"]
+        names = ["id", "a"] if rows else []  # as psycopg streams an empty result
         return {"key": key} | ({} if key in known else {"rows": rows, "names": names})
 
     monkeypatch.setattr(diff, "_engines", owned)
@@ -1184,6 +1207,23 @@ def test_what_postgresql_does_not_finish_is_not_judged(
     assert diff._reference((0, [index])) == [{"fails": "more rows than are read"}]
 
 
+def test_a_column_that_a_program_does_not_have_leaves_that_program_unjudged(
+    tmp_path, engines
+) -> None:
+    """The comparison ended the hold for all its plans, and named neither."""
+    engines.wrong = lambda sql: "0" in sql
+    same, wrong = "SELECT 1 FROM `app`.`t`", "SELECT 0 FROM `app`.`t`"
+    own = ROWS.format(name="own", mysql=same)[:-1] + ", sums=(1,))"
+    past = ROWS.format(name="past", mysql=wrong)[:-1] + ", sums=(2,))"
+    directory = _prepared(tmp_path, own, past)
+    (record,) = diff.hold(directory)["plans"]
+    assert {cell[4] for cell in record["cells"]} == {"same"}
+    text, good = plans.summary(directory)
+    fewer = "PostgreSQL, fewer columns than `merged` and `sums` name: "
+    assert fewer + "past, " in text and fewer + "own" not in text
+    assert "NOTHING WAS JUDGED: past" in text and not good
+
+
 def test_a_plan_without_a_judged_cell_is_no_good_result(tmp_path, engines) -> None:
     """Alone it ended with a traceback, and beside another plan well."""
     directory = _prepared(tmp_path, 'Program("own", sql=pair("SELECT 1", "SELECT 1"))')
@@ -1312,14 +1352,16 @@ def test_a_sum_that_rounds_is_judged_and_a_lost_group_is_a_difference(
 
 def test_the_report_names_a_form_that_has_no_class(tmp_path) -> None:
     line = "  no class for a form that computes with a min, max, sum or avg of Floats"
-    for expression, named in (
-        ("max({x}) * 2.0", True),
-        ("coalesce(sum({x}), 1.0)", True),
-        ("max({x}) - min({y})", True),
-        ("max({x})", False),
-        ("max({n}) * 2.0", False),
+    for expression, kind, named in (
+        ("max({x}) * 2.0", "Float", True),
+        ("coalesce(sum({x}), 1.0)", "Float", True),
+        ("coalesce(sum({n} * 0.1), 0.0)", "Float", True),
+        ("max({x}) - min({y})", "Float", True),
+        ("max({x})", "Float", False),
+        ("max({n}) * 2", "Int", False),
     ):
-        text = PLAN.replace("{a}", expression).replace('type="Int"', 'kind="aggregate"')
+        text = PLAN.replace("{a}", expression)
+        text = text.replace('type="Int"', f'type="{kind}", kind="aggregate"')
         text = text.replace('"select", "group by"', '"grouped",')
         name = str(len(list(tmp_path.iterdir())))
         (tmp_path / f"{name}.py").write_text(text)
@@ -1520,6 +1562,15 @@ multiprocessing.context.ForkProcess.start = stopped
 try: diff._Readers(3)
 except KeyboardInterrupt: print("stopped", multiprocessing.active_children())
 multiprocessing.context.ForkProcess.start = start
+ended = []
+def watch(name):
+    call = getattr(multiprocessing.context.ForkProcess, name)
+    def watched(reader):
+        ended.append((name, *map(blocked, stops)))
+        call(reader)
+    setattr(multiprocessing.context.ForkProcess, name, watched)
+watch("kill")
+watch("join")
 with diff._Readers(3) as readers:
     print(readers.map(blocked, stops, soon))
     print([blocked(name) for name in stops])
@@ -1529,6 +1580,7 @@ with diff._Readers(3) as readers:
     print(tried(readers, [30] * 4, time.monotonic() + 0.2))
 with diff._Readers(2) as readers:
     print(tried(readers, [0.1, 9], soon))
+print(len(ended), sorted(set(ended)))
 """
 
 
@@ -1548,6 +1600,8 @@ def test_the_readers_answer_in_order_and_stop_at_the_end() -> None:
         "[0.02, 0.01]",
         "TimeoutError: the time of the hold is over",
         "RuntimeError: a reader died: 9",
+        # Nor does a stop hide one that ends.
+        "10 [('join', True, True, True), ('kill', True, True, True)]",
     ], held.stderr
     assert time.monotonic() - started < 20
 

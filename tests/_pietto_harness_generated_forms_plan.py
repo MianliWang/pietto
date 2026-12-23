@@ -714,6 +714,9 @@ def _aggregate(
     keys = [f"{b}a", *(b + name for name in wide)]
     # Not `a`, which a query after a JOIN could not read as an output.
     items = [f"g = {b}a", f"v = {v}", *(f"{name} = {b}{name}" for name in wide)]
+    beside = [f"{name} = t.{name}" for name in wide]  # after a LEFT JOIN
+    shown = [f"{name} = base.{name}" for name in wide]
+    same = " and ".join(f"base.{name} == r.{name}" for name in ("a", *wide))
     whole = _relation("base", items=[f"v = {write()}"])
 
     def members(clause: str, value: Callable[..., str]) -> Parts:
@@ -721,7 +724,7 @@ def _aggregate(
         the clause and its neighbour leave, and all where it reads a relation of
         the groups, since they then test the groups."""
         if clause == "over a LEFT JOIN":
-            return {"items": ["g = t.a", f"member = {value('r.')}"]}
+            return {"items": ["g = t.a", *beside, f"member = {value('r.')}"]}
         if "before" not in clauses[clause]:
             told = [] if clause == "one group" else [items[0], *items[2:]]
             return {"items": [*told, f"member = {value(b)}"]}
@@ -751,7 +754,7 @@ def _aggregate(
         "over a LEFT JOIN": {
             "join": ["let r = u", "left join r on t.id == r.id"],
             "keys": ["t.a", *(f"t.{name}" for name in wide)],
-            "items": ["g = t.a", f"v = {write('r.')}"],
+            "items": ["g = t.a", f"v = {write('r.')}", *beside],
         },
         "relation": base
         | {
@@ -760,8 +763,8 @@ def _aggregate(
         },
         "relation, read twice": base
         | {
-            "join": ["let r = base", "inner join r on base.a == r.a"],
-            "items": ["g = base.a", "v = base.v", "r = r.v"],
+            "join": ["let r = base", f"inner join r on {same}"],
+            "items": ["g = base.a", "v = base.v", "r = r.v", *shown],
             "merged": (1, 2),
         },
         "scalar": {
@@ -813,8 +816,9 @@ def _window(
         if clause == "relation, grouped":
             return _WHOLE | {"items": [f"member = {value()}"]}
         whole = _WHOLE if clause == "relation" else {}
-        own = "" if whole else "t." if clause == "after a LEFT JOIN" else b
-        ident = [f"id = {own}id"] * ("id" in keys)
+        left = clause == "after a LEFT JOIN"
+        own = "" if whole else "t." if left else b
+        ident = [f"{'l' if left else 'id'} = {own}id"] * ("id" in keys)
         return whole | {"items": [*ident, *told(own), f"member = {value(own)}"]}
 
     return _classed(
@@ -1322,8 +1326,11 @@ def rounded(program: Program, one: list, other: list, told: list, held: dict) ->
     classes = held.items() if program.sums else ()
     spread = {key: rounding(values) for key, values in classes}
 
+    def bound(row: tuple) -> Fraction:
+        return spread.get(tuple(_unsigned(row[i]) for i in told), Fraction())
+
     def matched(row: tuple, peer: tuple) -> bool:
-        most = spread.get(tuple(_unsigned(row[i]) for i in told), Fraction())
+        most = bound(row)
         return all(
             near(value, shown, most) if i in program.sums else value == shown
             for i, (value, shown) in enumerate(zip(row, peer))
@@ -1340,11 +1347,16 @@ def rounded(program: Program, one: list, other: list, told: list, held: dict) ->
     if len(one) != len(other) or not all(matched(*pair) for pair in pairs):
         return False
     key = program.null_key
-    widest = max(spread.values(), default=Fraction()) if key in program.sums else 0
+
+    def tied(row: tuple, peer: tuple) -> bool:
+        """Whether the rows may stand in each other's place."""
+        if key is None or key not in program.sums:
+            return False
+        most = max(bound(row), bound(peer))
+        return bool(most) and row[key] is not None and near(row[key], peer[key], most)
+
     return not program.ordered or all(
-        matched(row, peer)
-        or (widest and row[key] is not None and near(row[key], peer[key], widest))
-        for row, peer in zip(one, other)
+        matched(row, peer) or tied(row, peer) for row, peer in zip(one, other)
     )
 
 
@@ -1503,8 +1515,11 @@ def _holds(kind: str, value: Any) -> bool:
         return math.isfinite(value)
     sizes = [int(size) for size in re.findall(r"\d+", kind)]
     if isinstance(value, Decimal):
-        most, last = Decimal(10) ** (sizes[0] - sizes[1]), Decimal(10) ** -sizes[1]
-        return value.is_finite() and abs(value) < most and value % last == 0
+        if not value.is_finite():
+            return False
+        # A Fraction, since a Decimal computes with 28 digits.
+        units = abs(Fraction(value)) * 10 ** sizes[1]
+        return units.denominator == 1 and units < 10 ** sizes[0]
     if kind.startswith("Int"):
         return -(2 ** (sizes[0] - 1)) <= value < 2 ** (sizes[0] - 1)
     return getattr(value, "tzinfo", None) is None
@@ -1521,8 +1536,13 @@ def checked(plan: Plan) -> tuple[Program, ...]:
     if not held:
         raise ValueError(f"{plan.form}: neither an expression nor programs")
     for program in held:
-        if not all(isinstance(one, tuple) for one in (program.merged, program.sums)):
-            raise ValueError(f"{plan.form}: `merged` and `sums` are tuples of columns")
+        columns = program.merged, program.sums
+        if not all(
+            isinstance(one, tuple) and min(one, default=0) >= 0 for one in columns
+        ):
+            raise ValueError(
+                f"{plan.form}: `merged` and `sums` are tuples of columns, from 0"
+            )
     given = [
         (field, value)
         for field in plan.fields
@@ -1751,7 +1771,7 @@ def _uncovered(plan: Plan, record: dict, sent: list) -> list[str]:
         plan.kind != "scalar"
         and not _reduced(plan)
         and re.search(r"\b(min|max|sum|avg)\(", plan.expression)
-        and "Float" in map(kinds.get, _reads(plan))
+        and "Float" in (plan.type, *map(kinds.get, _reads(plan)))
     ):
         lines.append(
             "no class for a form that computes with a min, max, sum or avg of"

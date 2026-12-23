@@ -40,7 +40,9 @@ use crate::sql::relations::{
     render_order_item, select_keyword, source_order, unnamed_output_read,
     validate_grouped_relation, validate_window_clause_boundaries,
 };
-use crate::sql::render::{SqlError, SqlErrorKind, SqlResultOf, from_py_error};
+use crate::sql::render::{
+    SqlError, SqlErrorKind, SqlResultOf, from_py_error, within_output, write_items,
+};
 use crate::sql::window_strategy::{
     NamedWindowLoweringDecision, NamedWindowLoweringStrategy, WindowTargetDialect,
     decide_named_window_lowering, named_use_of,
@@ -483,22 +485,18 @@ pub fn render_mysql_relation(
     }
     let positions = order_output_positions(&relation, true);
     let mut windows = TotalWindows::new(named_decision.as_deref());
-    let projection_sql = relation
-        .projections
-        .iter()
-        .map(|projection| {
-            Ok(format!(
-                "    {}",
-                _render_projection(
-                    &projection.expression,
-                    projection.name.as_deref(),
-                    named_decision.as_deref(),
-                    &mut windows
-                )?
-            ))
-        })
-        .collect::<SqlResultOf<Vec<_>>>()?
-        .join(",\n");
+    let projections = relation.projections.iter().map(|projection| {
+        Ok(format!(
+            "    {}",
+            _render_projection(
+                &projection.expression,
+                projection.name.as_deref(),
+                named_decision.as_deref(),
+                &mut windows
+            )?
+        ))
+    });
+    let projection_sql = write_items(projections)?.join(",\n");
     let mut lines = vec![select_keyword(&relation).to_owned(), projection_sql];
     if join_lines.is_empty() {
         lines.push(format!(
@@ -533,37 +531,30 @@ pub fn render_mysql_relation(
             format!("    {}", render_mysql_expression(&predicate.expression)?),
         ]);
     }
-    let mut declarations = Vec::new();
-    if let Some(decision) = &named_decision
-        && matches!(
-            decision.strategy,
-            NamedWindowLoweringStrategy::NativePreserve
-                | NamedWindowLoweringStrategy::NativeReorder
-        )
-    {
-        for declaration in &decision.emission_declarations {
-            declarations.push(format!("    {}", _render_named_declaration(declaration)?));
-        }
-    }
-    for (name, over) in &windows.declared {
-        declarations.push(format!("    `{name}` AS {over}"));
-    }
+    let authored = (named_decision.iter())
+        .filter(|decision| {
+            matches!(
+                decision.strategy,
+                NamedWindowLoweringStrategy::NativePreserve
+                    | NamedWindowLoweringStrategy::NativeReorder
+            )
+        })
+        .flat_map(|decision| &decision.emission_declarations)
+        .map(|declaration| Ok(format!("    {}", _render_named_declaration(declaration)?)));
+    let declared =
+        (windows.declared.iter()).map(|(name, over)| Ok(format!("    `{name}` AS {over}")));
+    let declarations = write_items(authored.chain(declared))?;
     if !declarations.is_empty() {
         lines.extend(["WINDOW".to_owned(), declarations.join(",\n")]);
     }
     if !relation.order_by.is_empty() {
-        let items = relation
-            .order_by
-            .iter()
-            .enumerate()
-            .map(|(index, item)| {
-                Ok(format!(
-                    "    {}",
-                    render_order_item(item, positions.get(&index).copied(), &MYSQL)?
-                ))
-            })
-            .collect::<SqlResultOf<Vec<_>>>()?;
-        lines.extend(["ORDER BY".to_owned(), items.join(",\n")]);
+        let items = relation.order_by.iter().enumerate().map(|(index, item)| {
+            Ok(format!(
+                "    {}",
+                render_order_item(item, positions.get(&index).copied(), &MYSQL)?
+            ))
+        });
+        lines.extend(["ORDER BY".to_owned(), write_items(items)?.join(",\n")]);
     }
     if let Some(limit) = &relation.limit {
         lines.push(format!("LIMIT {}", render_limit(limit.value, &MYSQL)?));
@@ -677,6 +668,7 @@ pub fn _with_dependencies(
     let nullable = emission.facts.nullable(&statement);
     let mut bodies = Vec::new();
     let mut stored = Vec::new();
+    let mut bytes = 0;
     for (item, cte) in dependencies
         .iter()
         .zip(alias_cte_outputs(dependencies, relation)?)
@@ -692,6 +684,7 @@ pub fn _with_dependencies(
         }
         quote(&item.name, "relation identifier")?;
         stored.push(sql_text.ends_with(_EVERY_ROW) || !emission.facts.merges(&item.symbol));
+        bytes = within_output(bytes + sql_text.len())?;
         bodies.push(sql_text);
     }
     emission.nullable = false;
@@ -1134,9 +1127,8 @@ pub fn _render_mysql_qualify_relation(
     if !order_by.is_empty() {
         let items = order_by
             .iter()
-            .map(|item| Ok(format!("    {}", render_order_item(item, None, &MYSQL)?)))
-            .collect::<SqlResultOf<Vec<_>>>()?;
-        lines.extend(["ORDER BY".to_owned(), items.join(",\n")]);
+            .map(|item| Ok(format!("    {}", render_order_item(item, None, &MYSQL)?)));
+        lines.extend(["ORDER BY".to_owned(), write_items(items)?.join(",\n")]);
     }
     if let Some(limit) = &relation.limit {
         lines.push(format!("LIMIT {}", render_limit(limit.value, &MYSQL)?));
@@ -1629,6 +1621,7 @@ impl TotalWindows {
                     &mut self.used,
                 );
                 self.declared.push((name.clone(), over));
+                within_output(self.declared.iter().map(|(_, over)| over.len()).sum())?;
                 name
             }
         };

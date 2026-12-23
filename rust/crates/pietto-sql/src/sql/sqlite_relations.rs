@@ -13,9 +13,8 @@ use pietto_ir::ir::model::{
 };
 
 use crate::sql::joins::{JoinTarget, render_join_sql};
-use crate::sql::postgres::OUTPUT_LIMIT_BYTES;
 use crate::sql::relations::{Sources, casefold, generated, relation_expressions, select_keyword};
-use crate::sql::render::{SqlError, SqlResultOf};
+use crate::sql::render::{SqlError, SqlResultOf, write_expression, write_items};
 use crate::sql::sqlite_render::{quote_identifier, render_literal, sqlite_error};
 
 /// py: `sql/sqlite_relations.py:52`
@@ -70,34 +69,65 @@ fn typed_or_null(expression: &ExpressionIR, expected: &str) -> bool {
     null_literal(expression) || expression.value_type().canonical_name == expected
 }
 
-/// The most tables that SQLite joins, and the most levels that it reads in one expression.
+/// The most tables that SQLite joins, the most levels that it reads in one expression, and the
+/// most symbols that its parser holds at once.
 const TABLES: usize = 64;
 const LEVELS: usize = 1000;
+const SYMBOLS: usize = 2500;
 /// `abs` of the least integer: SQLite's own `integer overflow`.
 const OVERFLOW: &str = "ABS(-9223372036854775807 - 1)";
 const FINITE: &str = "BETWEEN -1.7976931348623157e308 AND 1.7976931348623157e308";
 
-/// The levels of the SQL of `expression`, or a few more.
-fn levels(expression: &ExpressionIR) -> usize {
-    let own = match expression {
-        ExpressionIR::BinaryIR(node) if lookup(_CONNECTIVES, &node.operator).is_none() => 3,
-        ExpressionIR::BinaryIR(node) if checked(&node.right) => 2,
-        ExpressionIR::BetweenIR(range) if checked(&range.upper) => 2,
-        // A `Float` one is `-1.0 * x`, one level.
+/// The levels of the SQL of `expression`, and the symbols that SQLite's parser holds at its
+/// deepest place, or a few more of each.
+fn depths(expression: &ExpressionIR) -> (usize, usize) {
+    // The levels of this operation, and the symbols that stay open before its first operand and
+    // before another: seven before `(right)` in `CASE WHEN left = 0 THEN 0 ELSE plain AND (right)`.
+    let (own, first, other) = match expression {
+        ExpressionIR::BinaryIR(node) if lookup(_CONNECTIVES, &node.operator).is_none() => (3, 5, 7),
+        ExpressionIR::BinaryIR(node) if checked(&node.right) => (2, 4, 7),
+        ExpressionIR::BinaryIR(_) => (1, 1, 3),
+        ExpressionIR::BetweenIR(range) if checked(&range.upper) => (2, 5, 9),
+        ExpressionIR::BetweenIR(_) | ExpressionIR::MembershipIR(_) => (1, 1, 6),
+        ExpressionIR::ConditionalIR(_) => (1, 6, 5),
         ExpressionIR::UnaryIR(node)
-            if node.operator == "-" && node.value_type.canonical_name != "Float" =>
+            if node.operator == "-" && node.value_type.canonical_name == "Int" =>
         {
-            3
+            (3, 6, 6)
         }
-        ExpressionIR::CallIR(call) if call.callee == "concat" => {
-            let n = call.arguments.len();
-            n.min(n.max(1).ilog2() as usize + 2)
-        }
-        ExpressionIR::CallIR(_) => 2,
-        _ => 1,
+        ExpressionIR::CallIR(call) => match call.callee.as_str() {
+            "concat" => {
+                let n = call.arguments.len();
+                let n = n.min(n.max(1).ilog2() as usize + 2);
+                (n, n, 3 * n)
+            }
+            "abs" | "ends_with" => (2, 8, 8),
+            _ => (2, 6, 6),
+        },
+        ExpressionIR::AggregateCallIR(_) => (1, 40, 40),
+        _ => (1, 3, 3),
     };
-    let nested = expression.nested_expressions();
-    own + nested.into_iter().map(levels).max().unwrap_or(0)
+    let nested = expression.nested_expressions().into_iter().map(depths);
+    let deepest = nested.enumerate().fold((0, 0), |most, (n, operand)| {
+        let before = if n == 0 { first } else { other };
+        (most.0.max(operand.0), most.1.max(before + operand.1))
+    });
+    (own + deepest.0, deepest.1)
+}
+
+/// The tests that `and` joins at the top of `condition`.
+fn tests(condition: &ExpressionIR) -> Vec<&ExpressionIR> {
+    match condition {
+        ExpressionIR::BinaryIR(node) if node.operator == "and" => {
+            [tests(&node.left), tests(&node.right)].concat()
+        }
+        _ => vec![condition],
+    }
+}
+
+fn holds_aggregate(expression: &ExpressionIR) -> bool {
+    matches!(expression, ExpressionIR::AggregateCallIR(_))
+        || (expression.nested_expressions().into_iter()).any(holds_aggregate)
 }
 
 /// Whether the SQL of `expression` holds a check, so that it can fail the statement.
@@ -172,15 +202,29 @@ pub fn render_sqlite_relation(relation: &RelationIR, sources: &Sources) -> SqlRe
         inputs: &inputs,
         plain: false,
     };
-    // An aggregate with its checks takes fewer than 20 levels, and SQLite joins each `on` to the
-    // WHERE condition with an AND.
-    if relation_expressions(relation)
-        .iter()
-        .any(|expression| levels(expression) + relation.joins.len() > LEVELS - 20)
-    {
-        return Err(sqlite_error(format!(
-            "SQLite reads at most {LEVELS} levels in one expression, and each checked operation takes three; write a shorter expression"
-        )));
+    // SQLite joins each `on`, and each test of a HAVING that reads only keys, to the WHERE
+    // condition with an AND.
+    let filter = relation.filter.iter().map(|filter| &filter.expression);
+    let on = (relation.joins.iter()).map(|join| join.condition.as_ref());
+    let having = (relation.result_predicate.iter()).flat_map(|having| tests(&having.expression));
+    let joined = (filter.map(Some).chain(on))
+        .chain(having.filter(|test| !holds_aggregate(test)).map(Some))
+        .map(|condition| condition.map_or(1, |condition| depths(condition).0))
+        .reduce(|joined, levels| 1 + joined.max(levels));
+    let expressions = relation_expressions(relation);
+    let written = expressions.iter().map(depths);
+    for (levels, symbols) in written.chain(joined.map(|levels| (levels, 0))) {
+        // An aggregate with its checks takes fewer than 20 levels.
+        if levels > LEVELS - 20 {
+            return Err(sqlite_error(format!(
+                "SQLite reads at most {LEVELS} levels in one expression, and each checked operation takes three; write a shorter expression"
+            )));
+        }
+        if symbols > SYMBOLS - 20 {
+            return Err(sqlite_error(
+                "SQLite's parser cannot read tests and operations nested this deep in one another; write a shorter expression",
+            ));
+        }
     }
     if relation.qualify.is_some() {
         return Err(_unsupported("qualify"));
@@ -219,11 +263,9 @@ pub fn render_sqlite_relation(relation: &RelationIR, sources: &Sources) -> SqlRe
     {
         return Err(_unsupported("Bytes DISTINCT"));
     }
-    let projection_sql = relation
-        .projections
-        .iter()
-        .map(|projection| statement.projection(projection, aggregated.then_some(&group_fields[..])))
-        .collect::<SqlResultOf<Vec<_>>>()?;
+    let projection_sql = write_items(relation.projections.iter().map(|projection| {
+        statement.projection(projection, aggregated.then_some(&group_fields[..]))
+    }))?;
     let mut lines = vec![
         select_keyword(relation).to_owned(),
         projection_sql
@@ -287,30 +329,26 @@ pub fn render_sqlite_relation(relation: &RelationIR, sources: &Sources) -> SqlRe
                 })
                 .collect()
         });
-        let items = relation
-            .order_by
-            .iter()
-            .map(|item| {
-                // Use the output position for an alias, so a case-insensitive
-                // SQLite lookup cannot bind it to another spelling.
-                if relation.distinct.is_some()
-                    && let ExpressionIR::FieldRefIR(key) = &item.expression
-                    && key.field.is_none()
-                    && key.qualifier.is_empty()
-                    && let Some(index) = relation
-                        .projections
-                        .iter()
-                        .position(|p| p.name.as_deref() == Some(key.name.as_str()))
-                {
-                    return Ok(format!("    {} {}", index + 1, _directions(item.direction)));
-                }
-                Ok(format!(
-                    "    {}",
-                    statement.order_item(item, orderable.as_deref())?
-                ))
-            })
-            .collect::<SqlResultOf<Vec<_>>>()?;
-        lines.extend(["ORDER BY".to_owned(), items.join(",\n")]);
+        let items = relation.order_by.iter().map(|item| {
+            // Use the output position for an alias, so a case-insensitive
+            // SQLite lookup cannot bind it to another spelling.
+            if relation.distinct.is_some()
+                && let ExpressionIR::FieldRefIR(key) = &item.expression
+                && key.field.is_none()
+                && key.qualifier.is_empty()
+                && let Some(index) = relation
+                    .projections
+                    .iter()
+                    .position(|p| p.name.as_deref() == Some(key.name.as_str()))
+            {
+                return Ok(format!("    {} {}", index + 1, _directions(item.direction)));
+            }
+            Ok(format!(
+                "    {}",
+                statement.order_item(item, orderable.as_deref())?
+            ))
+        });
+        lines.extend(["ORDER BY".to_owned(), write_items(items)?.join(",\n")]);
     }
     if let Some(limit) = &relation.limit {
         // A Rust limit is an i64, so only a negative one leaves 0 to 2**63 - 1.
@@ -504,18 +542,30 @@ impl _Statement<'_> {
         nested: bool,
         keys: Option<&[Arc<FieldId>]>,
     ) -> SqlResultOf<String> {
-        match expression {
+        limited(|| match expression {
             ExpressionIR::BinaryIR(node) if node.operator == "and" => {
                 let left = self.condition(&node.left, true, keys)?;
                 let right = self.condition(&node.right, true, keys)?;
-                finished(format!("{left} AND {right}"), nested)
+                Ok(enclosed(format!("{left} AND {right}"), nested))
             }
-            ExpressionIR::BetweenIR(range) => finished(self.between(range, false, keys)?, nested),
+            ExpressionIR::BetweenIR(range) => {
+                Ok(enclosed(self.between(range, false, keys)?, nested))
+            }
             _ => self.expression(expression, nested, keys),
-        }
+        })
     }
 
     fn render_value(
+        &self,
+        expression: &ExpressionIR,
+        nested: bool,
+        keys: Option<&[Arc<FieldId>]>,
+        bytes_field: bool,
+    ) -> SqlResultOf<String> {
+        limited(|| self.value_sql(expression, nested, keys, bytes_field))
+    }
+
+    fn value_sql(
         &self,
         expression: &ExpressionIR,
         nested: bool,
@@ -663,7 +713,7 @@ impl _Statement<'_> {
             ExpressionIR::CallIR(call) => self.scalar(call, keys)?,
             other => return Err(_unsupported(_forms(other))),
         };
-        finished(sql, nested)
+        Ok(enclosed(sql, nested))
     }
 
     /// Only allow a bare NULL where its enclosing expression supplies the type.
@@ -1029,13 +1079,17 @@ impl _Statement<'_> {
     }
 }
 
-fn finished(sql: String, nested: bool) -> SqlResultOf<String> {
-    if sql.len() > OUTPUT_LIMIT_BYTES {
-        return Err(sqlite_error(
+/// One expression, within the output limit.
+fn limited(write: impl FnOnce() -> SqlResultOf<String>) -> SqlResultOf<String> {
+    write_expression(write, || {
+        sqlite_error(
             "One expression exceeds the 64 MiB output limit, as each checked operation repeats its operands; write a shorter expression",
-        ));
-    }
-    Ok(if nested { format!("({sql})") } else { sql })
+        )
+    })
+}
+
+fn enclosed(sql: String, nested: bool) -> String {
+    if nested { format!("({sql})") } else { sql }
 }
 
 // Keep nested calls logarithmic in arity for SQLite's expression-depth limit.

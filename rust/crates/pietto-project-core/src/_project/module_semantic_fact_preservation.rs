@@ -6218,11 +6218,31 @@ pub fn nested_reference_facts(
         }
         found
     };
-    // Outside a grouped query a whole ORDER BY key, and a QUALIFY name, may name a SELECT
-    // output; an input field of that name is read instead.
-    let outputs: HashSet<String> = collected
-        .iter()
-        .filter_map(|&item| _projection_output_name(ast, item))
+    // A whole ORDER BY key, and a QUALIFY name, may name a SELECT output that shows a collected
+    // list. Outside a grouped query an input field of that name is read instead.
+    let grouped = body.group_by_clause.is_some();
+    let shows_list = |item: Id<pietto_ast::ast_nodes::SelectItem>| {
+        let expression = ast.get(item).expression;
+        collected.contains(&item)
+            || admits_nested_carry(ast, expression, definition, relation_let)
+                && known.is_some_and(|schema| {
+                    _expression_reference_candidates(
+                        ast,
+                        expression,
+                        &qualifier,
+                        Some(schema),
+                        ProjectModuleCandidateBucketStatus::Concrete,
+                        let_scope,
+                        &let_scope.bindings,
+                        &[],
+                    )
+                    .iter()
+                    .any(|candidate| is_nested_relation_field(candidate.input_field.as_ref()))
+                })
+    };
+    let outputs: HashSet<String> = (body.select_items.iter().copied())
+        .filter(|&item| shows_list(item))
+        .filter_map(|item| _projection_output_name(ast, item))
         .collect();
     let output_keys = |keys: &[Expr], seen: &mut HashSet<NodeId>| -> Vec<Arc<Diagnostic>> {
         let mut found = Vec::new();
@@ -6233,11 +6253,12 @@ pub fn nested_reference_facts(
             let name = &ast.get(id).name;
             if outputs.contains(name)
                 && !seen.contains(&key.raw())
-                && known.is_none_or(|schema| !schema.fields.contains_key(name))
-                && !let_scope
-                    .bindings
-                    .iter()
-                    .any(|&binding| ast.get(binding).name == *name)
+                && (grouped
+                    || known.is_none_or(|schema| !schema.fields.contains_key(name))
+                        && !let_scope
+                            .bindings
+                            .iter()
+                            .any(|&binding| ast.get(binding).name == *name))
             {
                 seen.insert(key.raw());
                 found.push(nested_reference_diagnostic(
