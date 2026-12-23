@@ -17,6 +17,7 @@ from _pietto_sql_duckdb import (
     PROJECTION,
     TYPED_FIELDS,
     TYPED_HEADER,
+    asof_joins,
     contract,
     fenced_ctes,
     filtered,
@@ -61,10 +62,12 @@ def compiled(
 
 def checked(query: execution.CompiledQuery) -> execution.CompiledQuery:
     """`query`, its emission checked against the rules for multiple stages
-    (`fenced_ctes`) when it is staged."""
-    document = json.loads(query.emission)
+    (`fenced_ctes`) when it is staged, and for asof JOINs (`asof_joins`)."""
+    document = json.loads(query.emission)  # pyright: ignore[reportArgumentType]
     if document["sql"].startswith("WITH "):
         fenced_ctes(document)
+    if " ASOF " in document["sql"]:
+        asof_joins(document)
     return query
 
 

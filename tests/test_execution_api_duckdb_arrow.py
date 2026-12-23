@@ -881,9 +881,19 @@ def test_right_join_extends_every_prior_read_after_left_join(tmp_path: Path) -> 
     ]
 
 
+def _staged(body: str, fields: str) -> str:
+    """`body` with its earlier input `orders` read through a first table of
+    `fields`, so that the asof JOIN is a JOIN stage."""
+    first = f"table first:\n    from orders\n    select {fields}\n\n"
+    return first + body.replace("from orders", "from first").replace(
+        "orders.", "first."
+    )
+
+
+@pytest.mark.parametrize("staged", (False, True))
 @pytest.mark.parametrize("kind", ("inner", "left"))
 def test_asof_chooses_the_latest_matching_time_and_preserves_ties(
-    tmp_path: Path, kind: str
+    tmp_path: Path, kind: str, staged: bool
 ) -> None:
     pa = _engine()
     header = (
@@ -901,6 +911,8 @@ def test_asof_chooses_the_latest_matching_time_and_preserves_ties(
     asof {kind} join later on orders.id == later.id and orders.at >= later.at
     select id = orders.id, matched = later.id, amount = later.cost
 """
+    if staged:
+        body = _staged(body, "id, at")
 
     def event(identifier: int, tick: int, cost: int | None = None) -> tuple:
         return (
@@ -944,8 +956,11 @@ def test_asof_chooses_the_latest_matching_time_and_preserves_ties(
         expected += [(3, None, None), (4, None, None)]
     assert sorted(read("rows", body)) == sorted(expected)
     # A post-filter cannot fall back to an earlier row.
-    filtered = body.replace("    select", "    where later.cost > 0.00\n    select")
+    head, _, tail = body.rpartition("    select")
+    filtered = head + "    where later.cost > 0.00\n    select" + tail
     assert read("filtered", filtered) == [(1, 1, Decimal(8))] * 2
+    if staged:
+        return
     aggregated = body.split("    select")[0] + "    select n = count()\n"
     query = joined(tmp_path / "aggr", aggregated, header, document)
     distinct = _inputs(
@@ -954,8 +969,9 @@ def test_asof_chooses_the_latest_matching_time_and_preserves_ties(
     assert _refusal(query, access=distinct) == ("PIE-R1002", "DUCKDB_ARROW_SCHEMA")
 
 
+@pytest.mark.parametrize("staged", (False, True))
 def test_asof_without_keys_excludes_null_dates_and_accepts_reversed_time(
-    tmp_path: Path,
+    tmp_path: Path, staged: bool
 ) -> None:
     pa = _engine()
     header = (
@@ -973,6 +989,8 @@ def test_asof_without_keys_excludes_null_dates_and_accepts_reversed_time(
     asof left join later on later.day <= orders.day
     select id = orders.id, matched = later.id
 """
+    if staged:
+        body = _staged(body, "id, day")
 
     def event(identifier: int, day: int | None) -> tuple:
         return (
@@ -995,6 +1013,242 @@ def test_asof_without_keys_excludes_null_dates_and_accepts_reversed_time(
             for row in pa.record_batch(batch).to_pylist()
         ]
     assert sorted(rows) == [(1, None), (2, 6), (3, 5)]
+
+
+@pytest.mark.parametrize("staged", (False, True))
+def test_asof_with_two_keys_never_chooses_a_row_that_matches_one_key(
+    tmp_path: Path, staged: bool
+) -> None:
+    """Each key matches its own field: an earlier joined row that matches only
+    the first key, or only the second, is never chosen."""
+    pa = _engine()
+    header = """shape Order:
+    id: Int
+    a: Int
+    b: Int
+    d: Date
+
+shape Price:
+    a: Int
+    b: Int
+    d: Date
+    v: Int
+    price_key = unique(a, b, d)
+
+source orders: Order = duckdb.arrow("orders")
+source later: Price = duckdb.arrow("later")
+"""
+    body = """table result:
+    from orders
+    asof left join later on orders.a == later.a and later.b == orders.b and orders.d >= later.d
+    select id = orders.id, v = later.v
+"""
+    if staged:
+        body = _staged(body, "id, a, b, d")
+    a, b, d = (("a", "Int", False), ("b", "Int", False), ("d", "Date", False))
+    document = contract(
+        source_entry(fields=(("id", "Int", False), a, b, d)),
+        source_entry("later", fields=(a, b, d, ("v", "Int", False))),
+    )
+    query = joined(tmp_path / "p", body, header, document)
+
+    def days(*numbers: int) -> Any:
+        return pa.array([date(2026, 1, n) for n in numbers], pa.date32())
+
+    left = pa.table(
+        {"id": [1, 2, 3], "a": [1, 2, 1], "b": [2, 1, 1], "d": days(5, 5, 5)}
+    )
+    right = pa.table(
+        {
+            "a": [1, 1, 2, 1],
+            "b": [2, 2, 1, 1],
+            "d": days(1, 3, 4, 6),
+            "v": [10, 11, 20, 30],
+        }
+    )
+    inputs = _inputs(pa, "orders", "later", orders=left, later=right)
+    handle = execution.execute(query, route="duckdb_arrow", access=inputs, premise=None)
+    with handle as result:
+        rows = [
+            tuple(row.values())
+            for batch in result
+            for row in pa.record_batch(batch).to_pylist()
+        ]
+    # Order 3's prices of its first key alone (days 1 and 3) and of its second
+    # alone (day 4) are earlier; its one price of both keys (day 6) is later.
+    assert sorted(rows) == [(1, 11), (2, 20), (3, None)]
+
+
+@pytest.mark.parametrize("staged", (False, True))
+def test_asof_after_a_left_join_bounds_its_keys_by_the_unmatched_rows_too(
+    tmp_path: Path, staged: bool
+) -> None:
+    """The earlier rows of an asof JOIN after a `left join` are all that
+    JOIN's rows, those without a match included: an order without a buyer,
+    the latest of its key, still finds the latest price at or before it."""
+    pa = _engine()
+    header = """shape Order:
+    id: Int
+    a: Int
+    d: Date
+
+shape Buyer:
+    id: Int
+
+shape Price:
+    a: Int
+    d: Date
+    v: Int
+    price_key = unique(a, d)
+
+source orders: Order = duckdb.arrow("orders")
+source buyers: Buyer = duckdb.arrow("buyers")
+source later: Price = duckdb.arrow("later")
+"""
+    body = """table result:
+    from orders
+    left join buyers on buyers.id == orders.id
+    asof left join later on orders.a == later.a and orders.d >= later.d
+    select id = orders.id, buyer = buyers.id, v = later.v
+"""
+    if staged:
+        body = _staged(body, "id, a, d")
+    key, a, d = (("id", "Int", False), ("a", "Int", False), ("d", "Date", False))
+    document = contract(
+        source_entry(fields=(key, a, d)),
+        source_entry("buyers", fields=(key,)),
+        source_entry("later", fields=(a, d, ("v", "Int", False))),
+    )
+    query = joined(tmp_path / "p", body, header, document)
+
+    def days(*numbers: int) -> Any:
+        return pa.array([date(2026, 1, n) for n in numbers], pa.date32())
+
+    tables = {
+        "orders": pa.table({"id": [1, 2], "a": [1, 1], "d": days(5, 2)}),
+        "buyers": pa.table({"id": [2]}),
+        "later": pa.table({"a": [1, 1], "d": days(1, 4), "v": [7, 8]}),
+    }
+    inputs = _inputs(pa, *tables, **tables)
+    handle = execution.execute(query, route="duckdb_arrow", access=inputs, premise=None)
+    with handle as result:
+        rows = [
+            tuple(row.values())
+            for batch in result
+            for row in pa.record_batch(batch).to_pylist()
+        ]
+    # Order 1 has no buyer and key 1's latest time, day 5: its price is day 4's.
+    assert sorted(rows) == [(1, None, 8), (2, 2, 7)]
+
+
+def test_the_first_delivery_of_each_event_and_its_rate_are_one_statement(
+    tmp_path: Path,
+) -> None:
+    """The first delivery of each event (a `qualify` of `row_number`), joined
+    to the latest rate of its currency at or before its time, then the buys
+    with an amount, in one statement: a rate at the event's time is chosen, a
+    later one is not, and a `None` currency matches none."""
+    pa = _engine()
+    header = """shape Event:
+    event_id: Int
+    event_time: Timestamp
+    kind: Text
+    currency: Text | None
+    amount_cents: Int | None
+    ingest_id: Int
+    delivery_key = unique(ingest_id)
+
+shape Rate:
+    currency: Text
+    rate_time: Timestamp
+    usd_per_unit: Decimal(12, 6)
+    rate_key = unique(currency, rate_time)
+
+source events: Event = duckdb.arrow("events")
+source rates: Rate = duckdb.arrow("rates")
+"""
+    body = """query first:
+    from events
+    select event_id, event_time, kind, currency, amount_cents
+    qualify row_number() window(partition by event_id order by ingest_id) == 1
+
+query result:
+    from first
+    let r = rates
+    asof left join r on first.currency == r.currency and first.event_time >= r.rate_time
+    where:
+        first.kind == "buy"
+        first.amount_cents is not None
+    select:
+        event_id = first.event_id
+        rate_time = r.rate_time
+        usd_cents = first.amount_cents * r.usd_per_unit
+    order by event_id
+"""
+    event_fields = (
+        ("event_id", "Int", False),
+        ("event_time", "Timestamp", False),
+        ("kind", "Text", False),
+        ("currency", "Text", True),
+        ("amount_cents", "Int", True),
+        ("ingest_id", "Int", False),
+    )
+    rate_fields = (
+        ("currency", "Text", False),
+        ("rate_time", "Timestamp", False),
+        ("usd_per_unit", "Decimal(12, 6)", False),
+    )
+    document = contract(
+        source_entry("events", event_fields), source_entry("rates", rate_fields)
+    )
+    query = joined(tmp_path / "p", body, header, document)
+    assert "ASOF LEFT JOIN" in json.loads(query.emission)["sql"]  # pyright: ignore[reportArgumentType]
+
+    def day(n: int) -> datetime:
+        return datetime(2026, 1, n)
+
+    rows = (
+        (1, day(10), "buy", "EUR", 999, 2),
+        (1, day(10), "buy", "EUR", 100, 1),
+        (2, day(5), "buy", "EUR", 200, 3),
+        (3, day(10), "view", "EUR", None, 4),
+        (4, day(10), "buy", None, 50, 5),
+        (5, day(1), "buy", "USD", 70, 6),
+        (6, day(10), "buy", "EUR", None, 7),
+    )
+    types = (pa.int64(), pa.timestamp("us"), pa.string(), pa.string(), pa.int64())
+    events = pa.table(
+        {
+            name: pa.array([row[k] for row in rows], type=(*types, pa.int64())[k])
+            for k, (name, _, _) in enumerate(event_fields)
+        }
+    )
+    rates = pa.table(
+        {
+            "currency": pa.array(["EUR", "EUR", "EUR", "USD"]),
+            "rate_time": pa.array(
+                [day(4), day(5), day(11), day(2)], pa.timestamp("us")
+            ),
+            "usd_per_unit": pa.array(
+                [Decimal("1.1"), Decimal("1.2"), Decimal("9"), Decimal("1")],
+                pa.decimal128(12, 6),
+            ),
+        }
+    )
+    inputs = _inputs(pa, "events", "rates", events=events, rates=rates)
+    handle = execution.execute(query, route="duckdb_arrow", access=inputs, premise=None)
+    with handle as result:
+        got = [
+            tuple(row.values())
+            for batch in result
+            for row in pa.record_batch(batch).to_pylist()
+        ]
+    assert got == [
+        (1, day(5), Decimal("120")),
+        (2, day(5), Decimal("240")),
+        (4, None, None),
+        (5, None, None),
+    ]
 
 
 def test_a_float_join_key_matches_minus_zero_and_zero(tmp_path: Path) -> None:

@@ -64,6 +64,7 @@ use pyvalue::decimal::PyDecimal;
 use pyvalue::json::{Key, Value};
 use pyvalue::{PyInt, PyStr};
 
+use crate::_project::project_asof_joins::{comparisons, latest_row};
 use crate::_project::project_duckdb_contract::{
     DuckDBContract, DuckDBField, DuckDBSource as ContractSource, FAMILY, RELEASE, conflicts,
     read_duckdb_contract,
@@ -1249,32 +1250,20 @@ impl<'a> _Values<'a> {
         // ASOF is lowered by project analysis to the written ON followed
         // by AND NOT ANY over the very same source. No user-authored
         // relation read may stand in for the generated use.
-        let (authored, latest) = if asof {
-            let E::ProjectSQLBinary(b) = self.expression(on) else {
-                return None;
+        let (tests, latest) = if asof {
+            let same = |a: &Arc<Ref>, b: &Arc<Ref>| match (self.origin(a), self.origin(b)) {
+                (Some(a), Some(b)) => self.number(&a) == self.number(&b),
+                _ => false,
             };
-            let E::ProjectSQLUnary(u) = self.expression(&b.right) else {
-                return None;
-            };
-            let E::ProjectSQLAny(a) = self.expression(&u.operand) else {
-                return None;
-            };
-            let [usage] = self.plan.expression_block_uses.as_slice() else {
-                return None;
-            };
-            if !matches!(kind[0], "INNER" | "LEFT")
-                || self.ast.get(b.expression).operator != "and"
-                || self.ast.get(u.expression).operator != "not"
-                || !Arc::ptr_eq(&usage.r#ref, &a.r#use)
-                || !Arc::ptr_eq(&usage.producer, source)
+            let row = latest_row(self.ast, &self.plan, join, same)?;
+            if !matches!(self.plan.expression_block_uses.as_slice(), [usage] if usage.r#ref == row.any.r#use)
             {
                 return None;
             }
-            (&b.left, Some(a))
+            (row.tests.clone(), Some(row))
         } else {
-            (on, None)
+            (self.comparisons(on)?, None)
         };
-        let tests = self.comparisons(authored)?;
         for (n, test) in tests.iter().enumerate() {
             let read = |operand: &Ref| {
                 let E::ProjectSQLMatchReference(m) = self.expression(operand) else {
@@ -1305,61 +1294,17 @@ impl<'a> _Values<'a> {
             }
             node.on.push((left, right));
         }
-        let mut later = Vec::new();
-        if let Some(any) = latest {
-            later = self.comparisons(&any.predicate)?;
-            let expected = node.later();
-            if later.len() != expected.len() {
-                return None;
-            }
-            for (test, (left, operator, right)) in later.iter().zip(expected) {
-                if self.ast.get(test.expression).operator != operator {
-                    return None;
-                }
-                // Only the final strict comparison has the later read on
-                // its left. All other pairs compare an earlier input to it.
-                let (outer, inner) = if operator == ">" {
-                    (&test.right, &test.left)
-                } else {
-                    (&test.left, &test.right)
-                };
-                let E::ProjectSQLAnyReference(x) = self.expression(outer) else {
-                    return None;
-                };
-                let E::ProjectSQLAnyReference(y) = self.expression(inner) else {
-                    return None;
-                };
-                if self.number(&self.origin(x.port.as_ref()?)?) != left
-                    || !Arc::ptr_eq(y.r#use.as_ref()?, &any.r#use)
-                    || y.position? != right - start
-                {
-                    return None;
-                }
-            }
-        }
         Some(JoinEvidence {
             node,
             tests,
-            latest: latest.map(|a| a.r#ref.clone()),
-            later,
+            latest: latest.as_ref().map(|row| row.any.r#ref.clone()),
+            later: latest.map(|row| row.later).unwrap_or_default(),
         })
     }
 
     /// Keep source order and multiplicity. Disjunctions are not key lists.
     fn comparisons(&self, root: &Ref) -> Option<Vec<Arc<ProjectSQLComparison>>> {
-        let mut tests = Vec::new();
-        let mut pending = vec![root];
-        while let Some(operand) = pending.pop() {
-            match self.expression(operand) {
-                E::ProjectSQLBinary(b) if self.ast.get(b.expression).operator == "and" => {
-                    pending.push(&b.right);
-                    pending.push(&b.left);
-                }
-                E::ProjectSQLComparison(c) => tests.push(c.clone()),
-                _ => return None,
-            }
-        }
-        Some(tests)
+        comparisons(self.ast, &self.plan, root)
     }
     fn expression(&self, r#ref: &Ref) -> &ProjectSQLExpression {
         &self.plan.expressions[r#ref.position as usize]

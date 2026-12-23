@@ -42,6 +42,7 @@ from _pietto_sql_duckdb import (
     UUID_FIELDS,
     UUID_HEADER,
     UUID_OPTIONAL,
+    asof_joins,
     contract,
     fenced_ctes,
     filtered,
@@ -77,6 +78,8 @@ def emit(
     document = json.loads(emission.document)
     if dialect == "duckdb" and (document.get("sql") or "").startswith("WITH "):
         fenced_ctes(document)
+    if dialect == "duckdb" and " ASOF " in (document.get("sql") or ""):
+        asof_joins(document)
     return emission.status, document
 
 
@@ -1252,29 +1255,45 @@ def test_cross_join_has_no_on_or_predicate_subject(tmp_path: Path) -> None:
     assert not any(c["nullable"] for c in emitted["columns"])
 
 
-def test_asof_uses_both_authored_and_later_reads_in_order(tmp_path: Path) -> None:
-    header = (
-        TYPED_HEADER.replace(
-            "    big: Decimal(38, 10)",
-            "    big: Decimal(38, 10)\n    key = unique(id, at)",
-        )
-        + 'source later: Event = duckdb.arrow("later")\n'
+ASOF_HEADER = (
+    TYPED_HEADER.replace(
+        "    big: Decimal(38, 10)",
+        "    big: Decimal(38, 10)\n    key = unique(id, at)",
     )
+    + 'source later: Event = duckdb.arrow("later")\n'
+    + 'source other: Event = duckdb.arrow("other")\n'
+)
+
+
+def _asof(tmp_path: Path, body: str, limit: int | None = None) -> tuple[str, dict]:
+    document = contract(
+        *(
+            source_entry(name, fields=TYPED_FIELDS)
+            for name in ("orders", "later", "other")
+        )
+    )
+    if limit is not None:
+        document["environment"].append(statement("resource_limits", {"nodes": limit}))
+    return emit(write(tmp_path / f"p{limit}", body, document, ASOF_HEADER), body)
+
+
+def test_asof_is_duckdb_asof_over_the_latest_keys_and_times_then_a_join_back(
+    tmp_path: Path,
+) -> None:
+    """DuckDB's ASOF picks the latest (keys, time) of "m", the distinct keys
+    and times of the joined rows that an earlier row can choose ("lb": each
+    key's latest earlier time), and a JOIN back reads every joined row of
+    them; each test keeps its written order and sides."""
     body = """table result:
     from orders
     asof left join later on later.id == orders.id and later.at <= orders.at
     select id = orders.id, matched = later.id
 """
     for limit in (29, 28):
-        document = contract(
-            source_entry(fields=TYPED_FIELDS),
-            source_entry("later", fields=TYPED_FIELDS),
-        )
-        # Two source/prelude nodes, four output nodes, two JOIN nodes,
-        # seven ON nodes, AND NOT ANY and its eleven-node predicate.
-        document["environment"].append(statement("resource_limits", {"nodes": limit}))
-        root = write(tmp_path / str(limit), body, document, header)
-        status, emitted = emit(root, body)
+        # Rule 16 counts the plan's `on`, as before: two source/prelude nodes,
+        # four output nodes, two JOIN nodes, seven ON nodes, AND NOT ANY and
+        # its eleven-node predicate.
+        status, emitted = _asof(tmp_path, body, limit)
         if limit == 28:
             assert status == "BLOCKED"
             assert blockers(emitted) == [("PIE-B1007", "generated_structure_limit")]
@@ -1283,10 +1302,13 @@ def test_asof_uses_both_authored_and_later_reads_in_order(tmp_path: Path) -> Non
         sql = emitted["sql"]
         assert sql == (
             'SELECT "c0" AS "id", "c5" AS "matched" FROM temp.main."pietto_arrow_0"'
-            ' LEFT JOIN temp.main."pietto_arrow_1" ON "c5" = "c0" AND "c7" <= "c2"'
-            ' AND NOT EXISTS (SELECT 1 FROM temp.main."pietto_arrow_1" AS "later" WHERE '
-            '"pietto_arrow_0"."c0" = "later"."c5" AND "pietto_arrow_0"."c2" >= "later"."c7"'
-            ' AND "later"."c7" > "pietto_arrow_1"."c7")'
+            ' ASOF LEFT JOIN (SELECT DISTINCT "c5" AS "k0", "c7" AS "t"'
+            ' FROM temp.main."pietto_arrow_1" INNER JOIN (SELECT "c0" AS "k0",'
+            ' max("c2") AS "hi" FROM temp.main."pietto_arrow_0"'
+            ' WHERE "c0" IS NOT NULL AND "c2" IS NOT NULL GROUP BY "c0") AS "lb"'
+            ' ON "c5" = "lb"."k0" AND "c7" <= "lb"."hi") AS "m"'
+            ' ON "m"."k0" = "c0" AND "m"."t" <= "c2"'
+            ' LEFT JOIN temp.main."pietto_arrow_1" ON "c5" = "m"."k0" AND "c7" = "m"."t"'
         )
         spans = emitted["ranges"]
         assert [(r["start"], r["end"]) for r in spans] == list(
@@ -1295,9 +1317,164 @@ def test_asof_uses_both_authored_and_later_reads_in_order(tmp_path: Path) -> Non
                 [r["start"] for r in spans[1:]] + [len(sql)],
             )
         )
-        reads = [r for r in spans if sql[r["start"] : r["end"]] == '"pietto_arrow_1"']
-        assert len(reads) == 2 and reads[0]["subject"] == reads[1]["subject"]
+        assert asof_joins(emitted) == 1
+        # Each input is read twice, each time as itself.
+        for name in ('"pietto_arrow_0"', '"pietto_arrow_1"'):
+            reads = [r for r in spans if sql[r["start"] : r["end"]] == name]
+            assert len(reads) == 2 and reads[0]["subject"] == reads[1]["subject"]
         assert [c["nullable"] for c in emitted["columns"]] == [False, True]
+
+
+def test_an_asof_join_after_a_join_bounds_its_rows_by_that_join_again(
+    tmp_path: Path,
+) -> None:
+    """The earlier rows of an asof JOIN after another JOIN are that JOIN's
+    rows, so "lb" writes the FROM read and that JOIN again. A time test
+    written from the earlier side keeps `>=`."""
+    status, emitted = _asof(
+        tmp_path,
+        """table result:
+    from orders
+    inner join other on other.id == orders.id
+    asof inner join later on later.id == other.id and orders.at >= later.at
+    select id = orders.id, matched = later.id
+""",
+    )
+    assert status == "VERIFIED", emitted
+    assert emitted["sql"] == (
+        'SELECT "c0" AS "id", "c10" AS "matched" FROM temp.main."pietto_arrow_0"'
+        ' INNER JOIN temp.main."pietto_arrow_1" ON "c5" = "c0"'
+        ' ASOF INNER JOIN (SELECT DISTINCT "c10" AS "k0", "c12" AS "t"'
+        ' FROM temp.main."pietto_arrow_2" INNER JOIN (SELECT "c5" AS "k0",'
+        ' max("c2") AS "hi" FROM temp.main."pietto_arrow_0"'
+        ' INNER JOIN temp.main."pietto_arrow_1" ON "c5" = "c0"'
+        ' WHERE "c5" IS NOT NULL AND "c2" IS NOT NULL GROUP BY "c5") AS "lb"'
+        ' ON "c10" = "lb"."k0" AND "c12" <= "lb"."hi") AS "m"'
+        ' ON "m"."k0" = "c5" AND "c2" >= "m"."t"'
+        ' INNER JOIN temp.main."pietto_arrow_2" ON "c10" = "m"."k0" AND "m"."t" = "c12"'
+    )
+
+
+def test_a_staged_asof_join_reads_its_earlier_stage_twice(tmp_path: Path) -> None:
+    """In stages the asof JOIN writes the same form over "l" and "r", reading
+    them again as "e" and "x": its earlier stage is read twice, so it and the
+    JOIN stage are fenced (R8.2, R8.3), and the first stage, read once, is
+    not."""
+    status, emitted = _asof(
+        tmp_path,
+        """table first:
+    from orders
+    where orders.id > 0
+    select id, at
+
+table result:
+    from first
+    asof left join later on later.id == first.id and later.at <= first.at
+    select id = first.id, matched = later.big
+""",
+    )
+    assert status == "VERIFIED", emitted
+    assert emitted["sql"] == (
+        'WITH "p0" AS (SELECT "c0" AS "f5", "c2" AS "f7" FROM temp.main."pietto_arrow_0"'
+        ' AS "r" WHERE ("c0" > CAST(0 AS BIGINT))), "p1" AS MATERIALIZED (SELECT "f5"'
+        ' AS "e0", "f7" AS "e1" FROM "p0" AS "r"), "j0" AS MATERIALIZED (SELECT'
+        ' "l"."e0" AS "j7", "r"."c9" AS "j13" FROM "p1" AS "l" ASOF LEFT JOIN'
+        ' (SELECT DISTINCT "x"."c5" AS "k0", "x"."c7" AS "t" FROM'
+        ' temp.main."pietto_arrow_1" AS "x" INNER JOIN (SELECT "e"."e0" AS "k0",'
+        ' max("e"."e1") AS "hi" FROM "p1" AS "e" WHERE "e"."e0" IS NOT NULL AND'
+        ' "e"."e1" IS NOT NULL GROUP BY "e"."e0") AS "lb" ON "x"."c5" = "lb"."k0"'
+        ' AND "x"."c7" <= "lb"."hi") AS "m" ON "m"."k0" = "l"."e0" AND "m"."t" <='
+        ' "l"."e1" LEFT JOIN temp.main."pietto_arrow_1" AS "r" ON "r"."c5" ='
+        ' "m"."k0" AND "r"."c7" = "m"."t") SELECT "j7" AS "id", "j13" AS "matched"'
+        ' FROM "j0" AS "r"'
+    )
+    assert fenced_ctes(emitted) == {'"p0"': False, '"p1"': True, '"j0"': True}
+    assert [c["nullable"] for c in emitted["columns"]] == [False, True]
+
+
+def test_each_asof_key_has_its_own_column_in_one_stage_and_in_stages(
+    tmp_path: Path,
+) -> None:
+    """With two keys, "m" and "lb" give each key a column of its own, "k<i>"
+    in written order: "lb" groups by both earlier keys, each joined key is
+    bounded by its own, and the ASOF and the JOIN back test each key against
+    its own column of "m", each test in its written order and sides."""
+    on = "later.id == {e}.id and {e}.big == later.big and later.at <= {e}.at"
+    first = "table first:\n    from orders\n    where orders.id > 0\n    select id, big, at\n\n"
+    for e, sql in (
+        (
+            "orders",
+            'SELECT "c0" AS "id", "c5" AS "matched" FROM temp.main."pietto_arrow_0"'
+            ' ASOF LEFT JOIN (SELECT DISTINCT "c5" AS "k0", "c9" AS "k1", "c7" AS "t"'
+            ' FROM temp.main."pietto_arrow_1" INNER JOIN (SELECT "c0" AS "k0",'
+            ' "c4" AS "k1", max("c2") AS "hi" FROM temp.main."pietto_arrow_0"'
+            ' WHERE "c0" IS NOT NULL AND "c4" IS NOT NULL AND "c2" IS NOT NULL'
+            ' GROUP BY "c0", "c4") AS "lb" ON "c5" = "lb"."k0" AND "c9" = "lb"."k1"'
+            ' AND "c7" <= "lb"."hi") AS "m" ON "m"."k0" = "c0" AND "c4" = "m"."k1"'
+            ' AND "m"."t" <= "c2" LEFT JOIN temp.main."pietto_arrow_1"'
+            ' ON "c5" = "m"."k0" AND "m"."k1" = "c9" AND "c7" = "m"."t"',
+        ),
+        (
+            "first",
+            'WITH "p0" AS (SELECT "c0" AS "f5", "c2" AS "f7", "c4" AS "f9"'
+            ' FROM temp.main."pietto_arrow_0" AS "r" WHERE ("c0" > CAST(0 AS BIGINT))),'
+            ' "p1" AS MATERIALIZED (SELECT "f5" AS "e0", "f9" AS "e1", "f7" AS "e2"'
+            ' FROM "p0" AS "r"), "j0" AS MATERIALIZED (SELECT "l"."e0" AS "j8",'
+            ' "r"."c5" AS "j11" FROM "p1" AS "l" ASOF LEFT JOIN (SELECT DISTINCT'
+            ' "x"."c5" AS "k0", "x"."c9" AS "k1", "x"."c7" AS "t"'
+            ' FROM temp.main."pietto_arrow_1" AS "x" INNER JOIN (SELECT'
+            ' "e"."e0" AS "k0", "e"."e1" AS "k1", max("e"."e2") AS "hi"'
+            ' FROM "p1" AS "e" WHERE "e"."e0" IS NOT NULL AND "e"."e1" IS NOT NULL'
+            ' AND "e"."e2" IS NOT NULL GROUP BY "e"."e0", "e"."e1") AS "lb"'
+            ' ON "x"."c5" = "lb"."k0" AND "x"."c9" = "lb"."k1"'
+            ' AND "x"."c7" <= "lb"."hi") AS "m" ON "m"."k0" = "l"."e0"'
+            ' AND "l"."e1" = "m"."k1" AND "m"."t" <= "l"."e2"'
+            ' LEFT JOIN temp.main."pietto_arrow_1" AS "r" ON "r"."c5" = "m"."k0"'
+            ' AND "m"."k1" = "r"."c9" AND "r"."c7" = "m"."t")'
+            ' SELECT "j8" AS "id", "j11" AS "matched" FROM "j0" AS "r"',
+        ),
+    ):
+        body = (first if e == "first" else "") + (
+            f"table result:\n    from {e}\n"
+            f"    asof left join later on {on.format(e=e)}\n"
+            f"    select id = {e}.id, matched = later.id\n"
+        )
+        status, emitted = _asof(tmp_path / e, body)
+        assert status == "VERIFIED", (e, emitted)
+        assert emitted["sql"] == sql, e
+        assert asof_joins(emitted) == 1
+
+
+def test_asof_keys_of_two_decimal_scales_are_refused_in_one_stage_and_in_stages(
+    tmp_path: Path,
+) -> None:
+    """As for any JOIN, asof keys agree on Decimal precision and scale: a
+    `Decimal(12, 2)` key beside a `Decimal(38, 10)` one is rule 5 at the JOIN,
+    in one stage and in stages."""
+    header = ASOF_HEADER.replace("key = unique(id, at)", "key = unique(big, at)")
+    asof = "    asof left join later on later.big == {e}.cost and later.at <= {e}.at\n"
+    for name, body in (
+        ("one", "table result:\n    from orders\n" + asof.format(e="orders")),
+        (
+            "staged",
+            "table first:\n    from orders\n    where orders.id > 0\n"
+            "    select id, cost, at\n\ntable result:\n    from first\n"
+            + asof.format(e="first"),
+        ),
+    ):
+        body += "    select id = later.id\n"
+        document = contract(
+            *(
+                source_entry(n, fields=TYPED_FIELDS)
+                for n in ("orders", "later", "other")
+            )
+        )
+        status, emitted = emit(write(tmp_path / name, body, document, header), body)
+        assert status == "BLOCKED", (name, emitted)
+        assert blockers(emitted) == [SHAPE_REFUSED], name
+        (blocker,) = emitted["blockers"]
+        line = header.count("\n") + body.count("\n", 0, body.index("asof")) + 2
+        assert blocker["location"]["line"] == line, name
 
 
 @pytest.mark.parametrize("key", ("day", "at", "cost", "big"))

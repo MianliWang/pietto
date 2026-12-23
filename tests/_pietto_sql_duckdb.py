@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -487,3 +488,56 @@ def fenced_ctes(document: dict[str, Any]) -> dict[str, bool]:
         later = {t.split(".")[-1] for t, _, r in tokens[end:] if r == "column"}
         assert keeps or len(labels) < 2 or labels <= later, (name, document["sql"])
     return {name: fenced for name, (fenced, _, _) in found.items()}
+
+
+_NAME = r'(?:"[^"]+"\.)?"[^"]+"'
+_ASOF = re.compile(
+    r" ASOF (INNER|LEFT) JOIN \(SELECT DISTINCT (.*?)"
+    r' FROM ((?:temp\.main\.)?"[^"]+")(?: AS "x")? INNER JOIN \(SELECT (.*?)'
+    rf'max\(({_NAME})\) AS "hi" FROM (.*?) WHERE ((?:{_NAME} IS NOT NULL(?: AND )?)+)'
+    r'(?: GROUP BY (.*?))?\) AS "lb" ON (.*?)\) AS "m" ON (.*?)'
+    rf' \1 JOIN \3(?: AS "r")? ON ((?:{_NAME} = {_NAME}(?: AND )?)+)'
+)
+
+
+def asof_joins(document: dict[str, Any]) -> int:
+    """The number of backward asof JOINs of a DuckDB statement, each read from
+    its SQL alone and checked against the route page's form: `"m"` is the
+    DISTINCT keys and time of the joined capture, each bounded by `"lb"` (`=`
+    its key, `<=` the latest earlier time), which reads the earlier rows again
+    (the FROM relation and the JOINs before, or in stages the earlier input,
+    as `"e"`), whose reads each skip NULL and group by the keys; the ASOF `ON`
+    tests each column of `"m"` once, its time by `>=` or `<=`; the JOIN back,
+    of the same kind and capture, tests each with `=` against the joined field
+    that `"m"` reads."""
+    sql = document["sql"]
+    found = list(_ASOF.finditer(sql))
+    assert len(found) == sql.count(" ASOF "), sql
+    for match in found:
+        _, m, _, keys, time, rows, nulls, group, bound, on, back = match.groups()
+        before = sql[: match.start()].rsplit(" FROM ", 1)[-1]
+        assert rows == before.replace(' AS "l"', ' AS "e"'), sql
+        reads = [item.rsplit(" AS ", 1) for item in m.split(", ")]
+        names = [f'"k{i}"' for i in range(len(reads) - 1)] + ['"t"']
+        assert [name for _, name in reads] == names, sql
+        earlier = [key.rsplit(" AS ", 1)[0] for key in keys.split(", ") if key]
+        tested = nulls.removesuffix(" IS NOT NULL").split(" IS NOT NULL AND ")
+        assert tested == [*earlier, time], sql
+        assert (group or "").split(", ") == (earlier or [""]), sql
+        bounds = [f'{read} = "lb".{name}' for read, name in reads[:-1]]
+        assert bound.split(" AND ") == [*bounds, f'{reads[-1][0]} <= "lb"."hi"'], sql
+        columns = {f'"m".{name}': read.split(".")[-1] for read, name in reads}
+        for test, joined in ((on, False), (back, True)):
+            unread = dict(columns)
+            for item in test.split(" AND "):
+                a, operator, b = item.split(" ")
+                column, other = (a, b) if a.startswith('"m".') else (b, a)
+                field = unread.pop(column)
+                if joined:
+                    assert operator == "=" and other.split(".")[-1] == field, sql
+                elif column == '"m"."t"':
+                    assert operator == ("<=" if column == a else ">="), sql
+                else:
+                    assert operator == "=", sql
+            assert not unread, sql
+    return len(found)

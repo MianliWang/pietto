@@ -1,6 +1,7 @@
 //! Project blocks whose values must be evaluated once before a later stage reads them.
 //! Only checked references identify fields. User labels appear at the final boundary.
 use super::*;
+use crate::_project::project_asof_joins::latest_row;
 use crate::_project::project_duckdb_sql as sql;
 use crate::_project::project_sql_emission_results::{IntKey, bound_int_key};
 use crate::_project::project_sql_emission_windows as frames;
@@ -1582,17 +1583,17 @@ impl Builder<'_> {
         let v = self.values;
         let p = &v.plan;
         let kind = _JOINS.iter().find(|(name, _)| *name == j.kind.value())?.1;
-        if j.rows.value() != kind[1]
-            || !j.equalities.is_empty()
-            || v.ast.get(j.source.source.r#use.clause).asof
-        {
+        if j.rows.value() != kind[1] || !j.equalities.is_empty() {
             return None;
         }
+        let asof = v.ast.get(j.source.source.r#use.clause).asof;
         let id = &j.r#ref;
         let left = v.inputs.get(&j.inputs.0)?;
         let right = v.inputs.get(&j.inputs.1)?;
         let table = format!("\"j{}\"", id.position);
         let mut sources = Vec::new();
+        // The column that holds each written input field, for the asof JOIN's other scopes.
+        let mut columns = HashMap::new();
         for (input, alias) in [(left, "l"), (right, "r")] {
             let key = input.producer.as_ref().or(input.predecessor.as_ref())?;
             sources.push(key);
@@ -1603,6 +1604,7 @@ impl Builder<'_> {
                 let (held, Slot { name, shape }) = self.slot(field)?;
                 // A read of the input's field is a read of the column that holds it.
                 self.reads.push((Some(field.clone()), held));
+                columns.insert(field.clone(), name.clone());
                 self.slots.insert(
                     field.clone(),
                     Slot {
@@ -1642,33 +1644,178 @@ impl Builder<'_> {
         self.stages.push(j.outputs.clone());
         self.syntax(id, " FROM ");
         self.relation(sources[0])?;
-        self.syntax(id, &format!(" AS \"l\" {} JOIN ", kind[0]));
-        self.relation(sources[1])?;
-        self.syntax(id, " AS \"r\"");
-        if let Some(on) = &j.on {
-            if kind[0] == "CROSS" {
-                return None;
-            }
-            let fields = |arg: &IdRef| v.expression(arg).port();
-            for test in v.comparisons(on)? {
-                let a = fields(&test.left)?;
-                let b = fields(&test.right)?;
-                if v.ast.get(test.expression).operator != "=="
-                    || !(left.ports.contains(a) && right.ports.contains(b)
-                        || left.ports.contains(b) && right.ports.contains(a))
-                {
+        if asof {
+            self.syntax(id, " AS \"l\"");
+            self.asof(j, kind[0], (sources[0], sources[1]), &columns)?;
+        } else {
+            self.syntax(id, &format!(" AS \"l\" {} JOIN ", kind[0]));
+            self.relation(sources[1])?;
+            self.syntax(id, " AS \"r\"");
+            if let Some(on) = &j.on {
+                if kind[0] == "CROSS" {
                     return None;
                 }
-            }
-            self.syntax(id, " ON ");
-            if self.expression(on, 0)?.tag != "Bool" {
+                let fields = |arg: &IdRef| v.expression(arg).port();
+                for test in v.comparisons(on)? {
+                    let a = fields(&test.left)?;
+                    let b = fields(&test.right)?;
+                    if v.ast.get(test.expression).operator != "=="
+                        || !(left.ports.contains(a) && right.ports.contains(b)
+                            || left.ports.contains(b) && right.ports.contains(a))
+                    {
+                        return None;
+                    }
+                }
+                self.syntax(id, " ON ");
+                if self.expression(on, 0)?.tag != "Bool" {
+                    return None;
+                }
+            } else if kind[0] != "CROSS" {
                 return None;
             }
-        } else if kind[0] != "CROSS" {
-            return None;
         }
         self.syntax(id, ")");
         self.tables.insert(id.clone(), table);
+        Some(())
+    }
+    /// A backward asof JOIN after `FROM <l> AS "l"`, as one stage writes it
+    /// (`project_duckdb_sql.rs`, `asof`): DuckDB's ASOF picks the latest (keys, time) of
+    /// `"m"`, the distinct (keys, time) of the joined rows that some earlier row can choose,
+    /// and a JOIN back returns every joined row of those, so every tied row stays. `"x"` and
+    /// `"e"` read the joined and earlier inputs again; `columns` names their held columns.
+    fn asof(
+        &mut self,
+        j: &ProjectSQLJoin,
+        kind: &str,
+        (earlier, joined): (&IdRef, &IdRef),
+        columns: &HashMap<IdRef, String>,
+    ) -> Option<()> {
+        let v = self.values;
+        let id = &j.r#ref;
+        let row = latest_row(
+            v.ast,
+            &v.plan,
+            j,
+            |a, b| matches!((self.slot(a), self.slot(b)), (Some(a), Some(b)) if a.0 == b.0),
+        )?;
+        let any = &row.any.r#ref;
+        let (time, keys) = row.sides.split_last()?;
+        // Each key's fields compare as one type; the times are two Dates or two Timestamps.
+        for (n, (e, r)) in row.sides.iter().enumerate() {
+            let (a, b) = (self.slot(e)?.1.shape, self.slot(r)?.1.shape);
+            if !a.compatible(&b)
+                || data_column(&a.tag)
+                || (n == keys.len() && !matches!(a.tag.as_str(), "Date" | "Timestamp"))
+            {
+                return None;
+            }
+        }
+        let name = |n: usize| {
+            if n == keys.len() {
+                "\"t\"".to_owned()
+            } else {
+                format!("\"k{n}\"")
+            }
+        };
+        self.syntax(id, &format!(" ASOF {kind} JOIN (SELECT DISTINCT "));
+        for (n, (_, r)) in row.sides.iter().enumerate() {
+            self.comma(any, n);
+            self.again(r, "x", &row.later[n].right, columns)?;
+            self.syntax(any, &format!(" AS {}", name(n)));
+        }
+        self.syntax(any, " FROM ");
+        self.relation(joined)?;
+        self.syntax(any, " AS \"x\" INNER JOIN (SELECT ");
+        for (n, (e, _)) in keys.iter().enumerate() {
+            self.again(e, "e", &row.later[n].left, columns)?;
+            self.syntax(any, &format!(" AS {}, ", name(n)));
+        }
+        self.syntax(any, "max(");
+        self.again(&time.0, "e", &row.later[keys.len()].left, columns)?;
+        self.syntax(any, ") AS \"hi\" FROM ");
+        self.relation(earlier)?;
+        self.syntax(any, " AS \"e\" WHERE ");
+        for (n, (e, _)) in row.sides.iter().enumerate() {
+            if n > 0 {
+                self.syntax(any, " AND ");
+            }
+            self.again(e, "e", &row.later[n].left, columns)?;
+            self.syntax(any, " IS NOT NULL");
+        }
+        if !keys.is_empty() {
+            self.syntax(any, " GROUP BY ");
+            for (n, (e, _)) in keys.iter().enumerate() {
+                self.comma(any, n);
+                self.again(e, "e", &row.later[n].left, columns)?;
+            }
+        }
+        self.syntax(any, ") AS \"lb\" ON ");
+        for (n, (_, r)) in row.sides.iter().enumerate() {
+            if n > 0 {
+                self.syntax(any, " AND ");
+            }
+            self.again(r, "x", &row.later[n].right, columns)?;
+            let bound = if n == keys.len() {
+                " <= \"lb\".\"hi\"".to_owned()
+            } else {
+                format!(" = \"lb\".{}", name(n))
+            };
+            self.syntax(any, &bound);
+        }
+        self.syntax(id, ") AS \"m\" ON ");
+        // Each test in written order: in the ASOF the earlier field against "m", in the JOIN
+        // back the joined field.
+        for back in [false, true] {
+            if back {
+                self.syntax(id, &format!(" {kind} JOIN "));
+                self.relation(joined)?;
+                self.syntax(id, " AS \"r\" ON ");
+            }
+            for (n, test) in row.tests.iter().enumerate() {
+                if n > 0 {
+                    self.syntax(id, " AND ");
+                }
+                let ((e, r), first) = (&row.sides[n], row.earlier_first[n]);
+                let (earlier_operand, joined_operand) = if first {
+                    (&test.left, &test.right)
+                } else {
+                    (&test.right, &test.left)
+                };
+                let (port, read, other) = if back {
+                    (r, joined_operand, earlier_operand)
+                } else {
+                    (e, earlier_operand, joined_operand)
+                };
+                let operator = match (back || n < keys.len(), first) {
+                    (true, _) => " = ",
+                    (false, true) => " >= ",
+                    (false, false) => " <= ",
+                };
+                let column = format!("\"m\".{}", name(n));
+                if first != back {
+                    self.read(port, read)?;
+                    self.syntax(&test.r#ref, operator);
+                    self.part(other, "identifier", "column", column);
+                } else {
+                    self.part(other, "identifier", "column", column);
+                    self.syntax(&test.r#ref, operator);
+                    self.read(port, read)?;
+                }
+            }
+        }
+        Some(())
+    }
+    /// A read of an input field in another scope of its input, as its clause reads it.
+    fn again(
+        &mut self,
+        field: &IdRef,
+        alias: &str,
+        owner: &IdRef,
+        columns: &HashMap<IdRef, String>,
+    ) -> Option<()> {
+        let name = columns.get(field)?;
+        self.reads.push((self.column.clone(), field.clone()));
+        self.part(owner, "identifier", "column", format!("\"{alias}\".{name}"));
         Some(())
     }
     fn set(&mut self, def: &ProjectSQLDefinition, last: bool) -> Option<()> {

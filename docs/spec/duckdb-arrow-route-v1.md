@@ -58,7 +58,7 @@ also admit calculations with runtime overflow checks.
 | Admission | Exact limit |
 | --- | --- |
 | Project and source | An explicit-module project (`schema_version = 2`), or from `0.2.5` for emission and execution a package-root project (`schema_version = 4`, [Compiling a package-root project](../project-package.md#compiling-a-package-root-project)), whose statement reads a nonempty typed VALUES relation or one or more physical sources, each physical source declared `source x: Shape = duckdb.arrow("key")`. The key is one non-empty string literal, used exactly: no normalization, trimming or case folding. Two sources may have one key, and one source may be read twice through a row-input alias; each is still a read of its own. |
-| JOINs | The first source read, then each further source read joined to the rows so far in the order written. An `inner join`, `left join`, `right join` or `full join` has an `on` that is one `==`, or an `and` of several, each between a direct read of a field of the joined source read and a direct read of a field of an earlier source read, both of one type (`Int`, `Text`, `Bool`, `Float`, `Date`, `Timestamp`, `Bytes` or `Decimal(p, s)`), optional or not. Decimal keys must agree on both precision and scale. A `Float` key matches `-0.0` with `0.0`, and a NULL key matches nothing (*derived*). A row-input alias (`let c = customers`, then `inner join c on ...`) is a read of its source like any other, so one source read twice, such as a self-join of `customers` through that alias, is two reads, each with fields and a registered name of its own, over one input, as two sources with one key are (D79.29). `cross join` takes no `on`. The two [backward asof JOINs](../language.md#backward-asof-join) additionally compare two `Date` or two `Timestamp` fields, including where the equality key list is empty. An `any(...)` filter before or after the JOINs, any other `on`, such as `<`, `or`, a literal or a test of one side only, and mismatched types stay refused. The language's fan-out laws still apply: a `sum` or a `count(field)` over JOIN rows needs the language's fan-out proof, such as `on` keys that match a declared unique key of the joined source, or a non-null declared unique key of the joined source that the `group by` holds whole, while `count()`, `min` and `max` need none (PIE-S2333, [Aggregates](../language.md#aggregates-and-grouping)). The number of sources has no limit of its own beyond `columns`, `nodes` and the capture limits (D79.17, D79.28, D79.29). |
+| JOINs | The first source read, then each further source read joined to the rows so far in the order written. An `inner join`, `left join`, `right join` or `full join` has an `on` that is one `==`, or an `and` of several, each between a direct read of a field of the joined source read and a direct read of a field of an earlier source read, both of one type (`Int`, `Text`, `Bool`, `Float`, `Date`, `Timestamp`, `Bytes` or `Decimal(p, s)`), optional or not. Decimal keys must agree on both precision and scale. A `Float` key matches `-0.0` with `0.0`, and a NULL key matches nothing (*derived*). A row-input alias (`let c = customers`, then `inner join c on ...`) is a read of its source like any other, so one source read twice, such as a self-join of `customers` through that alias, is two reads, each with fields and a registered name of its own, over one input, as two sources with one key are (D79.29). `cross join` takes no `on`. The two [backward asof JOINs](../language.md#backward-asof-join) additionally compare two `Date` or two `Timestamp` fields, including where the equality key list is empty, and in a JOIN stage of [multiple stages](#multiple-stages) too, there with keys of a type other than `Bytes`. An `any(...)` filter before or after the JOINs, any other `on`, such as `<`, `or`, a literal or a test of one side only, and mismatched types stay refused. The language's fan-out laws still apply: a `sum` or a `count(field)` over JOIN rows needs the language's fan-out proof, such as `on` keys that match a declared unique key of the joined source, or a non-null declared unique key of the joined source that the `group by` holds whole, while `count()`, `min` and `max` need none (PIE-S2333, [Aggregates](../language.md#aggregates-and-grouping)). The number of sources has no limit of its own beyond `columns`, `nodes` and the capture limits (D79.17, D79.28, D79.29). |
 | Relational shape | The source reads and their JOINs, then at most one `where`, at most one `group by`, the final projection with optional `distinct`, at most one `having`, at most one `order by` and at most one `limit`. The `where` and the `having` are predicates, as the next row states. For windows, `qualify`, a relation `let`, a derived source or a set operation, see [Multiple stages](#multiple-stages). A table function or a JOIN outside the admitted conditions remains unsupported. |
 | Predicates | A `where` reads fields of the read sources and a `having` reads the query's selected outputs. Each is built from comparisons `a <op> b`, where `<op>` is `==`, `!=`, `<`, `<=`, `>` or `>=`, one side is a direct read (of a source field in `where`, of a selected output in `having`), the other is a direct read, a literal or a parameter read, and both have one type, `Int`, `Text`, `Bool` or `Float`, or in a `where` also `Date`, `Timestamp` or one `Decimal(p, s)` (the next row gives the literals they take); in a `where` also from `x is None` and `x is not None` of such a read; and from `and` and `or` of these, and in a `where` also `not`. The language refuses a NULL test, `not` and a unary `-` or `+` in a `having` on every target (PIE-S2327), the checker's `having` restrictions still apply. A `where` also takes a Boolean field, a supported Boolean scalar, an inclusive chain `lo <= x <= hi` and `x in (...)` or `x not in (...)`. Here `x` is a direct read. Each non-NULL bound or option follows the same matching rule as a comparison. Decimal operands must fit a common exact width of at most 38 digits. A mixed `Int` and `Float` comparison, unequal Decimal field shapes, and a `having` comparison of a `Date`, `Timestamp` or `Decimal` output stay refused. |
 | Literals | `Int`, `Float`, `Text` and `Bool` literals. An explicit-module project has no constants (PIE-S2392, [Top-level constants](../language.md#top-level-constants)), and the language reads a sign before a number as a unary operator, so in a `where`, and as an operand of selected arithmetic (such as `price * -2.0`), a unary `-` whose operand is an `Int` or `Float` literal is admitted as one signed literal, that literal's negation, such as `-5`, or `-0.0`, a negative zero (*derived*). A sign applied to a direct read is also admitted in a projection under the [arithmetic rules](#arithmetic). Other forms such as `+5` or `- -5` stay refused; in a `having` the language refuses every unary operator (PIE-S2327), and a parameter carries a negative bound there. A `Text` literal that holds NUL is refused (rule 8b). A `Date` or `Timestamp` read compares with a `Text` literal that spells one value of its type as a [top-level constant](../language.md#top-level-constants) does: `"YYYY-MM-DD"` from 1000-01-01 to 9999-12-31, or `"YYYY-MM-DD HH:MM:SS"` with up to six fractional digits from 1000-01-01 00:00:00 to 9999-12-31 23:59:59.499999; any other text, such as `"2024-02-30"`, a date for a `Timestamp` or a `T` separator, is refused (rule 8) (*derived*). A `Decimal(p, s)` read compares with an `Int` or `Float` literal, signed or not, read as the exact decimal number that it writes, an `Int` literal's value or a `Float` literal's source text (D76.02 E8), whose own precision `q` and scale `t`, its digits and its fractional digits, fit with `p` and `s` in 38 digits, `max(p − s, q − t) + max(s, t) <= 38`; another such literal is refused (rule 8), and so is a `Float` literal of an inlined `def` body, whose copy has the call's location rather than its source text (*derived*). |
@@ -165,7 +165,14 @@ their order, or its first column when no later stage reads one. A stage
 with `select distinct` or with an `order by` of a value that its `select`
 computes, a set operation other than `union all` and a VALUES source keep
 all their columns. A repeated reference gets its own binding. The same
-source, width, node and SQL size limits still apply.
+source, width, node and SQL size limits still apply. A backward asof JOIN
+can join the rows of an earlier table or query, such as the first delivery
+of each event (a `qualify` of `row_number`) to its exchange rate, in one
+statement; over a relation `let NAME:` block it stays refused, as in every
+project (PIE-S2336, [Backward asof JOIN](../language.md#backward-asof-join)).
+Its JOIN stage reads its earlier input twice, so an earlier stage
+that it joins is a shared computation, written `AS MATERIALIZED` with the
+JOIN stage.
 
 - Every block of a staged statement, a JOIN stage, a read of another query,
   a relation or scalar `let`, a window or a `qualify`, takes the expressions
@@ -512,7 +519,8 @@ verifier, and consumes `ProjectSQLPlan`).
 - One `SELECT` or `SELECT DISTINCT` statement with optional `INNER`,
   `LEFT`, `RIGHT`, `FULL` and `CROSS` JOINs, `WHERE`, `GROUP BY`, `HAVING`,
   `ORDER BY` and `LIMIT`. The renderer uses a fixed set of builtins and
-  SQL operators. A backward asof JOIN uses a correlated subquery.
+  SQL operators. A backward asof JOIN uses DuckDB's `ASOF` JOIN and two
+  subqueries, as the JOINs item below states.
   [Multiple stages](#multiple-stages) can introduce subqueries and
   CTEs, including a typed VALUES source; a shared one is written
   `AS MATERIALIZED`.
@@ -533,12 +541,22 @@ verifier, and consumes `ProjectSQLPlan`).
   ` INNER JOIN temp.main."pietto_arrow_<i>" ON <a> = <b>` or the same with
   `LEFT JOIN`, `RIGHT JOIN` or `FULL JOIN`. Each side keeps its written
   position. ` AND ` joins the equalities. `CROSS JOIN` omits `ON`.
-  For a backward asof JOIN, `INNER JOIN` or `LEFT JOIN` also compares the
-  times in written order with `>=` or `<=`. Its `AND NOT EXISTS` reads
-  the same capture again as `"later"`, excluding a candidate if another
-  matching row has a later time still at or before the earlier input's
-  time. This preserves all tied rows on unchecked input. A following
-  `where` applies only to those latest rows and any outer NULLs.
+  A backward asof JOIN is ` ASOF INNER JOIN (...) AS "m" ON ...` or
+  ` ASOF LEFT JOIN`, then ` INNER JOIN` or ` LEFT JOIN` of the same
+  capture again. `"m"` holds the distinct keys and time of the joined rows
+  that some earlier row can choose: a row whose time is at most `"lb"."hi"`,
+  the latest time of the earlier rows with its keys. `"lb"` reads the
+  earlier rows again, the `FROM` relation and the JOINs before this one
+  written once more, and skips those with a NULL key or time. The ASOF `ON`
+  compares each earlier field with its column of `"m"` and the times with
+  `>=` or `<=`, and the JOIN back compares each joined field with its column
+  of `"m"` with `=`, each test in written order, each side in its written
+  position. DuckDB's ASOF picks one row of `"m"`, which stands for every
+  joined row of those keys and time, so all tied rows stay on unchecked
+  input, and a NULL key or time matches nothing, as `"m"` holds none. A
+  following `where` applies only to those latest rows and any outer NULLs.
+  A JOIN stage writes the same form over its inputs `"l"` and `"r"`, which
+  `"lb"` and `"m"` read again as `"e"` and `"x"`.
 - Each result field is written `"c<k>" AS "<label>"`, or its aggregate or
   computation followed by `AS "<label>"`, the label quoted, in result order.
 - Scalar SQL uses `length` for `len`, `trim(x, ' ')` for `trim`,
