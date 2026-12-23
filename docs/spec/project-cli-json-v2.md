@@ -932,7 +932,8 @@ column the additive `ranges` roles are `syntax` roles. PostgreSQL writes
 each read of the column. MySQL writes `char_range_open` (`CAST(`) and
 `char_range_close` (` AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_0900_bin`)
 around each `Text` column in a `<`, `<=`, `>`, `>=` or BETWEEN whose other side is
-not a literal without spaces and control characters, and `aggregate_argument_coalesce_open` (`COALESCE(`) and
+not a literal whose characters all sort after the space (U+0020), and
+`aggregate_argument_coalesce_open` (`COALESCE(`) and
 `aggregate_argument_coalesce_close` (`)`) around the argument of a filtered
 `min` or `max` without GROUP BY.
 

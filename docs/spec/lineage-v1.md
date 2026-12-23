@@ -316,14 +316,15 @@ the document depends on it.
 `export-dbt` and `export-cube` emit a statement only when its plan and its
 lineage agree. After a statement passes every other check, the compiler
 follows the plan's own record of where each output's value comes from down to
-the source fields and compares them with the leaves in the output's `values`.
-Any difference, a missing field as well as an extra one, is BLOCKED with
-`PIE-B1008` `internal_lineage_mismatch` at the statement: a defect in Pietto,
-in the plan or in the lineage; please report it. Rows are not compared, and a
-single file, which has no plan, is not checked. The comparison builds no
-lineage document: it finds the source fields of each column once, for all its
-readers and all statements of a batch, so that its work grows with the length
-of the project's text and of the plan.
+the source fields and compares them with the source fields that the lineage
+finds for that output. Any difference, a missing field as well as an extra one,
+is BLOCKED with `PIE-B1008` `internal_lineage_mismatch` at the statement: a
+defect in Pietto, in the plan or in the lineage; please report it. Rows are not
+compared, and a single file, which has no plan, is not checked. The comparison
+builds no lineage document and does not check the `values` of one: it finds the
+source fields of each column once, for all its readers and all statements of a
+batch, so that its work grows with the length of the project's text and of the
+plan.
 
 ## Example
 

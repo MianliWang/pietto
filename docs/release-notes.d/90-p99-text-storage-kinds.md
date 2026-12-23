@@ -38,9 +38,9 @@ both targets:
   where no row matches (both measured on MySQL 8.4.12). Where a source of the
   statement has a `CHAR` field, Pietto therefore writes `<`, `<=`, `>` and `>=`
   over a cast of each `Text` column, a `VARCHAR` one included, unless the other
-  side is a literal without spaces and control characters, and the argument of a
-  filtered `min` or `max` without `group by` inside a `COALESCE`. These use no
-  index range; a shape without the `CHAR` column keeps it.
+  side is a literal whose characters all sort after the space (U+0020), and the
+  argument of a filtered `min` or `max` without `group by` inside a `COALESCE`.
+  These use no index range; a shape without the `CHAR` column keeps it.
 
 The six new `ranges` roles are the `syntax` roles `char_text_open` and
 `char_text_close`, `char_range_open` and `char_range_close`, and

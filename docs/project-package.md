@@ -1448,7 +1448,7 @@ shapes wrongly out of such an index:
 
 - `<`, `<=`, `>` and `>=` are written over
   `CAST(column AS CHAR CHARACTER SET utf8mb4)`, unless the other side is a
-  literal in the SQL that holds no space and no control character.
+  literal in the SQL whose characters all sort after the space (U+0020).
 - A filtered `min` or `max` without `group by` is written over
   `COALESCE(argument)`.
 

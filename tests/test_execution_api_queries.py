@@ -18,6 +18,7 @@ from typing import Any
 import pytest
 
 import _pietto_execution_api as api
+import _pietto_sql_emission as emission_cases
 import pietto.execution as execution
 
 PASSWORD = "pw-8c41d2-never-shown"
@@ -25,13 +26,13 @@ PREMISE = execution.PostgresDeploymentPremise(schemas=("fixture", "pg_catalog"))
 CHANGED = "0" * 64  # the identity a patched code change reports
 
 
-def compiled(project, policy="bind-safe", kind="table"):
+def compiled(project, policy="bind-safe", kind="table", dialect="postgres"):
     return execution.compile_query(
         project,
         module="main.pietto",
         kind=kind,
         name="active_items",
-        dialect="postgres",
+        dialect=dialect,
         emission_contract="contract.json",
         literal_policy=policy,
     )
@@ -458,24 +459,37 @@ def test_a_load_takes_only_what_an_export_writes(tmp_path):
     assert facts(own(lambda document: None)) == facts(load(exported))
 
 
-def test_an_export_over_the_document_limit_is_not_called_a_defect(tmp_path):
+@pytest.mark.parametrize("dialect,most", (("postgres", 999999), ("mysql", 99999)))
+def test_an_export_over_the_document_limit_is_not_called_a_defect(
+    tmp_path, dialect, most
+):
     """The emission document holds source positions, so its size follows the
-    layout: a query can fit artifact_bytes as written and not as a bundle writes it."""
-    numbers = ",\n        ".join(str(100000 + n) for n in range(40))
-    project = variant(tmp_path, f"id in (\n        {numbers}\n    )")
+    layout: a query can fit artifact_bytes as written and not as a bundle writes it.
+    The older MySQL form of the Float sum is refused, but the limit is what the
+    author must hear of."""
+    if dialect == "postgres":
+        numbers = ",\n        ".join(str(100000 + n) for n in range(40))
+        project = variant(tmp_path, f"id in (\n        {numbers}\n    )")
+    else:
+        case = emission_cases.fixture("mysql", "V_row_blocked", "float_arithmetic")
+        source = case["source"].replace("table result:", "table active_items:")
+        folded = "(\n        ratio\n        + ratio\n    )"
+        project = tmp_path / "mysql"
+        emission_cases.write_case(project, source.replace("ratio + ratio", folded))
+        (project / "contract.json").write_text(case["contract"], encoding="utf-8")
     path = project / "contract.json"
     contract = json.loads(path.read_text(encoding="utf-8"))
     environment = contract["environment"]
 
-    def limited(size):
-        limit = {"artifact_bytes": size}
+    def limited(size, key="artifact_bytes"):
+        limit = {key: size}
         premise = {"key": "resource_limits", "scope": "statement", "value": limit}
         contract["environment"] = [*environment, premise]
         path.write_text(json.dumps(contract), encoding="utf-8")
-        return compiled(project, policy="preserve")
+        return compiled(project, policy="preserve", dialect=dialect)
 
-    emission = limited(999999).emission
-    assert emission is not None and 100000 <= len(emission) <= 999999
+    emission = limited(most).emission
+    assert emission is not None and most // 10 < len(emission) <= most
     # The document names the limit, so another of as many digits leaves its size.
     assert refused(execution.export_bundle, limited(len(emission))) == (
         "PIE-R1004",
@@ -483,7 +497,9 @@ def test_an_export_over_the_document_limit_is_not_called_a_defect(tmp_path):
     )
     with pytest.raises(execution.CompileRejected, match="PIE-B1007"):
         limited(len(emission) - 1)
-    fits = limited(999999)
+    with pytest.raises(execution.CompileRejected, match="PIE-B1007"):
+        limited(20, "sql_bytes")
+    fits = limited(most)
     assert facts(load(execution.export_bundle(fits))) == facts(fits)
 
 

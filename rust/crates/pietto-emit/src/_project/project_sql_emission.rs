@@ -263,9 +263,9 @@ pub fn realize_project_sql(
         request,
         || _realize_prepared_sql(ast, request),
         |outcome| {
-            // No other derivation makes the statement small enough for its server.
+            // Main's derivation lifts no such limit, and its refusal would hide the limit.
             let limited = matches!(&outcome.blockers[..], [blocker]
-                if SERVER_LIMITS.contains(&blocker.detail.as_str()));
+                if STATEMENT_LIMITS.contains(&blocker.detail.as_str()));
             outcome.status == "BLOCKED" && !limited
         },
     );
@@ -394,8 +394,10 @@ fn render_failure(
     }
 }
 
-/// The details of [`server_limit_blocker`].
-const SERVER_LIMITS: &[&str] = &[
+/// The limits that refuse a finished statement: the byte limits, then [`server_limit_blocker`]'s.
+const STATEMENT_LIMITS: &[&str] = &[
+    "sql_byte_limit_exceeded",
+    "artifact_byte_limit_exceeded",
     "merged_expression_limit_exceeded",
     "select_nesting_limit_exceeded",
     "relation_copy_limit_exceeded",

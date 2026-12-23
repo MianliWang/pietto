@@ -167,7 +167,7 @@ pub fn load_template(
     supported: &[CompiledValue],
 ) -> Result<Result<Arc<ExecutionTemplate>, Raised>, Raised> {
     entry(|| {
-        let outcome = accept_bundle(&bundle, supported)?;
+        let outcome = accept_bundle(&bundle, supported, false)?;
         (bundle_template(bundle, &outcome, supported).transpose())
             .ok_or_else(|| compiled_error("bundle_inputs_failed"))
     })
@@ -181,8 +181,12 @@ pub fn load_template(
 /// As `CompiledError`: `accepted_compatibility_mismatch`, `bundle_size_out_of_range`, `bundle_pin_mismatch`,
 /// `bundle_format_mismatch`, `bundle_compatibility_mismatch` or `bundle_producer_mismatch`, in that
 /// order; then `bundle_format_mismatch` when the inputs compile but are not what an export of the
-/// query writes.
-fn accept_bundle(bundle: &QueryBundle, supported: &[CompiledValue]) -> Result<Outcome, Raised> {
+/// query writes. An export's own bundle is `canonical`: it has just written those module texts.
+fn accept_bundle(
+    bundle: &QueryBundle,
+    supported: &[CompiledValue],
+    canonical: bool,
+) -> Result<Outcome, Raised> {
     if code_identity(supported) != Some(&bundle.compatibility) {
         return Err(compiled_error("accepted_compatibility_mismatch"));
     }
@@ -203,7 +207,8 @@ fn accept_bundle(bundle: &QueryBundle, supported: &[CompiledValue]) -> Result<Ou
     }
     let (outcome, _, read) = emit_inputs_as_main(&inputs);
     // One query has one bundle: the canonical texts of the imported modules and the trimmed contract.
-    let canonical = || (inputs.modules.iter()).all(|(_, source)| is_canonical_source(source));
+    let canonical =
+        || canonical || (inputs.modules.iter()).all(|(_, source)| is_canonical_source(source));
     if read.is_some_and(|read| read != inputs || !canonical()) {
         return Err(compiled_error("bundle_format_mismatch"));
     }
@@ -274,7 +279,7 @@ pub fn bundled_template(
             .ok_or_else(|| Raised::new("BindingError", "COMPILED_COMPATIBILITY"))?;
         let bundle =
             Arc::new(QueryBundle::new(&inputs, code).map_err(|error| compiled_error(&error.0))?);
-        let outcome = accept_bundle(&bundle, supported).map_err(|_| another())?;
+        let outcome = accept_bundle(&bundle, supported, true).map_err(|_| another())?;
         if over_a_limit(&outcome) {
             return Err(unrepresentable());
         }

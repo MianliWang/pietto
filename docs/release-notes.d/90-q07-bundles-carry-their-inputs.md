@@ -19,10 +19,10 @@ What this changes for you:
   query's module imports, also those the query does not read. Give it only to
   those who may read these modules.
 - **Bundles are smaller.** Those of the documentation's example are about 2 KB.
-- **A load takes about as long as a compile**, and an export up to three times as
-  long, because it loads its own bytes and compares the SQL, the slots with their
-  values and the parameters with the query's own. Keep a loaded query to run it
-  more than once.
+- **A load takes about as long as a compile**, and an export up to about twice
+  as long, because it writes each module in canonical form, loads its own bytes
+  and compares the SQL, the slots with their values and the parameters with the
+  query's own. Keep a loaded query to run it more than once.
 - **Fewer changes give a new bundle.** Comments, formatting and modules outside
   the imports of the query's module no longer change its bytes, pin or producer.
 - **Export again.** Bundles and saved jobs of an earlier release are not read.
@@ -57,3 +57,9 @@ its limit (16 MiB, or the contract's `artifact_bytes`) in canonical form only.
 `PIE-R1004` `internal_bundle_mismatch` says that the bytes do not give the same query
 again: this is a defect in Pietto, please report it. `PUBLIC_BUNDLE_UNSUPPORTED`
 is gone, because no bundle can hold a guard program or a refinement.
+
+A query whose SQL or emission document is over its byte limit is refused with
+`PIE-B1007` when it is compiled, too. For some MySQL queries, such as a sum of
+`Float` fields, and for a JOIN on `same_value` on PostgreSQL as well, the
+refusal named a form that Pietto does not emit, such as `PIE-B1003`
+`join_on_expression_not_admitted`.

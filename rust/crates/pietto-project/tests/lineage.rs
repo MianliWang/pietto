@@ -1,9 +1,9 @@
 //! Column lineage (`pietto.lineage.v1`) over the corpora: every accepted single file of the
 //! corpus AST dumps and every repository project that checks gets a document, never
 //! `internal_lineage_incomplete` (the completeness law: each authored read placed once), and in
-//! a single file every field read the IR resolves names the same source or relation field, and
-//! the field sets that emission compares are the leaves of the document's values. Then the
-//! programs whose lineage was wrong, refused or unbounded, in either mode.
+//! a single file every field read the IR resolves names the same source or relation field. In
+//! either mode the field sets, which emission compares its plans with, are the leaves of the
+//! document's values. Then the programs whose lineage was wrong, refused or unbounded.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -14,11 +14,14 @@ use pietto_ast::codec::decode_document;
 use pietto_diag::errors::{Severity, StrOrPath};
 use pietto_ir::ir::model::{DefinitionIR, ExpressionIR};
 use pietto_metadata::_metadata::lineage::{
-    FieldSet, FieldSets, FileFacts, HopKind, Leaf, LineageBuilder, Place, Relation, Role, Row,
-    Target, Transform, file_relations,
+    Field, FieldSet, FieldSets, FileFacts, HopKind, Leaf, LineageBuilder, Place, Relation, Role,
+    Row, Target, Transform, file_relations,
 };
 use pietto_metadata::_metadata::lineage_document::{Body, Reader, lineage_json, lineage_text};
-use pietto_project::_project_explain::lineage::{ProjectLineage, build_project_lineage};
+use pietto_project::_project_explain::lineage::{
+    AuthoredLineage, ProjectLineage, build_project_lineage,
+};
+use pietto_project::_project_explain::relation_columns::checked_project;
 use pietto_project_core::_project::file_relations::lower_file_relations;
 use pietto_syntax::parser_api::parse_source;
 use pyvalue::PyStr;
@@ -64,14 +67,42 @@ fn field_refs(expression: &ExpressionIR, out: &mut Vec<FieldRead>) {
     }
 }
 
-/// The outputs of `built` whose values name other fields than a builder of field sets does.
-fn field_set_failures(facts: &FileFacts<'_>, built: &[Arc<Relation>]) -> Vec<String> {
+/// The outputs of a single file's `built` whose values name other fields than its field sets.
+fn file_field_set_failures(facts: &FileFacts<'_>, built: &[Arc<Relation>]) -> Vec<String> {
     let mut builder = LineageBuilder::field_sets(facts.ast, facts, FieldSets::default());
     let sets: Vec<Arc<Relation>> = file_relations(facts.ast, facts.script)
         .into_iter()
         .filter_map(|node| builder.relation(node, &Place::default()).ok())
         .collect();
     let numbers = builder.into_field_sets();
+    field_set_failures(&sets, &|field| numbers.number(field), built)
+}
+
+/// The outputs of a project's `built` whose values name other fields than the sets that emission
+/// compares its plans with, which it builds without the document.
+fn project_field_set_failures(root: &Path, built: &[Arc<Relation>]) -> Vec<String> {
+    let Ok((_, completed, parsed, _, _)) = checked_project(root) else {
+        return vec!["the project does not check".to_owned()];
+    };
+    let Ok(lineage) = AuthoredLineage::new(&parsed, &completed) else {
+        return vec!["no authored lineage".to_owned()];
+    };
+    let sets: Vec<Arc<Relation>> = (built.iter())
+        .filter_map(|relation| {
+            let module = relation.place.module.as_ref()?;
+            lineage.relation(module, &relation.name).ok()
+        })
+        .collect();
+    field_set_failures(&sets, &|field| lineage.number(field), built)
+}
+
+/// The outputs of `built` whose values name other fields than the field sets `sets` of the same
+/// relations, whose fields `number` numbers.
+fn field_set_failures(
+    sets: &[Arc<Relation>],
+    number: &dyn Fn(&Field) -> Option<usize>,
+    built: &[Arc<Relation>],
+) -> Vec<String> {
     let mut failures = Vec::new();
     if sets.len() != built.len() {
         failures.push("a relation without field sets".to_owned());
@@ -91,8 +122,12 @@ fn field_set_failures(facts: &FileFacts<'_>, built: &[Arc<Relation>]) -> Vec<Str
             .map(|output| {
                 let mut fields = FieldSet::default();
                 for leaf in output.values.iter().filter_map(|value| value.leaf.as_ref()) {
-                    let field = (None, leaf.source.clone(), leaf.field.clone());
-                    fields.insert(numbers.number(&field).expect("a field that is read"));
+                    let field = (
+                        leaf.place.module.clone(),
+                        leaf.source.clone(),
+                        leaf.field.clone(),
+                    );
+                    fields.insert(number(&field).expect("a field that is read"));
                 }
                 (&output.name, fields)
             })
@@ -142,7 +177,7 @@ fn every_accepted_corpus_file_has_complete_lineage() {
             }
         }
         relations += built.len();
-        let differing = field_set_failures(&facts, &built);
+        let differing = file_field_set_failures(&facts, &built);
         failures.extend(differing.iter().map(|item| format!("{name}: {item}")));
         // The IR's resolution of each field read, where the IR builds.
         let semantic = pietto_semantic::semantic::analyzer::analyze(&mut ast, analysed, None);
@@ -275,6 +310,12 @@ fn every_repository_project_that_checks_has_complete_lineage() {
             &result.document.body
         {
             relations += found.len();
+            let differing = project_field_set_failures(root, found);
+            failures.extend(
+                differing
+                    .iter()
+                    .map(|item| format!("{}: {item}", root.display())),
+            );
         }
     }
     println!(
@@ -338,7 +379,14 @@ fn project_lineage(name: &str, files: &[(&str, &str)], uses: Option<&str>) -> Pr
     for (file, text) in files {
         std::fs::write(root.join(file), text).expect("a module");
     }
-    build_project_lineage(&root, None, uses, None)
+    let lineage = build_project_lineage(&root, None, uses, None);
+    if let Body::Relations(built) = &lineage.document.body
+        && lineage.exit_code == 0
+    {
+        let differing = project_field_set_failures(&root, built);
+        assert!(differing.is_empty(), "{name}: {}", differing.join("\n"));
+    }
+    lineage
 }
 
 fn project_relations(name: &str, text: &str) -> Vec<Arc<Relation>> {
@@ -877,6 +925,26 @@ fn an_except_column_reads_the_first_operand_alone() {
             "set_branch orders.customer_id"
         ]
     );
+}
+
+/// Emission builds the source fields of each column without the document: `project_relations`
+/// compares the two, here for each operand of a set and for what a let captures and collects.
+#[test]
+fn each_operand_and_each_collected_column_is_in_the_document() {
+    let text = format!(
+        "{ORDERS}\nquery a1:\n    from orders\n    select:\n        k = id\n\nquery a2:\n    from customers\n    select:\n        k = id\n\nquery a3:\n    from orders\n    select:\n        k = customer_id\n\nquery three:\n    union all:\n        from a1\n        from a2\n        from a3\n\nquery gathered:\n    let recent:\n        capture customers\n        from orders\n        where customer_id == customers.id\n        select:\n            id\n            amount\n        order by id\n    from customers\n    select:\n        id\n        items = collect recent\n"
+    );
+    let relations = project_relations("operands", &text);
+    let leaves = |name: &str, output: &str| -> Vec<String> {
+        (values(relation(&relations, name), output).into_iter())
+            .filter_map(|(_, _, leaf, _)| leaf)
+            .collect()
+    };
+    assert_eq!(
+        leaves("three", "k"),
+        ["orders.id", "customers.id", "orders.customer_id"]
+    );
+    assert_eq!(leaves("gathered", "items"), ["orders.id", "orders.amount"]);
 }
 
 /// An operation on a collected list reads the list, whichever of its fields it names.

@@ -10,6 +10,7 @@
 //! normalize and format), so it is not modelled.
 
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 use crate::{PyError, PyErrorKind, PyStr, int::decimal_value, unicode};
 
@@ -151,7 +152,8 @@ const EMIN: i64 = -999_999;
 
 /// A finite `Decimal`: `(-1)**sign * coefficient * 10**exponent`, with the
 /// coefficient's digits kept as written (trailing zeros included), as
-/// `Decimal.as_tuple()` holds them.
+/// `Decimal.as_tuple()` holds them. A copy shares the digits: a number literal is copied with every
+/// call it is inlined into, and may have thousands of them.
 ///
 /// ```
 /// use pyvalue::decimal::PyDecimal;
@@ -164,7 +166,7 @@ const EMIN: i64 = -999_999;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PyDecimal {
     negative: bool,
-    digits: String,
+    digits: Arc<str>,
     exponent: i64,
 }
 
@@ -178,7 +180,7 @@ impl PyDecimal {
         }
         let trimmed = digits.trim_start_matches('0');
         let digits = if trimmed.is_empty() { "0" } else { trimmed };
-        Some(Self { negative, digits: digits.to_owned(), exponent })
+        Some(Self { negative, digits: digits.into(), exponent })
     }
 
     /// `Decimal(text)` for the ASCII numeric-literal subset
@@ -217,7 +219,7 @@ impl PyDecimal {
     }
 
     fn is_zero(&self) -> bool {
-        self.digits == "0"
+        &*self.digits == "0"
     }
 
     /// `format(d, "f")`: every digit, no exponent; `-0` keeps its sign.
@@ -260,7 +262,7 @@ impl PyDecimal {
     /// # Errors
     /// `KitUnsupported` when the result would leave the default exponent range.
     pub fn normalize(&self, prec: usize) -> Result<Self, PyError> {
-        let mut digits = self.digits.clone();
+        let mut digits = self.digits.to_string();
         let mut exponent = self.exponent;
         if digits.len() > prec {
             let drop = digits.len() - prec;
@@ -285,12 +287,12 @@ impl PyDecimal {
             return Err(PyError::new(PyErrorKind::KitUnsupported, "Decimal outside the default exponent range"));
         }
         if digits.bytes().all(|b| b == b'0') {
-            return Ok(Self { negative: self.negative, digits: "0".to_owned(), exponent: 0 });
+            return Ok(Self { negative: self.negative, digits: "0".into(), exponent: 0 });
         }
         let trimmed = digits.trim_end_matches('0');
         let shift = ((digits.len() - trimmed.len()) as i64).min(EMAX - exponent);
         let keep = digits.len() - shift as usize;
-        Ok(Self { negative: self.negative, digits: digits[..keep].to_owned(), exponent: exponent + shift })
+        Ok(Self { negative: self.negative, digits: digits[..keep].into(), exponent: exponent + shift })
     }
 
     /// Numeric comparison (`<`, `==`, `>` between finite Decimals): `1.0 == 1`, `-0 == 0`.
@@ -350,7 +352,7 @@ impl PyDecimal {
             return Err(invalid());
         }
         if self.is_zero() {
-            return Ok(Self { negative: self.negative, digits: "0".to_owned(), exponent });
+            return Ok(Self { negative: self.negative, digits: "0".into(), exponent });
         }
         let shift = i128::from(self.exponent) - i128::from(exponent);
         let digits = if shift >= 0 {
@@ -379,7 +381,7 @@ impl PyDecimal {
         if digits.len() > prec || adjusted > EMAX || adjusted < etiny {
             return Err(invalid());
         }
-        Ok(Self { negative: self.negative, digits, exponent })
+        Ok(Self { negative: self.negative, digits: digits.into(), exponent })
     }
 
     /// `float(d)`: correctly rounded, as CPython converts through `str(d)`.
@@ -403,4 +405,15 @@ fn increment(digits: &str) -> String {
     let mut out = String::from("1");
     out.push_str(&String::from_utf8(b).unwrap_or_default());
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PyDecimal;
+
+    #[test]
+    fn a_copy_shares_the_digits() {
+        let number = PyDecimal::from_literal(&format!("0.5{}", "0".repeat(4088))).expect("a number");
+        assert!(std::ptr::eq(&*number.digits, &*number.clone().digits));
+    }
 }
