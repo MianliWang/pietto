@@ -1,6 +1,7 @@
 //! Mirror of `pietto.sql` (`src/pietto/sql/__init__.py`, 11 lines; Pietto 191f0eed).
 
 pub mod expressions;
+pub mod failures;
 pub mod joins;
 pub mod model;
 pub mod mysql;

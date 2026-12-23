@@ -29,6 +29,9 @@ use crate::sql::expressions::{
     _approved_round_scale, _builtin_type_name, _has_builtin_type, _same_value_type,
     null_number_operand_sql, one_character_text_literal, render_group_test,
 };
+use crate::sql::failures::{
+    MYSQL_DATE_RAISE, MYSQL_FLOAT_DIVISION_BY_ZERO, MYSQL_FLOAT_UNDERFLOW, mysql_raise,
+};
 use crate::sql::mysql_render::{mysql_error, quote, quote_qualified_identifier, render_literal};
 use crate::sql::postgres::OUTPUT_LIMIT_BYTES;
 use crate::sql::relations::source_order;
@@ -424,12 +427,10 @@ fn is_float_quotient(expression: &ExpressionIR) -> bool {
 /// 0 for a DOUBLE quotient of a non-zero value that rounds to zero. `* 1e0` tests the quotient in
 /// DOUBLE: a column's type may be DECIMAL, whose quotient keeps the digits that MySQL computes.
 fn guarded_quotient(left: &str, right: &str, quotient: &str) -> String {
-    let raise =
-        |addend: u8| format!("CAST(9223372036854775807 AS SIGNED) + CAST({addend} AS SIGNED)");
     format!(
         "CASE WHEN {left} IS NOT NULL AND {right} = 0 THEN {} WHEN ({left} * 1e0 / {right}) = 0 AND {left} <> 0 THEN {} ELSE {quotient} END",
-        raise(4),
-        raise(1)
+        mysql_raise(MYSQL_FLOAT_DIVISION_BY_ZERO),
+        mysql_raise(MYSQL_FLOAT_UNDERFLOW)
     )
 }
 
@@ -1426,8 +1427,22 @@ pub fn _render_call(expression: &Arc<CallIR>) -> SqlResultOf<String> {
                 "MySQL function add_months has an invalid typed shape",
             ));
         }
-        // MySQL clamps the day to the end of a shorter month.
-        ("add_months", [date, months]) => format!("DATE_ADD({date}, INTERVAL {months} MONTH)"),
+        // MySQL clamps the day to the end of a shorter month. Its own result after 9999-12-31 is
+        // NULL, and one before 1000-01-01 is a date. The guard reads the date once, as MySQL merges
+        // the tables that a query reads: the date is the last one that the months can take, plus
+        // the days from it, a sum that fails for more than 0 days, then the same from the day
+        // before the first.
+        ("add_months", [date, months]) => {
+            let last = format!(
+                "DATE_SUB(DATE '9999-12-31', INTERVAL LEAST(GREATEST({months}, 0), 108000) MONTH)"
+            );
+            let before = format!(
+                "DATE_SUB(DATE '0999-12-31', INTERVAL GREATEST(LEAST({months}, 0), -108000) MONTH)"
+            );
+            format!(
+                "DATE_ADD(DATE_SUB({before}, INTERVAL {MYSQL_DATE_RAISE}({before}, DATE_ADD({last}, INTERVAL {MYSQL_DATE_RAISE}({date}, {last}) + 6) - 9223372036854775807 DAY)) + 7) - 9223372036854775807 - 1 DAY), INTERVAL {months} MONTH)"
+            )
+        }
         // MySQL types YEAR(x) as its unsigned YEAR (1901-2155), which a table
         // cannot store for other years; project SQL casts it the same way.
         ("year", [value]) => format!("CAST(YEAR({value}) AS SIGNED)"),

@@ -143,9 +143,10 @@ def test_the_duckdb_public_port_judges_public_facts_with_the_frozen_matchers(
 
 def test_the_rows_public_port_judges_public_facts_with_the_s05_s06_oracles(tmp_path):
     """The public-entry port of S05/S06's row cells: honest facts built from
-    the independent oracles of three compiled cases (a join, S06's ordered
-    windows, a seven-type cell whose public SQL is S05's) pass, and one damaged
-    value, a swapped declared order and a widened column each fail."""
+    the independent oracles of four compiled cases (a join, S06's ordered
+    windows, a seven-type cell whose public SQL is S05's, a LIMIT below a shifted
+    date) pass, and one damaged value, a swapped declared order, a widened
+    column and a raised error each fail."""
     from pietto.execution import compile_query
 
     target = "postgres"
@@ -153,6 +154,7 @@ def test_the_rows_public_port_judges_public_facts_with_the_s05_s06_oracles(tmp_p
         ("W_join_shapes", "cross"),
         ("R2_mixed", "joint"),
         ("R2_seven", "65_values"),
+        ("limited_shift", "top"),
     )
     picked = [case + "-" + variant for case, variant in names]
     facts = {}
@@ -205,11 +207,13 @@ def test_the_rows_public_port_judges_public_facts_with_the_s05_s06_oracles(tmp_p
     mixed = facts["R2_mixed-joint"]["routes"]["postgres_adbc"]["rows"]
     mixed[0], mixed[1] = mixed[1], mixed[0]
     facts["R2_seven-65_values"]["routes"]["postgres_rows"]["schema"][4][1] = "int64"
+    facts["limited_shift-top"]["routes"]["postgres_adbc"]["raised"] = "PIE-R3003"
     verdicts = rows_public.judge_target(target, facts)
     assert {key: verdicts[key] for key in picked} == {
         "W_join_shapes-cross": ["postgres_rows: values"],
         "R2_mixed-joint": ["postgres_adbc: declared order"],
         "R2_seven-65_values": ["postgres_rows: schema", "postgres_rows: batch schema"],
+        "limited_shift-top": ['postgres_adbc: raised "PIE-R3003"'],
     }
 
 

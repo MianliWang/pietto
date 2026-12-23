@@ -249,8 +249,8 @@ fn test_a_mysql_key_scan_that_its_bound_ends_is_a_statement_timeout() {
 fn a_numeric_error_is_named_by_the_only_failure_that_the_statement_records() {
     use pietto_emit::_project::project_sql_emission_rows::{
         TARGET_CHECKED_BINARY64 as OVERFLOW, TARGET_CHECKED_BINARY64_DIVISION as DIVISION,
-        TARGET_CHECKED_BINARY64_UNDERFLOW as UNDERFLOW, TARGET_CHECKED_SIGNED32 as INT4,
-        TARGET_CHECKED_SIGNED64 as INT, TARGET_CHECKED_SIGNED64_DIVISION as INT_DIVISION,
+        TARGET_CHECKED_BINARY64_UNDERFLOW as UNDERFLOW, TARGET_CHECKED_SIGNED64 as INT,
+        TARGET_CHECKED_SIGNED64_DIVISION as INT_DIVISION,
     };
     let quotient = [OVERFLOW, UNDERFLOW, DIVISION].map(|kind| ("arithmetic", kind));
     let (sum, int) = (("aggregate", INT), ("arithmetic", INT));
@@ -277,10 +277,6 @@ fn a_numeric_error_is_named_by_the_only_failure_that_the_statement_records() {
     assert_eq!(postgres("22012", &quotient, true), None);
     assert_eq!(postgres("22012", &[quotient[2], int_division], false), None);
     assert_eq!(postgres("22012", &[overflow_of], false), None);
-    // The months of an `add_months` leave int4 with an overflow's SQLSTATE, not a division's.
-    let months = ("scalar_call", INT4);
-    assert_eq!(postgres("22012", &[quotient[2], months], false), zero);
-    assert_eq!(postgres("22003", &[overflow_of, months], false), None);
     assert_eq!(
         postgres("22003", &[overflow_of, overflow_of], false),
         overflow
@@ -300,6 +296,59 @@ fn a_numeric_error_is_named_by_the_only_failure_that_the_statement_records() {
     assert_eq!(mysql(&guard(2), &quotient), None);
     assert_eq!(mysql(double, &quotient), overflow);
     assert_eq!(mysql(double, &[int]), None);
+}
+
+/// A Date outside its range is named by what its own guard raised on the target, whatever the
+/// statement records and its sources compute.
+#[test]
+fn a_date_outside_its_range_is_named_by_its_guard() {
+    use pietto_sql::sql::failures::DATE_OUT_OF_RANGE;
+    let server = |module: &str, state: &str, text: &str| {
+        let mut raised = Raised::new((module, "DataError"), text);
+        raised.sqlstate = Some(state.to_owned());
+        errors::numeric_word(&raised, &[], true)
+    };
+    let named = Some("date_out_of_range");
+    let postgres = |state: &str, text: &str| server("psycopg.errors", state, text);
+    let translated = format!("ungültige Eingabesyntax für Typ timestamp: »{DATE_OUT_OF_RANGE}«");
+    assert_eq!(postgres("22007", &translated), named);
+    assert_eq!(postgres("22003", &translated), None);
+    assert_eq!(
+        postgres("22007", "invalid input syntax for type timestamp: \"x\""),
+        None
+    );
+    // MySQL quotes the first 512 bytes of the failed sum; it computes a constant once.
+    for (sum, word) in [
+        (
+            "9223372036854775801 + ((to_days(`x`.`d`) - to_days((DATE'9999-12-31' - inter",
+            named,
+        ),
+        (
+            "9223372036854775801 + ((<cache>(to_days((DATE'0999-12-31' - interval great",
+            named,
+        ),
+        (
+            "9223372036854775801 + ((`x`.`n` - to_days(`x`.`d`)) + 6))'",
+            None,
+        ),
+        (
+            "9223372036854775800 + ((to_days(`x`.`d`) - to_days(`x`.`e`)) + 6))'",
+            None,
+        ),
+    ] {
+        let text = format!("1690 (22003): BIGINT value is out of range in '({sum}");
+        assert_eq!(
+            server("mysql.connector.errors", "22003", &text),
+            word,
+            "{sum}"
+        );
+    }
+    let duckdb = |text: &str| {
+        let class = ("duckdb", "InvalidInputException");
+        errors::native_word(&Raised::new(class, &format!("Invalid Input Error: {text}")))
+    };
+    assert_eq!(duckdb(DATE_OUT_OF_RANGE).as_deref(), named);
+    assert_eq!(duckdb("Pietto Date out of range"), None);
 }
 
 /// tests/test_execution_api_errors.py::test_public_errors_carry_no_credential_or_chained_driver_exception

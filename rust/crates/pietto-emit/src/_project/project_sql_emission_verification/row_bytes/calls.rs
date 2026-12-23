@@ -2,6 +2,8 @@
 
 use super::*;
 
+use pietto_sql::sql::failures::{DATE_OUT_OF_RANGE, MYSQL_DATE_RAISE};
+
 /// The verifier's own scalar-call spelling table (`KeyError` for another family).
 fn call_spelling(family: &str, name: &str) -> Check<Option<&'static str>> {
     let table: &[(&str, &'static str)] = match family {
@@ -133,59 +135,83 @@ impl RowBytes<'_> {
                 }
             }
             "lpad" | "add_months" => {
-                let (mut texts, positions): (&[&str], &[usize]) = if name == "lpad" {
-                    (
+                let (noon, above, below) = (
+                    "TIMESTAMP '9000-01-01 12:00:00'",
+                    "TIMESTAMP '18000-01-01'",
+                    "TIMESTAMP '8999-12-31'",
+                );
+                let shifted = format!(
+                    " AS pg_catalog.int4) END), {noon}), {above}), {below}), {above}), {below}), CAST((SELECT '{DATE_OUT_OF_RANGE}') || '' AS timestamp)), {noon}) AS date) - 2921940)"
+                );
+                let last = "DATE_SUB(DATE '9999-12-31', INTERVAL LEAST(GREATEST(";
+                let before = "DATE_SUB(DATE '0999-12-31', INTERVAL GREATEST(LEAST(";
+                let days = [
+                    format!("DATE_ADD(DATE_SUB({before}"),
+                    format!(", 0), -108000) MONTH), INTERVAL {MYSQL_DATE_RAISE}({before}"),
+                    format!(", 0), -108000) MONTH), DATE_ADD({last}"),
+                    format!(", 0), 108000) MONTH), INTERVAL {MYSQL_DATE_RAISE}("),
+                    format!(", {last}"),
+                ];
+                // Each operand's position and the text after it.
+                let (open, rest): (&str, &[(usize, &str)]) = match (name, self.family) {
+                    ("lpad", "postgres") => (
+                        "(CASE WHEN length(",
                         &[
-                            "(CASE WHEN length(",
-                            ") >= ",
-                            " THEN ",
-                            " ELSE lpad(",
-                            ", CAST(",
-                            " AS pg_catalog.int4), ",
-                            ") END)",
+                            (0, ") >= "),
+                            (1, " THEN "),
+                            (0, " ELSE lpad("),
+                            (0, ", CAST("),
+                            (1, " AS pg_catalog.int4), "),
+                            (2, ") END)"),
                         ],
-                        &[0, 1, 0, 0, 1, 2],
-                    )
-                } else {
-                    (
-                        &[
-                            "CAST((",
-                            " + make_interval(months => CAST(",
-                            " AS pg_catalog.int4))) AS date)",
-                        ],
-                        &[0, 1],
-                    )
-                };
-                if self.family == "mysql" && name == "lpad" {
-                    texts = &[
+                    ),
+                    ("lpad", "mysql") => (
                         "CASE WHEN CHAR_LENGTH(",
-                        ") >= ",
-                        " THEN ",
-                        " ELSE LPAD(",
-                        ", ",
-                        ", ",
-                        ") END",
-                    ];
-                } else if self.family == "mysql" && name == "add_months" {
-                    texts = &["DATE_ADD(", ", INTERVAL ", " MONTH)"];
-                } else if !pg {
+                        &[
+                            (0, ") >= "),
+                            (1, " THEN "),
+                            (0, " ELSE LPAD("),
+                            (0, ", "),
+                            (1, ", "),
+                            (2, ") END"),
+                        ],
+                    ),
+                    ("add_months", "postgres") => (
+                        "(CAST(NULLIF(COALESCE(NULLIF(NULLIF(GREATEST(LEAST(COALESCE(",
+                        &[
+                            (0, " + make_interval(years => 8000, months => CASE WHEN "),
+                            (1, " NOT BETWEEN -108000 AND 108000 THEN 1200000 ELSE CAST("),
+                            (1, &shifted),
+                        ],
+                    ),
+                    ("add_months", "mysql") => (
+                        &days[0],
+                        &[
+                            (1, &days[1]),
+                            (1, &days[2]),
+                            (1, &days[3]),
+                            (0, &days[4]),
+                            (
+                                1,
+                                ", 0), 108000) MONTH)) + 6) - 9223372036854775807 DAY)) + 7) - 9223372036854775807 - 1 DAY), INTERVAL ",
+                            ),
+                            (1, " MONTH)"),
+                        ],
+                    ),
+                    _ => return Err(family_error),
+                };
+                if Some(operands.len()) != rest.iter().map(|(position, _)| position + 1).max() {
                     return Err(family_error);
                 }
-                if Some(operands.len()) != positions.iter().max().map(|max| max + 1) {
-                    return Err(family_error);
-                }
-                for (index, text) in texts.iter().enumerate() {
-                    let role = if index == 0 {
-                        "scalar_call_open"
-                    } else if index == positions.len() {
+                self.syn("scalar_call_open", &reference, open)?;
+                for (index, (position, text)) in rest.iter().enumerate() {
+                    self.scalar(at(*position)?, alias)?;
+                    let role = if index + 1 == rest.len() {
                         "scalar_call_close"
                     } else {
                         "scalar_call_separator"
                     };
                     self.syn(role, &reference, text)?;
-                    if index < positions.len() {
-                        self.scalar(at(positions[index])?, alias)?;
-                    }
                 }
             }
             "date_trunc" if self.family == "mysql" && operands.len() == 2 => {

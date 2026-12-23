@@ -409,28 +409,6 @@ fn row_verifier_refuses_a_mysql_join_without_the_test_of_its_lateral_row() {
     assert!(!verifies_edited(&*artifact, &edits));
 }
 
-/// A PostgreSQL `add_months` CASTs its months to int4, which fails as a Float overflow does: its
-/// requirement records it where no range proves that they fit.
-#[test]
-fn a_postgres_add_months_records_the_months_that_int4_may_not_hold() {
-    for (family, months, expected) in [
-        ("postgres", "id", vec!["target_checked_signed32_narrowing"]),
-        ("postgres", "3", vec![]),
-        ("mysql", "id", vec![]),
-    ] {
-        let query = format!(
-            "query result:\n    from rows\n    select d = add_months(date_of(now()), {months})\n"
-        );
-        let outcome = project_artifact(family, "verification_months", &query);
-        let artifact = outcome.artifact.clone().expect("VERIFIED");
-        let base = artifact.base().expect("base");
-        let evidence: Vec<&str> = (base.generated_requirements.iter())
-            .flat_map(|item| item.evidence.iter().map(String::as_str))
-            .collect();
-        assert_eq!(evidence, expected, "{family} {months}");
-    }
-}
-
 /// A MySQL Float `/` verifies under its guard, neither bare nor with a zero divisor that raises
 /// as an underflow does.
 #[test]
@@ -596,12 +574,17 @@ fn row_verifier_reads_the_values_of_a_stored_relation_as_they_are() {
     assert!(!sql.contains("IF("), "{sql}");
 }
 
-/// The MySQL statement of `result` (see `mysql_result`) verifies as the renderer writes it, and
+/// The statement of `result` (see `artifact_of`) verifies as the renderer writes it, and
 /// no longer once every token of each role that `splices` names, with that text (any for `None`),
 /// is rewritten, each later token moved.
 #[allow(clippy::arc_with_non_send_sync)] // the plan's records are not `Send`/`Sync`
-fn refuses_rewritten_tokens(name: &str, body: &str, splices: &[(&str, Option<&str>, &str)]) {
-    let artifact = mysql_result(name, body);
+fn refuses_rewritten_tokens(
+    family: &str,
+    name: &str,
+    body: &str,
+    splices: &[(&str, Option<&str>, &str)],
+) {
+    let artifact = (project_artifact(family, name, body).artifact.clone()).expect("VERIFIED");
     let base = artifact.base().expect("base");
     let (ast, rendered) = (&*base.arena, &base.rendered);
     assert!(verify_row_bytes(ast, &base.ast, rendered).expect("verdict"));
@@ -666,12 +649,55 @@ const BARE: &[(&str, Option<&str>, &str)] = &[
     ("exists_open", Some("(EXISTS ("), "EXISTS ("),
 ];
 
+/// `add_months` verifies only as its guard writes it: not with another bound, shift or failure,
+/// nor without one.
+#[test]
+fn row_verifier_refuses_a_month_shift_without_its_guard() {
+    let body = "query result:\n    from rows\n    select d = add_months(date_of(now()), id)\n";
+    let (between, close) = ("scalar_call_separator", "scalar_call_close");
+    let refuses = |family: &str, name: &str, role: &str, form: &str, from: &str, to: &str| {
+        let name = format!("verification_{family}_shift_{name}");
+        let text = form.replace(from, to);
+        assert_ne!(text, form, "{name}");
+        refuses_rewritten_tokens(family, &name, body, &[(role, Some(form), &text)]);
+    };
+    let before = ", 0), -108000) MONTH), INTERVAL 9223372036854775801 + (DATEDIFF(DATE_SUB(DATE '0999-12-31', INTERVAL GREATEST(LEAST(";
+    let last = ", 0), 108000) MONTH), INTERVAL 9223372036854775801 + (DATEDIFF(";
+    let days = ", 0), 108000) MONTH)) + 6) - 9223372036854775807 DAY)) + 7) - 9223372036854775807 - 1 DAY), INTERVAL ";
+    for (name, form, from, to) in [
+        ("low", before, "0999", "0998"),
+        ("low_number", before, "775801", "775802"),
+        ("high_number", last, "775801", "775800"),
+        ("months", last, "108000", "107999"),
+        ("high_days", days, "+ 6", "+ 5"),
+        ("low_days", days, "+ 7", "+ 6"),
+    ] {
+        refuses("mysql", name, between, form, from, to);
+    }
+    let shift = " + make_interval(years => 8000, months => CASE WHEN ";
+    let months = " NOT BETWEEN -108000 AND 108000 THEN 1200000 ELSE CAST(";
+    let guard = " AS pg_catalog.int4) END), TIMESTAMP '9000-01-01 12:00:00'), TIMESTAMP '18000-01-01'), TIMESTAMP '8999-12-31'), TIMESTAMP '18000-01-01'), TIMESTAMP '8999-12-31'), CAST((SELECT 'Pietto Date out of range: the result is outside 1000-01-01 to 9999-12-31; filter the rows first') || '' AS timestamp)), TIMESTAMP '9000-01-01 12:00:00') AS date) - 2921940)";
+    for (name, role, form, from, to) in [
+        ("shift", between, shift, "8000", "7600"),
+        ("months", between, months, "1200000", "0"),
+        ("low", close, guard, "8999-12-31", "8998-12-31"),
+        ("high", close, guard, "18000", "18001"),
+        ("null", close, guard, "12:00:00", "00:00:00"),
+        ("text", close, guard, "out of range", "wrong"),
+        ("folded", close, guard, "(SELECT ", "("),
+        ("cheap", close, guard, " || ''", ""),
+        ("back", close, guard, "2921940", "2921939"),
+    ] {
+        refuses("postgres", name, role, form, from, to);
+    }
+}
+
 /// Beside the semijoin of a test that reads no outer row MySQL drops the filter of another
 /// semijoin: a WHERE with the bare test does not verify.
 #[test]
 fn row_verifier_refuses_a_bare_existence_test_without_an_outer_row() {
     let body = "table keys:\n    from others\n    where id > 1\n    select id\nquery result:\n    from rows\n    where any(e.id > 2 for e in others) and rows.id in keys\n    select id = rows.id\n";
-    refuses_rewritten_tokens("verification_rowless_existence", body, BARE);
+    refuses_rewritten_tokens("mysql", "verification_rowless_existence", body, BARE);
 }
 
 /// MySQL loses copies of a row in an INTERSECT ALL that outgrows its buffer: the set without
@@ -693,7 +719,7 @@ fn row_verifier_refuses_a_mysql_intersect_all_without_row_numbers() {
         Some(" INTERSECT DISTINCT "),
         " INTERSECT ALL ",
     ));
-    refuses_rewritten_tokens("verification_numbered_set", body, &splices);
+    refuses_rewritten_tokens("mysql", "verification_numbered_set", body, &splices);
 }
 
 /// A key lookup in MySQL's table of a UNION DISTINCT finds no NULL: the CTE as a UNION
@@ -705,7 +731,7 @@ fn row_verifier_refuses_a_mysql_union_distinct_that_may_hold_null() {
         ("distinct", Some("DISTINCT "), ""),
         ("set_operator", Some(" UNION ALL "), " UNION DISTINCT "),
     ];
-    refuses_rewritten_tokens("verification_union_distinct", body, &splices);
+    refuses_rewritten_tokens("mysql", "verification_union_distinct", body, &splices);
 }
 
 /// MySQL compares the two zeros of a Float by their bits in its own set operations: the groups
@@ -745,7 +771,7 @@ fn row_verifier_refuses_a_mysql_set_of_floats_of_other_groups() {
             ("set_number_open", None, ", RANK() OVER (PARTITION BY "),
         ),
     ] {
-        refuses_rewritten_tokens("verification_float_set", &body(set), &[splice]);
+        refuses_rewritten_tokens("mysql", "verification_float_set", &body(set), &[splice]);
     }
 }
 

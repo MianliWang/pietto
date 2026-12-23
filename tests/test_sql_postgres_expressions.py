@@ -87,13 +87,21 @@ def test_concat_uses_the_null_propagating_postgres_operator(tmp_path: Path) -> N
 
 def test_lpad_never_truncates_and_add_months_clamps(tmp_path: Path) -> None:
     # PostgreSQL lpad() truncates a longer text; Pietto's lpad keeps it, and a
-    # date plus months is clamped to the end of a shorter month.
+    # date plus months is clamped to the end of a shorter month. PostgreSQL's
+    # dates go past 9999-12-31 and before 1000-01-01; Pietto's fail there.
     assert _selected(
         tmp_path, 'a = lpad(email, width, "0")', "b = add_months(due, 1)"
     ) == [
         'CASE WHEN length("email") >= "width" THEN "email" '
         'ELSE lpad("email", CAST("width" AS integer), \'0\') END',
-        'CAST(("due" + make_interval(months => CAST(1 AS integer))) AS date)',
+        "(CAST(NULLIF(COALESCE(NULLIF(NULLIF(GREATEST(LEAST(COALESCE("
+        '"due" + make_interval(years => 8000, months => CASE WHEN 1 NOT BETWEEN '
+        "-108000 AND 108000 THEN 1200000 ELSE CAST(1 AS integer) END), "
+        "TIMESTAMP '9000-01-01 12:00:00'), TIMESTAMP '18000-01-01'), "
+        "TIMESTAMP '8999-12-31'), TIMESTAMP '18000-01-01'), "
+        "TIMESTAMP '8999-12-31'), CAST((SELECT 'Pietto Date out of range: the "
+        "result is outside 1000-01-01 to 9999-12-31; filter the rows first') || '' "
+        "AS timestamp)), TIMESTAMP '9000-01-01 12:00:00') AS date) - 2921940)",
     ]
 
 
@@ -103,6 +111,34 @@ def test_nested_add_months_render_their_date_once(tmp_path: Path) -> None:
     (rendered,) = _selected(tmp_path, item)
     assert rendered.count("make_interval(") == 40
     assert rendered.count('"due"') == 1
+
+
+@pytest.mark.parametrize(
+    ("key", "shift"),
+    (
+        ("add_months(due, 1)", "add_months(x, 1)"),
+        ("add_months(due, 1)", "add_months(x, n)"),
+        ("add_months(due, 1)", "year(add_months(x, 11))"),
+        ('add_months(date_trunc("month", due), 1)', "add_months(x, -1)"),
+    ),
+)
+def test_a_shifted_group_key_keeps_its_text_when_it_is_shifted_again(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], key: str, shift: str
+) -> None:
+    # PostgreSQL finds a group key in a selected value by its whole text. A
+    # guard that wrote the key again without the key's own guard read "due"
+    # outside GROUP BY: SQLSTATE 42803.
+    path = tmp_path / "grouped.pietto"
+    path.write_text(
+        f"{HEADER}    let x = {key}\n    let n = width\n    group by x, n\n"
+        f"    select x, n, y = {shift}, c = count()\n",
+        encoding="utf-8",
+    )
+    assert cli.main(["emit-sql", str(path), "--dialect", "postgres"]) == 0
+    selected, keys = capsys.readouterr().out.split("\nGROUP BY\n")
+    group = keys.splitlines()[0].strip().removesuffix(",")
+    assert group.count('"due"') == 1
+    assert selected.count(group) == selected.count('"due"') == 2
 
 
 def test_len_call_uses_postgres_length(tmp_path: Path) -> None:

@@ -10724,10 +10724,6 @@ pub const TARGET_CHECKED_BINARY64_DIVISION: &str = "target_checked_binary64_divi
 /// such a failure as a Float one.
 pub const TARGET_CHECKED_SIGNED64_DIVISION: &str = "target_checked_signed64_division";
 
-/// PostgreSQL's CAST of the months of an `add_months` to int4, where no range proves that they
-/// fit: it fails with an overflow's SQLSTATE. Kept from the project JSON, as the one above.
-pub const TARGET_CHECKED_SIGNED32: &str = "target_checked_signed32_narrowing";
-
 use super::project_sql_emission_aggregation::mysql_signed_int;
 
 /// py: `_project/project_sql_emission_rows.py:7434`
@@ -10850,19 +10846,11 @@ pub fn target_checked(
 
 /// py: `_project/project_sql_emission_rows.py:7497`
 /// The evidence of each way one realized operation can fail its statement: a checked bigint
-/// range, a division, a narrowed argument, or a Float `+`, `-` or `*` that no literal fold proves
+/// range, a division, or a Float `+`, `-` or `*` that no literal fold proves
 /// finite (E4; on MySQL only in an MC E4 cell).
 pub fn checked_evidence(ast: &Ast, family: &str, operation: &SQLOperation) -> Vec<&'static str> {
     if target_checked(ast, family, operation) {
         return vec![TARGET_CHECKED_SIGNED64];
-    }
-    if family == "postgres"
-        && operation.kind == "scalar_call"
-        && operation.original.callee_name() == Some("add_months")
-        && !proven_int_bounds(&realization_of(ast, &operation.operands[1], family))
-            .is_some_and(|(low, high)| int4_bounds(&[low, high]))
-    {
-        return vec![TARGET_CHECKED_SIGNED32];
     }
     if operation.kind != "arithmetic" {
         return Vec::new();

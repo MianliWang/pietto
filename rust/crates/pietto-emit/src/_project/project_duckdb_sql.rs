@@ -10,6 +10,8 @@ use pietto_plan::_project::project_sql_emission_parameters::{
     Date, Datetime, DecimalValue, PyValue,
 };
 
+use pietto_sql::sql::failures::DATE_OUT_OF_RANGE;
+
 use crate::py::DuckDBReadOrDuckDBLiteralOrDuckDBParameter as Term;
 
 /// py: `_project/project_duckdb_sql.py:24`
@@ -211,7 +213,13 @@ pub(super) fn calendar_form(
     tag: &str,
 ) -> Option<(&'static str, &'static str, &'static str)> {
     Some(match (operator, count, tag) {
-        ("add_months", 2, "Date") => ("CAST((", " + to_months(CAST(", " AS INTEGER))) AS DATE)"),
+        // As `month_shift` reads a date again. DuckDB computes an expression that it reads twice
+        // before the CASE around it, so months that no result has wrap here instead of failing.
+        ("add_months", 2, "Date") => (
+            "CAST((",
+            " + to_months(CAST(",
+            " % 108000 AS INTEGER))) AS DATE)",
+        ),
         ("year", 1, "Int") => ("year(", "", ")"),
         ("month", 1, "Int") => ("month(", "", ")"),
         ("day", 1, "Int") => ("day(", "", ")"),
@@ -222,6 +230,25 @@ pub(super) fn calendar_form(
         ("date_trunc", 2, "Timestamp") => ("date_trunc(", ", ", ")"),
         _ => return None,
     })
+}
+
+/// `add_months` under its guard: the text before each read of the date (0) or the months (1),
+/// and the closing text. DuckDB's own dates go past 9999-12-31 and before 1000-01-01.
+pub(super) fn month_shift() -> ([(String, usize); 5], &'static str) {
+    let raise = format!(
+        " AS HUGEINT) NOT BETWEEN 12001 AND 120000 THEN error({}) ELSE ",
+        _text(DATE_OUT_OF_RANGE)
+    );
+    (
+        [
+            ("CAST((".to_owned(), 0),
+            (" + to_months(CAST(CASE WHEN year(".to_owned(), 0),
+            (") * 12 + month(".to_owned(), 0),
+            (") + CAST(".to_owned(), 1),
+            (raise, 1),
+        ],
+        " % 108000 END AS INTEGER))) AS DATE)",
+    )
 }
 
 impl DuckDBComputed {
@@ -925,6 +952,16 @@ impl Renderer<'_> {
             return;
         }
         if let Some((open, separator, close)) = node.scalar_form() {
+            if node.operator == "add_months" {
+                let (reads, close) = month_shift();
+                for (text, position) in &reads {
+                    self.emit(text, "syntax", "guard", subject);
+                    let key = with(subject, I(*position as i64));
+                    self.term(&node.operands[*position], false, &key);
+                }
+                self.emit(close, "syntax", "guard", subject);
+                return;
+            }
             if !open.is_empty() {
                 self.emit(open, "syntax", "scalar_open", subject);
             }

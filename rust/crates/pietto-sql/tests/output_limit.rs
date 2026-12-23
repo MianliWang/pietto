@@ -340,6 +340,7 @@ const RULES: &str = r#"
 105 1 7 0 7 SELECT "v" FROM @ | SELECT "a" FROM "items" WHERE EXISTS (SELECT 1 FROM @)
 108 3 7 0 7 SELECT "v" FROM @ | SELECT "a" FROM "items" WHERE "a" IN (SELECT "v" FROM @)
 106 1 7 0 7 SELECT "v" FROM @ | SELECT (SELECT "v" FROM @) AS "x" FROM "items"
+12 3 2 0 2 SELECT COALESCE("a", (SELECT 'text')) FROM "items"
 1 1 7 0 17 SELECT "v" FROM @ | SELECT "a" FROM "items" JOIN LATERAL (SELECT "v" FROM @) AS "d" ON TRUE
 1 1 8 0 8 SELECT "v" FROM @ | SELECT "v" FROM (WITH "z" AS (SELECT "v" FROM @) SELECT "v" FROM "z") AS "d"
 1 1 1 0 1 SELECT "a" FROM "items"

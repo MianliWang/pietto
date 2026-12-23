@@ -557,13 +557,43 @@ ADD_MONTHS_BODY = """    from rows
 """
 
 
-def test_mysql_project_sql_adds_months_from_literals_and_fields(tmp_path):
-    _, dated = probe.temporal_case(tmp_path, "mysql", ADD_MONTHS_BODY)
+@pytest.mark.parametrize(
+    ("target", "call", "failure", "storage"),
+    (
+        (
+            "postgres",
+            "make_interval(years => 8000, months => CASE WHEN ",
+            "CAST((SELECT 'Pietto Date out of range: ",
+            "pg_date",
+        ),
+        (
+            "mysql",
+            "DATE_ADD(DATE_SUB(DATE_SUB(",
+            "INTERVAL 9223372036854775801 + (DATEDIFF(DATE_SUB(",
+            "my_date",
+        ),
+    ),
+)
+def test_project_sql_guards_the_months_from_literals_and_fields(
+    tmp_path, target, call, failure, storage
+):
+    _, dated = probe.temporal_case(tmp_path, target, ADD_MONTHS_BODY)
     result = json.loads(dated)
     assert result["status"] == "VERIFIED"
-    assert result["sql"].count("DATE_ADD(") == result["sql"].count(" MONTH)") == 3
+    assert result["sql"].count(call) == result["sql"].count(failure) == 3
     for column in result["columns"]:
-        assert column["representation"]["storage"] == {"kind": "my_date"}
+        assert column["representation"]["storage"] == {"kind": storage}
+
+
+@pytest.mark.parametrize(("target", "quote"), (("postgres", '"'), ("mysql", "`")))
+def test_nested_project_month_shifts_read_their_date_once(tmp_path, target, quote):
+    nested = "add_months(" * 12 + "d" + ", 1)" * 12
+    _, dated = probe.temporal_case(
+        tmp_path, target, f"    from rows\n    select r = {nested}\n"
+    )
+    result = json.loads(dated)
+    assert result["status"] == "VERIFIED"
+    assert result["sql"].count(f"{quote}d{quote}") == 1
 
 
 @pytest.mark.parametrize("policy", ("preserve_literals", "bind_safe_literals"))

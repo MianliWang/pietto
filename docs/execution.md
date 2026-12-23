@@ -970,11 +970,17 @@ that error, and otherwise leave `detail` as `None`:
   overflow and an underflow alike, so `float_underflow` is a word of
   `mysql_rows`, `duckdb_arrow` and `sqlite_file` alone.
 - PostgreSQL's 22003 of another `Float` operation beside an `Int` or `Decimal`
-  result that PostgreSQL bounds, or beside an `add_months` whose months may lie
-  outside a 32-bit integer.
+  result that PostgreSQL bounds.
 - Either of them where a view or generated column that the statement reads
   computes an `Int`.
 - A MySQL underflow beside an `Int` `sum`, whose guard raises the same text.
+
+An `add_months` whose result is outside 1000-01-01 to 9999-12-31 is
+`PIE-R3003` with the `detail` `date_out_of_range` on `postgres_rows`,
+`postgres_adbc`, `mysql_rows` and `duckdb_arrow`. The
+guard in the SQL raises its own error, so the word does not depend on what else
+the statement computes. The text says to filter the rows first; not every filter
+or `limit` acts [before the shift](language.md#dates-out-of-range).
 
 `Failure` also has two optional keyword-only fields. When a
 [declared-key check](#declared-key-verification) finds a duplicate on
@@ -1925,9 +1931,11 @@ short:
   `*`, `/` or a guarded aggregate fails with `PIE-R3003` and the detail
   `float_overflow`. A product of two non-zero values, or a quotient of
   a non-zero value, that rounds to 0 fails with `float_underflow`, and
-  a `/` by zero with `float_division_by_zero`. The failure's text is that of any
-  `PIE-R3003`, and the hint for an underflow, to compute with `Int` or scale
-  the values, is in the
+  a `/` by zero with `float_division_by_zero`. An `add_months` outside
+  1000-01-01 to 9999-12-31 fails with `date_out_of_range`
+  ([the filters that prevent it](language.md#dates-out-of-range)). The failure's text
+  is that of any `PIE-R3003`, and the hint for an underflow, to compute with
+  `Int` or scale the values, is in the
   [route's arithmetic](spec/duckdb-arrow-route-v1.md#arithmetic). A result
   that does not match the compiled one is
   `PIE-R3005`.

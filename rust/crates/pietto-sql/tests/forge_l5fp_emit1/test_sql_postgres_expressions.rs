@@ -101,18 +101,29 @@ fn test_lpad_never_truncates_and_add_months_clamps() {
         "CASE WHEN length(\"code\") >= \"width\" THEN \"code\" \
          ELSE lpad(\"code\", CAST(\"width\" AS integer), '0') END"
     );
-    assert_eq!(
-        render_expression_sql(&call("add_months", vec![field("due"), literal(int(1))])).unwrap(),
-        "CAST((\"due\" + make_interval(months => CAST(1 AS integer))) AS date)"
-    );
-    assert_eq!(
-        render_expression_sql(&call(
-            "add_months",
-            vec![literal(StaticValue::None), literal(int(1))]
-        ))
-        .unwrap(),
-        "CAST((CAST(NULL AS date) + make_interval(months => CAST(1 AS integer))) AS date)"
-    );
+    let shifted = |date: &str| {
+        format!(
+            "(CAST(NULLIF(COALESCE(NULLIF(NULLIF(GREATEST(LEAST(COALESCE({date} + \
+             make_interval(years => 8000, months => CASE WHEN 1 NOT BETWEEN -108000 AND 108000 \
+             THEN 1200000 ELSE CAST(1 AS integer) END), TIMESTAMP '9000-01-01 12:00:00'), \
+             TIMESTAMP '18000-01-01'), TIMESTAMP '8999-12-31'), TIMESTAMP '18000-01-01'), \
+             TIMESTAMP '8999-12-31'), CAST((SELECT 'Pietto Date out of range: the result is \
+             outside 1000-01-01 to 9999-12-31; filter the rows first') || '' AS timestamp)), \
+             TIMESTAMP '9000-01-01 12:00:00') AS date) - 2921940)"
+        )
+    };
+    let due = call("add_months", vec![field("due"), literal(int(1))]);
+    for (date, written) in [
+        (field("due"), "\"due\"".to_owned()),
+        (literal(StaticValue::None), "CAST(NULL AS date)".to_owned()),
+        // The guard reads its date once.
+        (due, shifted("\"due\"")),
+    ] {
+        assert_eq!(
+            render_expression_sql(&call("add_months", vec![date, literal(int(1))])).unwrap(),
+            shifted(&written)
+        );
+    }
     for fill in [s("00"), s(""), StaticValue::None] {
         assert_value_error(
             render_expression_sql(&call(

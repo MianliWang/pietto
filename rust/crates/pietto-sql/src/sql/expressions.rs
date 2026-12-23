@@ -11,6 +11,7 @@ use pietto_ir::ir::model::{
     WindowFunctionRoleIR, WindowOrderItemIR, aggregate_call_contract,
 };
 
+use crate::sql::failures::DATE_OUT_OF_RANGE;
 use crate::sql::postgres::OUTPUT_LIMIT_BYTES;
 use crate::sql::render::{
     EXPRESSION_OVER_LIMIT, SqlResultOf, quote_identifier, quote_qualified_identifier,
@@ -1750,14 +1751,24 @@ pub fn _render_call(expression: &Arc<CallIR>) -> SqlResultOf<String> {
                 ));
             }
             // A date plus months is a timestamp that PostgreSQL clamps to the end of a shorter month.
+            // PostgreSQL merges the tables that a query reads, so a guard that read its date twice
+            // would double at each table that shifts the one before. This one reads it once: 8000
+            // years later, where no month that it can meet is before PostgreSQL's first, a date
+            // outside the range moves to one of two days next to it, and NULLIF and COALESCE put
+            // the failing cast in their place. A noon stands for NULL, which LEAST would skip. The
+            // subquery holds only the text: PostgreSQL would compute a cast of a literal while it
+            // plans, and one inside the subquery before its parallel workers start. A value that
+            // costs over ten operators is computed after the sort of a LIMIT, for the rows that
+            // it (or each parallel worker) keeps: `|| ''`, which only a failure runs, is the
+            // guard's eleventh.
+            let (date, months) = (&arguments[0], &arguments[1]);
             let date = if arguments_ir[0].is_null_literal() {
                 "CAST(NULL AS date)"
             } else {
-                &arguments[0]
+                date
             };
             format!(
-                "CAST(({date} + make_interval(months => CAST({} AS integer))) AS date)",
-                arguments[1]
+                "(CAST(NULLIF(COALESCE(NULLIF(NULLIF(GREATEST(LEAST(COALESCE({date} + make_interval(years => 8000, months => CASE WHEN {months} NOT BETWEEN -108000 AND 108000 THEN 1200000 ELSE CAST({months} AS integer) END), TIMESTAMP '9000-01-01 12:00:00'), TIMESTAMP '18000-01-01'), TIMESTAMP '8999-12-31'), TIMESTAMP '18000-01-01'), TIMESTAMP '8999-12-31'), CAST((SELECT '{DATE_OUT_OF_RANGE}') || '' AS timestamp)), TIMESTAMP '9000-01-01 12:00:00') AS date) - 2921940)"
             )
         }
         part if _DATE_PARTS.contains(&part) => {

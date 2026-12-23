@@ -405,6 +405,7 @@ fn _duckdb_guard(name: &str, args: &[Option<String>]) -> Option<&'static str> {
     use pietto_emit::_project::project_duckdb_sql::{
         FLOAT_OVERFLOW, FLOAT_QUOTIENT_UNDERFLOW, FLOAT_UNDERFLOW, FLOAT_ZERO_DIVISOR,
     };
+    use pietto_sql::sql::failures::DATE_OUT_OF_RANGE;
     if !matches!(name, "InvalidInputException" | "OSError") {
         return None;
     }
@@ -416,6 +417,8 @@ fn _duckdb_guard(name: &str, args: &[Option<String>]) -> Option<&'static str> {
         Some("float_underflow")
     } else if text == FLOAT_ZERO_DIVISOR {
         Some("float_division_by_zero")
+    } else if text == DATE_OUT_OF_RANGE {
+        Some("date_out_of_range")
     } else {
         None
     }
@@ -1018,9 +1021,10 @@ fn _sqlite_guard(text: &str) -> Option<&'static str> {
 /// The detail word of a server's numeric error: the only kind of failure that can raise it, among
 /// those that the evidence of the statement's requirements records, else `None`. PostgreSQL gives
 /// one SQLSTATE and a translated message to several kinds, and `computing` says that a source of
-/// the statement can raise them too. MySQL's error 1690 quotes what failed: one of Pietto's two
+/// the statement can raise them too. MySQL's error 1690 quotes what failed: one of Pietto's
 /// guards, the first shared by an `Int` sum and an underflow, or a DOUBLE operation; any other
-/// `Int` operation quotes itself.
+/// `Int` operation quotes itself. A Date outside its range fails by a guard on both servers;
+/// PostgreSQL's error quotes its text.
 pub fn numeric_word(
     error: &Raised,
     evidence: &[(&str, &str)],
@@ -1029,20 +1033,20 @@ pub fn numeric_word(
     use pietto_emit::_project::project_sql_emission_rows::{
         TARGET_CHECKED_BINARY64 as OVERFLOW, TARGET_CHECKED_BINARY64_DIVISION as DIVISION,
         TARGET_CHECKED_BINARY64_UNDERFLOW as UNDERFLOW, TARGET_CHECKED_DECIMAL as DECIMAL,
-        TARGET_CHECKED_SIGNED32 as INT4, TARGET_CHECKED_SIGNED64 as INT,
-        TARGET_CHECKED_SIGNED64_DIVISION as INT_DIVISION,
+        TARGET_CHECKED_SIGNED64 as INT, TARGET_CHECKED_SIGNED64_DIVISION as INT_DIVISION,
+    };
+    use pietto_sql::sql::failures::{
+        DATE_OUT_OF_RANGE, MYSQL_FLOAT_DIVISION_BY_ZERO, MYSQL_FLOAT_UNDERFLOW, mysql_date_raised,
+        mysql_raised,
     };
     let mysql = error.module == "mysql.connector.errors";
     let kinds: &[&str] = if mysql {
         let failed = error.text.strip_prefix("1690 (22003): ")?;
-        let guard = |addend: u8| {
-            format!(
-                "BIGINT value is out of range in '(cast(9223372036854775807 as signed) + cast({addend} as signed))'"
-            )
-        };
-        if failed == guard(4) {
+        if mysql_date_raised(failed) {
+            return Some("date_out_of_range");
+        } else if failed == mysql_raised(MYSQL_FLOAT_DIVISION_BY_ZERO) {
             &[DIVISION]
-        } else if failed == guard(1) {
+        } else if failed == mysql_raised(MYSQL_FLOAT_UNDERFLOW) {
             &[INT, UNDERFLOW]
         } else if failed.starts_with("DOUBLE value is out of range in '") {
             &[OVERFLOW]
@@ -1051,8 +1055,11 @@ pub fn numeric_word(
         }
     } else {
         match error.sqlstate.as_deref() {
+            Some("22007") if error.text.contains(DATE_OUT_OF_RANGE) => {
+                return Some("date_out_of_range");
+            }
             _ if computing => return None,
-            Some("22003") => &[INT, INT4, INT_DIVISION, DECIMAL, OVERFLOW, UNDERFLOW],
+            Some("22003") => &[INT, INT_DIVISION, DECIMAL, OVERFLOW, UNDERFLOW],
             Some("22012") => &[INT_DIVISION, DIVISION],
             _ => return None,
         }

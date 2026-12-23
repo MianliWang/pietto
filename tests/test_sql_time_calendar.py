@@ -97,16 +97,19 @@ def test_a_single_file_names_why_it_refuses(tmp_path: Path) -> None:
     )
 
 
-def _project(tmp_path: Path, target: str, body: str) -> dict[str, Any]:
+def _project(
+    tmp_path: Path, target: str, body: str, tables: str = ""
+) -> dict[str, Any]:
+    entry = tables + "query result:\n"
     header = (
         "shape Row:\n    id: Int\n    ts: Timestamp\n    d: Date\n"
         + ("    row_key = unique(id)\n" if target == "sqlite" else "")
         + "\n"
     )
     if target in ("postgres", "mysql"):
-        _, data = probe.temporal_case(tmp_path, target, body, entry="query result:")
+        _, data = probe.temporal_case(tmp_path, target, body, entry=entry.rstrip())
         return json.loads(data)
-    body = "query result:\n" + body
+    body = entry + body
     if target == "duckdb":
         root = duckdb.write(
             tmp_path / "project",
@@ -130,6 +133,39 @@ def _project(tmp_path: Path, target: str, body: str) -> dict[str, Any]:
         emission_contract="contract.json",
     )
     return json.loads(emission.document)
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql", "duckdb"))
+def test_tables_that_each_shift_the_date_before_multiply_nothing(
+    tmp_path: Path, target: str
+) -> None:
+    # PostgreSQL and MySQL merge the tables, so a guard that read its date more
+    # than once grew by that number at each: past 100,000 expression nodes at 7
+    # tables on PostgreSQL and 10 on MySQL, and past any timeout before that.
+    step = "    select id, d = add_months(d, 1)\n"
+    tables = "table s1:\n    from rows\n" + step
+    for last in range(1, 40):
+        tables += f"table s{last + 1}:\n    from s{last}\n" + step
+    body = "    from s40\n    select id, d\n"
+    if target != "duckdb":
+        text = f"{_file(target)}{tables}query result:\n{body}"
+        emitted = emit_sql(tmp_path, text, target, "--format", "json")
+        assert (emitted.code, emitted.json["diagnostics"]) == (0, [])
+    document = _project(tmp_path, target, body, tables)
+    assert document["status"] == "VERIFIED"
+
+
+@pytest.mark.parametrize(("dialect", "quote"), (("postgres", '"'), ("mysql", "`")))
+def test_lets_that_each_shift_the_date_before_read_it_once(
+    tmp_path: Path, dialect: str, quote: str
+) -> None:
+    text = _file(dialect) + "query result:\n    from rows\n    let a0 = d\n"
+    for last in range(24):
+        text += f"    let a{last + 1} = coalesce(add_months(a{last}, 1), d)\n"
+    text += "    select moved = a24\n"
+    emitted = emit_sql(tmp_path, text, dialect, "--format", "json")
+    assert (emitted.code, emitted.json["diagnostics"]) == (0, [])
+    assert emitted.json["artifacts"][0]["sql"].count(f"{quote}d{quote}") == 25
 
 
 @pytest.mark.parametrize("target", ("postgres", "mysql", "duckdb", "sqlite"))

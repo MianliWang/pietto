@@ -1338,8 +1338,8 @@ pub const TARGET_CHECKED: &str = "target_checked_signed64_narrowing";
 
 /// Independent evidence of the ways an operation can fail on the target: its checked signed 64
 /// bits, a Float result outside binary64 or rounded to zero, and a zero divisor. PostgreSQL's
-/// Int division and the int4 months of its `add_months` have kinds of their own; every MySQL `/`
-/// or `%` but the guarded Float `/` gives NULL for a zero divisor.
+/// Int division has a kind of its own; every MySQL `/` or `%` but the guarded Float `/` gives
+/// NULL for a zero divisor.
 pub(super) fn _failure_evidence(ast: &Ast, family: &str, value: &RowValue) -> Vec<&'static str> {
     if _target_checked(ast, family, value) {
         return vec![TARGET_CHECKED];
@@ -1348,15 +1348,7 @@ pub(super) fn _failure_evidence(ast: &Ast, family: &str, value: &RowValue) -> Ve
         return Vec::new();
     };
     if operation.kind != "arithmetic" {
-        let months = (family == "postgres" && operation.kind == "scalar_call")
-            .then(|| operation.original.callee_name())
-            .filter(|callee| *callee == Some("add_months"))
-            .and_then(|_| operation.operands.last());
-        let narrowed = months.is_some_and(|months| {
-            rows::proven_int_bounds(&rows::realization_of(ast, months, family))
-                .is_none_or(|(low, high)| low < -(1 << 31) || high >= 1 << 31)
-        });
-        return Vec::from_iter(narrowed.then_some("target_checked_signed32_narrowing"));
+        return Vec::new();
     }
     let written = operator(ast, &operation.original);
     let float = operation.realization.tag == "Float";

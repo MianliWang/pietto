@@ -328,6 +328,8 @@ struct Builder<'a> {
     wider: bool,
     // A read, since the flag was last cleared, of a Decimal that an earlier block computed.
     computed: bool,
+    // Whether an operand is written again, after the read that raises its own failures.
+    unguarded: bool,
 }
 impl Builder<'_> {
     /// Build one clause. A refusal inside it names the clause's rule.
@@ -647,6 +649,11 @@ impl Builder<'_> {
                 {
                     return self.int_unary(id, arg, depth, "abs");
                 }
+                if let ("add_months", "Date", [date, months], false) =
+                    (name, tag, args.as_slice(), self.unguarded)
+                {
+                    return self.month_shift(id, date, months, depth);
+                }
                 let Some((open, separator, close)) = sql::calendar_form(name, args.len(), tag)
                 else {
                     return self.call(id, name, tag, args, depth);
@@ -690,7 +697,7 @@ impl Builder<'_> {
                     "year" | "month" | "day"
                         if matches!(first.tag.as_str(), "Date" | "Timestamp") =>
                     {
-                        // A calendar shift can escape the narrower civil input range.
+                        // An Arrow date and an unguarded shift can leave the civil range.
                         out.bounds = Some(match name {
                             "month" => (1, 12),
                             "day" => (1, 31),
@@ -870,6 +877,39 @@ impl Builder<'_> {
                 self.statement.code.push(f.clone());
             }
         }
+    }
+    /// `add_months` under its guard, which only the first read of an operand keeps inside it.
+    fn month_shift(
+        &mut self,
+        id: &IdRef,
+        date: &IdRef,
+        months: &IdRef,
+        depth: usize,
+    ) -> Option<Shape> {
+        let mut out = Shape::new("Date", false);
+        let mut written = Vec::new();
+        for (operand, tag) in [(date, "Date"), (months, "Int")] {
+            let start = self.statement.code.len();
+            let shape = self.expression(operand, depth + 1)?;
+            if shape.tag != tag {
+                return None;
+            }
+            out.nullable |= shape.nullable;
+            let first = self.statement.code.split_off(start);
+            self.unguarded = true;
+            self.expression(operand, depth + 1)?;
+            self.unguarded = false;
+            written.push((first, self.statement.code.split_off(start)));
+        }
+        let (reads, close) = sql::month_shift();
+        for (i, (text, operand)) in reads.iter().enumerate() {
+            self.syntax(id, text);
+            let (first, again) = &written[*operand];
+            let read_before = reads[..i].iter().any(|(_, before)| before == operand);
+            self.copy(if read_before { again } else { first });
+        }
+        self.syntax(id, close);
+        Some(out)
     }
     /// One call of the single-stage table over staged operands: the spellings of
     /// `DuckDBComputed::scalar_form` and the argument rules of `scalar_types`.
@@ -2705,6 +2745,7 @@ pub(super) fn build(
         clause: None,
         refused: None,
         wider: false,
+        unguarded: false,
         computed: false,
     };
     // The first pass decides admission and finds the stage columns that are read; the

@@ -2,6 +2,8 @@
 
 use super::*;
 
+use pietto_sql::sql::failures::{DATE_OUT_OF_RANGE, MYSQL_DATE_RAISE};
+
 /// A family-specific spelling for a scalar call.
 fn call_spelling(family: &str, name: &str) -> Option<&'static str> {
     let table: &[(&str, &'static str)] = match family {
@@ -160,10 +162,21 @@ impl<'a> _Writer<'a> {
                 }
             }
             "lpad" | "add_months" => {
+                let raise = format!(
+                    " AS pg_catalog.int4) END), TIMESTAMP '9000-01-01 12:00:00'), TIMESTAMP '18000-01-01'), TIMESTAMP '8999-12-31'), TIMESTAMP '18000-01-01'), TIMESTAMP '8999-12-31'), CAST((SELECT '{DATE_OUT_OF_RANGE}') || '' AS timestamp)), TIMESTAMP '9000-01-01 12:00:00') AS date) - 2921940)"
+                );
+                let (before, last, date) = (
+                    format!(
+                        ", 0), -108000) MONTH), INTERVAL {MYSQL_DATE_RAISE}(DATE_SUB(DATE '0999-12-31', INTERVAL GREATEST(LEAST("
+                    ),
+                    format!(", 0), 108000) MONTH), INTERVAL {MYSQL_DATE_RAISE}("),
+                    ", DATE_SUB(DATE '9999-12-31', INTERVAL LEAST(GREATEST(",
+                );
                 // The text before each operand, which these positions name, then the closing
-                // text. PostgreSQL lpad() truncates a longer text; lpad never does.
-                let (mut texts, positions): (&[&str], &[usize]) = if name == "lpad" {
-                    (
+                // text. lpad never truncates a longer text, as both servers' LPAD() does.
+                // add_months reads its date once (`pietto_sql`'s `_render_call` says how it fails).
+                let (texts, positions): (&[&str], &[usize]) = match (name, family) {
+                    ("lpad", "postgres") => (
                         &[
                             "(CASE WHEN length(",
                             ") >= ",
@@ -174,33 +187,43 @@ impl<'a> _Writer<'a> {
                             ") END)",
                         ],
                         &[0, 1, 0, 0, 1, 2],
-                    )
-                } else {
-                    (
+                    ),
+                    // MySQL's width takes no int4 cast.
+                    ("lpad", "mysql") => (
                         &[
-                            "CAST((",
-                            " + make_interval(months => CAST(",
-                            " AS pg_catalog.int4))) AS date)",
+                            "CASE WHEN CHAR_LENGTH(",
+                            ") >= ",
+                            " THEN ",
+                            " ELSE LPAD(",
+                            ", ",
+                            ", ",
+                            ") END",
                         ],
-                        &[0, 1],
-                    )
+                        &[0, 1, 0, 0, 1, 2],
+                    ),
+                    ("add_months", "postgres") => (
+                        &[
+                            "(CAST(NULLIF(COALESCE(NULLIF(NULLIF(GREATEST(LEAST(COALESCE(",
+                            " + make_interval(years => 8000, months => CASE WHEN ",
+                            " NOT BETWEEN -108000 AND 108000 THEN 1200000 ELSE CAST(",
+                            &raise,
+                        ],
+                        &[0, 1, 1],
+                    ),
+                    ("add_months", "mysql") => (
+                        &[
+                            "DATE_ADD(DATE_SUB(DATE_SUB(DATE '0999-12-31', INTERVAL GREATEST(LEAST(",
+                            &before,
+                            ", 0), -108000) MONTH), DATE_ADD(DATE_SUB(DATE '9999-12-31', INTERVAL LEAST(GREATEST(",
+                            &last,
+                            date,
+                            ", 0), 108000) MONTH)) + 6) - 9223372036854775807 DAY)) + 7) - 9223372036854775807 - 1 DAY), INTERVAL ",
+                            " MONTH)",
+                        ],
+                        &[1, 1, 1, 0, 1, 1],
+                    ),
+                    _ => return Err(unrenderable("scalar call")),
                 };
-                if family == "mysql" && name == "lpad" {
-                    // MySQL LPAD() cuts a longer text too; its width takes no int4 cast.
-                    texts = &[
-                        "CASE WHEN CHAR_LENGTH(",
-                        ") >= ",
-                        " THEN ",
-                        " ELSE LPAD(",
-                        ", ",
-                        ", ",
-                        ") END",
-                    ];
-                } else if family == "mysql" && name == "add_months" {
-                    texts = &["DATE_ADD(", ", INTERVAL ", " MONTH)"];
-                } else if !postgres {
-                    return Err(unrenderable("scalar call"));
-                }
                 if operands.len() != if name == "lpad" { 3 } else { 2 } {
                     return Err(unrenderable("scalar call"));
                 }

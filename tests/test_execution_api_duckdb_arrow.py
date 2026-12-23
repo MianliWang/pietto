@@ -381,6 +381,89 @@ def test_composed_calendar_values_preserve_nulls_and_month_ends(tmp_path: Path) 
     assert pa.schema(handle).types == [pa.int64(), pa.date32(), pa.date32()]
 
 
+@pytest.mark.parametrize("staged", (False, True))
+def test_a_month_shift_outside_the_civil_dates_fails_by_name(
+    tmp_path: Path, staged: bool
+) -> None:
+    # DuckDB's own dates go far past both ends of Pietto's; a larger `id` is no
+    # DuckDB month count.
+    pa = _engine()
+    shift = "add_months(add_months(day, id), 0)" if staged else "add_months(day, id)"
+    query = compiled(
+        tmp_path / "shift",
+        f"table result:\n    from orders\n    select id, moved = {shift}\n",
+        typed=True,
+    )
+
+    def table(*rows: tuple[int, date | None]) -> Any:
+        at = datetime(2024, 1, 1)
+        return events(pa, tuple((*row, at, None, Decimal("0")) for row in rows))
+
+    first, last = date(1000, 1, 31), date(9999, 12, 31)
+    inside = table((107999, first), (-107999, last), (95999, date(2000, 1, 15)))
+    rows, _ = run(pa, query, inside)
+    assert bag(rows) == bag(
+        [
+            {"id": 107999, "moved": last},
+            {"id": -107999, "moved": first},
+            {"id": 95999, "moved": date(9999, 12, 15)},
+        ]
+    )
+    rows, _ = run(pa, query, table((2**63 - 1, None), (1, date(2024, 1, 31))))
+    assert {row["id"]: row["moved"] for row in rows} == {
+        2**63 - 1: None,
+        1: date(2024, 2, 29),
+    }
+    for months, day in (
+        (1, date(9999, 12, 15)),
+        (-1, first),
+        (2**31, date(2024, 1, 31)),
+        (-(2**63), last),
+    ):
+        failure = _failed(_handle(pa, query, table((0, last), (months, day)))).failure
+        assert (failure.code, failure.detail, failure.phase) == (
+            "PIE-R3003",
+            "date_out_of_range",
+            "query",
+        )
+
+
+def test_a_limit_keeps_a_month_shift_from_a_row_only_in_an_earlier_table(
+    tmp_path: Path,
+) -> None:
+    # DuckDB computes the values of a sorted query before the sort (docs/language.md,
+    # "Dates out of range").
+    pa = _engine()
+    top = "    order by id\n    limit 1\n"
+    one, two = (
+        compiled(tmp_path / name, text, typed=True)
+        for name, text in (
+            (
+                "one",
+                "table result:\n    from orders\n"
+                f"    select id, moved = add_months(day, 1)\n{top}",
+            ),
+            (
+                "two",
+                f"table first:\n    from orders\n    select id, day\n{top}"
+                "table result:\n    from first\n"
+                "    select id, moved = add_months(day, 1)\n",
+            ),
+        )
+    )
+    at = datetime(2024, 1, 1)
+    table = events(
+        pa,
+        tuple(
+            (key, day, at, None, Decimal("0"))
+            for key, day in ((1, date(2024, 1, 31)), (2, date(9999, 12, 31)))
+        ),
+    )
+    assert run(pa, two, table)[0] == [{"id": 1, "moved": date(2024, 2, 29)}]
+    failure = _failed(_handle(pa, one, table)).failure
+    assert (failure.code, failure.detail) == ("PIE-R3003", "date_out_of_range")
+
+
 def test_row_min_max_keep_the_first_zero_and_either_null(tmp_path: Path) -> None:
     pa = _engine()
     query = joined(

@@ -313,5 +313,33 @@ def test_a_chain_of_float_quotients_grows_by_one_guard_a_step(
     assert guards == list(range(1, 10))
 
 
+def test_add_months_fails_where_mysql_gives_null(tmp_path: Path) -> None:
+    # MySQL gives NULL after 9999-12-31 and a date before 1000-01-01. The guard
+    # reads its date once: 40 nested ones would read it 3**40 times otherwise.
+    def shifted(date: str) -> str:
+        last = (
+            "DATE_SUB(DATE '9999-12-31', INTERVAL LEAST(GREATEST(1, 0), 108000) MONTH)"
+        )
+        before = (
+            "DATE_SUB(DATE '0999-12-31', INTERVAL GREATEST(LEAST(1, 0), -108000) MONTH)"
+        )
+        return (
+            f"DATE_ADD(DATE_SUB({before}, INTERVAL 9223372036854775801 + "
+            f"(DATEDIFF({before}, DATE_ADD({last}, INTERVAL 9223372036854775801 + "
+            f"(DATEDIFF({date}, {last}) + 6) - 9223372036854775807 DAY)) + 7) - "
+            "9223372036854775807 - 1 DAY), INTERVAL 1 MONTH)"
+        )
+
+    nested = "`at`"
+    for _ in range(40):
+        nested = shifted(nested)
+    many = "add_months(" * 40 + "at" + ", 1)" * 40
+    assert (
+        _selected(tmp_path, "a = add_months(at, 1)", f"b = {many}")
+        == "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
+        f"    {shifted('`at`')} AS `a`,\n    {nested} AS `b`\nFROM `t`"
+    )
+
+
 def test_mysql_expression_renderer_stays_out_of_the_public_sql_api() -> None:
     assert "render_mysql_expression" not in sql_api.__all__

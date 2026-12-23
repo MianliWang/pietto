@@ -439,10 +439,11 @@ FLOAT_FAILURES: dict[str, dict[str, tuple[str, str, str | None]]] = {
             None,
         ),
         "beside_int": ("select r = 1.0 / ratio, q = rid / rid", "22012", None),
+        # The guard of `add_months` names its own failure, whatever stands beside it.
         "beside_months": (
             "select r = ratio + 1.0, d = add_months(date_of(now()), rid * 3000000000)",
-            "22003",
-            None,
+            "22007",
+            "date_out_of_range",
         ),
         # The view computes `rid` by an Int division.
         "view": ("select r = 1.0 / ratio", "22012", None),
@@ -527,7 +528,11 @@ def case_names(target: str) -> tuple[tuple[str, str], ...]:
                     "computed_bound",
                 )
             )
-            + (("calendar", "preserve_literals"), ("calendar", "bind_safe_literals"))
+            + (
+                ("calendar", "preserve_literals"),
+                ("calendar", "bind_safe_literals"),
+                ("limited_shift", "top"),
+            )
             + (
                 ("arithmetic", "preserve_literals"),
                 ("arithmetic", "bind_safe_literals"),
@@ -554,6 +559,7 @@ def case_names(target: str) -> tuple[tuple[str, str], ...]:
             ("documents", "json"),
             ("documents", "jsonb"),
             ("fractions", "wide"),
+            ("limited_shift", "top"),
         )
     )
 
@@ -615,6 +621,22 @@ def write_cases(
             declaration = json.loads(raw)
             declaration["sources"][0]["relation"]["name"] = "calendar_rows"
             contract = json.dumps(declaration)
+        elif case == "limited_shift":
+            # The next month of the row beyond the limit is no Pietto date.
+            files, raw = emission.temporal_project(
+                root,
+                target,
+                """    from rows
+    select d, moved = add_months(d, 1)
+    order by d
+    limit 1
+""",
+                fields=(("d", "Date", False),),
+                entry="query result:",
+            )
+            declaration = json.loads(raw)
+            declaration["sources"][0]["relation"]["name"] = "limited_shifts"
+            contract, policy = json.dumps(declaration), "preserve_literals"
         elif case in {"arithmetic", "rounding"}:
             build = (
                 emission.mysql_arithmetic
@@ -916,6 +938,12 @@ def run(directory: Path, *, python: Path, targets=("postgres", "mysql")) -> dict
                     "(9999999.99,-1.5,1),(0.01,2.5,2),(NULL,NULL,3),"
                     "(NULL,NULL,4),(-2.00,0,5)",
                 )
+                shifts = table.replace("numeric_windows", "limited_shifts")
+                manager(resource, f"CREATE TABLE {shifts} (d DATE NOT NULL)")
+                manager(
+                    resource,
+                    f"INSERT INTO {shifts} VALUES ('9999-12-31'), ('2024-01-31')",
+                )
                 if pg:
                     manager(
                         resource,
@@ -924,6 +952,7 @@ def run(directory: Path, *, python: Path, targets=("postgres", "mysql")) -> dict
                     )
                     for name in (table, "public.numeric_view"):
                         manager(resource, f"GRANT SELECT ON {name} TO pietto_query")
+                    manager(resource, f"GRANT SELECT ON {shifts} TO pietto_query")
                     manager(
                         resource,
                         "CREATE TABLE public.fractions (amount NUMERIC(65,65))",
@@ -1234,6 +1263,8 @@ def expected(target: str, case: str, variant: str, columns: list[dict]) -> tuple
             ),
             (4,) + (None,) * 8,
         ], True
+    if case == "limited_shift":
+        return [(date(2024, 1, 31), date(2024, 2, 29))], True
     if case == "calendar":
         return [
             (
@@ -1478,6 +1509,8 @@ def expected_schema(case: str, variant: str, columns: list[dict]) -> list[list[A
             ["twice", "decimal128(29, 2)", True],
             ["more", "decimal128(23, 2)", True],
         ]
+    if case == "limited_shift":
+        return [["d", "date32[day]", False], ["moved", "date32[day]", False]]
     if case == "calendar":
         return [
             ["first_day", "date32[day]", True],
@@ -1675,6 +1708,7 @@ def judge_target(target: str, facts: dict) -> dict[str, Any]:
                 "float_division",
                 "analytics",
                 "calendar",
+                "limited_shift",
                 "arithmetic",
                 "rounding",
                 "documents",

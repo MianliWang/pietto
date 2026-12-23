@@ -34,6 +34,9 @@ const JOIN_COPIES: u64 = 10;
 /// with a subquery among its items apart.
 const SUBQUERY_NODES: u64 = 100;
 
+/// The same for `(SELECT 'text')`, the failure of a guard, which takes PostgreSQL 14 kB.
+const TEXT_NODES: u64 = 10;
+
 const AGGREGATES: &[&[u8]] = &[
     b"ANY_VALUE",
     b"ARRAY_AGG",
@@ -907,6 +910,8 @@ impl<'a> Scan<'a> {
                     held.copies = held.copies.saturating_add(query.copies);
                     if self.mysql {
                         1
+                    } else if self.inside(at).len() == 2 && self.text(at + 2).starts_with(b"'") {
+                        TEXT_NODES
                     } else {
                         query.nodes.saturating_add(SUBQUERY_NODES)
                     }

@@ -271,8 +271,13 @@ are refused before DuckDB can choose a common type.
   `filter_predicate_not_admitted` and as an `order by` key
   `order_key_not_admitted`.
   `add_months(day, n)` shifts by an integral
-  number of calendar months and clamps the day at month end. DuckDB
-  converts the offset to a signed 32-bit month count. These calls compose
+  number of calendar months and clamps the day at month end. DuckDB's own
+  dates go on past both ends of Pietto's, so a check, whose `error()` message
+  is `Pietto Date out of range: the result is outside 1000-01-01 to
+  9999-12-31; filter the rows first`, fails the statement there, whatever the
+  size of `n`, with the detail `date_out_of_range`. DuckDB computes it for every
+  row that a query sorts, so also for
+  [one beyond its `limit`](../language.md#dates-out-of-range). These calls compose
   in parameter-free stages, as in `year(day) * 100 + month(day)`,
   `date_of(date_trunc("month", stamp))` and `len(trim(note))`, and so do the
   calls below.
@@ -1114,6 +1119,7 @@ The lead stated AD79.01 to the owner as inform on 2026-11-11.
 | --- | --- |
 | A DuckDB error while the statement runs or its result is read, an integer overflow and `OutOfMemoryException` included | `PIE-R3003` |
 | A checked `Float` operation's error ([arithmetic](#arithmetic)) | `PIE-R3003` with the detail `float_overflow`, `float_underflow` or `float_division_by_zero` |
+| An `add_months` outside 1000-01-01 to 9999-12-31 ([scalar expressions](#scalar-expressions)) | `PIE-R3003` with the detail `date_out_of_range` |
 | The caller cancels the attempt; the route interrupts the connection (`InterruptException` on `2.0.1` while the reader is created, `OSError` while a batch is read) | `PIE-R3009` |
 | `limits.seconds` expires; the route interrupts the connection | `PIE-R3001` |
 | A DuckDB error while the session is set up or the capture registered | `PIE-R2006` `DUCKDB_SESSION_CONTEXT` (accepted by the owner) |

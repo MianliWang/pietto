@@ -594,8 +594,10 @@ into each read of them, so a value that each step of a chain reads twice
 doubles at every step. After 15 tables that each select
 `v = coalesce(v, v)` the value has 65,535 nodes, and a 16th is refused. The
 SQL of `round` of a Float holds its operand five times, so a chain of
-`v = round(v * 1.5)` stops after six. A subquery that such a value holds
-counts as 100 nodes on PostgreSQL. In a project each `let` that computes a
+`v = round(v * 1.5)` stops after six. That of `add_months(d, n)` counts as
+about 30 nodes and `d` once, but `n` about five times, so a chain of
+`v = month(add_months(d, v))` stops after five on PostgreSQL and MySQL. A
+subquery that such a value holds counts as 100 nodes on PostgreSQL. In a project each `let` that computes a
 value, and each `where`, is a step like a table of its own. PostgreSQL also
 copies the value that `a <= v <= b` tests, and that of `v in (a, b)` once for
 each option that reads a column and once for all the others, so
@@ -805,7 +807,7 @@ and [DuckDB projects](spec/duckdb-arrow-route-v1.md#admission).
 | `any(t for o in group)`, `all(t for o in group)` ([Aggregates](#aggregates-and-grouping)) | `(COUNT(CASE WHEN t THEN 1 END) > 0)`; `(COUNT(CASE WHEN t THEN NULL ELSE 1 END) = 0)` | as PostgreSQL, an integer 0/1 | as PostgreSQL single file, `schema_version = 2` (PIE-S2334 in a `schema_version = 1` project); no JOIN inputs | as single-file MySQL for a Boolean test that reads a field |
 | `max(a, b)`, `min(a, b)` ([Expressions](#expressions)) | `CASE WHEN` of `<`/`>` and `IS NOT NULL`; `Int`, `Decimal`, `Float`, `Text`, `Date`, `Timestamp`, `UUID`, `Bool` | as PostgreSQL; a `Bool` result arrives as an integer 0, 1 or NULL, as every computed `Bool` does on MySQL | `Int`, `Decimal`, `Float`, `Text`, `Date`, `Timestamp`, `UUID` as their comparison and conditional are; `Bool` refused (PIE-B1003) | as PostgreSQL project, except `Date`, refused (PIE-B1003) |
 | `lpad(s, width, fill)` ([Expressions](#expressions)) | `CASE WHEN length(s) >= width THEN s ELSE lpad(...) END`; a literal width outside the signed 32-bit range refused (PIE-S2385 at check) | `CASE WHEN CHAR_LENGTH(s) >= width THEN s ELSE LPAD(...) END` | emitted for a width proven in the signed 32-bit range; refused otherwise (PIE-B1002, PIE-B1004) | direct reads and literals with width proven in 0 to 256 |
-| `add_months(d, n)` ([Expressions](#expressions)) | `CAST((d + make_interval(months => CAST(n AS integer))) AS date)` | `DATE_ADD(d, INTERVAL n MONTH)` | emitted; a `None` argument refused (PIE-B1003) | as single-file MySQL for a Date and an integer month offset |
+| `add_months(d, n)` ([Expressions](#expressions)) | `d + make_interval(years => 8000, months => n)` in a guard, less 8000 years | `DATE_ADD(d, INTERVAL n MONTH)`, `d` in a guard | emitted; a `None` argument refused (PIE-B1003) | as single-file MySQL for a Date and an integer month offset |
 | `quarter`, `weekday`, `day_of_year`, `iso_year`, `iso_week`, `second`, `microsecond`, `months_between`, `add_months` of a `Timestamp`, `date_trunc` units `quarter`, `week` and `second` ([Expressions](#expressions)) | refused (PIE-B1000) | refused (PIE-B1000) | refused (PIE-B1003 `call_signature_not_admitted`; a unit `date_trunc_unit_not_admitted`) | as PostgreSQL project |
 | `now()` ([Expressions](#expressions)) | `(statement_timestamp() AT TIME ZONE 'UTC')`, in SELECT items and WHERE | `UTC_TIMESTAMP(6)`, in SELECT items and WHERE | emitted, compiled and bound as a template | `UTC_TIMESTAMP(6)` in SELECT items and WHERE, including `date_of(now())` |
 | Always-null numbers, D-12 ([Expressions](#expressions)) | typed NULL casts | typed NULL casts | `Int` arithmetic with `None`; `Float` and `Decimal` refused | as PostgreSQL |
@@ -5302,14 +5304,119 @@ or `n` is `None`; a `None` `d` is read as a `Date`. A `Timestamp` `t` moves
 the same way and keeps its time of day: `add_months(t, n)` is a `Timestamp`,
 which `check` admits and no target emits yet (see the calendar parts below).
 Any other first argument is PIE-S2104 `Invalid argument type for function
-add_months at position 1: expected Date or Timestamp, got Int`. For a `Date`,
-PostgreSQL SQL is `CAST((d +
-make_interval(months => CAST(n AS integer))) AS date)` (project SQL: `CAST(n AS
-pg_catalog.int4)`), and MySQL SQL is `DATE_ADD(d, INTERVAL n
-MONTH)`; PostgreSQL raises an error for an `n` outside the signed 32-bit range,
-a number of months far past any date. A result after 9999-12-31 is outside
-Pietto's dates: PostgreSQL gives a later date, MySQL NULL. Project SQL keeps
-the `Date` carrier. A nullable date or month offset propagates NULL.
+add_months at position 1: expected Date or Timestamp, got Int`.
+
+A result outside Pietto's dates, before 1000-01-01 or after 9999-12-31, fails
+the statement on PostgreSQL, MySQL and DuckDB: `add_months(d, 1)` does for
+9999-12-15. `execute()` reports PIE-R3003 with the detail `date_out_of_range`
+([errors](execution.md#errors)).
+
+<a id="dates-out-of-range"></a>A row with such a date must not reach the call.
+Where `add_months` stands in `select`, `order by` or a window, a `where` of the
+same relation or of an earlier one keeps the row from it:
+`where year(due) < 9999`. Where it stands in a `where` itself, a second
+condition does not, since the database chooses which one it tests first. A later
+`where` or `on` that reads the shifted column counts as a `where` that holds the
+call:
+
+| The other condition | PostgreSQL | MySQL | DuckDB |
+| --- | --- | --- | --- |
+| A comparison of the row's own fields, before the `add_months` in the same `where` | holds | holds | holds |
+| The same after the `add_months` | holds | fails | holds |
+| A comparison in an earlier table, also in the one that selects the shifted column | holds | fails | holds |
+| `any(...)` or `in` a relation, in the same `where` | fails | fails | fails |
+| `any(...)` or `in` a relation, in an earlier table | fails | fails | holds |
+
+These are the plans of small tables on the qualified servers, and no database
+promises one of them. A conditional around the comparison holds on every one:
+
+```pietto
+shape Invoice:
+    id: Int
+    due: Date
+    limit_on: Date
+
+source invoices: Invoice = postgres.table("invoices")
+
+query late:
+    from invoices
+    where (add_months(due, 1) < limit_on) if year(due) < 9999 else False
+    select id
+```
+
+So on MySQL a later test of a shifted column needs it too, in a `where` and not in
+an `on`: `where (moved < limit_on) if year(due) < 9999 else False`.
+
+Over a DuckDB source, a query that reads the source itself, as this one does,
+refuses the conditional and `year(due) < 9999` (PIE-B1003
+`duckdb_filter_not_admitted`). Put a table between them that selects the source's
+fields, or write `where due < "9999-01-01"` for a shift in `select`, which such a
+query admits and PostgreSQL and MySQL projects refuse.
+
+A row beyond a `limit` can reach the call too. DuckDB shifts the date of every
+row before it sorts them. So can MySQL, as for an `order by` on a joined table's
+column, and each worker of a parallel PostgreSQL plan shifts as many rows as the
+`limit`. Sort and take the rows in one table and shift in the next, which holds
+on all three:
+
+```pietto
+shape Invoice:
+    id: Int
+    due: Date
+
+source invoices: Invoice = postgres.table("invoices")
+
+table earliest:
+    from invoices
+    select id, due
+    order by due, id
+    limit 3
+
+query reminders:
+    from earliest
+    select id, again = add_months(due, 1)
+```
+
+MySQL projects do not admit a conditional whose value is a `Date`, such as
+`add_months(due, 1) if year(due) < 9999 else None` (PIE-B1003); the other
+targets do.
+
+PostgreSQL and DuckDB have later dates and MySQL gives NULL, so the SQL checks
+the range itself. The two servers write a table's columns into each read of
+them, so the check reads `d` once, and a chain of tables or `let`s that each
+move the date before grows by one check a step. PostgreSQL SQL is
+
+```sql
+(CAST(NULLIF(COALESCE(NULLIF(NULLIF(GREATEST(LEAST(COALESCE(
+    d + make_interval(years => 8000, months =>
+        CASE WHEN n NOT BETWEEN -108000 AND 108000 THEN 1200000 ELSE CAST(n AS integer) END),
+    TIMESTAMP '9000-01-01 12:00:00'),
+    TIMESTAMP '18000-01-01'), TIMESTAMP '8999-12-31'),
+    TIMESTAMP '18000-01-01'), TIMESTAMP '8999-12-31'),
+    CAST((SELECT 'Pietto Date out of range: the result is outside 1000-01-01 to 9999-12-31; filter the rows first') || '' AS timestamp)),
+    TIMESTAMP '9000-01-01 12:00:00') AS date) - 2921940)
+```
+
+on one line. The date is computed 8000 years (2,921,940 days) later, where
+PostgreSQL has every month that the call can reach. A result outside the range
+becomes one of the two days next to it, which `NULLIF` removes, and `COALESCE`
+puts the failing cast in its place, with SQLSTATE 22007; a noon stands for NULL
+meanwhile. The `|| ''` makes the value one that PostgreSQL computes after the
+sort of a LIMIT. Project SQL writes `pg_catalog.int4`. MySQL SQL is
+
+```sql
+DATE_ADD(DATE_SUB(before, INTERVAL 9223372036854775801 + (DATEDIFF(before,
+    DATE_ADD(last, INTERVAL 9223372036854775801 + (DATEDIFF(d, last) + 6) - 9223372036854775807 DAY)
+    ) + 7) - 9223372036854775807 - 1 DAY), INTERVAL n MONTH)
+```
+
+on one line, where `last`, the last date that `n` months keep in the range, is
+`DATE_SUB(DATE '9999-12-31', INTERVAL LEAST(GREATEST(n, 0), 108000) MONTH)` and
+`before`, the day before the first, is
+`DATE_SUB(DATE '0999-12-31', INTERVAL GREATEST(LEAST(n, 0), -108000) MONTH)`.
+The first sum of a date after `last`, or the second of one before the first,
+is more than a BIGINT holds: error 1690. Project SQL keeps the `Date` carrier.
+A nullable date or month offset propagates NULL.
 A literal `None` in place of a typed offset is refused (PIE-B1003).
 
 The calendar parts read a `Date` or a `Timestamp` as Python does:
