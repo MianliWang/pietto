@@ -19,15 +19,19 @@ use pietto_ast::ast_nodes::{
 };
 use pietto_diag::errors::Diagnostic;
 use pietto_semantic::semantic::aggregates::{
-    ORDERED_VALUE_AGGREGATE_NAMES, semantic_aggregate_call_name,
+    ORDERED_VALUE_AGGREGATE_NAMES, aggregate_composition_leaves, semantic_aggregate_call_name,
 };
 use pietto_semantic::semantic::model::ValueTypeKind;
 use pietto_semantic::semantic::ordered_values::{
     ordered_value_join_diagnostic, ordered_value_order_diagnostic, ordered_value_reported,
 };
 
-use crate::_project::let_scope_facts::{_DerivedRelation, admitted_let_expressions};
+use crate::_project::let_scope_facts::{
+    _DerivedRelation, _RelationDefinition, admitted_let_expressions,
+    build_project_relation_let_scope_facts,
+};
 use crate::_project::model::{ProjectRowFieldNullability, ProjectSemanticResult};
+use crate::_project::project_final_outputs::{_entry_schema, ProjectEffectiveOutputCompletion};
 use crate::_project::row_expression_type_facts::project_row_schema_to_semantic_row_schema;
 use crate::py::DefinitionOrValuesRelationDefEtcab6652;
 
@@ -70,10 +74,13 @@ fn derived(ast: &Ast, definition: &DefinitionOrValuesRelationDefEtcab6652) -> Op
     }
 }
 
-/// py: `_project/ordered_value_facts.py:49`
+/// py: `_project/ordered_value_facts.py:49`. The rule of a single file for each `first` and `last`,
+/// whatever its FROM reads: the row of an input that the module facts do not know (VALUES, a set,
+/// a table function, a walk, a JOIN, or a table over one of them) is that of its completed output.
 pub fn ordered_value_project_diagnostics(
     ast: &Ast,
     semantic_result: &ProjectSemanticResult,
+    effective_outputs: &ProjectEffectiveOutputCompletion,
     reported: &[Arc<Diagnostic>],
 ) -> Vec<(Span, Arc<Diagnostic>)> {
     let Some(facts) = &semantic_result.module_semantic_facts else {
@@ -102,7 +109,10 @@ pub fn ordered_value_project_diagnostics(
             let calls: Vec<_> = definition
                 .select_items
                 .iter()
-                .filter_map(|item| match ast.get(*item).expression {
+                .flat_map(|item| {
+                    aggregate_composition_leaves(ast, ast.get(*item).expression).unwrap_or_default()
+                })
+                .filter_map(|leaf| match leaf {
                     Expr::CallExpr(call)
                         if semantic_aggregate_call_name(ast, Expr::CallExpr(call)).is_some_and(
                             |name| ORDERED_VALUE_AGGREGATE_NAMES.contains(&name.as_str()),
@@ -125,22 +135,45 @@ pub fn ordered_value_project_diagnostics(
             if calls.is_empty() {
                 continue;
             }
-            let Some(schema) = relation
-                .input_state
+            let Some(input) = relation
+                .resolution
                 .as_ref()
-                .and_then(|state| state.schema.clone())
+                .map(|resolution| &resolution.target_symbol.target_occurrence)
             else {
                 continue;
             };
-            if schema.is_unknown {
-                continue;
-            }
-            let source = relation.resolution.as_ref().is_some_and(|resolution| {
-                matches!(
-                    resolution.target_symbol.target_occurrence.definition,
-                    DefinitionOrValuesRelationDefEtcab6652::Definition(Definition::SourceDef(_))
-                )
-            });
+            let known = relation
+                .input_state
+                .as_ref()
+                .and_then(|state| state.schema.clone())
+                .filter(|schema| !schema.is_unknown);
+            let (schema, let_scope) = if let Some(schema) = known {
+                (schema, relation.let_scope_facts.clone())
+            } else {
+                let Some(completed) = effective_outputs
+                    .entries
+                    .iter()
+                    .find(|entry| Arc::ptr_eq(&entry.owner(), input))
+                    .and_then(|entry| entry.concrete())
+                else {
+                    continue;
+                };
+                let schema = _entry_schema(&completed);
+                let let_scope = build_project_relation_let_scope_facts(
+                    ast,
+                    &definition.relation,
+                    Some(&schema),
+                    _RelationDefinition::of(&input.definition).as_ref(),
+                    None,
+                    None,
+                    &[],
+                );
+                (schema, Some(let_scope))
+            };
+            let source = matches!(
+                input.definition,
+                DefinitionOrValuesRelationDefEtcab6652::Definition(Definition::SourceDef(_))
+            );
             let mut owners: IndexMap<Id<ShapeDef>, ()> = IndexMap::new();
             for row_field in schema.fields.values() {
                 if let Some(shape) = row_field
@@ -162,7 +195,7 @@ pub fn ordered_value_project_diagnostics(
                     .collect(),
                 _ => Vec::new(),
             };
-            let let_scope = relation.let_scope_facts.as_ref();
+            let let_scope = let_scope.as_ref();
             let lets: IndexMap<String, Expr> = let_scope
                 .map(|scope| scope.binding_expressions.clone())
                 .unwrap_or_default();

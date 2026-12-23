@@ -5152,17 +5152,8 @@ fn relation_qualifier(ast: &Ast, definition: &_DerivedRelation) -> String {
 
 /// Python's `cast(_RelationDefinition, occurrence.definition)`.
 fn relation_definition(definition: &OccDef) -> _RelationDefinition {
-    match *definition {
-        OccDef::Definition(Definition::SourceDef(id)) => _RelationDefinition::SourceDef(id),
-        OccDef::Definition(Definition::TableDef(id)) => _RelationDefinition::TableDef(id),
-        OccDef::Definition(Definition::QueryDef(id)) => _RelationDefinition::QueryDef(id),
-        OccDef::Definition(Definition::SetRelationDef(id)) => {
-            _RelationDefinition::SetRelationDef(id)
-        }
-        OccDef::ValuesRelationDef(id) => _RelationDefinition::ValuesRelationDef(id),
-        OccDef::TableFunctionRelationDef(id) => _RelationDefinition::TableFunctionRelationDef(id),
-        _ => panic!("a relation read resolves to a relation definition"),
-    }
+    _RelationDefinition::of(definition)
+        .unwrap_or_else(|| panic!("a relation read resolves to a relation definition"))
 }
 
 fn named_window_namespace(

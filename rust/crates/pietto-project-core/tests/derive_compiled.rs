@@ -171,13 +171,6 @@ impl CompletionPort for Stub {
     fn string_agg_argument_problem(&self, argument: &Realization) -> Option<(String, String)> {
         None
     }
-    fn compiled_joined_sited(
-        &self,
-        records: &_CompiledRecords,
-        executable: &HashSet<Address>,
-    ) -> _Compiled<bool> {
-        Ok(false)
-    }
     fn resolved_port_realization(
         &self,
         tag: &str,

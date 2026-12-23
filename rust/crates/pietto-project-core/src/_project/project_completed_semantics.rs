@@ -631,6 +631,7 @@ impl _ProjectCompletedSemanticRoots {
         let ordered = crate::_project::ordered_value_facts::ordered_value_project_diagnostics(
             ast,
             &semantic_result,
+            &effective_outputs,
             &reported,
         );
         let errors: Vec<_> = ordered.iter().map(|(_, error)| Arc::clone(error)).collect();
@@ -6384,9 +6385,6 @@ pub fn derive_compiled_semantics(
     } else {
         Default::default()
     };
-    if port.compiled_joined_sited(records, &executable)? {
-        return _compiled_fail("COMPILED_OPERATOR");
-    }
     if values.len() != slots.len() {
         return _compiled_fail("COMPILED_BINDING_SLOTS");
     }

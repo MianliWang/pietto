@@ -80,6 +80,8 @@ fn duckdb_table_laws_match_the_oracle() {
                     {
                         got == "For FULL JOIN use direct == comparisons between fields of the two inputs. Combine supported equalities with and. Check the target's comparison domains for other joins."
                     }
+                    // A JOIN `on` admits every operator that a `where` does: no text is left.
+                    (Value::Str(_), Err(_)) => detail == "match_binary_operator_not_admitted",
                     (Value::Str(want), Ok(got)) => want.as_str() == Some(got.as_str()),
                     (Value::Object(_), Err(_)) => true,
                     _ => false,

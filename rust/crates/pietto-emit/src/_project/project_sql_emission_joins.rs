@@ -16,9 +16,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use indexmap::IndexMap;
-use pietto_ast::ast_nodes::{Ast, AuthoredJoinKind, LiteralValue, Span};
+use pietto_ast::ast_nodes::{Ast, AuthoredJoinKind};
 use pietto_plan::_project::project_sql_plan::{
-    _nested_port, ProjectSQLDefinition, ProjectSQLPlan, ProjectSQLPlanRef as Ref, entry_owner,
+    ProjectSQLDefinition, ProjectSQLPlan, ProjectSQLPlanRef as Ref, entry_owner,
 };
 use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression as E;
 use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression;
@@ -43,9 +43,7 @@ use crate::py::BoolOrStr;
 use pietto_plan::_project::project_sql_plan::CompiledSQLPort;
 use pietto_project_base::_project::project_compiled_schema::{Address, SchemaError, Value};
 use pietto_project_core::_project::module_catalog::ProjectDeclarationOccurrence;
-use pietto_project_core::_project::project_completed_semantics::{
-    _Compiled, _CompiledRecords, SINGLE_FILE,
-};
+use pietto_project_core::_project::project_completed_semantics::SINGLE_FILE;
 use pietto_project_core::moved::_project::project_query_block_ir::CompiledIRReference;
 
 /// py: `_project/project_sql_emission_joins.py:28`
@@ -316,155 +314,38 @@ pub fn SITED(expression: &ProjectSQLExpression) -> bool {
     )
 }
 
+/// Whether `expression` is a `same_value` call, which a JOIN `on` admits only in a null-safe
+/// cell (D77.52).
+pub fn same_value_call(expression: &ProjectSQLExpression) -> bool {
+    matches!(expression, E::ProjectSQLScalarCall(call)
+        if call.callee_symbol.namespace == pietto_ir::ir::model::SymbolNamespace::Callable
+            && call.callee_symbol.name == "same_value")
+}
+
 /// py: `_project/project_sql_emission_joins.py:140`
-/// A JOIN elsewhere in the statement does not restrict expressions in an
-/// independent body or in aggregate arguments. Direct joined sites stay narrower.
+/// Whether a statement with a JOIN admits this SITED form or aggregate argument's call: each at
+/// every site but a `same_value` in `on`, and in a MySQL recovery a SELECT item alone.
 pub fn sited_admitted(expression: &ProjectSQLExpression, family: &str) -> bool {
     use pietto_plan::_project::project_sql_plan_expressions::{
         ProjectSQLExpressionRole as Role, ProjectSQLSite as Site,
     };
     let site = expression.site();
-    if let Site::ProjectSQLJoinedSite(site) = &site {
-        return SITED(expression) && site.role == Role::Select;
+    if matches!(&site, Site::ProjectSQLJoinedSite(site) if site.role == Role::Select) {
+        return SITED(expression);
     }
-    if !rows::extended_expressions(family) {
-        return false;
-    }
-    matches!(expression, E::ProjectSQLAggregateArgumentCall(_))
-        || (SITED(expression)
-            && match &site {
-                Site::ProjectSQLExpressionSite(_) => true,
-                Site::ProjectSQLAggregateSite(site) => {
-                    matches!(site.role, Role::Select | Role::Satisfying)
-                }
-                _ => false,
-            })
-}
-
-/// py: `_project/project_sql_emission_joins.py:172`
-/// Whether these record values, through operation operands, hold an operation of one of
-/// `roles` whose operator is not `spared`.
-pub fn _holds(
-    records: &_CompiledRecords,
-    values: &[Value],
-    roles: &[&str],
-    spared: &[(&str, &str)],
-) -> _Compiled<bool> {
-    let python = |class| SchemaError::Python(class);
-    let mut pending: Vec<&Value> = values.iter().collect();
-    let mut seen: HashSet<&Address> = HashSet::new();
-    while let Some(value) = pending.pop() {
-        match value {
-            Value::Tuple(items) => pending.extend(items),
-            Value::Address(address) if address.kind == "operation" && seen.insert(address) => {
-                let record = records.get(address).ok_or(python("KeyError"))?;
-                let operator = record.get("operator")?;
-                // `operator[0] in roles and operator not in spared`: a str operator's first
-                // character is its role (never a SITED one) and it equals no spared pair.
-                let (role, is_spared) = match operator {
-                    Value::Tuple(parts) => {
-                        let role = match parts.first().ok_or(python("IndexError"))? {
-                            Value::Str(role) => Some(role.clone()),
-                            _ => None,
-                        };
-                        let is_spared = spared.iter().any(|(r, n)| {
-                            matches!(parts.as_slice(), [Value::Str(a), Value::Str(b)] if a == r && b == n)
-                        });
-                        (role, is_spared)
-                    }
-                    Value::Str(text) => {
-                        let first = text.chars().next().ok_or(python("IndexError"))?;
-                        (Some(first.to_string()), false)
-                    }
-                    _ => return Err(python("TypeError")),
-                };
-                if role.is_some_and(|role| roles.contains(&role.as_str())) && !is_spared {
-                    return Ok(true);
-                }
-                // `pending.extend(operands)`: a str adds characters, which hold nothing.
-                match record.get("operands")? {
-                    Value::Tuple(items) => pending.extend(items),
-                    Value::Str(_) => {}
-                    _ => return Err(python("TypeError")),
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(false)
-}
-
-/// py: `_project/project_sql_emission_joins.py:190`
-/// The compiled operator roles of SITED.
-pub const SITED_ROLES: &[&str] = &[
-    "between",
-    "conditional",
-    "membership",
-    "cast",
-    "scalar_call",
-];
-
-/// `{records[a].get("owner") for a in executable if a.kind == "join"}`.
-fn joined_owners<'a>(
-    records: &'a _CompiledRecords,
-    executable: &HashSet<Address>,
-) -> _Compiled<Vec<&'a Value>> {
-    let mut owners: Vec<&Value> = Vec::new();
-    for address in executable.iter().filter(|a| a.kind == "join") {
-        let record = records
-            .get(address)
-            .ok_or(SchemaError::Python("KeyError"))?;
-        let owner = record.get("owner")?;
-        if !owners.contains(&owner) {
-            owners.push(owner);
-        }
-    }
-    Ok(owners)
-}
-
-/// py: `_project/project_sql_emission_joins.py:193`
-/// `sited_admitted` at the sites it refuses in either family, for compiled records of a
-/// statement with a JOIN (see the Python docstring).
-/// shortcut: `executable` iterates in hash order, not Python's set order; only which of two
-/// raising records raises first can differ.
-pub fn compiled_joined_sited(
-    records: &_CompiledRecords,
-    executable: &HashSet<Address>,
-) -> _Compiled<bool> {
-    let joined = joined_owners(records, executable)?;
-    if joined.is_empty() {
-        return Ok(false);
-    }
-    for address in executable {
-        let record = records
-            .get(address)
-            .ok_or(SchemaError::Python("KeyError"))?;
-        if address.kind == "join" {
-            if _holds(
-                records,
-                &record.values,
-                SITED_ROLES,
-                &[("scalar_call", "same_value")],
-            )? {
-                return Ok(true);
-            }
-        } else if address.kind == "row" {
-            let stage = record.get("stage")?;
-            let qualify = matches!(stage, Value::Str(s) if s == "qualify");
-            let owned = || -> _Compiled<bool> {
-                Ok(joined.contains(&record.get("owner")?)
-                    && matches!(stage, Value::Str(s) if s == "let" || s == "where"))
-            };
-            if (qualify || owned()?) && _holds(records, &record.values, SITED_ROLES, &[])? {
-                return Ok(true);
+    rows::extended_expressions(family)
+        && match expression {
+            E::ProjectSQLAggregateArgumentCall(_) => true,
+            _ => {
+                SITED(expression)
+                    && !(matches!(site, Site::ProjectSQLMatchSite(_))
+                        && same_value_call(expression))
             }
         }
-    }
-    Ok(false)
 }
 
-/// Whether a statement with a JOIN refuses `expression` where it stands: a call, list, chain,
-/// conditional or cast that `sited_admitted` does not admit there (`admitted_join_shape`).
+/// Whether a statement with a JOIN refuses `expression` where it stands: a form that
+/// `sited_admitted` does not admit there (`admitted_join_shape`).
 pub fn joined_expression_refused(
     expression: &ProjectSQLExpression,
     family: &str,
@@ -516,66 +397,38 @@ pub fn site_word(expression: &ProjectSQLExpression) -> &'static str {
     }
 }
 
-/// The way past the form `expression` that `joined_expression_refused` refuses, by where it stands;
-/// `refused` holds every such form of the statement. Each way keeps the rows of the source as
-/// written, and docs/project-package.md shows it. PostgreSQL and MySQL only.
+/// The way past a `same_value` that a JOIN `on`, or a `where any(...)` filter before a JOIN,
+/// refuses; it keeps the rows of the source as written, and docs/project-package.md shows it.
+/// PostgreSQL and MySQL only; a MySQL recovery refuses other forms too and shows no way.
 pub fn refused_form_way(
     ast: &Ast,
     plan: &ProjectSQLPlan,
     expression: &ProjectSQLExpression,
-    refused: &[(Span, &ProjectSQLExpression)],
     family: &str,
 ) -> Option<String> {
-    use pietto_plan::_project::project_sql_plan_expressions::{
-        ProjectSQLExpressionRole as Role, ProjectSQLSite as Site,
+    use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLSite as Site;
+    let (E::ProjectSQLScalarCall(call), Site::ProjectSQLMatchSite(on)) =
+        (expression, expression.site())
+    else {
+        return None;
     };
-    if !matches!(family, "postgres" | "mysql") {
+    if !matches!(family, "postgres" | "mysql") || !same_value_call(expression) {
         return None;
     }
-    const PAGE: &str = "docs/project-package.md#a-form-beside-a-join";
-    let site = expression.site();
-    let here = |e: &ProjectSQLExpression| Arc::ptr_eq(e.site().r#ref(), site.r#ref());
-    // The operands of a form that comparisons replace where it stands.
-    let read: HashMap<_, _> = plan.expressions.iter().map(|e| (e.r#ref(), e)).collect();
-    let operands = |form: &ProjectSQLExpression| -> Vec<&ProjectSQLExpression> {
-        let refs: Vec<&Arc<Ref>> = match form {
-            E::ProjectSQLBetween(chain) => vec![&chain.value, &chain.lower, &chain.upper],
-            E::ProjectSQLMembership(list) if !list.options.is_empty() => {
-                std::iter::once(&list.value).chain(&list.options).collect()
-            }
-            E::ProjectSQLScalarCall(call) if call.callee_symbol.name == "same_value" => {
-                call.arguments.iter().collect()
-            }
-            _ => Vec::new(),
-        };
-        refs.iter().filter_map(|r| read.get(r).copied()).collect()
-    };
-    let is_none = |e: &&ProjectSQLExpression| {
-        matches!(e, E::ProjectSQLLiteral(read)
-            if matches!(ast.get(read.expression).value, LiteralValue::None))
-    };
-    let values = operands(expression);
-    let mut types = (values.iter())
-        .filter(|e| !is_none(e))
-        .map(|e| e.value_type().resolved_type.name.as_str());
+    let join =
+        (plan.joins.iter()).find(|join| join.site.as_ref().is_some_and(|s| Arc::ptr_eq(s, &on)))?;
+    let values: Vec<&ProjectSQLExpression> = (plan.expressions.iter())
+        .filter(|e| call.arguments.contains(e.r#ref()))
+        .collect();
+    let mut types = (values.iter()).map(|e| e.value_type().resolved_type.name.as_str());
     let first = types.next();
-    // Its comparisons, and the form in any other query, are refused for their types.
+    // Its comparisons, and the call in any other query, are refused for their types.
     let typed = types.any(|name| Some(name) != first)
         || family == "mysql"
             && first == Some("Float")
-            && !matches!(expression, E::ProjectSQLBetween(_))
-            && (values.iter())
-                .filter(|e| !matches!(e, E::ProjectSQLLiteral(_) | E::ProjectSQLBoundLiteral(_)))
-                .count()
-                > 1;
-    let join = match &site {
-        Site::ProjectSQLMatchSite(on) => plan
-            .joins
-            .iter()
-            .find(|join| join.site.as_ref().is_some_and(|s| Arc::ptr_eq(s, on))),
-        _ => None,
-    };
-    if let Some(join) = join.filter(|join| join.kind == AuthoredJoinKind::Full) {
+            && !(values.iter())
+                .any(|e| matches!(e, E::ProjectSQLLiteral(_) | E::ProjectSQLBoundLiteral(_)));
+    if join.kind == AuthoredJoinKind::Full {
         let way = refused_full_way(ast, plan, join, family, typed);
         return Some(if typed {
             way
@@ -589,158 +442,20 @@ pub fn refused_form_way(
     if typed {
         return named_way("PIE-B1003", "comparison_types_not_admitted", family);
     }
-    // The comparisons write an operand twice, which a relation read does not allow
-    // (`relation_read_limit_exceeded`, PIE-S2370).
-    let mut below: HashMap<&Arc<Ref>, Vec<&Arc<Ref>>> = HashMap::new();
-    for operand in &plan.operands {
-        below
-            .entry(&operand.parent)
-            .or_default()
-            .push(&operand.child);
-    }
-    let reads_relation = |operand: &ProjectSQLExpression| {
-        let mut pending = vec![operand.r#ref()];
-        while let Some(parent) = pending.pop() {
-            if matches!(
-                read.get(parent),
-                Some(
-                    E::ProjectSQLRelationScalar(_)
-                        | E::ProjectSQLRelationExists(_)
-                        | E::ProjectSQLRelationMembership(_)
-                )
-            ) {
-                return true;
-            }
-            pending.extend(below.get(parent).into_iter().flatten());
-        }
-        false
-    };
-    // Comparisons pass in every other place, so such a form without another beside it needs no other
-    // query. `None` is no operand of a comparison. A list nests one `or` per item, and an
-    // expression nests at most 450 levels (PIE-S2006).
-    const LONG: usize = 100;
-    let in_place = |e: &ProjectSQLExpression| {
-        let values = operands(e);
-        !values.is_empty()
-            && values.len() <= LONG
-            && !values.iter().any(&is_none)
-            && !values.iter().any(|value| reads_relation(value))
-    };
-    if refused.iter().all(|(_, e)| !here(e) || in_place(e)) {
-        let (form, tests) = match expression {
-            E::ProjectSQLBetween(_) => (
-                "this chained comparison",
-                "`a <= b <= c` as `(a <= b and b <= c)`",
-            ),
-            E::ProjectSQLScalarCall(_) => (
-                "`same_value`",
-                "`same_value(a, b)` as `(a is None and b is None or a is not None and b is not None \
-                 and a == b)`",
-            ),
-            _ => (
-                "this in-list",
-                "`x in (1, 2)` as `(x == 1 or x == 2)` and `x not in (1, 2)` as `(x != 1 and \
-                 x != 2)`",
-            ),
-        };
-        // `resolved_comparison_realization`: PIE-B1005 `decimal_comparison_parameters_conflict`.
-        let scales = if first == Some("Decimal") {
-            format!(
-                " No project compares Decimals of two precisions or scales: there, {SINGLE_FILE}."
-            )
-        } else {
-            String::new()
-        };
-        return Some(format!(
-            "A project statement with a JOIN does not admit {form} here: write {tests}, which gives the \
-             same rows.{scales}"
-        ));
-    }
-    let form = match expression {
-        E::ProjectSQLBetween(_) => "this chained comparison",
-        E::ProjectSQLMembership(_) => "this in-list",
-        E::ProjectSQLConditional(_) => "this conditional",
-        E::ProjectSQLCast(_) => "this cast",
-        _ => "this scalar call",
-    };
-    // A query selects the nested field of an earlier one only beside a JOIN, and `collect` reads an
-    // input over rows that no JOIN made. The LEFT JOIN that brings this input back is a JOIN beside
-    // the later clauses.
-    let nested =
-        definition_of(plan, site.owner()).is_some_and(|own| own.exports.iter().any(_nested_port));
-    let back = if nested {
-        " Where that replaces the input of a nested field or of a `collect`, `left join` this input \
-         back by its unique key."
+    let place = if MEMBERSHIP(join.kind).is_some() {
+        "no `same_value` in a `where any(...)` or `not any(...)` filter before a JOIN"
     } else {
-        ""
+        "`same_value` in a JOIN `on` only in a query that does nothing but join two sources"
     };
-    let stage = helper_query(plan);
-    let joined = format!(
-        "select the joined rows, with it as a column such as `ok = lower(name) == \"x\"`, in {stage}, then \
-         write every later clause in a query that reads that one with `from`."
-    );
-    let mut rewritten: Option<&ProjectSQLJoin> = None;
-    let way = match &site {
-        Site::ProjectSQLMatchSite(_) => {
-            let join = join?;
-            // No earlier query computes a form over a header parameter.
-            let filter = if MEMBERSHIP(join.kind).is_some()
-                && (plan.expressions.iter())
-                    .any(|e| here(e) && matches!(e, E::ProjectSQLParameterRead(_)))
-            {
-                rewritten = Some(join);
-                format!(" {}", parameter_filter_way(join))
-            } else {
-                String::new()
-            };
-            format!(
-                "A project statement with a JOIN does not admit {form} in a JOIN `on` or a filter before a \
-                 JOIN: select it as a column, such as `low = lower(name)`, in {stage} that this one reads \
-                 in place of its input, and match the column.{back} {PAGE} shows a form over both sides or \
-                 over earlier JOINs.{filter}"
-            )
-        }
-        Site::ProjectSQLJoinedSite(on) if matches!(on.role, Role::Where | Role::Let) => {
-            const PLACE: &str = "only directly in a SELECT item, not in its `where` or `let`";
-            if nested {
-                format!(
-                    "A project query with a JOIN admits {form} {PLACE}: {joined}{back} {PAGE} shows it."
-                )
-            } else {
-                format!(
-                    "A project query with a JOIN admits {form} {PLACE}: select the joined rows and the \
-                     columns it reads in {stage}, then write it and every later clause in a query that \
-                     reads that one with `from`."
-                )
-            }
-        }
-        Site::ProjectSQLAggregateSite(_) => format!(
-            "A project statement with a JOIN admits {form} inside an aggregate only as a column: select it \
-             under a name in {stage}, such as `hi = v in (1, 2)`, then aggregate the column in a query \
-             that reads that one with `from`, such as `sum(1 for x in group if x.hi)`."
-        ),
-        Site::ProjectSQLQualifySite(_) if !nested => format!(
-            "A project statement with a JOIN does not admit {form} in `qualify`: select the window and the \
-             columns the form reads in {stage}, then write the form as a `where`, and any `distinct`, \
-             order and limit, in a query that reads that one with `from`."
-        ),
-        Site::ProjectSQLQualifySite(_) => format!(
-            "A project statement with a JOIN does not admit {form} in `qualify`: {joined}{back} {PAGE} \
-             shows a form over a window."
-        ),
-        // `sited_admitted` admits them everywhere else.
-        _ => return None,
-    };
-    let beside = if plan.parameters.is_empty() && join.is_none() && captured(plan, site.owner()) {
-        " What a `let` with `capture` lines gives is a column of that earlier query too, such as `found = \
-         exists seen`."
+    // `resolved_comparison_realization`: PIE-B1005 `decimal_comparison_parameters_conflict`.
+    let scales = if first == Some("Decimal") {
+        format!(" No project compares Decimals of two precisions or scales: there, {SINGLE_FILE}.")
     } else {
-        beside_blocks(plan, site.owner(), rewritten)
+        String::new()
     };
-    let sums = staged_sum(ast, plan, family);
-    // Such as a conditional over Decimals of two scales.
     Some(format!(
-        "{way}{beside}{sums} If it is refused there too, {SINGLE_FILE}."
+        "A project statement admits {place}: write `same_value(a, b)` as `(a is None and b is None \
+         or a is not None and b is not None and a == b)`, which gives the same rows.{scales}"
     ))
 }
 
@@ -765,7 +480,7 @@ pub fn refused_full_way(
     let fields = if family == "mysql" {
         "fields of its two sides that have one type other than Float and are no `TEXT` columns"
     } else {
-        "Int or Float fields of its two sides that have one stored type"
+        "two Int or two Float fields of its two sides"
     };
     let rest = if !typed {
         format!(
@@ -1261,11 +976,15 @@ pub fn full_admissible(
         {
             continue;
         }
-        let full = left
-            .storage
-            .get("kind")
-            .is_some_and(|kind| FULL_STORAGE.iter().any(|k| rows::str_is(kind, k)));
-        if left.tag != "Int" || right.tag != "Int" || !full || left.storage != right.storage {
+        // Its int2, int4 and int8 `=`, mixed widths included, are of one btree and hash family.
+        let full = [left, right].iter().all(|side| {
+            side.tag == "Int"
+                && side
+                    .storage
+                    .get("kind")
+                    .is_some_and(|kind| FULL_STORAGE.iter().any(|k| rows::str_is(kind, k)))
+        });
+        if !full {
             return Some(("PIE-B1003", "full_join_operand_type_not_admitted"));
         }
     }

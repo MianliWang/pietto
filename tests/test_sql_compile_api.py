@@ -905,14 +905,15 @@ PLACES: tuple[tuple[tuple[str, ...], str, str, str, str | None], ...] = (
     ),
     (
         BOTH,
-        f"{JOINED} and coalesce(False, True)\n    select rows.id\n",
+        f"{JOINED} and same_value(others.id, 1)\n    select rows.id\n",
         "join_on_expression_not_admitted",
-        "| the refused expression |",
-        "coalesce(False, True)",
+        "| the call |",
+        "same_value(others.id, 1)",
     ),
     (
         BOTH,
-        f"{JOINED} and others.mood in (rows.mood, rows.mood)\n    select rows.id\n",
+        f"{JOINED} and others.mood == rows.mood and same_value(others.id, 1)\n"
+        "    select rows.id\n",
         "join_on_field_type_missing",
         "such as one typed by an enum, which `check --project` accepts | the field in",
         "others.mood",

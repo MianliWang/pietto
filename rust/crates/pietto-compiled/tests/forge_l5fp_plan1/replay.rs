@@ -430,15 +430,10 @@ pub fn replay_hooked(function: &str, install: Option<Install<'_>>) -> Replayed {
         let statistic = function == "test_a_compiled_mysql_statistic_is_judged_by_its_records";
         let grouped_sum =
             function == "test_each_compiled_reader_refuses_a_renamed_statistic_on_its_own";
-        // A WHERE or LET in a MySQL reader of JOIN output now admits
-        // the same expression as a reader of a single source. The original
-        // build recorded the SQL even though replay used to refuse it.
-        let independent_reader = function == "test_a_compiled_joined_site_keeps_its_limits"
-            && text(get(get(case, "params"), "target")) == "'mysql'"
-            && matches!(
-                text(get(get(case, "params"), "name")).as_str(),
-                "'reader_where_chain'" | "'reader_let_membership'"
-            );
+        // Every site of these cases, in a statement with a JOIN, now admits the same
+        // expression as a reader of a single source. The original build recorded the SQL
+        // even though replay used to refuse it.
+        let independent_reader = function == "test_a_compiled_joined_site_keeps_its_limits";
         let mut bases: Vec<Option<Description>> = Vec::new();
         let mut roots: Vec<Option<Arc<CompiledProjectInput>>> = Vec::new();
         let mut derived: Vec<Option<Arc<CompiledCompletedSemanticResult>>> = Vec::new();

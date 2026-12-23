@@ -564,6 +564,17 @@ def test_a_call_with_an_error_inside_it_reports_that_error_alone(
     )
 
 
+_SEED = """table seed:
+    values(k: Text, n: Int, m: Int | None):
+        "x", 5, 1
+        "y", 5, 2
+"""
+
+
+def _whole(source: str, call: str, *, where: str = "") -> str:
+    return f"query q:\n    from {source}\n{where}    select v = {call}\n"
+
+
 PROJECT_BODIES = (
     _grouped("first(plant, order by sold_at, id)")
     + _grouped(
@@ -610,6 +621,20 @@ PROJECT_BODIES = (
     _grouped(
         "first(k, order by sold_at)", where="    let k2 = plantt\n    let k = k2\n"
     ),
+    # A call inside a composed select item is proven as one that stands alone.
+    _grouped('coalesce(first(pot, order by sold_at), "none")'),
+    _grouped("last(seq, order by id) + first(seq, order by weight, id)"),
+    # The rows of VALUES, and of a table over VALUES or a JOIN, have no unique key.
+    _SEED + _whole("seed", "first(k, order by n)"),
+    _SEED + _whole("seed", "last(k, order by m)"),
+    _SEED + _whole("seed", "last(k, order by m)", where="    where m is not None\n"),
+    _SEED + _whole("seed", "first(k, order by o)", where="    let o = n\n"),
+    _SEED + _whole("seed", "first(k, order by o)", where="    let o = n + 1\n"),
+    _SEED
+    + "table again:\n    from seed\n    select k, n\n"
+    + _whole("again", "first(k, order by n)"),
+    "table sold:\n    from sales\n    let s = shops\n    left join s on s.id == shop_id\n"
+    "    select k = s.name, n = sales.id\n" + _whole("sold", "first(k, order by n)"),
 )
 
 
@@ -646,6 +671,45 @@ def test_a_schema_version_2_project_reports_what_a_file_does(
         )
     assert found[0] == found[1]
     assert (found[0][0] == 0) is (body == PROJECT_BODIES[0])
+
+
+_SHOPS = "table own:\n    from sales\n    select k = plant, n = id\n"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        *(
+            _SHOPS
+            + f"table both:\n    {operator} own, own\n"
+            + _whole("both", "first(k, order by n)")
+            for operator in ("union all", "union distinct", "intersect distinct")
+        ),
+        _whole("generate_series(1, 3, 1) as n", "last(n, order by n)"),
+        _whole("walk", "first(vertex, order by depth)").replace(
+            "    from",
+            "    let walk:\n        recursive union all limit 3:\n            anchor 1\n"
+            "            step 1, 2\n    from",
+        ),
+    ],
+    ids=["union all", "union distinct", "intersect distinct", "series", "walk"],
+)
+def test_a_project_proves_no_order_over_a_set_a_series_or_a_walk(
+    tmp_path, capsys, body: str
+) -> None:
+    """A single file has none of these inputs. No `unique(...)` names one of their rows,
+    also where the operation leaves no two rows the same."""
+    from pietto import cli
+
+    (tmp_path / "pietto.toml").write_text(
+        'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n'
+    )
+    (tmp_path / "main.pietto").write_text(PREFIX + body)
+
+    assert cli.main(["check", "--project", str(tmp_path), "--format", "json"]) == 1
+    rows = json.loads(capsys.readouterr().out)["diagnostics"]
+    assert [row["code"] for row in rows] == ["PIE-S2104"]
+    assert "does not end in a unique key" in rows[0]["message"]
 
 
 # A project lists another relation's projection error first, as in `0.2.0`;

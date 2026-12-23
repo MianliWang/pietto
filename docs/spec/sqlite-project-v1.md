@@ -128,7 +128,8 @@ A typed `values` body admits signed 64-bit integers, finite binary64
 floats, booleans, text without NUL and NULL in optional columns. Each
 occurrence uses a derived `(VALUES ...)` relation with positional SQLite
 column names. The projection restores the declared names. Duplicate rows
-and the sign of a floating zero survive. With no physical input the
+and the sign of a floating zero survive. A query may group these rows by
+their columns, as those of a table. With no physical input the
 contract has an empty `sources` list. It still establishes UTF-8 and
 built-in operators, plus the prepared protocol for parameters.
 `sqlite_file` still opens and validates the file and checks the results.

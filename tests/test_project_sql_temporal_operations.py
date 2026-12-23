@@ -249,8 +249,8 @@ def test_date_join_keys_follow_each_targets_equality_domain(tmp_path, target):
         ]
 
 
-# Only the JOIN ports a relation reads restrict PostgreSQL FULL and both
-# targets' CROSS JOINs beside a Timestamp or UUID field.
+# Only the JOIN ports a relation reads restrict a CROSS JOIN beside a Timestamp or
+# UUID field; a FULL JOIN carries such a column as a LEFT or RIGHT JOIN does.
 JOIN_READS = {
     "select_timestamp": (
         "full join r on rows.id == r.id",
@@ -305,7 +305,7 @@ MOVE_EARLIER = (
     " `from`."
 )
 AS_UNION = (
-    "Write it as a `union all` of a `left join` on its condition and of the rows of `r`"
+    " Write any other FULL JOIN as a `union all` of a `left join` on its condition and of the rows of `r`"
     " without a match; docs/project-package.md#a-full-join-as-a-union-all shows it."
 )
 FIELDS = tuple(name for name, _, _ in probe.TEMPORAL_FIELDS)
@@ -352,10 +352,6 @@ def _hinted(join, tail, suggestion):
             body = f"{head}    {last}\n{tail}".replace("from rows", "from kept")
             body = body.replace("rows.", "kept.")
         refused = "filter before a JOIN"
-    elif join.startswith("full"):
-        refused, way = "FULL JOIN", AS_UNION
-        entry, body = _union("rows", "rows", "{}.id == {}.id", FIELDS)
-        entry, body = entry + "query result:", body + tail.replace("rows.", "l.")
     else:
         (new,) = re.findall(r"`(inner join (?:r|s) on True)`", suggestion)
         old = new.replace("inner", "cross").removesuffix(" on True")
@@ -402,9 +398,10 @@ def test_full_and_cross_joins_admit_unread_temporal_and_uuid_fields(tmp_path, ta
             f"    from rows\n{LETS}    {join}\n" + tail,
             entry="query result:",
         )
-        if target == "mysql" and join.startswith("full"):
+        if join.startswith("full"):
             assert public["status"] == "VERIFIED", public["blockers"]
-            assert " UNION ALL " in public["sql"]
+            whole = " UNION ALL " if target == "mysql" else " FULL JOIN "
+            assert whole in public["sql"]
             assert public["columns"][0]["nullable"] is True
             continue
         assert public["status"] == "BLOCKED", name
@@ -435,7 +432,7 @@ TWICE = "table few:\n    from rows\n    select id, ts\ntable both:\n    union al
         ("", "rows", "{0}.d == {1}.d"),
         ("", "rows", "{0}.u == {1}.u"),
         ("", "rows", "{0}.ts < {1}.ts or {0}.id == {1}.id"),
-        (TWICE, "both", "{0}.id == {1}.id"),
+        (TWICE, "both", "{0}.id == {1}.id and {1}.id > 1"),
     ),
     ids=("date key", "uuid key", "another condition", "set operation"),
 )
@@ -451,7 +448,7 @@ def test_a_refused_full_join_emits_as_a_union(tmp_path, tables, left, on):
         f"{tables}query result:",
     )
     (blocker,) = public["blockers"]
-    assert blocker["suggestion"] == REFUSED_JOIN.format("FULL JOIN", AS_UNION)
+    assert blocker["suggestion"].endswith(AS_UNION)
     read = ("id", "ts") if tables else FIELDS
     entry, body = _union(left, "rows", on, read)
     public = _emitted(
@@ -478,9 +475,8 @@ def test_a_second_full_join_reads_the_first_as_numbered_rows(tmp_path):
         entry,
         **own,
     )
-    assert public["blockers"][0]["suggestion"] == (
-        REFUSED_JOIN.format("FULL JOIN", AS_UNION) + probe.BESIDE_BLOCKS
-    )
+    hint = public["blockers"][0]["suggestion"]
+    assert hint.endswith(AS_UNION) and probe.BESIDE_BLOCKS in hint
     tables, body = _union("seen", "rows", first, ("id", "ts", "ok"), ("id", "ts"))
     blocks = re.sub(r"(?m)^", "    ", tables).replace("    table ", "    let ")
     public = _emitted(
@@ -501,7 +497,7 @@ def test_a_second_full_join_reads_the_first_as_numbered_rows(tmp_path):
         **own,
     )
     (blocker,) = public["blockers"]
-    assert blocker["suggestion"] == REFUSED_JOIN.format("FULL JOIN", AS_UNION)
+    assert blocker["suggestion"].endswith(AS_UNION)
     tables, body = _union("rows", "rows", first)
     tables = re.sub(r"\b(lefts|rights|matched|unmatched|pairs)\b", r"\1_1", tables)
     body = re.sub(r"\b(lefts|rights|pairs)\b", r"\1_1", body)
@@ -532,11 +528,12 @@ def test_an_aggregate_over_a_refused_full_join_goes_to_a_later_query(tmp_path):
     def emitted(name, body, entry):
         return _emitted(tmp_path / name, "postgres", body, sides + entry)
 
-    body = "    from sides\n    let r = sides\n    full join r on sides.id == r.id\n"
+    on = "{0}.id == {1}.id and {1}.id > 1"
+    body = f"    from sides\n    let r = sides\n    full join r on {on.format('sides', 'r')}\n"
     public = emitted("full", body + tail.format("sides"), "query result:")
     (blocker,) = public["blockers"]
-    assert blocker["suggestion"] == REFUSED_JOIN.format("FULL JOIN", AS_UNION)
-    entry, body = _union("sides", "sides", "{}.id == {}.id", ("id", "day", "at"))
+    assert blocker["suggestion"].endswith(AS_UNION)
+    entry, body = _union("sides", "sides", on, ("id", "day", "at"))
     public = emitted("beside", body + tail.format("l"), f"{entry}query result:")
     assert [d["code"] for d in public["diagnostics"]] == ["PIE-S2333"]
     public = emitted(
@@ -629,7 +626,8 @@ def test_a_refused_join_beside_a_project_only_form_gets_a_way_in_the_project(
         ),
     }
     if target == "postgres":
-        refusals["full"] = ("full join r on rows.id == r.{}", "FULL JOIN", AS_UNION, "")
+        on = "{{0}}.id == {{1}}.{0} and {{1}}.{0} > 1"
+        refusals["full"] = (f"full join r on {on}", "", AS_UNION, "")
     for name, (entry, r, where, select, own) in PROJECT_ONLY.items():
         if (target, name) == ("mysql", "table function"):
             continue
@@ -642,7 +640,7 @@ def test_a_refused_join_beside_a_project_only_form_gets_a_way_in_the_project(
                 continue
             root = tmp_path / f"{name}_{kind}".replace(" ", "_")
             key, read = ("k", ("k",)) if r == "days" else ("id", ("id", "ts"))
-            join = join.format(key)
+            join = join.format(key).format("rows", "r")
 
             def emitted(directory, join, *tests):
                 tests = " and ".join(filter(None, tests))
@@ -653,19 +651,24 @@ def test_a_refused_join_beside_a_project_only_form_gets_a_way_in_the_project(
                 )
 
             public = emitted(root, join, where)
-            assert _blockers(public) == [("PIE-B1003", "field_meaning_not_admitted")], (
+            word = "full_join_condition" if kind == "full" else "field_meaning"
+            assert _blockers(public) == [("PIE-B1003", f"{word}_not_admitted")], (
                 name,
                 kind,
             )
-            hint = REFUSED_JOIN.format(refused, way)
-            if name == "capture":
-                hint = hint.replace(
-                    "JOIN. ", "JOIN, or a `let` captures an input that has one. ", 1
-                )
-            assert public["blockers"][0]["suggestion"] == hint, (name, kind)
+            hint = public["blockers"][0]["suggestion"]
+            if kind == "full":
+                assert hint.endswith(way), (name, kind)
+            else:
+                said = REFUSED_JOIN.format(refused, way)
+                if name == "capture":
+                    said = said.replace(
+                        "JOIN. ", "JOIN, or a `let` captures an input that has one. ", 1
+                    )
+                assert hint == said, (name, kind)
             assert not _file_emits(root, target), (name, kind)
             if kind == "full":
-                tables, body = _union("rows", r, "{}.id == {}." + key, right_read=read)
+                tables, body = _union("rows", r, on.format(key), right_read=read)
                 tail = f"    where {where}\n" if where else ""
                 tail = f"{tail}    {select}\n".replace("rows.", "l.")
                 passed = _emitted(

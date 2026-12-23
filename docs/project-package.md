@@ -1289,16 +1289,20 @@ Every emitted blocker includes an actionable `suggestion`, also rendered as its
 text hint. This is an additive change to failure documents after 0.1.6; older
 strict JSON readers must upgrade. VERIFIED documents gain no suggestion field.
 
-JOIN SELECT supports the already reviewed scalar calls, casts,
-conditional and membership expressions, and comparison chains. In PostgreSQL and MySQL projects, an
-independent body in the same statement keeps its ordinary scalar rules.
-For example, a JOIN can read a query whose WHERE calls a function that
-inlines to a conditional. A query that reads JOIN results may also apply a
-scalar call to those results. Each operation must have a supported argument
-and result representation on the selected target.
-Other JOIN expression sites (a joined `let`, WHERE or ON, and the
-QUALIFY of any definition of the statement) and JOIN kinds retain their
-existing limits. Timestamp UNION ALL/DISTINCT uses the existing exact
+In a PostgreSQL or MySQL project a JOIN changes nothing about where a scalar
+call, a cast, a conditional, a literal list or a comparison chain may stand: an
+`on`, a WHERE, a `let`, a `qualify`, a SELECT item and the test of a group's rows
+all take it, in the query with the JOIN and in the queries beside it. Each
+operation must have a supported argument and result representation on the
+selected target. Two exceptions remain: `same_value` in an `on` or in a
+`where any(...)` before a JOIN ([Expressions](language.md#expressions)), and the
+`partition by` and `order by` of a window beside a JOIN, which take only fields:
+a `let` with a computed value is PIE-S2103 there, so compute it in an earlier
+query and join that one. An `on` keeps the filter with its
+JOIN: `left join r on l.id == r.id and lower(r.label) == "x"` returns every row
+of `l`. A FULL JOIN takes only
+[equalities of fields](language.md#mysql-project-full-join).
+Timestamp UNION ALL/DISTINCT uses the existing exact
 civil-microsecond carrier; Timestamp INTERSECT/EXCEPT and other unreviewed
 set carriers remain refused. A finite `Float` column takes part in
 every set form on PostgreSQL, comparing by Float equality (`-0.0 == 0.0`; see
@@ -1687,7 +1691,9 @@ PostgreSQL `uuid_cmp`, of MySQL `BINARY(16)` comparison and of Python
 (`PIE-S2314`), and a Timestamp never compares with a Date.
 [MySQL project FULL JOINs](language.md#mysql-project-full-join) accept
 direct equality keys of type Date, Timestamp and UUID.
-A PostgreSQL FULL JOIN or either target's CROSS JOIN carries a Timestamp or UUID field,
+A PostgreSQL FULL JOIN matches `Int` fields of any two widths and carries every
+Timestamp, Date and UUID field of its inputs, but takes none as its key.
+A CROSS JOIN carries a Timestamp or UUID field,
 unchanged and never output, in a statement that reads no Timestamp, Date or
 UUID field. A statement with such a JOIN (on PostgreSQL not the CROSS JOIN of
 an `unnest` let), or with a `where any(...)` or `not any(...)` filter before a
@@ -1704,7 +1710,6 @@ and its hint names the way that keeps the rows:
   before it to an earlier query, which this one reads with `from`.
 - [A filter that reads a header parameter](#a-filter-that-reads-a-header-parameter)
   becomes a JOIN in a `let` block.
-- [A PostgreSQL FULL JOIN](#a-full-join-as-a-union-all) becomes a `union all`.
 
 Q1 conditionals retain SQL `CASE` order for parameter occurrences (condition,
 true branch, false branch); a bind-safe artifact therefore requires its exact
@@ -1901,9 +1906,7 @@ stage, as `sum(t)` does (PL.48 (1)). On MySQL,
 with `count(-t)`, whose `let` the project keeps as a column of its row
 stage. Over JOIN rows both PostgreSQL and MySQL emit an
 aggregate argument that holds a scalar call such as `lower`, `trim` or `len`
-(`count(lower(r.label))`), while a joined `let t = lower(r.label)` with
-`count(t)` stays BLOCKED with `joined_let_expression_not_admitted` at the
-call: a joined `let` admits such a call only directly in a SELECT item. MySQL
+(`count(lower(r.label))`), written there or read from a joined `let`. MySQL
 emits the same `count`, `count_distinct`, `min` and `max` forms, with a
 non-null `my_bigint` count and the argument's own nullable carrier for an
 extreme, and row expression arguments such as `count(lower(label))`
@@ -2160,7 +2163,7 @@ No `let` block holds `any(...)`, an asof JOIN, an Unnest or a `let` with
 An earlier query takes these, with the JOINs before them, and selects what they
 give, such as `found = exists seen`. The query with the header parameters, or a
 `let` block of it, reads that query. What reads a parameter, or a column of a
-JOIN or a block that reads one, becomes a JOIN in a block:
+JOIN or a block that reads one, becomes a JOIN in a block, as `best` here:
 
 ```pietto PIE-S2345 PIE-S2351 PIE-S2349 PIE-S2346 PIE-S2345 PIE-S2346 PIE-S2345
 shape Order:
@@ -2191,19 +2194,19 @@ table seen_orders:
         where customer_id == orders.customer_id
         select score
     from orders
-    select customer_id, placed, found = exists seen
+    select id, customer_id, placed, found = exists seen
 
-# The rows of `from orders` with `left join c on orders.customer_id == c.id and
-# c.level > low` and `where exists seen and coalesce(c.level, low) > 3`.
+# The rows of `from orders` with `full join c on orders.customer_id == c.id and
+# c.level > low` and `where exists seen or c.level > 3`.
 query seen_by_level(low: Int):
-    let joined_rows:
-        from seen_orders
-        let c = customers
-        left join c on seen_orders.customer_id == c.id and c.level > low
-        select placed = seen_orders.placed, found = seen_orders.found, level = c.level
-    from joined_rows
-    where found and coalesce(level, low) > 3
-    select placed
+    let keyed:
+        from customers
+        select id, level, k = id if level > low else None
+    from seen_orders
+    let c = keyed
+    full join c on seen_orders.customer_id == c.k
+    where seen_orders.found or c.level > 3
+    select placed = seen_orders.placed, level = c.level
 
 # The rows of `from orders` with `left join b on True`, where `b` is `best`, and
 # `where coalesce(b.score, 0) > 3`:
@@ -2226,8 +2229,11 @@ query best_visits(high: Int):
     select placed
 ```
 
-- An INNER or LEFT JOIN on a parameter that stands before them can follow them,
-  as `c` does here. After a RIGHT or FULL JOIN on one they become JOINs too.
+- Each side of a MySQL FULL JOIN selects a column that is never `None`, such as
+  `id` here. A block that numbers its rows is no such side, since MySQL reads it
+  only once.
+- An INNER or LEFT JOIN on a parameter that stands before them can follow them.
+  After a RIGHT or FULL JOIN on one they become JOINs too.
 - A `let` with `capture` lines has only `from`, `where`, `select`, `order by`
   and `limit`. The JOIN that reads it becomes the same JOIN of the input of its
   `from` with its `where` in the `on`, as `v` here, and `scalar best.score`
@@ -2248,8 +2254,8 @@ query best_visits(high: Int):
 - An Unnest whose `on` reads a parameter becomes a CROSS JOIN in an earlier
   query. A JOIN on the unique key of the parent and on that test reads its rows.
 - No `let` block holds a nested field either. It stays in the query that reads
-  the block, as does a `let` that `collect` reads, and
-  [a LEFT JOIN](#a-form-beside-a-join) brings the input of either back there.
+  the block, as does a `let` that `collect` reads, and a LEFT JOIN on its unique
+  key brings the input of either back there.
 
 #### A FULL JOIN as a union all
 
@@ -2277,20 +2283,21 @@ source customers: Customer = postgres.table("shop.customers")
 table matched:
     from orders
     let c = customers
-    left join c on orders.customer_id == c.id
+    left join c on orders.customer_id == c.id and orders.placed >= c.joined
     select order_id = orders.id, customer_id = c.id
 
 table unmatched:
     from customers
     let o = orders
-    left join o on o.customer_id == customers.id
+    left join o on o.customer_id == customers.id and o.placed >= customers.joined
     where o.id is None
     select order_id = o.id, customer_id = customers.id
 
 table pairs:
     union all matched, unmatched
 
-# The rows of `from orders` with `full join c on orders.customer_id == c.id`.
+# The rows of `from orders` with `full join c on orders.customer_id == c.id
+# and orders.placed >= c.joined`.
 query orders_and_customers:
     from pairs
     let o = orders
@@ -2311,14 +2318,13 @@ query orders_and_customers:
 - An aggregate reads the joined rows from one more query. So do both parts of a
   second FULL JOIN. That query selects the two keys and a constant, and no row
   needs a number.
-- A scalar call, list, chain, conditional or cast in the condition goes into the
-  LEFT JOINs [as below](#a-form-beside-a-join).
+- A scalar call, list, chain, conditional or cast in the condition stands in the
+  `on` of both LEFT JOINs, and a `same_value` written [as below](#a-form-beside-a-join).
 - A test over one side needs no `union all`: with `k = id if region == 3 else
-  None` in a query over that side, `full join` matches `k`. On PostgreSQL that
-  FULL JOIN is refused in turn where the statement reads a Date, Timestamp or
-  UUID column through a JOIN. On MySQL, where a header parameter puts `k` in a
-  `let` block and JOINs make the rows of that block, the FULL JOIN reads one more
-  block, which only selects the columns of the first.
+  None` in a query over that side, `full join` matches `k`. On MySQL, where a
+  header parameter puts `k` in a `let` block and JOINs make the rows of that
+  block, the FULL JOIN reads one more block, which only selects the columns of
+  the first.
 - No query of a project compares two types, Decimals of two precisions or
   scales, such as `amount > 1.5`, or, on MySQL, two Float fields. On PostgreSQL a
   header parameter of the field's type can stand for that literal in `k`.
@@ -2429,79 +2435,18 @@ query unvisited_orders(low: Int):
 #### A form beside a JOIN
 
 A project statement with a JOIN admits a scalar call, an in-list, a chained
-comparison, a conditional or a cast directly in a SELECT item. In another place:
+comparison, a conditional or a cast wherever it has a condition, but for
+`same_value` in a JOIN `on` or in a `where any(...)` or `not any(...)` filter
+before a JOIN. These emit only in the null-safe JOIN statements of
+[Expressions](language.md#expressions).
 
-- Outside a FULL JOIN `on`, comparisons in parentheses can replace three forms
-  where they stand. `a <= b <= c` is `(a <= b and b <= c)`. `x in (1, 2)` is
-  `(x == 1 or x == 2)`, and `x not in (1, 2)` is `(x != 1 and x != 2)`.
-  `same_value(a, b)` is `(a is None and b is None or a is not None and b is not
-  None and a == b)`. The ways below serve the other forms, a list with a `None`
-  item or with 100 items or more, and a form that reads a relation, such as
-  `scalar one.h`, which the comparisons would read twice.
-- In a JOIN `on` or a filter before a JOIN, the form becomes a column of a query
-  that is read in place of its input. For a form over the rows of earlier JOINs
-  that query makes those JOINs, and this one reads it with `from`.
-- A form over both sides of a LEFT JOIN becomes a column of their INNER JOIN on
-  the rest of the condition, such as `hits` below, with the unique key of the
-  left side. On MySQL that side needs one, since a query that numbers its rows is
-  read only once there. For a RIGHT JOIN exchange the sides. For an INNER JOIN,
-  test the column in the `where` of a query that reads the joined rows. A filter
-  becomes a JOIN with the distinct keys of the rows of `hits` whose column is
-  true.
-- For a form in a `where` or a row `let`, an earlier query selects the joined
-  rows and the columns that the form reads. The query that reads it has the form
-  and every later clause. For `qualify` the earlier query selects the window
-  too, and the form stands in the `where` of the later one.
-- An aggregate takes a scalar call. Another form there becomes a column of an
-  earlier query.
-- What a `let` with `capture` lines gives becomes a column of the earlier query
-  too, such as `found = exists seen`, since no such `let` captures the rows of a
-  JOIN. In a query with header parameters see
-  [what no `let` block holds](#what-no-let-block-holds).
-- A query selects a nested field of an earlier one only beside a JOIN, and
-  `collect` reads a `let` that captures an input of the query itself. Beside
-  either, the form becomes a column of the joined rows, such as
-  `ok = lower(c.name) == "ann"`, with the unique key of that input. The query
-  that reads them has `where ok` and a LEFT JOIN that brings the input back on
-  the key. A form over a window is a column of one query more.
+- Outside a FULL JOIN `on`, comparisons in parentheses replace the call where it
+  stands, with the same rows. `same_value(a, b)` is `(a is None and b is None or
+  a is not None and b is not None and a == b)`.
 - Some types pass in no query of a project: Decimals of two precisions or scales
   in one form, and Dates in a list with a `None` item. A single file emits them,
   unless the source uses a form that it refuses, such as an imported name, a
   header parameter or a set operation.
-
-```pietto
-shape Order:
-    id: Int
-    customer_id: Int | None
-    qty: Int
-    bonus: Int | None
-    placed: Timestamp
-    order_key = unique(id)
-
-shape Customer:
-    id: Int
-    name: Text
-    vip: Bool
-    customer_key = unique(id)
-
-source orders: Order = postgres.table("shop.orders")
-
-source customers: Customer = postgres.table("shop.customers")
-
-table hits:
-    from orders
-    let c = customers
-    inner join c on orders.customer_id == c.id
-    select order_id = orders.id, name = c.name, ok = (orders.qty if c.vip else orders.bonus) == 3
-
-# The rows of `from orders` with `left join c on orders.customer_id == c.id
-# and (orders.qty if c.vip else orders.bonus) == 3`.
-query orders_with_hits:
-    from orders
-    let h = hits
-    left join h on h.order_id == orders.id and h.ok
-    select placed = orders.placed, name = h.name
-```
 
 ## Installing a release
 

@@ -569,3 +569,46 @@ def test_mysql_text_output_emits_a_paired_s25_file(
     code, output = _s25_emit(tmp_path, capsys, _s25_form("between_fulls"))
     assert code == 0
     assert output.count("UNION ALL") == 3 and output.count("LEFT JOIN LATERAL") == 2
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+@pytest.mark.parametrize(
+    "line",
+    [
+        "    where coalesce(price.amount_cents, 0) in (0, 7)\n",
+        "    let cheap = coalesce(price.amount_cents, 0) in (0, 7)\n    where cheap\n",
+        "    let next = orders\n    left join next on next.id == orders.id"
+        " and coalesce(price.amount_cents, 0) in (0, 7)\n",
+    ],
+    ids=["where", "let", "a later on"],
+)
+def test_a_project_emits_a_scalar_form_beside_an_asof_join(
+    tmp_path: Path, dialect: str, line: str
+) -> None:
+    """The form reads the chosen row: it stands behind the whole test that chooses it."""
+    from pietto.compiler import compile_sql
+
+    source = CANONICAL.replace("postgres.table", f"{dialect}.table")
+    root = cli_public.project(
+        tmp_path,
+        {
+            "main.pietto": source.replace(
+                "    select order_id", line + "    select order_id"
+            ),
+            "contract.json": project_contract(dialect),
+        },
+    )
+    emission = compile_sql(
+        root,
+        module="main.pietto",
+        kind="query",
+        name="order_prices",
+        dialect=dialect,
+        emission_contract="contract.json",
+    )
+    document = json.loads(emission.document)
+    assert document["status"] == "VERIFIED", document
+    chosen, _, after = document["sql"].partition("COALESCE(")
+    assert after.count("COALESCE(") == 0 and " IN (" in after
+    assert "EXISTS (SELECT 1" in chosen
+    assert chosen.count(" LEFT JOIN ") == (2 if "next" in line else 1)

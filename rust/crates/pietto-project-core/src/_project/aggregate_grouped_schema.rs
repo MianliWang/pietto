@@ -1979,9 +1979,13 @@ pub fn _project_relation_topology_reason(upstream_symbol: &Arc<ProjectSymbol>) -
             Some(Reason::DirectSourceConcrete)
         }
         (ProjectSymbolKind::Table, OccDef::Definition(Definition::TableDef(_)))
-        | (ProjectSymbolKind::Query, OccDef::Definition(Definition::QueryDef(_))) => {
-            Some(Reason::RelationUpstreamConcrete)
-        }
+        | (ProjectSymbolKind::Query, OccDef::Definition(Definition::QueryDef(_)))
+        | (
+            ProjectSymbolKind::Table | ProjectSymbolKind::Query,
+            OccDef::Definition(Definition::SetRelationDef(_))
+            | OccDef::ValuesRelationDef(_)
+            | OccDef::TableFunctionRelationDef(_),
+        ) => Some(Reason::RelationUpstreamConcrete),
         _ => None,
     }
 }
@@ -2631,11 +2635,8 @@ pub fn _build_project_aggregate_let_scope_attempt(
     upstream_symbol: &Arc<ProjectSymbol>,
     let_scope_facts: Option<&Arc<ProjectRelationLetScopeFacts>>,
 ) -> (Option<Arc<ProjectRelationLetScopeFacts>>, Option<Reason>) {
-    let upstream_definition = match &upstream_symbol.definition {
-        OccDef::Definition(Definition::SourceDef(id)) => _RelationDefinition::SourceDef(*id),
-        OccDef::Definition(Definition::TableDef(id)) => _RelationDefinition::TableDef(*id),
-        OccDef::Definition(Definition::QueryDef(id)) => _RelationDefinition::QueryDef(*id),
-        _ => return (None, Some(Reason::ConflictingAggregateOrGroupedFacts)),
+    let Some(upstream_definition) = _RelationDefinition::of(&upstream_symbol.definition) else {
+        return (None, Some(Reason::ConflictingAggregateOrGroupedFacts));
     };
     let let_clause = *rel!(ast, definition, let_clause);
     let facts = match let_scope_facts {

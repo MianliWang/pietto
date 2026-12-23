@@ -231,8 +231,8 @@ JOIN stage.
   subtracts or adds that distance. The supported frames preserve the resolved
   exclusion.
   `ignore nulls` and `from last` remain unavailable.
-- A nonempty typed VALUES relation can supply the result directly, feed
-  a later block, or accompany a physical Arrow input. The admitted literal
+- A nonempty typed VALUES relation can supply the result directly, be
+  grouped, feed a later block, or accompany a physical Arrow input. The admitted literal
   types are `Int`, `Bool`, `Float` and
   `Text`, including typed NULLs. With no physical source, pass `access=()`.
   Use literal preservation and omit query parameters in these staged forms.

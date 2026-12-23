@@ -618,8 +618,8 @@ pub fn refused_join_of<'a>(
     refused_join(bundle_plan(bundle)?, family)
 }
 
-/// The first JOIN whose rows `operations_admitted` refuses: a FULL or CROSS JOIN (but a proved
-/// MySQL FULL JOIN and the CROSS JOIN of an Unnest), or the SEMI or ANTI JOIN of a
+/// The first JOIN whose rows `operations_admitted` refuses: a CROSS JOIN (but that of an
+/// Unnest), a FULL JOIN of a MySQL recovery, or the SEMI or ANTI JOIN of a
 /// `where any(...)` or `not any(...)` filter before a JOIN, in a statement that reads a Date,
 /// Timestamp or UUID through a JOIN.
 fn refused_join<'a>(
@@ -641,10 +641,9 @@ fn refused_join<'a>(
     }
     plan.joins.iter().find(|join| {
         !matches!(join.kind, Kind::Inner | Kind::Left | Kind::Right)
-            // Each arm of a proved MySQL FULL reads the very same
+            // PostgreSQL's FULL JOIN, and each arm of a proved MySQL one, reads the very same
             // identified columns as an admitted LEFT or RIGHT JOIN.
             && !(join.kind == Kind::Full
-                && family == "mysql"
                 && super::project_sql_emission_rows::extended_expressions(family))
             && !(join.kind == Kind::Cross
                 && plan

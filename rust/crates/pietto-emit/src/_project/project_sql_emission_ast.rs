@@ -1864,9 +1864,9 @@ pub fn _emission_blockers(
                     ))
                 })
         };
-        // A call, list, chain, conditional or cast that a statement with a JOIN refuses where
-        // it stands is the cause: its own blocker names its clause and its place, and no
-        // clause or JOIN is named beside it.
+        // A call or another form that a statement with a JOIN refuses where it stands is the
+        // cause: its own blocker names its clause and its place, and no clause or JOIN is named
+        // beside it.
         let mut refused: Vec<(Span, &ProjectSQLExpression)> = if plan.joins.is_empty() {
             Vec::new()
         } else {
@@ -1920,7 +1920,7 @@ pub fn _emission_blockers(
                     _ => span.clone(),
                 };
                 let detail = joining::site_word(expression);
-                let way = joining::refused_form_way(ast, &plan, expression, &refused, family);
+                let way = joining::refused_form_way(ast, &plan, expression, family);
                 let subject = expression.r#ref();
                 result.push(hinted_problem(
                     "PIE-B1003",
@@ -2132,6 +2132,38 @@ pub fn _emission_blockers(
             BlockerSubject::Other,
             location,
         )));
+    }
+    // Outside a JOIN, a MySQL recovery groups the rows of a source, table or query alone: no
+    // native qualification has run a grouping over VALUES, a set, a table function or a walk
+    // (D77.67).
+    if family == "mysql" && !rows::extended_expressions(family) {
+        use pietto_ast::ast_nodes::Definition;
+        use pietto_plan::py::ProjectAggregateGroupedClauseReadinessOrProjectConcreteJoinedAggregationEtc15dfb4 as Grouping;
+        use pietto_project_core::py::DefinitionOrValuesRelationDefEtcab6652 as Occurrence;
+        for aggregation in &plan.aggregations {
+            if matches!(
+                aggregation.authority.source,
+                Grouping::ProjectAggregateGroupedClauseReadiness(_)
+            ) && plan.input_uses.iter().any(|input| {
+                Arc::ptr_eq(&input.consumer, &aggregation.definition)
+                    && !matches!(
+                        input.binding.target_occurrence.definition,
+                        Occurrence::Definition(
+                            Definition::SourceDef(_)
+                                | Definition::TableDef(_)
+                                | Definition::QueryDef(_)
+                        )
+                    )
+            }) {
+                add(
+                    &mut result,
+                    "PIE-B1003",
+                    "query_shape_not_admitted",
+                    &aggregation.r#ref,
+                    None,
+                );
+            }
+        }
     }
     for source in &plan.sources {
         let declared = Some(ast.get(source.declaration).span.clone());
@@ -3945,7 +3977,10 @@ pub fn _join_body(
             let typed = join.kind == AuthoredJoinKind::Full
                 && matches!(
                     detail,
-                    "comparison_types_not_admitted" | "decimal_comparison_parameters_conflict"
+                    "comparison_types_not_admitted"
+                        | "decimal_comparison_parameters_conflict"
+                        | "between_types_not_admitted"
+                        | "membership_types_not_admitted"
                 );
             let way = typed.then(|| joining::refused_full_way(ast, &plan, join, family, true));
             hinted_problem(code, detail, on, site_span(), way)

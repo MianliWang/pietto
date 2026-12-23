@@ -50,8 +50,7 @@ use crate::_project::row_expression_type_facts::{
     project_row_schema_to_semantic_row_schema,
 };
 use crate::py::{
-    DefinitionOrValuesRelationDefEtcab6652 as OccDef, GroupByItemOrExpressionOrOrderItem as Source,
-    NameExprOrCallExpr, NameExprOrDottedNameExpr,
+    GroupByItemOrExpressionOrOrderItem as Source, NameExprOrCallExpr, NameExprOrDottedNameExpr,
     ProjectAggregateSchemaFactsOrProjectGroupedSchemaFacts as Candidate,
     ProjectAnyGroupKeyFactOrSelectItem as Target,
 };
@@ -209,16 +208,6 @@ fn group_by_derived(
     match *definition {
         _DerivedRelation::TableDef(id) => D::TableDef(id),
         _DerivedRelation::QueryDef(id) => D::QueryDef(id),
-    }
-}
-
-/// `upstream_symbol.definition` when it is a `SourceDef`, `TableDef` or `QueryDef`.
-fn upstream_relation(symbol: &ProjectSymbol) -> Option<_RelationDefinition> {
-    match symbol.definition {
-        OccDef::Definition(Definition::SourceDef(id)) => Some(_RelationDefinition::SourceDef(id)),
-        OccDef::Definition(Definition::TableDef(id)) => Some(_RelationDefinition::TableDef(id)),
-        OccDef::Definition(Definition::QueryDef(id)) => Some(_RelationDefinition::QueryDef(id)),
-        _ => None,
     }
 }
 
@@ -1562,7 +1551,6 @@ pub fn _readiness_of_evidence(
             ast,
             definition,
             input_schema,
-            upstream_symbol,
             finalization,
             &evidence.outputs,
             let_scope_facts,
@@ -1901,7 +1889,6 @@ pub fn _satisfying_facts(
     ast: &mut Ast,
     definition: &_DerivedRelation,
     input_schema: &Arc<ProjectRowSchema>,
-    upstream_symbol: &Arc<ProjectSymbol>,
     finalization: &Arc<ProjectAggregateGroupedSchemaFinalization>,
     outputs: &Outputs,
     let_scope_facts: Option<&Arc<ProjectRelationLetScopeFacts>>,
@@ -1913,7 +1900,6 @@ pub fn _satisfying_facts(
 ) {
     use ProjectAggregateGroupedClauseReadinessReason as R;
     use ProjectAggregateGroupedClauseReadinessStatus as S;
-    use pietto_semantic::semantic::relations::RelationDefinition;
     if rel!(ast, definition, group_by_clause).is_none() {
         return (
             Vec::new(),
@@ -1929,38 +1915,7 @@ pub fn _satisfying_facts(
         .expect("a concrete finalization has a schema");
     let semantic_input = project_row_schema_to_semantic_row_schema(input_schema, false);
     let semantic_output = project_row_schema_to_semantic_row_schema(output_schema, false);
-    let Some(upstream_definition) = upstream_relation(upstream_symbol) else {
-        return (
-            Vec::new(),
-            Some(S::Unknown),
-            Some(R::UnavailableClauseDependency),
-            None,
-        );
-    };
     let semantic = semantic_derived(definition);
-    let mut source_row_schemas = IndexMap::new();
-    let mut relation_row_schemas = IndexMap::from([(semantic, semantic_output)]);
-    let resolved = match upstream_definition {
-        _RelationDefinition::SourceDef(id) => {
-            source_row_schemas.insert(id, Arc::clone(&semantic_input));
-            RelationDefinition::SourceDef(id)
-        }
-        _RelationDefinition::TableDef(id) => {
-            relation_row_schemas.insert(
-                pietto_semantic::py::TableDefOrQueryDef::TableDef(id),
-                Arc::clone(&semantic_input),
-            );
-            RelationDefinition::TableDef(id)
-        }
-        _RelationDefinition::QueryDef(id) => {
-            relation_row_schemas.insert(
-                pietto_semantic::py::TableDefOrQueryDef::QueryDef(id),
-                Arc::clone(&semantic_input),
-            );
-            RelationDefinition::QueryDef(id)
-        }
-        _ => unreachable!("upstream_relation gives a source, table or query"),
-    };
     let let_expressions = match let_scope_facts {
         Some(facts) => facts.binding_expressions.clone(),
         None => pietto_semantic::semantic::let_bindings::admitted_relation_let_expressions(
@@ -1992,7 +1947,6 @@ pub fn _satisfying_facts(
             );
         }
     }
-    let from_clause = *rel!(ast, definition, from_clause);
     let script = script_of(ast, definition);
     let value_types =
         let_scope_facts.map(|facts| IndexMap::from([(semantic, facts.value_types.clone())]));
@@ -2000,15 +1954,15 @@ pub fn _satisfying_facts(
         pietto_semantic::semantic::satisfying::check_satisfying_clauses(
             ast,
             script,
-            &IndexMap::from([(from_clause, resolved)]),
-            &source_row_schemas,
-            &relation_row_schemas,
+            &IndexMap::new(),
+            &IndexMap::new(),
+            &IndexMap::from([(semantic, semantic_output)]),
             Some(&IndexMap::from([(semantic, let_expressions.clone())])),
             value_types.as_ref(),
             None,
             false,
             Some(&projection_types),
-            None,
+            Some(&IndexMap::from([(semantic, semantic_input)])),
         );
     if !diagnostics.is_empty() {
         let codes: HashSet<&str> = diagnostics.iter().map(|item| item.code.as_str()).collect();
@@ -2331,7 +2285,7 @@ pub fn _no_group_order_reason(
 ) -> Option<ProjectAggregateGroupedClauseReadinessReason> {
     use ProjectAggregateGroupedClauseReadinessReason as R;
     let order_by_clause = (*rel!(ast, definition, order_by_clause))?;
-    let Some(upstream_definition) = upstream_relation(upstream_symbol) else {
+    let Some(upstream_definition) = _RelationDefinition::of(&upstream_symbol.definition) else {
         return Some(R::UnavailableClauseDependency);
     };
     let let_facts = match let_scope_facts {

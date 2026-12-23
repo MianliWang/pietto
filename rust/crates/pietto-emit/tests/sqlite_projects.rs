@@ -187,7 +187,7 @@ fn replay(var: &str, fixture: &str) -> usize {
         } else if expected_stdout.contains("full_join_operand_type_not_admitted") {
             expected_stdout = expected_stdout.replace(
                 "Use the documented JOIN kind and direct equality domain for this target, or keep this JOIN in check/plan. Arbitrary ON expressions and MySQL FULL JOIN are not admitted.",
-                "A FULL JOIN `on` takes only equalities, joined by `and`, between Int or Float fields of its two sides that have one stored type. Put a test over one side in the key of that side, in an earlier query that the JOIN reads, such as `k = id if region == 3 else None`. Write any other FULL JOIN as a `union all` of a `left join` on its condition and of the rows of `o` without a match; docs/project-package.md#a-full-join-as-a-union-all shows it.",
+                "A FULL JOIN `on` takes only equalities, joined by `and`, between two Int or two Float fields of its two sides. Put a test over one side in the key of that side, in an earlier query that the JOIN reads, such as `k = id if region == 3 else None`. Write any other FULL JOIN as a `union all` of a `left join` on its condition and of the rows of `o` without a match; docs/project-package.md#a-full-join-as-a-union-all shows it.",
             );
         }
         let expected = (

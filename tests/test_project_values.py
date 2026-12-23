@@ -190,40 +190,43 @@ COMPUTED_KEY = (
     "    let big = 1 if id > 1 else 0\n    group by:\n        big\n"
     "    select:\n        b = big\n        total = count()\n"
 )
-# A VALUES input keeps the limits of a set operation input: grouping over it,
-# by a field or a computed key, with or without JOIN, has no completion yet.
 GROUPED = {
-    "computed_key_over_a_let": (
-        "query q:\n" + SEED_LET + "    from seed\n" + COMPUTED_KEY,
-        (5, 16),
-    ),
-    "computed_key_over_a_values_query": (
-        SEED_QUERY + "query q:\n    from v\n" + COMPUTED_KEY,
-        (8, 15),
-    ),
-    "field_key_over_a_values_query": (
-        SEED_QUERY + "query q:\n    from v\n    group by:\n        id\n"
-        "    select:\n        id\n        total = count()\n",
-        (8, 14),
-    ),
-    "joined_computed_key_over_a_let": (
-        "query q:\n"
-        + SEED_LET
-        + "    from lhs\n    let s = seed\n    inner join s on lhs.id == s.id\n"
-        + COMPUTED_KEY.replace("if id", "if s.id"),
-        (5, 18),
-    ),
+    "computed_key_over_a_let": "query q:\n"
+    + SEED_LET
+    + "    from seed\n"
+    + COMPUTED_KEY,
+    "computed_key_over_a_values_query": SEED_QUERY
+    + "query q:\n    from v\n"
+    + COMPUTED_KEY,
+    "field_key_over_a_values_query": SEED_QUERY
+    + "query q:\n    from v\n    group by:\n        id\n"
+    "    select:\n        id\n        total = count()\n",
+    "no_key_over_a_let": "query q:\n"
+    + SEED_LET
+    + "    from seed\n    select:\n        total = count()\n        top = max(id)\n",
+    "key_over_a_set_of_values": "query q:\n"
+    + SEED_LET
+    + "    let both:\n        union all:\n            from seed\n            from seed\n"
+    "    from both\n    group by t\n    select t, total = count_distinct(id)\n",
 }
 
 
 @pytest.mark.parametrize("case", sorted(GROUPED))
-def test_grouping_over_a_values_input_is_refused(tmp_path: Path, case: str) -> None:
-    body, (line, end_line) = GROUPED[case]
-    message = "Project relation semantic completion is unavailable: q"
-    assert _check(tmp_path, body) == (
-        1,
-        [("PIE-S2333", message, line, 1, end_line, 24)],
+def test_grouping_over_a_values_input_completes(tmp_path: Path, case: str) -> None:
+    assert _check(tmp_path, GROUPED[case]) == (0, [])
+
+
+def test_grouping_over_a_join_of_a_values_input_is_refused(tmp_path: Path) -> None:
+    """The JOIN gives the rows no known grain, so nothing proves that an
+    aggregate reads each row once."""
+    body = (
+        "query q:\n"
+        + SEED_LET
+        + "    from lhs\n    let s = seed\n    inner join s on lhs.id == s.id\n"
+        + COMPUTED_KEY.replace("if id", "if s.id")
     )
+    message = "Project relation semantic completion is unavailable: q"
+    assert _check(tmp_path, body) == (1, [("PIE-S2333", message, 5, 1, 18, 24)])
 
 
 def test_a_values_let_may_be_read_twice_and_forward(tmp_path: Path) -> None:

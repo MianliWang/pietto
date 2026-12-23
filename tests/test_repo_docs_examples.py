@@ -363,7 +363,6 @@ def test_the_queries_for_what_a_project_refuses_emit(
         "orders_over_credit",
         "visited_orders",
         "unvisited_orders",
-        "orders_with_hits",
     ]
 
 

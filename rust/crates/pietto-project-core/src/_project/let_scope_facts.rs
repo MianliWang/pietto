@@ -27,6 +27,22 @@ pub enum _RelationDefinition {
         pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::TableFunctionRelationDef>,
     ),
 }
+impl _RelationDefinition {
+    /// `definition` where a FROM can read it, else `None`.
+    pub fn of(definition: &crate::py::DefinitionOrValuesRelationDefEtcab6652) -> Option<Self> {
+        use crate::py::DefinitionOrValuesRelationDefEtcab6652 as Occurrence;
+        use pietto_ast::ast_nodes::Definition;
+        Some(match *definition {
+            Occurrence::Definition(Definition::SourceDef(id)) => Self::SourceDef(id),
+            Occurrence::Definition(Definition::TableDef(id)) => Self::TableDef(id),
+            Occurrence::Definition(Definition::QueryDef(id)) => Self::QueryDef(id),
+            Occurrence::Definition(Definition::SetRelationDef(id)) => Self::SetRelationDef(id),
+            Occurrence::ValuesRelationDef(id) => Self::ValuesRelationDef(id),
+            Occurrence::TableFunctionRelationDef(id) => Self::TableFunctionRelationDef(id),
+            _ => return None,
+        })
+    }
+}
 
 /// py: `_project/let_scope_facts.py:62`
 pub fn _readonly_mapping<Key: Clone + std::hash::Hash + Eq, Value: Clone>(

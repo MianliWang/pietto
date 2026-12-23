@@ -86,8 +86,6 @@ mod rows_carriers;
 mod rows_tables;
 #[path = "serialize_integrity.rs"]
 mod serialize_integrity;
-#[path = "sited_oracle.rs"]
-mod sited_oracle;
 #[path = "sqlite_emission.rs"]
 mod sqlite_emission;
 #[path = "sqlite_laws.rs"]

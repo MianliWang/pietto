@@ -423,7 +423,7 @@ pub const _ACTIONS: &[(&str, &str)] = &[
     ),
     (
         "join_shape_not_admitted",
-        "Use the admitted JOIN shape and scalar SELECT projection, or keep this query in check/plan; complex ON, joined LET and WHERE sites remain separately restricted.",
+        "Use an admitted JOIN shape, or keep this query in check/plan.",
     ),
     (
         "select_expression_not_admitted",

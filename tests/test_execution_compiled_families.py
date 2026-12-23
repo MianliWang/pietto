@@ -302,7 +302,7 @@ def test_integer_order_survives_bundle_replay(
         # An alias of a selected value is a column; MySQL refuses the form itself.
         word = "order_key" if projection == "id" else "form"
         _assert_order_unqualified(
-            tmp_path, query, bundle, source, f"recovery_{word}_not_admitted"
+            tmp_path, query, bundle, source, word=f"recovery_{word}_not_admitted"
         )
 
 
@@ -648,15 +648,15 @@ def test_a_mysql_set_of_float_rows_loads_and_is_not_recovered(tmp_path, form, po
     query, bundle = _assert_replays(tmp_path, "query", "result", policy)
     source = json.loads(item["contract"])["sources"][0]
     _assert_order_unqualified(
-        tmp_path, query, bundle, source, "recovery_form_not_admitted"
+        tmp_path, query, bundle, source, word="recovery_form_not_admitted"
     )
 
 
-def _assert_order_unqualified(tmp_path, query, bundle, source, word):
+def _assert_order_unqualified(tmp_path, query, bundle, *sources, word):
     """Both R2 entry points must reject the form before opening the workspace."""
     from pietto import execution
 
-    namespace = source["relation"]["namespace"]
+    namespace = sources[0]["relation"]["namespace"]
     if query.dialect == "mysql":
         access = execution.MySQLAccess(
             "mysql.example.test", 3306, namespace, "reader", "pw", "/ca.pem", "reader"
@@ -667,18 +667,21 @@ def _assert_order_unqualified(tmp_path, query, bundle, source, word):
             "postgres.example.test", 5432, "db", "reader", "pw"
         )
         premise = execution.PostgresDeploymentPremise((namespace, "pg_catalog"))
-    requirement = execution.R2SourceInput(
-        namespace,
-        source["relation"]["name"],
-        "provider",
-        "v1",
-        "r1",
-        namespace,
-        "registry",
-        "SELECT 1",
-        (source["fields"][0]["column"],),
-        "reader",
-        "retained",
+    requirements = tuple(
+        execution.R2SourceInput(
+            namespace,
+            each["relation"]["name"],
+            "provider",
+            "v1",
+            "r1",
+            namespace,
+            "registry",
+            "SELECT 1",
+            (each["fields"][0]["column"],),
+            "reader",
+            "retained",
+        )
+        for each in sources
     )
     workspace = execution.WorkspaceRef(str(tmp_path / "absent"), "ws-" + "0" * 32)
     operation = execution.new_operation()
@@ -688,7 +691,7 @@ def _assert_order_unqualified(tmp_path, query, bundle, source, word):
         execution.save_recoverable(
             workspace,
             query,
-            source_requirements=(requirement,),
+            source_requirements=requirements,
             operation=operation,
             route=route,
             access=access,
@@ -707,7 +710,7 @@ def _assert_order_unqualified(tmp_path, query, bundle, source, word):
             accepted_compatibility=bundle.compatibility,
             purpose="replay",
             seconds=60,
-            source_requirements=(requirement,),
+            source_requirements=requirements,
             operation=operation,
             route=route,
             access=access,
@@ -716,6 +719,149 @@ def _assert_order_unqualified(tmp_path, query, bundle, source, word):
         )
     for refusal in (save, restore):
         assert (refusal.value.code, refusal.value.detail) == ("PIE-R1004", word)
+
+
+@pytest.mark.parametrize(
+    "clauses",
+    (
+        "left join r on lhs.id == r.id and abs(r.key) == 1\n    select a = lhs.id",
+        "left join r on lhs.id == r.id\n    where r.key in (1, 2)\n    select a = lhs.id",
+        "left join r on lhs.id == r.id\n    let k = coalesce(r.key, 0)\n"
+        "    where k == 0\n    select a = lhs.id",
+        "left join r on lhs.id == r.id\n"
+        "    select:\n        a = lhs.id\n"
+        "        n = row_number() window(order by lhs.id)\n    qualify n < 3 and 1 <= r.key <= 2",
+    ),
+    ids=["on", "where", "let", "qualify"],
+)
+def test_a_mysql_recovery_refuses_a_scalar_form_that_a_join_query_opened(
+    tmp_path, clauses
+):
+    """Pietto 0.1.11 refused each of them, and emitted the `==` neighbour."""
+    head = "query result:\n    from lhs\n    let r = rhs\n    "
+    neighbour = "left join r on lhs.id == r.id and r.key == 1\n    select a = lhs.id"
+    _assert_mysql_recovery_opens(tmp_path, head + neighbour, form=head + clauses)
+
+
+_BOTH = """table lefts:
+    from lhs
+    select id, k = key
+
+table rights:
+    from rhs
+    select id, k = key
+
+table both:
+    {} lefts, rights
+
+"""
+_GROUPS = "    group by k\n    select k, c = count(), m = max(id)"
+_BY_KEY = _BOTH + "query result:\n    from both\n" + _GROUPS
+
+
+@pytest.mark.parametrize(
+    ("form", "neighbour"),
+    (
+        # Read through one more table, or in a JOIN, a set is grouped as before.
+        (
+            _BY_KEY.format("union all"),
+            (_BOTH + "table rows:\n    from both\n    select id, k\n\n").format(
+                "union all"
+            )
+            + "query result:\n    from rows\n"
+            + _GROUPS,
+        ),
+        (
+            _BY_KEY.format("union distinct"),
+            _BOTH.format("union distinct")
+            + "query result:\n    from lhs\n    left join both on both.id == lhs.id\n"
+            "    group by lhs.key\n    select k = lhs.key, c = count()",
+        ),
+        (
+            _BOTH.format("intersect distinct")
+            + "query result:\n    from both\n    select c = count()",
+            _BOTH.format("intersect distinct")
+            + "query result:\n    from both\n    select id, k",
+        ),
+        (
+            _BY_KEY.format("union all").replace("query result", "table counted")
+            + "\n\nquery result:\n    from lhs\n    let r = rhs\n"
+            "    left join r on lhs.id == r.id\n"
+            "    left join counted on counted.k == lhs.id\n"
+            "    select a = lhs.id, b = r.id, c = counted.c",
+            None,
+        ),
+        (
+            "query result:\n    let walk:\n        recursive union all limit 4:\n"
+            "            anchor lhs.id\n            step rhs.id, rhs.key\n"
+            "    from walk\n    group by vertex\n    select vertex, c = count()",
+            None,
+        ),
+    ),
+    ids=["union all", "union distinct", "intersect, no key", "read again", "walk"],
+)
+def test_a_mysql_recovery_refuses_a_group_over_a_set_or_a_walk(
+    tmp_path, form, neighbour
+):
+    """Pietto 0.1.11 grouped the rows of a source, table, query or JOIN alone."""
+    _assert_mysql_recovery_opens(tmp_path, neighbour, form=form)
+
+
+def _assert_mysql_recovery_opens(tmp_path, neighbour, *, form):
+    """R2 refuses ``form`` for its shape, and takes ``neighbour`` as far as the workspace."""
+    import _pietto_sql_emission as probe
+
+    word = "recovery_form_not_admitted"
+    for name, body in (("form", form), ("neighbour", neighbour)):
+        if body is None:
+            continue
+        root = tmp_path / name
+        item = probe.join_witness("mysql", body + "\n")
+        probe.write_case(root, item["source"])
+        (root / "contract.json").write_text(item["contract"], encoding="utf-8")
+        query, bundle = _assert_replays(root, "query", "result", "preserve")
+        sources = json.loads(item["contract"])["sources"]
+        if name == "form":
+            _assert_order_unqualified(root, query, bundle, *sources, word=word)
+        else:
+            with pytest.raises(AssertionError, match="PIE-R1009"):
+                _assert_order_unqualified(root, query, bundle, *sources, word=word)
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+@pytest.mark.parametrize(
+    "query",
+    (
+        "query result:\n{}    let v = any(c.id == r.key for c in rhs)\n"
+        "    group by v\n    select v, c = count()\n",
+        "query result:\n{}    let v = any(c.key == 1 for c in rhs)\n"
+        "    group by v\n    select v, c = count()\n",
+        "query result:\n{}    let v = (1 if any(c.id == lhs.key and any(d.id == c.key"
+        " for d in lhs) for c in rhs) else 0)\n"
+        "    group by lhs.key\n    select k = lhs.key, m = max(v)\n",
+        "query result(add: Int):\n{}    let v = r.key + add\n"
+        "    group by lhs.key\n    select k = lhs.key, c = count(v)\n",
+    ),
+    ids=["any", "any without a capture", "any in any", "parameter"],
+)
+def test_a_group_over_a_join_compiles_a_let_that_reads_more_than_its_rows(
+    tmp_path, target, query
+):
+    """The rows of an `any(...)` and a header parameter are no field of a JOIN input."""
+    import _pietto_sql_emission as probe
+
+    rows = "    from lhs\n    let r = rhs\n    left join r on lhs.id == r.id\n"
+    for policy in ("preserve", "bind-safe"):
+        root = tmp_path / policy
+        # Both policies declare the parameter protocol, which a header parameter needs.
+        item = probe.join_witness(
+            target, query.format(rows), policy="bind_safe_literals"
+        )
+        # The key keeps an aggregate from reading a row twice.
+        source = item["source"].replace("| None\n", "| None\n    row = unique(id)\n", 1)
+        probe.write_case(root, source)
+        (root / "contract.json").write_text(item["contract"], encoding="utf-8")
+        _assert_replays(root, "query", "result", policy, target)
 
 
 def _refusal(bundle, payload):

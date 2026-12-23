@@ -84,8 +84,6 @@ def _series(arguments: str, binding: str = "n") -> str:
 
 
 # A body's own error is reported alone: the query that reads it follows it.
-# A body that the query cannot read yet is the query's own PIE-S2333.
-FOLLOW_ON = ("PIE-S2333", "Project relation semantic completion is unavailable: q")
 DIAGNOSTICS = {
     "other_function": (
         _series("1, 3, 1").replace("generate_series", "generate_seriez"),
@@ -146,17 +144,6 @@ DIAGNOSTICS = {
         [
             ("PIE-S2375", NOT_A_FIXED_INTEGER, 5, 26, 5, 30),
         ],
-    ),
-    # As for a VALUES upstream, aggregating directly over the input waits.
-    "aggregated": (
-        "query q:\n    from generate_series(1, 3, 1) as n\n    select:\n"
-        "        c = count()\n",
-        [(*FOLLOW_ON, 4, 1, 7, 20)],
-    ),
-    "grouped": (
-        "query q:\n    from generate_series(1, 3, 1) as n\n    group by:\n"
-        "        n\n    select:\n        n\n        c = count()\n",
-        [(*FOLLOW_ON, 4, 1, 10, 20)],
     ),
     "zero_step": (
         _series("1, 3, 0"),

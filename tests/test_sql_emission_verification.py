@@ -931,21 +931,6 @@ def test_mysql_full_reads_each_bound_input_once_and_preserves_types(variant):
     ]
 
 
-def test_a_full_equality_outside_the_reviewed_int_pairing_is_refused():
-    item = probe.join_witness("postgres", FULL.format("lhs.key == r.key"))
-    assert _build(item)["status"] == "VERIFIED"
-    contract = json.loads(item["contract"])
-    contract["sources"][1]["fields"][1]["representation"] = {
-        "storage": {"kind": "pg_int4"},
-        "nullable": True,
-        "domain": {"kind": "int_range", "min": "-2147483648", "max": "2147483647"},
-    }
-    narrowed = {**item, "contract": probe.encoded(contract).decode()}
-    assert _refusal(_build(narrowed)) == [
-        ("PIE-B1003", "full_join_operand_type_not_admitted")
-    ]
-
-
 # -- G7 / P / B: window value result representation -----------------------------
 #
 # Expected widths are the reviewed rules written out by hand: PostgreSQL keeps

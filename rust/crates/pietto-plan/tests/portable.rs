@@ -163,6 +163,89 @@ fn run(case: &Value, root: PathBuf) -> Vec<String> {
     out
 }
 
+/// Cases whose cells differ from the 0.2.3 oracle's by a recorded change, as (id, oracle, now).
+/// The source dumps stay intact.
+const CHANGED: &[(&str, &[&str], &[&str])] = &[
+    // The oracle could not resolve ORDER BY renamed after SELECT renamed = id. Both policies now
+    // refer to that same select fact.
+    (
+        "l5harness/84b4bfccacac3225#0",
+        &[
+            "unverified",
+            "unverified",
+            "inspection e125a99868517aaf 5597",
+        ],
+        &[
+            "ok 05fe4e13b63fa702 196062",
+            "ok 0a50d41fa6ef6258 196084",
+            "inspection e125a99868517aaf 5597",
+        ],
+    ),
+    // The oracle did not complete a group over a set or a VALUES relation. The set's two projects
+    // now have a plan of each table; the VALUES holds a Text literal, which the portable form
+    // refuses in every query.
+    (
+        "l5harness/7ad16bc560b94358#0",
+        &[
+            "unverified",
+            "unverified",
+            "inspection 13614bee2ccec192 10060",
+        ],
+        &[
+            "ok c6176ab2e406e5c1 200438",
+            "ok 7b76d163c872b6a1 200478",
+            "inspection de25723fd9d25a1d 16786",
+        ],
+    ),
+    (
+        "l5harness/7ad16bc560b94358#1",
+        &[
+            "unverified",
+            "unverified",
+            "inspection 13614bee2ccec192 10060",
+        ],
+        &[
+            "ok 3ef437761449df09 360018",
+            "ok 96360436e33264c3 360058",
+            "inspection de25723fd9d25a1d 16786",
+        ],
+    ),
+    (
+        "l5harness/a0755bfe26f393e0#0",
+        &[
+            "unverified",
+            "unverified",
+            "inspection b758376119f3a9dc 10060",
+        ],
+        &[
+            "ok c6176ab2e406e5c1 200438",
+            "ok 7b76d163c872b6a1 200478",
+            "inspection b3bf4963cf7f4f9e 16081",
+        ],
+    ),
+    (
+        "l5harness/a0755bfe26f393e0#1",
+        &[
+            "unverified",
+            "unverified",
+            "inspection b758376119f3a9dc 10060",
+        ],
+        &[
+            "ok 84d6c51583d421ad 328722",
+            "ok 0019091a554ca8bb 328762",
+            "inspection b3bf4963cf7f4f9e 16081",
+        ],
+    ),
+    (
+        "harvest-project/46aad70ca9d798c1#1",
+        &["unverified", "unverified"],
+        &[
+            "error unsupported_transport_value",
+            "error unsupported_transport_value",
+        ],
+    ),
+];
+
 /// Every case of `dump` (`tools/plan/dump_portable.py`'s lines): each policy cell must equal the
 /// oracle's. `root` gives a case's project root.
 fn compare(dump: &str, root: &dyn Fn(&Value) -> PathBuf) {
@@ -180,19 +263,10 @@ fn compare(dump: &str, root: &dyn Fn(&Value) -> PathBuf) {
         total += 1;
         let mut expected: Vec<String> = list(field(&case, "expected")).iter().map(text).collect();
         let id = text(field(&case, "id"));
-        // The historical oracle could not resolve ORDER BY renamed after
-        // SELECT renamed = id. Both policies now refer to that same select
-        // fact. Keep the original IR inspection and the source dump intact.
-        if id == "l5harness/84b4bfccacac3225#0"
-            && expected
-                == [
-                    "unverified",
-                    "unverified",
-                    "inspection e125a99868517aaf 5597",
-                ]
+        if let Some((_, oracle, now)) = CHANGED.iter().find(|(changed, ..)| *changed == id)
+            && expected == *oracle
         {
-            expected[0] = "ok 05fe4e13b63fa702 196062".to_owned();
-            expected[1] = "ok 0a50d41fa6ef6258 196084".to_owned();
+            expected = now.iter().map(|&cell| cell.to_owned()).collect();
         }
         let root = root(&case);
         let actual = match std::panic::catch_unwind(|| run(&case, root)) {

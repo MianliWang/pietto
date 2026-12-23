@@ -35,6 +35,10 @@ fn blocker_suggestions_match_the_oracle() {
                 .unwrap();
         let code = text(get(&line, "code")).unwrap();
         let detail = text(get(&line, "detail")).unwrap();
+        // No refusal reports it now: an `on` admits every operator of a `where`.
+        if detail == "match_binary_operator_not_admitted" {
+            continue;
+        }
         let family = text(get(&line, "family"));
         let got =
             std::panic::catch_unwind(|| blocker_suggestion(&code, &detail, family.as_deref()))
@@ -71,6 +75,9 @@ fn blocker_suggestions_match_the_oracle() {
                     ) =>
                     {
                         "For FULL JOIN use direct == comparisons between fields of the two inputs. Combine supported equalities with and. Check the target's comparison domains for other joins."
+                    }
+                    "join_shape_not_admitted" => {
+                        "Use an admitted JOIN shape, or keep this query in check/plan."
                     }
                     "conditional_count_not_admitted" => {
                         "Check the predicate and operands of this conditional count on MySQL, or try PostgreSQL."

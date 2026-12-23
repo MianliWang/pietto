@@ -151,12 +151,6 @@ pub trait CompletionPort: Send + Sync {
     fn signature_arity(&self, function: &str, count: i64) -> bool;
     /// `pietto._project.project_sql_emission_aggregation.string_agg_argument_problem` (called from `project_completed_semantics:3998`, `project_completed_semantics:5516`)
     fn string_agg_argument_problem(&self, argument: &Realization) -> Option<(String, String)>;
-    /// `pietto._project.project_sql_emission_joins.compiled_joined_sited` (called from `project_completed_semantics:3646`)
-    fn compiled_joined_sited(
-        &self,
-        records: &_CompiledRecords,
-        executable: &HashSet<Address>,
-    ) -> _Compiled<bool>;
     /// `pietto._project.project_sql_emission_joins.resolved_port_realization` (called from `project_completed_semantics:4143`, `project_completed_semantics:5648`)
     fn resolved_port_realization(
         &self,

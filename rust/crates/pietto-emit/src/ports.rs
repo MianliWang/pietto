@@ -154,13 +154,6 @@ impl pietto_project_core::ports::CompletionPort for CompletionPortImpl {
     fn string_agg_argument_problem(&self, argument: &Realization) -> Option<(String, String)> {
         crate::_project::project_sql_emission_aggregation::string_agg_argument_problem(argument)
     }
-    fn compiled_joined_sited(
-        &self,
-        records: &_CompiledRecords,
-        executable: &HashSet<Address>,
-    ) -> _Compiled<bool> {
-        crate::_project::project_sql_emission_joins::compiled_joined_sited(records, executable)
-    }
     fn resolved_port_realization(
         &self,
         tag: &str,

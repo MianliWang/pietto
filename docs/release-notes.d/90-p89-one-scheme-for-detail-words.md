@@ -126,7 +126,7 @@ execution errors (`PIE-R`) keep their words.
 | `join_input_field_representation_missing` | `join_input_storage_missing` |
 | `join_input_source_field_not_bound` | `contract_field_missing` |
 | `join_port_logical_type_evidence_missing` | `join_field_type_missing` |
-| `join_shape_not_admitted_in_slice7` | the word of the clause that holds the refused form, such as `join_where_predicate_not_admitted`; else `join_shape_not_admitted` |
+| `join_shape_not_admitted_in_slice7` | the word of the clause that holds the refused form, such as `join_on_expression_not_admitted`; else `join_shape_not_admitted` |
 | `like_text_domain_not_admitted` | `like_collation_not_admitted` |
 | `limit` | `limit_evidence_missing` |
 | `limit_static_evidence_missing` | `limit_static_value_missing` |
@@ -164,7 +164,7 @@ execution errors (`PIE-R`) keep their words.
 | `operator_environment_declaration_mismatch` | `operator_environment_premise_mismatch` |
 | `operator_environment_declaration_missing` | `operator_environment_premise_missing` |
 | `operator_environment_mismatch` | `operator_environment_premise_mismatch` |
-| `operator_not_implemented_in_slice6` | the word of the clause that holds the refused form, such as `join_where_predicate_not_admitted`; else `query_clause_not_admitted` |
+| `operator_not_implemented_in_slice6` | the word of the clause that holds the refused form, such as `join_on_expression_not_admitted`; else `query_clause_not_admitted` |
 | `order` | `order_by_evidence_missing` |
 | `order_carrier_not_recognized` | `order_key_storage_not_admitted` |
 | `order_comparison_domain_unsupported` | `order_key_not_admitted` |
@@ -201,7 +201,7 @@ execution errors (`PIE-R`) keep their words.
 | `scalar_call_signature_not_admitted` | `call_signature_not_admitted` |
 | `scalar_expression_not_in_literal_sign_domain` | `sign_operand_not_admitted` |
 | `scalar_meaning_requires_field_projection` | `field_meaning_not_admitted` |
-| `scalar_projection_requires_later_slice` | the word of the clause that holds the refused form, such as `join_where_predicate_not_admitted` |
+| `scalar_projection_requires_later_slice` | the word of the clause that holds the refused form, such as `join_on_expression_not_admitted` |
 | `semantic_result_unsuccessful` | `semantic_check_failed` |
 | `set_body_shape_not_admitted` | `set_operand_not_admitted` |
 | `set_column_decimal_parameter_mismatch` | `set_column_decimal_parameters_mismatch` |

@@ -1333,6 +1333,29 @@ release = "next"
 reason = "emit-sql --project --all whose selectors match no owner: the emission_selector error said No public project owner matches the supplied selectors., although a batch emits every module-level owner, exported or not; it now says No project owner matches the supplied selectors. (and, when --module names a module of a dependency package, the single-owner message that names that package). Exit 2, INPUT_REJECTED and the error kind are unchanged. compile_all_sql's docstring, which the pietto.compiler surface cell lists, said Compile every public table and query and now says Compile every module-level table and query, exported or not. A CLI error text and a docstring, not a diagnostic's text, so the difference is recorded under PL.150 (2). The pietto.compiler surface cell also lists compile_sql's and compile_all_sql's signatures, which gain the keyword rewrite_rules: str = 'off' after literal_policy (PL.161 (6) P88-3 A, lane p88-s1; alpha, docs/language.md Rewrite rules). It also lists lineage (T07, Q16b; alpha, docs/spec/lineage-v1.md) with the keywords project, module, uses and emission_contract (T08), and the module docstring's sentence about it. Each cell's stdout with the old texts and signatures put back equals its anchor."
 
 [[row]]
+id = "RG-K2J-1"
+category = "KNOWN_DIFFERENCE"
+between = "anchor~current"
+cells = [
+    "project.check.check::json-tree::harvest-project/110831c885a23e3b::E0",
+    "project.check.check::json-tree::harvest-project/1a9543fadde389c5::E0",
+    "project.check.check::json-tree::harvest-project/46aad70ca9d798c1::E0",
+    "project.check.check::text-tree::harvest-project/110831c885a23e3b::E0",
+    "project.check.check::text-tree::harvest-project/1a9543fadde389c5::E0",
+    "project.check.check::text-tree::harvest-project/46aad70ca9d798c1::E0",
+    "project.explain::json-tree::harvest-project/110831c885a23e3b::E0",
+    "project.explain::json-tree::harvest-project/1a9543fadde389c5::E0",
+    "project.explain::json-tree::harvest-project/46aad70ca9d798c1::E0",
+    "project.explain::text-tree::harvest-project/110831c885a23e3b::E0",
+    "project.explain::text-tree::harvest-project/1a9543fadde389c5::E0",
+    "project.explain::text-tree::harvest-project/46aad70ca9d798c1::E0",
+]
+match = { count = 12, ids_sha256 = "06dc63b685ab97968a289db75735f986dcacfaa0a9d6ef4643b7b7423d20cd55" }
+approved = { by = "lead", record = "c1 landing dispatch train5 2026-12-22, k2j: approved for the integration tree (lane K2j rounds 1-2, b-k2j register-rows.toml draft; DECISIONS-v4 general rule, ROUTE-r3 V-VALUES-GROUP)" }
+reproducer = "tests/test_project_values.py::test_grouping_over_a_values_input_completes"
+reason = "A project query now groups or aggregates directly over a VALUES relation, a set, a table function or a graph walk (docs/decisions.md, Forms beside a JOIN and groups over derived rows, 2026-12-21). 0.2.3 refused the three projects' check and explain with PIE-S2333 (Project relation semantic completion is unavailable), exit 1; both now succeed, exit 0. Two of them aggregate over a UNION ALL, which a single file does not take; the third groups a VALUES relation, which a single file emits in 0.2.3 too."
+
+[[row]]
 id = "RG-K2W-1"
 category = "KNOWN_DIFFERENCE"
 between = "anchor~current"

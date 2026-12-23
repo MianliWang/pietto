@@ -802,7 +802,7 @@ and [DuckDB projects](spec/duckdb-arrow-route-v1.md#admission).
 | Feature | PostgreSQL single file | MySQL single file | PostgreSQL project | MySQL project |
 | --- | --- | --- | --- | --- |
 | `concat(a, b)` ([Expressions](#expressions)) | `(a \|\| b)` | `CONCAT(a, b)` | emitted; refused for only `None` (PIE-B1003) or a binding-width `Text` (PIE-B1004) | emitted for a common text profile and a known result width up to 16,777,216 characters |
-| `same_value(a, b)` ([Expressions](#expressions)) | `(a IS NOT DISTINCT FROM b)` | `(a <=> b)` | select items, WHERE and `let`, select items after a JOIN; `Float` where `==` is, not `Bool`, not in a WHERE after a JOIN, and in a JOIN `on` only in the null-safe JOIN statements of [Expressions](#expressions) | as PostgreSQL, a `Float` only beside an operand that reads no row or of two `Float` fields in the qualified forms of [Float values](#float-values) or in those null-safe JOIN statements (other two row `Float` operands PIE-B1003), and not a GROUP BY key or DISTINCT column |
+| `same_value(a, b)` ([Expressions](#expressions)) | `(a IS NOT DISTINCT FROM b)` | `(a <=> b)` | select items, WHERE, `let` and `qualify`, also after a JOIN; `Float` where `==` is, not `Bool`, and in a JOIN `on` only in the null-safe JOIN statements of [Expressions](#expressions) | as PostgreSQL, a `Float` only beside an operand that reads no row or of two `Float` fields in the qualified forms of [Float values](#float-values) or in those null-safe JOIN statements (other two row `Float` operands PIE-B1003), and not a GROUP BY key or DISTINCT column |
 | `stddev(x)` ([Aggregates](#aggregates-and-grouping)) | `Int` and `Float` | `Float` (`STDDEV_SAMP`); `Int` refused (PIE-B1000) | `Int` and `Float` | refused: `Int` PIE-B1003, `Float` PIE-B1004, except `STDDEV_SAMP` as the only select item of a global aggregate over one direct nullable `Float` field of one source with no `let`, other clause or header parameter |
 | `variance(x)`, `pvariance(x)`, `pstdev(x)` ([Aggregates](#aggregates-and-grouping)) | `Int` and `Float` (`VAR_SAMP`, `VAR_POP`, `SQRT` of `VAR_POP`) | `Float` (`VAR_SAMP`, `VAR_POP`, `STDDEV_POP`); `Int` refused (PIE-B1000) | `Int` and `Float` | refused: `Int` PIE-B1003, `Float` PIE-B1004, except `VAR_SAMP`, `VAR_POP`, `STDDEV_POP` in the shape of `stddev` |
 | `median(x)`, `quantile(x, q)` ([Aggregates](#aggregates-and-grouping)) | `Int` and `Float` (`PERCENTILE_CONT ... WITHIN GROUP`) | refused (PIE-B1000) | `Int`; `Float` refused (PIE-B1004) | refused (PIE-B1003) |
@@ -812,7 +812,7 @@ and [DuckDB projects](spec/duckdb-arrow-route-v1.md#admission).
 | `max(a, b)`, `min(a, b)` ([Expressions](#expressions)) | `CASE WHEN` of `<`/`>` and `IS NOT NULL`; `Int`, `Decimal`, `Float`, `Text`, `Date`, `Timestamp`, `UUID`, `Bool` | as PostgreSQL; a `Bool` result arrives as an integer 0, 1 or NULL, as every computed `Bool` does on MySQL | `Int`, `Decimal`, `Float`, `Text`, `Date`, `Timestamp`, `UUID` as their comparison and conditional are; `Bool` refused (PIE-B1003) | as PostgreSQL project |
 | `lpad(s, width, fill)` ([Expressions](#expressions)) | `CASE WHEN length(s) >= width THEN s ELSE lpad(...) END`; a literal width outside the signed 32-bit range refused (PIE-S2385 at check) | `CASE WHEN CHAR_LENGTH(s) >= width THEN s ELSE LPAD(...) END` | emitted for a width with a proven bound; one that can leave the signed 32-bit range has a guard, and a result above 268,435,454 characters fails with `lpad_result_limit_exceeded`; refused for a width with no value in that range (PIE-B1002) and for one without a bound (PIE-B1004) | direct reads and literals with width proven in 0 to 256 |
 | `add_months(d, n)` ([Expressions](#expressions)) | `d + make_interval(years => 8000, months => n)` in a guard, less 8000 years | `DATE_ADD(d, INTERVAL n MONTH)`, `d` in a guard | emitted; a `None` argument refused (PIE-B1003) | as single-file MySQL for a Date and an integer month offset |
-| `quarter`, `weekday`, `day_of_year`, `iso_year`, `iso_week`, `second`, `microsecond`, `months_between`, `add_months` of a `Timestamp`, `date_trunc` units `quarter`, `week` and `second` ([Expressions](#expressions)) | refused (PIE-B1000) | refused (PIE-B1000) | refused (PIE-B1003 `call_signature_not_admitted`; a unit `date_trunc_unit_not_admitted`; an ORDER BY key `order_expression_not_admitted`; in a JOIN `on` `join_on_expression_not_admitted`) | as PostgreSQL project |
+| `quarter`, `weekday`, `day_of_year`, `iso_year`, `iso_week`, `second`, `microsecond`, `months_between`, `add_months` of a `Timestamp`, `date_trunc` units `quarter`, `week` and `second` ([Expressions](#expressions)) | refused (PIE-B1000) | refused (PIE-B1000) | refused (PIE-B1003 `call_signature_not_admitted`; a unit `date_trunc_unit_not_admitted`; an ORDER BY key `order_expression_not_admitted`) | as PostgreSQL project |
 | `now()` ([Expressions](#expressions)) | `(statement_timestamp() AT TIME ZONE 'UTC')`, in SELECT items and WHERE | `UTC_TIMESTAMP(6)`, in SELECT items and WHERE | emitted, compiled and bound as a template | `UTC_TIMESTAMP(6)` in SELECT items and WHERE, including `date_of(now())` |
 | Always-null numbers, D-12 ([Expressions](#expressions)) | typed NULL casts | typed NULL casts | `Int` arithmetic with `None`; `Float` and `Decimal` refused | as PostgreSQL |
 | `Float` equality ([Float values](#float-values)) | comparisons, GROUP BY and direct-column DISTINCT on one source, set forms in projects only | comparisons and GROUP BY. GROUP BY beside a wide `Text` key may split `-0.0` and `0.0` | comparisons, GROUP BY, DISTINCT, ORDER BY, every set form, window `partition by` and `order by`, `string_agg` order keys and FULL JOIN equalities, also over a window `percent_rank` or `cume_dist` result | comparisons with a literal or header parameter, ordering inequalities, `in` and `not in` (a literal list only when its value or all of its options read no row, a read of a let with `capture` lines only as a SELECT item (since `0.1.12`)), `nullif`, relation ORDER BY, single-column DISTINCT on a finite DOUBLE and every set form, that one also over a window `percent_rank` or `cume_dist` result; `==`, `!=` and `same_value` of two `Float` fields in the qualified same-row, JOIN and `not any(...)` forms, and GROUP BY of one to three keys in the qualified one-source forms, of [Float values](#float-values), and `same_value` in the null-safe JOIN statements of [Expressions](#expressions); the other forms refused (PIE-B1003) |
@@ -3337,9 +3337,9 @@ request fails without guessing a limit.
 Literal walks use the usual local relation rules for single-file PostgreSQL
 and explicit-module PostgreSQL, MySQL, DuckDB and SQLite projects. Table
 walks require the set operations available to the first three project
-targets. In a project, grouping or aggregating directly over the walk is
-PIE-S2333 for now, as over a VALUES input. Read the walk through another
-relation `let` first, then group that relation. Ordinary cyclic bindings, arbitrary recursive functions and
+targets. A project query may group or aggregate directly over the walk. A
+query that groups the rows of a JOIN with it is PIE-S2333, as for a VALUES
+input: join in one query and group in the next. Ordinary cyclic bindings, arbitrary recursive functions and
 mixed table and literal graphs remain outside this syntax.
 
 ## Relation blocks and relation references
@@ -3620,9 +3620,9 @@ NOT EXISTS (SELECT 1 FROM <block> AS e<n> WHERE e<n>.<column> IS NULL) AND
 
 In an EXPLICIT_MODULES project a typed VALUES body is also the body of a
 top-level table or query. It is its own zero-input relation, read by `from`, a
-JOIN target or a set operand within the same current limits as a set operation
-body (grouping over it, by a field or a computed key, with or without JOIN, is
-not available yet: PIE-S2333), and its row schema comes only from its header,
+JOIN target, a set operand or a grouped query. A query that groups the rows of a
+JOIN with it is PIE-S2333, because nothing states what makes one of its rows
+unique: join in one query and group in the next. Its row schema comes only from its header,
 never from a named relation or source. Each column is `name: Type`, never
 None, or `name: Type | None`, with Type one of `Bool`, `Int`, `Float` or `Text`
 (PIE-S2361 otherwise; a repeated name is PIE-S2001). Each row has one cell per
@@ -3877,9 +3877,9 @@ functional dependency and an unknown grain. The function's identity is a
 closed catalog entry with explicit determinism and side-effect evidence that
 admission consumes; it says nothing about error behavior or evaluation count,
 and it does not make the reading body, its other expressions or any scalar
-call pure or deterministic. As for a VALUES upstream, grouping or aggregating
-directly over a table-function input is PIE-S2333 for now; read it through a
-let or another relation first.
+call pure or deterministic. As for a VALUES upstream, a query may group or
+aggregate directly over a table-function input; one that groups the rows of a
+JOIN with it is PIE-S2333, so join in one query and group in the next.
 
 Project SQL writes each table-function input as a CTE read by its body,
 `SELECT "n"."n" FROM pg_catalog.generate_series(CAST(start AS
@@ -4359,10 +4359,8 @@ such as `n = count() + 1`); one refused with
 `field_meaning_not_admitted`; one whose shape emission does
 not write (`query_clause_not_admitted`, `set_operand_not_admitted`,
 `join_shape_not_admitted` or `query_shape_not_admitted`); and one with a
-JOIN that uses a form of expression where such a statement does not take
-it, whose word names the clause: `join_on_expression_not_admitted` for a
-JOIN whose `on` calls `coalesce`, `join_where_predicate_not_admitted` for
-an `in` list in its `where`.
+JOIN whose `on` calls `same_value` outside the statements that
+[Expressions](#expressions) lists (`join_on_expression_not_admitted`).
 
 DuckDB project SQL writes a `Decimal(p, s)`, `Date` or `Timestamp` read as
 `CAST($n AS DECIMAL(p,s))`, `CAST($n AS DATE)` or `CAST($n AS TIMESTAMP)`.
@@ -5101,9 +5099,9 @@ drops a LEFT JOIN's unmatched rows (PIE-S2383): it is True for an unmatched
 row whose other operand is `None`.
 
 In an EXPLICIT_MODULES project, `emit-sql --project` admits `same_value`
-wherever it admits a built-in call: a select item, WHERE and `let` of one
-relation, and a select item after a JOIN, over the operand pairs that `==`
-admits there. On PostgreSQL and MySQL, `Bool` operands support all six
+wherever it admits a built-in call but in a JOIN `on` and in a `where any(...)` or
+`not any(...)` before a JOIN: a select item, WHERE, `let`, `qualify` and the test of
+a group's rows, also after a JOIN, over the operand pairs that `==` admits there. On PostgreSQL and MySQL, `Bool` operands support all six
 comparisons and `same_value` when both represent Boolean values. False
 sorts before True. Each ordinary comparison gives NULL for a NULL operand. `same_value` always gives a Boolean.
 It emits a `Float` `same_value` exactly where it emits a `Float` `==`: on
@@ -5121,9 +5119,7 @@ relation's aggregate blockers. A set operation's own deduplication
 (`union distinct`, `intersect distinct`, `except distinct` over such a
 column) is not refused; it was not run on a database. MySQL returns
 `<=>` grouped or deduplicated as a 4-byte `INT`, not the declared
-`my_signed_bool`. PostgreSQL emits both. A WHERE after a JOIN
-admits no built-in call yet, so there `same_value` is PIE-B1003
-`join_where_predicate_not_admitted` at the call, as `contains` is.
+`my_signed_bool`. PostgreSQL emits both.
 
 In a JOIN `on`, a project emits `same_value` (since `0.1.12`,
 [its note](release-notes-archive.md#null-safe-same_value-in-a-project-join-on)) only in the
@@ -5595,13 +5591,13 @@ function call: quarter`, `PostgreSQL function add_months has an invalid typed
 shape`, `... date_trunc unit is unsupported`, the MySQL texts alike, and
 `SQLite single-file SQL has no function weekday yet`), and project `emit-sql`
 blocks them with PIE-B1003, whose detail is that of their position: as a
-SELECT item `call_signature_not_admitted` or, for a unit,
+SELECT item or in a JOIN `on` `call_signature_not_admitted` or, for a unit,
 `date_trunc_unit_not_admitted` on PostgreSQL and MySQL,
 `select_expression_not_admitted` on DuckDB and `expression_not_admitted`
 on SQLite, and elsewhere the detail that position gives, such as
 `filter_predicate_not_admitted` in a DuckDB WHERE, `order_key_not_admitted` in
-a SQLite ORDER BY, or `order_expression_not_admitted` in the ORDER BY and
-`join_on_expression_not_admitted` in the JOIN `on` of PostgreSQL and MySQL.
+a SQLite ORDER BY, or `order_expression_not_admitted` in the ORDER BY of
+PostgreSQL and MySQL.
 
 A `def lpad` or `def add_months` is PIE-S2398 with a suggestion to rename it
 (see the def section), and a `constraint` or `derive` of either name no longer
@@ -7298,8 +7294,8 @@ written inside the count.
 so does `let t = x` with `count(-t)`, whose `let` a project keeps as a
 column of its row stage. PostgreSQL and MySQL both allow a scalar call in
 an aggregate argument over JOIN rows. For example, `count(lower(r.label))`
-counts the non-null results of the call. A joined `let t = lower(r.label)`
-with `count(t)` still fails the site check. MySQL checks signed integer
+counts the non-null results of the call, and so does a joined
+`let t = lower(r.label)` with `count(t)`. MySQL checks signed integer
 operations inside the aggregate by the same rules as row arithmetic.
 
 The argument of `sum` and `avg`, once `let` names and `def` calls are
@@ -7569,8 +7565,9 @@ proven so statically:
    that is never None, a key written after a complete unique key is admitted and
    never changes the order (`order by id, sold_at`). A computed GROUP BY key never
    counts, nor does a key that may be None (SQL unique keys admit repeated NULLs).
-   Only the FROM source's declared keys are read: over a table or query input the
-   order is refused with a hint to read the source, and over a source without a
+   Only the FROM source's declared keys are read: over a table or query input, and
+   in a project over VALUES, a set, a table function or a graph walk, the order is
+   refused with a hint to read the source, and over a source without a
    shape, whose fields are not known, with a hint to give it a shape with a
    `unique(...)` key.
 

@@ -1232,3 +1232,72 @@ def test_mysql_analytics_keep_the_frame_and_checked_result(tmp_path, variant):
         "kind": "my_signed_int"
     }
     assert column(result, "mean")["representation"]["storage"] == {"kind": "my_double"}
+
+
+VALUES_LET = """    let seed:
+        values(id: Int, n: Int | None, k: Text | None):
+            1, 2, "a"
+            2, None, "A"
+            3, 2, None
+"""
+WALK_LET = """    let walk:
+        recursive union all limit 3:
+            anchor 1
+            step 1, 2
+            step 2, 1
+"""
+# Each input ends in its own relation, whose rows the grouping reads as those of a table.
+GROUPED_INPUTS = {
+    "values": (TARGETS, VALUES_LET, "from seed", "k", "n"),
+    "values, computed key": (
+        TARGETS,
+        VALUES_LET,
+        "from seed\n    let g = coalesce(n, 0) + 1",
+        "g",
+        "id",
+    ),
+    "walk": (TARGETS, WALK_LET, "from walk", "depth", "vertex"),
+    "set": (
+        ("postgres",),
+        VALUES_LET
+        + "    let own:\n        from agg\n        select id = key, n = value, k = label\n"
+        "    let both:\n        union all own, seed\n",
+        "from both",
+        "k",
+        "n",
+    ),
+    "series": (
+        ("postgres",),
+        "",
+        "from generate_series(1, 9, 1) as n\n    let g = n % 4",
+        "g",
+        "n",
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("target", "name"),
+    [(t, name) for name, (targets, *_) in GROUPED_INPUTS.items() for t in targets],
+)
+def test_a_group_reads_a_values_set_series_or_walk_input(tmp_path, target, name):
+    """Grouped, and as one group without a key, over an input with no known grain."""
+    _, lets, source, key, value = GROUPED_INPUTS[name]
+    items = f"c = count(), top = max({value})"
+    body = f"query result:\n{lets}    {source}\n"
+    grouped = public(
+        emit_source(
+            tmp_path / "grouped",
+            target,
+            body + f"    group by {key}\n    select {key}, {items}\n",
+        )
+    )
+    assert grouped["status"] == "VERIFIED", grouped
+    assert grouped["sql"].count(" GROUP BY ") == 1
+    assert [c["label"] for c in grouped["columns"]] == [key, "c", "top"]
+    whole = public(
+        emit_source(tmp_path / "whole", target, body + f"    select {items}\n")
+    )
+    assert whole["status"] == "VERIFIED", whole
+    assert " GROUP BY " not in whole["sql"]
+    assert [c["nullable"] for c in whole["columns"]] == [False, True]

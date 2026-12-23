@@ -3249,3 +3249,28 @@ MySQL window forms that its first general rule lets the lead open.
 For these forms it replaces the `Int` domain of D77.11 and the paired cells
 and the owner's answer that D77.21, D77.24 and D77.29 ask for. Their text
 stays as it was written. `Float` window keys are decided apart (Q31).
+
+## Forms beside a JOIN and groups over derived rows, 2026-12-21
+
+On 2026-12-21 in Toronto the owner put the completion of the existing forms before
+new features ("按你的建议，先做巩固", translated: "do the consolidation first, as you
+recommend") and approved decision sheet v4 ("approve all your recommendations"),
+whose general rule for MySQL opens a form in every statement once a two-database
+differential, fixed beforehand, gives the same rows.
+
+- In PostgreSQL and MySQL projects, admit a scalar call, a literal list, a
+  comparison chain, a conditional and a cast wherever a statement with a JOIN has a
+  condition: `on`, `where`, `let`, `qualify` and the test of a group's rows. No
+  decision kept them refused; the pages said "yet". On MySQL this replaces, for
+  these places, the paired cells that D77.24 asks for.
+- `same_value` in an `on` stays in its cells (D77.41, D77.52 and D77.77), and MySQL
+  `Float` `+`, `-`, `*` and signs stay refused in an `on` (PL.68).
+- A PostgreSQL FULL JOIN matches `Int` fields of any two widths, and no longer
+  refuses a read `Date`, `Timestamp` or `UUID` field. For FULL JOIN this replaces
+  the read-port rule of D76.02 E1; CROSS, SEMI and ANTI JOINs keep it.
+- A project query may group over VALUES, a set, a table function or a graph walk.
+  VALUES, a table function and a walk have no known grain, so grouping the rows
+  of a JOIN with one stays PIE-S2333.
+- MySQL R2 refuses each form that MySQL opens here, as D77.67 and D77.68 rule, a
+  group over a set or a walk included. A group over the rows of a JOIN with a set,
+  which it took before, it still takes.

@@ -440,34 +440,18 @@ fn test_a_compiled_source_without_fields_is_refused() {
 /// tests/test_execution_compiled_families.py::test_a_compiled_joined_site_keeps_its_limits
 ///
 /// The stub route (INDEX §4): each description was built while emission's law was bypassed
-/// (`sited_admitted` or the null-safe cell); the recorded description is that value. Without the
-/// bypass, the joined sites' own source is blocked (`main.status == "BLOCKED"`).
+/// (`sited_admitted` or the null-safe cell); the recorded description is that value. Each source
+/// emits without the bypass now, and its description replays to the recorded SQL.
 #[test]
-fn test_a_compiled_joined_site_keeps_its_limits() {
-    const JOINED_SITES: [&str; 7] = [
-        "where_chain",
-        "where_conditional",
-        "where_call",
-        "where_cast",
-        "on_membership",
-        "joined_qualify",
-        "reader_qualify",
-    ];
-    replayed("test_a_compiled_joined_site_keeps_its_limits");
-    let mut blocked = 0;
-    for (params, statuses) in stub_statuses("test_a_compiled_joined_site_keeps_its_limits") {
+fn test_a_compiled_joined_site_replays() {
+    let recorded = "test_a_compiled_joined_site_keeps_its_limits";
+    replayed(recorded);
+    let cases = stub_statuses(recorded);
+    assert!(!cases.is_empty());
+    for (params, statuses) in cases {
         let name = text(get(&params, "name"));
-        if JOINED_SITES.iter().any(|site| name == format!("'{site}'")) {
-            assert_eq!(statuses, ["BLOCKED"], "{name}");
-            blocked += 1;
-        } else if matches!(
-            name.as_str(),
-            "'reader_where_chain'" | "'reader_let_membership'"
-        ) {
-            assert_eq!(statuses, ["VERIFIED"], "{name}");
-        }
+        assert_eq!(statuses, ["VERIFIED"], "{name}");
     }
-    assert!(blocked > 0, "no joined site case");
 }
 
 // Iteration 3: rows that also replace a compiled-semantics helper for one derivation and assert

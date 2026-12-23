@@ -70,15 +70,11 @@ blockers of a JOIN and the INNER JOIN below; the message, the JSON `suggestion`
   MySQL in a query that reads one source with no clause but `where`), and PIE-B1005
   `decimal_comparison_parameters_conflict` says that a project compares only
   Decimals of one precision and scale. Each names the single file for the rest.
-- A call, list, chain, conditional or cast that a project statement with a JOIN
-  refuses is one PIE-B1003 blocker at that form, whose word names its clause,
-  without the `query_clause_not_admitted` and `select_expression_not_admitted`
-  blockers that only followed from it. Its suggestion names the way for the
-  place of the form: comparisons for a chain, a list or `same_value` that reads
-  no relation; otherwise an earlier query, or in a query with header parameters a
-  `let` block, after the parts that no such block holds (`any(...)`, an asof JOIN,
-  an Unnest and a `let` with `capture` lines); and the single file for the types
-  that a project takes in no such form.
+- A `same_value` that a JOIN `on`, or a `where any(...)` before a JOIN, refuses
+  is one PIE-B1003 blocker at the call, whose word names its clause, without the
+  `query_clause_not_admitted` and `select_expression_not_admitted` blockers that
+  only followed from it. Its suggestion writes the same test out with `==` and
+  `is None`, and names the single file for the types that no project compares.
 - Each refusal of a FULL JOIN `on` says which equalities of fields the target
   takes, and names a key that is `None` where a test over one side fails and,
   for any other condition, a `union all`. For two types, which no project
@@ -87,16 +83,14 @@ blockers of a JOIN and the INNER JOIN below; the message, the JSON `suggestion`
 - An INNER JOIN whose `on` tests a column that an earlier query computes by a
   comparison, `and`, `or`, `matches(...)` or a conditional of tests now emits
   in a project. It was PIE-B1002 `join_output_nullability_drift`.
-- PIE-B1003 `field_meaning_not_admitted` is located at the FULL or
+- PIE-B1003 `field_meaning_not_admitted` is located at the
   CROSS JOIN, or the `where any(...)` or `not any(...)` filter before a JOIN,
   that it refuses, says that the statement reads a `Date`, `Timestamp` or `UUID`
   column through a JOIN, or a `let` captures an input that has one, and names a
   way that the project emits: for `cross join x`, `inner join x on True`; for the
   filter, the `where` after the last JOIN, or an earlier query before a RIGHT or
-  FULL JOIN, or a JOIN in a `let` block where it reads a header parameter; for a
-  FULL JOIN, a `union all`.
-- A new section of the project page writes these ways out, with an example of
-  each: "Queries for what a project refuses".
+  FULL JOIN, or a JOIN in a `let` block where it reads a header parameter.
+- A new section of the project page writes these ways out: "Queries for what a project refuses".
 - PIE-B1004 `decimal_aggregate_range_proof_missing` and
   `sum_range_proof_missing` say which form a project emits, such as
   `sum(qty * 1)` and a conditional sum in three queries on MySQL, where the test
@@ -109,9 +103,8 @@ blockers of a JOIN and the INNER JOIN below; the message, the JSON `suggestion`
 
 The pages add the rule of `sum` and `avg` arguments, the MySQL
 `div_precision_increment` of a Decimal `avg` or division (`mysql_rows` leaves
-the server's value), the NULL-last order on MySQL, which a project query with a
-JOIN admits calls and lists where, MySQL's header parameters of type `Date`,
-`Decimal`, `Timestamp` and `UUID` only in a one-source query with no clause but
-`where`, and PostgreSQL project SQL's `$n` order. The style guide no longer says
+the server's value), the NULL-last order on MySQL, MySQL's header parameters of
+type `Date`, `Decimal`, `Timestamp` and `UUID` only in a one-source query with no
+clause but `where`, and PostgreSQL project SQL's `$n` order. The style guide no longer says
 that MySQL emits no conditional sum and that a MySQL project emits no
 conditional count and no `any` or `all` over a group.

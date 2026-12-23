@@ -6934,6 +6934,9 @@ pub fn compiled_field_dependencies(
             }
             let record = _at(records, &address)?;
             match address.kind.as_str() {
+                // A read of the rows of an `any(...)` is of no JOIN input; what the test
+                // captures from the JOIN rows is an operand of its own.
+                "read" if _field_str(record, "role")? == "any" => {}
                 "read" => {
                     if let Some(use_address) = _field(record, "use")?.address()
                         && let Some(use_) = region.uses.get(use_address)
@@ -6968,7 +6971,7 @@ pub fn compiled_field_dependencies(
                         .rev()
                         .map(|operand| (operand, depth + 1)),
                 ),
-                "literal" | "null_literal" => {}
+                "literal" | "null_literal" | "parameter_read" => {}
                 _ => return Err(value_error("COMPILED_AGGREGATE_DEPENDENCY")),
             }
         }
