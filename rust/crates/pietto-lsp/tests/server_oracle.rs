@@ -89,10 +89,15 @@ fn sessions_match_the_oracle() {
 /// `tools/aliasbound/lsp_threshold.py --dump`: the real oracle 0.2.3 process (its server's
 /// frames) at each bound's edges. It refuses a buffer's alias chain of 986 links, a `from` chain
 /// of 491 relations, a root's pietto.toml nested 492 levels and its module's `from` chain of 975
-/// relations (986 in a schema_version = 1 root), each of which `check` accepts (r19 4.1: no
-/// native bound above the oracle's), a JOIN chain of 164 relations, a root's WHERE of 490
-/// conjuncts and a root's `let` relation (capture or join) whose WHERE has 489, which its
-/// completion types 3 frames deeper than `check --project`'s (lane capbound2).
+/// relations, each of which `check` accepts (r19 4.1: no native bound above the oracle's), a JOIN
+/// chain of 164 relations, a root's WHERE of 490 conjuncts and a root's `let` relation (capture or
+/// join) whose WHERE has 489, which its completion types 3 frames deeper than `check --project`'s
+/// (lane capbound2).
+///
+/// `root1-relation-chain-490` is not the oracle's answer: a schema_version = 1 root's files are
+/// analyzed as one, whose `from` chain is refused from 490 links (`check --project`'s from 492).
+/// The oracle left such a root unanalyzed without a word up to 985 links, so a chain of 489 is
+/// accepted by both.
 #[test]
 #[cfg_attr(windows, ignore = "a POSIX-recorded oracle: Windows spells these paths with \\")]
 fn deep_sessions_match_the_oracle() {

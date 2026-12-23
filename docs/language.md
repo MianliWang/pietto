@@ -1511,13 +1511,13 @@ when its `select` holds a `collect` output or selects a nested relation field:
 the rows of a check are relation rows. Any other
 error of its body or condition is the error the same clauses have in a query,
 such as PIE-S2102 for a name the condition cannot read. A check may be as large
-as the same query; where it is not, as for a condition deeper than a single
-file's WHERE may be (PIE-S2006 in a query), the analysis of the checks fails as
-a whole, and every check of the file is PIE-S2808. A check reports no SQL
-emission warning, since no command emits a check yet, and no WHERE warning
-PIE-S2383 at its condition or at an output it reads, which drops no row: a row
-that a LEFT JOIN did not match is a row of the check, and violates it where the
-condition is None.
+as the same query; where it is not, as for a condition deeper than a WHERE of
+that file or project may be (PIE-S2006 in a query), the analysis of the checks
+fails as a whole, and every check of the file or project is PIE-S2808. A check
+reports no SQL emission warning, since no command emits a check yet, and no
+WHERE warning PIE-S2383 at its condition or at an output it reads, which drops
+no row: a row that a LEFT JOIN did not match is a row of the check, and violates
+it where the condition is None.
 
 A check is checked with its file or project: `pietto check` and
 `pietto check --project` report its errors where they stand, and every other
@@ -4304,8 +4304,9 @@ such as `a and b and c` or `x + y + z` nests one level per operand, and a `def`
 call counts as its expansion (see [Inline functions](#inline-functions-def)). A
 single file with a deeper expression anywhere, a relationship predicate, a
 type `ensure` condition and a window frame offset included, fails `check`,
-`emit-sql` and `explain` alike with PIE-S2006. A project is not held to that
-bound (see Diagnostics, IR, SQL, and output).
+`emit-sql` and `explain` alike with PIE-S2006, and so does `check --project` of a
+`schema_version = 1` project with such a file. Any other project is not held to
+that bound (see Diagnostics, IR, SQL, and output).
 
 A Text literal is written in double quotes, `"paid"`; single quotes, `'paid'`,
 give the same value, and `pietto fmt` writes double quotes. In either form
@@ -8353,17 +8354,19 @@ behavior as described in [diagnostics](spec/diagnostics.md).
 
 A single-file expression that nests more than 450 levels (see Expressions), in
 a relationship predicate or a type `ensure` condition too, fails closed with
-PIE-S2006 over that whole file. In a project, an expression nested deeper than
-the compiler's recursion limit allows, such as a WHERE of several hundred `and`
-conditions, fails closed with PIE-S2006 over one whole file. A project reports
-it from `check --project` and, BLOCKED, from `emit-sql --project`: for the
-module whose own syntax checks exceed the limit, or, once the modules are
-analyzed together, for the module whose syntax, each `def` call counted as its
-expansion, nests deepest, Project emission uses more of the limit than project
-checking, so `emit-sql --project` can report PIE-S2006 for a project that
-`check --project` accepts; when planning or emitting the selected `table` or
-`query` exceeds the limit, it reports it for the selected module, also when the
-deep syntax is in a declaration it reads from another module.
+PIE-S2006 over that whole file; so does one in any file of a
+`schema_version = 1` project, over the file that nests deepest. In a project, an
+expression nested deeper than the compiler's recursion limit allows, such as a
+WHERE of several hundred `and` conditions, fails closed with PIE-S2006 over one
+whole file. A project reports it from `check --project` and, BLOCKED, from
+`emit-sql --project`: for the module whose own syntax checks exceed the limit,
+or, once the modules are analyzed together, for the module whose syntax, each
+`def` call counted as its expansion, nests deepest, Project emission uses more
+of the limit than project checking, so `emit-sql --project` can report PIE-S2006
+for a project that `check --project` accepts; when planning or emitting the
+selected `table` or `query` exceeds the limit, it reports it for the selected
+module, also when the deep syntax is in a declaration it reads from another
+module.
 
 IR construction consumes successful semantic facts without reparsing or
 mutating earlier stages. SQL backends consume IR and fail closed on unsupported

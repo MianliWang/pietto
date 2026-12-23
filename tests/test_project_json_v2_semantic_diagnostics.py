@@ -376,13 +376,13 @@ def test_a_legacy_flat_check_reports_its_model_errors_first_and_once(
     ]
 
 
-def test_a_legacy_flat_check_past_the_expression_bound_reports_its_model_errors(
+def test_a_legacy_flat_check_past_the_expression_bound_reports_its_limit(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """A project is not held to the single-file expression bound (PIE-S2006):
-    an expression nested past it in any file leaves only the project model's
-    diagnostics, without the semantic checks of every file."""
+    """The files are analyzed as one, so an expression nested past the single-file
+    bound in any of them leaves every file unanalyzed: PIE-S2006 over the file that
+    nests deepest, after the project model's diagnostics, and never a pass."""
     root = _project_root(tmp_path, include=("*.pietto",))
     _write(
         root,
@@ -415,7 +415,21 @@ def test_a_legacy_flat_check_past_the_expression_bound_reports_its_model_errors(
     )
 
     assert cli.main(command) == 1
-    assert _located(_read_json_document(capsys)) == [unknown_relation]
+    limit = (
+        "PIE-S2006",
+        ("b.pietto", 1, 1, 4, 15 + 4 * 460),
+        "Semantic analysis recursion limit exceeded while processing source.",
+    )
+    assert _located(_read_json_document(capsys)) == [unknown_relation, limit]
+
+    # The error that the analysis does not reach is no longer passed over.
+    _write(
+        root,
+        "a.pietto",
+        _FLAT_HEAD + "query q:\n    from src\n    select:\n        a = id + t\n",
+    )
+    assert cli.main(command) == 1
+    assert _located(_read_json_document(capsys)) == [limit]
 
 
 _LEGACY_FLAT_JOIN_WINDOWS = _FLAT_HEAD + (

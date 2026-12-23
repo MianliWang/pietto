@@ -699,14 +699,15 @@ def test_check_blocks_are_document_symbols(tmp_path: Path, project: bool) -> Non
     }
 
 
-@pytest.mark.parametrize("project", [False, True])
-def test_an_invalid_check_block_is_published(tmp_path: Path, project: bool) -> None:
-    roots = [tmp_path] if project else []
-    if project:
+def _published(tmp_path: Path, text: str, schema: int | None) -> list[dict[str, Any]]:
+    """The diagnostics the server publishes last for `text`, opened as a file or as the one
+    module of a project of that schema version."""
+    roots = [] if schema is None else [tmp_path]
+    if schema is not None:
         (tmp_path / "pietto.toml").write_text(
-            'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n', encoding="utf-8"
+            f'schema_version = {schema}\n[sources]\ninclude = ["*.pietto"]\n',
+            encoding="utf-8",
         )
-    text = CHECKED.replace("ensure o_orderkey > 0", "ensure o_orderkey + 1")
     path = tmp_path / "main.pietto"
     path.write_text(text, encoding="utf-8")
     uri = path.as_uri()
@@ -715,9 +716,25 @@ def test_an_invalid_check_block_is_published(tmp_path: Path, project: bool) -> N
     while not publishes(client.received, uri):
         assert client.receive() is not None
     assert client.finish() == 0
-    (diagnostic,) = publishes(client.received, uri)[-1]["diagnostics"]
+    return publishes(client.received, uri)[-1]["diagnostics"]
+
+
+@pytest.mark.parametrize("schema", [None, 2])
+def test_an_invalid_check_block_is_published(
+    tmp_path: Path, schema: int | None
+) -> None:
+    text = CHECKED.replace("ensure o_orderkey > 0", "ensure o_orderkey + 1")
+    (diagnostic,) = _published(tmp_path, text, schema)
     assert diagnostic["code"] == "PIE-S2808"
     assert diagnostic["range"]["start"] == {"line": 7, "character": 11}
+
+
+@pytest.mark.parametrize("schema", [1, 2])
+def test_a_module_error_refuses_no_check_beside_it(tmp_path: Path, schema: int) -> None:
+    text = CHECKED + "\nquery q:\n    from positive\n    select o_orderkey\n"
+    (diagnostic,) = _published(tmp_path, text, schema)
+    assert diagnostic["code"] == "PIE-S2301"
+    assert diagnostic["range"]["start"] == {"line": 10, "character": 4}
 
 
 def _large_check(case: str) -> str:
@@ -738,29 +755,31 @@ def _large_check(case: str) -> str:
     )
 
 
-@pytest.mark.parametrize("project", [False, True])
+@pytest.mark.parametrize("schema", [None, 2])
 @pytest.mark.parametrize("case", ["deep449", "wide449"])
 def test_a_large_check_leaves_every_check_checked(
-    tmp_path: Path, case: str, project: bool
+    tmp_path: Path, case: str, schema: int | None
 ) -> None:
-    roots = [tmp_path] if project else []
-    if project:
-        (tmp_path / "pietto.toml").write_text(
-            'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n', encoding="utf-8"
-        )
     text = _large_check(case)
-    path = tmp_path / "main.pietto"
-    path.write_text(text, encoding="utf-8")
-    uri = path.as_uri()
-    client = ProcessClient()
-    client.send(init(*roots), notify("initialized"), opened(uri, text))
-    while not publishes(client.received, uri):
-        assert client.receive() is not None
-    assert client.finish() == 0
-    (diagnostic,) = publishes(client.received, uri)[-1]["diagnostics"]
+    (diagnostic,) = _published(tmp_path, text, schema)
     assert diagnostic["code"] == "PIE-S2808"
     last = len(text.splitlines()) - 1
     assert diagnostic["range"]["start"] == {"line": last, "character": 11}
+
+
+@pytest.mark.parametrize("check_first", [False, True])
+@pytest.mark.parametrize("schema", [None, 1])
+def test_checks_that_the_analysis_cannot_hold_are_published(
+    tmp_path: Path, schema: int | None, check_first: bool
+) -> None:
+    # One level more than a query's WHERE may have.
+    text = _large_check("deep449").replace("ensure ", "ensure o_orderkey + ")
+    if check_first:
+        at = text.index("check positive")
+        text = text[at:] + "\n" + text[:at]
+    found = _published(tmp_path, text, schema)
+    assert [item["code"] for item in found] == ["PIE-S2808"] * 3
+    assert all("could not be analysed" in item["message"] for item in found)
 
 
 @pytest.mark.parametrize("physical", [False, True])

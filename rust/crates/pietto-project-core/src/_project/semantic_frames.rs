@@ -27,7 +27,7 @@ pub enum Pass {
     Semantic,
     /// `build_project_completed_semantic_result` (explicit modules). A LEGACY_FLAT project's
     /// check (`check_legacy_flat_semantics`) walks deep only inside `_analyze_script`, which
-    /// skips a script past 450 levels and swallows `RecursionError`: no pass here.
+    /// itself refuses a script past 450 levels with PIE-S2006: no pass here.
     Completion,
 }
 

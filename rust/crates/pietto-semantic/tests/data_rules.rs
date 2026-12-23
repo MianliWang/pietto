@@ -652,9 +652,9 @@ fn an_error_the_analysis_cannot_place_refuses_its_check() {
     let mut taken = relation_names(&ast, script);
     let hidden = hidden_queries(&mut ast, script, &mut taken).expect("the check's queries");
     let ensure = hidden.sites[0].ensure.clone();
-    let error = |message: &str, line: u32, column: u32, end: u32| {
+    let coded = |code: &str, message: &str, line: u32, column: u32, end: u32| {
         Arc::new(Diagnostic::new(
-            "PIE-S2604",
+            code,
             Severity::Error,
             message,
             Arc::new(SourceLocation::new(
@@ -666,6 +666,9 @@ fn an_error_the_analysis_cannot_place_refuses_its_check() {
             )),
             None,
         ))
+    };
+    let error = |message: &str, line: u32, column: u32, end: u32| {
+        coded("PIE-S2604", message, line, column, end)
     };
     let refused_beside = |found: &[Arc<Diagnostic>], own: &[Arc<Diagnostic>]| {
         check_diagnostics(&hidden.sites, found, own)
@@ -712,8 +715,8 @@ fn an_error_the_analysis_cannot_place_refuses_its_check() {
             "Duplicate query local name: m".to_owned()
         )]
     );
-    // An error outside every check that the module's own analysis does not report, as the
-    // expression-level limit's at the script, refuses each check; one that it reports does not.
+    // An error outside every check that the module's own analysis does not report refuses each
+    // check; one that it reports does not.
     let outside = error("Unavailable at the script", 1, 1, 6);
     assert_eq!(
         refused(&[Arc::clone(&outside)]),
@@ -726,6 +729,26 @@ fn an_error_the_analysis_cannot_place_refuses_its_check() {
         )]
     );
     assert_eq!(refused_beside(&[Arc::clone(&outside)], &[outside]), []);
+    // The recursion limit's is over a whole file, so it is outside every check also where a check
+    // starts that file; and the module's own stands for the checks', over whichever file.
+    let site = &hidden.sites[0].span;
+    let limit = coded("PIE-S2006", "Limit", site.line, site.column, 6);
+    assert_eq!(
+        refused(&[Arc::clone(&limit)]),
+        [(
+            "PIE-S2808".to_owned(),
+            18,
+            12,
+            "Check c could not be analysed as a check: PIE-S2006 Limit".to_owned()
+        )]
+    );
+    let elsewhere = coded("PIE-S2006", "Limit", 1, 1, 6);
+    for own in [&limit, &elsewhere] {
+        assert_eq!(
+            refused_beside(&[Arc::clone(&limit)], &[Arc::clone(own)]),
+            []
+        );
+    }
 }
 
 #[test]
@@ -1014,9 +1037,24 @@ fn large_checks() {
         "check c:\n    from orders\n    select:\n{outputs}    ensure {}\n",
         balanced(&reads)
     );
-    for checks in [&deep, &deep_selected, &deep_filtered, &probed] {
+    // As deep over the groups, and after a window, as the same query's HAVING or QUALIFY may be.
+    let grouped =
+        format!("check c:\n    from orders\n    group by o_orderkey\n    ensure {chain} > 0\n");
+    let windowed = format!(
+        "check c:\n    from orders\n    select rn = row_number() window(order by o_orderkey)\n    \
+         ensure {} > 0\n",
+        vec!["rn"; 449].join(" + ")
+    );
+    for checks in [
+        &deep,
+        &deep_selected,
+        &deep_filtered,
+        &probed,
+        &grouped,
+        &windowed,
+    ] {
         let (found, line) = beside_not_bool(checks);
-        assert_eq!(found, [("PIE-S2808".to_owned(), line, 12)], "{checks:.60}");
+        assert_eq!(found, [("PIE-S2808".to_owned(), line, 12)], "{checks:.70}");
     }
     // 449 selected fields: the same query is checked.
     let fields: String = (0..449).map(|i| format!("    f{i}: Int\n")).collect();

@@ -2626,10 +2626,8 @@ pub fn check_legacy_flat_semantics(
         .cloned()
         .collect();
     if analyzed.iter().any(|item| item.code == "PIE-S2006") {
-        if statements.is_empty() {
-            return (semantic_result.diagnostics.clone(), semantic_result.ok());
-        }
-        analyzed.clear();
+        // The namespace has the first file's span: name the file that nests deepest.
+        analyzed = vec![recursion_limit_diagnostic(ast, &scripts)];
     }
     let reported: HashSet<&Diagnostic> = semantic_result
         .diagnostics

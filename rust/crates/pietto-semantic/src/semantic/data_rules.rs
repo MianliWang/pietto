@@ -66,6 +66,9 @@ const AND_OPERANDS: &str = "PIE-S2105";
 const NOT_BOOL: &str = "PIE-S2202";
 /// `Unknown field: ...`, among others.
 const UNKNOWN_FIELD: &str = "PIE-S2102";
+/// The recursion limit's error, over one whole file: it stands in no check, though a check may
+/// start the file.
+const RECURSION_LIMIT: &str = "PIE-S2006";
 /// A SQL emission warning: no command emits a check yet.
 const EMISSION_WARNING: &str = "PIE-S2385";
 /// The WHERE warning that a test drops the rows a LEFT JOIN did not match: a check's condition
@@ -1058,8 +1061,9 @@ fn output_name(ast: &Ast, item: &SelectItem) -> Option<String> {
 /// output it reads. Any other error at a node the analysis added, or of the probe query, refuses
 /// its check (PIE-S2808) when nothing else does; so does an error that the analysis reports
 /// outside every check and `own`, the analysis of the module or project without its checks, does
-/// not report, such as the expression-level limit's PIE-S2006, for every check. So no error of the
-/// analysis is dropped.
+/// not report, such as the recursion limit's PIE-S2006, for every check. That limit in `own` is the
+/// checks' too, whichever file each names as the one that nests deepest. So no error of the analysis
+/// is dropped.
 #[must_use]
 pub fn check_diagnostics(
     sites: &[CheckSite],
@@ -1067,20 +1071,22 @@ pub fn check_diagnostics(
     own: &[Arc<Diagnostic>],
 ) -> Diags {
     let own: HashSet<&Diagnostic> = own.iter().map(|diagnostic| &**diagnostic).collect();
+    let own_limit = own.iter().any(|own| own.code == RECURSION_LIMIT);
+    let within = |site: &CheckSite, diagnostic: &Diagnostic| {
+        diagnostic.code != RECURSION_LIMIT
+            && (inside(&site.span, &diagnostic.location) || added(site, &diagnostic.location))
+    };
     let outside = found.iter().find(|diagnostic| {
         diagnostic.severity == Severity::Error
-            && !sites.iter().any(|site| {
-                inside(&site.span, &diagnostic.location) || added(site, &diagnostic.location)
-            })
+            && !sites.iter().any(|site| within(site, diagnostic))
             && !own.contains(&***diagnostic)
+            && !(own_limit && diagnostic.code == RECURSION_LIMIT)
     });
     let mut out: IndexSet<Arc<Diagnostic>> = IndexSet::new();
     for site in sites {
         let here: Vec<&Arc<Diagnostic>> = found
             .iter()
-            .filter(|diagnostic| {
-                inside(&site.span, &diagnostic.location) || added(site, &diagnostic.location)
-            })
+            .filter(|diagnostic| within(site, diagnostic))
             .collect();
         let at_point = |span: &Span| {
             here.iter()

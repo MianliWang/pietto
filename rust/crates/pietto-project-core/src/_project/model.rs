@@ -2667,9 +2667,10 @@ pub fn _build_project_relation_dependency_graph(
 }
 
 /// The most nested `visit` frames `_detect_project_relation_dependency_cycles` holds that
-/// `check --project` accepts, measured on CPython 3.13.13 (`tools/aliasbound/lsp_threshold.py`):
-/// a schema_version = 1 project's `from` chain of 988 links, 989 relations, and RecursionError at
-/// 989 links. A caller deeper in Python spends its frames from it (`with_caller_frames`).
+/// 0.2.3's `check --project` accepts, measured on CPython 3.13.13
+/// (`tools/aliasbound/lsp_threshold.py`): a schema_version = 1 project's `from` chain of 988
+/// links, 989 relations, and RecursionError at 989 links. A caller deeper in Python spends its
+/// frames from it (`with_caller_frames`).
 pub const MAX_RELATION_DEPENDENCY_VISITS: usize = 989;
 
 /// py: `_project/model.py:2268`
@@ -5059,7 +5060,8 @@ pub fn _classify_project_definition(
         D::Definition(Definition::FunctionDef(_)) => (N::Callable, K::Def),
         D::RelationshipTemplate(_) => (N::Callable, K::Relationship),
         // `raise AssertionError(f"Unsupported project definition: ...")`; a check block never
-        // reaches a project's semantics (`check::admit_input` reads it apart).
+        // reaches a project's semantics (`check::admit_input` reads it apart, and the lineage's
+        // import bindings are built without it).
         D::Definition(
             definition @ (Definition::BlockRelationDef(_) | Definition::CheckRuleDef(_)),
         ) => {

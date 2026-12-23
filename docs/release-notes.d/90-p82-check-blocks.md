@@ -43,3 +43,13 @@ shape's `check(...)` item. Recovery from a syntax error now resumes at a `check`
 where a declaration may start, as at any other declaration keyword, so such a
 file can report a later error that 0.2.3 did not reach, such as a missing
 `select:` clause.
+
+A `schema_version = 1` project is now held to the single-file limits: 450 nested
+levels in an expression, and chains such as 492 tables that each read one defined
+after it. Its files are analyzed as one, and past a limit `check --project`,
+`emit-change --project` and the editor skipped that analysis without a word, so
+`where amount` over a Float passed beside a WHERE of 450 terms. They now report
+`PIE-S2006` over the file that nests deepest. To check such a project, put
+parentheses around the halves of a long expression, `(a and b) and (c and d)`,
+which work in every clause, and define each table or type alias before the one
+that reads it.

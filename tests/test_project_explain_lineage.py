@@ -16,7 +16,8 @@ import pytest
 
 from _pietto_harness_performance import run_child
 from _pietto_project_package import _TreePackage, _write_package_tree
-from _pietto_project_package_compilation import tree
+from _pietto_project_package_compilation import QUERIES as PACKAGE_QUERIES
+from _pietto_project_package_compilation import SHOP, tree
 import pietto.cli as cli
 from pietto.compiler import lineage
 
@@ -268,6 +269,42 @@ query report:
     )
     assert code == 0
     assert [item["name"] for item in document["relations"]] == ["paid"]
+
+
+@pytest.mark.parametrize("schema", [2, 4])
+def test_a_check_block_changes_no_project_lineage(tmp_path: Path, schema: int) -> None:
+    # A check may take the name of a source, which the lineage still finds.
+    check = "\ncheck orders:\n    from orders\n    ensure amount > 0\n"
+    answers = []
+    for name, block in (("with", check), ("without", "")):
+        root = tmp_path / name
+        root.mkdir()
+        if schema == 2:
+            _project(
+                root,
+                {
+                    "sources.pietto": SOURCES + EXPORTS + block,
+                    "queries.pietto": IMPORTS + QUERIES + block,
+                },
+            )
+        else:
+            packages = tree(shop=SHOP + block, queries=PACKAGE_QUERIES + block)
+            _write_package_tree(root, *packages)
+        answers.append(
+            [
+                _run("explain", "--lineage", "--project", str(root), *options)
+                for options in (
+                    (),
+                    ("--format", "json"),
+                    ("--format", "openlineage"),
+                    ("--uses", "orders.amount"),
+                    ("--module", "queries.pietto"),
+                )
+            ]
+        )
+    checked, plain = answers
+    assert [code for code, _, _ in checked] == [0] * 5
+    assert checked == plain
 
 
 def test_uses_reaches_readers_in_every_module(tmp_path: Path) -> None:

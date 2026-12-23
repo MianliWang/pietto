@@ -142,12 +142,14 @@ fn a_relation_chain_is_refused_past_the_schema_frames() {
 
 #[test]
 fn a_project_relation_chain_is_refused_past_the_visit_frames() {
-    // MAX_LOCAL_RELATION_VISITS (schema_version = 2), MAX_RELATION_DEPENDENCY_VISITS (1).
+    // MAX_LOCAL_RELATION_VISITS (schema_version = 2); the files of schema_version = 1 are analyzed
+    // as one, which reaches a single file's MAX_RELATION_SCHEMA_FRAMES before the model's
+    // MAX_RELATION_DEPENDENCY_VISITS.
     for (schema, links, expected) in [
         ("2", 977, false),
         ("2", 978, true),
-        ("1", 988, false),
-        ("1", 989, true),
+        ("1", 491, false),
+        ("1", 492, true),
     ] {
         let mut source = HEAD.to_owned();
         for index in 0..links {

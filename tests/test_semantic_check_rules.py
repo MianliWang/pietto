@@ -193,7 +193,14 @@ def test_a_check_is_refused_where_it_stands_in_a_file(
 
 @pytest.mark.parametrize(
     "case",
-    ["not_bool", "grouped_not_bool", "duplicate", "group_scope", "ambiguous_output"],
+    [
+        "not_bool",
+        "grouped_not_bool",
+        "duplicate",
+        "group_scope",
+        "ambiguous_output",
+        "read_by_a_query",
+    ],
 )
 def test_a_check_is_refused_where_it_stands_in_a_project(
     case: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
@@ -206,6 +213,14 @@ def test_a_check_is_refused_where_it_stands_in_a_project(
         (code, line + 15, column) for code, line, column in _found(document)
     ] == expected
     assert {d["location"]["path"] for d in document["diagnostics"]} == {"rules.pietto"}
+
+
+def test_explain_reports_a_module_error_without_refusing_the_checks(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _project(tmp_path, INVALID["read_by_a_query"][0], capsys)
+    explained = cli.run("explain", "--project", ".", "--format", "json", cwd=tmp_path)
+    assert (explained.code, explained.codes) == (1, ["PIE-S2301"])
 
 
 def test_the_ensure_message_names_the_check(
@@ -499,35 +514,55 @@ def _large_checks() -> dict[str, str]:
     }
 
 
+def _checked_as(
+    mode: str, tmp_path: Path, text: str, capsys: pytest.CaptureFixture[str]
+) -> dict:
+    """`text` checked as a file, or as the one module of a schema 1 or schema 2 project."""
+    if mode == "file":
+        return _file(tmp_path, text, capsys)
+    (tmp_path / "pietto.toml").write_text(
+        f'schema_version = {mode[-1]}\n\n[sources]\ninclude = ["*.pietto"]\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "rules.pietto").write_text(text, encoding="utf-8")
+    main(["check", "--project", str(tmp_path), "--format", "json"])
+    return json.loads(capsys.readouterr().out)
+
+
 @pytest.mark.parametrize("mode", ["file", "schema 1", "schema 2"])
 @pytest.mark.parametrize("case", ["deep449", "probe452", "wide449"])
 def test_a_large_check_is_checked_as_the_same_query_is(
     case: str, mode: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     text = _large_checks()[case]
-    if mode == "file":
-        path = tmp_path / "rules.pietto"
-        path.write_text(text, encoding="utf-8")
-        main(["check", str(path), "--format", "json"])
-    else:
-        (tmp_path / "pietto.toml").write_text(
-            f'schema_version = {mode[-1]}\n\n[sources]\ninclude = ["*.pietto"]\n',
-            encoding="utf-8",
-        )
-        (tmp_path / "rules.pietto").write_text(text, encoding="utf-8")
-        main(["check", "--project", str(tmp_path), "--format", "json"])
+    document = _checked_as(mode, tmp_path, text, capsys)
     # Only the last check, which is not Bool, is refused, at its last line.
     lines = len(text.splitlines())
-    assert _found(json.loads(capsys.readouterr().out)) == [("PIE-S2808", lines, 12)]
+    assert _found(document) == [("PIE-S2808", lines, 12)]
 
 
+# A chain of terms that a query's WHERE may not hold: 451 levels with its comparison, and more
+# in a schema 2 project. Its PIE-S2006 is over the whole file, which a check may start.
+PAST_THE_LIMIT = pytest.mark.parametrize(
+    ("mode", "terms"), [("file", 450), ("schema 1", 450), ("schema 2", 500)]
+)
+CHECK_FIRST = pytest.mark.parametrize("check_first", [False, True])
+
+
+@CHECK_FIRST
+@PAST_THE_LIMIT
 def test_a_check_the_analysis_cannot_hold_refuses_every_check(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    mode: str,
+    terms: int,
+    check_first: bool,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    # A condition of 451 levels, which a query's WHERE may not have either.
-    chain = " + ".join(["o_orderkey"] * 450)
-    text = MODEL + f"\ncheck c:\n    from orders\n    ensure {chain} > 0\n" + NOT_BOOL
-    document = _file(tmp_path, text, capsys)
+    chain = " + ".join(["o_orderkey"] * terms)
+    checks = f"check c:\n    from orders\n    ensure {chain} > 0\n" + NOT_BOOL
+    text = checks + "\n" + MODEL if check_first else MODEL + "\n" + checks
+    line = text[: text.index("check c:")].count("\n")
+    document = _checked_as(mode, tmp_path, text, capsys)
     unanalysed = (
         "could not be analysed as a check: PIE-S2006 Semantic analysis recursion limit"
         " exceeded while processing source."
@@ -536,9 +571,58 @@ def test_a_check_the_analysis_cannot_hold_refuses_every_check(
         (d["code"], d["location"]["line"], d["message"])
         for d in document["diagnostics"]
     ] == [
-        ("PIE-S2808", 20, f"Check c {unanalysed}"),
-        ("PIE-S2808", 24, f"Check not_bool {unanalysed}"),
+        ("PIE-S2808", line + 3, f"Check c {unanalysed}"),
+        ("PIE-S2808", line + 7, f"Check not_bool {unanalysed}"),
     ]
+
+
+@CHECK_FIRST
+@PAST_THE_LIMIT
+def test_a_query_past_the_limit_is_reported_once_and_fails_beside_a_check(
+    mode: str,
+    terms: int,
+    check_first: bool,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    chain = " + ".join(["o_orderkey"] * terms)
+    model = (
+        f"{MODEL}\nquery q:\n    from orders\n    where {chain} > 0\n"
+        "    select o_orderkey\n"
+    )
+    check = NOT_BOOL.lstrip()
+    text = check + "\n" + model if check_first else model + "\n" + check
+    document = _checked_as(mode, tmp_path, text, capsys)
+    assert document["ok"] is False
+    assert _found(document) == [("PIE-S2006", 1, 1)]
+
+
+@pytest.mark.parametrize(("schema", "links"), [(1, 500), (2, 980)])
+def test_a_project_past_the_limit_refuses_no_check_of_another_module(
+    schema: int, links: int, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # With the check's queries another module nests deepest, and the limit names that one.
+    exports, imports = "", ""
+    if schema == 2:
+        exports = "\nexport (source orders)\n"
+        imports = 'from "a_model.pietto" import (source orders)\n'
+    tables = "".join(
+        f"table t{i}:\n    from {f't{i + 1}' if i < links else 'orders'}\n"
+        "    select o_orderkey\n"
+        for i in range(links + 1)
+    )
+    check = (
+        "check c:\n    from orders\n    ensure o_orderkey + 1 > 0 or o_orderkey == 7\n"
+    )
+    for name, text in {
+        "pietto.toml": f'schema_version = {schema}\n\n[sources]\ninclude = ["*.pietto"]\n',
+        "a_model.pietto": MODEL + exports,
+        "b_tables.pietto": imports + tables,
+        "c_rules.pietto": imports + check,
+    }.items():
+        (tmp_path / name).write_text(text, encoding="utf-8")
+    main(["check", "--project", str(tmp_path), "--format", "json"])
+    assert _found(json.loads(capsys.readouterr().out)) == [("PIE-S2006", 1, 1)]
 
 
 def test_a_grouped_condition_names_what_the_check_wrote(
