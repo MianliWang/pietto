@@ -725,6 +725,38 @@ close its `binary` range, with the operands read between them in the order
 `x`, `y`, `x`, `y`, `x`, `x`, `y` and each `x / y` written with the
 `arithmetic_operator` role (` / `).
 
+A MySQL `Int` `/` or `%`, which the
+[language page](../language.md#int-division) states, has the storage
+`my_bigint` and the full signed 64-bit `int_range`. Beside a divisor that is a
+literal in the SQL, other than 0 and, for `/`, 1, it keeps the plain
+`binary_open`, `arithmetic_operator` (` DIV ` or ` % `) and `binary_close`.
+Else it is written `CASE WHEN y = 0 AND x IS NOT NULL THEN
+CAST(9223372036854775807 AS SIGNED) + CAST(5 AS SIGNED) WHEN y = 1 THEN x ELSE
+(x DIV y) END`, without the test for 1 for `%`, whose sum raises error 1690
+for a zero divisor; no other guard writes the addend 5. Its additive `ranges`
+roles are the `syntax` roles `division_guard_open` (`CASE WHEN `),
+`division_guard_zero` (` = 0 AND `), `division_guard_when` (` IS NOT NULL THEN
+CAST(9223372036854775807 AS SIGNED) + CAST(5 AS SIGNED) WHEN `),
+`division_guard_one` (` = 1 THEN `), `division_guard_else` (` ELSE (`),
+`division_guard_then` (` IS NOT NULL THEN CAST(9223372036854775807 AS SIGNED) +
+CAST(5 AS SIGNED) ELSE (`, where no test for 1 follows) and
+`division_guard_close` (`) END`). A `/` with an operand that holds a guard of
+its own or reads another relation has no test for 1 and divides by
+`CAST(y AS DECIMAL(19, 0))`, a `cast` range of the operation. The test for 0 holds `y` with its guards. In the test of
+`x` and in the `y` of the operation the `/` and `%` of an operand stand without
+their guards, each `/` with that divisor.
+Where an operand reads a `?`, the value is `COALESCE((x % y), CASE WHEN a IS
+NOT NULL AND b IS NOT NULL THEN CAST(9223372036854775807 AS SIGNED) + CAST(5 AS
+SIGNED) END)`, `a` and `b` the parts of `x` and `y` without a `?` in their
+written order, or `COALESCE((x % y), CAST(9223372036854775807 AS SIGNED) +
+CAST(5 AS SIGNED))` without such a part, in the roles
+`division_guard_coalesce` (`COALESCE((`), `division_guard_present` (`), CASE
+WHEN `), `division_guard_and` (` IS NOT NULL AND `), `division_guard_raise`
+(` IS NOT NULL THEN CAST(9223372036854775807 AS SIGNED) + CAST(5 AS SIGNED)
+END)`) and `division_guard_fail` (`), CAST(9223372036854775807 AS SIGNED) +
+CAST(5 AS SIGNED))`). These open and close its `binary` range in place of
+`binary_open` and `binary_close`.
+
 After `0.1.10`, a project `Float / Float` or `Float % Float` that is not
 emitted is BLOCKED with the additive PIE-B1003 detail
 `float_division_not_admitted` or `float_remainder_not_admitted`,

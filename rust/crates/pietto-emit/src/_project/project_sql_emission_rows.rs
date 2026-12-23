@@ -1945,124 +1945,6 @@ pub fn mysql_remainder_cells(
     cells
 }
 
-/// py: `_project/project_sql_emission_rows.py:1414`
-pub const MYSQL_DIVISION_CARRIERS: &[&[(&str, &str)]] = &[
-    &[("kind", "my_smallint")],
-    &[("kind", "my_int")],
-    &[("kind", "my_bigint")],
-];
-
-/// py: `_project/project_sql_emission_rows.py:1421`
-pub fn mysql_division_law(left: &Realization, right: &Realization) -> bool {
-    #[cfg(feature = "forge-hooks")]
-    if let Some(replaced) = crate::_project::forge_hooks::hook::<
-        fn(&Realization, &Realization) -> bool,
-    >("rows.mysql_division_law")
-    {
-        return replaced(left, right);
-    }
-    let literal = |value: &Realization, low: i64| {
-        dict_eq(&value.storage, &dict(&[("kind", "my_signed_int")]))
-            && !value.binding
-            && proven_int_bounds(value).is_some_and(|(a, b)| low <= a && a == b)
-    };
-    let field = |value: &Realization| {
-        value.tag == "Int"
-            && MYSQL_DIVISION_CARRIERS
-                .iter()
-                .any(|carrier| dict_eq(&value.storage, &dict(carrier)))
-            && !value.binding
-    };
-    literal(left, 0) && field(right) || field(left) && literal(right, 2)
-}
-
-/// py: `_project/project_sql_emission_rows.py:1448`
-/// A direct read of an Int source field of a MYSQL_DIVISION_CARRIERS storage.
-pub fn _mysql_division_read(
-    ast: &Ast,
-    columns: &StageColumns,
-    expression: Option<&PlanExpr>,
-) -> bool {
-    _mysql_read_realization(ast, columns, expression).is_some_and(|realization| {
-        realization.tag == "Int"
-            && MYSQL_DIVISION_CARRIERS
-                .iter()
-                .any(|carrier| dict_eq(&realization.storage, &dict(carrier)))
-    })
-}
-
-/// py: `_project/project_sql_emission_rows.py:1460`
-/// An Int literal token written in its item (`written`), a bind-safe slot or not: never a
-/// sign over one, a typed NULL, a header parameter, a `def` argument or a `def` body.
-pub fn _mysql_division_literal(
-    ast: &Ast,
-    expression: Option<&PlanExpr>,
-    written: &dyn Fn(&Span) -> bool,
-) -> bool {
-    let (expression, id) = match expression {
-        Some(e @ PlanExpr::ProjectSQLLiteral(literal)) => (e, literal.expression),
-        Some(e @ PlanExpr::ProjectSQLBoundLiteral(literal)) => (e, literal.expression),
-        _ => return false,
-    };
-    let literal = ast.get(id);
-    value_tag(expression).as_deref() == Some("Int")
-        && matches!(literal.value, LiteralValue::Int(_))
-        && ast.inlined_arguments(Expr::LiteralExpr(id)).is_empty()
-        && written(&literal.span)
-}
-
-/// py: `_project/project_sql_emission_rows.py:1513`
-/// R08: the Int `/` cells of a MySQL projection stage (template T08-1), asked once per stage;
-/// `items` are its SELECT items' `expression` references. Linear in the items and the
-/// module's text.
-pub fn mysql_division_cells(
-    ast: &Ast,
-    plan: &ProjectSQLPlan,
-    items: &[Option<&std::sync::Arc<ProjectSQLPlanRef>>],
-    columns: &StageColumns,
-) -> PlanCells {
-    #[cfg(feature = "forge-hooks")]
-    if let Some(replaced) = crate::_project::forge_hooks::hook::<
-        fn(
-            &Ast,
-            &ProjectSQLPlan,
-            &[Option<&std::sync::Arc<ProjectSQLPlanRef>>],
-            &StageColumns,
-        ) -> PlanCells,
-    >("rows.mysql_division_cells")
-    {
-        return replaced(ast, plan, items, columns);
-    }
-    if !mysql_checked_query(ast, plan, false, true, false, false, false, false, false)
-        || plan.blocks[0].kind != Stage::Projection
-    {
-        return PlanCells::new();
-    }
-    let written = _mysql_number_token(plan);
-    let mut cells = PlanCells::new();
-    for item in items {
-        let Some(expression) = _mysql_item_value(ast, plan, *item) else {
-            return PlanCells::new();
-        };
-        if let PlanExpr::ProjectSQLBinary(binary) = expression {
-            let (left, right) = (_planned(plan, &binary.left), _planned(plan, &binary.right));
-            if ast.get(binary.expression).operator != "/"
-                || value_tag(expression).as_deref() != Some("Int")
-                || !(_mysql_division_literal(ast, left, &written)
-                    && _mysql_division_read(ast, columns, right)
-                    || _mysql_division_read(ast, columns, left)
-                        && _mysql_division_literal(ast, right, &written))
-            {
-                return PlanCells::new();
-            }
-            cells.insert(binary.r#ref.clone());
-        } else if !_mysql_division_read(ast, columns, Some(expression)) {
-            return PlanCells::new();
-        }
-    }
-    cells
-}
-
 /// py: `_project/project_sql_emission_rows.py:1563`
 pub const E4_OPERATORS: &[(&str, &[&str])] = &[("binary", &["+", "-", "*"]), ("unary", &["-"])];
 
@@ -2884,6 +2766,138 @@ fn mysql_quotient_operands(ast: &Ast, values: &[RowValue], quotients: usize) -> 
     })
 }
 
+/// Whether a row value reads a `?`: a bind-safe literal or a header parameter. Those of another
+/// relation's own SQL, which only a let with capture lines writes here, are not looked for
+/// (mysql_division_operands).
+pub fn mysql_reads_slot(value: &RowValue) -> bool {
+    use pietto_plan::_project::project_sql_emission_parameters::{ValueNode, value_nodes};
+    match value {
+        RowValue::SQLParameterRead(_) => true,
+        RowValue::SQLOperation(operation) => operation.operands.iter().any(mysql_reads_slot),
+        RowValue::SQLListOperation(list) => list.operands.iter().any(mysql_reads_slot),
+        RowValue::SQLBlockRead(read) => {
+            (read.operands.iter().chain(&read.predicate)).any(mysql_reads_slot)
+        }
+        _ => constant_of(value).is_some_and(|constant| {
+            matches!(
+                value_nodes(&constant).last(),
+                Some(ValueNode::SQLParameter(_))
+            )
+        }),
+    }
+}
+
+/// The parts of a MySQL value that read no `?`, by which the guard of an Int `/` or `%` tests it
+/// for NULL, as a `?` stands once: arithmetic is NULL where an operand is. None for another value
+/// that reads a `?` and can be NULL.
+pub fn mysql_present_operands(ast: &Ast, value: &RowValue) -> Option<Vec<RowValue>> {
+    if !mysql_reads_slot(value) {
+        return Some(vec![value.clone()]);
+    }
+    match value {
+        RowValue::SQLOperation(operation)
+            if matches!(operation.kind.as_str(), "arithmetic" | "sign") =>
+        {
+            let parts: Option<Vec<_>> = (operation.operands.iter())
+                .map(|operand| mysql_present_operands(ast, operand))
+                .collect();
+            parts.map(|parts| parts.concat())
+        }
+        _ => matches!(
+            realization_of(ast, value, "mysql").nullable,
+            crate::py::BoolOrStr::Bool(false)
+        )
+        .then(Vec::new),
+    }
+}
+
+/// Whether one realized operation is a MySQL Int `/` or `%` under a guard: every one but by a
+/// literal that is written into the SQL and is not 0 nor, for `/`, 1. MySQL's own `DIV` and `%`
+/// give NULL for a zero divisor, where PostgreSQL's fail unless the dividend is NULL, and its
+/// `DIV` fails the smallest Int by 1, whose quotient is that Int.
+pub fn mysql_guarded_division(ast: &Ast, family: &str, operation: &SQLOperation) -> bool {
+    let divisor = |divisor: &RowValue| {
+        constant_of(divisor).is_none()
+            || mysql_reads_slot(divisor)
+            || proven_int_bounds(&realization_of(ast, divisor, family)).is_none_or(|(low, high)| {
+                low <= 0 && 0 <= high
+                    || operation.original.operator(ast) == Some("/") && low <= 1 && 1 <= high
+            })
+    };
+    family == "mysql"
+        && operation.kind == "arithmetic"
+        && matches!(operation.original.operator(ast), Some("/" | "%"))
+        && operation.realization.tag == "Int"
+        && operation.operands.get(1).is_some_and(divisor)
+}
+
+/// Whether a MySQL value holds what a guard writes twice at most: an operation under a guard of
+/// its own, or a relation read, as MySQL computes each copy and a third read of a stored relation
+/// is refused (mysql_copies).
+pub fn mysql_holds_guard(ast: &Ast, value: &RowValue) -> bool {
+    value_nodes(value).iter().any(|node| match node {
+        RowValue::SQLBlockRead(_) => true,
+        RowValue::SQLOperation(operation) => {
+            mysql_guarded_product(ast, "mysql", operation)
+                || mysql_guarded_quotient(ast, "mysql", operation)
+                || mysql_guarded_division(ast, "mysql", operation)
+        }
+        _ => false,
+    })
+}
+
+/// Whether a MySQL Int is never NULL: it is typed so, or its signs and arithmetic are over such
+/// values, as each of those that can be NULL otherwise, a division by zero, fails.
+fn mysql_never_null(ast: &Ast, value: &RowValue) -> bool {
+    match value {
+        RowValue::SQLOperation(operation)
+            if matches!(operation.kind.as_str(), "arithmetic" | "sign") =>
+        {
+            (operation.operands.iter()).all(|operand| mysql_never_null(ast, operand))
+        }
+        _ => matches!(
+            realization_of(ast, value, "mysql").nullable,
+            crate::py::BoolOrStr::Bool(false)
+        ),
+    }
+}
+
+/// Whether the guards of an Int `/` or `%` can write these operands again: in a statement with a
+/// `?`, not the body of a let with capture lines, which may read one, nor a value of which
+/// mysql_present_operands finds no test. Nor may a `/` with one hide a failure of its divisor, as
+/// arithmetic, a cast, `abs` or a relation read may fail: `DIV` by a DECIMAL does not read the
+/// divisor of a NULL dividend, and PostgreSQL's `/` does.
+fn mysql_division_operands(
+    ast: &Ast,
+    plan: &ProjectSQLPlan,
+    operator: &str,
+    values: &[RowValue],
+) -> bool {
+    use crate::_project::project_sql_emission_ast::{Producer, inline_body};
+    if plan.parameters.is_empty() && plan.bind_uses.is_empty() {
+        return true;
+    }
+    let unread = operator == "/"
+        && values.iter().any(mysql_reads_slot)
+        && !mysql_never_null(ast, &values[0])
+        && value_nodes(&values[1]).iter().any(|node| match node {
+            RowValue::SQLBlockRead(_) => true,
+            RowValue::SQLOperation(operation) => {
+                matches!(operation.kind.as_str(), "arithmetic" | "sign" | "cast")
+                    || operation.original.callee_name() == Some("abs")
+            }
+            _ => false,
+        });
+    !unread
+        && values.iter().all(|value| {
+            mysql_present_operands(ast, value).is_some()
+                && !value_nodes(value).iter().any(|node| {
+                    matches!(node, RowValue::SQLBlockRead(read)
+                        if matches!(&read.target.producer, Producer::Unit(unit) if inline_body(unit)))
+                })
+        })
+}
+
 /// py: `_project/project_sql_emission_rows.py:2083`
 /// PL.82's first complete fix: a MySQL `count` of a Float operation (E4B's P6) reads it between
 /// these (role, text) tokens. MySQL counts a row without computing an argument it types
@@ -2966,9 +2980,8 @@ use pietto_project_base::_project::project_compiled_schema::{
 use pietto_project_core::_project::project_completed_semantics::{_Compiled, _CompiledRecords};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-/// The five cell sets of [`mysql_compiled_cells`]: checked, sums, remainders, divisions, floats.
+/// The four cell sets of [`mysql_compiled_cells`]: checked, sums, remainders, floats.
 pub type CompiledCells = (
-    BTreeSet<Address>,
     BTreeSet<Address>,
     BTreeSet<Address>,
     BTreeSet<Address>,
@@ -3708,21 +3721,6 @@ impl<'a> CellWalk<'a> {
         }))
     }
 
-    /// R08: a read of a marked port of an Int field of a MYSQL_DIVISION_CARRIERS storage.
-    fn division_read(&self, address: &Value) -> _Compiled<bool> {
-        Ok(self.physical(address)?.is_some_and(|(tag, storage)| {
-            text_is(tag, "Int")
-                && MYSQL_DIVISION_CARRIERS
-                    .iter()
-                    .any(|carrier| json_dict_is(&storage, carrier))
-        }))
-    }
-
-    /// R08: an Int literal token's record.
-    fn literal(&self, address: &Value) -> _Compiled<bool> {
-        Ok(kind_eq(address, "literal")? && text_is(self.at(address)?.get("tag")?, "Int"))
-    }
-
     /// E4: a read of a marked port of a `my_double` Float field, the port a source port or a
     /// WHERE row's port that reads one.
     fn double(&self, address: &Value) -> _Compiled<bool> {
@@ -3758,7 +3756,7 @@ impl<'a> CellWalk<'a> {
     }
 }
 /// py: `_project/project_sql_emission_rows.py:2138`
-/// Compiled replay's S01 operations, S02 aggregate values, S15 `%`, R08 `/` and MC E4 Float
+/// Compiled replay's S01 operations, S02 aggregate values, S15 `%` and MC E4 Float
 /// operations in their cells, from the records alone (see the Python docstring). A malformed
 /// record graph raises as Python does (`Err`).
 pub fn mysql_compiled_cells(
@@ -4055,13 +4053,7 @@ pub fn mysql_compiled_cells(
                 sums.extend(address_set([value]));
             }
         }
-        return Ok((
-            BTreeSet::new(),
-            sums,
-            BTreeSet::new(),
-            BTreeSet::new(),
-            BTreeSet::new(),
-        ));
+        return Ok((BTreeSet::new(), sums, BTreeSet::new(), BTreeSet::new()));
     }
     if !walk.parameters.is_empty() {
         return empty();
@@ -4071,46 +4063,8 @@ pub fn mysql_compiled_cells(
     } else {
         &[]
     };
-    let mut divisions: Vec<&Value> = vec![];
-    let mut operands: HashSet<&Value> = HashSet::new();
-    for value in selected {
-        let operation = if kind_eq(value, "operation")? {
-            Some(walk.at(value)?)
-        } else {
-            None
-        };
-        let refused = match operation {
-            None => !walk.division_read(value)?,
-            Some(operation) => {
-                let pair = operation.get("operands")?;
-                !alone(value)
-                    || !operation.get("operator")?.is_pair("binary", "/")
-                    || !text_is(item(operation.get("logical")?, 0)?, "Int")
-                    || items(pair)?.len() != 2
-                    || !(walk.literal(item(pair, 0)?)? && walk.division_read(item(pair, 1)?)?
-                        || walk.division_read(item(pair, 0)?)? && walk.literal(item(pair, 1)?)?)
-            }
-        };
-        if refused {
-            divisions.clear();
-            break;
-        }
-        if let Some(operation) = operation {
-            divisions.push(value);
-            operands.extend(items(operation.get("operands")?)?);
-        }
-    }
-    if !walk.slotted.iter().all(|slot| operands.contains(slot)) {
-        divisions.clear();
-    }
     if !walk.slotted.is_empty() {
-        return Ok((
-            BTreeSet::new(),
-            BTreeSet::new(),
-            BTreeSet::new(),
-            address_set(divisions),
-            BTreeSet::new(),
-        ));
+        return empty();
     }
     let mut remainders: Vec<&Value> = vec![];
     for value in selected {
@@ -4214,7 +4168,6 @@ pub fn mysql_compiled_cells(
         address_set(checked),
         BTreeSet::new(),
         address_set(remainders),
-        address_set(divisions),
         address_set(floats),
     ))
 }
@@ -10369,8 +10322,8 @@ fn operation(
 
 /// py: `_project/project_sql_emission_rows.py:7096`
 /// Realize one admitted tree; `Err((code, detail))` refuses it. `mysql_cells` are the stage's
-/// S15 and R08 cells (mysql_remainder_cells, mysql_division_cells), each the whole value of an
-/// item, so no nested value takes them.
+/// S15 cells (mysql_remainder_cells), each the whole value of an item, so no nested value takes
+/// them.
 pub fn build_row_value(
     ast: &Ast,
     request: &PreparedEmission,
@@ -10889,12 +10842,11 @@ pub const TARGET_CHECKED_BINARY64_UNDERFLOW: &str = "target_checked_binary64_und
 /// A Float `/`, or a PostgreSQL Float `%`, whose zero divisor fails the statement.
 pub const TARGET_CHECKED_BINARY64_DIVISION: &str = "target_checked_binary64_division";
 
-/// A PostgreSQL Int `/` or `%`: a zero divisor fails with a Float division's SQLSTATE and
-/// MIN / -1 with an overflow's. Kept from the project JSON: it only stops a route from naming
-/// such a failure as a Float one.
+/// An Int `/` or `%`, on MySQL under its guard, whose zero divisor fails the statement; on
+/// PostgreSQL MIN / -1 also fails, with an overflow's SQLSTATE. Kept from the project JSON.
 pub const TARGET_CHECKED_SIGNED64_DIVISION: &str = "target_checked_signed64_division";
 
-use super::project_sql_emission_aggregation::mysql_signed_int;
+use super::project_sql_emission_aggregation::{mysql_signed_int, mysql_signed_range};
 
 /// py: `_project/project_sql_emission_rows.py:7434`
 /// The exact interval and physical operands must support a checked operation.
@@ -11016,7 +10968,7 @@ pub fn target_checked(
 
 /// py: `_project/project_sql_emission_rows.py:7497`
 /// The evidence of each way one realized operation can fail its statement: a checked bigint
-/// range, a division, or a Float `+`, `-` or `*` that no literal fold proves
+/// range, a zero divisor, or a Float `+`, `-` or `*` that no literal fold proves
 /// finite (E4; on MySQL only in an MC E4 cell).
 pub fn checked_evidence(ast: &Ast, family: &str, operation: &SQLOperation) -> Vec<&'static str> {
     if target_checked(ast, family, operation) {
@@ -11041,7 +10993,9 @@ pub fn checked_evidence(ast: &Ast, family: &str, operation: &SQLOperation) -> Ve
             vec![TARGET_CHECKED_BINARY64, TARGET_CHECKED_BINARY64_UNDERFLOW]
         }
         ("Float", Some("+" | "-")) if !folded() => vec![TARGET_CHECKED_BINARY64],
-        ("Int", Some("/" | "%")) if family == "postgres" => {
+        ("Int", Some("/" | "%"))
+            if family == "postgres" || mysql_guarded_division(ast, family, operation) =>
+        {
             vec![TARGET_CHECKED_SIGNED64_DIVISION]
         }
         _ => Vec::new(),
@@ -11447,9 +11401,15 @@ pub fn _binary(
         float_values.as_ref(),
         family == "mysql" && mysql_checked_cell(ast, &plan, expression, &values),
         cell,
-        cell,
         family == "mysql" && mysql_float_arithmetic_cell(ast, &plan, expression, &values),
     )?;
+    if family == "mysql"
+        && matches!(operator, "/" | "%")
+        && tag == "Int"
+        && !mysql_division_operands(ast, &plan, operator, &values)
+    {
+        return Err(("PIE-B1003", "binary_operator_not_admitted"));
+    }
     if family == "mysql"
         && operator == "/"
         && tag == "Float"
@@ -11479,7 +11439,6 @@ pub fn resolved_binary_realization(
     float_values: Option<&(f64, f64)>,
     mysql_checked: bool,
     mysql_remainder: bool,
-    mysql_division: bool,
     mysql_float: bool,
 ) -> Resolved {
     let _frame = crate::frames::enter("resolved_binary_realization");
@@ -11495,16 +11454,8 @@ pub fn resolved_binary_realization(
     let remainder = family == "mysql"
         && operator == "%"
         && not_false
-        && (mysql_remainder && mysql_remainder_operands(tag, &pair)
-            || tag == "Int"
-                && extended_expressions(family)
-                && pair.iter().all(|v| mysql_signed_int(v)));
-    let division = mysql_division
-        && family == "mysql"
-        && operator == "/"
-        && tag == "Int"
-        && not_false
-        && mysql_division_law(left, right);
+        && mysql_remainder
+        && mysql_remainder_operands(tag, &pair);
     if LOGICAL.contains(&operator) {
         if tag != "Bool" || left.tag != "Bool" || right.tag != "Bool" {
             return Err(("PIE-B1003", "logical_operand_type_mismatch"));
@@ -11672,9 +11623,13 @@ pub fn resolved_binary_realization(
         return Err(("PIE-B1003", "arithmetic_operand_not_admitted"));
     }
     if operator == "/" || operator == "%" {
+        let division = not_false
+            && family == "mysql"
+            && extended_expressions(family)
+            && (pair.iter()).all(|value| _typed_null(value) || mysql_signed_range(value));
         let kind = if remainder || division {
-            // |l % r| < |r|; MySQL's `MIN % -1` is 0. R08's |l DIV r| is at
-            // most |l| < 2**63, or |l| / 2.
+            // |l % r| < |r|, and MySQL's `MIN % -1` is 0; |l DIV r| <= |l|, but for
+            // `MIN DIV -1`, which MySQL refuses.
             "my_bigint"
         } else if family != "postgres" {
             return Err(("PIE-B1003", "binary_operator_not_admitted"));

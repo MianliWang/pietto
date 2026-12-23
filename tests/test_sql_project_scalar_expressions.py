@@ -119,19 +119,21 @@ def test_signed_minimum_does_not_admit_overflow(tmp_path, target, value):
     assert [b["code"] for b in document["blockers"]] == ["PIE-B1002"]
 
 
+@pytest.mark.parametrize("target", TARGETS)
 @pytest.mark.parametrize("policy", ("preserve_literals", "bind_safe_literals"))
-def test_mysql_signed_minimum_reaches_the_division_check(tmp_path, policy):
+def test_the_signed_minimum_divides_by_minus_one(tmp_path, target, policy):
+    # Both databases fail it when it runs (22003): the quotient is not an Int.
     body = """query result:
     from rows
     select id, n = -9223372036854775808 / -1
 """
-    _, data = emit(tmp_path, "mysql", body, policy)
+    _, data = emit(tmp_path, target, body, policy)
     document = json.loads(data)
-    assert document["status"] == "BLOCKED"
-    assert "sql" not in document
-    assert [(b["code"], b["subject"]["detail"]) for b in document["blockers"]] == [
-        ("PIE-B1003", "binary_operator_not_admitted")
-    ]
+    assert document["status"] == "VERIFIED"
+    assert "CAST(-9223372036854775808 AS " in document["sql"]
+    assert ("THEN CAST(" in document["sql"]) is (
+        target == "mysql" and policy == "bind_safe_literals"
+    )
 
 
 def _verify_execution_replay(tmp_path, target, kind, policy="preserve_literals"):
@@ -554,6 +556,219 @@ def test_a_mysql_float_quotient_in_a_join_on_names_the_ways_without_a_let(tmp_pa
         "diagnostics"
     ]
     assert refused["code"] == "PIE-P1000"
+
+
+MYSQL_INT_ZERO = "CAST(9223372036854775807 AS SIGNED) + CAST(5 AS SIGNED)"
+WIDE = "CAST({} AS DECIMAL(19, 0))"
+
+
+@pytest.mark.parametrize(
+    ("value", "policy", "sql"),
+    [
+        # A literal that is not 0, and for `/` not 1, can neither fail nor wrap.
+        ("id / 2", "preserve_literals", "(`i` DIV CAST(2 AS SIGNED))"),
+        ("id % -3", "preserve_literals", "(`i` % (-CAST(3 AS SIGNED)))"),
+        ("id % 1", "preserve_literals", "(`i` % CAST(1 AS SIGNED))"),
+        (
+            "100 / id",
+            "preserve_literals",
+            "CASE WHEN `i` = 0 AND CAST(100 AS SIGNED) IS NOT NULL THEN {fail}"
+            " WHEN `i` = 1 THEN CAST(100 AS SIGNED)"
+            " ELSE (CAST(100 AS SIGNED) DIV `i`) END",
+        ),
+        (
+            "id % id",
+            "preserve_literals",
+            "CASE WHEN `i` = 0 AND `i` IS NOT NULL THEN {fail} ELSE (`i` % `i`) END",
+        ),
+        # Each operand stands in full once, and bare where the guard reads it again.
+        (
+            "id / id / id",
+            "preserve_literals",
+            "CASE WHEN `i` = 0 AND (`i` DIV "
+            + WIDE.format("`i`")
+            + ") IS NOT NULL THEN {fail} ELSE (CASE WHEN `i` = 0 AND `i` IS NOT NULL"
+            " THEN {fail} WHEN `i` = 1 THEN `i` ELSE (`i` DIV `i`) END DIV "
+            + WIDE.format("`i`")
+            + ") END",
+        ),
+        # MySQL does not read a DECIMAL divisor of a NULL: the test for zero does.
+        (
+            "id / (id % id)",
+            "preserve_literals",
+            "CASE WHEN CASE WHEN `i` = 0 AND `i` IS NOT NULL THEN {fail}"
+            " ELSE (`i` % `i`) END = 0 AND `i` IS NOT NULL THEN {fail} ELSE (`i` DIV "
+            + WIDE.format("(`i` % `i`)")
+            + ") END",
+        ),
+        # A `?` stands once: the quotient first, and what a NULL quotient means.
+        (
+            "id % 2",
+            "bind_safe_literals",
+            "COALESCE((`i` % CAST(? AS SIGNED)),"
+            " CASE WHEN `i` IS NOT NULL THEN {fail} END)",
+        ),
+        (
+            "7 / 2",
+            "bind_safe_literals",
+            "COALESCE((CAST(? AS SIGNED) DIV "
+            + WIDE.format("CAST(? AS SIGNED)")
+            + "), {fail})",
+        ),
+    ],
+)
+def test_a_mysql_int_division_fails_as_postgresqls_does(tmp_path, value, policy, sql):
+    body = f"query result:\n    from rows\n    select id, r = {value}\n"
+    _, data = emit(tmp_path, "mysql", body, policy)
+    document = emission_public.decode_public(data)
+    assert document["status"] == "VERIFIED"
+    text = document["sql"].replace("`s0`.`order.id`", "`i`")
+    assert f", {sql.format(fail=MYSQL_INT_ZERO)} AS `r` FROM " in text
+    loaded = _verify_execution_replay(tmp_path, "mysql", "query", policy)
+    assert loaded.slots == ("Int",) * text.count("?")
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("operator", ("/", "%"))
+@pytest.mark.parametrize(
+    "body",
+    [
+        "    let q = 100 {} id\n    where q > 1\n    select id, q\n    order by q, id",
+        "    where 100 {} id == 2\n    select id",
+        "    let q = 100 {} id\n    group by q\n    select q, n = count()",
+        "    let q = 100 {} id\n"
+        "    select:\n        id\n"
+        "        n = row_number() window(partition by q order by id)",
+        "    let r = rows\n    left join r on r.id == rows.id {} rows.id\n"
+        "    select rows.id, other = r.id",
+        "    where id in (1, 100 {} id)\n    select id",
+        "    where any(r.id == rows.id {} r.id for r in rows)\n    select id",
+        "    select distinct q = coalesce(100 {} id, 0) if id > 0 else None",
+        "    select a = id {} None, b = None {} id, c = abs(-id {} (id + 1))",
+    ],
+)
+def test_an_int_division_verifies_wherever_a_value_is_read(
+    tmp_path, target, operator, body
+):
+    text = body.replace("{}", operator)
+    _, data = emit(tmp_path, target, f"query result:\n    from rows\n{text}\n")
+    result = emission_public.decode_public(data)
+    assert result["status"] == "VERIFIED"
+    assert (MYSQL_INT_ZERO in result["sql"]) is (target == "mysql")
+    _verify_execution_replay(tmp_path, target, "query")
+
+
+@pytest.mark.parametrize(
+    ("header", "value", "verified"),
+    [
+        ("query result(n: Int)", "id / n", True),
+        ("query result(n: Int)", "n % (id - n)", True),
+        ("query result(n: Int)", "id / n / n", True),
+        ("query result(n: Int)", "id % (n if n > id else None)", False),
+        ("query result", "(id if id > 5 else None) / 2", False),
+        ("query result(n: Int)", "nullif(id, id) / (id - n)", False),
+        ("query result(n: Int)", "(nullif(id, id) + n) / (id % id)", False),
+        ("query result(n: Int)", "nullif(id, id) % (id % n)", True),
+        ("query result(n: Int)", "nullif(id, id) / coalesce(id, n)", True),
+        ("query result(n: Int)", "-(id + n) / (id % n)", True),
+    ],
+)
+def test_a_mysql_int_division_refuses_a_slot_that_can_hide_a_null(
+    tmp_path, header, value, verified
+):
+    """A NULL quotient beside a `?` means a zero divisor only when no part that
+    holds the `?` can be NULL, and it hides a divisor that fails, as MySQL does not
+    read the DECIMAL divisor of a NULL dividend."""
+    body = f"{header}:\n    from rows\n    select id, r = {value}\n"
+    _, data = emit(tmp_path, "mysql", body, "bind_safe_literals")
+    document = emission_public.decode_public(data)
+    if verified:
+        assert document["status"] == "VERIFIED"
+        assert document["sql"].count(MYSQL_INT_ZERO) == value.count("/") + value.count(
+            "%"
+        )
+        _verify_execution_replay(tmp_path, "mysql", "query", "bind_safe_literals")
+    else:
+        (blocker,) = document["blockers"]
+        assert blocker["subject"]["detail"] == "binary_operator_not_admitted"
+        assert blocker["suggestion"].startswith("Use an already supported scalar form")
+
+
+TOP = (
+    "query top:\n    from rows\n    select m = id\n    order by id desc\n    limit 1\n"
+    "query seen:\n    from rows\n    select distinct id\n"
+    "query last:\n    from rows\n    select m = max(id)\n"
+)
+
+
+@pytest.mark.parametrize("operator", ("/", "%"))
+@pytest.mark.parametrize(
+    ("value", "stored"),
+    [
+        ("id {} scalar top.m", None),
+        ("(scalar top.m) {} id", None),
+        ("id {} (7 if id in top else 3)", None),
+        # The CTE and the copy of it that each read has.
+        ("id {} (id if id in seen else 2)", ("SELECT DISTINCT", 3)),
+        (
+            "id {} (id if any(s.id > rows.id for s in seen) else 2)",
+            ("SELECT DISTINCT", 3),
+        ),
+        # A relation of one row is read by its name.
+        ("(scalar last.m) {} id", ("MAX(", 1)),
+    ],
+)
+def test_a_mysql_int_division_reads_each_operand_twice(
+    tmp_path, operator, value, stored
+):
+    """The guard writes an operand twice, and so reads a relation that MySQL stores
+    twice: through copies, which may not pick among tied rows."""
+    value = value.format(operator)
+    body = f"{TOP}query result:\n    from rows\n    select id, r = {value}\n"
+    _, data = emit(tmp_path, "mysql", body)
+    document = emission_public.decode_public(data)
+    if stored is None:
+        (blocker,) = document["blockers"]
+        assert blocker["code"] == "PIE-B1003"
+        assert blocker["subject"]["detail"] == "relation_read_limit_exceeded"
+        assert blocker["suggestion"].endswith(
+            "select what an operand reads from this relation as an output of another "
+            "relation, and use that output in the / or %."
+        )
+    else:
+        text, copies = stored
+        assert document["status"] == "VERIFIED"
+        assert document["sql"].count(text) == copies
+        _verify_execution_replay(tmp_path, "mysql", "query")
+
+
+@pytest.mark.parametrize("operator", ("/", "%"))
+@pytest.mark.parametrize(
+    ("header", "read", "lines"),
+    [
+        ("query result", "scalar top.m", ["select id, r = id {} m"]),
+        ("query result", "scalar top.m", ["select id, r = m {} id"]),
+        ("query result", "7 if id in top else 3", ["select id, r = id {} m"]),
+        # No `let` holds a scalar read, and a relation read takes no parameter.
+        (
+            "query result(n: Int)",
+            "scalar top.m",
+            ["let d = m + n", "select id, r = id {} d"],
+        ),
+        ("query result(n: Int)", "scalar top.m", ["select id, r = (id + n) {} m"]),
+    ],
+)
+def test_a_mysql_int_division_takes_an_output_that_reads_a_relation(
+    tmp_path, operator, header, read, lines
+):
+    text = "".join(f"    {line.format(operator)}\n" for line in lines)
+    body = (
+        f"{TOP}query first:\n    from rows\n    select id, m = {read}\n"
+        f"{header}:\n    from first\n{text}"
+    )
+    _, data = emit(tmp_path, "mysql", body, "bind_safe_literals")
+    assert emission_public.decode_public(data)["status"] == "VERIFIED"
+    _verify_execution_replay(tmp_path, "mysql", "query", "bind_safe_literals")
 
 
 TEXT_GROWTH_BODY = """table result:

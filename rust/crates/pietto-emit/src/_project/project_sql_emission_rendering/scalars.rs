@@ -28,6 +28,16 @@ pub const OPERATORS: &[(&str, &[&str])] = &[
     ),
 ];
 
+// A sum that leaves BIGINT, so that MySQL fails the statement with error 1690. Only a zero Int
+// divisor adds 5, by which a route names it.
+const ZERO_ELSE: &str =
+    " IS NOT NULL THEN CAST(9223372036854775807 AS SIGNED) + CAST(5 AS SIGNED) ELSE (";
+const ZERO_WHEN: &str =
+    " IS NOT NULL THEN CAST(9223372036854775807 AS SIGNED) + CAST(5 AS SIGNED) WHEN ";
+const ZERO_END: &str =
+    " IS NOT NULL THEN CAST(9223372036854775807 AS SIGNED) + CAST(5 AS SIGNED) END)";
+const ZERO_FAIL: &str = "), CAST(9223372036854775807 AS SIGNED) + CAST(5 AS SIGNED))";
+
 /// The operator spelling for an already resolved binary expression.
 pub(in crate::_project) fn operator_token(node: &SQLOperation, operator: &str) -> Option<String> {
     if node.kind == "comparison" {
@@ -43,7 +53,7 @@ pub(in crate::_project) fn operator_token(node: &SQLOperation, operator: &str) -
             .get("kind")
             .is_some_and(|kind| rows::str_is(kind, "my_bigint"))
     {
-        // R08: MySQL `/` of integers is DECIMAL; DIV truncates toward zero as PostgreSQL's
+        // MySQL `/` of integers is DECIMAL; DIV truncates toward zero as PostgreSQL's
         // integer `/` does.
         return Some(" DIV ".to_owned());
     }
@@ -556,6 +566,9 @@ impl<'a> _Writer<'a> {
             self.enclose("binary", &reference, start);
             return Ok(());
         }
+        if rows::mysql_guarded_division(ast, family, value) {
+            return self.division(value, alias, start);
+        }
         let roles = OPERATORS
             .iter()
             .find(|(kind, _)| *kind == value.kind)
@@ -574,6 +587,93 @@ impl<'a> _Writer<'a> {
         side(self, value, 1, alias)?;
         self.syntax(")", roles[2], &reference)?;
         self.enclose(roles[3], &reference, start);
+        Ok(())
+    }
+
+    /// A MySQL Int `/` or `%` whose divisor can be zero (rows::mysql_guarded_division). With a
+    /// `?`, which stands once, a NULL result of operands that are not NULL is a zero divisor. A
+    /// quotient that does not test its divisor for 1 divides as DECIMAL, as `DIV` fails MIN / 1;
+    /// such a `DIV` does not read the divisor of a NULL, so the test for zero holds its guards.
+    fn division(&mut self, value: &SQLOperation, alias: &str, start: i64) -> Raises<()> {
+        let ast = self.ast;
+        let reference = Subject::from(value.original.original_ref());
+        let operator = value.original.operator(ast).unwrap_or_default();
+        let slots = value.operands.iter().any(rows::mysql_reads_slot);
+        let one = operator == "/"
+            && !(self.testing || slots)
+            && !(value.operands.iter()).any(|operand| rows::mysql_holds_guard(ast, operand));
+        if self.testing {
+            self.syntax("(", "binary_open", &reference)?;
+        } else if slots {
+            self.syntax("COALESCE((", "division_guard_coalesce", &reference)?;
+        } else {
+            self.syntax("CASE WHEN ", "division_guard_open", &reference)?;
+            self.operand(value, 1, alias)?;
+            self.syntax(" = 0 AND ", "division_guard_zero", &reference)?;
+            self.test(value, 0, alias)?;
+            if one {
+                self.syntax(ZERO_WHEN, "division_guard_when", &reference)?;
+                self.operand(value, 1, alias)?;
+                self.syntax(" = 1 THEN ", "division_guard_one", &reference)?;
+                self.operand(value, 0, alias)?;
+                self.syntax(" ELSE (", "division_guard_else", &reference)?;
+            } else {
+                self.syntax(ZERO_ELSE, "division_guard_then", &reference)?;
+            }
+        }
+        self.operand(value, 0, alias)?;
+        let token = operator_token(value, operator).ok_or_else(|| unrenderable("operator"))?;
+        self.syntax(&token, "arithmetic_operator", &reference)?;
+        let decimal = (operator == "/" && !one).then_some(self.offset);
+        if decimal.is_some() {
+            self.syntax("CAST(", "cast_open", &reference)?;
+        }
+        if self.testing || slots {
+            self.operand(value, 1, alias)?;
+        } else {
+            self.test(value, 1, alias)?;
+        }
+        if let Some(start) = decimal {
+            self.syntax(" AS DECIMAL(19, 0))", "cast_close", &reference)?;
+            self.enclose("cast", &reference, start);
+        }
+        if self.testing {
+            self.syntax(")", "binary_close", &reference)?;
+        } else if !slots {
+            self.syntax(") END", "division_guard_close", &reference)?;
+        } else {
+            let mut parts = Vec::new();
+            for operand in &value.operands {
+                parts.extend(
+                    rows::mysql_present_operands(ast, operand)
+                        .ok_or_else(|| unrenderable("division operand"))?,
+                );
+            }
+            for (index, part) in parts.iter().enumerate() {
+                if index == 0 {
+                    self.syntax("), CASE WHEN ", "division_guard_present", &reference)?;
+                } else {
+                    self.syntax(" IS NOT NULL AND ", "division_guard_and", &reference)?;
+                }
+                self.testing = true;
+                self.scalar(part, alias)?;
+                self.testing = false;
+            }
+            if parts.is_empty() {
+                self.syntax(ZERO_FAIL, "division_guard_fail", &reference)?;
+            } else {
+                self.syntax(ZERO_END, "division_guard_raise", &reference)?;
+            }
+        }
+        self.enclose("binary", &reference, start);
+        Ok(())
+    }
+
+    /// One operand without the guards of its own Int divisions.
+    fn test(&mut self, value: &SQLOperation, position: usize, alias: &str) -> Raises<()> {
+        self.testing = true;
+        self.operand(value, position, alias)?;
+        self.testing = false;
         Ok(())
     }
 }

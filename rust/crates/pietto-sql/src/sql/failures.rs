@@ -18,6 +18,7 @@ pub const LPAD_RESULT_LIMIT: &str = "Pietto lpad result limit exceeded: the widt
 /// A Float product or quotient that rounds to zero, and an Int sum outside signed 64 bits.
 pub const MYSQL_FLOAT_UNDERFLOW: u8 = 1;
 pub const MYSQL_FLOAT_DIVISION_BY_ZERO: u8 = 4;
+pub const MYSQL_INT_DIVISION_BY_ZERO: u8 = 5;
 
 /// `date_out_of_range`, number 6: a sum of days and 6 to 9223372036854775807 less 6, which fails
 /// for more than 0 days and else keeps them, so that the guard reads its date once.

@@ -346,6 +346,7 @@ pub const WORDS: &[Word] = &[
     word("identifier_case_premise_mismatch", &["PIE-B1005"], &[]),
     word("identifier_case_premise_missing", &["PIE-B1004"], &[]),
     word("int_arithmetic_range_proof_missing", &["PIE-B1004"], &[]),
+    word("int_division_by_zero", &[], &["PIE-R3003"]),
     word("int_overflow", &[], &["PIE-R3003"]),
     word("int_range_proof_missing", &["PIE-B1004"], &[]),
     word("ipc_frame_mismatch", &[], &["PIE-R1009"]),

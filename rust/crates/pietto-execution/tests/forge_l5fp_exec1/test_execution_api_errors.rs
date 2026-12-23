@@ -298,6 +298,17 @@ fn a_numeric_error_is_named_by_the_only_failure_that_the_statement_records() {
     assert_eq!(mysql(&guard(2), &quotient), None);
     assert_eq!(mysql(double, &quotient), overflow);
     assert_eq!(mysql(double, &[int]), None);
+    // An `Int` `/` or `%` names its zero divisor, and not the smallest `Int` by -1 (22003).
+    let int_zero = Some("int_division_by_zero");
+    assert_eq!(postgres("22012", &[int, int_division], false), int_zero);
+    assert_eq!(postgres("22012", &[int_division], true), None);
+    assert_eq!(postgres("22003", &[int_division], false), None);
+    assert_eq!(
+        mysql(&guard(5), &[int, int_division, quotient[2]]),
+        int_zero
+    );
+    assert_eq!(mysql(&guard(5), &quotient), None);
+    assert_eq!(mysql(&guard(1), &[int_division, sum]), None);
 }
 
 /// A Date outside its range is named by what its own guard raised on the target, whatever the
@@ -579,6 +590,7 @@ generation_missing PIE-R1001 PUBLIC_GENERATION_REQUIRED
 generation_type_mismatch PIE-R1002 PUBLIC_GENERATION PUBLIC_GENERATION_TYPE
 guard_resource_limit_exceeded PIE-R3004 GUARD_RESOURCE_LIMIT
 handle_reuse_not_admitted PIE-R4001 EXECUTION_REUSE
+int_division_by_zero PIE-R3003
 int_overflow PIE-R3003 SQLITE_INTEGER_OVERFLOW
 ipc_frame_mismatch PIE-R1009 IPC_FRAME
 isolation_missing PIE-R1001 PUBLIC_ISOLATION_REQUIRED

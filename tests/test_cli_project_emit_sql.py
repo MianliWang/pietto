@@ -2990,9 +2990,6 @@ def test_each_public_blocker_suggestion_is_the_text_hint(tmp_path, target):
             "None % ratio",
             "float_remainder_not_admitted",
         ),
-        # The form these are located and remedied as, still refused on MySQL
-        # (R08 opens a field over a literal of 2 or more only).
-        ("mysql", "id / 1", "binary_operator_not_admitted"),
     ],
 )
 def test_project_float_division_and_remainder_are_deterministic_refusals(

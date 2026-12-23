@@ -1101,6 +1101,9 @@ MYSQL_QUOTIENT_GUARD = (
     ("arithmetic_operator", " / "),
     ("quotient_guard_close", ") END"),
 )
+# MySQL's guarded Int `/` and `%`: a zero divisor raises with the addend 5, which no
+# other guard writes; restated here, never imported from the emitter.
+MYSQL_ZERO_DIVISOR = "CAST(9223372036854775807 AS SIGNED) + CAST(5 AS SIGNED)"
 # Each guard's opening role: its tokens, the operand (0 or 1) before each token
 # but the first, and the operator it guards.
 MYSQL_FLOAT_GUARDS = {

@@ -277,7 +277,6 @@ impl CompletionPort for Stub {
         BTreeSet<Address>,
         BTreeSet<Address>,
         BTreeSet<Address>,
-        BTreeSet<Address>,
     )> {
         Ok(Default::default())
     }
@@ -366,7 +365,6 @@ impl CompletionPort for Stub {
         float_values: Option<&(f64, f64)>,
         mysql_checked: bool,
         mysql_remainder: bool,
-        mysql_division: bool,
         mysql_float: bool,
     ) -> RowResolved {
         Ok(dummy())
@@ -511,7 +509,6 @@ impl CompletionPort for Stub {
         float_cell: Option<&Cell>,
         mysql_checked: bool,
         mysql_remainder: bool,
-        mysql_division: bool,
         mysql_float: bool,
     ) -> Result<Arc<Realization>, &'static str> {
         // What the stub's derive-route answers give for the same operation.

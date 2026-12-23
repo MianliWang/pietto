@@ -73,7 +73,7 @@ use crate::_project::project_duckdb_sql::{
     DuckDBColumn, DuckDBComparison, DuckDBComputed, DuckDBJoin, DuckDBLiteral, DuckDBLogic,
     DuckDBNullTest, DuckDBOrderKey, DuckDBParameter, DuckDBRead, DuckDBSelect, OPERATORS,
     Predicate, RELATION, SIGNED64, SubjectPart, Test, Token, arithmetic_holds, ast_rules_hold,
-    int_bounds, literal_decimal, literal_holds, node_count, nonzero_divisor, null, render, written,
+    int_bounds, literal_decimal, literal_holds, node_count, null, render, written,
 };
 use crate::_project::project_sql_emission_aggregation::{is_source_definition, operator_kind};
 use crate::_project::project_sql_emission_ast::SOURCE_PREMISES;
@@ -2505,7 +2505,6 @@ impl<'a> _Rules<'a> {
         let (ast, plan) = (self.ast, self.plan().clone());
         let values = self.values();
         let outputs = values.outputs();
-        let bounds = _bounds(&self.contract, values);
         let mut failures: Vec<(f64, &str, BlockerSubject, Option<Span>)> = Vec::new();
         for (export, (projection, port, owner)) in plan.exports.iter().zip(&outputs) {
             let node = if port.is_some() || owner.is_some() {
@@ -2527,21 +2526,6 @@ impl<'a> _Rules<'a> {
             {
                 let detail = "select_expression_not_admitted";
                 failures.push((7.0, detail, rule_subject(subject), location));
-            } else if let Some(node) = &node
-                && matches!(node.operator.as_str(), "//" | "%")
-                // An unmapped field or another domain is rule 20's or 28's.
-                && node.operands.iter().all(|o| match o {
-                    Term::DuckDBRead(read) => read.field.is_some_and(|f| bounds.contains_key(&f)),
-                    _ => true,
-                })
-                && !nonzero_divisor(node, &bounds)
-            {
-                failures.push((
-                    7.0,
-                    "select_expression_not_admitted",
-                    rule_subject(subject),
-                    location,
-                ));
             }
         }
         let mut aggregates = plan.aggregates.clone();

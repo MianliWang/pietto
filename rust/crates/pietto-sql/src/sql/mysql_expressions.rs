@@ -27,11 +27,13 @@ use pietto_ir::ir::model::{
 };
 
 use crate::sql::expressions::{
-    _approved_round_scale, _builtin_type_name, _has_builtin_type, _same_value_type, int_value,
-    null_number_operand_sql, one_character_text_literal, render_group_test, totals_float,
+    _approved_round_scale, _builtin_type_name, _has_builtin_type, _same_value_type,
+    _signed_int_literal, int_value, null_number_operand_sql, one_character_text_literal,
+    render_group_test, totals_float,
 };
 use crate::sql::failures::{
-    MYSQL_DATE_RAISE, MYSQL_FLOAT_DIVISION_BY_ZERO, MYSQL_FLOAT_UNDERFLOW, mysql_raise,
+    MYSQL_DATE_RAISE, MYSQL_FLOAT_DIVISION_BY_ZERO, MYSQL_FLOAT_UNDERFLOW,
+    MYSQL_INT_DIVISION_BY_ZERO, mysql_raise,
 };
 use crate::sql::joins::{ConditionOf, compared_existence};
 use crate::sql::mysql_render::{mysql_error, quote, quote_qualified_identifier, render_literal};
@@ -55,8 +57,9 @@ pub const _COMPARISON_OPERATORS: &[(&str, &str)] = &[
     ("not like", "NOT LIKE"),
 ];
 
-/// The operator of a Float quotient that the tests of another's guard read.
+/// The operators of a quotient and a remainder that the tests of another's guard read.
 const BARE_QUOTIENT: &str = "bare /";
+const BARE_REMAINDER: &str = "bare %";
 
 /// py: `sql/mysql_expressions.py:75`
 pub const _BINARY_OPERATORS: &[(&str, &str)] = &[
@@ -68,6 +71,7 @@ pub const _BINARY_OPERATORS: &[(&str, &str)] = &[
     ("/", "/"),
     (BARE_QUOTIENT, "/"),
     ("%", "%"),
+    (BARE_REMAINDER, "%"),
 ];
 
 /// py: `sql/mysql_expressions.py:84`
@@ -471,19 +475,41 @@ fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String
                 // PostgreSQL's integer `/` does.
                 operator = "DIV";
             }
-            let left = _render_mysql_expression(&binary.left, true)?;
-            let right = _render_mysql_expression(&binary.right, true)?;
-            let left = _number_operand(expression, &binary.left, left);
-            let right = _number_operand(expression, &binary.right, right);
-            let sql = format!("{left} {operator} {right}");
-            if is_float_quotient(expression) {
-                let test = |operand: &ExpressionIR| -> SqlResultOf<String> {
-                    let bare = _render_mysql_expression(&unguarded(operand), true)?;
-                    Ok(_number_operand(expression, operand, bare))
-                };
-                guarded_quotient(&test(&binary.left)?, &test(&binary.right)?, &sql)
+            // `unguarded` operands stand in the tests of a guard.
+            let operand = |operand: &ExpressionIR| -> SqlResultOf<String> {
+                let sql = _render_mysql_expression(operand, true)?;
+                Ok(_number_operand(expression, operand, sql))
+            };
+            let bare = |part: &ExpressionIR| operand(&unguarded(part));
+            let (left, right) = (operand(&binary.left)?, operand(&binary.right)?);
+            let guarded = divides_guarded(expression);
+            let divided = |divisor: &str| {
+                if guarded && operator == "DIV" {
+                    // A BIGINT `DIV 1` fails the smallest Int.
+                    format!("{left} DIV CAST({divisor} AS DECIMAL(65, 0))")
+                } else {
+                    format!("{left} {operator} {divisor}")
+                }
+            };
+            if matches!(binary.operator.as_str(), BARE_QUOTIENT | BARE_REMAINDER) {
+                divided(&right)
+            } else if guarded {
+                // MySQL does not read the divisor of a NULL dividend as a DECIMAL: the test holds
+                // the guards of the divisor.
+                format!(
+                    "CASE WHEN {right} = 0 AND {} IS NOT NULL THEN {} ELSE {} END",
+                    bare(&binary.left)?,
+                    mysql_raise(MYSQL_INT_DIVISION_BY_ZERO),
+                    divided(&bare(&binary.right)?)
+                )
+            } else if operator == "/" && is_builtin(expression, "Float") {
+                guarded_quotient(
+                    &bare(&binary.left)?,
+                    &bare(&binary.right)?,
+                    &divided(&right),
+                )
             } else {
-                sql
+                divided(&right)
             }
         }
         ExpressionIR::ExpressionIRBase(_) => {
@@ -496,10 +522,19 @@ fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String
     Ok(if nested { format!("({sql})") } else { sql })
 }
 
-/// Whether MySQL SQL writes an expression as a `guarded_quotient`.
-fn is_float_quotient(expression: &ExpressionIR) -> bool {
-    matches!(expression, ExpressionIR::BinaryIR(binary) if binary.operator == "/")
-        && is_builtin(expression, "Float")
+/// Whether an Int `/` or `%` needs a guard: MySQL gives NULL for a zero divisor. A literal divisor
+/// shows that it is not 0, nor, for `/`, 1.
+fn divides_guarded(expression: &ExpressionIR) -> bool {
+    let ExpressionIR::BinaryIR(binary) = expression else {
+        return false;
+    };
+    let least = match binary.operator.as_str() {
+        "/" | BARE_QUOTIENT => 2,
+        "%" | BARE_REMAINDER => 1,
+        _ => return false,
+    };
+    is_builtin(expression, "Int")
+        && !_signed_int_literal(&binary.right).is_some_and(|value| value < 0 || value >= least)
 }
 
 /// A Float `/` that fails where PostgreSQL's does: MySQL's own gives NULL for a zero divisor and
@@ -521,8 +556,9 @@ fn unguarded(expression: &ExpressionIR) -> ExpressionIR {
         return expression.clone();
     }
     match expression.map_expression_fields(unguarded) {
-        ExpressionIR::BinaryIR(mut binary) if is_float_quotient(expression) => {
-            Arc::make_mut(&mut binary).operator = BARE_QUOTIENT.to_owned();
+        ExpressionIR::BinaryIR(mut binary) if matches!(binary.operator.as_str(), "/" | "%") => {
+            let operator = format!("bare {}", binary.operator);
+            Arc::make_mut(&mut binary).operator = operator;
             ExpressionIR::BinaryIR(binary)
         }
         bare => bare,
@@ -540,7 +576,7 @@ pub fn _is_integer_division(expression: &ExpressionIR) -> bool {
     let ExpressionIR::BinaryIR(binary) = expression else {
         return false;
     };
-    binary.operator == "/"
+    matches!(binary.operator.as_str(), "/" | BARE_QUOTIENT)
         && [expression, &binary.left, &binary.right]
             .iter()
             .all(|part| is_builtin(part, "Int"))

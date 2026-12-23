@@ -389,7 +389,6 @@ fn test_the_mysql_checked_operand_law_refuses_each_edited_carrier() {
             mysql_checked,
             false,
             false,
-            false,
         )
     };
     for legacy in [true, false] {
@@ -922,7 +921,6 @@ fn test_the_mysql_float_arithmetic_laws_refuse_each_edited_carrier() {
             None,
             false,
             false,
-            false,
             mysql_float,
         )
     };
@@ -937,7 +935,6 @@ fn test_the_mysql_float_arithmetic_laws_refuse_each_edited_carrier() {
             false,
             None,
             None,
-            false,
             false,
             false,
             false,
@@ -1015,7 +1012,6 @@ fn test_the_mysql_float_arithmetic_laws_refuse_each_edited_carrier() {
                 false,
                 None,
                 None,
-                false,
                 false,
                 false,
                 mysql_float,

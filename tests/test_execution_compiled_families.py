@@ -653,6 +653,23 @@ def test_a_mysql_set_of_float_rows_loads_and_is_not_recovered(tmp_path, form, po
     )
 
 
+@pytest.mark.parametrize("value", ("id / 2", "id % 2", "id / id", "id % id"))
+def test_r2_refuses_a_mysql_int_division(tmp_path, value):
+    """A bundle holds the guarded quotient; no native run has qualified R2's
+    refined statement of it."""
+    import _pietto_sql_emission as probe
+
+    body = f"query result:\n    from rows\n    select id, q = {value}\n"
+    item = probe.parameterized_fixture("mysql", body)
+    probe.write_case(tmp_path, item["source"])
+    (tmp_path / "contract.json").write_text(item["contract"], encoding="utf-8")
+    query, bundle = _assert_replays(tmp_path, "query", "result", "preserve")
+    source = json.loads(item["contract"])["sources"][0]
+    _assert_order_unqualified(
+        tmp_path, query, bundle, source, word="recovery_form_not_admitted"
+    )
+
+
 def _live_request(tmp_path, query, sources) -> dict[str, Any]:
     """The arguments that both R2 entry points take, over a workspace that does not exist."""
     from pietto import execution

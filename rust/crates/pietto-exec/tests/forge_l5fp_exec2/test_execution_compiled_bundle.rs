@@ -1445,21 +1445,21 @@ fn test_compiled_literal_ancestry_retains_new_expression_parent_kinds() {
     }
 }
 
-/// The division, remainder and E4 float rows' forge-hooks seams (`_division_cells_opened`,
-/// `_remainder_cells_opened`, the E4 cell and operand laws).
+/// The division, remainder and E4 float rows, with the forge-hooks seams of the last two
+/// (`_remainder_cells_opened`, the E4 cell and operand laws).
 mod cells {
     use std::sync::Arc;
 
     use pietto_ast::ast_nodes::Ast;
     use pietto_compiled::_project::project_compiled_lowering::emit_compiled;
-    use pietto_emit::_project::forge_hooks::{Patch, patch};
+    use pietto_emit::_project::forge_hooks::patch;
     use pietto_emit::_project::project_sql_emission::EmissionOutcome;
     use pietto_emit::_project::project_sql_emission_rows::{
-        _planned, PlanCells, Realization, RowValue, StageColumns, mysql_compiled_cells,
+        _planned, PlanCells, RowValue, StageColumns, mysql_compiled_cells,
     };
     use pietto_emit::_project::project_sql_emission_verification::verify_project_sql_emission;
     use pietto_exec::_project::project_execution_template::{
-        ExecutionTemplate, prepare_compiled_template, prepare_live_template,
+        prepare_compiled_template, prepare_live_template,
     };
     use pietto_exec::ports::ExecArtifactPortImpl;
     use pietto_plan::_project::project_sql_plan::Raised;
@@ -1470,49 +1470,10 @@ mod cells {
     use pietto_project_core::_project::project_completed_semantics::_CompiledRecords;
 
     use super::super::common::{build, document, get, policy, s};
-    use crate::forge::{artifact, emission, supported, try_bind};
+    use crate::forge::{artifact, emission, int, supported, try_bind};
 
     type Cells =
         fn(&Ast, &ProjectSQLPlan, &[Option<&Arc<ProjectSQLPlanRef>>], &StageColumns) -> PlanCells;
-    type Law = fn(&Realization, &Realization) -> bool;
-    type Operands = fn(&[&Realization]) -> bool;
-
-    /// `opened`: every Int `/` item of the stage is a cell.
-    fn opened(
-        ast: &Ast,
-        plan: &ProjectSQLPlan,
-        items: &[Option<&Arc<ProjectSQLPlanRef>>],
-        _: &StageColumns,
-    ) -> PlanCells {
-        (items.iter().flatten())
-            .filter_map(|item| match _planned(plan, item) {
-                Some(X::ProjectSQLBinary(binary)) if ast.get(binary.expression).operator == "/" => {
-                    Some(binary.r#ref.clone())
-                }
-                _ => None,
-            })
-            .collect()
-    }
-
-    fn any_law(_: &Realization, _: &Realization) -> bool {
-        true
-    }
-
-    fn any_operands(_: &[&Realization]) -> bool {
-        true
-    }
-
-    /// `_division_cells_opened(patch)`.
-    fn cells_opened() -> [Patch; 3] {
-        [
-            patch("rows.mysql_division_cells", opened as Cells),
-            patch("rows.mysql_division_law", any_law as Law),
-            patch(
-                "verification._mysql_division_operands",
-                any_operands as Operands,
-            ),
-        ]
-    }
 
     /// `division_world(tmp, "mysql", ...)` of the dumped item `key`.
     fn world(key: &str) -> Arc<EmissionOutcome> {
@@ -1547,130 +1508,49 @@ mod cells {
         }
     }
 
-    /// The dumped `_DIVISION_FORGED` shapes (`division/<shape>` keys).
-    fn forged_shapes() -> Vec<String> {
+    /// A MySQL Int `/` that no cell admitted before its guard: each emits, its bundle replays to
+    /// the same SQL, and a template binds any divisor, 0 and -1 included, into its `?`.
+    #[test]
+    fn mysql_int_divisions_replay_and_bind() {
         let doc = document();
         let pyvalue::json::Value::Object(pairs) = &doc else {
             panic!("an object")
         };
-        (pairs.iter())
-            .filter_map(|(key, _)| match key {
-                pyvalue::json::Key::Str(key) => {
-                    key.as_str()?.strip_prefix("division/").map(str::to_owned)
-                }
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// tests/test_execution_compiled_bundle.py::test_forged_mysql_division_cells_fail_every_reader
-    ///
-    /// Each shape emitted under `_division_cells_opened` has an artifact; once the law is back,
-    /// plain verification refuses it, the live template raises `BINDING_ARTIFACT`, and compiled
-    /// replay and its template refuse `COMPILED_PHYSICAL_DOMAIN`. The pure-boundary and
-    /// `decode_public` halves are Python test-side readers (not ported).
-    #[test]
-    fn test_forged_mysql_division_cells_fail_every_reader() {
-        let shapes = forged_shapes();
-        assert_eq!(shapes.len(), 18, "the dumped _DIVISION_FORGED");
-        for shape in &shapes {
-            let (outcome, root) = {
-                let _opened = cells_opened();
-                let outcome = world(&format!("division/{shape}"));
-                assert!(
-                    outcome.artifact.is_some(),
-                    "{shape}: {:?}",
-                    outcome.blockers
-                );
-                let root = loaded(&outcome);
-                (outcome, root)
+        let mut bound = 0;
+        for (key, _) in pairs {
+            let pyvalue::json::Key::Str(key) = key else {
+                continue;
             };
-            let live = outcome.artifact.clone().expect("an artifact");
+            let key = key.as_str().expect("UTF-8");
+            if !key.starts_with("division") {
+                continue;
+            }
+            let outcome = world(key);
+            let live = (outcome.artifact.as_ref())
+                .unwrap_or_else(|| panic!("{key}: {:?}", outcome.blockers));
             let base = live.base().expect("a base");
-            assert!(
-                !verify_project_sql_emission(&live, &base.request).verified(),
-                "{shape}"
-            );
-            let template = prepare_live_template(&artifact(&outcome), None, None, &supported());
-            assert_eq!(
-                raised(template),
-                ("BindingError".to_owned(), "BINDING_ARTIFACT".to_owned()),
-                "{shape}"
-            );
-            let physical = (
-                "CompiledError".to_owned(),
-                "COMPILED_PHYSICAL_DOMAIN".to_owned(),
-            );
-            assert_eq!(replay_refusal(&root), physical, "{shape}");
-            assert_eq!(
-                raised(prepare_compiled_template(&root, &supported())),
-                physical,
-                "{shape}"
-            );
-        }
-    }
-
-    /// tests/test_execution_compiled_bundle.py::test_each_mysql_division_law_refuses_alone
-    ///
-    /// With the other law taking any operands, each still refuses: `b / 1` stays main's PIE-B1003
-    /// refusal, its forged bundle's replay raises `COMPILED_PHYSICAL_DOMAIN` (the shared law open)
-    /// or the ValueError `integer division or remainder` (verification's own law open), and the
-    /// genuine `100 / b` binds -5 through neither template (`BINDING_INVALID`).
-    #[test]
-    fn test_each_mysql_division_law_refuses_alone() {
-        for law in ["shared", "own"] {
-            let root = {
-                let _opened = cells_opened();
-                let forged = world("division/bigint_by_one");
-                assert!(forged.artifact.is_some(), "{law}: {:?}", forged.blockers);
-                loaded(&forged)
-            };
-            let genuine = world("division_cell/r08_literal_by_bigint");
-            assert!(genuine.artifact.is_some(), "{law}: {:?}", genuine.blockers);
-            let (_patch, expected) = if law == "shared" {
-                (
-                    patch(
-                        "verification._mysql_division_operands",
-                        any_operands as Operands,
-                    ),
-                    ("CompiledError", "COMPILED_PHYSICAL_DOMAIN"),
-                )
-            } else {
-                (
-                    patch("rows.mysql_division_law", any_law as Law),
-                    ("ValueError", "integer division or remainder"),
-                )
-            };
-            let outcome = world("division/bigint_by_one");
-            let blockers: Vec<_> = (outcome.blockers.iter())
-                .map(|b| (b.code.as_str(), b.detail.as_str()))
-                .collect();
-            assert_eq!(
-                blockers,
-                [("PIE-B1003", "binary_operator_not_admitted")],
-                "{law}"
-            );
-            let (class, message) = replay_refusal(&root);
-            assert!(
-                class == expected.0 || (expected.0 == "ValueError" && class == "CompiledError"),
-                "{law}: {class}"
-            );
-            assert_eq!(message, expected.1, "{law}");
-            let templates: [Arc<ExecutionTemplate>; 2] = [
-                prepare_live_template(&artifact(&genuine), None, None, &supported())
-                    .expect("live template"),
-                prepare_compiled_template(&loaded(&genuine), &supported())
-                    .expect("compiled template"),
-            ];
-            for template in &templates {
-                let refused = raised(try_bind(template, &[-5]));
-                assert_eq!(
-                    refused,
-                    ("BindingError".to_owned(), "BINDING_INVALID".to_owned()),
-                    "{law}"
-                );
+            let issues = verify_project_sql_emission(live, &base.request).issues;
+            assert!(issues.is_empty(), "{key}: {issues:?}");
+            let root = loaded(&outcome);
+            let bind = key == "division_cell/r08_literal_by_bigint";
+            let values = if bind { vec![int(-5)] } else { vec![] };
+            let replayed = emit_compiled(&root, &values, None, &ExecArtifactPortImpl)
+                .unwrap_or_else(|e| panic!("{key}: emit_compiled: {e:?}"));
+            assert_eq!(replayed.0.rendered.sql, base.rendered.sql, "{key}");
+            for template in [
+                prepare_live_template(&artifact(&outcome), None, None, &supported()),
+                prepare_compiled_template(&root, &supported()),
+            ] {
+                let template = template.unwrap_or_else(|e| panic!("{key}: {}", e.message));
+                if bind {
+                    bound += 1;
+                    for value in [-5, 0, i64::MIN] {
+                        assert!(try_bind(&template, &[value]).is_ok(), "{key}: {value}");
+                    }
+                }
             }
         }
+        assert_eq!(bound, 2);
     }
 
     /// `opened` of `_remainder_cells_opened`: every `%` item of the stage is a cell.

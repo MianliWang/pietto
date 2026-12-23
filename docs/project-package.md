@@ -2035,12 +2035,11 @@ literal's UTF-8 byte length. Both must be at most 512. The logical value
 bound uses the character count of the literal. Wider results can appear
 as BLOB through a derived table and stay blocked with PIE-B1003.
 
-MySQL projects also support `Int %` over two `BIGINT` fields and `Float %` over two `DOUBLE` fields
-in the `0.1.12` (Phase77 S15) cell that the [language page](language.md)
-states, where a zero divisor returns NULL, and `Int /` of an `Int` literal
-over a field or of a field over a literal of 2 or more in the `0.1.12`
-(Phase77 R08) cell that it states, as `(l DIV r)`; a field's storage,
-declared `int_range` or `value_domain` premise proves nothing there.
+MySQL projects also emit signed-`Int` `/` (as `DIV`) and `%`, whose zero
+divisor raises error 1690 under a guard unless the dividend is NULL
+([Int division](language.md#int-division)), and `Float %` over two `DOUBLE`
+fields in the `0.1.12` (Phase77 S15) cell that the [language page](language.md)
+states, where a zero divisor returns NULL.
 Nonliteral Text defaults remain refused.
 
 `check --project` also accepts the following forms, which

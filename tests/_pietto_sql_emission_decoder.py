@@ -88,9 +88,10 @@ class _FixedDecoder(
             r.get("denominator") == "generated" and r.get("kind") == "capture"
             for r in self.document["requirements"]
         )
-        # An existence read may scan its own relation; the walk binds every scan.
+        # A read of a relation in an expression may scan it; the walk binds every scan.
         self.existence = any(
-            r.get("denominator") == "generated" and r.get("kind") == "exists"
+            r.get("denominator") == "generated"
+            and r.get("kind") in {"exists", "relation_membership", "scalar"}
             for r in self.document["requirements"]
         )
         # Phase71 S08: a Collect read scans its collected let beside its parent.
@@ -375,6 +376,8 @@ class _FixedDecoder(
         self.outer_on = [False]
 
         self.parsed_occurrences = {}
+        # Whether the test of a MySQL guard is read, in which no Int `/` or `%` has its own.
+        self.in_guard_test = False
 
         self.row_counts = {
             "projection": 0,

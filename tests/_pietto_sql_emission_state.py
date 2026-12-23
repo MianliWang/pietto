@@ -95,6 +95,7 @@ class _State:
     held: Any
     i: Any
     index: Any
+    in_guard_test: Any
     inline_depth: Any
     inline_owners: Any
     inline_read: Any

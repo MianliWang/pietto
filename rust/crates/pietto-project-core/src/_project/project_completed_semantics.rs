@@ -4211,7 +4211,7 @@ pub fn _null_arithmetic_type(
     operand_kinds: &[&str],
 ) -> Arc<pietto_semantic::semantic::model::ValueType> {
     use pietto_semantic::semantic::model::{EffectiveNullability, ValueType, ValueTypeKind};
-    if matches!(token, "+" | "-" | "*")
+    if matches!(token, "+" | "-" | "*" | "/" | "%")
         && typed.kind == ValueTypeKind::Known
         && operand_kinds.contains(&"null_literal")
     {
@@ -6370,12 +6370,11 @@ pub fn derive_compiled_semantics(
     }
     let ranked = _ranked_values(port, records, query, family)?;
     let single_inputs = single_input_values(records)?;
-    let (mysql_checked, mysql_sums, mysql_remainders, mysql_divisions, mut mysql_floats) =
-        if family == "mysql" {
-            port.mysql_compiled_cells(records, query)?
-        } else {
-            Default::default()
-        };
+    let (mysql_checked, mysql_sums, mysql_remainders, mut mysql_floats) = if family == "mysql" {
+        port.mysql_compiled_cells(records, query)?
+    } else {
+        Default::default()
+    };
     if family == "mysql" {
         mysql_floats.extend(port.mysql_compiled_float_statement(records, query)?);
         mysql_floats.extend(port.mysql_compiled_float_join_statement(records, query)?);
@@ -7613,7 +7612,6 @@ pub fn derive_compiled_semantics(
                             float_values.as_ref(),
                             mysql_checked.contains(&*r),
                             mysql_remainders.contains(&*r),
-                            mysql_divisions.contains(&*r),
                             mysql_floats.contains(&*r),
                         )
                     } else if role == "comparison" {
@@ -8158,12 +8156,11 @@ pub fn verify_compiled_semantics(
     )?;
     let ranked = _ranked_values(port, records, query, family)?;
     let single_inputs = single_input_values(records)?;
-    let (mysql_checked, mysql_sums, mysql_remainders, mysql_divisions, mut mysql_floats) =
-        if family == "mysql" {
-            port.mysql_compiled_cells(records, query)?
-        } else {
-            Default::default()
-        };
+    let (mysql_checked, mysql_sums, mysql_remainders, mut mysql_floats) = if family == "mysql" {
+        port.mysql_compiled_cells(records, query)?
+    } else {
+        Default::default()
+    };
     if family == "mysql" {
         mysql_floats.extend(port.mysql_compiled_float_statement(records, query)?);
         mysql_floats.extend(port.mysql_compiled_float_join_statement(records, query)?);
@@ -9525,7 +9522,6 @@ pub fn verify_compiled_semantics(
                                 float_cell.as_ref(),
                                 mysql_checked.contains(&current),
                                 mysql_remainders.contains(&current),
-                                mysql_divisions.contains(&current),
                                 mysql_floats.contains(&current),
                             )
                             .map_err(_raised)?,

@@ -5240,13 +5240,11 @@ impl Realizer<'_> {
                     }
                 }
             }
-            // S15 and R08: the stage's MySQL `%` and `/` cells, derived once for all its items.
+            // S15: the stage's MySQL `%` cells, derived once for all its items.
             let mysql_cells = if family == "mysql" && kind == "projection" {
                 let expressions: Vec<Option<&Arc<Ref>>> =
                     items.iter().map(Item::expression).collect();
-                let mut cells = rows::mysql_remainder_cells(ast, plan, &expressions, &scalar);
-                cells.extend(rows::mysql_division_cells(ast, plan, &expressions, &scalar));
-                cells
+                rows::mysql_remainder_cells(ast, plan, &expressions, &scalar)
             } else {
                 rows::PlanCells::new()
             };

@@ -171,7 +171,7 @@ def test_postgres_and_private_mysql_sql_for_accepted_expressions_is_stable() -> 
                 "`amount` + `score` AS `mixed_total`",
                 "`price` + `discount` AS `decimal_total`",
                 "`price` - `discount` AS `decimal_delta`",
-                "`amount` % `tax` AS `modulo`",
+                "`amount` % `tax` END AS `modulo`",
                 "SUM((`amount` + 1)) AS `literal_total`",
                 "CASE WHEN ABS(SUM((`score` * 2))) < 1e300 THEN SUM((`score` * 2)) + 0e0 ELSE SUM((`score` * 2) * 0.5e0) * 2e0 END / COUNT((`score` * 2)) AS `literal_average`",
                 "SUM((`price` + `discount`)) AS `decimal_total`",

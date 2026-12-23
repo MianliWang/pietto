@@ -157,7 +157,6 @@ fn binary(
         false,
         false,
         false,
-        false,
     )
 }
 
@@ -184,7 +183,6 @@ fn verified(
         options.floats,
         options.rows_both_sides,
         None,
-        false,
         false,
         false,
         false,

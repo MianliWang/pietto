@@ -40,7 +40,9 @@ BASE_SHAPE = (
         (
             "modulo_amount = count(amount % tax)",
             'COUNT((CAST("amount" AS bigint) % "tax"))',
-            "COUNT((`amount` % `tax`))",
+            "COUNT((CASE WHEN `tax` = 0 AND `amount` IS NOT NULL "
+            "THEN CAST(9223372036854775807 AS SIGNED) + CAST(5 AS SIGNED) ELSE "
+            "`amount` % `tax` END))",
         ),
         (
             "weighted = count(score * weight)",

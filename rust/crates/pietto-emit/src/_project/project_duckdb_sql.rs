@@ -1356,14 +1356,6 @@ fn int_operands(
     Some(ranges)
 }
 
-pub(super) fn nonzero_divisor(
-    node: &DuckDBComputed,
-    bounds: &indexmap::IndexMap<i64, (i64, i64)>,
-) -> bool {
-    int_operands(node, bounds)
-        .is_some_and(|ranges| matches!(ranges[..], [_,(lo,hi)] if lo > 0 || hi < 0))
-}
-
 pub fn int_bounds(
     node: &DuckDBComputed,
     bounds: &indexmap::IndexMap<i64, (i64, i64)>,
@@ -1398,15 +1390,18 @@ pub(super) fn checked_bounds(operator: &str, ranges: &[(i128, i128)]) -> Option<
     let (low, high) = match operator {
         "+" => (a.checked_add(c)?, b.checked_add(d)?),
         "-" => (a.checked_sub(d)?, b.checked_sub(c)?),
-        "//" | "%" if c <= 0 && 0 <= d => return None,
+        // A zero divisor fails, so the bounds leave it out.
         "//" => {
-            // With zero excluded the divisor has a fixed sign. Truncation is monotone,
-            // so the extrema are at the corners, including i64::MIN / -1 in i128.
-            let values = [a / c, a / d, b / c, b / d];
+            // Truncation is monotone on each side of zero, so the extrema are at the
+            // corners of the divisor's two sides, including i64::MIN / -1 in i128.
+            let divisors = [c, d, -1, 1]
+                .into_iter()
+                .filter(|v| *v != 0 && c <= *v && *v <= d);
+            let values: Vec<i128> = divisors.flat_map(|v| [a / v, b / v]).collect();
             (*values.iter().min()?, *values.iter().max()?)
         }
         "%" => {
-            let bound = c.abs().max(d.abs()) - 1;
+            let bound = (c.abs().max(d.abs()) - 1).max(0);
             (a.min(0).max(-bound), b.max(0).min(bound))
         }
         _ => {

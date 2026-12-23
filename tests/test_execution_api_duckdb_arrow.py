@@ -2491,10 +2491,16 @@ PAIR_ROWS = (
 )
 
 
-def _pair(pa: Any, tmp_path: Path, body: str = PAIR_BODY) -> tuple[Any, Any]:
+def _pair(
+    pa: Any,
+    tmp_path: Path,
+    body: str = PAIR_BODY,
+    low: int = -ROOT_63,
+    high: int = ROOT_63,
+) -> tuple[Any, Any]:
     entry = source_entry(fields=PAIR)
     for field in entry["fields"][1:3]:
-        field["representation"]["domain"].update(min=str(-ROOT_63), max=str(ROOT_63))
+        field["representation"]["domain"].update(min=str(low), max=str(high))
     root = write(tmp_path / "p", body, contract(entry), PAIR_HEADER)
     query = checked(
         execution.compile_query(
@@ -2636,6 +2642,39 @@ def test_signed_int_division_and_remainder_follow_the_dividend(tmp_path: Path) -
             assert row == dict(
                 pos=x, neg=-x, quotient=-q, rest=r, positive=q, remainder=r
             )
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "table result:\n    from orders\n    select id, q = a / b, r = a % b\n",
+        "table base:\n    from orders\n    let q = a / b\n    let r = a % b\n"
+        "    select id, q, r\n\ntable result:\n    from base\n    select id, q, r\n",
+    ],
+    ids=("projection", "stage"),
+)
+def test_int_division_by_a_field_follows_postgresql(tmp_path: Path, body: str) -> None:
+    """A quotient truncates towards zero, a remainder has the dividend's sign,
+    a NULL dividend over zero stays NULL, and a zero divisor fails."""
+    pa = _engine()
+    query, table = _pair(pa, tmp_path, body, -(2**63), 2**63 - 1)
+    pairs = (
+        (7, -2, -3, 1),
+        (-7, 2, -3, -1),
+        (-(2**63), 1, -(2**63), 0),
+        (2**63 - 1, -1, 1 - 2**63, 0),
+        (None, 0, None, None),
+        (5, None, None, None),
+    )
+    data = tuple((k, a, b, None, None) for k, (a, b, _, _) in enumerate(pairs))
+    rows, _ = run(pa, query, table(data))
+    assert bag(rows) == bag(
+        [{"id": k, "q": q, "r": r} for k, (_, _, q, r) in enumerate(pairs)]
+    )
+    for a, b, detail in ((1, 0, "int_division_by_zero"), (-(2**63), -1, None)):
+        data = ((1, a, b, None, None),)
+        failure = _failed(_handle(pa, query, table(data))).failure
+        assert (failure.code, failure.detail) == ("PIE-R3003", detail)
 
 
 def test_arithmetic_returns_the_oracle_values(tmp_path: Path) -> None:

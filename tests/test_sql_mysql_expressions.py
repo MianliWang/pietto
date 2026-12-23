@@ -336,6 +336,52 @@ def test_a_float_quotient_fails_where_postgresql_does(tmp_path: Path) -> None:
         )
 
 
+INT_ZERO = "THEN CAST(9223372036854775807 AS SIGNED) + CAST(5 AS SIGNED)"
+
+
+@pytest.mark.parametrize(
+    ("expression", "expected"),
+    [
+        ("age % 2", "`age` % 2"),
+        ("-7 / -3", "(-7) DIV (-3)"),
+        (
+            "age % age",
+            "CASE WHEN `age` = 0 AND `age` IS NOT NULL {zero} ELSE `age` % `age` END",
+        ),
+        # The DECIMAL divisor keeps MIN / 1 and lets MIN / -1 fail (error 1690).
+        (
+            "age / 1",
+            "CASE WHEN 1 = 0 AND `age` IS NOT NULL {zero} ELSE `age` DIV CAST(1 AS DECIMAL(65, 0)) END",
+        ),
+    ],
+)
+def test_an_int_division_fails_a_zero_divisor_as_postgresql_does(
+    tmp_path: Path, expression: str, expected: str
+) -> None:
+    # MySQL's `DIV` and `%` give NULL for a zero divisor; a literal is not one.
+    selected = _selected(tmp_path, f"a = {expression}")
+    assert selected.endswith(f"\n    {expected.format(zero=INT_ZERO)} AS `a`\nFROM `t`")
+
+
+def test_the_test_for_zero_holds_the_guards_of_the_divisor(tmp_path: Path) -> None:
+    # MySQL does not read a DECIMAL divisor of a NULL dividend, and PostgreSQL does.
+    inner = (
+        f"(CASE WHEN `age` = 0 AND `age` IS NOT NULL {INT_ZERO} ELSE `age` % `age` END)"
+    )
+    assert _selected(tmp_path, "a = age / (age % age)").endswith(
+        f"\n    CASE WHEN {inner} = 0 AND `age` IS NOT NULL {INT_ZERO}"
+        " ELSE `age` DIV CAST((`age` % `age`) AS DECIMAL(65, 0)) END AS `a`\nFROM `t`"
+    )
+
+
+def test_a_chain_of_int_quotients_grows_by_one_guard_a_step(tmp_path: Path) -> None:
+    chains = [
+        _selected(tmp_path, "a = age" + " / age" * length) for length in range(1, 7)
+    ]
+    assert [sql.count("CASE WHEN") for sql in chains] == [1, 2, 3, 4, 5, 6]
+    assert "AND (`age` DIV CAST(`age` AS DECIMAL(65, 0))) IS NOT NULL THEN" in chains[1]
+
+
 @pytest.mark.parametrize(
     "step",
     [

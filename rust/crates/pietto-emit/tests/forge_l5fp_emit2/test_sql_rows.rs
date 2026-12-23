@@ -218,28 +218,6 @@ fn test_a_refused_mysql_remainder_query_reports_main_blockers_from_a_later_check
     );
 }
 
-/// tests/test_sql_rows.py::test_a_refused_mysql_division_query_reports_main_blockers_from_a_later_check
-#[test]
-fn test_a_refused_mysql_division_query_reports_main_blockers_from_a_later_check() {
-    let all = cases(
-        FIXTURE,
-        FILE,
-        "test_a_refused_mysql_division_query_reports_main_blockers_from_a_later_check",
-    );
-    assert_eq!(all.len(), 2, "one case per literal policy");
-    let expected: Vec<(&str, &str, i64, i64)> = [15, 16, 17, 18]
-        .into_iter()
-        .map(|line| ("PIE-B1003", "binary_operator_not_admitted", line, 9))
-        .collect();
-    for (id, calls) in all {
-        assert_eq!(
-            numeric_blockers(&refused_late(&calls[0])),
-            numeric(&expected),
-            "{id}"
-        );
-    }
-}
-
 /// The public half of a per-projection derivation count: each recorded world (1, 20 and 40
 /// cells) is emitted and verifies.
 fn assert_worlds_verify(function: &str) {
@@ -264,14 +242,6 @@ fn assert_worlds_verify(function: &str) {
 #[test]
 fn test_mysql_remainder_cells_are_derived_once_per_projection() {
     assert_worlds_verify("test_mysql_remainder_cells_are_derived_once_per_projection");
-}
-
-/// tests/test_sql_rows.py::test_mysql_division_cells_are_derived_once_per_projection
-///
-/// As the remainder twin: the counts retire (Python performance law), the public half is ported.
-#[test]
-fn test_mysql_division_cells_are_derived_once_per_projection() {
-    assert_worlds_verify("test_mysql_division_cells_are_derived_once_per_projection");
 }
 
 /// tests/test_sql_rows.py::test_a_foreign_match_port_is_rejected_by_the_applicability_check

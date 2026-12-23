@@ -111,6 +111,7 @@ pub(super) fn verify(
         window_hint: false,
         adds_doubles: false,
         char_sources: rows::char_sources(family, sources),
+        testing: false,
     };
     let (last, ctes) = units.split_last().ok_or("IndexError")?;
     r.names = (ctes.iter().enumerate())
@@ -220,6 +221,8 @@ struct RowBytes<'a> {
     adds_doubles: bool,
     /// `rows::char_sources` of a MySQL statement.
     char_sources: bool,
+    /// Whether the test of a MySQL guard is read, in which no Int quotient or remainder has its own.
+    testing: bool,
 }
 
 impl RowBytes<'_> {

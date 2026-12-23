@@ -8740,6 +8740,111 @@ reproducer = "tests/test_execution_compiled_families.py::test_a_changed_bundle_h
 reason = "Loading a query bundle (Q17, option E, slice B2): these cells print the refusals of load_bundle, and each word is a word of the new checks: bundle_pin_mismatch for COMPILED_CONTENT_PIN, accepted_compatibility_mismatch for PUBLIC_BUNDLE_CODE_IDENTITY, bundle_size_out_of_range for PUBLIC_BUNDLE_SIZE, bundle_producer_mismatch for COMPILED_COMPATIBILITY and bundle_format_mismatch for COMPILED_JSON; the codes are the reference's but for load-bytes' step 5. There a ] follows the payload: the reference read the text before it compared the pin (PIE-R1008 COMPILED_JSON), and the pin is compared first now (PIE-R1007). Step 4 of load-bytes replaces a text that only the reference's records hold (\"1\"]), so it changes no byte of this bundle and the bundle loads."
 
 [[row]]
+id = "RG-Q25-1"
+category = "KNOWN_DIFFERENCE"
+between = "anchor~current"
+cells = [
+    "file.emit-sql.mysql::json::harvest-file/158d770da41beb5d.pietto::E0",
+    "file.emit-sql.mysql::json::inline/8fe9862c366d8050.pietto::E0",
+]
+match = { count = 2, ids_sha256 = "b013df345a408a3d57ba175ec4f38619c07dd088b6a9de20865b0aa0a0ed4eaa" }
+approved = { by = "lead", record = "c1 landing dispatch train6 2026-12-22, intdiv: rows the lead approves (lane numeric Q25 rounds 1-2, b-intdiv register-draft.toml; DECISIONS-v4 Q25 A)" }
+reproducer = "tests/test_sql_mysql_expressions.py::test_an_int_division_fails_a_zero_divisor_as_postgresql_does"
+reason = "The single-file MySQL SQL of an `Int` `/` or `%` whose divisor is not a literal other than 0 and, for `/`, 1 stands under a guard: a zero divisor under a non-NULL dividend fails with error 1690 (NULL before), and the smallest Int by 1 is itself (error 1690 before). In the first cell `None % f1`, in the second `amount / None`; a `/` by a literal, as `(None + n) / 2`, keeps its bytes. RG-P95-1 holds both cells for the hint of the optimizer switches."
+
+[[row]]
+id = "RG-Q25-10"
+category = "KNOWN_DIFFERENCE"
+between = "anchor~current"
+cells = []
+match = { count = 0 }
+approved = { by = "lead", record = "c1 landing dispatch train6 2026-12-22, intdiv: rows the lead approves (lane numeric Q25 rounds 1-2, b-intdiv register-draft.toml; DECISIONS-v4 Q25 A)" }
+reproducer = "tests/test_sql_project_scalar_expressions.py::test_an_int_division_verifies_wherever_a_value_is_read"
+reason = "On MySQL, in both modes, a statement that tests `v = a % b` in a WHERE over a relation that filters `b != 0` fails with error 1690 at default settings where a row has b 0 and a is not NULL, as MySQL tests the reader's condition first; 0.2.3 returns the rows, as PostgreSQL does. The sheet's rule on a row that no result uses; `Int` `+` that leaves BIGINT does the same today. `a % b if b != 0 else None` does not fail. Measured by lane intdiv (b-intdiv/plans/filtered.py); docs/language.md#int-division states it. No corpus cell holds one."
+
+[[row]]
+id = "RG-Q25-2"
+category = "R-OPEN"
+between = "anchor~current"
+cells = []
+match = { count = 0 }
+approved = { by = "lead", record = "c1 landing dispatch train6 2026-12-22, intdiv: rows the lead approves (lane numeric Q25 rounds 1-2, b-intdiv register-draft.toml; DECISIONS-v4 Q25 A)" }
+authority = "sheet v4 Q25, option A, and its general rule on MySQL shapes (owner, 2026-12-21); docs/decisions.md#mysql-integer-division-under-a-guard-2026-12-21"
+reproducer = "tests/test_sql_project_scalar_expressions.py::test_an_int_division_verifies_wherever_a_value_is_read"
+reason = "A MySQL project emits `Int` `/` wherever PostgreSQL's may stand, and `%` with a header parameter or None for an operand; 0.2.3 is BLOCKED with PIE-B1003 binary_operator_not_admitted outside the R08 cell. No corpus cell holds one."
+
+[[row]]
+id = "RG-Q25-3"
+category = "KNOWN_DIFFERENCE"
+between = "anchor~current"
+cells = []
+match = { count = 0 }
+approved = { by = "lead", record = "c1 landing dispatch train6 2026-12-22, intdiv: rows the lead approves (lane numeric Q25 rounds 1-2, b-intdiv register-draft.toml; DECISIONS-v4 Q25 A)" }
+reproducer = "tests/test_sql_project_scalar_expressions.py::test_a_mysql_int_division_fails_as_postgresqls_does"
+reason = "A MySQL project's `Int` `%` and R08's `100 / b` stand under the guard: a zero divisor under a non-NULL dividend fails with error 1690, where 0.2.3 gives NULL. No corpus cell holds one."
+
+[[row]]
+id = "RG-Q25-4"
+category = "KNOWN_DIFFERENCE"
+between = "anchor~current"
+cells = []
+match = { count = 0 }
+approved = { by = "lead", record = "c1 landing dispatch train6 2026-12-22, intdiv: rows the lead approves (lane numeric Q25 rounds 1-2, b-intdiv register-draft.toml; DECISIONS-v4 Q25 A)" }
+reproducer = "tests/test_sql_project_scalar_expressions.py::test_a_mysql_int_division_refuses_a_slot_that_can_hide_a_null"
+reason = "BLOCKED PIE-B1003 binary_operator_not_admitted: a MySQL project `%` with an operand in which a bind-safe `?` can hide a NULL, as `(a if a > 5 else None) % 2`, and one over a let with capture lines beside a `?`. 0.2.3 emits them and gives NULL for a zero divisor. A `?` stands once, so no guard can test such an operand. No corpus cell holds one."
+
+[[row]]
+id = "RG-Q25-5"
+category = "KNOWN_DIFFERENCE"
+between = "anchor~current"
+cells = []
+match = { count = 0 }
+approved = { by = "lead", record = "c1 landing dispatch train6 2026-12-22, intdiv: rows the lead approves (lane numeric Q25 rounds 1-2, b-intdiv register-draft.toml; DECISIONS-v4 Q25 A)" }
+reproducer = "tests/test_sql_mysql_expressions.py::test_a_chain_of_int_quotients_grows_by_one_guard_a_step"
+reason = "A MySQL chain of divisions, each over the last one's result, meets the existing limits sooner, as each step writes its operands again: a project refuses more than 13 `%` with PIE-B1007 merged_expression_limit_exceeded, and a single file more than 12 or 13 dividing relations with PIE-B1000 (docs/language.md#int-division; measured by lane intdiv, b-intdiv/scripts/chains.py). No corpus cell holds one."
+
+[[row]]
+id = "RG-Q25-6"
+category = "R-OPEN"
+between = "anchor~current"
+cells = []
+match = { count = 0 }
+approved = { by = "lead", record = "c1 landing dispatch train6 2026-12-22, intdiv: rows the lead approves (lane numeric Q25 rounds 1-2, b-intdiv register-draft.toml; DECISIONS-v4 Q25 A)" }
+authority = "sheet v4 Q25, option A, and its general rule on MySQL shapes (owner, 2026-12-21); docs/decisions.md#mysql-integer-division-under-a-guard-2026-12-21"
+reproducer = "tests/test_execution_api_duckdb_arrow.py::test_int_division_by_a_field_follows_postgresql"
+reason = "A DuckDB project emits `Int` `/` and `%` by any Int; 0.2.3 is BLOCKED with duckdb_projection_not_admitted unless the divisor is proved nonzero. No corpus cell holds one."
+
+[[row]]
+id = "RG-Q25-7"
+category = "KNOWN_DIFFERENCE"
+between = "anchor~current"
+cells = []
+match = { count = 0 }
+approved = { by = "lead", record = "c1 landing dispatch train6 2026-12-22, intdiv: rows the lead approves (lane numeric Q25 rounds 1-2, b-intdiv register-draft.toml; DECISIONS-v4 Q25 A)" }
+reproducer = "rust/crates/pietto-execution/tests/forge_l5fp_exec1/test_execution_api_errors.rs::a_numeric_error_is_named_by_the_only_failure_that_the_statement_records"
+reason = "The `detail` of PIE-R3003 is int_division_by_zero for a zero Int divisor on postgres_rows, postgres_adbc, mysql_rows and duckdb_arrow where the statement records no other failure of that error (None before). No corpus cell runs one."
+
+[[row]]
+id = "RG-Q25-8"
+category = "KNOWN_DIFFERENCE"
+between = "anchor~current"
+cells = []
+match = { count = 0 }
+approved = { by = "lead", record = "c1 landing dispatch train6 2026-12-22, intdiv: rows the lead approves (lane numeric Q25 rounds 1-2, b-intdiv register-draft.toml; DECISIONS-v4 Q25 A)" }
+reproducer = "rust/crates/pietto-exec/tests/forge_l5fp_exec2/test_execution_compiled_bundle.rs::mysql_int_divisions_replay_and_bind"
+reason = "A bundle of a MySQL project `/` replays and binds any Int for a bind-safe `?`; R08 refused a divisor below 2 and a negative dividend with PIE-R1004 BINDING_INVALID. No corpus cell holds one."
+
+[[row]]
+id = "RG-Q25-9"
+category = "KNOWN_DIFFERENCE"
+between = "anchor~current"
+cells = []
+match = { count = 0 }
+approved = { by = "lead", record = "c1 landing dispatch train6 2026-12-22, intdiv: rows the lead approves (lane numeric Q25 rounds 1-2, b-intdiv register-draft.toml; DECISIONS-v4 Q25 A)" }
+reproducer = "tests/test_sql_project_scalar_expressions.py::test_a_mysql_int_division_reads_each_operand_twice"
+reason = "BLOCKED PIE-B1003 relation_read_limit_exceeded: a MySQL project `%` by anything but a literal of which an operand reads a relation that picks among tied rows, as `a % scalar top.m` with a limit in `top`, or one that the statement reads a third time so. 0.2.3 emits it and gives NULL for a zero divisor. The guard writes the operand twice, and two copies of such a relation could pick different rows. The read as an output of a relation of its own emits. The suggestion of every blocker with this detail says so in a second sentence. No corpus cell holds one."
+
+[[row]]
 id = "RG-Q29-1"
 category = "KNOWN_DIFFERENCE"
 between = "anchor~current"

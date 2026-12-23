@@ -1420,8 +1420,12 @@ pub fn string_agg_argument_problem(argument: &Realization) -> Problem {
 /// An established MySQL signed operand. Only the proved physical range
 /// participates, never a narrower assertion in a source contract.
 pub(super) fn mysql_signed_int(value: &Realization) -> bool {
+    !value.binding && mysql_signed_range(value)
+}
+
+/// `mysql_signed_int`, or a value that a binding gives within the same range.
+pub(super) fn mysql_signed_range(value: &Realization) -> bool {
     value.tag == "Int"
-        && !value.binding
         && mysql_distinct_member(value)
         && value
             .domain

@@ -764,7 +764,7 @@ const VIEW_SOURCE_ERROR: (&str, &str) = (
     "ViewSourceError",
 );
 
-/// `_DUCKDB_GUARDS` (py 204): the detail word of a checked DuckDB `Float` operation's error, keyed
+/// `_DUCKDB_GUARDS` (py 204): the detail word of a checked DuckDB operation's error, keyed
 /// by its exception class name and `args` (a batch read raises it as `OSError`).
 fn _duckdb_guard(name: &str, args: &[Option<String>]) -> Option<&'static str> {
     use pietto_emit::_project::project_duckdb_sql::{
@@ -784,6 +784,9 @@ fn _duckdb_guard(name: &str, args: &[Option<String>]) -> Option<&'static str> {
         Some("float_division_by_zero")
     } else if text == DATE_OUT_OF_RANGE {
         Some("date_out_of_range")
+    } else if text.starts_with("Division by zero in expression (") {
+        // DuckDB's own error, which only the `//` and `%` of an `Int` raise.
+        Some("int_division_by_zero")
     } else {
         None
     }
@@ -1480,13 +1483,15 @@ pub fn numeric_word(
     };
     use pietto_sql::sql::failures::{
         DATE_OUT_OF_RANGE, LPAD_RESULT_LIMIT, MYSQL_FLOAT_DIVISION_BY_ZERO, MYSQL_FLOAT_UNDERFLOW,
-        mysql_date_raised, mysql_raised,
+        MYSQL_INT_DIVISION_BY_ZERO, mysql_date_raised, mysql_raised,
     };
     let mysql = error.module == "mysql.connector.errors";
     let kinds: &[&str] = if mysql {
         let failed = error.text.strip_prefix("1690 (22003): ")?;
         if mysql_date_raised(failed) {
             return Some("date_out_of_range");
+        } else if failed == mysql_raised(MYSQL_INT_DIVISION_BY_ZERO) {
+            &[INT_DIVISION]
         } else if failed == mysql_raised(MYSQL_FLOAT_DIVISION_BY_ZERO) {
             &[DIVISION]
         } else if failed == mysql_raised(MYSQL_FLOAT_UNDERFLOW) {
@@ -1524,6 +1529,8 @@ pub fn numeric_word(
         OVERFLOW => Some("float_overflow"),
         UNDERFLOW => Some("float_underflow"),
         DIVISION => Some("float_division_by_zero"),
+        // The kind that shares 22003 with an `Int` overflow is the smallest `Int` by -1.
+        INT_DIVISION if !kinds.contains(&INT) => Some("int_division_by_zero"),
         _ => None,
     }
 }

@@ -313,7 +313,6 @@ fn rows_carrier_laws_match_the_oracle() {
             floats.as_ref(),
             flag(&a[9]),
             flag(&a[10]),
-            flag(&a[11]),
             flag(&a[12]),
         ))
     };
@@ -595,9 +594,6 @@ fn rows_carrier_laws_match_the_oracle() {
             "mysql_float_operands" => Value::Bool(rows::mysql_float_operands(&group(&a[0]))),
             "mysql_remainder_operands" => {
                 Value::Bool(rows::mysql_remainder_operands(&text(&a[0]), &group(&a[1])))
-            }
-            "mysql_division_law" => {
-                Value::Bool(rows::mysql_division_law(&real(&a[0]), &real(&a[1])))
             }
             "_arithmetic_storage" => {
                 rows::_arithmetic_storage(&text(&a[0]), &real(&a[1]), &real(&a[2]))

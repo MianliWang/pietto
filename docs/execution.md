@@ -968,13 +968,17 @@ the statement.
 A `Float` operation, `sum` or `avg` that fails its statement is `PIE-R3003`
 too, and its `detail` names what failed: `float_division_by_zero`,
 `float_overflow` (a result outside binary64) or `float_underflow` (a product or
-quotient of non-zero values that rounds to zero). `duckdb_arrow` and `sqlite_file` always
-name it, by the text of their own check. A server gives one SQLSTATE to
-several failures, so `postgres_rows`, `postgres_adbc` and `mysql_rows` name it
+quotient of non-zero values that rounds to zero). An `Int` `/` or `%` by zero is
+`int_division_by_zero`; the smallest `Int` divided by -1, like every other
+`Int` overflow, has no `detail`. `duckdb_arrow` always names them, by the text of
+its own check or of DuckDB's error for a zero divisor, and `sqlite_file` always
+names the `Float` ones, by the text of its own check. A server gives one SQLSTATE to
+several failures, so `postgres_rows`, `postgres_adbc` and `mysql_rows` name one
 only where nothing else that the compiled statement records can have raised
 that error, and otherwise leave `detail` as `None`:
 
-- PostgreSQL's 22012, of a `Float` `/` or `%`, beside an `Int` `/` or `%`.
+- PostgreSQL's 22012 where the statement divides both an `Int` and a `Float`, by
+  `/` or `%`.
 - PostgreSQL's 22003 of any statement with a `Float` `*`, `/` or `avg`, which
   gives an overflow and an underflow alike, so `float_underflow` is a word of
   `mysql_rows`, `duckdb_arrow` and `sqlite_file` alone.
@@ -1186,10 +1190,11 @@ The values:
   bits may likewise report SQLSTATE 22003, with no promise of when it does.
   A result wholly outside signed 64 bits, as that of `-2**63` under
   the minus, is still refused.
-- In the MySQL project `Int /` cell (see [Language](language.md)),
-  a divisor slot takes only 2 or more and a dividend slot only 0 or more,
-  whatever the contract's domains; any other value is `PIE-R1004`
-  `slot_value_out_of_range`. PostgreSQL binds it as before.
+- A slot that is the dividend or the divisor of an `Int` `/` or `%` takes every
+  signed 64-bit value, on PostgreSQL and MySQL alike. A divisor bound to 0
+  fails when the statement runs, with `PIE-R3003` and the detail
+  `int_division_by_zero`, unless the dividend is `None`
+  ([`Int` division](language.md#int-division)).
 - A project's GROUP BY key that is a closed `Int` form of a field with a
   product `x * c` or `c * x` in it, nested and through `let` names, as
   `id * 2`, `(id + 1) * 2`, `3 - -id * 2` or `let a = id * 2` and then
@@ -1960,8 +1965,9 @@ short:
   `*`, `/` or a guarded aggregate fails with `PIE-R3003` and the detail
   `float_overflow`. A product of two non-zero values, or a quotient of
   a non-zero value, that rounds to 0 fails with `float_underflow`, and
-  a `/` by zero with `float_division_by_zero`. An `add_months` outside
-  1000-01-01 to 9999-12-31 fails with `date_out_of_range`
+  a `/` by zero with `float_division_by_zero`. An `Int` `/` or `%` by zero
+  fails with `int_division_by_zero`, and an `add_months` outside
+  1000-01-01 to 9999-12-31 with `date_out_of_range`
   ([the filters that prevent it](language.md#dates-out-of-range)). The failure's text
   is that of
   any `PIE-R3003`, and the hint for an underflow, to compute with

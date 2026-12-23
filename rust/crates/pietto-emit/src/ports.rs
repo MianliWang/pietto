@@ -266,7 +266,6 @@ impl pietto_project_core::ports::CompletionPort for CompletionPortImpl {
         BTreeSet<Address>,
         BTreeSet<Address>,
         BTreeSet<Address>,
-        BTreeSet<Address>,
     )> {
         crate::_project::project_sql_emission_rows::mysql_compiled_cells(records, entry)
     }
@@ -380,7 +379,6 @@ impl pietto_project_core::ports::CompletionPort for CompletionPortImpl {
         float_values: Option<&(f64, f64)>,
         mysql_checked: bool,
         mysql_remainder: bool,
-        mysql_division: bool,
         mysql_float: bool,
     ) -> RowResolved {
         crate::_project::project_sql_emission_rows::resolved_binary_realization(
@@ -395,7 +393,6 @@ impl pietto_project_core::ports::CompletionPort for CompletionPortImpl {
             float_values,
             mysql_checked,
             mysql_remainder,
-            mysql_division,
             mysql_float,
         )
     }
@@ -595,7 +592,6 @@ impl pietto_project_core::ports::CompletionPort for CompletionPortImpl {
         float_cell: Option<&pietto_project_core::ports::Cell>,
         mysql_checked: bool,
         mysql_remainder: bool,
-        mysql_division: bool,
         mysql_float: bool,
     ) -> Result<Arc<Realization>, &'static str> {
         // An input fact without a realization: Python's AttributeError on its `.tag`.
@@ -623,7 +619,6 @@ impl pietto_project_core::ports::CompletionPort for CompletionPortImpl {
             float_cell,
             mysql_checked,
             mysql_remainder,
-            mysql_division,
             mysql_float,
         )
         .map(Arc::new)

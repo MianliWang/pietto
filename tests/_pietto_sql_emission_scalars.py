@@ -20,12 +20,54 @@ from _pietto_sql_emission_document import (
     _keys,
     _ordinal,
     MYSQL_FLOAT_GUARDS,
+    MYSQL_ZERO_DIVISOR,
 )
 from _pietto_sql_emission_parameters import _fixed_payload, _fixed_physical
 from _pietto_sql_emission_state import _State
 
 # A MySQL Int negation of anything but a literal: `-x` of a constant below zero is a DECIMAL.
 _ZERO_MINUS = "(CAST(0 AS SIGNED) - "
+
+
+def _unguarded(node):
+    """A read operand without the guards of its own operations."""
+    if type(node) is dict:
+        return {
+            k: _unguarded(v) for k, v in node.items() if k not in {"guarded", "decimal"}
+        }
+    return [_unguarded(item) for item in node] if type(node) is list else node
+
+
+def _holds(node, test):
+    """Whether a parsed value or one of its operands passes `test`."""
+    return test(node) or any(_holds(item, test) for item in node.get("operands", ()))
+
+
+def _reads_slot(node):
+    """Whether a parsed constant is a `?`, which the server binds."""
+    return node["kind"] == "constant" and node["value"].get("slot") is not None
+
+
+def _null_tests(node):
+    """The parts of an operand without a `?` that are all present exactly where it is:
+    itself, or the operands of its signs and arithmetic."""
+    if not _holds(node, _reads_slot):
+        return [node]
+    if node["kind"] in {"sign", "arithmetic"}:
+        return [test for item in node["operands"] for test in _null_tests(item)]
+    _need(node["kind"] == "constant", "a `?` that hides a NULL")
+    return []
+
+
+def _unchecked_divisor(node, operator):
+    """Whether a parsed divisor is a literal in the SQL that needs no guard: not 0,
+    nor, for `DIV`, 1."""
+    return (
+        node["kind"] == "constant"
+        and not _reads_slot(node)
+        and type(node["value"]["value"]) is int
+        and node["value"]["value"] not in ({0, 1} if operator == " DIV " else {0})
+    )
 
 
 class _Scalars(_State):
@@ -392,6 +434,151 @@ class _Scalars(_State):
         )
         return operand, True
 
+    def right_operand(self, block, port_kind, original):
+        """One second operand: whether it is a typed NULL, and whether MySQL divides by
+        it as a DECIMAL, by which `DIV 1` does not fail the smallest Int."""
+        operand, null = self.null_cast_operand(block, port_kind, original)
+        if null:
+            return operand, True, False
+        if (
+            self.family != "mysql"
+            or self.peek() != "cast_open"
+            or self.lexical[self.cursor][0]["subject"] != original
+        ):
+            return self.row_parse(block, port_kind), False, False
+        opened, _ = self.take("syntax", "cast_open", "CAST(", original)
+        operand, null = self.null_cast_operand(block, port_kind, original)
+        if not null:
+            operand = self.row_parse(block, port_kind)
+        closed, _ = self.take("syntax", "cast_close", " AS DECIMAL(19, 0))", original)
+        self.expected_ranges.append(("cast", original, opened["start"], closed["end"]))
+        return operand, null, True
+
+    def guarded_division(self, block, port_kind, original, start):
+        """MySQL's Int `/` or `%`, whose zero divisor fails unless the dividend is NULL:
+        a CASE that tests both operands, or, as a `?` stands once, a COALESCE of the
+        value and the failure, which tests what makes an operand NULL."""
+        _need(self.family == "mysql" and not self.in_guard_test, "guarded Int division")
+        fails = f" IS NOT NULL THEN {MYSQL_ZERO_DIVISOR}"
+        null_positions = [*self.null_expression_positions]
+        unseen = set(self.seen_expressions), dict(self.seen_sites)
+        self.null_expression_positions = iter(null_positions)
+
+        def read(side):
+            if side:
+                return self.right_operand(block, port_kind, original)
+            operand, null = self.null_cast_operand(block, port_kind, original)
+            widened = False
+            if not null:
+                operand, widened = self.widened_operand(block, port_kind, original)
+            return operand, null, widened
+
+        def again(parse, test=True):
+            """A read of what the guard's result reads too, which counts there."""
+            held = (
+                self.seen_expressions,
+                self.seen_sites,
+                self.scalar_nodes,
+                self.null_expression_positions,
+            )
+            self.seen_expressions, self.seen_sites = set(unseen[0]), dict(unseen[1])
+            self.null_expression_positions = iter(null_positions)
+            self.in_guard_test = test
+            result = parse()
+            self.in_guard_test = False
+            (
+                self.seen_expressions,
+                self.seen_sites,
+                self.scalar_nodes,
+                self.null_expression_positions,
+            ) = held
+            return result
+
+        tests, arms = [], []
+        bound = self.peek() == "division_guard_coalesce"
+        if bound:
+            self.take("syntax", "division_guard_coalesce", "COALESCE((", original)
+        else:
+            self.take("syntax", "division_guard_open", "CASE WHEN ", original)
+            tests.append((1, again(lambda: read(1), False)))
+            self.take("syntax", "division_guard_zero", " = 0 AND ", original)
+            tests.append((0, again(lambda: read(0))))
+            if self.peek() == "division_guard_when":
+                self.take("syntax", "division_guard_when", f"{fails} WHEN ", original)
+                arms.append((1, again(lambda: read(1), False)))
+                self.take("syntax", "division_guard_one", " = 1 THEN ", original)
+                arms.append((0, again(lambda: read(0), False)))
+                self.take("syntax", "division_guard_else", " ELSE (", original)
+            else:
+                self.take("syntax", "division_guard_then", f"{fails} ELSE (", original)
+        left, left_cast, widened = read(0)
+        _, token = self.take("syntax", "arithmetic_operator", subject=original)
+        _need(token in {" DIV ", " % "}, "guarded Int operator")
+        # The test for zero holds the guards of the divisor, and the result reads it bare.
+        self.in_guard_test = not bound
+        right, right_cast, decimal = read(1)
+        self.in_guard_test = False
+        operands = [left, right if bound else tests[0][1][0]]
+        if bound:
+            parts = [part for operand in operands for part in _null_tests(operand)]
+            role, text = "division_guard_present", "), CASE WHEN "
+            for part in parts:
+                self.take("syntax", role, text, original)
+                _need(
+                    encoded(_unguarded(again(lambda: self.row_parse(block, port_kind))))
+                    == encoded(_unguarded(part)),
+                    "guarded Int operands",
+                )
+                role, text = "division_guard_and", " IS NOT NULL AND "
+            role, text = (
+                ("division_guard_raise", f"{fails} END)")
+                if parts
+                else ("division_guard_fail", f"), {MYSQL_ZERO_DIVISOR})")
+            )
+        else:
+            role, text = "division_guard_close", ") END"
+        closed, _ = self.take("syntax", role, text, original)
+        _need(bound == any(_holds(item, _reads_slot) for item in operands))
+        # A third copy of a guard, or of a relation that MySQL stores, costs too much.
+        guarded = any(
+            _holds(
+                item,
+                lambda node: (
+                    node.get("guarded") is True
+                    or node["kind"] in {"exists", "scalar", "relation_membership"}
+                ),
+            )
+            for item in operands
+        )
+        divides = token == " DIV "
+        _need(
+            not _unchecked_divisor(right, token)
+            and bool(arms) == (divides and not bound and not guarded)
+            and decimal == (divides and not arms),
+            "guarded Int form",
+        )
+        _need(
+            all(
+                encoded(_unguarded([*item]))
+                == encoded(_unguarded([operand, null, cast]))
+                for side, item in (*tests, *arms)
+                for operand, null, cast in [
+                    (right, right_cast, False) if side else (left, left_cast, widened)
+                ]
+            ),
+            "guarded Int operands",
+        )
+        self.expected_ranges.append(("binary", original, start, closed["end"]))
+        return {
+            "kind": "arithmetic",
+            "expression": original,
+            "operator": token,
+            "operands": operands,
+            "widened": widened,
+            "null_casts": [left_cast, right_cast],
+            "guarded": True,
+        }
+
     def constant_ahead(self):
         index = self.cursor
         while (
@@ -448,7 +635,7 @@ class _Scalars(_State):
         if expression is None and node["kind"] == "constant":
             expression = node["value"]["expression"]
         if expression is not None:
-            key = encoded(expression)
+            key = encoded([expression, self.in_guard_test])
             current = (encoded(block), start, self.cursor)
             previous = self.parsed_occurrences.setdefault(key, current)
             if previous != current:
@@ -643,6 +830,8 @@ class _Scalars(_State):
                 "null_casts": [None, None],
                 "guarded": True,
             }
+        if role in {"division_guard_open", "division_guard_coalesce"}:
+            return self.guarded_division(block, port_kind, original, start)
         if role == "unary_open":
             _, text = self.take("syntax", "unary_open", subject=original)
             _need(text in {"(+", "(-", _ZERO_MINUS}, "unary operator")
@@ -1337,9 +1526,7 @@ class _Scalars(_State):
             left, widened = self.widened_operand(block, port_kind, original)
         operator_role = self.peek()
         _, token = self.take("syntax", operator_role, subject=original)
-        right, right_cast = self.null_cast_operand(block, port_kind, original)
-        if not right_cast:
-            right = self.row_parse(block, port_kind)
+        right, right_cast, decimal = self.right_operand(block, port_kind, original)
         if operator_role == "comparison_operator" and token in {" LIKE ", " NOT LIKE "}:
             self.take("syntax", "comparison_escape", " ESCAPE '!'", original)
         closing = (
@@ -1355,9 +1542,12 @@ class _Scalars(_State):
                 role in {"binary_open", "decimal_arithmetic_open"}
                 and (
                     token in self.ARITHMETIC_TOKENS
-                    # R08: MySQL's integer division.
+                    # MySQL's integer division, bare in the test of a guard or by a
+                    # literal.
                     or self.family == "mysql"
                     and token == " DIV "
+                    and decimal is not _unchecked_divisor(right, token)
+                    and (self.in_guard_test or not decimal)
                 ),
                 "operator",
             )
@@ -1372,6 +1562,7 @@ class _Scalars(_State):
             else:
                 _need(token in self.COMPARISON_TOKENS, "operator")
             kind, enclosure = "comparison", "comparison"
+        _need(not decimal or token == " DIV ", "decimal divisor")
         _need(not widened or kind == "arithmetic", "int8 widening")
         _need(not widened or self.family != "mysql" or token == " % ", "remainder cast")
         _need(kind == "arithmetic" or not (left_cast or right_cast), "typed NULL cast")
@@ -2654,64 +2845,31 @@ class _Scalars(_State):
                         ),
                         "finite Float result",
                     )
-            elif self.family == "mysql" and node["operator"] == " % ":
+            elif self.family == "mysql" and node["operator"] in {" DIV ", " % "}:
                 _need(
-                    all(self.mysql_signed_operand(item) for item in operands)
-                    and node["widened"]
-                    == all(
-                        item["storage"]["kind"] in ("my_smallint", "my_signed_int")
+                    nullable is not False
+                    and all(
+                        item.get("null") or self.mysql_signed_operand(item)
                         for item in operands
-                    ),
-                    "MySQL Int remainder operands",
-                )
-                result = {
-                    "tag": "Int",
-                    "storage": {"kind": "my_bigint"},
-                    "nullable": nullable,
-                    "domain": {
-                        "kind": "int_range",
-                        "min": str(I64_MIN),
-                        "max": str(I64_MAX),
-                    },
-                    "proven_int_range": (I64_MIN, I64_MAX),
-                }
-            elif node["operator"] == " DIV ":
-                # R08: a MySQL Int `/` cell (D77.27), an unsigned Int literal
-                # of 0 or more over a SMALLINT, INT or BIGINT field, or such a
-                # field over one of 2 or more; the readers under test derive
-                # the rest of the cell.
-                def division_literal(item, low):
-                    value = item.get("value")
-                    return (
-                        value is not None
-                        and not item.get("null")
-                        and type(value["value"]) is int
-                        and value["value"] >= low
-                        and not any(r[0] == "unary" for r in value["requirements"])
                     )
-
-                def division_field(item):
-                    return (
-                        "value" not in item
-                        and item["tag"] == "Int"
-                        and item["storage"]
-                        in (
-                            {"kind": "my_smallint"},
-                            {"kind": "my_int"},
-                            {"kind": "my_bigint"},
+                    and node["null_casts"]
+                    == [bool(item.get("null")) for item in operands]
+                    and node["widened"]
+                    == (
+                        node["operator"] == " % "
+                        and all(
+                            not item.get("null")
+                            and item["storage"]["kind"]
+                            in ("my_smallint", "my_signed_int")
+                            for item in operands
                         )
-                    )
-
-                _need(
-                    self.family == "mysql"
-                    and nullable is not False
-                    and (
-                        division_literal(operands[0], 0)
-                        and division_field(operands[1])
-                        or division_field(operands[0])
-                        and division_literal(operands[1], 2)
                     ),
                     "MySQL Int division operands",
+                )
+                _need(
+                    node.get("guarded", False)
+                    is not _unchecked_divisor(node["operands"][1], node["operator"]),
+                    "unguarded MySQL Int division",
                 )
                 result = {
                     "tag": "Int",
@@ -2728,10 +2886,13 @@ class _Scalars(_State):
                 _need(
                     self.family == "postgres"
                     and all(
-                        item["tag"] == "Int"
+                        item.get("null")
+                        or item["tag"] == "Int"
                         and item["storage"]["kind"] in self.INT_BITS
                         for item in operands
-                    ),
+                    )
+                    and node["null_casts"]
+                    == [bool(item.get("null")) for item in operands],
                     "PostgreSQL integer division operands",
                 )
                 result = self.row_int(

@@ -27,7 +27,9 @@ _MY_STDDEV = "STDDEV_SAMP(`score`)"
             "Int",
             "unknown",
             f"({_SUM} * 100) / COUNT(*)",
-            "(SUM(`amount`) * 100) DIV COUNT(*)",
+            "CASE WHEN COUNT(*) = 0 AND (SUM(`amount`) * 100) IS NOT NULL "
+            "THEN CAST(9223372036854775807 AS SIGNED) + CAST(5 AS SIGNED) ELSE "
+            "(SUM(`amount`) * 100) DIV CAST(COUNT(*) AS DECIMAL(65, 0)) END",
         ),
         (
             "round(avg(price), 2)",

@@ -894,10 +894,10 @@ PLACES: tuple[tuple[tuple[str, ...], str, str, str, str | None], ...] = (
     ),
     (
         ("duckdb",),
-        f"{ROWS}    let z = id % cid\n    select id, z\n",
+        f"{ROWS}    let z = price % price\n    select id, z\n",
         "select_expression_not_admitted",
         "on DuckDB also the refused part of a `let`",
-        "id % cid",
+        "price % price",
     ),
     (
         ("duckdb",),

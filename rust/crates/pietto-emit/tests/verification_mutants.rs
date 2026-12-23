@@ -452,6 +452,46 @@ fn row_verifier_refuses_a_mysql_float_quotient_without_its_guard() {
     }
 }
 
+/// A MySQL Int `/` verifies under its guard, neither bare nor with a zero divisor that raises as
+/// an overflow does; over a guarded dividend it verifies by a DECIMAL divisor alone, since `DIV 1`
+/// fails the smallest Int.
+#[test]
+fn row_verifier_refuses_a_mysql_int_quotient_without_its_guard() {
+    let artifact = mysql_result(
+        "verification_int_quotient",
+        "query result:\n    from rows\n    select r = id / key\n",
+    );
+    let raise = |addend: u8| {
+        format!(
+            " IS NOT NULL THEN CAST(9223372036854775807 AS SIGNED) + CAST({addend} AS SIGNED) WHEN "
+        )
+    };
+    let guard = format!(
+        "CASE WHEN `s0`.`key` = 0 AND `s0`.`id`{}`s0`.`key` = 1 THEN `s0`.`id` ELSE (",
+        raise(5)
+    );
+    let bare = [
+        ("division_guard_close", "division_guard_close", ") END", ""),
+        ("division_guard_open", "division_guard_else", &*guard, ""),
+    ];
+    let when = "division_guard_when";
+    let swapped = [(when, when, &*raise(5), &*raise(1))];
+    for edits in [&bare[..], &swapped[..]] {
+        assert!(!verifies_edited(&*artifact, edits));
+    }
+    let chain = mysql_result(
+        "verification_int_quotient_chain",
+        "query result:\n    from rows\n    select r = id / key / id\n",
+    );
+    let signed = [(
+        "cast_close",
+        "cast_close",
+        " AS DECIMAL(19, 0))",
+        " AS SIGNED)",
+    )];
+    assert!(!verifies_edited(&*chain, &signed));
+}
+
 /// A MySQL statement whose FULL JOIN reads a grouped relation twice, which MySQL keeps in one
 /// temporary table, reads two copies of its SQL; read once it reads the CTE by name. The verifier
 /// refuses the two reads without copies and a copy that one read does not need, each where the

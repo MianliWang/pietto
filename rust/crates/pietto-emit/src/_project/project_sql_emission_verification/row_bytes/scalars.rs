@@ -1,6 +1,9 @@
 //! Re-read of scalar values: operators, lists, conditions, constants and parameter reads.
 
 use super::*;
+use crate::_project::project_sql_emission_verification::scalars::{
+    _divides_guarded, _holds_guard, _null_tests, _reads_slot,
+};
 
 /// MC.05: the guarded MySQL Float product, its operands x, y three times.
 const PRODUCT_GUARD: [(&str, &str); 7] = [
@@ -540,6 +543,15 @@ impl RowBytes<'_> {
             self.span("binary", &reference, start);
             return Ok(());
         }
+        if self.family == "mysql"
+            && matches!(operator, "/" | "%")
+            && tag == "Int"
+            && _divides_guarded(ast, value)
+        {
+            self.division(value, operator, alias)?;
+            self.span("binary", &reference, start);
+            return Ok(());
+        }
         let roles = OPERATORS
             .iter()
             .find(|(kind, _)| *kind == value.kind)
@@ -561,6 +573,90 @@ impl RowBytes<'_> {
         side(self, value, 1, alias)?;
         self.syn(roles[2], &reference, ")")?;
         self.span(roles[3], &reference, start);
+        Ok(())
+    }
+
+    /// A guarded MySQL Int `/` or `%`: its zero divisor fails unless the dividend is NULL, and a
+    /// quotient by 1 is the dividend or a DECIMAL quotient, never `DIV 1`. The test for zero, which
+    /// reads the divisor for every dividend, holds the guards of the divisor.
+    fn division(&mut self, value: &Arc<SQLOperation>, operator: &str, alias: &str) -> Check<()> {
+        const RAISE: &str = "CAST(9223372036854775807 AS SIGNED) + CAST(5 AS SIGNED)";
+        let ast = self.ast;
+        let reference = sub(value.original.original_ref());
+        let bound = value.operands.iter().any(_reads_slot);
+        let mut decimal = operator == "/";
+        if self.testing {
+            self.syn("binary_open", &reference, "(")?;
+        } else if bound {
+            self.syn("division_guard_coalesce", &reference, "COALESCE((")?;
+        } else {
+            self.syn("division_guard_open", &reference, "CASE WHEN ")?;
+            self.operand(value, 1, alias)?;
+            self.syn("division_guard_zero", &reference, " = 0 AND ")?;
+            self.tested(value, 0, alias)?;
+            if decimal
+                && !value
+                    .operands
+                    .iter()
+                    .any(|operand| _holds_guard(ast, operand))
+            {
+                decimal = false;
+                let text = format!(" IS NOT NULL THEN {RAISE} WHEN ");
+                self.syn("division_guard_when", &reference, &text)?;
+                self.operand(value, 1, alias)?;
+                self.syn("division_guard_one", &reference, " = 1 THEN ")?;
+                self.operand(value, 0, alias)?;
+                self.syn("division_guard_else", &reference, " ELSE (")?;
+            } else {
+                let text = format!(" IS NOT NULL THEN {RAISE} ELSE (");
+                self.syn("division_guard_then", &reference, &text)?;
+            }
+        }
+        self.operand(value, 0, alias)?;
+        let token = if operator == "/" { " DIV " } else { " % " };
+        self.syn("arithmetic_operator", &reference, token)?;
+        let start = self.t.offset;
+        if decimal {
+            self.syn("cast_open", &reference, "CAST(")?;
+        }
+        if bound || self.testing {
+            self.operand(value, 1, alias)?;
+        } else {
+            self.tested(value, 1, alias)?;
+        }
+        if decimal {
+            self.syn("cast_close", &reference, " AS DECIMAL(19, 0))")?;
+            self.span("cast", &reference, start);
+        }
+        if self.testing {
+            self.syn("binary_close", &reference, ")")
+        } else if !bound {
+            self.syn("division_guard_close", &reference, ") END")
+        } else {
+            let mut before = ("division_guard_present", "), CASE WHEN ");
+            for operand in &value.operands {
+                for test in _null_tests(ast, operand).ok_or("ValueError: division operand")? {
+                    self.syn(before.0, &reference, before.1)?;
+                    before = ("division_guard_and", " IS NOT NULL AND ");
+                    self.testing = true;
+                    self.scalar(test, alias)?;
+                    self.testing = false;
+                }
+            }
+            if before.0 == "division_guard_present" {
+                let text = format!("), {RAISE})");
+                return self.syn("division_guard_fail", &reference, &text);
+            }
+            let text = format!(" IS NOT NULL THEN {RAISE} END)");
+            self.syn("division_guard_raise", &reference, &text)
+        }
+    }
+
+    /// An operand without the guards of its own Int divisions.
+    fn tested(&mut self, value: &Arc<SQLOperation>, position: usize, alias: &str) -> Check<()> {
+        self.testing = true;
+        self.operand(value, position, alias)?;
+        self.testing = false;
         Ok(())
     }
 }

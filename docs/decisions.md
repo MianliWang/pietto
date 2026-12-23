@@ -3274,3 +3274,42 @@ differential, fixed beforehand, gives the same rows.
 - MySQL R2 refuses each form that MySQL opens here, as D77.67 and D77.68 rule, a
   group over a set or a walk included. A group over the rows of a JOIN with a set,
   which it took before, it still takes.
+
+## MySQL integer division under a guard, 2026-12-21
+
+The owner approved decision sheet v4 on 2026-12-21 (Toronto): "approve all
+your recommendations". This entry records its Q25, option A; the part of Q25
+for SQLite follows in a slice of its own.
+
+- An `Int` `/` or `%` means one thing on each target and in both modes:
+  truncation toward zero, and a zero divisor that fails the statement unless
+  the dividend is NULL, with the detail `int_division_by_zero` on the routes
+  that can tell it. The smallest `Int` by -1 is an overflow on every target.
+- MySQL writes the guard that Q25 states, in a project and in a single file.
+  Its sum adds 5, which no other guard writes. A literal divisor in the SQL
+  other than 0 and, for `/`, 1 needs none.
+- A MySQL project admits `/` and `%` of signed `Int` operands wherever
+  PostgreSQL's may stand, by a registered comparison of both databases over
+  every clause, mode, extreme value and optimizer setting, not by paired cells
+  that each go to the owner. An operand in which a `?` can hide a NULL, or
+  that reads the row through a let with capture lines beside a `?`, stays
+  refused, and so does a `/` with a `?` whose dividend can be NULL and whose
+  divisor computes: MySQL does not read that divisor, so it would not fail.
+  The guard writes an operand twice, so one that reads a stored relation which
+  picks among tied rows is refused as a second read of it.
+- A row or a value that no result needs may fail a statement on one target
+  alone, by its plan, as for the other `Int` arithmetic. On MySQL that is so at
+  default settings where a relation filters the zero divisors and its reader
+  tests the quotient; the pages say so and give the conditional form. The
+  statement does not store such a relation to order the two.
+- DuckDB projects divide by any `Int`; DuckDB's own `//` and `%` fail as
+  PostgreSQL's do.
+- This replaces D77.31's "guarded SQL not taken (C)" and the scope of D77.33;
+  the sentence of D76.02 E5 that MySQL's `/`, `DIV` and `%` return NULL for a
+  zero divisor, for the `Int` ones; the pages' statements that a zero divisor
+  follows the target, that the smallest `Int` by -1 is not specified and that
+  a single MySQL file fails that `Int` by 1; and, for these targets, the
+  approved numeric rules' sentence that an `Int` `/` or `%` failure has no
+  detail. For the `Int` forms, the comparison above takes the place of the
+  paired cells that D77.21, D77.24 and D77.29 asked for. The text of these
+  entries stays as it is.

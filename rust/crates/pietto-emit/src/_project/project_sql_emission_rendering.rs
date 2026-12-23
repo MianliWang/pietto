@@ -267,6 +267,9 @@ pub struct _Writer<'a> {
     char_sources: bool,
     /// Whether the statement's CTEs cast the `rows::char_column`s as they read each source.
     text_sources: bool,
+    /// Whether a guard's test is being written, where MySQL Int quotients and remainders stand
+    /// bare: the guard's last arm holds their guards, so a chain does not multiply its SQL.
+    testing: bool,
 }
 
 impl<'a> _Writer<'a> {
@@ -331,6 +334,7 @@ impl<'a> _Writer<'a> {
             adds_doubles: false,
             char_sources: rows::char_sources(family, sources),
             text_sources: false,
+            testing: false,
         }
     }
 

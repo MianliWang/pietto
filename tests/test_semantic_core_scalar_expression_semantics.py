@@ -140,7 +140,12 @@ def test_unknown_children_suppress_s2105_cascades(body: str) -> None:
 @pytest.mark.parametrize(
     ("value", "type_name", "postgres_sql", "mysql_sql"),
     [
-        ("n / m", "Int", 'CAST("n" AS bigint) / "m"', "`n` DIV `m`"),
+        (
+            "n / m",
+            "Int",
+            'CAST("n" AS bigint) / "m"',
+            "`n` DIV CAST(`m` AS DECIMAL(65, 0))",
+        ),
         ("n / f", "Float", '"n" / "f"', "`n` / `f`"),
         ("f / n", "Float", '"f" / "n"', "`f` / `n`"),
         ("f / g", "Float", '"f" / "g"', "`f` / `g`"),
@@ -200,11 +205,13 @@ def test_integer_division_truncates_and_widens_narrow_postgres_operands(
     )
     select = "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */"
     divided = sql(source("mysql"), "mysql")["divided"]
-    if type_name == "Float":
-        # A guard fails a zero divisor and a quotient that rounds to zero.
+    if value != "age / 2":
+        # A guard fails a zero divisor and, for a Float, a quotient that rounds to zero.
         guard, _, divided = divided.rpartition(" ELSE ")
         assert guard.startswith(f"{select}\n    CASE WHEN ")
-        assert " + CAST(4 AS SIGNED)" in guard and " * 1e0 / " in guard
+        is_float = type_name == "Float"
+        assert (" + CAST(4 AS SIGNED)" in guard and " * 1e0 / " in guard) == is_float
+        assert (" + CAST(5 AS SIGNED)" in guard) != is_float
         mysql_sql = f"{mysql_sql} END"
         divided = f"{select}\n    {divided}"
     assert divided == f"{select}\n    {mysql_sql} AS `value`\nFROM `rows`"
@@ -320,7 +327,9 @@ def test_null_arithmetic_has_the_type_of_its_known_operand() -> None:
     assert output_types(typed)["w"] == ("Int", "nullable")
     assert sql(typed, "mysql")["typed"] == (
         "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    (CAST(NULL AS SIGNED) + `n`) DIV 2 AS `v`,\n"
-        "    CAST(NULL AS SIGNED) % `f1` AS `w`\nFROM `rows`"
+        "    CASE WHEN `f1` = 0 AND CAST(NULL AS SIGNED) IS NOT NULL "
+        "THEN CAST(9223372036854775807 AS SIGNED) + CAST(5 AS SIGNED) ELSE "
+        "CAST(NULL AS SIGNED) % `f1` END AS `w`\nFROM `rows`"
     )
 
 

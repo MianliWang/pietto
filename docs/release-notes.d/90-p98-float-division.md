@@ -21,8 +21,8 @@ query ratios:
 ```
 
 A single-file `Float` `/` that MySQL computes as a DECIMAL, such as
-`amount * 1.0 / quantity`, keeps its digits. `Int` and `Decimal` division are
-unchanged. The guard writes its operands again, so single-file MySQL SQL with a
+`amount * 1.0 / quantity`, keeps its digits. `Decimal` division is unchanged.
+The guard writes its operands again, so single-file MySQL SQL with a
 `Float` `/` is longer, and a long chain of quotients now passes the limit of
 100,000 expression nodes and is refused with PIE-B1000: more than about 110 in
 one relation, or 4 to 10 where each step reads the last value more than once,

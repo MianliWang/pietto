@@ -556,20 +556,26 @@ def _selected(value: str, parameters: str = "") -> str:
 
 
 def test_int_boundaries_and_zero_divisors(tmp_path: Path) -> None:
-    body = _selected("q = amount / 1\n        r = amount % -1")
+    """DuckDB's own `//` and `%` fail a zero divisor, so the range that a
+    divisor's bounds give leaves zero out."""
+    body = _selected("q = amount / 1\n        r = amount % -1\n        z = id / 0")
     status, doc = emit(write(tmp_path / "safe", body, contract()), body)
     assert status == "VERIFIED"
     assert '"c1" // CAST(1 AS BIGINT)' in doc["sql"]
+    assert '"c0" // CAST(0 AS BIGINT)' in doc["sql"]
     assert doc["columns"][2]["representation"]["domain"] == {
         "kind": "int_range",
         "min": "0",
         "max": "0",
     }
-    for k, value in enumerate(("amount % id", "amount / id")):
-        body = _selected("x = " + value)
-        status, doc = emit(write(tmp_path / str(k), body, contract()), body)
-        assert status == "BLOCKED"
-        assert ("PIE-B1003", "select_expression_not_admitted") in blockers(doc)
+    body = _selected("q = amount / id\n        r = amount % id")
+    status, doc = emit(write(tmp_path / "fields", body, _bounded()), body)
+    assert status == "VERIFIED"
+    assert '"c1" // "c0" AS "q", "c1" % "c0" AS "r"' in doc["sql"]
+    assert [c["representation"]["domain"] for c in doc["columns"][1:]] == [
+        {"kind": "int_range", "min": "-1000", "max": "1000"},
+        {"kind": "int_range", "min": "0", "max": "4"},
+    ]
 
 
 def test_aggregate_guards_repeat_the_argument_origin(tmp_path: Path) -> None:
@@ -705,11 +711,9 @@ def test_scalar_projection_requires_direct_exact_inputs(
 ARITHMETIC_REFUSALS = {
     "mixed_types": _selected("t = amount + 1.5"),
     "nested_mixed": _selected("t = amount + id + 1.5"),
-    "unsafe_division": _selected("t = id / amount"),
     "signed_literal": _selected("t = -1.5"),
     "literals": _selected("t = 1 + 2"),
     "nested_literals": _selected("t = 1 + 2 + 3"),
-    "nested_possible_zero": _selected("t = (id + 1) % amount"),
     "aggregate_operand": "table result:\n    from orders\n    select:\n        t = count() + 1\n",
 }
 
@@ -724,7 +728,7 @@ def test_unadmitted_arithmetic_is_blocked(tmp_path: Path, case: str) -> None:
     assert blocker["suggestion"] == B2_SUGGESTIONS[detail]
     location = blocker["location"]
     line = 13 if case == "aggregate_operand" else 14
-    column = 13 if case in ("nested_mixed", "nested_possible_zero") else 9
+    column = 13 if case == "nested_mixed" else 9
     assert (location["line"], location["column"]) == (line, column)
 
 

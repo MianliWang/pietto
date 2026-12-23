@@ -749,9 +749,6 @@ impl Builder<'_> {
                     let (lo, hi) = s.bounds.unwrap_or(sql::SIGNED64);
                     (i128::from(lo), i128::from(hi))
                 });
-                if matches!(op, " // " | " % ") && ranges[1].0 <= 0 && ranges[1].1 >= 0 {
-                    return None;
-                }
                 if let Some(bounds) = sql::checked_bounds(op.trim(), &ranges) {
                     self.syntax(id, ")");
                     out.bounds = Some(bounds);

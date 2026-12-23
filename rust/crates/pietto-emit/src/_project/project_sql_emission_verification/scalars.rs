@@ -455,6 +455,25 @@ pub fn _row_realization(
             {
                 return Err("float division operands");
             }
+            if mysql && binary && matches!(operator, Some("/" | "%")) && tag == "Int" {
+                let plan = request.plan().map_err(|_| "ValueError")?;
+                let slots = !plan.parameters.is_empty() || !plan.bind_uses.is_empty();
+                // Its guard writes an operand again, but not one that reads a `?`.
+                if slots
+                    && (operand_values.iter())
+                        .any(|value| _reads_inline(value) || _null_tests(ast, value).is_none())
+                {
+                    return Err("integer division operands");
+                }
+                // Nor does `DIV` read what fails in the divisor of a NULL dividend.
+                if operator == Some("/")
+                    && operand_values.iter().any(_reads_slot)
+                    && _can_be_null(ast, &operand_values[0])
+                    && _may_fail(&operand_values[1])
+                {
+                    return Err("integer division operands");
+                }
+            }
             let operands: Vec<&Realization> = operands.iter().map(Arc::as_ref).collect();
             return resolved_row_realization(
                 family,
@@ -471,10 +490,9 @@ pub fn _row_realization(
                 float_values,
                 None,
                 None,
-                // S01, S15 and R08: emission's blockers leave a MySQL target-checked sign or
-                // arithmetic, a `%` and an Int `/` only in their cells.
+                // S01 and S15: emission's blockers leave a MySQL target-checked sign or
+                // arithmetic and a Float `%` only in their cells.
                 mysql && matches!(kind, "unary" | "binary"),
-                mysql && binary,
                 mysql && binary,
                 mysql_float,
             )
@@ -482,6 +500,128 @@ pub fn _row_realization(
         }
     };
     resolved.map_err(|problem| problem.1)
+}
+
+/// Whether a row value reads a `?`, a bind-safe literal or a header parameter.
+pub(super) fn _reads_slot(value: &RowValue) -> bool {
+    match value {
+        RowValue::SQLParameterRead(_) => true,
+        RowValue::SQLOperation(operation) => operation.operands.iter().any(_reads_slot),
+        RowValue::SQLListOperation(list) => list.operands.iter().any(_reads_slot),
+        RowValue::SQLBlockRead(read) => {
+            (read.operands.iter().chain(&read.predicate)).any(_reads_slot)
+        }
+        _ => chain_of(value).is_some_and(|chain| {
+            matches!(
+                parameters::value_nodes(&chain).last(),
+                Some(ValueNode::SQLParameter(_))
+            )
+        }),
+    }
+}
+
+/// Whether a row value holds the body of a let with capture lines, whose `?` `_reads_slot` does
+/// not see.
+fn _reads_inline(value: &RowValue) -> bool {
+    match value {
+        RowValue::SQLOperation(operation) => operation.operands.iter().any(_reads_inline),
+        RowValue::SQLListOperation(list) => list.operands.iter().any(_reads_inline),
+        RowValue::SQLBlockRead(read) => {
+            matches!(&read.target.producer, Producer::Unit(unit) if _inline_body(unit))
+                || (read.operands.iter().chain(&read.predicate)).any(_reads_inline)
+        }
+        _ => false,
+    }
+}
+
+/// The values without a `?` that are all present exactly where a MySQL Int is: the Int itself, or
+/// the operands of its signs and arithmetic. None where a `?` hides whether it is NULL.
+pub(super) fn _null_tests<'v>(ast: &Ast, value: &'v RowValue) -> Option<Vec<&'v RowValue>> {
+    if !_reads_slot(value) {
+        return Some(vec![value]);
+    }
+    if let RowValue::SQLOperation(operation) = value
+        && (operation.kind == "sign" || operation.kind == "arithmetic")
+    {
+        let mut tests = Vec::new();
+        for operand in &operation.operands {
+            tests.extend(_null_tests(ast, operand)?);
+        }
+        return Some(tests);
+    }
+    let nullable = &rows::realization_of(ast, value, "mysql").nullable;
+    matches!(nullable, BoolOrStr::Bool(false)).then(Vec::new)
+}
+
+/// Whether a MySQL Int can be NULL: one of its signs and arithmetic, whose guards leave no other
+/// NULL, where an operand can.
+fn _can_be_null(ast: &Ast, value: &RowValue) -> bool {
+    if let RowValue::SQLOperation(operation) = value
+        && (operation.kind == "sign" || operation.kind == "arithmetic")
+    {
+        return operation
+            .operands
+            .iter()
+            .any(|item| _can_be_null(ast, item));
+    }
+    let nullable = &rows::realization_of(ast, value, "mysql").nullable;
+    !matches!(nullable, BoolOrStr::Bool(false))
+}
+
+/// Whether computing a MySQL Int can fail, by a relation that it reads or by an operation whose
+/// result can leave a type: arithmetic, a sign, a cast or `abs`.
+fn _may_fail(value: &RowValue) -> bool {
+    match value {
+        RowValue::SQLBlockRead(_) => true,
+        RowValue::SQLListOperation(list) => list.operands.iter().any(_may_fail),
+        RowValue::SQLOperation(operation) => {
+            ["arithmetic", "sign", "cast"].contains(&operation.kind.as_str())
+                || operation.original.callee_name() == Some("abs")
+                || operation.operands.iter().any(_may_fail)
+        }
+        _ => false,
+    }
+}
+
+/// Whether a MySQL Int `/` or `%` needs a guard: no literal in the SQL shows that its divisor is
+/// neither 0 nor, for `/`, 1, by which MySQL's `DIV` fails the smallest Int.
+pub(super) fn _divides_guarded(ast: &Ast, operation: &rows::SQLOperation) -> bool {
+    let Some(divisor) = operation.operands.get(1) else {
+        return true;
+    };
+    let literal = chain_of(divisor).filter(|_| !_reads_slot(divisor));
+    literal.is_none()
+        || match rows::realization_of(ast, divisor, "mysql").proven_int_range {
+            Some((low, high)) if low == high => {
+                low == 0 || low == 1 && operation.original.operator(ast) == Some("/")
+            }
+            _ => true,
+        }
+}
+
+/// Whether a MySQL row value holds an operation whose SQL has a guard: a Float quotient, a Float
+/// product but one of literals, or an Int division that `_divides_guarded` finds; or whether it
+/// reads a relation, which MySQL would compute for each copy too.
+pub(super) fn _holds_guard(ast: &Ast, value: &RowValue) -> bool {
+    let holds = |operand: &RowValue| _holds_guard(ast, operand);
+    let operation = match value {
+        RowValue::SQLOperation(operation) => operation,
+        RowValue::SQLBlockRead(_) => return true,
+        RowValue::SQLListOperation(list) => return list.operands.iter().any(holds),
+        _ => return false,
+    };
+    let guarded = match (
+        operation.original.operator(ast),
+        operation.realization.tag.as_str(),
+    ) {
+        (Some("/"), "Float") => true,
+        (Some("*"), "Float") => {
+            (operation.operands.iter()).any(|operand| _float_literal_value(ast, operand).is_none())
+        }
+        (Some("/" | "%"), "Int") => _divides_guarded(ast, operation),
+        _ => false,
+    };
+    guarded || operation.operands.iter().any(holds)
 }
 
 /// The constant chain a row value is, or None (`parameters.value_nodes` reads no other value).
@@ -703,46 +843,14 @@ pub fn _mysql_remainder_operands(tag: &str, operands: &[&Realization]) -> bool {
         })
 }
 
-/// py: `_project/project_sql_emission_verification.py:1705`
-/// Independent R08 law (D77.27): a literal dividend of 0 or more over an Int field of a
-/// SMALLINT, INT or BIGINT storage, or such a field over a literal divisor of 2 or more; a
-/// literal is the single SIGNED value an Int literal token realizes, and no field proves
-/// anything.
-pub fn _mysql_division_operands(operands: &[&Realization]) -> bool {
-    #[cfg(feature = "forge-hooks")]
-    if let Some(replaced) = crate::_project::forge_hooks::hook::<fn(&[&Realization]) -> bool>(
-        "verification._mysql_division_operands",
-    ) {
-        return replaced(operands);
-    }
-    let literal = |item: &Realization, low: i64| {
-        dict_eq(&item.storage, &dict(&[("kind", "my_signed_int")]))
-            && !item.binding
-            && item
-                .proven_int_range
-                .is_some_and(|(a, b)| low <= a && a == b)
-    };
-    let field = |item: &Realization| {
-        ["my_smallint", "my_int", "my_bigint"]
-            .iter()
-            .any(|kind| dict_eq(&item.storage, &dict(&[("kind", kind)])))
-            && !item.binding
-    };
-    let [left, right] = operands else {
-        return false;
-    };
-    literal(left, 0) && field(right) || field(left) && literal(right, 2)
-}
-
 /// py: `_project/project_sql_emission_verification.py:1735`
 /// Existing independent physical-law checker over closed resolved inputs.
 ///
 /// A comparison requires `rows_both_sides` and takes `float_cell` (see the shared comparison
 /// law). The former S01 flag is ignored: the operands supply the signed check.
-/// `mysql_remainder` marks an S15 cell, `mysql_division` an
-/// R08 one and `mysql_float` an MC E4 one, which its caller derives. `Err` is the
-/// raised exception: a `ValueError`'s message (a comparison's problem detail), or the name of
-/// another one.
+/// `mysql_remainder` marks an S15 cell and `mysql_float` an MC E4 one, which its caller derives.
+/// `Err` is the raised exception: a `ValueError`'s message (a comparison's problem detail), or
+/// the name of another one.
 pub fn resolved_row_realization(
     family: &str,
     kind: &str,
@@ -757,7 +865,6 @@ pub fn resolved_row_realization(
     float_cell: Option<&rows::Cell>,
     _mysql_checked: bool,
     mysql_remainder: bool,
-    mysql_division: bool,
     mysql_float: bool,
 ) -> Result<Realization, &'static str> {
     // Test seam: installed, Python's `_folding(law)` (every pair of Float literals as 1.0 * 1.0).
@@ -769,22 +876,22 @@ pub fn resolved_row_realization(
         };
     let nullable_false = matches!(nullable, BoolOrStr::Bool(false));
     let binary = kind == "binary";
-    // S15: a MySQL `%` over two fields of one BIGINT or DOUBLE carrier, NULL for a zero divisor.
     let signed = || !operands.is_empty() && operands.iter().all(|v| grouping::mysql_signed_int(v));
+    // S15: a MySQL `%` over two fields of one BIGINT or DOUBLE carrier.
     let remainder = family == "mysql"
         && binary
         && operator == Some("%")
         && !nullable_false
-        && (mysql_remainder && _mysql_remainder_operands(tag, operands)
-            || tag == "Int" && operands.len() == 2 && signed());
-    // R08: a MySQL Int `/` that its literal operand proves, NULL for a zero divisor.
-    let division = mysql_division
-        && family == "mysql"
-        && binary
-        && operator == Some("/")
-        && tag == "Int"
-        && !nullable_false
-        && _mysql_division_operands(operands);
+        && mysql_remainder
+        && _mysql_remainder_operands(tag, operands);
+    // A MySQL Int `/` or `%` over signed operands, bound or not, or a typed NULL, under a guard.
+    let division = || {
+        family == "mysql"
+            && !nullable_false
+            && operands.len() == 2
+            && (operands.iter())
+                .all(|item| rows::_typed_null(item) || grouping::mysql_signed_range(item))
+    };
     let boolean = || {
         let kind = rows::BOOL_RESULT
             .iter()
@@ -1100,7 +1207,7 @@ pub fn resolved_row_realization(
         domain
     };
     if binary && matches!(operator, Some("/" | "%")) {
-        if family != "postgres" && !remainder && !division {
+        if family != "postgres" && !remainder && !division() {
             return Err("integer division or remainder");
         }
         let (low, high) = rows::SIGNED64;
@@ -1345,9 +1452,9 @@ pub fn _temporal_carrier(realization: &Realization) -> bool {
 pub const TARGET_CHECKED: &str = "target_checked_signed64_narrowing";
 
 /// Independent evidence of the ways an operation can fail on the target: its checked signed 64
-/// bits, a Float result outside binary64 or rounded to zero, and a zero divisor. PostgreSQL's
-/// Int division has a kind of its own; every MySQL `/` or `%` but the guarded Float `/` gives
-/// NULL for a zero divisor.
+/// bits, a Float result outside binary64 or rounded to zero, and a zero divisor. An Int division
+/// has a kind of its own; a MySQL one by a literal other than 0 cannot fail so, and MySQL's
+/// Float `%` gives NULL for a zero divisor.
 pub(super) fn _failure_evidence(ast: &Ast, family: &str, value: &RowValue) -> Vec<&'static str> {
     if _target_checked(ast, family, value) {
         return vec![TARGET_CHECKED];
@@ -1373,7 +1480,10 @@ pub(super) fn _failure_evidence(ast: &Ast, family: &str, value: &RowValue) -> Ve
             evidence.push("target_checked_binary64_underflow");
         }
     }
-    if family == "postgres" && matches!(written, Some("/" | "%")) || float && written == Some("/") {
+    let divides = matches!(written, Some("/" | "%"));
+    if divides && (family == "postgres" || !float && _divides_guarded(ast, operation))
+        || float && written == Some("/")
+    {
         evidence.push(if float {
             "target_checked_binary64_division"
         } else {
