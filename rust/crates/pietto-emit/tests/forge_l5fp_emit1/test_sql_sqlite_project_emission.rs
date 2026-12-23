@@ -11,6 +11,7 @@ use pietto_emit::_project::project_sql_emission_cli::{POLICIES, emit_project, se
 use pietto_emit::_project::project_sqlite_emission::{
     SQLiteArtifact, SQLiteEmission, verify_artifact,
 };
+use pietto_emit::_project::project_sqlite_sql::SQLiteExpression as E;
 use pietto_emit::_project::project_sqlite_sql::*;
 use pietto_emit::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome;
 use pyvalue::json::{Key, Value};
@@ -602,6 +603,59 @@ fn distinct_and_membership_are_bound_to_the_verified_plan() {
             (a.sql, a.tokens) = render(&a.ast);
         });
         assert!(!verify_artifact(&changed));
+    }
+}
+
+/// A checked `Float` value has its own name in the tree. The verifier refuses the plain name, which
+/// writes no check, and another operator, and the rules keep the operands and the frame.
+#[test]
+fn test_the_verifier_keeps_the_checks_of_a_float_value() {
+    let query = "query result:\n    from orders\n    select:\n        p = price * 2.0\n        s = sum(price) window(order by id)\n";
+    let outcome = emitted_with("test_the_verifier_refuses_a_changed_artifact", Some(query));
+    let artifact = outcome.artifact.as_ref().expect("artifact");
+    assert!(verify_artifact(artifact));
+    let results = &artifact.ast.results;
+    let (E::SQLiteScalar(product), E::SQLiteWindow(total)) = (&results[0].value, &results[1].value)
+    else {
+        panic!("a product and a window")
+    };
+    let scalar = |change: &dyn Fn(&mut SQLiteScalar)| {
+        let mut value = (**product).clone();
+        change(&mut value);
+        (0, E::SQLiteScalar(Arc::new(value)))
+    };
+    let window = |change: &dyn Fn(&mut SQLiteWindow)| {
+        let mut value = (**total).clone();
+        change(&mut value);
+        (1, E::SQLiteWindow(Arc::new(value)))
+    };
+    let labels = labels(&artifact.ast);
+    for (holds, (at, value)) in [
+        (true, scalar(&|n| n.function = "/".into())),
+        (true, scalar(&|n| n.arguments.swap(0, 1))),
+        (false, scalar(&|n| n.arguments.truncate(1))),
+        (false, scalar(&|n| n.function = "%".into())),
+        (true, window(&|n| n.function = "sum".into())),
+        (true, window(&|n| n.function = "float_avg".into())),
+        (
+            false,
+            window(&|n| {
+                let frame = n.frame.as_mut().expect("a frame");
+                Arc::make_mut(frame).start = ("offset_preceding".into(), Some(1));
+            }),
+        ),
+    ] {
+        let mut ast = (*artifact.ast).clone();
+        Arc::make_mut(&mut ast.results[at]).value = value.clone();
+        let found = ast_rules_hold(&ast, &labels, &BTreeSet::new(), &BTreeSet::new());
+        assert_eq!(found, holds, "{value:?}");
+        if holds {
+            let changed = artifact_with(artifact, |a| {
+                a.ast = Arc::new(ast);
+                (a.sql, a.tokens) = render(&a.ast);
+            });
+            assert!(!verify_artifact(&changed), "{value:?}");
+        }
     }
 }
 

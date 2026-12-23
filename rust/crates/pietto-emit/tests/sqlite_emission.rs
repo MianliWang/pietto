@@ -35,11 +35,11 @@ pub(super) fn current_suggestions(text: &str) -> String {
         )
         .replace(
             "use row_number, rank or dense_rank, count(), or count, min or max of an Int or Float field, or sum of an Int field, over fields of the source, with an inline window, no RANGE offset and no exclude",
-            "use a window over ungrouped rows without RANGE offsets or exclusions, with sum and avg of an Int field, min and max of an Int or Float field and other value functions of an Int, Text, Bool or Float field. Use literals for offsets, positions, bucket counts and defaults",
+            "use a window over ungrouped rows without RANGE offsets or exclusions, with sum, min and max of an Int or Float field, avg of one without a frame or over the frame from unbounded preceding to current row or unbounded following, and other value functions of an Int, Text, Bool or Float field. Use literals for offsets, positions, bucket counts and defaults",
         )
         .replace(
             "use fields, literals, parameters, comparisons of two values of one type, and, or, not, is None, and Int +, -, *, unary - and abs of fields and Int literals; Float arithmetic, /, %, arithmetic on parameters or aggregates, in, ranges, conditionals, casts and other function calls are not available on SQLite",
-            "use same-type comparisons, logical and NULL tests, supported scalar calls or range-proved Int arithmetic; Float arithmetic is refused. Compare a Date or Timestamp with a Text literal that spells one value (YYYY-MM-DD, YYYY-MM-DD HH:MM:SS[.ffffff]), and UUID or Bytes values with == or !=. Test any(...) in the selected relation's where or select, not in a let or a where before a JOIN",
+            "use same-type comparisons, logical and NULL tests, supported scalar calls, range-proved Int arithmetic or +, -, * and / of two Float values. Float(n) converts an Int in select and where. In an aggregate argument use +, - and * of Float fields and Float literals. Compare a Date or Timestamp with a Text literal that spells one value (YYYY-MM-DD, YYYY-MM-DD HH:MM:SS[.ffffff]), and UUID or Bytes values with == or !=. Test any(...) in the selected relation's where or select, not in a let or a where before a JOIN",
         )
         .replace(
             "declare Int, Text, Bool or Float parameters, with or without None",
@@ -59,7 +59,7 @@ pub(super) fn current_suggestions(text: &str) -> String {
         )
         .replace(
             "use count, count_distinct of an Int, Text or Bool field, min or max of an Int or Float field, or avg or sum of an Int field or of Int arithmetic, each over the fields of the source",
-            "use count, count_distinct of an Int, Text, Bool or Float field, min or max of a number, Date or Timestamp, avg or sum of an Int, or a group test or filtered count or sum",
+            "use count, count_distinct of an Int, Text, Bool or Float field, min or max of a number, Date or Timestamp, avg or sum of an Int or Float, or a group test, filtered count or filtered Int sum",
         )
 }
 

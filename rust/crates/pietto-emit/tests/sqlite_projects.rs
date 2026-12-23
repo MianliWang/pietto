@@ -407,6 +407,23 @@ fn admitted_projection(source: &str) -> Option<Projection> {
                 &[("id", "Int"), ("r", "Int")],
             ))
         }
+        "result(p: Int):\n    from orders\n    select:\n        id\n        v = price * 2.0\n" => {
+            Some((
+                "SELECT `s0`.`id` AS `id`, CASE WHEN (`s0`.`price` * 2.0) BETWEEN -1.7976931348623157e308 AND 1.7976931348623157e308 AND ((`s0`.`price` * 2.0) <> 0 OR `s0`.`price` = 0 OR 2.0 = 0) THEN `s0`.`price` * 2.0 ELSE json_extract('{}', CASE WHEN (`s0`.`price` * 2.0) = 0 THEN 'Pietto Float underflow' WHEN (`s0`.`price` * 2.0) IS NOT NULL THEN 'Pietto Float overflow' END) END AS `v` FROM `main`.`orders` AS `s0`",
+                &[("id", "Int"), ("v", "Float")],
+            ))
+        }
+        "result:\n    from orders\n    group by:\n        note\n    select:\n        note\n        a = avg(price)\n        d = count_distinct(price)\n        s = sum(price)\n" => {
+            Some((
+                "SELECT `s0`.`note` AS `note`, CASE WHEN AVG(`s0`.`price`) BETWEEN -1.7976931348623157e308 AND 1.7976931348623157e308 THEN AVG(`s0`.`price`) ELSE json_extract('{}', CASE WHEN COUNT(`s0`.`price`) > 0 THEN 'Pietto Float overflow' END) END AS `a`, COUNT(DISTINCT `s0`.`price`) AS `d`, CASE WHEN SUM(`s0`.`price`) BETWEEN -1.7976931348623157e308 AND 1.7976931348623157e308 THEN SUM(`s0`.`price`) ELSE json_extract('{}', CASE WHEN COUNT(`s0`.`price`) > 0 THEN 'Pietto Float overflow' END) END AS `s` FROM `main`.`orders` AS `s0` GROUP BY `s0`.`note` COLLATE BINARY",
+                &[
+                    ("note", "Text"),
+                    ("a", "Float"),
+                    ("d", "Int"),
+                    ("s", "Float"),
+                ],
+            ))
+        }
         _ => None,
     }
 }

@@ -1969,6 +1969,7 @@ fn execution_matches_the_oracle() {
                     "coalesce",
                     "glob",
                     "instr",
+                    "json_extract",
                     "length",
                     "lower",
                     "upper",
@@ -3174,5 +3175,25 @@ mod r2 {
                 ]),
             })
         }
+    }
+}
+
+/// SQLite quotes the path that a checked `Float` value fails with. Every other bad path keeps the
+/// number of its error.
+#[test]
+fn a_sqlite_float_check_has_the_word_of_its_cause() {
+    for (path, word) in [
+        ("Pietto Float overflow", "float_overflow"),
+        ("Pietto Float underflow", "float_underflow"),
+        ("Pietto Float division by zero", "float_division_by_zero"),
+        ("Pietto Float", "SQLITE_ERRORCODE_1"),
+    ] {
+        let text = format!("bad JSON path: '{path}'");
+        let mut error = errors::Raised::new(("sqlite3", "OperationalError"), &text);
+        error.sqlite_errorcode = Some(1);
+        assert_eq!(errors::native_word(&error).as_deref(), Some(word));
+        error.sqlite_errorcode = Some(2);
+        let other = errors::native_word(&error);
+        assert_eq!(other.as_deref(), Some("SQLITE_ERRORCODE_2"));
     }
 }

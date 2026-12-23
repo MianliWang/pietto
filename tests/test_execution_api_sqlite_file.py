@@ -1143,6 +1143,110 @@ def test_a_sum_overflow_is_named_by_its_code_and_message(
 
 
 @NATIVE
+@pytest.mark.parametrize(
+    ("value", "price", "word"),
+    [
+        ("sum(price)", sys.float_info.max, "float_overflow"),
+        ("avg(price)", sys.float_info.max, "float_overflow"),
+        ("sum(price) window(order by id)", sys.float_info.max, "float_overflow"),
+        ("price * 2.0 - price", sys.float_info.max, "float_overflow"),
+        ("price * price", 1e-300, "float_underflow"),
+        ("1.0 / price", 0.0, "float_division_by_zero"),
+        # The other operand is NULL, beside which SQLite skips a subquery.
+        (
+            "nullif(price, price) + (1.0 / price"
+            " if any(o.id == orders.id for o in orders) else 1.0)",
+            0.0,
+            "float_division_by_zero",
+        ),
+    ],
+)
+def test_a_float_failure_is_named_by_its_cause(
+    tmp_path: Path, value: str, price: float, word: str
+) -> None:
+    """SQLite returns infinity, zero or NULL here, and PostgreSQL fails."""
+    _pyarrow()
+    body = f"query result:\n    from orders\n    select v = {value}\n"
+    query = _compiled(tmp_path / "p", body)
+    path = _database(
+        tmp_path / "orders.db", _row(price=price) + ((9, 1, None, 1, price),)
+    )
+    failed = _failed(_handle(query, path, parameters=None))
+    failure = failed.failure
+    assert (failure.code, failure.detail, failure.phase, failure.cause) == (
+        "PIE-R3003",
+        word,
+        "query",
+        "OperationalError",
+    )
+    assert "Pietto Float" not in str(failed)
+    assert failed.outcome is not None
+    assert failed.outcome.transaction == "ROLLBACK_ACK"
+
+
+@NATIVE
+def test_checked_float_results_reach_the_reader(tmp_path: Path) -> None:
+    """The checks run no path that a finite, NULL or unread value would fail."""
+    path = _database(tmp_path / "orders.db", ROWS + ((4, 1, None, 0, 0.0),))
+    query = _compiled(
+        tmp_path / "rows",
+        """query result(p: Float):
+    from orders
+    where price + p > -9.0
+    select:
+        id
+        m = (price - 0.5) * p
+        d = 1.0 / price if price != 0.0 else 1.0 / p
+        s = sum(price) window(order by id)
+        a = avg(price) window()
+        b = price != 0.0 and 1.0 / price > 0.5
+        c = price == 0.0 or 1.0 / price > 0.5
+        r = 0.1 <= price <= 3.0 / price
+    order by id
+""",
+    )
+    _judged(
+        _handle(query, path, parameters={"p": 0.1}),
+        [
+            (
+                *(i, (x - 0.5) * 0.1, 1.0 / x if x else 1.0 / 0.1, s, 0.75),
+                *(i == 1, c, i == 1),
+            )
+            for i, x, s, c in (
+                (1, 1.5, 1.5, True),
+                (2, 2.5, 4.0, False),
+                (3, -1.0, 3.0, False),
+                (4, 0.0, 3.0, True),
+            )
+        ],
+        (
+            ("id", "int64", False),
+            *((name, "double", True) for name in "mdsa"),
+            *((name, "bool", True) for name in "bcr"),
+        ),
+    )
+    query = _compiled(
+        tmp_path / "groups",
+        """query result:
+    from orders
+    where id < 3 or note is not None
+    group by ok
+    select:
+        ok
+        s = sum(price)
+        a = avg(price * 2.0)
+    having s > 0.1
+    order by s desc
+""",
+    )
+    _judged(
+        _handle(query, path, parameters=None),
+        [(False, 2.5, 5.0), (True, 0.5, 0.5)],
+        (("ok", "bool", False), ("s", "double", True), ("a", "double", True)),
+    )
+
+
+@NATIVE
 def test_distinct_and_lists_on_a_nocase_column(tmp_path: Path) -> None:
     path = _database(
         tmp_path / "labels.db",

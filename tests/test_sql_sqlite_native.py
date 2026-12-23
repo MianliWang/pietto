@@ -67,6 +67,7 @@ POSTGRES_REPLAY_R2 = REPO_ROOT / "tests/fixtures/sqlite/postgres_replay_r2.json"
 POSTGRES_REPLAY_R3 = REPO_ROOT / "tests/fixtures/sqlite/postgres_replay_r3.json"
 INT_MIN = -9_223_372_036_854_775_808
 INT_MAX = 9_223_372_036_854_775_807
+_MAX = 1.7976931348623157e308  # the largest finite Float
 _RecordProperty = Callable[[str, object], None]
 
 # The SQLite emitters' vocabulary, which the coverage laws require a native
@@ -95,6 +96,8 @@ _ARGUMENTS = {
     "avg": ("Int",),
     "sum": ("Int",),
 }
+# `_FLOAT_CELLS` run the checked `avg` and `sum` of a `Float`, whose SQL the census
+# does not read.
 _WINDOW_ARGUMENTS = {
     "count": _KINDS,
     "avg": ("Int",),
@@ -295,6 +298,11 @@ _FIXTURES: dict[str, tuple[str, str, tuple[tuple[object, ...], ...]]] = {
         ((1, 0, "a\0b", 1, 1.0), (2, 1, "中\0", 1, 2.0)),
     ),
     "bool-pairs": ("t", _PAIR_SCHEMA, _PAIRS),
+    "float-maxima": (
+        "t",
+        _SCHEMA,
+        tuple((i, None, None, None, x) for i, x in enumerate((_MAX, _MAX, -_MAX), 1)),
+    ),
     "nocase": ("t", _SCHEMA.replace("`s` TEXT", "`s` TEXT COLLATE NOCASE"), _ROWS),
     "aliased": (_ALIASED_TABLE, _ALIASED_SCHEMA, _ROWS),
     "aliased-nocase": (
@@ -2466,6 +2474,162 @@ _NUMERIC_AGGREGATES = (
         arguments=(),
     ),
 )
+# The checked `Float` forms of a project: each operation, a check that a branch does not reach,
+# `sum` and `avg` over groups, and both over windows. The results are Python's.
+_FLOAT_CELLS = (
+    _Cell(
+        "project-float-arithmetic",
+        _q(
+            "where x * 2.0 > -2.0",
+            _b(
+                "select",
+                "id",
+                "a = x + 1.5",
+                "s = 0.25 - x",
+                "m = x * p",
+                "d = x / 4.0",
+                "nested = (x + 1.0) * 2.0 - x / 8.0",
+            ),
+            "order by id",
+            parameters="(p: Float)",
+        ),
+        ("id", "a", "s", "m", "d", "nested"),
+        tuple(
+            (i, x + 1.5, 0.25 - x, x * 0.1, x / 4.0, (x + 1.0) * 2.0 - x / 8.0)
+            for i, _, _, _, x in _READBACK
+            if isinstance(x, float)
+        ),
+        True,
+        arguments=(0.1,),
+    ),
+    _Cell(
+        "project-float-checks-that-no-row-reaches",
+        _q(
+            _b(
+                "select",
+                "id",
+                "inverse = 1.0 / x if x != 0.0 else 0.0",
+                "never = 1.0 / 0.0 if id < 0 else x * 0.0",
+                "nothing = x / 0.0 if x is None else None",
+            ),
+            "order by id",
+        ),
+        ("id", "inverse", "never", "nothing"),
+        tuple(
+            (
+                i,
+                1.0 / x if isinstance(x, float) and x else 0.0,
+                x * 0.0 if isinstance(x, float) else None,
+                None,
+            )
+            for i, _, _, _, x in _READBACK
+        ),
+        True,
+        arguments=(),
+    ),
+    # A value of `and`, `or` or a range, and a test whose left operand holds a subquery: SQLite
+    # would run the right operand or upper bound for the rows where `x` is zero.
+    _Cell(
+        "project-float-guards",
+        _q(
+            _b(
+                "select",
+                "id",
+                "both = x != 0.0 and 1.0 / x > 0.5",
+                "either = x == 0.0 or 1.0 / x > 0.5",
+                "denied = not (x == 0.0 or 1.0 / x > 0.5)",
+                "known = (id > 0 and x != 0.0 and 0.5 <= 1.0 / x <= 9.0) is not None",
+                "left = 1.0 / x > 0.5 and b if x != 0.0 else b",
+                "read = 1 if any(o.id == t.id and o.x != 0.0 for o in t)"
+                " and 1.0 / x > 0.5 else 0",
+                "unread = 1 if not any(o.id == t.id and o.x != 0.0 for o in t)"
+                " or 1.0 / x > 0.5 else 0",
+                "range = 0.1 <= abs(x) <= 1.0 / x",
+                "beyond = not (0.1 <= abs(x) <= 1.0 / x)",
+                "inside = 1 if (0.1 if any(o.id == t.id for o in t) else 0.2)"
+                " <= abs(x) <= 1.0 / x else 0",
+            ),
+            "order by id",
+        ),
+        (
+            *("id", "both", "either", "denied", "known", "left", "read", "unread"),
+            *("range", "beyond", "inside"),
+        ),
+        (
+            (1, 0, 0, 1, 1, 0, 0, 0, 0, 1, 0),
+            (2, 0, 0, 1, 1, 0, 0, 0, 0, 1, 0),
+            (3, 0, 1, 0, 1, None, 0, 1, 0, 1, 0),
+            (4, 0, 1, 0, 1, 1, 0, 1, 0, 1, 0),
+            (5, None, None, None, 0, 0, 0, 1, None, None, 0),
+            (6, 0, 0, 1, 1, 0, 0, 0, 0, 1, 0),
+            (7, 0, 0, 1, 1, 0, 0, 0, 0, 1, 0),
+            (8, None, None, None, 0, None, 0, 1, None, None, 0),
+            (9, 1, 1, 0, 1, 0, 1, 1, 1, 0, 1),
+        ),
+        True,
+        arguments=(),
+    ),
+    _Cell(
+        "project-float-guards-in-where",
+        _q(
+            "where (x != 0.0 and 1.0 / x > 0.5) is not None"
+            " and (x == 0.0 or 1.0 / x > 0.5)"
+            " and (0.1 <= abs(x) <= 1.0 / x) is not None",
+            _b("select", "id"),
+        ),
+        ("id",),
+        ((3,), (4,), (9,)),
+        False,
+        arguments=(),
+    ),
+    _Cell(
+        "project-float-sum-and-average",
+        _q(
+            "group by b",
+            _b("select", "b", "s = sum(x)", "a = avg(x)", "t = sum(x * 2.0)"),
+            "having s < 1.0 or a > 1.0",
+            "order by s desc",
+        ),
+        ("b", "s", "a", "t"),
+        ((0, 1e300, 5e299, 2e300), (1, 4.5, 1.125, 9.0), (None, 0.0, 0.0, 0.0)),
+        True,
+        arguments=(),
+    ),
+    _Cell(
+        "project-float-sum-and-average-of-no-value",
+        _q("where x is None", "select s = sum(x), a = avg(x), n = count()"),
+        ("s", "a", "n"),
+        ((None, None, 2),),
+        False,
+        arguments=(),
+    ),
+    _Cell(
+        "project-float-windows",
+        _q(
+            _b(
+                "select",
+                "id",
+                f"s = sum(x) {_W}(partition by b order by id)",
+                f"a = avg(x) {_W}(partition by b)",
+            ),
+            "order by id",
+        ),
+        ("id", "s", "a"),
+        (
+            (1, -0.5, 1.125),
+            (2, 1e300, 5e299),
+            (3, 0.0, 0.0),
+            (4, -0.5, 1.125),
+            (5, 1e300, 5e299),
+            (6, 2.0, 1.125),
+            (7, 4.5, 1.125),
+            (8, 0.0, 0.0),
+            (9, 1e300, 5e299),
+        ),
+        True,
+        arguments=(),
+    ),
+)
 
 # Single files assume a BINARY text column and have no header parameters.
 _FILE_PREDICATES = tuple(
@@ -3001,6 +3165,7 @@ def test_each_cell_matches_its_prewritten_oracle(cell: _Cell, native: _Native) -
         *_PROJECT_EXPRESSIONS,
         _NUMERIC_SCALARS,
         *_NUMERIC_AGGREGATES,
+        *_FLOAT_CELLS,
         *_PROJECT_JOINS,
         _VALUE_WINDOWS,
     ),
@@ -3637,6 +3802,53 @@ def test_a_one_sided_sum_or_abs_fails_exactly_outside_signed_64_bits(
         )
     native.observe("sum_order", [program, fixture, sql, list(observed)])
     assert observed == expected
+
+
+_ZERO_DIVISOR = "1.0 / 0.0 if any(o.id == t.id for o in t) else 1.0"
+
+
+@pytest.mark.parametrize(
+    ("value", "fixture", "cause"),
+    [
+        ("sum(x)", "float-maxima", "overflow"),
+        ("avg(x)", "float-maxima", "overflow"),
+        (f"sum(x) {_W}(order by id)", "float-maxima", "overflow"),
+        ("x + x", "float-maxima", "overflow"),
+        ("0.0 - x - x", "float-maxima", "overflow"),
+        ("x * x", "rows", "overflow"),
+        ("x / 0.1", "float-maxima", "overflow"),
+        ("1.0 / x / x", "float-maxima", "underflow"),
+        ("(1.0 / x) * (1.0 / x)", "float-maxima", "underflow"),
+        ("1.0 / x", "rows", "division by zero"),
+        ("x / 0.0 if id > 8 else x", "rows", "division by zero"),
+        # Beside a NULL, SQLite 3.53.1 skips an operand that holds a subquery.
+        (f"x + ({_ZERO_DIVISOR}) if x is None else x", "rows", "division by zero"),
+        (f"({_ZERO_DIVISOR}) * x if x is None else x", "rows", "division by zero"),
+        (
+            f"({_ZERO_DIVISOR}) <= x <= x * 2.0 if x is None else b",
+            "rows",
+            "division by zero",
+        ),
+        # The guard of an `and` runs its own checks once, before the right operand.
+        ("1.0 / x > 0.5 and 1.0 / x > 0.0", "rows", "division by zero"),
+        ("x != 0.0 and x * x > 1.0", "rows", "overflow"),
+        ("-1.0 <= x <= 1.0 / x", "rows", "division by zero"),
+    ],
+)
+def test_a_float_result_that_postgresql_refuses_fails_with_its_cause(
+    value: str, fixture: str, cause: str, native: _Native, project_emit: _Emit
+) -> None:
+    """SQLite answers infinity, zero or NULL for these. The check of the emitted SQL fails
+    instead, and the `sqlite_file` route reads the cause in the message."""
+
+    cell = _Cell(value, _q(f"select v = {value}"), ("v",), (), False, arguments=())
+    sql = project_emit(cell)["sql"]
+    if not native.qualified:
+        return
+    with pytest.raises(sqlite3.OperationalError) as failed:
+        _run(fixture, sql)
+    native.observe("float_failure", [value, fixture, sql, str(failed.value)])
+    assert str(failed.value) == f"bad JSON path: 'Pietto Float {cause}'"
 
 
 def test_a_sliding_window_sum_can_fail_where_every_frame_fits(
@@ -4910,6 +5122,7 @@ def test_every_emitted_form_has_a_native_cell(
         *_PROJECT_EXPRESSIONS,
         _NUMERIC_SCALARS,
         *_NUMERIC_AGGREGATES,
+        *_FLOAT_CELLS,
         *_PROJECT_JOINS,
         _VALUE_WINDOWS,
     )

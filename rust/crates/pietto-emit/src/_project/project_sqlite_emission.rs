@@ -83,13 +83,13 @@ use crate::_project::project_sqlite_contract::{
 };
 use crate::_project::project_sqlite_range::{self as ranges, Bounds};
 use crate::_project::project_sqlite_sql::{
-    ARITHMETIC, Bound, FUNCTIONS, LOGICAL, MAX_INT, OPERATORS, SQLiteAbs, SQLiteAggregate,
+    ARITHMETIC, Bound, FUNCTIONS, GUARDED, LOGICAL, MAX_INT, OPERATORS, SQLiteAbs, SQLiteAggregate,
     SQLiteArithmetic, SQLiteBetween, SQLiteColumn, SQLiteComparison, SQLiteExists,
     SQLiteExpression, SQLiteFrame, SQLiteIsNull, SQLiteJoin, SQLiteKey, SQLiteLimit, SQLiteLiteral,
     SQLiteLogical, SQLiteMembership, SQLiteNegative, SQLiteNested, SQLiteNot, SQLiteParameter,
     SQLiteQualify, SQLiteResult, SQLiteScalar, SQLiteSelect, SQLiteWindow, Subject, Token, UNITS,
-    WHOLE, WINDOWS, ast_rules_hold, glob_pattern, literal_text, padding, render, scalar_arity,
-    size, unframed, window_signature,
+    WHOLE, WINDOWS, ast_rules_hold, glob_pattern, levels, literal_text, padding, render,
+    scalar_arity, size, unframed, window_signature,
 };
 use crate::py::SQLiteContractOrList;
 
@@ -224,7 +224,7 @@ pub const _ARGUMENTS: &[(&str, &[&str])] = &[
     ("group_all", &["Bool"]),
     ("min", &["Int", "Float", "Date", "Timestamp"]),
     ("max", &["Int", "Float", "Date", "Timestamp"]),
-    ("avg", &["Int"]),
+    ("avg", &["Int", "Float"]),
 ];
 
 /// py: `_project/project_sqlite_emission.py:170`
@@ -235,10 +235,10 @@ pub const _WINDOW_ARGUMENTS: &[(&str, &[&str])] = &[
     ("last_value", TYPES),
     ("nth_value", TYPES),
     ("count", TYPES),
-    ("avg", &["Int"]),
+    ("avg", &["Int", "Float"]),
     ("min", &["Int", "Float"]),
     ("max", &["Int", "Float"]),
-    ("sum", &["Int"]),
+    ("sum", &["Int", "Float"]),
 ];
 
 /// py: `_project/project_sqlite_emission.py:176`
@@ -280,7 +280,7 @@ pub const _SUGGESTIONS: &[(&str, &str)] = &[
     ),
     (
         "window_not_admitted",
-        "use a window over ungrouped rows without RANGE offsets or exclusions, with sum and avg of an Int field, min and max of an Int or Float field and other value functions of an Int, Text, Bool or Float field. Use literals for offsets, positions, bucket counts and defaults",
+        "use a window over ungrouped rows without RANGE offsets or exclusions, with sum, min and max of an Int or Float field, avg of one without a frame or over the frame from unbounded preceding to current row or unbounded following, and other value functions of an Int, Text, Bool or Float field. Use literals for offsets, positions, bucket counts and defaults",
     ),
     (
         "window_sum_frame_not_admitted",
@@ -304,7 +304,7 @@ pub const _SUGGESTIONS: &[(&str, &str)] = &[
     ),
     (
         "expression_not_admitted",
-        "use same-type comparisons, logical and NULL tests, supported scalar calls or range-proved Int arithmetic; Float arithmetic is refused. Compare a Date or Timestamp with a Text literal that spells one value (YYYY-MM-DD, YYYY-MM-DD HH:MM:SS[.ffffff]), and UUID or Bytes values with == or !=. Test any(...) in the selected relation's where or select, not in a let or a where before a JOIN",
+        "use same-type comparisons, logical and NULL tests, supported scalar calls, range-proved Int arithmetic or +, -, * and / of two Float values. Float(n) converts an Int in select and where. In an aggregate argument use +, - and * of Float fields and Float literals. Compare a Date or Timestamp with a Text literal that spells one value (YYYY-MM-DD, YYYY-MM-DD HH:MM:SS[.ffffff]), and UUID or Bytes values with == or !=. Test any(...) in the selected relation's where or select, not in a let or a where before a JOIN",
     ),
     (
         "int_arithmetic_range_proof_missing",
@@ -312,7 +312,7 @@ pub const _SUGGESTIONS: &[(&str, &str)] = &[
     ),
     (
         "aggregate_not_admitted",
-        "use count, count_distinct of an Int, Text, Bool or Float field, min or max of a number, Date or Timestamp, avg or sum of an Int, or a group test or filtered count or sum",
+        "use count, count_distinct of an Int, Text, Bool or Float field, min or max of a number, Date or Timestamp, avg or sum of an Int or Float, or a group test, filtered count or filtered Int sum",
     ),
     (
         "select_expression_not_admitted",
@@ -499,6 +499,18 @@ pub fn _tag(expression: &ProjectSQLExpression) -> Option<String> {
 // Chronological order is byte order only under the canonical civil formats.
 fn binary_collation(tag: Option<&str>) -> bool {
     matches!(tag, Some("Text" | "Date" | "Timestamp"))
+}
+
+/// The least bytes of one record of `ranges`, which names the token's place, its subject and
+/// the place of its source.
+const RANGE_BYTES: i64 = 200;
+
+/// The AST's name of a function: a `sum` or `avg` of `Float` has its own checked form.
+fn accumulator(function: String, argument: Option<&str>) -> String {
+    match (function.as_str(), argument) {
+        ("sum" | "avg", Some("Float")) => format!("float_{function}"),
+        _ => function,
+    }
 }
 
 fn member<'v>(value: &'v Value, key: &str) -> &'v Value {
@@ -1280,6 +1292,19 @@ impl<'a> _View<'a> {
         }
     }
 
+    /// The levels of an `and`, an `or` or a range before `right`, its right operand or upper
+    /// bound, which may hold a checked operation.
+    fn guarded(&self, right: &ProjectSQLExpression) -> usize {
+        let mut pending = vec![right];
+        while let Some(node) = pending.pop() {
+            if levels(self.scalar(node).map(|(function, _)| function)) > 1 {
+                return GUARDED;
+            }
+            pending.extend(self.children(node));
+        }
+        1
+    }
+
     /// The integer operation that needs a range proof.
     pub fn arithmetic(&self, node: &ProjectSQLExpression) -> Option<String> {
         if _tag(node).as_deref() != Some("Int") {
@@ -1345,6 +1370,10 @@ impl<'a> _View<'a> {
                 _ => return None,
             },
             E::ProjectSQLConditional(_) => "conditional",
+            E::ProjectSQLBinary(e) if output == "Float" => {
+                let operator = &self.ast.get(e.expression).operator;
+                ARITHMETIC.iter().find(|op| *op == operator)?
+            }
             E::ProjectSQLCast(_) if output == "Float" => "cast_float",
             E::ProjectSQLCast(_) if output == "Text" => "cast_text",
             E::ProjectSQLUnary(e) => match self.ast.get(e.expression).operator.as_str() {
@@ -1380,6 +1409,7 @@ impl<'a> _View<'a> {
         let all = |name: &str| args.iter().all(|arg| has_type(arg, name));
         let holds = match function {
             "positive" | "negative_float" | "abs_float" => _tag(args[0]).as_deref() == Some(output),
+            "+" | "-" | "*" | "/" => (args.iter()).all(|arg| _tag(arg).as_deref() == Some("Float")),
             "cast_text" | "cast_float" | "sign" => _tag(args[0]).as_deref() == Some("Int"),
             "conditional" => {
                 has_type(args[0], "Bool") && args[1..].iter().all(|arg| has_type(arg, output))
@@ -1499,7 +1529,9 @@ impl<'a> _View<'a> {
             E::ProjectSQLBetween(_) | E::ProjectSQLMembership(_) => self
                 .tested(&self.children(node))
                 .is_some_and(|tag| KEYS.contains(&tag.as_str())),
-            E::ProjectSQLBinary(e) => has(LOGICAL, &self.ast.get(e.expression).operator),
+            E::ProjectSQLBinary(e) => {
+                has(LOGICAL, &self.ast.get(e.expression).operator) || self.scalar(node).is_some()
+            }
             E::ProjectSQLScalarCall(_) | E::ProjectSQLConditional(_) | E::ProjectSQLCast(_) => {
                 self.scalar(node).is_some()
             }
@@ -2037,12 +2069,14 @@ impl<'a> _View<'a> {
             .filter(|f| filter_role(&f.site) == "where")
             .collect();
         nodes += predicates.len().saturating_sub(1);
-        // A left fold of n predicates places the first two at depth n.
-        for (i, predicate) in predicates.iter().enumerate() {
-            pending.push((
-                Counted::Expression(self.expression(&predicate.predicate).clone()),
-                predicates.len() - i.saturating_sub(1),
-            ));
+        // The predicates fold to the left, so each `AND` holds the ones before it.
+        let mut level = 1;
+        for (i, predicate) in predicates.iter().enumerate().rev() {
+            let predicate = self.expression(&predicate.predicate);
+            if i > 0 {
+                level += self.guarded(predicate);
+            }
+            pending.push((Counted::Expression(predicate.clone()), level));
         }
         while let Some((mut node, level)) = pending.pop() {
             nodes += 1;
@@ -2085,7 +2119,20 @@ impl<'a> _View<'a> {
                 Counted::Key(IntKey::Binary(..)) => vec![Counted::Leaf, Counted::Leaf],
                 Counted::Leaf => Vec::new(),
             };
-            pending.extend(children.into_iter().map(|child| (child, level + 1)));
+            let below = level
+                + match &node {
+                    Counted::Expression(E::ProjectSQLBinary(e))
+                        if has(LOGICAL, &self.ast.get(e.expression).operator) =>
+                    {
+                        self.guarded(self.expression(&e.right))
+                    }
+                    Counted::Expression(E::ProjectSQLBetween(e)) => {
+                        self.guarded(self.expression(&e.upper))
+                    }
+                    Counted::Expression(e) => levels(self.scalar(e).map(|(name, _)| name)) as usize,
+                    _ => 1,
+                };
+            pending.extend(children.into_iter().map(|child| (child, below)));
         }
         Ok((nodes as i64, depth as i64))
     }
@@ -2986,7 +3033,9 @@ impl Checker<'_> {
                     ("filtered_sum", [value, test]) => {
                         view.operand(value) && _tag(test).as_deref() == Some("Bool")
                     }
-                    ("sum", [value]) => view.operand(value),
+                    ("sum", [value]) => {
+                        view.operand(value) || _tag(value).as_deref() == Some("Float")
+                    }
                     ("median", [value]) | ("quantile", [value, _]) => {
                         _tag(value).as_deref() == Some("Int")
                             && view.direct(value).is_some()
@@ -3801,9 +3850,10 @@ impl Builder<'_, '_> {
         let collate = matches!(function.as_str(), "count_distinct" | "min" | "max")
             && self.text(argument.as_ref())?;
         let subject = self.number(subject);
+        let first = found.arguments.first().map(|a| self.view.expression(a));
         Ok(SQLiteExpression::SQLiteAggregate(Arc::new(
             SQLiteAggregate {
-                function,
+                function: accumulator(function, first.and_then(_tag).as_deref()),
                 argument,
                 second_argument,
                 remaining_arguments,
@@ -4091,8 +4141,10 @@ impl Builder<'_, '_> {
                 subject: self.number(&found.policy),
             })
         });
+        let read = admitted.argument.as_ref();
+        let tag = read.and_then(|(_, field)| _type_name(&view.ports[*field]));
         Ok(SQLiteExpression::SQLiteWindow(Arc::new(SQLiteWindow {
-            function: admitted.function,
+            function: accumulator(admitted.function, tag.as_deref()),
             argument,
             count: admitted.count.map(|(n, r)| (n, self.number(&r))),
             default: admitted.default.map(|(literal, r)| {
@@ -4661,7 +4713,8 @@ pub fn _columns(artifact: &SQLiteArtifact) -> Got<Vec<Value>> {
                     function => (
                         storage_of(&tag)?.to_owned(),
                         match function {
-                            "sum" | "avg" | "percent_rank" | "cume_dist" | "lag" | "lead" => {
+                            "sum" | "avg" | "float_sum" | "float_avg" | "percent_rank"
+                            | "cume_dist" | "lag" | "lead" => {
                                 _domain(tag.as_deref().ok_or(Missing)?, None, None)
                             }
                             "count" => int_range(0),
@@ -4897,11 +4950,17 @@ pub fn _document(artifact: &SQLiteArtifact) -> Got<Vec<u8>> {
         ),
     ];
     if !plan.parameters.is_empty() {
+        let mut written = HashMap::new();
+        for token in &placeholders {
+            let read = subject_ref(subjects, token.subject).ok_or(Missing)?;
+            *written.entry(id_of(read)).or_insert(0) += 1;
+        }
         let parameters = (plan.parameters.iter())
             .map(|p| {
+                // In plan order, each read as often as a check repeats it.
                 let reads = (plan.expressions.iter())
                     .filter(|e| matches!(e, E::ProjectSQLParameterRead(read) if Arc::ptr_eq(&read.parameter, p)))
-                    .map(|e| _ref(Some(e.r#ref())))
+                    .flat_map(|e| vec![_ref(Some(e.r#ref())); written.get(&id_of(e.r#ref())).copied().unwrap_or(0)])
                     .collect();
                 object(vec![
                     ("parameter", int(p.ordinal)),
@@ -5034,8 +5093,17 @@ pub fn emit_sqlite_sql(
         _ => return blocked("PIE-B1008", "internal_plan_ast_correspondence"),
     };
     let (sql, tokens) = render(&statement);
+    // The checks of `Float` arithmetic repeat its operands.
+    let placeholders = tokens.iter().filter(|t| t.kind == "parameter").count();
+    if placeholders as i64 > rules.limits.parameters {
+        return blocked("PIE-B1007", "parameter_occurrence_limit_exceeded");
+    }
     if sql.len() as i64 > rules.limits.sql_bytes {
         return blocked("PIE-B1007", "sql_byte_limit_exceeded");
+    }
+    // Such a document is refused by rule 39, but only once it stands in gigabytes of memory.
+    if tokens.len() as i64 * RANGE_BYTES > rules.limits.artifact_bytes {
+        return blocked("PIE-B1007", "artifact_byte_limit_exceeded");
     }
     let mut artifact = SQLiteArtifact {
         checked: checked.clone(),

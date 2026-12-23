@@ -33,7 +33,7 @@ The suggestions of `query_shape_not_admitted`,
 `join_condition_not_admitted`, `window_not_admitted`,
 `expression_not_admitted`, `aggregate_not_admitted` and
 `group_key_not_admitted` now name the forms that cause them, such as
-a `Float` window `sum`, a Text literal that spells no date, an `any(...)` in
+a moving `Float` window `sum`, a Text literal that spells no date, an `any(...)` in
 a `let` or in a `where` before a JOIN, or `count_distinct` of a `Date`.
 `source_count_not_admitted` points at the first `any(...)` in the text
 that reads a source that neither the FROM nor an admitted `any(...)` reads,
@@ -43,8 +43,8 @@ Still refused: an `any(...)` over a table, query or literal relation, an
 `any(...)` in a `let`, in a `where` before a later JOIN or in a table or
 query that the selected relation reads, a read of a query that groups,
 deduplicates, orders, limits or computes a column,
-a JOIN to a computed relation, a `select distinct` that shows a `Date` or
-`Timestamp`, and `Float` `sum`, `avg` and arithmetic.
+a JOIN to a computed relation and a `select distinct` that shows a `Date` or
+`Timestamp`.
 
 The `sqlite_file` route checks each table that an `any(...)` reads as a
 source of the statement. Without a JOIN it checks only the FROM table's

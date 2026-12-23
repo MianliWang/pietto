@@ -1005,13 +1005,24 @@ outside them into a `REAL` without an error. So `x + 1` needs an
 PIE-B1004 `int_arithmetic_range_proof_missing`. When both operands
 are the same field, `x - x` is zero for non-null `x`, and `x * x` cannot
 be negative. The square must still fit. Integer `/` and `%` require a divisor proved nonzero and safe operands.
-Binary arithmetic on parameters or on `Float` stays
+`Int` arithmetic on parameters stays
 refused, and so does arithmetic that reads an aggregate, which passes
 `check`; `check` refuses arithmetic in `having` (PIE-S2327) and arithmetic
 over `group by` keys in the `select` of an aggregated relation that selects
 no aggregate (PIE-S2319); beside an aggregate, such arithmetic is BLOCKED
 with PIE-B1003 `expression_not_admitted` and
 `select_expression_not_admitted`.
+On `Float` a project has `+`, `-`, `*` and `/` of two `Float` values in
+`select` and `where`, parameters included, and `sum` and `avg` of a field or
+of `+`, `-` and `*` of `Float` fields and `Float` literals. As a window, both
+take a field and the whole partition or a frame from `unbounded preceding` to
+`current row`. The SQL checks each result, so a value past the finite range, an
+underflow or a zero divisor fails the statement, as on PostgreSQL ([checked `Float`
+results](spec/sqlite-project-v1.md#checked-float-results)). An operation of an
+`Int` and a `Float` needs `Float(n)`, which an aggregate argument does not
+take. Guard a divisor with `x if test else y`: the parts of a `where` have no
+fixed order. A `Float` `%` and the `median` and `quantile` of a `Float` stay
+refused, and so do `stddev` and `variance`.
 A project can also calculate ranking, value and aggregate windows over
 a source or a supported join, with `Date` and `Timestamp` fields among
 the partition and order keys. The compiler checks ordering and partition
@@ -1170,7 +1181,9 @@ value.
   whether and when PostgreSQL fails such a statement depends on the
   execution plan: a value that the plan may leave uncomputed, such as that of
   a `let` that no output reads or of a WHERE condition beside another, need
-  not fail it. Project SQL on MySQL fails the same statements in
+  not fail it. Project SQL on SQLite [checks each
+  result](spec/sqlite-project-v1.md#checked-float-results) and fails the
+  same statements. Project SQL on MySQL fails the same statements in
   [E4's cell](#mysql-float-arithmetic-cell) and
   [E4B's cells](#mysql-float-wider-cells), with error 1690 (SQLSTATE
   22003). It never returns an infinity or a wrong value. Project SQL folds
@@ -4450,9 +4463,11 @@ that says how a column is stored, so its second test reads `(a * 1e0 / b) = 0`:
 where MySQL computes the quotient as a DECIMAL, as in `amount * 1.0 /
 quantity`, the test still computes in DOUBLE and the quotient keeps the digits
 that MySQL gives it, also where those are all zero. DuckDB project SQL writes
-the same three checks
-([arithmetic](spec/duckdb-arrow-route-v1.md#arithmetic)). Which rows a target
-computes stays its choice, as for a [Float product](#float-values).
+the same three checks ([arithmetic](spec/duckdb-arrow-route-v1.md#arithmetic)),
+and so does SQLite project SQL ([checked `Float`
+results](spec/sqlite-project-v1.md#checked-float-results)).
+Which rows a target computes stays its choice, as for a
+[Float product](#float-values).
 
 A guard repeats its operands, but its tests read their quotients bare, so a
 chain of quotients in one relation, through `let` names, calls, signs and

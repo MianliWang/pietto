@@ -86,13 +86,15 @@ pub const DECLARED: &[(&str, &[&str])] = &[
 /// a window function arrives under its lower-case name too.
 pub static CALLS: std::sync::LazyLock<std::collections::BTreeSet<String>> =
     std::sync::LazyLock::new(|| {
-        use pietto_emit::_project::project_sqlite_sql::{FUNCTIONS, SCALARS, WINDOWS};
+        use pietto_emit::_project::project_sqlite_sql::{
+            FLOAT_FAILURE, FUNCTIONS, SCALARS, WINDOWS,
+        };
         FUNCTIONS
             .iter()
             .chain(WINDOWS)
             .chain(SCALARS)
             .map(|(_, name)| name.to_lowercase())
-            .chain(["typeof".to_owned(), "abs".to_owned()])
+            .chain(["typeof", "abs", FLOAT_FAILURE].map(str::to_owned))
             .collect()
     });
 

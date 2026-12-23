@@ -11,6 +11,8 @@ use std::sync::Arc;
 
 use pietto_ast::ast_nodes::LiteralValue;
 
+use crate::_project::project_sql_emission_contract::MAX_SQL_BYTES;
+
 /// The plan object a node renders, as the emitter numbers them.
 pub type Subject = usize;
 
@@ -43,6 +45,8 @@ pub const FUNCTIONS: &[(&str, &str)] = &[
     ("max", "MAX"),
     ("avg", "AVG"),
     ("sum", "SUM"),
+    ("float_sum", "SUM"),
+    ("float_avg", "AVG"),
     ("median", "PERCENTILE_CONT"),
     ("quantile", "PERCENTILE_CONT"),
     ("first", "MAX"),
@@ -72,6 +76,8 @@ pub(super) fn scalar_arity(function: &str, count: usize) -> bool {
         "len" | "trim" | "lower" | "upper" | "sign" | "cast_text" | "cast_float" | "positive"
         | "negative_float" | "abs_float" | "year" | "month" | "day" | "hour" | "minute"
         | "date_of" => count == 1,
+        // The `Float` operations. An `Int` one is a `SQLiteArithmetic`.
+        "+" | "-" | "*" | "/" => count == 2,
         "nullif" | "same_value" | "contains" | "starts_with" | "ends_with" | "like"
         | "not like" => count == 2,
         "conditional" | "replace" | "replace_null" | "substr" | "lpad" => count == 3,
@@ -102,7 +108,30 @@ pub const WINDOWS: &[(&str, &str)] = &[
     ("max", "MAX"),
     ("sum", "SUM"),
     ("avg", "AVG"),
+    ("float_sum", "SUM"),
+    ("float_avg", "AVG"),
 ];
+
+/// The JSON paths that a checked `Float` result evaluates when it fails. SQLite quotes such
+/// a path in its error, by which the `sqlite_file` route tells the cause.
+pub const FLOAT_OVERFLOW: &str = "Pietto Float overflow";
+pub const FLOAT_UNDERFLOW: &str = "Pietto Float underflow";
+pub const FLOAT_ZERO_DIVISOR: &str = "Pietto Float division by zero";
+/// The function that refuses the path. It is no part of the language.
+pub const FLOAT_FAILURE: &str = "json_extract";
+
+/// How many levels of SQL one AST level writes: a checked `Float` operation nests its
+/// operands in `CASE`, a sum and a NULL test.
+pub(super) fn levels(function: Option<&str>) -> i64 {
+    match function {
+        Some("+" | "-" | "*" | "/") => 3,
+        _ => 1,
+    }
+}
+
+/// The same for an `and` or `or` whose right operand holds a check, and for a range whose upper
+/// bound does: a `CASE` and its test. The top of a `WHERE` writes neither and counts them.
+pub(super) const GUARDED: usize = 2;
 
 /// py: `_project/project_sqlite_sql.py:43`
 pub const RANKING: &[&str] = &[
@@ -568,7 +597,14 @@ pub fn size(ast: &SQLiteSelect) -> (i64, i64) {
     while let Some((node, level)) = pending.pop() {
         nodes += 1;
         depth = depth.max(level);
-        pending.extend(_children(&node).into_iter().map(|child| (child, level + 1)));
+        let below = level
+            + match &node {
+                E::SQLiteScalar(n) => levels(Some(&n.function)),
+                E::SQLiteLogical(n) if checked(&n.right) => GUARDED as i64,
+                E::SQLiteBetween(n) if checked(&n.upper) => GUARDED as i64,
+                _ => 1,
+            };
+        pending.extend(_children(&node).into_iter().map(|child| (child, below)));
     }
     (nodes, depth)
 }
@@ -687,11 +723,27 @@ struct Renderer<'a> {
     nested: &'a [Arc<SQLiteNested>],
     chunks: Vec<u8>,
     tokens: Vec<Token>,
+    /// Write `Float` operations without their checks, in the repeats of a checked value.
+    plain: bool,
+}
+
+/// Whether `node` holds a `Float` operation. One in an aggregate's argument runs with the
+/// rows, before the value that holds the aggregate.
+fn checked(node: &SQLiteExpression) -> bool {
+    match node {
+        E::SQLiteScalar(n) if levels(Some(&n.function)) > 1 => true,
+        E::SQLiteAggregate(_) => false,
+        _ => _children(node).iter().any(checked),
+    }
 }
 
 impl Renderer<'_> {
     fn emit(&mut self, text: &str, kind: &'static str, role: &'static str, subject: Subject) {
         let start = self.chunks.len();
+        // A checked `Float` value repeats its operands. The emitter refuses longer SQL.
+        if start as i64 > MAX_SQL_BYTES {
+            return;
+        }
         self.chunks.extend_from_slice(text.as_bytes());
         let offset = |n: usize| i64::try_from(n).expect("an offset");
         self.tokens.push(Token {
@@ -752,11 +804,186 @@ impl Renderer<'_> {
         }
     }
 
+    /// ` BETWEEN` the finite bounds, which an infinity and NULL fail.
+    fn finite(&mut self, subject: Subject) {
+        let text = " BETWEEN -1.7976931348623157e308 AND 1.7976931348623157e308";
+        self.emit(text, "syntax", "guard", subject);
+    }
+
+    /// The branch of a value that is not finite: a path that fails, or NULL for a NULL value.
+    fn otherwise(&mut self, subject: Subject) {
+        let text = format!(" ELSE {FLOAT_FAILURE}('{{}}', CASE WHEN ");
+        self.emit(&text, "syntax", "guard", subject);
+    }
+
+    fn failure(&mut self, text: &str, subject: Subject) {
+        self.emit(&format!(" THEN '{text}'"), "syntax", "guard", subject);
+    }
+
+    /// A `Float` operation with the checks of PostgreSQL's float8 operators. SQLite returns an
+    /// infinity past the finite range, a zero for a product or quotient that underflows and
+    /// NULL for a zero divisor.
+    fn float(&mut self, operator: &str, args: &[SQLiteExpression], subject: Subject) {
+        let (left, right) = (&args[0], &args[1]);
+        if self.plain {
+            return self.binary(left, operator, right, subject);
+        }
+        self.emit("CASE WHEN ", "syntax", "guard", subject);
+        if args.iter().any(checked) {
+            // Runs the checks inside each operand once, left to right. The rest repeats plain
+            // values. `l + r IS NULL` would not do: beside a NULL, SQLite skips an operand
+            // that holds a subquery. The sum of two tests is never NULL.
+            self.emit("(", "syntax", "open", subject);
+            self.value(left, true);
+            self.emit(" IS NULL) + (", "syntax", "guard", subject);
+            self.value(right, true);
+            self.emit(" IS NULL) THEN NULL WHEN ", "syntax", "guard", subject);
+        }
+        self.plain = true;
+        let value = |r: &mut Self| {
+            r.emit("(", "syntax", "open", subject);
+            r.binary(left, operator, right, subject);
+            r.emit(")", "syntax", "close", subject);
+        };
+        value(self);
+        self.finite(subject);
+        if matches!(operator, "*" | "/") {
+            self.emit(" AND (", "syntax", "guard", subject);
+            value(self);
+            self.emit(" <> 0 OR ", "syntax", "guard", subject);
+            self.value(left, true);
+            if operator == "*" {
+                self.emit(" = 0 OR ", "syntax", "guard", subject);
+                self.value(right, true);
+            }
+            self.emit(" = 0)", "syntax", "guard", subject);
+        }
+        self.emit(" THEN ", "syntax", "guard", subject);
+        self.binary(left, operator, right, subject);
+        self.otherwise(subject);
+        if operator == "/" {
+            self.value(right, true);
+            self.emit(" = 0 AND ", "syntax", "guard", subject);
+            self.value(left, true);
+            self.emit(" IS NOT NULL", "syntax", "guard", subject);
+            self.failure(FLOAT_ZERO_DIVISOR, subject);
+            self.emit(" WHEN ", "syntax", "guard", subject);
+        }
+        if matches!(operator, "*" | "/") {
+            value(self);
+            self.emit(" = 0", "syntax", "guard", subject);
+            self.failure(FLOAT_UNDERFLOW, subject);
+            self.emit(" WHEN ", "syntax", "guard", subject);
+        }
+        value(self);
+        self.emit(" IS NOT NULL", "syntax", "guard", subject);
+        self.failure(FLOAT_OVERFLOW, subject);
+        self.emit(" END) END", "syntax", "guard", subject);
+        self.plain = false;
+    }
+
+    /// An `and` or `or`. SQLite runs both operands where it needs the value, and 3.53.1 runs the
+    /// right one first where only the left holds a subquery. So a `CASE` keeps a check in the
+    /// right operand from a row for which the left one decides the result.
+    fn logical(&mut self, n: &SQLiteLogical) {
+        if self.plain || !checked(&n.right) {
+            return self.binary(&n.left, &n.operator, &n.right, n.subject);
+        }
+        self.emit("CASE WHEN ", "syntax", "guard", n.subject);
+        self.value(&n.left, true);
+        let decided = match n.operator.as_str() {
+            "AND" => " = 0 THEN 0 ELSE ",
+            _ => " <> 0 THEN 1 ELSE ",
+        };
+        self.emit(decided, "syntax", "guard", n.subject);
+        self.plain = true;
+        self.value(&n.left, true);
+        self.plain = false;
+        self.emit(
+            &format!(" {} ", n.operator),
+            "syntax",
+            "operator",
+            n.subject,
+        );
+        self.value(&n.right, true);
+        self.emit(" END", "syntax", "guard", n.subject);
+    }
+
+    /// A range. SQLite runs both bounds where it needs the value, so a `CASE` keeps a check in
+    /// the upper bound of a `guarded` one from a row for which the lower bound decides. Its test
+    /// is a range to NULL, which is 0 below the lower bound and NULL elsewhere: beside a NULL,
+    /// 3.53.1 skips an operand of `<` that holds a subquery.
+    fn between(&mut self, n: &SQLiteBetween, guarded: bool) {
+        let plain = self.plain;
+        let guarded = guarded && !plain && checked(&n.upper);
+        if guarded {
+            self.emit("CASE ", "syntax", "guard", n.subject);
+            self.compared(&n.value, n.collate, n.subject);
+            self.emit(" BETWEEN ", "syntax", "guard", n.subject);
+            self.option(&n.lower);
+            let decided = " AND NULL WHEN 0 THEN 0 ELSE ";
+            self.emit(decided, "syntax", "guard", n.subject);
+            self.plain = true;
+        }
+        self.compared(&n.value, n.collate, n.subject);
+        self.emit(" BETWEEN ", "syntax", "operator", n.subject);
+        self.option(&n.lower);
+        self.plain = plain;
+        self.emit(" AND ", "syntax", "operator", n.subject);
+        self.option(&n.upper);
+        if guarded {
+            self.emit(" END", "syntax", "guard", n.subject);
+        }
+    }
+
+    /// The condition of a `WHERE`. Its top `AND`s and ranges stay plain: SQLite reads each part
+    /// and each bound by itself, through an index where one fits, in an order of its own.
+    fn condition(&mut self, node: &SQLiteExpression, nested: bool) {
+        match node {
+            E::SQLiteLogical(n) if n.operator == "AND" => {
+                if nested {
+                    self.emit("(", "syntax", "open", n.subject);
+                }
+                self.condition(&n.left, true);
+                self.emit(" AND ", "syntax", "operator", n.subject);
+                self.condition(&n.right, true);
+                if nested {
+                    self.emit(")", "syntax", "close", n.subject);
+                }
+            }
+            E::SQLiteBetween(n) if nested => {
+                self.emit("(", "syntax", "open", n.subject);
+                self.between(n, false);
+                self.emit(")", "syntax", "close", n.subject);
+            }
+            E::SQLiteBetween(n) => self.between(n, false),
+            _ => self.value(node, nested),
+        }
+    }
+
+    /// A `Float` `sum` or `avg`, over a group or a window. Its input is finite, so an
+    /// infinity, or NULL where there was a value to add, is an overflow.
+    fn accumulated(&mut self, sql: &str, subject: Subject, call: impl Fn(&mut Self, &str)) {
+        self.emit("CASE WHEN ", "syntax", "guard", subject);
+        call(self, sql);
+        self.finite(subject);
+        self.emit(" THEN ", "syntax", "guard", subject);
+        call(self, sql);
+        self.otherwise(subject);
+        self.plain = true;
+        call(self, "COUNT");
+        self.plain = false;
+        self.emit(" > 0", "syntax", "guard", subject);
+        self.failure(FLOAT_OVERFLOW, subject);
+        self.emit(" END) END", "syntax", "guard", subject);
+    }
+
     fn scalar(&mut self, scalar: &SQLiteScalar) {
         let subject = scalar.subject;
         let args = &scalar.arguments;
         let name = scalar.function.as_str();
         match name {
+            "+" | "-" | "*" | "/" => self.float(name, args, subject),
             // Read civil fields by position. SQLite calendar conversions can
             // round 23:59:59.999999 into the next day.
             "date_of" | "year" | "month" | "day" | "hour" | "minute" => {
@@ -929,13 +1156,7 @@ impl Renderer<'_> {
                 );
                 self.value(&n.right, true);
             }
-            E::SQLiteBetween(n) => {
-                self.compared(&n.value, n.collate, n.subject);
-                self.emit(" BETWEEN ", "syntax", "operator", n.subject);
-                self.option(&n.lower);
-                self.emit(" AND ", "syntax", "operator", n.subject);
-                self.option(&n.upper);
-            }
+            E::SQLiteBetween(n) => self.between(n, true),
             E::SQLiteMembership(n) => {
                 self.compared(&n.value, n.collate, n.subject);
                 self.emit(
@@ -953,7 +1174,7 @@ impl Renderer<'_> {
                 }
                 self.emit(")", "syntax", "close", n.subject);
             }
-            E::SQLiteLogical(n) => self.binary(&n.left, &n.operator, &n.right, n.subject),
+            E::SQLiteLogical(n) => self.logical(n),
             E::SQLiteArithmetic(n) => self.binary(&n.left, &n.operator, &n.right, n.subject),
             E::SQLiteNot(n) => {
                 self.emit("NOT ", "syntax", "operator", n.subject);
@@ -997,7 +1218,7 @@ impl Renderer<'_> {
                     nested.source,
                 );
                 self.emit(" WHERE ", "syntax", "clause", n.subject);
-                self.value(&n.predicate, false);
+                self.condition(&n.predicate, false);
                 self.emit(")", "syntax", "close", n.subject);
             }
         }
@@ -1018,6 +1239,15 @@ impl Renderer<'_> {
     fn aggregate(&mut self, n: &SQLiteAggregate) {
         let function = n.function.as_str();
         let sql = lookup(FUNCTIONS, function).unwrap_or_else(|| panic!("KeyError: {function:?}"));
+        if function.starts_with("float_") {
+            self.accumulated(sql, n.subject, |r, sql| r.call(n, sql));
+        } else {
+            self.call(n, sql);
+        }
+    }
+
+    fn call(&mut self, n: &SQLiteAggregate, sql: &str) {
+        let function = n.function.as_str();
         let test = matches!(function, "filtered_count" | "group_any" | "group_all");
         if function == "filtered_sum" {
             self.emit("COALESCE(", "syntax", "function", n.subject);
@@ -1083,6 +1313,15 @@ impl Renderer<'_> {
     fn window(&mut self, n: &SQLiteWindow) {
         let function = n.function.as_str();
         let sql = lookup(WINDOWS, function).unwrap_or_else(|| panic!("KeyError: {function:?}"));
+        if function.starts_with("float_") {
+            self.accumulated(sql, n.subject, |r, sql| r.over(n, sql));
+        } else {
+            self.over(n, sql);
+        }
+    }
+
+    fn over(&mut self, n: &SQLiteWindow, sql: &str) {
+        let function = n.function.as_str();
         self.emit(&format!("{sql}("), "syntax", "function", n.subject);
         match &n.argument {
             None if !RANKING.contains(&function) && function != "ntile" => {
@@ -1211,6 +1450,7 @@ pub fn render(ast: &SQLiteSelect) -> (Vec<u8>, Vec<Token>) {
         nested: &ast.nested,
         chunks: Vec::new(),
         tokens: Vec::new(),
+        plain: false,
     };
     r.emit("SELECT ", "syntax", "clause", ast.subject);
     if let Some(q) = &ast.qualify {
@@ -1344,7 +1584,7 @@ pub fn render(ast: &SQLiteSelect) -> (Vec<u8>, Vec<Token>) {
     }
     if let Some(r#where) = &ast.r#where {
         r.emit(" WHERE ", "syntax", "clause", ast.subject);
-        r.value(r#where, tuple.is_some());
+        r.condition(r#where, tuple.is_some());
     }
     if let Some(n) = tuple {
         for (i, v) in n.arguments().enumerate() {
@@ -1908,7 +2148,7 @@ pub fn _window_holds(node: &SQLiteWindow, text: &dyn Fn(&SQLiteExpression) -> bo
         && frame.unit == "rows"
         && !frame.start.0.starts_with("unbounded")
         && !frame.end.0.starts_with("unbounded"))
-        || !matches!(function, "sum" | "avg")
+        || !matches!(function, "sum" | "avg" | "float_sum" | "float_avg")
         || (frame.start.0 == "unbounded_preceding"
             && matches!(frame.end.0.as_str(), "current_row" | "unbounded_following"))
 }

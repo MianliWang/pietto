@@ -1008,7 +1008,10 @@ v1 reader rejects v2 by its tag. v2 is v1 with these differences:
   SQLite give each owner one `server_index`. MySQL gives each occurrence
   its own `server_index`. DuckDB repeats a parameter operand of a checked `Float`
   `+` or `-` twice and of a `*` four times, each an entry here and a read in
-  its `reads` ([SQL](duckdb-arrow-route-v1.md#sql)).
+  its `reads` ([SQL](duckdb-arrow-route-v1.md#sql)). SQLite repeats a parameter
+  in and before a [checked `Float`
+  operation](sqlite-project-v1.md#checked-float-results), which gives the
+  counts, in the same way.
 - `binding_obligations`: `[{"obligation": k, "kind", "subject", "parameters"}]`
   in rendering order, one per operation or window count argument whose check
   waits for a binding. `kind` is `int_range_representable` (an Int result

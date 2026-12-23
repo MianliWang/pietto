@@ -982,10 +982,28 @@ pub fn native_word(error: &Raised) -> Option<String> {
     }
     let code = error.sqlite_errorcode.filter(|code| *code >= 0);
     let code = code.filter(|_| error.module == "sqlite3")?;
-    if code == 1 && error.args.as_deref() == Some(&[Some("integer overflow".to_owned())]) {
-        return Some("SQLITE_INTEGER_OVERFLOW".to_owned());
+    if let (1, Some([Some(text)])) = (code, error.args.as_deref()) {
+        if text == "integer overflow" {
+            return Some("SQLITE_INTEGER_OVERFLOW".to_owned());
+        }
+        if let Some(word) = _sqlite_guard(text) {
+            return Some(word.to_owned());
+        }
     }
     Some(format!("SQLITE_ERRORCODE_{code}"))
+}
+
+/// The detail word of a checked SQLite `Float` value's error, which quotes the failed path.
+fn _sqlite_guard(text: &str) -> Option<&'static str> {
+    use pietto_emit::_project::project_sqlite_sql::{
+        FLOAT_OVERFLOW, FLOAT_UNDERFLOW, FLOAT_ZERO_DIVISOR,
+    };
+    match text.strip_prefix("bad JSON path: '")?.strip_suffix('\'')? {
+        FLOAT_OVERFLOW => Some("float_overflow"),
+        FLOAT_UNDERFLOW => Some("float_underflow"),
+        FLOAT_ZERO_DIVISOR => Some("float_division_by_zero"),
+        _ => None,
+    }
 }
 
 /// The detail word of a server's numeric error: the only kind of failure that can raise it, among

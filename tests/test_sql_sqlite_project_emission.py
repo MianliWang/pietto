@@ -8,6 +8,8 @@ and the SQLite adapter emits the tier 1 forms or refuses by its rules.
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -615,8 +617,10 @@ ANY_POSITIONS = (
                 "source_count_not_admitted": "read one sqlite.table source, or"
                 " join sqlite.table sources",
                 "expression_not_admitted": "use same-type comparisons, logical"
-                " and NULL tests, supported scalar calls or range-proved Int"
-                " arithmetic; Float arithmetic is refused. Compare a Date or Timestamp"
+                " and NULL tests, supported scalar calls, range-proved Int arithmetic"
+                " or +, -, * and / of two Float values. Float(n) converts an Int in"
+                " select and where. In an aggregate argument use +, - and * of Float"
+                " fields and Float literals. Compare a Date or Timestamp"
                 " with a Text literal that spells one value (YYYY-MM-DD, YYYY-MM-DD"
                 " HH:MM:SS[.ffffff]), and UUID or Bytes values with == or !=. Test"
                 f" any(...) in {ANY_POSITIONS}",
@@ -642,7 +646,8 @@ ANY_POSITIONS = (
             {
                 "aggregate_not_admitted": "use count, count_distinct of an Int,"
                 " Text, Bool or Float field, min or max of a number, Date or Timestamp,"
-                " avg or sum of an Int, or a group test or filtered count or sum",
+                " avg or sum of an Int or Float, or a group test, filtered count or"
+                " filtered Int sum",
             },
         ),
     ],
@@ -1137,9 +1142,16 @@ def test_contract_refusals(
             ],
         ),
         (
+            "query result:\n    from orders\n    select v = sum(price) * 2.0\n",
+            [
+                ("PIE-B1003", "aggregate_not_admitted", 12),
+                ("PIE-B1003", "select_expression_not_admitted", 12),
+            ],
+        ),
+        (
             "query result:\n    from orders\n    group by:\n        note\n"
-            "    select:\n        note\n        a = avg(price)\n"
-            "        d = count_distinct(price)\n        s = sum(price)\n",
+            "    select:\n        note\n        a = stddev(price)\n"
+            "        d = count_distinct(price)\n        s = median(price)\n",
             [("PIE-B1003", "aggregate_not_admitted", 16)],
         ),
         (
@@ -1334,7 +1346,7 @@ def test_sum_needs_an_int_range_on_one_side_of_zero(
 
 
 def test_a_sum_over_an_unfitting_field_has_no_range_rule(tmp_path: Path) -> None:
-    """Rule 35 reads only a field that passes rule 33; a `Float` sum is rule 10."""
+    """Rule 35 reads only a field that passes rule 33."""
     document = _ranged("-1", "1")
     document["sources"][0]["fields"][0]["representation"]["storage"] = {
         "kind": "sqlite_real"
@@ -1585,7 +1597,9 @@ def test_a_self_join_keeps_the_two_field_ranges_independent(tmp_path: Path) -> N
     "value",
     [
         "amount + p",
-        "price * 2.0",
+        "price * 2",
+        "amount * price",
+        "price - None",
         "amount / p",
         "price % 2.0",
         "9223372036854775808",
@@ -1596,15 +1610,229 @@ def test_a_self_join_keeps_the_two_field_ranges_independent(tmp_path: Path) -> N
     ],
 )
 def test_arithmetic_outside_the_tier_is_rule_9(tmp_path: Path, value: str) -> None:
-    """Binary arithmetic on parameters or Float stays refused, and so
-    does 9223372036854775808 anywhere but right after a unary minus, with no
-    range rule over a literal that rule 9 refuses."""
+    """Int arithmetic on parameters stays refused, and so do an operation of an
+    Int and a Float, a Float `%` and 9223372036854775808 anywhere but right
+    after a unary minus, with no range rule over a literal that rule 9 refuses."""
     body = "query result(p: Int):\n    from orders\n    select:\n        id\n"
     status, document = emit(tmp_path, body + f"        v = {value}\n")
     assert (status, details(document)) == (
         "BLOCKED",
         [("PIE-B1003", "expression_not_admitted")],
     )
+
+
+FINITE = "BETWEEN -1.7976931348623157e308 AND 1.7976931348623157e308"
+FAILS = "ELSE json_extract('{}', CASE WHEN"
+OVERFLOW = "THEN 'Pietto Float overflow' END) END"
+UNDERFLOW = "THEN 'Pietto Float underflow'"
+DOUBLED = (
+    f"CASE WHEN (`s0`.`price` * 2.0) {FINITE} AND ((`s0`.`price` * 2.0) <> 0"
+    f" OR `s0`.`price` = 0 OR 2.0 = 0) THEN `s0`.`price` * 2.0 {FAILS}"
+    f" (`s0`.`price` * 2.0) = 0 {UNDERFLOW} WHEN (`s0`.`price` * 2.0) IS NOT NULL"
+    f" {OVERFLOW}"
+)
+TOTAL = (
+    f"CASE WHEN SUM(`s0`.`price`) {FINITE} THEN SUM(`s0`.`price`) {FAILS}"
+    f" COUNT(`s0`.`price`) > 0 {OVERFLOW}"
+)
+RUNNING = (
+    " OVER (PARTITION BY `s0`.`ok` ORDER BY `s0`.`id` ASC NULLS LAST RANGE"
+    " BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)"
+)
+WHOLE = " OVER (RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)"
+FLOATS = {
+    # Each operation runs inside its checks, which read its operands again.
+    "arithmetic": (
+        "query result(p: Float):\n    from orders\n    select:\n"
+        "        a = price + p\n        s = price - 0.5\n"
+        "        m = price * 2.0\n        d = p / price\n",
+        f"SELECT CASE WHEN (`s0`.`price` + ?1) {FINITE} THEN `s0`.`price` + ?1"
+        f" {FAILS} (`s0`.`price` + ?1) IS NOT NULL {OVERFLOW} AS `a`,"
+        f" CASE WHEN (`s0`.`price` - 0.5) {FINITE} THEN `s0`.`price` - 0.5"
+        f" {FAILS} (`s0`.`price` - 0.5) IS NOT NULL {OVERFLOW} AS `s`,"
+        f" {DOUBLED} AS `m`,"
+        f" CASE WHEN (?1 / `s0`.`price`) {FINITE} AND ((?1 / `s0`.`price`) <> 0"
+        f" OR ?1 = 0) THEN ?1 / `s0`.`price` {FAILS} `s0`.`price` = 0"
+        f" AND ?1 IS NOT NULL THEN 'Pietto Float division by zero'"
+        f" WHEN (?1 / `s0`.`price`) = 0 {UNDERFLOW}"
+        f" WHEN (?1 / `s0`.`price`) IS NOT NULL {OVERFLOW} AS `d`"
+        " FROM `main`.`orders` AS `s0`",
+    ),
+    # The NULL test runs the checks of an operand once. The rest repeats it plain.
+    "nested": (
+        "query result:\n    from orders\n    where price * 2.0 > 1.0\n"
+        "    select v = price * 2.0 + 1.0\n",
+        f"SELECT CASE WHEN (({DOUBLED}) IS NULL) + (1.0 IS NULL) THEN NULL"
+        f" WHEN ((`s0`.`price` * 2.0) + 1.0) {FINITE}"
+        f" THEN (`s0`.`price` * 2.0) + 1.0"
+        f" {FAILS} ((`s0`.`price` * 2.0) + 1.0) IS NOT NULL {OVERFLOW} AS `v`"
+        f" FROM `main`.`orders` AS `s0` WHERE ({DOUBLED}) > 1.0",
+    ),
+    # The value of an `and`, an `or` or a range skips a check that its left operand or lower
+    # bound makes needless, and what it repeats is plain. The top of a `where` keeps its parts.
+    "guards": (
+        "query result:\n    from orders\n"
+        "    where id > 1 and price * 2.0 > 1.0 and 0.5 <= price <= price * 2.0\n"
+        "    select:\n"
+        "        a = price * 2.0 > 1.0 and price * 2.0 > 1.0\n"
+        "        o = ok or price * 2.0 > 1.0\n"
+        "        p = price * 2.0 > 1.0 and ok\n"
+        "        r = price * 2.0 <= price <= price * 2.0\n"
+        '        t = "a" <= note <= ("b" if price * 2.0 > 1.0 else "c")\n'
+        "        l = price * 2.0 <= price <= 9.0\n",
+        f"SELECT CASE WHEN (({DOUBLED}) > 1.0) = 0 THEN 0"
+        f" ELSE ((`s0`.`price` * 2.0) > 1.0) AND (({DOUBLED}) > 1.0) END AS `a`,"
+        f" CASE WHEN `s0`.`ok` <> 0 THEN 1 ELSE `s0`.`ok` OR (({DOUBLED}) > 1.0) END"
+        f" AS `o`, (({DOUBLED}) > 1.0) AND `s0`.`ok` AS `p`,"
+        f" CASE `s0`.`price` BETWEEN ({DOUBLED}) AND NULL WHEN 0 THEN 0 ELSE"
+        f" `s0`.`price` BETWEEN (`s0`.`price` * 2.0) AND ({DOUBLED}) END AS `r`,"
+        f" CASE `s0`.`note` COLLATE BINARY BETWEEN 'a' AND NULL WHEN 0 THEN 0 ELSE"
+        f" `s0`.`note` COLLATE BINARY BETWEEN 'a' AND (CASE WHEN (({DOUBLED}) > 1.0)"
+        f" THEN 'b' ELSE 'c' END) END AS `t`,"
+        f" `s0`.`price` BETWEEN ({DOUBLED}) AND 9.0 AS `l`"
+        f" FROM `main`.`orders` AS `s0` WHERE ((`s0`.`id` > 1)"
+        f" AND (({DOUBLED}) > 1.0)) AND (`s0`.`price` BETWEEN 0.5 AND ({DOUBLED}))",
+    ),
+    "aggregates": (
+        "query result:\n    from orders\n    group by note\n    select:\n"
+        "        s = sum(price)\n        a = avg(price * 2.0)\n"
+        "    having s > 0.5\n    order by s desc\n",
+        f"SELECT {TOTAL} AS `s`, CASE WHEN AVG({DOUBLED}) {FINITE}"
+        f" THEN AVG({DOUBLED}) {FAILS} COUNT(`s0`.`price` * 2.0) > 0 {OVERFLOW}"
+        " AS `a` FROM `main`.`orders` AS `s0` GROUP BY `s0`.`note` COLLATE BINARY"
+        f" HAVING {TOTAL} > 0.5 ORDER BY {TOTAL} DESC NULLS FIRST",
+    ),
+    "windows": (
+        "query result:\n    from orders\n    select:\n"
+        "        s = sum(price) window(partition by ok order by id)\n"
+        "        a = avg(price) window()\n",
+        f"SELECT CASE WHEN SUM(`s0`.`price`){RUNNING} {FINITE}"
+        f" THEN SUM(`s0`.`price`){RUNNING} {FAILS} COUNT(`s0`.`price`){RUNNING}"
+        f" > 0 {OVERFLOW} AS `s`, CASE WHEN AVG(`s0`.`price`){WHOLE} {FINITE}"
+        f" THEN AVG(`s0`.`price`){WHOLE} {FAILS} COUNT(`s0`.`price`){WHOLE} > 0"
+        f" {OVERFLOW} AS `a` FROM `main`.`orders` AS `s0`",
+    ),
+}
+
+
+@pytest.mark.parametrize("name", tuple(FLOATS))
+def test_a_float_result_is_checked_in_its_sql(tmp_path: Path, name: str) -> None:
+    """`+ - * /`, `sum` and `avg` of `Float` fail past the finite range, at a
+    zero divisor and at an underflow, as PostgreSQL's do."""
+    body, sql = FLOATS[name]
+    status, document = emit(tmp_path, body)
+    assert (status, document.get("sql")) == ("VERIFIED", sql)
+    ranges = document["ranges"]
+    assert [r["start"] for r in ranges] == [0] + [r["end"] for r in ranges[:-1]]
+    assert ranges[-1]["end"] == len(sql.encode("utf-8"))
+    guards = [sql[r["start"] : r["end"]] for r in ranges if r["role"] == "guard"]
+    assert "json_extract" in "".join(guards)
+    for column in document["columns"]:
+        tag = column["logical_type"]["name"]
+        assert tag == ("Bool" if name == "guards" else "Float")
+        assert column["representation"] == sqlite.REPRESENTATIONS[tag] | {
+            "nullable": True
+        }
+
+
+def test_float_checks_count_against_the_limits(tmp_path: Path) -> None:
+    """Rules 15, 19 and 20 read the statement as written: each repeat of a
+    parameter, the bytes, three levels for each `Float` operation and two for
+    an `and`, an `or` or a range before one."""
+
+    def limited(name: str, body: str, **limits: int) -> list[tuple[str, str]]:
+        document = sqlite.contract()
+        if limits:
+            entry = sqlite.statement("resource_limits", limits)
+            document["environment"].append(entry)
+        status, result = emit(tmp_path / name, body, document)
+        assert status in ("VERIFIED", "BLOCKED")
+        return [] if status == "VERIFIED" else details(result)
+
+    body = "query result(p: Float):\n    from orders\n    select v = price {} p\n"
+    for name, operator, written in (("add", "+", 3), ("divide", "/", 6)):
+        value = body.format(operator)
+        assert limited(name, value, parameters=written) == []
+        assert limited(f"{name}-past", value, parameters=written - 1) == [
+            ("PIE-B1007", "parameter_occurrence_limit_exceeded")
+        ]
+    size = len(emit(tmp_path / "size", body.format("+"))[1]["sql"])
+    assert limited("bytes", body.format("+"), sql_bytes=size) == []
+    assert limited("fewer", body.format("+"), sql_bytes=size - 1) == [
+        ("PIE-B1007", "sql_byte_limit_exceeded")
+    ]
+    # Twenty Float operations are 60 of the 500 levels, and three belong to the
+    # first operand, the comparison and the conditional.
+    head = "query result:\n    from orders\n    select v = "
+    deep = head + "(1 if price" + " + 1.0" * 20 + " > 0.0 else 0)"
+    assert limited("deep", deep + " + 1" * 437 + "\n") == []
+    assert limited("deeper", deep + " + 1" * 438 + "\n") == [
+        ("PIE-B1007", "generated_structure_limit_exceeded")
+    ]
+    # The comparison takes one level, and the `and` two or, without an operation
+    # on its right, one. So does a range before its upper bound.
+    past = [("PIE-B1007", "generated_structure_limit_exceeded")]
+    for name, right, terms in (("guard", "price * 2.0", 434), ("test", "price", 435)):
+        for more, found in ((0, []), (1, past)):
+            value = deep + " + 1" * (terms + more) + f" > 0 and {right} > 1.0\n"
+            assert limited(f"{name}{more}", value) == found
+            value = deep.replace("v = ", "v = 0 <= ") + " + 1" * (terms + 1 + more)
+            value += f" <= (1 if {right} > 1.0 else 0)\n"
+            assert limited(f"range-{name}{more}", value) == found
+
+
+def test_each_repeat_of_a_parameter_is_a_read(tmp_path: Path) -> None:
+    """`reads` has every rendered read in plan order, and a check repeats its
+    operands."""
+    status, document = emit(
+        tmp_path,
+        "query result(p: Float, q: Float):\n    from orders\n"
+        "    where price > q\n    select:\n        a = price + p\n"
+        "        m = p * price\n        d = price / p\n        c = p > q\n",
+    )
+    assert status == "VERIFIED"
+    owners = [use["owner"]["parameter"] for use in document["parameter_uses"]]
+    reads = [parameter["reads"] for parameter in document["parameters"]]
+    assert [len(found) for found in reads] == [3 + 6 + 6 + 1, 2]
+    assert [owners.count(j) for j in (0, 1)] == [len(found) for found in reads]
+    for found in reads:
+        positions = [read["position"] for read in found]
+        assert positions == sorted(positions)
+    assert len({read["position"] for read in reads[0]}) == 4
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="ru_maxrss is in KiB on Linux")
+def test_a_document_past_its_limit_is_refused_before_it_is_built(
+    tmp_path: Path,
+) -> None:
+    """Two kilobytes of `Float` additions took 2 GiB for a document that rule 39
+    refuses. Each token of the SQL is a record of the document."""
+    chain = "price" + " + price" * 160
+    root = sqlite.write(
+        tmp_path / "p",
+        "query result:\n    from orders\n    select:\n"
+        + "".join(f"        v{i} = {chain}\n" for i in range(3)),
+        sqlite.contract(),
+    )
+    code = (
+        "import resource, sys\n"
+        "from pietto.compiler import compile_sql\n"
+        "result = compile_sql(sys.argv[1], module='main.pietto', kind='query',"
+        " name='result', dialect='sqlite', emission_contract='contract.json')\n"
+        "print(result.document.decode())\n"
+        "print(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", code, str(root)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    document, peak = done.stdout.rsplit("\n", 2)[:2]
+    assert details(json.loads(document)) == [
+        ("PIE-B1007", "artifact_byte_limit_exceeded")
+    ]
+    assert int(peak) < 1024 * 1024
 
 
 def test_arithmetic_over_an_unfitting_field_has_no_range_rule(tmp_path: Path) -> None:
@@ -1692,14 +1920,13 @@ def test_windows_over_one_source_emit_their_sql(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("select", "expected"),
     [
-        # Float averages, sliding averages, RANGE offsets
-        # and exclusions are rule 5b.
+        # Sliding averages, RANGE offsets and exclusions are rule 5b.
         (
-            "        r = avg(price) window()\n",
+            "        r = avg(amount) window(order by id rows between 1 preceding and current row)\n",
             [("PIE-B1003", "window_not_admitted", 15)],
         ),
         (
-            "        r = avg(amount) window(order by id rows between 1 preceding and current row)\n",
+            "        r = avg(price) window(order by id rows between 1 preceding and current row)\n",
             [("PIE-B1003", "window_not_admitted", 15)],
         ),
         # With no key, `count()` counts rows in their scan order in any
@@ -1725,6 +1952,11 @@ def test_windows_over_one_source_emit_their_sql(tmp_path: Path) -> None:
             " and current row)\n"
             "        t = sum(id) window(order by id rows between current row"
             " and unbounded following)\n",
+            [("PIE-B1003", "window_sum_frame_not_admitted", 15)],
+        ),
+        (
+            "        s = sum(price) window(order by id rows between 1 preceding"
+            " and current row)\n",
             [("PIE-B1003", "window_sum_frame_not_admitted", 15)],
         ),
         (

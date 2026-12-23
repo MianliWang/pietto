@@ -149,7 +149,7 @@ target's result type when saving or transferring this value.
 A project blocks `avg(Decimal)`: PostgreSQL and MySQL projects with PIE-B1004
 `decimal_aggregate_range_proof_missing` and DuckDB projects with PIE-B1003
 `aggregate_not_admitted`; SQLite projects, whose inputs hold no
-Decimal, refuse an `avg` of anything but an `Int` with PIE-B1003
+Decimal, refuse an `avg` of anything but an `Int` or a `Float` with PIE-B1003
 `aggregate_not_admitted`. A single file writes the target's own
 `AVG`, whose result this section shows.
 Try this native SQL on the original database when reviewing a report,
