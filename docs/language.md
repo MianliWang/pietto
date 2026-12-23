@@ -2542,11 +2542,12 @@ settings. So a MySQL statement that holds an INTERSECT or EXCEPT, DISTINCT or
 ALL, turns `hash_set_operations` off
 [for itself](#mysqls-optimizer-switches), and MySQL uses its older temporary
 table, with which none of 6,120 failed. While that table fits in
-`tmp_table_size`, 16 MiB by default, a statement took 0.5 to 1.2 times as long as
+`tmp_table_size`, 16 MiB by default, a statement took 0.1 to 1.2 times as long as
 with the hash table. A larger one goes to disk, and then it depends on the row:
 
-- narrow rows with few duplicates took 1.4 to 5.3 times as long, such as 2.9 s in
-  place of 0.5 s for 400,000 rows of one `Int` on each side;
+- narrow rows with few duplicates, or with any number of them in an `ALL`, whose
+  numbered copies are each a row of that table, took 1.4 to 5.3 times as long,
+  such as 2.9 s in place of 0.5 s for 400,000 rows of one `Int` on each side;
 - 100,000 to 300,000 rows with a text of 200 characters took 1.1 to 1.8 times as
   long;
 - a million such rows, and rows with a text of 1,000 characters, took 0.25 to 0.7

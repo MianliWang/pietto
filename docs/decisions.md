@@ -3162,6 +3162,8 @@ contracts name the text columns that ordinary schemas use. The
   pinned versions, once a comparison with the integration host has passed.
   The owner approved this in the same answer. Their results are development
   evidence only, never Gate 2 or CI.
+- On 2026-12-23 at 04:44Z the owner raised the cluster's number to 24 of each
+  engine, on 24 nodes.
 
 ## One outer-JOIN proof for single files and projects, 2026-12-21
 
@@ -3560,8 +3562,9 @@ cures. This entry adds one switch under that rule.
   statement that can fail by chance counts here as one that can give wrong rows.
 - The switch is not the server's default, unlike the first two, and it costs
   time once the table of the set outgrows `tmp_table_size`, 16 MiB by default:
-  narrow rows with few duplicates then took 1.4 to 5.3 times as long, and rows
-  with a text of 1,000 characters less time
+  narrow rows with few duplicates, or with any number of them in an `ALL`, then
+  took 1.4 to 5.3 times as long, and rows with a text of 1,000 characters less
+  time
   ([the numbers](language.md#mysql-set-memory)). A `tmp_table_size` that holds
   the table avoids the cost.
 - Not taken: a larger `set_operations_buffer_size` in the hint. It costs nothing,

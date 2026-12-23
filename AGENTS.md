@@ -16,7 +16,9 @@ framework, transaction manager, runtime query optimizer, web UI, or a way
 to run arbitrary Python, network, or file I/O from Pietto programs.
 Its compile-time optimizer chooses only among SQL forms proven equivalent to
 the authored query, from explicit compiler inputs such as a statistics
-snapshot; it never connects to, observes, hints or executes a database.
+snapshot; it never connects to, observes or executes a database, and it hints
+one only where a MySQL statement pins, for its correctness alone, an optimizer
+switch whose defect a recorded measurement shows.
 
 The implementation is the Rust workspace under `rust/`. The Python package in
 `src/pietto` is thin glue over the extension module `pietto._native`, and
@@ -199,7 +201,7 @@ abstraction needs a current caller or invariant.
 - Database campaigns may run up to six PostgreSQL and six MySQL containers at
   the same time on the integration host; each campaign owns at most one
   container per engine and holds one of that engine's six slot locks.
-  Development campaigns may also run on the owner's cluster, with up to 16
+  Development campaigns may also run on the owner's cluster, with up to 24
   servers of each engine there; they are never Gate 2 or CI evidence.
 - A phase keeps only its route, its decisions and its completion audit, which
   ends with the next-phase handoff. The roadmap lists only future work;
@@ -293,10 +295,10 @@ paths, formatting, and ordinary hashes do not require new authority.
   editor-only messages, the `duckdb_arrow` and `sqlite_file` routes,
   saved results, relay, jobs and R2, `pietto fetch` with the package stream
   format and the manifest's `source` key, `pietto export-dbt`, `pietto export-cube`,
-  the vocabulary file
-  `pietto/vocabulary.json` for the editor extension, and the
+  the `pietto contract` commands with their documents, the vocabulary file
+  `pietto/vocabulary.json` for the editor extension, the
   `--rewrite-rules` option of project `emit-sql` with its `rewrite_rules`
-  keyword.
+  keyword, and column lineage with `pietto.compiler.lineage`.
 
 ## CI workloads and phase planning
 

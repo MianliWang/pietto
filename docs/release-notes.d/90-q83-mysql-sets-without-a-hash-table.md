@@ -20,10 +20,11 @@ bundles, the statements and guards of `mysql_rows`, and those that
 as one whose set holds a `Float`, keeps its text.
 
 It takes about as long as before while MySQL's table for the set fits in
-`tmp_table_size`, 16 MiB by default. Past that, narrow rows with few duplicates
-took 1.4 to 5.3 times as long (2.9 s in place of 0.5 s for 400,000 rows of one
-`Int` on each side), and rows with a text of 1,000 characters less time. A
-`tmp_table_size` that holds the table avoids the cost
+`tmp_table_size`, 16 MiB by default. Past that, narrow rows with few duplicates,
+or with any number of them in an `ALL`, took 1.4 to 5.3 times as long (2.9 s in
+place of 0.5 s for 400,000 rows of one `Int` on each side), and rows with a text
+of 1,000 characters less time. A `tmp_table_size` that holds the table avoids
+the cost
 ([the numbers](../language.md#mysql-set-memory)).
 
 Put the same hint into a statement that reads a view made from such SQL, because
