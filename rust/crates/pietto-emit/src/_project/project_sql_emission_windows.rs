@@ -23,7 +23,9 @@ use pietto_plan::_project::project_sql_emission_parameters::{
 use pietto_plan::_project::project_sql_plan::{
     ProjectSQLPlan, ProjectSQLPlanRef as Ref, ProjectSQLPort, ProjectSQLSelectBlock,
 };
-use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLStagePort;
+use pietto_plan::_project::project_sql_plan_expressions::{
+    ProjectSQLCountRead, ProjectSQLStagePort,
+};
 use pietto_plan::_project::project_sql_plan_windows::{
     self as plan_windows, ProjectSQLWindow, ProjectSQLWindowArgument, ProjectSQLWindowPolicy,
     ProjectSQLWindowProjection, ProjectSQLWindowUse,
@@ -284,11 +286,26 @@ pub const STRUCTURAL_COUNT_INTERVAL: &[((&str, &str), (i64, i64))] = &[
     (("mysql", "offset"), (0, I64_MAX)),
     (("mysql", "bucket"), (1, I64_MAX)),
     (("mysql", "position"), (1, I64_MAX)),
+    (("postgres", SIGNED64), (0, I64_MAX)),
+    (("mysql", SIGNED64), (0, I64_MAX)),
 ];
+
+/// The role of a LIMIT or a frame offset in `STRUCTURAL_COUNT_INTERVAL`.
+pub const SIGNED64: &str = "signed64";
 
 /// py: `_project/project_sql_emission_windows.py:212`
 pub const STRUCTURAL_COUNT_STORAGE: &[(&str, &str)] =
     &[("postgres", "pg_int4"), ("mysql", "my_signed_int")];
+
+/// `STRUCTURAL_COUNT_STORAGE[family]`, or the int8 of a PostgreSQL LIMIT or frame offset.
+pub fn count_storage(family: &str, role: &str) -> Option<&'static str> {
+    if (family, role) == ("postgres", SIGNED64) {
+        return Some("pg_int8");
+    }
+    (STRUCTURAL_COUNT_STORAGE.iter())
+        .find(|(name, _)| *name == family)
+        .map(|(_, kind)| *kind)
+}
 
 /// py: `_project/project_sql_emission_windows.py:214`
 pub const BINDING_DEFAULT: &str = "binding";
@@ -322,11 +339,7 @@ pub fn count_realization(
         .find(|(key, _)| *key == (family, role))
         .expect("STRUCTURAL_COUNT_INTERVAL[family, role]")
         .1;
-    let kind = STRUCTURAL_COUNT_STORAGE
-        .iter()
-        .find(|(f, _)| *f == family)
-        .expect("STRUCTURAL_COUNT_STORAGE")
-        .1;
+    let kind = count_storage(family, role).expect("STRUCTURAL_COUNT_STORAGE");
     let storage = rows::dict(&[("kind", kind)]);
     let range = |a: i64, b: i64| {
         let mut domain = rows::dict(&[("kind", "int_range")]);
@@ -459,8 +472,18 @@ pub struct WindowFrameSpec {
     pub start: (String, String),
     pub end: (String, String),
     pub exclusion: Option<WindowFrameExclusion>,
+    /// The placeholders of the start and the end offset that header parameters give; such a
+    /// bound's SQL text has no number.
+    pub parameters: [Option<Arc<rows::SQLParameterRead>>; 2],
 }
 impl WindowFrameSpec {
+    /// The start's and the end's offset that a binding proves of a header parameter.
+    pub fn bound_offsets(&self) -> [Option<i64>; 2] {
+        let proven = |read: &Option<Arc<rows::SQLParameterRead>>| {
+            rows::bound_count(&read.as_ref()?.realization)
+        };
+        [proven(&self.parameters[0]), proven(&self.parameters[1])]
+    }
     /// py: line 333
     pub fn __repr__(&self) -> String {
         format!(
@@ -665,6 +688,11 @@ pub fn frame_problem(frame: Option<&WindowFrameSpec>, target: &str) -> Option<(S
     {
         return problem("PIE-B1003", &format!("window_frame_{unit}_not_admitted"));
     }
+    // MySQL computes `key - ?` in the type of the bound value, and its driver sends a count as
+    // UNSIGNED: a bound below 0 is an error there.
+    if (target, unit) == ("mysql", "range") && frame.parameters.iter().any(Option::is_some) {
+        return problem("PIE-B1003", "window_frame_parameter_not_admitted");
+    }
     match frame.exclusion {
         None | Some(WindowFrameExclusion::NoOthers) => None,
         Some(exclusion) if !EXCLUSION_TARGETS(exclusion).contains(&target) => {
@@ -686,24 +714,26 @@ pub fn excluded_ties_problem(
             && frame.unit == "rows"
             && frame.exclusion == Some(WindowFrameExclusion::Ties)
     })?;
-    let distance = |(kind, text): &(String, String)| {
-        let offset = || literal_int(text.split(' ').next().unwrap_or_default());
+    // A header parameter's offset may be 0, 1 or the largest: a misread at one of them is one.
+    let distances = |(kind, text): &(String, String), read: &Option<_>| {
+        let offsets = match read {
+            Some(_) => vec![0, 1, i128::from(I64_MAX)],
+            None => vec![literal_int(text.split(' ').next().unwrap_or_default())],
+        };
         match kind.as_str() {
-            "offset_preceding" => Some(-offset()),
-            "current_row" => Some(0),
-            "offset_following" => Some(offset()),
-            _ => None,
+            "offset_preceding" => offsets.into_iter().map(|offset| Some(-offset)).collect(),
+            "current_row" => vec![Some(0)],
+            "offset_following" => offsets.into_iter().map(Some).collect(),
+            _ => vec![None],
         }
     };
     let position = (arguments.iter().find(|item| item.role == "position"))
         .and_then(|item| item.literal.as_deref())
         .map_or(1, literal_int);
-    if !postgres_misreads_ties(
-        function,
-        position,
-        distance(&frame.start),
-        distance(&frame.end),
-    ) {
+    let ends = distances(&frame.end, &frame.parameters[1]);
+    if !(distances(&frame.start, &frame.parameters[0]).iter()).any(|start| {
+        (ends.iter()).any(|end| postgres_misreads_ties(function, position, *start, *end))
+    }) {
         return None;
     }
     problem(
@@ -1086,7 +1116,10 @@ pub fn parameter_argument(
             return refuse("PIE-B1004", "window_count_parameter_missing");
         }
         count_realization(family, role, false, None).expect("the unbound interval always exists")
-    } else if role == "default" && tag != "Int" {
+    } else if role == "default"
+        && !(tag == "Int" || tag == "Text" && rows::extended_expressions(family))
+    {
+        // R2 on MySQL recovers no Text default of a parameter, which 0.1.11 refused.
         return refuse("PIE-B1003", "window_default_not_admitted");
     } else if role == "value" && !matches!(tag, "Int" | "Float") {
         return refuse("PIE-B1003", "window_parameter_not_admitted");
@@ -1101,6 +1134,29 @@ pub fn parameter_argument(
         physical_type: r#use.physical_type.clone(),
         r#use,
         realization,
+    }))
+}
+
+/// A LIMIT or a frame offset that a header parameter gives, as its native placeholder leaf.
+pub fn count_parameter(
+    family: &str,
+    read: &Arc<ProjectSQLCountRead>,
+    native: Option<&mut Uses>,
+) -> Result<Arc<rows::SQLParameterRead>, Refusal> {
+    let r#use = native
+        .and_then(|native| parameters::take_use(native, &OriginalRef::Project(read.r#ref.clone())))
+        .filter(|found| {
+            matches!(&found.parameter, Some(Parameter::Project(p)) if Arc::ptr_eq(p, &read.parameter))
+        });
+    let Some(r#use) = r#use.filter(|_| count_storage(family, SIGNED64).is_some()) else {
+        return refuse("PIE-B1008", "internal_native_occurrence_allocation");
+    };
+    Ok(Arc::new(rows::SQLParameterRead {
+        original: Original::Count(read.clone()),
+        physical_type: r#use.physical_type.clone(),
+        r#use,
+        realization: count_realization(family, SIGNED64, false, None)
+            .expect("the unbound interval always exists"),
     }))
 }
 
@@ -1242,6 +1298,7 @@ pub fn _specification(
     policy: &ProjectSQLWindowPolicy,
     reads: &SpecificationReads,
     target: &str,
+    native: Option<&mut Uses>,
 ) -> Result<WindowSpecification, Refusal> {
     let mut partitions = Vec::new();
     for (binding, read) in &reads.partition {
@@ -1279,7 +1336,7 @@ pub fn _specification(
             binding: binding.clone().into(),
         }));
     }
-    let (frame, offsets) = _frame(ast, policy, target)?;
+    let (frame, offsets) = _frame(ast, policy, target, native)?;
     if let Some(problem) = offset_range_problem(frame.as_deref(), &orders)
         .or_else(|| range_arithmetic_problem(frame.as_deref(), &offsets, &orders))
     {
@@ -1300,6 +1357,7 @@ pub fn _frame(
     ast: &Ast,
     policy: &ProjectSQLWindowPolicy,
     target: &str,
+    mut native: Option<&mut Uses>,
 ) -> Result<(Option<Arc<WindowFrameSpec>>, Vec<(String, i128)>), Refusal> {
     use pietto_semantic::py::ValidatedFrameOrValidatedFrameNotApplicable as V;
     let resolved = match &policy.specification.frame {
@@ -1314,7 +1372,9 @@ pub fn _frame(
     };
     let mut bounds = Vec::new();
     let mut offsets = Vec::new();
-    for bound in [start, end] {
+    let mut placeholders = [None, None];
+    let mut reads = policy.frame_parameters.iter();
+    for (position, bound) in [start, end].into_iter().enumerate() {
         let bound = ast.get(bound);
         let kind = bound.kind.value();
         if let Some((_, spelling)) = BOUND_SPELLING.iter().find(|(k, _)| *k == kind) {
@@ -1325,6 +1385,16 @@ pub fn _frame(
             .iter()
             .find(|(k, _)| *k == kind)
             .map(|(_, s)| *s);
+        if let (Some(suffix), Some(Expr::ParameterRefExpr(_))) = (suffix, bound.offset) {
+            let Some(read) = reads.next() else {
+                return refuse("PIE-B1004", "window_frame_offset_missing");
+            };
+            // A binding checks the arithmetic of a RANGE offset; here 1 stands for any but 0.
+            offsets.push((kind.to_owned(), 1));
+            bounds.push((kind.to_owned(), suffix.to_owned()));
+            placeholders[position] = Some(count_parameter(target, read, native.as_deref_mut())?);
+            continue;
+        }
         // `getattr(bound.offset, "value", None)`: only a literal offset has a value.
         let value: Option<PyValue> = match bound.offset {
             Some(Expr::LiteralExpr(id)) => Some((&ast.get(id).value).into()),
@@ -1347,6 +1417,7 @@ pub fn _frame(
         start,
         end,
         exclusion: resolved.exclusion,
+        parameters: placeholders,
     };
     let mut refused = frame_problem(Some(&frame), target);
     if refused.is_none()
@@ -1453,8 +1524,12 @@ pub fn build_stage(
                 reads.order.push((binding, read_of(r#use)));
             }
         }
-        let mut specification = _specification(ast, policy, &reads, target).map_err(fail)?;
-        if let Some(named) = &policy.named_use {
+        let mut specification =
+            _specification(ast, policy, &reads, target, native.as_deref_mut()).map_err(fail)?;
+        // A placeholder is one occurrence's own, so a frame that holds one is written in place.
+        if let Some(named) =
+            (policy.named_use.as_ref()).filter(|_| policy.frame_parameters.is_empty())
+        {
             let declaration = named.composed.base.target_declaration;
             let found = declared.iter().find(|(owner, item)| {
                 *owner == declaration && same_specification(&item.specification, &specification)
@@ -1646,7 +1721,7 @@ pub fn argument_read_problem(
     // carrier laws, including PostgreSQL's checked SUM result cast.
     let tag = realization.map(|r| r.tag.as_str());
     if family == "mysql" && matches!(function, "sum" | "avg") && tag == Some("Int") {
-        if realization.is_some_and(grouping::mysql_signed_int) {
+        if realization.is_some_and(grouping::mysql_summed_int) {
             return None;
         }
         return problem(
@@ -1728,7 +1803,7 @@ pub fn aggregate_casts(
         .read
         .as_ref()
         .and_then(|read| read.realization.as_deref());
-    if family == "mysql" && function == "sum" && read.is_some_and(grouping::mysql_signed_int) {
+    if family == "mysql" && function == "sum" && read.is_some_and(grouping::mysql_summed_int) {
         // A separate projection checks the exact frame sum before the cast.
         return (None, None);
     }
@@ -1773,18 +1848,50 @@ pub fn adds_doubles(column: &WindowColumn) -> bool {
     matches!(column.function.as_str(), "sum" | "avg") && column.column.realization().tag == "Float"
 }
 
-/// MySQL's Float totals over an inline window, each with the name under which the WINDOW clause
-/// defines that window after the authored ones: a total has several calls, and MySQL computes
-/// each OVER clause that repeats a window's text apart.
+/// Whether the frame of a window reads a header parameter.
+fn reads_parameter(column: &WindowColumn) -> bool {
+    let frame = column.specification.frame.as_ref();
+    frame.is_some_and(|frame| frame.parameters.iter().any(Option::is_some))
+}
+
+/// Whether the SQL writes the parameters of a window's frame in the WINDOW clause, after the
+/// SELECT list: those of a Float total (`total_windows`).
+pub fn frame_last(column: &WindowColumn) -> bool {
+    totals_float(column) && reads_parameter(column)
+}
+
+/// `frame_last` of a window of the plan whose frame reads a header parameter.
+pub fn planned_frame_last(
+    ast: &Ast,
+    window: &ProjectSQLWindow,
+    arguments: &[Arc<ProjectSQLWindowArgument>],
+) -> bool {
+    matches!(
+        function_identity(ast, window).as_deref(),
+        Some("sum" | "avg")
+    ) && (arguments.first())
+        .and_then(|argument| argument.value_type.as_ref())
+        .is_some_and(|value| {
+            value.kind == ValueTypeKind::Known
+                && value.resolved_type.kind == TypeKind::Builtin
+                && value.resolved_type.name == "Float"
+        })
+}
+
+/// MySQL's Float totals over an inline window, and PostgreSQL's whose frame reads a parameter,
+/// each with the name under which the WINDOW clause defines that window after the authored ones:
+/// a total has several calls, MySQL computes each OVER clause that repeats a window's text apart,
+/// and each writing of a parameter would bind again.
 pub fn total_windows(
     family: &str,
     stage: Option<&WindowStage>,
 ) -> Vec<(Arc<WindowColumn>, String)> {
-    let Some(stage) = stage.filter(|_| family == "mysql") else {
+    let Some(stage) = stage else {
         return Vec::new();
     };
     (stage.columns.iter())
         .filter(|column| column.specification.symbol.is_none() && totals_float(column))
+        .filter(|column| family == "mysql" || reads_parameter(column))
         .zip(stage.definitions.len()..)
         .map(|(column, index)| (column.clone(), format!("w{index}")))
         .collect()
@@ -1950,12 +2057,9 @@ pub fn result_realization(
     let default = arguments
         .iter()
         .find(|item| item.role == "default")
-        .and_then(|item| {
-            if item.parameter.is_some() {
-                Some(BINDING_DEFAULT.to_owned())
-            } else {
-                item.literal.clone()
-            }
+        .and_then(|item| match &item.parameter {
+            Some(leaf) => Some(parameter_default(leaf)),
+            None => item.literal.clone(),
         });
     if let Some(leaf) = &value.parameter {
         // A parameter value is its SIGNED (or float) anchor, never a column.
@@ -2014,6 +2118,45 @@ pub(super) fn mysql_default_length(carrier: &Realization, token: &str) -> Option
     Some(width)
 }
 
+/// `BINDING_DEFAULT`, with the characters of the Text that a binding gives.
+pub(super) fn parameter_default(leaf: &rows::SQLParameterRead) -> String {
+    match (leaf.realization.domain.get("max_characters")).and_then(rows::int_of) {
+        Some(width) => format!("{BINDING_DEFAULT} {width}"),
+        None => BINDING_DEFAULT.to_owned(),
+    }
+}
+
+/// The Text result of a value whose `default` a header parameter gives (`parameter_default`):
+/// as wide as the wider of the two, and without a width before a binding. A carrier without
+/// one, such as string_agg, stays without one.
+pub(super) fn binding_default_text(
+    family: &str,
+    carrier: &Realization,
+    default: &str,
+    nullable: &BoolOrStr,
+) -> Option<Realization> {
+    let mut result = (*rows::deferred_text(family, carrier, nullable)?).clone();
+    result.obligation = None;
+    let width = |map: &rows::Dict, key: &str| map.get(key).and_then(rows::int_of);
+    let held = width(&carrier.domain, "max_characters");
+    let bound = default
+        .strip_prefix(BINDING_DEFAULT)
+        .and_then(|rest| rest.trim_start().parse::<i64>().ok());
+    result.binding = carrier.binding || held.is_some() && bound.is_none();
+    if let (Some(held), Some(bound)) = (held, bound) {
+        (result.domain).insert(
+            "max_characters".to_owned(),
+            rows::int_value(held.max(bound)),
+        );
+        if family == "mysql" {
+            let length = width(&carrier.storage, "length")?.max(bound);
+            (length <= 16383).then_some(())?;
+            (result.storage).insert("length".to_owned(), rows::int_value(length));
+        }
+    }
+    Some(result)
+}
+
 /// py: `_project/project_sql_emission_windows.py:1302`
 pub fn resolved_value_result(
     family: &str,
@@ -2033,6 +2176,14 @@ pub fn resolved_value_result(
         }
         // MySQL returns the value of a TINYINT(1) or a computed Bool as an integer of its own.
         return (Some(rows::_bool(family, nullable)), None);
+    }
+    if tag == "Text"
+        && let Some(default) = default.filter(|d| d.starts_with(BINDING_DEFAULT))
+    {
+        return match binding_default_text(family, carrier, default, nullable) {
+            Some(result) => (Some(Arc::new(result)), None),
+            None => refuse("PIE-B1003", "window_default_not_admitted"),
+        };
     }
     if tag == "Text" {
         let width = text_default_width(default, family);
@@ -2400,18 +2551,21 @@ pub fn resolved_arguments(
             let is = |text: &str| matches!(tag, Value::Str(t) if t == text);
             let refused = if role == "value" {
                 !is("Int") && !is("Float")
+            } else if role == "default" {
+                !is("Int") && !is("Text")
             } else {
-                !is("Int") || (truthy(nullable) && role != "default")
+                !is("Int") || truthy(nullable)
             };
             if refused {
                 return Err(fail("COMPILED_WINDOW_PARAMETER"));
             }
-            if role != "value" {
-                // shortcut: `ParameterStatic(nullable)` keeps the raw value; its readers test
-                // its truthiness only.
+            if role != "value"
+                && let Value::Str(tag) = tag
+            {
                 result.push((
                     role.clone(),
                     WindowStatic::Parameter {
+                        tag: tag.clone(),
                         nullable: truthy(nullable),
                     },
                 ));
@@ -2495,12 +2649,14 @@ impl std::hash::Hash for CompiledWindowSubject {
 pub type CompiledReads = IndexMap<Address, Arc<rows::StageColumn>>;
 
 /// py: `_project/project_sql_emission_windows.py:1592`
-/// Construct one effective OVER clause from closed resolved references.
+/// Construct one effective OVER clause from closed resolved references; `leaves` gives each
+/// header-parameter frame offset its placeholder leaf.
 pub fn compiled_specification(
     plan: &CompiledSQLPlan,
     address: &Value,
     reads: &CompiledReads,
     definitions: &IndexMap<Address, Arc<WindowDefinition>>,
+    leaves: &mut dyn FnMut(&Address) -> _Compiled<Arc<rows::SQLParameterRead>>,
 ) -> _Compiled<Arc<WindowSpecification>> {
     use pietto_project_base::_project::project_compiled_schema::{CompiledError, ScalarValue};
     use pietto_semantic::semantic::window_semantics::_WINDOW_FRAME_BOUND_CATEGORY_ORDER;
@@ -2595,7 +2751,8 @@ pub fn compiled_specification(
             return fail("COMPILED_WINDOW_FRAME_ORDER");
         }
         let mut bounds = Vec::new();
-        for bound in [&start, &end] {
+        let mut parameters = [None, None];
+        for (position, bound) in [&start, &end].into_iter().enumerate() {
             let [kind, literal] = <[Value; 2]>::try_from(grouping::_py_iter(bound)?)
                 .map_err(|_| SchemaError::Python("ValueError"))?;
             let Value::Str(kind) = kind else {
@@ -2606,6 +2763,20 @@ pub fn compiled_specification(
                     return fail("COMPILED_WINDOW_FRAME_VALUE");
                 }
                 bounds.push((kind, (*spelling).to_owned()));
+                continue;
+            }
+            let suffix = OFFSET_BOUNDS
+                .iter()
+                .find(|(k, _)| *k == kind)
+                .map(|(_, s)| *s)
+                .ok_or_else(key_error)?;
+            if let Some(a) = literal.address().filter(|a| a.kind == "parameter_read") {
+                let leaf = leaves(a)?;
+                // A binding proves the offset's value; before it 1 stands for any but 0.
+                let number = rows::bound_count(&leaf.realization).unwrap_or(1);
+                bounds.push((kind.clone(), suffix.to_owned()));
+                offsets.push((kind, i128::from(number)));
+                parameters[position] = Some(leaf);
                 continue;
             }
             let atom = grouping::_py_at(records, &literal)?;
@@ -2627,11 +2798,6 @@ pub fn compiled_specification(
                 }
                 _ => return fail("COMPILED_WINDOW_FRAME_OFFSET"),
             };
-            let suffix = OFFSET_BOUNDS
-                .iter()
-                .find(|(k, _)| *k == kind)
-                .map(|(_, s)| *s)
-                .ok_or_else(key_error)?;
             bounds.push((kind.clone(), format!("{number} {suffix}")));
             offsets.push((kind, i128::from(number)));
         }
@@ -2659,6 +2825,7 @@ pub fn compiled_specification(
             start,
             end,
             exclusion,
+            parameters,
         });
         if frame_problem(Some(&built), target).is_some()
             || offset_range_problem(Some(&built), &orders).is_some()
@@ -2709,7 +2876,7 @@ pub fn static_text(value: &pietto_ast::ast_nodes::LiteralValue) -> String {
 
 /// py: `_project/project_sql_emission_windows.py:1675`
 /// Build fresh window occurrences with original arguments and target laws; `leaves` gives each
-/// header-parameter argument its placeholder leaf.
+/// header-parameter argument and frame offset its placeholder leaf.
 pub fn build_compiled_stage(
     plan: &CompiledSQLPlan,
     record: &pietto_project_base::_project::project_compiled_schema::Record,
@@ -2736,8 +2903,13 @@ pub fn build_compiled_stage(
     let mut definitions: IndexMap<Address, Arc<WindowDefinition>> = IndexMap::new();
     for address in grouping::_py_iter(record.get("definitions")?)? {
         let described = grouping::_py_at(records, &address)?;
-        let specification =
-            compiled_specification(plan, described.get("specification")?, reads, &definitions)?;
+        let specification = compiled_specification(
+            plan,
+            described.get("specification")?,
+            reads,
+            &definitions,
+            leaves,
+        )?;
         let (Value::Int(index), Value::Str(label)) =
             (described.get("ordinal")?, described.get("label")?)
         else {
@@ -2819,8 +2991,13 @@ pub fn build_compiled_stage(
             }
             arguments.push(Arc::new(argument));
         }
-        let specification =
-            compiled_specification(plan, value.get("specification")?, reads, &definitions)?;
+        let specification = compiled_specification(
+            plan,
+            value.get("specification")?,
+            reads,
+            &definitions,
+            leaves,
+        )?;
         if FRAME_INSENSITIVE.contains(&function) && specification.frame.is_some()
             || FRAME_VALUE.contains(&function) && specification.frame.is_none()
             || excluded_ties_problem(family, function, &arguments, specification.frame.as_deref())

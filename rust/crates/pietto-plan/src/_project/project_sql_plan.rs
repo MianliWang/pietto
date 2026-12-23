@@ -8356,18 +8356,7 @@ mod builder {
                     .collect();
                 let parameter = match argument {
                     Expr::ParameterRefExpr(read) => {
-                        let read = ast.get(read);
-                        match usize::try_from(read.ordinal)
-                            .ok()
-                            .and_then(|o| self.query_parameters.get(o))
-                        {
-                            Some(p) if ast.get(p.declaration).name == read.name => Some(p.clone()),
-                            _ => {
-                                return Err(Raised::value_error(
-                                    "Parameter read is outside its entry query.",
-                                ));
-                            }
-                        }
+                        Some(row::read_parameter(ast, &self.query_parameters, read)?)
                     }
                     _ => None,
                 };
@@ -8393,6 +8382,16 @@ mod builder {
             let (ir_operator, ir_policy, ir_effect) = windows::ir_evidence(&source, entry)?;
             let policy_ref = self.refs.next(K::WindowPolicy);
             let (specification, named_use) = analysis_specification(&windows::analysis(&source)?);
+            let mut frame_parameters = Vec::new();
+            for offset in windows::frame_offsets(ast, &specification) {
+                frame_parameters.extend(row::ProjectSQLCountRead::of(
+                    ast,
+                    &self.query_parameters,
+                    &policy_ref,
+                    &entry_owner(entry),
+                    offset,
+                )?);
+            }
             let policy = Arc::new(windows::ProjectSQLWindowPolicy {
                 r#ref: policy_ref,
                 window: window_ref.clone(),
@@ -8410,6 +8409,7 @@ mod builder {
                 ir_operator,
                 ir_policy,
                 ir_effect,
+                frame_parameters,
             });
             self.window_policies.push(policy.clone());
             let result_type = windows::result_type(&source)?;

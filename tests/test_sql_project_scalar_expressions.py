@@ -836,7 +836,7 @@ def test_a_chain_of_mysql_float_operations_grows_by_one_guard_a_step(
 def test_a_mysql_quotient_where_no_let_names_its_operand_reads_an_earlier_query(
     tmp_path, joined, detail, header, dividend, operand
 ):
-    """Without a JOIN, QUALIFY reads no `let` whose value reads a parameter, and a `let`
+    """Without a JOIN, QUALIFY reads no `let` whose value reads no field, and a `let`
     with `capture` lines takes no `let`: a column of an earlier query, or of a `let` block,
     holds the operand. An ORDER BY key names the whole quotient."""
     columns = f"        from rows\n        select id, {dividend}, part = {operand}\n"
@@ -885,7 +885,7 @@ def test_a_mysql_quotient_where_no_let_names_its_operand_reads_an_earlier_query(
 """
     for target in TARGETS:
         named = document("let", target, qualify.format(lets, "part", one), "rows")
-        if header and not joined:
+        if operand == "low" and not joined:
             (unknown,) = named["diagnostics"]
             assert unknown["message"] == "Unknown QUALIFY reference: part"
         else:
@@ -1988,7 +1988,6 @@ LPAD_NOW_REFUSAL_POSTGRES = {
         ("PIE-B1003", "group_by_evidence_missing"),
     ],
     "order_names_the_item": [("PIE-B1003", "order_by_evidence_missing")],
-    "mixed_multi": [("PIE-B1008", "internal_fixed_value_or_parameter_correspondence")],
     "having_ungrouped": [
         ("PIE-B1003", "semantic_check_failed"),
         ("PIE-B1003", "output_evidence_missing"),

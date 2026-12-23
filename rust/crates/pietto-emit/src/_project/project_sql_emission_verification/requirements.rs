@@ -166,7 +166,7 @@ impl<'a> Expectations<'a> {
         use crate::_project::project_sql_emission_ast::node_premises;
         use crate::_project::project_sql_emission_contract::PremiseScope;
         let (ast, request, family) = (self.ast, self.request, self.family);
-        for node in rows::rendered_value_nodes(value) {
+        for node in rows::required_value_nodes(value) {
             match &node {
                 RowValue::SQLParameterRead(read) => {
                     let premises = node_premises(request, &read.realization, &[], "parameter");
@@ -517,7 +517,12 @@ impl<'a> Expectations<'a> {
                         evidence,
                     );
                     self.plain("window_specification", policy(), "R15");
-                    for parameter in column.arguments.iter().filter_map(|a| a.parameter.as_ref()) {
+                    let frame = column.specification.frame.iter();
+                    let offset = frame.flat_map(|f| &f.parameters).flatten().next();
+                    for parameter in (column.arguments.iter())
+                        .filter_map(|a| a.parameter.as_ref())
+                        .chain(offset)
+                    {
                         let premises = crate::_project::project_sql_emission_ast::node_premises(
                             self.request,
                             &parameter.realization,
@@ -664,7 +669,15 @@ impl<'a> Expectations<'a> {
             }
         }
         if let Some(limit) = &body.limit {
-            self.plain("static_limit", (&limit.limit.r#ref()).into(), "R21");
+            let subject = (&limit.limit.r#ref()).into();
+            match limit.parameter() {
+                None => self.plain("static_limit", subject, "R21"),
+                Some(read) => {
+                    use crate::_project::project_sql_emission_ast::node_premises;
+                    let premises = node_premises(self.request, &read.realization, &[], "parameter");
+                    self.push("query_parameter", subject, "R04", premises, &[]);
+                }
+            }
         }
         if !body.r#final && (body.order.is_some() || body.limit.is_some()) {
             let first = body

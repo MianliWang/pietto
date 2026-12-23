@@ -3679,3 +3679,56 @@ that ends in `order by`, `limit` or both.
 - The detail word `correlated_read_not_admitted` goes, as nothing reports it.
 - R2 still refuses a query with a relation read in an expression.
 - Not taken: lifting the `scalar` read alone.
+
+## Header parameters where a literal stands, 2026-12-21
+
+The owner approved decision sheet v4 on 2026-12-21, in Toronto, with
+"approve all your recommendations". This entry takes its Q37, Q38 and Q39,
+option A each, under the sheet's general rule for MySQL: a form opens there
+after a preregistered comparison with PostgreSQL finds no difference, and the
+lead approves the design and the result.
+
+- Q37: a header parameter stands wherever a literal of its type can. That
+  opens LIMIT, `same_value`, function and aggregate arguments, window frame
+  offsets, window keys and grouped SELECT items; Pietto has no OFFSET. A
+  position that no value can fill keeps PIE-S2355, and an operation that needs
+  the literal's value, or that a target cannot bind, keeps its own refusal
+  ([where a parameter cannot stand](language.md#where-a-parameter-cannot-stand)).
+  One shape failed the comparison and stays refused: the offset of a RANGE
+  frame on MySQL, which computes `key - ?` in the type of the bound value; its
+  driver sends a count as `UNSIGNED`, and a bound below 0 is error 1690.
+  A parameter that stands where a call writes its argument more than once is
+  bound at each writing, also where it stands in a capturing let that the
+  argument reads. This replaces the part of D77.23 that refuses a native
+  parameter in a repeated position of `lpad` on both databases.
+- Q37 departs from the sheet in one point, which the lead puts before the
+  owner. The sheet says that MySQL, whose `?` binds by occurrence, reads a
+  parameter that stands in several places once, through a derived column.
+  Pietto writes one `?` for each writing instead, and every one is bound to the
+  same value: a derived column would change the statement around the parameter,
+  its stages and its plan, while the literal's statement stays as it is this
+  way. Statements read a parameter up to 65,535 times (PIE-B1007).
+- Q38: on MySQL, `Decimal`, `Date`, `Timestamp` and `UUID` parameters stand
+  wherever they do on PostgreSQL, under the rules of the operator that reads
+  them. This replaces the two positions of S09's typed cells; D77.57, which
+  withdrew the `UUID` parameter, D77.79, which kept it withdrawn, and the parts
+  of D73.14 and PL.38 (a) that rest on it; and PL.95, which refuses an unread
+  declaration of the four types: an unread one now puts nothing in the SQL.
+- Q38 also covers the MySQL forms of `sum` of an `Int` (S02, S03 and the
+  families G1 to G8 of MC.02), which excluded a header parameter or took it in
+  part. Each takes a parameter wherever it takes any literal of the type, in
+  the test and the argument of the `sum` too, whose guard writes them three
+  times. With None bound beside a total outside 64 bits, PostgreSQL's custom
+  plan can leave the total out and answer (HAVING then keeps no group), where
+  its generic plan and MySQL fail with the range error. No answer is wrong, so
+  the shape is open.
+- Q39: a `Date` parameter stands in an `in` list, written
+  `CAST($1 AS pg_catalog.date)` on PostgreSQL; MySQL follows Q38 and DuckDB its
+  own parameter rules.
+- Each count that a parameter gives, a LIMIT, a frame offset or a `substr`
+  index, has an interval that the binding must satisfy before any statement
+  runs, as the structural counts of window functions already had.
+- PL.76 keeps `*` beside a parameter as it is: on MySQL a `Float` product with
+  a parameter stays refused outside its cells.
+- R2 keeps D77.67: on MySQL it refuses a query whose parameter has a type or a
+  position that `0.1.11` refused.

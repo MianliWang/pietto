@@ -2024,6 +2024,7 @@ def test_text_calls_keep_nulls_unicode_spaces_and_empty_text(tmp_path: Path) -> 
         piece = substr(note, 2, 2)
         changed = replace(note, "é", "'a")
         title = concat(note, "!", note)
+        blank = concat(note, None)
         found = contains(note, "é")
         head = starts_with(note, "a")
         tail = ends_with(note, "e")
@@ -2043,6 +2044,7 @@ def test_text_calls_keep_nulls_unicode_spaces_and_empty_text(tmp_path: Path) -> 
             piece=text[1:3],
             changed=text.replace("é", "'a"),
             title=f"{text}!{text}",
+            blank=None,
             found="é" in text,
             head=text.startswith("a"),
             tail=text.endswith("e"),
@@ -2073,6 +2075,171 @@ def test_lpad_does_not_shorten_text_and_comparisons_project_nulls(
             same=None if text is None else text == "é",
             signed=1 < k,
         )
+
+
+COUNTS = """query result(start: Int, length: Int, width: Int, fill: Text, back: Int,
+        before: Int, most: Int):
+    from orders
+    select:
+        id
+        part = substr(note, start, length)
+        padded = lpad(note, width, fill)
+        earlier = lag(id, back) window(order by id)
+        low = min(id) window(order by id rows before preceding)
+    order by id
+    limit most
+"""
+COUNT_NAMES = ("start", "length", "width", "fill", "back", "before", "most")
+
+
+def test_a_bound_count_reads_as_its_literal(tmp_path: Path) -> None:
+    pa = _engine()
+    query = compiled(tmp_path / "p", COUNTS)
+    notes = ("a", None, "aé👀z")
+    data = tuple((k, 1, text, False, 0.0) for k, text in enumerate(notes))
+    top = 2**63 - 1
+    for values in (
+        (1, 1, 3, "😄", 1, 1, 9),
+        (2, 2**31 - 1, 0, "x", 0, 0, 2),
+        (2**31 - 1, 0, -(2**31), "x", 2, top, top),
+        (1, 1, 1, "x", 1, 1, 0),
+    ):
+        start, length, width, fill, back, before, most = values
+        rows, _ = run(
+            pa,
+            query,
+            orders(pa, data),
+            parameters=dict(zip(COUNT_NAMES, values, strict=True)),
+        )
+        assert (
+            rows
+            == [
+                dict(
+                    id=k,
+                    part=None if text is None else text[start - 1 : start - 1 + length],
+                    padded=None if text is None else text.rjust(width, fill),
+                    earlier=k - back if k >= back else None,
+                    low=max(0, k - before),
+                )
+                for k, text in enumerate(notes)
+            ][:most]
+        )
+
+
+def test_a_count_outside_its_place_is_refused_before_the_engine(
+    tmp_path: Path,
+) -> None:
+    pa = _engine()
+    query = compiled(tmp_path / "p", COUNTS)
+    access = execution.DuckDBArrowInput("orders", orders(pa))
+    held = dict(zip(COUNT_NAMES, (1, 0, 0, "x", 0, 0, 0), strict=True))
+    for name, *refused in (
+        ("start", 0, 2**31),
+        ("length", -1, 2**31),
+        ("width", 2**31),
+        ("fill", "", "xy", 1),
+        ("back", -1, 2**63),
+        ("before", -1, 2**63, None),
+        ("most", -1, 2**63, True),
+    ):
+        ordinal = COUNT_NAMES.index(name)
+        tag = "Text" if name == "fill" else "Int"
+        for value in refused:
+            parameters = {**held, name: value}
+            assert _refusal(query, access=access, parameters=parameters) == (
+                "PIE-R1006",
+                f"parameter_value_mismatch:{ordinal}:{tag}",
+            ), (name, value)
+
+
+WINDOW_VALUES = {
+    "Int": (-5, 5, None),
+    "Text": ("aé", ""),
+    "Bool": (False,),
+    "Float": (-0.0, 0.5),
+    "Date": (date(2024, 2, 29),),
+    "Timestamp": (datetime(2024, 2, 29, 23, 59, 59, 499999),),
+    "Decimal(9, 2)": (Decimal("-12.50"),),
+}
+
+
+@pytest.mark.parametrize("declared", sorted(WINDOW_VALUES))
+def test_a_window_value_is_the_bound_parameter(tmp_path: Path, declared: str) -> None:
+    """The value of a window function is a value, not a count: it binds below 0 too."""
+    pa = _engine()
+    query = compiled(
+        tmp_path / "p",
+        f"query result(k: {declared} | None):\n    from orders\n    select:\n"
+        "        id\n        first = first_value(k) window(order by id)\n"
+        "        earlier = lag(k, 1) window(order by id)\n    order by id\n",
+    )
+    data = tuple((k, k, None, False, 0.0) for k in range(3))
+    for value in WINDOW_VALUES[declared]:
+        rows, _ = run(pa, query, orders(pa, data), parameters={"k": value})
+        assert [_bits(row["first"]) for row in rows] == [_bits(value)] * 3
+        assert [_bits(row["earlier"]) for row in rows] == [
+            _bits(None),
+            _bits(value),
+            _bits(value),
+        ]
+
+
+# (header, the lines of the query, the bound values, the literals in their place)
+STAGED_PARAMETERS = {
+    "filtered-window": (
+        "low: Int, keep: Int",
+        "    let ranked:\n        from orders\n        where amount > {low}\n"
+        "        select:\n            id\n            note\n"
+        "            place = row_number() window(order by amount desc)\n"
+        "    from ranked\n    where place <= {keep}\n    select:\n        id\n"
+        "        note\n        place\n",
+        {"low": 5, "keep": 2},
+        {"low": "5", "keep": "2"},
+    ),
+    "grouped-below": (
+        "word: Text, least: Int",
+        "    let groups:\n        from orders\n"
+        "        where not starts_with(note, {word})\n        group by ok\n"
+        "        select:\n            ok\n            rows = count()\n"
+        "            dear = sum(1 for o in group if o.amount > {least})\n"
+        "    from groups\n    where rows >= {least}\n    select:\n        ok\n"
+        "        rows\n        dear\n        more = rows + {least}\n",
+        {"word": "a", "least": 1},
+        {"word": '"a"', "least": "1"},
+    ),
+    "read-twice": (
+        "cost: Float, blank: Text",
+        "    let picked:\n        from orders\n        select:\n            id\n"
+        "            hit = same_value(price, {cost})\n"
+        "            text = coalesce(note, {blank})\n    let other = picked\n"
+        "    from picked\n    inner join other on other.id == picked.id\n    select:\n"
+        "        id = picked.id\n        hit = other.hit\n        text = picked.text\n",
+        {"cost": 0.0, "blank": "none"},
+        {"cost": "0.0", "blank": '"none"'},
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(STAGED_PARAMETERS))
+def test_a_staged_statement_binds_a_parameter_as_its_literal(
+    tmp_path: Path, case: str
+) -> None:
+    pa = _engine()
+    header, lines, values, literals = STAGED_PARAMETERS[case]
+    bound, _ = run(
+        pa,
+        compiled(
+            tmp_path / "bound",
+            f"query result({header}):\n" + lines.format(**{k: k for k in values}),
+        ),
+        orders(pa),
+        parameters=values,
+    )
+    written = compiled(
+        tmp_path / "written", "query result:\n" + lines.format(**literals)
+    )
+    assert bound
+    assert bag(bound) == bag(run(pa, written, orders(pa))[0])
 
 
 def test_scalar_nullability_conversion_and_choice(tmp_path: Path) -> None:

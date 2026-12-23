@@ -176,7 +176,7 @@ graftable_here! {
     pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpressionOperand { r#ref, site, parent, position, child }
     pietto_plan::_project::project_sql_plan_aggregation::ProjectSQLAggregate { r#ref, aggregation, position, source, arguments, order_by, result, value_type }
     pietto_project_core::_project::aggregate_grouped_schema::ProjectAggregateExpressionAnalysis { definition, item, input_schema, let_scope, upstream_symbol, field, fact, effective_argument, argument_value_types, result_value_type, predicate_expression }
-    pietto_plan::_project::project_sql_plan_results::ProjectSQLResultLimit { r#ref, boundary, source, clause, literal, value, row_count_upper_bound, maximum }
+    pietto_plan::_project::project_sql_plan_results::ProjectSQLResultLimit { r#ref, boundary, source, clause, operand, parameter, value, row_count_upper_bound, maximum }
     pietto_plan::_project::project_sql_plan_results::ProjectSQLOrderItem { r#ref, ordering, position, source, uses, expression, value, determination }
     pietto_emit::_project::project_sql_emission_rows::SQLStageReference { original, port, column, realization, scope }
 }

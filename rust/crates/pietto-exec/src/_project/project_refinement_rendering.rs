@@ -485,24 +485,9 @@ pub fn null_equal(left: &Arc<Expr>, right: &Arc<Expr>) -> Arc<Expr> {
 /// py: `_project/project_refinement_rendering.py:141`
 /// Whether `value` is a `now()` read, the statement clock.
 pub fn _now(value: &RowValue) -> bool {
-    use pietto_emit::_project::project_sql_emission_rows::RowOriginal;
-    use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression as E;
-    match value {
-        RowValue::SQLOperation(op) => {
-            op.kind == "scalar_call"
-                && match &op.original {
-                    RowOriginal::Project(E::ProjectSQLScalarCall(c)) => {
-                        c.callee_symbol.name == "now"
-                    }
-                    RowOriginal::Identity(i) => {
-                        i.callee_symbol.as_ref().is_some_and(|s| s.name == "now")
-                    }
-                    _ => false,
-                }
-                && op.operands.is_empty()
-        }
-        _ => false,
-    }
+    matches!(value, RowValue::SQLOperation(op) if op.kind == "scalar_call"
+        && op.original.callee_name() == Some("now")
+        && op.operands.is_empty())
 }
 
 /// A parameter or `now()` leaf of an original value (`_parameters`).

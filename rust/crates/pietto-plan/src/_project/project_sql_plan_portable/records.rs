@@ -531,7 +531,7 @@ impl Portable for crate::_project::project_sql_plan_results::ProjectSQLHiddenOrd
 impl Portable for crate::_project::project_sql_plan_results::ProjectSQLResultLimit {
     fn type_key(&self) -> &'static str { "crate::_project::project_sql_plan_results::ProjectSQLResultLimit" }
     fn kind(&self, e: &Encoder<'_>) -> R<&'static str> { let _ = e; Ok("project_sql_result_limit") }
-    fn fields(&self, e: &mut Encoder<'_>, kind: &'static str) -> R<Vec<Field>> { let _ = kind; Ok(vec![e.field("ref", &self.r#ref)?, e.field("boundary", &self.boundary)?, e.field("source", &self.source)?, e.field("clause", &self.clause)?, e.field("literal", &self.literal)?, e.field("value", &self.value)?, e.field("row_count_upper_bound", &self.row_count_upper_bound)?, e.field("maximum", &self.maximum)?]) }
+    fn fields(&self, e: &mut Encoder<'_>, kind: &'static str) -> R<Vec<Field>> { let _ = kind; Ok(vec![e.field("ref", &self.r#ref)?, e.field("boundary", &self.boundary)?, e.field("source", &self.source)?, e.field("clause", &self.clause)?, e.field("literal", &self.operand)?, e.field("value", &self.value)?, e.field("row_count_upper_bound", &self.row_count_upper_bound)?, e.field("maximum", &self.maximum)?]) }
 }
 impl Portable for crate::_project::project_sql_plan_results::ProjectSQLResultExport {
     fn type_key(&self) -> &'static str { "crate::_project::project_sql_plan_results::ProjectSQLResultExport" }
@@ -1091,7 +1091,7 @@ impl Portable for pietto_project_core::_project::project_final_outputs::ProjectR
 impl Portable for pietto_project_core::_project::project_final_outputs::ProjectRelationLimit {
     fn type_key(&self) -> &'static str { "pietto_project_core::_project::project_final_outputs::ProjectRelationLimit" }
     fn kind(&self, e: &Encoder<'_>) -> R<&'static str> { let _ = e; Ok("project_relation_limit") }
-    fn fields(&self, e: &mut Encoder<'_>, kind: &'static str) -> R<Vec<Field>> { let _ = kind; Ok(vec![e.field("owner", &self.owner)?, e.field("clause", &self.clause)?, e.field("literal", &self.literal)?, e.field("value", &self.value)?, e.field("row_count_upper_bound", &self.row_count_upper_bound)?]) }
+    fn fields(&self, e: &mut Encoder<'_>, kind: &'static str) -> R<Vec<Field>> { let _ = kind; Ok(vec![e.field("owner", &self.owner)?, e.field("clause", &self.clause)?, e.field("literal", &self.operand)?, e.field("value", &self.value)?, e.field("row_count_upper_bound", &self.row_count_upper_bound)?]) }
 }
 impl Portable for pietto_project_core::_project::project_final_outputs::ProjectSetFullRowUniqueness {
     fn type_key(&self) -> &'static str { "pietto_project_core::_project::project_final_outputs::ProjectSetFullRowUniqueness" }

@@ -424,6 +424,13 @@ pub fn resolved_column_realization(
         domain.insert("min".to_owned(), rows::str_value(&low.to_string()));
         domain.insert("max".to_owned(), rows::str_value(&high.to_string()));
     } else {
+        // MySQL compares the lengths, which a binding can still make different.
+        if inputs
+            .iter()
+            .any(|item| matches!(item.storage.get("length"), Some(Value::Null)))
+        {
+            return Err(("PIE-B1003", "set_column_parameter_width_not_admitted"));
+        }
         if inputs.iter().any(|item| item.storage != storage) {
             return Err(("PIE-B1002", "set_column_storage_mismatch"));
         }
@@ -434,10 +441,6 @@ pub fn resolved_column_realization(
                     .any(|k| item.domain.get(*k) != first.domain.get(*k))
             }) {
                 return Err(("PIE-B1005", "set_column_collation_mismatch"));
-            }
-            // MySQL compares the lengths, which a binding can still make different.
-            if matches!(storage.get("length"), Some(Value::Null)) {
-                return Err(("PIE-B1002", "set_column_storage_mismatch"));
             }
             // With a TEXT in the row, MySQL's hash table for INTERSECT and EXCEPT can end the
             // statement with error 1037 where its buffer is just full.

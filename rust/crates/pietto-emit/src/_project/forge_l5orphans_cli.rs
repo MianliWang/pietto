@@ -3,8 +3,8 @@
 //! whose stage Python reaches only by patching a private name (`MAX_BATCH_BYTES`,
 //! `_validate_output`, `os.geteuid`, `os.replace` and `Path.unlink`, `_protected_current`,
 //! `_batch_output._anonymous`); the file keeps its other rows over the wheel. A MySQL projection
-//! chain that declares a Date reaches no stage after emission that only a VERIFIED document
-//! reaches, and reports what the same header over a WHERE reports; the batch's output limit
+//! chain that declares a type outside the target (a Decimal of scale 31) reaches no stage after
+//! emission that only a VERIFIED document reaches, and reports what the same header over a WHERE reports; the batch's output limit
 //! counts the chain's document. The project is `typed_case(tmp_path / name, "mysql", body,
 //! build=False)`: `tests/fixtures/l5orphans_typed_mysql_contract.json` is the contract that
 //! helper writes (0.2.3 oracle, 2026-12-07).
@@ -34,7 +34,7 @@ enum Route {
     Directory,
 }
 
-/// A row of `_ONCE_A_QUERY_EMITS`: its route, what the chain gets (`typed`), its Date
+/// A row of `_ONCE_A_QUERY_EMITS`: its route, what the chain gets (`typed`), its refused
 /// declarations, whether it reads an upstream query, and the 0.2.1 batch size its limit sits
 /// midway from.
 struct Row {
@@ -221,7 +221,7 @@ fn test_a_typed_mysql_projection_chain_reaches_no_stage_of_an_emitted_query() {
         }
         let dir = scratch();
         let header = (0..row.declarations)
-            .map(|index| format!("p{index}: Date"))
+            .map(|index| format!("p{index}: Decimal(40, 31)"))
             .collect::<Vec<_>>()
             .join(", ");
         let read = if row.upstream {

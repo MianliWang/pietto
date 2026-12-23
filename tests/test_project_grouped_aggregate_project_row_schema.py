@@ -1219,10 +1219,6 @@ _NOPE = "        c = sum(nope)\n"
     (
         # A `let` name in `max`, which a project admits and a file refuses.
         _LET_Q2 + _BY_LABEL + "        m = max(q2)\n" + _NOPE,
-        # A query parameter read through a `let` GROUP BY key.
-        "    select:\n        id\nquery p(lim: Int):\n    from items\n"
-        "    let big = qty > lim\n    group by big\n    select:\n"
-        "        m = count()\n" + _NOPE,
         # A grouped `let` name selected or projected that is no key, which a
         # file refuses (PIE-S2329, PIE-S2102).
         "    let k = qty\n    group by label\n    select:\n        k\n"
@@ -1232,7 +1228,6 @@ _NOPE = "        c = sum(nope)\n"
     ),
     ids=(
         "max_beside_an_error",
-        "parameter_through_a_let_key",
         "selected_non_key_let",
         "projected_non_key_let",
     ),

@@ -1,6 +1,7 @@
 """Complete original named families are the source-side differential reference."""
 
 import json
+from decimal import Decimal
 from typing import Any
 
 import pytest
@@ -305,6 +306,252 @@ def test_integer_order_survives_bundle_replay(
         _assert_order_unqualified(
             tmp_path, query, bundle, source, word=f"recovery_{word}_not_admitted"
         )
+
+
+# A header parameter in a place that holds a literal: its declaration, the query's clauses,
+# values that bind, values that do not, and the targets.
+_TARGETS = ("postgres", "mysql")
+_PLACES = {
+    "limit": (
+        "n: Int",
+        "    select id\n    order by id\n    limit n\n",
+        (0, 2**63 - 1),
+        (-1, 2**63),
+        _TARGETS,
+    ),
+    "frame": (
+        "n: Int",
+        "    select:\n        m = max(id) window(order by id rows n preceding)\n",
+        (0, 2**63 - 1),
+        (-1,),
+        _TARGETS,
+    ),
+    "index": (
+        "n: Int",
+        "    select t = substr(text, n, 2)\n",
+        (1, 2**31 - 1),
+        (0,),
+        _TARGETS,
+    ),
+    "length": (
+        "w: Text",
+        "    where len(w) > id\n    select id\n",
+        ("", "\u00e9x"),
+        (1,),
+        _TARGETS,
+    ),
+    "default": (
+        "w: Text",
+        "    select:\n        t = lag(text, 1, w) window(order by id)\n",
+        ("", "\u00e9x"),
+        (None,),
+        _TARGETS,
+    ),
+    "argument": (
+        "n: Int",
+        "    select c = count(id + n)\n",
+        (0, -5),
+        (None,),
+        _TARGETS,
+    ),
+    "decimal": (
+        "m: Decimal(9, 2) | None",
+        "    where same_value(money, m)\n    select id\n",
+        (Decimal("1.50"), None),
+        (Decimal("1.505"),),
+        _TARGETS,
+    ),
+    "fraction": (
+        "q: Float",
+        "    select c = quantile(id, q)\n",
+        (0.0, 1.0),
+        (1.5, -0.1),
+        _TARGETS[:1],
+    ),
+    "delimiter": (
+        "w: Text",
+        "    select c = string_agg(text, w, order by id)\n",
+        ("", ","),
+        (None,),
+        _TARGETS[:1],
+    ),
+    "string value": (
+        "w: Text",
+        '    select c = string_agg(replace(text, w, w), ",", order by id)\n',
+        ("", ","),
+        (None,),
+        _TARGETS[:1],
+    ),
+    "generator test": (
+        "w: Text",
+        "    group by id\n    select:\n        id\n"
+        "        c = sum(1 for o in group if starts_with(o.text, w))\n",
+        ("", "\u00e9x"),
+        (None,),
+        _TARGETS,
+    ),
+    "conditional sum": (
+        "n: Int",
+        "    group by id\n    select:\n        id\n"
+        "        c = sum(o.id for o in group if o.id > n)\n",
+        (0, 2**63 - 1),
+        (2**63,),
+        _TARGETS,
+    ),
+    "sum argument": ("n: Int", "    select c = sum(id + n)\n", (0,), (None,), _TARGETS),
+    "having": (
+        "n: Int | None",
+        "    group by id\n    select:\n        id\n        c = sum(id)\n    having c > n\n",
+        (0, None),
+        ("1",),
+        _TARGETS,
+    ),
+    "grouped item": (
+        "n: Int | None",
+        "    group by text\n    select:\n        text\n        k = n\n        c = count() + n\n",
+        (0, None),
+        ("1",),
+        _TARGETS[:1],
+    ),
+    # MySQL guards a pad past 256 characters, and no binding may change the statement.
+    "pad width": (
+        "n: Int",
+        '    where len(lpad(text, n, "0")) > len(lpad(text, n + 1, "0"))\n    select id\n',
+        (-1, 3, 257),
+        (None, 2**63),
+        _TARGETS,
+    ),
+    # The SQL writes the argument twice, and the let that it reads with it.
+    "repeated let": (
+        "w: Text",
+        "    let other:\n        from rows\n        select:\n            id\n            text\n"
+        "    let near:\n        capture rows\n        from other\n"
+        "        where other.id == rows.id and other.id > 0 and other.text != w\n"
+        "        select text\n"
+        "    from rows\n    where starts_with(text, scalar near.text)\n    select id\n",
+        ("", "\u00e9x"),
+        (None,),
+        _TARGETS,
+    ),
+    "repeated top": (
+        "n: Int",
+        "    let other:\n        from rows\n        select:\n            id\n            text\n"
+        "    let near:\n        capture rows\n        from other\n"
+        "        where other.id == rows.id and other.id > 0\n"
+        "        select text\n        order by other.id\n        limit n\n"
+        "    from rows\n    where starts_with(text, scalar near.text)\n    select id\n",
+        (0, 2**63 - 1),
+        (-1, 2**63),
+        _TARGETS[:1],
+    ),
+}
+
+
+@pytest.mark.parametrize("policy", ("preserve", "bind-safe"))
+@pytest.mark.parametrize(
+    "target,place",
+    [(target, place) for place, row in _PLACES.items() for target in row[4]],
+)
+def test_a_parameter_replays_and_binds_where_a_literal_stands(
+    tmp_path, target, policy, place
+):
+    import _pietto_sql_emission as probe
+
+    from pietto import execution
+
+    header, clauses, admitted, refused, _ = _PLACES[place]
+    origin = "" if "    from rows\n" in clauses else "    from rows\n"
+    body = f"query result({header}):\n{origin}{clauses}"
+    item = probe.parameterized_fixture(target, body)
+    probe.write_case(tmp_path, item["source"])
+    (tmp_path / "contract.json").write_text(item["contract"], encoding="utf-8")
+    query, bundle = _assert_replays(tmp_path, "query", "result", policy, target)
+    loaded = execution.load_bundle(
+        bundle.payload,
+        expected_pin=bundle.pin,
+        accepted_producer=bundle.producer,
+        accepted_compatibility=bundle.compatibility,
+    )
+    source = json.loads(item["contract"])["sources"][0]
+    access, premise = _unopened(target, source["relation"]["namespace"])
+    route = target + "_rows"
+
+    def bind(found, value):
+        # No connection opens before a row is read.
+        execution.execute(
+            found,
+            route=route,
+            access=access,
+            premise=premise,
+            parameters={header.split(":")[0]: value},
+        ).close()
+
+    for found in (query, loaded):
+        for value in admitted:
+            bind(found, value)
+        for value in refused:
+            with pytest.raises(execution.RequestRejected):
+                bind(found, value)
+    # R2 recovers none of them: MySQL no place that 0.1.11 refused, PostgreSQL no LIMIT.
+    word = {
+        "mysql": "recovery_form_not_admitted",
+        "postgres": "refinement_sql_not_admitted" if place == "limit" else None,
+    }[target]
+    word = {
+        "frame": "internal_refinement_window_function",
+        "repeated let": "refinement_relation_read_not_admitted",
+        "repeated top": "refinement_relation_read_not_admitted",
+    }.get(place, word)
+    if word:
+        _assert_order_unqualified(
+            tmp_path,
+            query,
+            bundle,
+            source,
+            word=word,
+            parameters={header.split(":")[0]: admitted[0]},
+        )
+
+
+@pytest.mark.parametrize("target", _TARGETS)
+def test_a_bound_text_default_gives_the_width_of_the_result(tmp_path, target):
+    """A result column needs its width, which MySQL gives up to 16383 characters. A later
+    expression reads the result before a binding gives the width."""
+    import _pietto_sql_emission as probe
+
+    from pietto import execution
+
+    body = """query result(w: Text):
+    let shifted:
+        from rows
+        select:
+            id
+            t = lag(text, 1, w) window(order by id)
+    from shifted
+    select t = t if id > 1 else "first"
+"""
+    item = probe.parameterized_fixture(target, body)
+    probe.write_case(tmp_path, item["source"])
+    (tmp_path / "contract.json").write_text(item["contract"], encoding="utf-8")
+    query, _ = _assert_replays(tmp_path, "query", "result", "preserve", target)
+    source = json.loads(item["contract"])["sources"][0]
+    access, premise = _unopened(target, source["relation"]["namespace"])
+
+    def bind(value):
+        execution.execute(
+            query,
+            route=target + "_rows",
+            access=access,
+            premise=premise,
+            parameters={"w": value},
+        ).close()
+
+    bind("x" * 16383)
+    if target == "postgres":
+        bind("x" * 16384)
+    else:
+        with pytest.raises(execution.RequestRejected, match="slot_value_out_of_range"):
+            bind("x" * 16384)
 
 
 def test_integer_order_replays_over_an_upstream_distinct(tmp_path):
@@ -654,6 +901,29 @@ def test_a_slot_below_not_replays(tmp_path, target, clauses, slots):
     assert query.slots == slots
 
 
+def _unopened(target, namespace):
+    """The access and premise of a request that opens no connection."""
+    from pietto import execution
+
+    if target == "mysql":
+        return (
+            execution.MySQLAccess(
+                "mysql.example.test",
+                3306,
+                namespace,
+                "reader",
+                "pw",
+                "/ca.pem",
+                "reader",
+            ),
+            execution.MySQLDeploymentPremise((namespace,)),
+        )
+    return (
+        execution.PostgresAccess("postgres.example.test", 5432, "db", "reader", "pw"),
+        execution.PostgresDeploymentPremise((namespace, "pg_catalog")),
+    )
+
+
 @pytest.mark.parametrize("policy", ("preserve", "bind-safe"))
 @pytest.mark.parametrize("form", ("intersect all a, b", "except all a, b, a"))
 def test_a_mysql_set_of_float_rows_loads_and_is_not_recovered(tmp_path, form, policy):
@@ -800,21 +1070,12 @@ def test_decimal_arithmetic_on_a_group_key_compiles_and_replays(tmp_path, target
     assert query.slots == ()
 
 
-def _live_request(tmp_path, query, sources) -> dict[str, Any]:
+def _live_request(tmp_path, query, sources, parameters=None) -> dict[str, Any]:
     """The arguments that both R2 entry points take, over a workspace that does not exist."""
     from pietto import execution
 
     namespace = sources[0]["relation"]["namespace"]
-    if query.dialect == "mysql":
-        access = execution.MySQLAccess(
-            "mysql.example.test", 3306, namespace, "reader", "pw", "/ca.pem", "reader"
-        )
-        premise = execution.MySQLDeploymentPremise((namespace,))
-    else:
-        access = execution.PostgresAccess(
-            "postgres.example.test", 5432, "db", "reader", "pw"
-        )
-        premise = execution.PostgresDeploymentPremise((namespace, "pg_catalog"))
+    access, premise = _unopened(query.dialect, namespace)
     requirements = tuple(
         execution.R2SourceInput(
             namespace,
@@ -840,6 +1101,7 @@ def _live_request(tmp_path, query, sources) -> dict[str, Any]:
         "access": access,
         "premise": premise,
         "limits": execution.ExecutionLimits(),
+        "parameters": parameters,
     }
 
 
@@ -857,11 +1119,11 @@ def _recovery(bundle) -> dict[str, Any]:
     }
 
 
-def _assert_order_unqualified(tmp_path, query, bundle, *sources, word):
+def _assert_order_unqualified(tmp_path, query, bundle, *sources, word, parameters=None):
     """Both R2 entry points must reject the form before opening the workspace."""
     from pietto import execution
 
-    request = _live_request(tmp_path, query, sources)
+    request = _live_request(tmp_path, query, sources, parameters)
     with pytest.raises(execution.RequestRejected) as save:
         execution.save_recoverable(**request)
     with pytest.raises(execution.RequestRejected) as restore:

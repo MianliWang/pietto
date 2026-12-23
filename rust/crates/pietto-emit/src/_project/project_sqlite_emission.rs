@@ -83,8 +83,8 @@ use crate::_project::project_sqlite_contract::{
 };
 use crate::_project::project_sqlite_range::{self as ranges, Bounds};
 use crate::_project::project_sqlite_sql::{
-    ARITHMETIC, Bound, FUNCTIONS, GUARDED, LOGICAL, MAX_INT, OPERATORS, SQLiteAbs, SQLiteAggregate,
-    SQLiteArithmetic, SQLiteBetween, SQLiteColumn, SQLiteComparison, SQLiteExists,
+    ARITHMETIC, Bound, Count, FUNCTIONS, GUARDED, LOGICAL, MAX_INT, OPERATORS, SQLiteAbs,
+    SQLiteAggregate, SQLiteArithmetic, SQLiteBetween, SQLiteColumn, SQLiteComparison, SQLiteExists,
     SQLiteExpression, SQLiteFrame, SQLiteIsNull, SQLiteJoin, SQLiteKey, SQLiteLimit, SQLiteLiteral,
     SQLiteLogical, SQLiteMembership, SQLiteNegative, SQLiteNested, SQLiteNot, SQLiteParameter,
     SQLiteQualify, SQLiteResult, SQLiteScalar, SQLiteSelect, SQLiteWindow, Subject, Token, UNITS,
@@ -679,13 +679,31 @@ struct Qualification<'a> {
 pub struct _Window {
     pub function: String,
     pub argument: Option<(Arc<Ref>, usize)>,
-    pub count: Option<(i64, Arc<Ref>)>,
-    pub default: Option<(Id<LiteralExpr>, Arc<Ref>)>,
+    pub count: Option<(Count<i64>, Arc<Ref>)>,
+    pub default: Option<(LagDefault, Arc<Ref>)>,
     pub partitions: Vec<(Arc<Ref>, WindowKey)>,
     pub orders: Vec<(Arc<Ref>, WindowKey, bool)>,
-    pub frame: Option<(String, Bound, Bound)>,
+    pub frame: Option<(String, Bound<i64>, Bound<i64>)>,
+}
+/// The default of a `lag` or `lead`: a literal, or a header parameter's position.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub enum LagDefault {
+    Literal(Id<LiteralExpr>),
+    Parameter(i64),
 }
 impl _Window {
+    /// The header parameters that it reads.
+    fn parameters(&self) -> impl Iterator<Item = i64> + '_ {
+        let bounds = (self.frame.iter()).flat_map(|(_, start, end)| [&start.1, &end.1]);
+        let default = (self.default.iter()).filter_map(|(default, _)| match default {
+            LagDefault::Literal(_) => None,
+            LagDefault::Parameter(parameter) => Some(*parameter),
+        });
+        (self.count.iter().map(|(count, _)| count))
+            .chain(bounds.flatten())
+            .filter_map(|count| count.parameter().copied())
+            .chain(default)
+    }
     /// py: line 421: the frame starts at UNBOUNDED PRECEDING and ends at CURRENT ROW or
     /// UNBOUNDED FOLLOWING, so it only grows.
     pub fn monotone(&self) -> bool {
@@ -702,10 +720,10 @@ impl _Window {
         let Some((unit, start, end)) = &self.frame else {
             return false;
         };
-        let offset = |b: &Bound| match b.0.as_str() {
-            "current_row" => Some(0),
-            "offset_preceding" => b.1.map(|n| -i128::from(n)),
-            "offset_following" => b.1.map(i128::from),
+        let offset = |(kind, offset): &Bound<i64>| match (kind.as_str(), offset) {
+            ("current_row", _) => Some(0),
+            ("offset_preceding", Some(Count::Static(n))) => Some(-i128::from(*n)),
+            ("offset_following", Some(Count::Static(n))) => Some(i128::from(*n)),
             _ => None,
         };
         let (Some(first), Some(last)) = (offset(start), offset(end)) else {
@@ -1393,6 +1411,10 @@ impl<'a> _View<'a> {
             let timestamp = input.as_deref() == Some("Timestamp");
             let calendar = timestamp || input.as_deref() == Some("Date");
             match (function, output) {
+                // A None takes the type the call asks for, and no field to read a part of.
+                _ if calendar && matches!(literal_of(self.ast, arg), Some(LiteralValue::None)) => {
+                    return None;
+                }
                 ("date_of", "Date") if timestamp => return Some((function, true)),
                 ("year" | "month" | "day", "Int") if calendar => return Some((function, false)),
                 ("hour" | "minute", "Int") if timestamp => return Some((function, false)),
@@ -1432,11 +1454,13 @@ impl<'a> _View<'a> {
                         .and_then(glob_pattern)
                         .is_some()
             }
-            // Only repeat a field or literal, never a nested call or binding.
+            // Only repeat a field, literal or parameter, never a nested call.
             "lpad" => {
                 output == "Text"
                     && _tag(args[0]).as_deref() == Some("Text")
-                    && (self.direct(args[0]).is_some() || literal_of(self.ast, args[0]).is_some())
+                    && (self.direct(args[0]).is_some()
+                        || literal_of(self.ast, args[0]).is_some()
+                        || matches!(args[0], E::ProjectSQLParameterRead(_)))
                     && padding(
                         literal_of(self.ast, args[1])?,
                         literal_of(self.ast, args[2])?,
@@ -1835,9 +1859,7 @@ impl<'a> _View<'a> {
             || arguments.len() != window.arguments.len()
             || used.len() > 1
             || arguments.iter().enumerate().any(|(position, a)| {
-                a.parameter.is_some()
-                    || a.position != position as i64
-                    || !Arc::ptr_eq(&a.r#ref, &window.arguments[position])
+                a.position != position as i64 || !Arc::ptr_eq(&a.r#ref, &window.arguments[position])
             })
         {
             return Ok(None);
@@ -1854,20 +1876,25 @@ impl<'a> _View<'a> {
                 }
                 continue;
             }
-            let Expr::LiteralExpr(literal) = arg.expression else {
-                return Ok(None);
-            };
             if role == "default"
                 && matches!(function, "lag" | "lead")
                 && arg.position == 2
                 && arg.r#use.is_none()
                 && count.is_some()
             {
-                let value = &self.ast.get(literal).value;
-                if !matches!(value, LiteralValue::None) && literal_text(value, false).is_none() {
-                    return Ok(None);
-                }
-                default = Some((literal, arg.r#ref.clone()));
+                let found = match (&arg.parameter, arg.expression) {
+                    (Some(p), _) if TYPES.contains(&p.tag.as_str()) => {
+                        LagDefault::Parameter(p.ordinal)
+                    }
+                    (None, Expr::LiteralExpr(literal))
+                        if matches!(self.ast.get(literal).value, LiteralValue::None)
+                            || literal_text(&self.ast.get(literal).value, false).is_some() =>
+                    {
+                        LagDefault::Literal(literal)
+                    }
+                    _ => return Ok(None),
+                };
+                default = Some((found, arg.r#ref.clone()));
                 continue;
             }
             if arg.r#use.is_some()
@@ -1879,16 +1906,25 @@ impl<'a> _View<'a> {
             {
                 return Ok(None);
             }
-            let Some(n) =
-                int_literal(&self.ast.get(literal).value).and_then(|n| i64::try_from(n).ok())
-            else {
-                return Ok(None);
+            let found = match (&arg.parameter, arg.expression) {
+                (Some(parameter), _) => Count::Parameter(parameter.ordinal),
+                (None, Expr::LiteralExpr(literal)) => {
+                    match int_literal(&self.ast.get(literal).value).map(i64::try_from) {
+                        Some(Ok(n)) => Count::Static(n),
+                        _ => return Ok(None),
+                    }
+                }
+                _ => return Ok(None),
             };
-            count = Some((n, arg.r#ref.clone()));
+            count = Some((found, arg.r#ref.clone()));
         }
         if arguments.len()
             != used.len() + usize::from(count.is_some()) + usize::from(default.is_some())
-            || !window_signature(function, !used.is_empty(), count.as_ref().map(|(n, _)| *n))
+            || !window_signature(
+                function,
+                !used.is_empty(),
+                count.as_ref().map(|(n, _)| n.sample()),
+            )
         {
             return Ok(None);
         }
@@ -1931,7 +1967,8 @@ impl<'a> _View<'a> {
             {
                 return Ok(None);
             }
-            let mut bounds: Vec<Bound> = Vec::new();
+            let mut reads = policy.frame_parameters.iter();
+            let mut bounds: Vec<Bound<i64>> = Vec::new();
             for bound in [resolved.start, resolved.end] {
                 let Some(bound) = bound else {
                     return Ok(None);
@@ -1940,20 +1977,20 @@ impl<'a> _View<'a> {
                 let kind = bound.kind.value();
                 let mut offset = None;
                 if kind.starts_with("offset_") {
-                    let value = match bound.offset {
+                    offset = match bound.offset {
                         Some(Expr::LiteralExpr(literal)) => {
-                            int_literal(&self.ast.get(literal).value)
+                            (int_literal(&self.ast.get(literal).value))
+                                .and_then(|value| i64::try_from(value).ok())
+                                .filter(|value| *value >= 0)
+                                .map(Count::Static)
+                        }
+                        Some(Expr::ParameterRefExpr(_)) => {
+                            (reads.next()).map(|read| Count::Parameter(read.parameter.ordinal))
                         }
                         _ => None,
                     };
-                    match value {
-                        Some(value)
-                            if unit.value() != "range"
-                                && (0..=i128::from(MAX_INT)).contains(&value) =>
-                        {
-                            offset = Some(value as i64);
-                        }
-                        _ => return Ok(None),
+                    if offset.is_none() || unit.value() == "range" {
+                        return Ok(None);
                     }
                 }
                 bounds.push((kind.to_owned(), offset));
@@ -1967,8 +2004,8 @@ impl<'a> _View<'a> {
             let (unit, start, end) = WHOLE;
             let whole = (
                 unit.to_owned(),
-                (start.0.to_owned(), start.1),
-                (end.0.to_owned(), end.1),
+                (start.to_owned(), None),
+                (end.to_owned(), None),
             );
             if frame.as_ref() != Some(&whole) {
                 return Ok(None);
@@ -2060,7 +2097,10 @@ impl<'a> _View<'a> {
             }
         }
         nodes += plan.order_items.len()
-            + usize::from(!plan.result_limits.is_empty())
+            + plan.result_limits.len()
+            + (plan.result_limits.iter())
+                .filter(|limit| limit.parameter.is_some())
+                .count()
             + plan.distincts.len();
         let mut depth = 0;
         let mut pending: Vec<(Counted, usize)> =
@@ -2099,6 +2139,7 @@ impl<'a> _View<'a> {
                         .argument
                         .iter()
                         .map(|_| Counted::Leaf)
+                        .chain(found.parameters().map(|_| Counted::Leaf))
                         .chain(
                             found
                                 .partitions
@@ -3004,6 +3045,12 @@ impl Checker<'_> {
                 .iter()
                 .map(|a| view.expression(a))
                 .collect();
+            // A delimiter or a fraction that a header parameter gives; the database checks the
+            // fraction's range.
+            let parameter = |node: &ProjectSQLExpression, tag: &str| {
+                matches!(node, E::ProjectSQLParameterRead(read) if read.parameter.tag == tag
+                    && read.value_type.nullability == EffectiveNullability::NonNull)
+            };
             // Rows are checked independently by rules 9 and 9b. Never
             // admit an aggregate as an argument to another aggregate.
             let admitted = aggregate.order_by.is_empty()
@@ -3021,7 +3068,11 @@ impl Checker<'_> {
                     ("string_agg", [value, delimiter]) => {
                         view.direct(value).is_some()
                             && _tag(value).as_deref() == Some("Text")
-                            && matches!(literal_of(self.ast, delimiter), Some(LiteralValue::Str(_)))
+                            && (parameter(delimiter, "Text")
+                                || matches!(
+                                    literal_of(self.ast, delimiter),
+                                    Some(LiteralValue::Str(_))
+                                ))
                             && aggregate.order_by.iter().all(|item| {
                                 let arg = view.expression(item);
                                 view.direct(arg).is_some()
@@ -3042,9 +3093,10 @@ impl Checker<'_> {
                         _tag(value).as_deref() == Some("Int")
                             && view.direct(value).is_some()
                             && arguments.get(1).is_none_or(|q| {
-                                literal_of(self.ast, q)
-                                    .and_then(LiteralValue::binary64)
-                                    .is_some_and(|f| (0.0..=1.0).contains(&f))
+                                parameter(q, "Float")
+                                    || literal_of(self.ast, q)
+                                        .and_then(LiteralValue::binary64)
+                                        .is_some_and(|f| (0.0..=1.0).contains(&f))
                             })
                     }
                     ("count_distinct", [_, ..]) => {
@@ -3151,7 +3203,11 @@ impl Checker<'_> {
             match view.projections.get(&export.r#ref) {
                 None => sites.push((&*export.r#ref, self.statement.clone())),
                 Some(projection)
-                    if literal_of(self.ast, view.expression(&projection.expression)).is_none() =>
+                    if !matches!(
+                        view.expression(&projection.expression),
+                        E::ProjectSQLParameterRead(_)
+                    ) && literal_of(self.ast, view.expression(&projection.expression))
+                        .is_none() =>
                 {
                     sites.push((
                         &*projection.r#ref,
@@ -3204,8 +3260,7 @@ impl Checker<'_> {
     /// py: line 1279
     fn result_limits(&self) {
         for limit in &self.plan.result_limits {
-            let literal = &self.ast.get(limit.literal).value;
-            if !(matches!(literal, LiteralValue::Int(_)) && 0 <= limit.value) {
+            if limit.value.is_some_and(|value| value < 0) {
                 let at = Some(self.ast.get(limit.clause).span.clone());
                 let detail = "limit_not_admitted";
                 self.fail(
@@ -3238,7 +3293,7 @@ impl Checker<'_> {
             || computed;
         for (rule, key, needed) in [
             (17.0, "operator_environment", operators),
-            (18.0, "parameter_protocol", !self.reads.is_empty()),
+            (18.0, "parameter_protocol", !plan.parameters.is_empty()),
         ] {
             let found: Vec<_> = statement.iter().filter(|p| p.key == key).collect();
             if needed && found.is_empty() {
@@ -3248,7 +3303,17 @@ impl Checker<'_> {
                 self.fail_at(rule, "PIE-B1005", &format!("{key}_premise_mismatch"));
             }
         }
-        if self.reads.len() as i64 > limits.parameters {
+        let window = plan
+            .window_arguments
+            .iter()
+            .filter(|a| a.parameter.is_some());
+        let frames = plan
+            .window_policies
+            .iter()
+            .map(|p| p.frame_parameters.len());
+        let limited = plan.result_limits.iter().filter(|l| l.parameter.is_some());
+        let reads = self.reads.len() + window.count() + frames.sum::<usize>() + limited.count();
+        if reads as i64 > limits.parameters {
             self.fail_at(19.0, "PIE-B1007", "parameter_occurrence_limit_exceeded");
         }
         if plan.sources.is_empty() && !plan.values_bodies.is_empty() {
@@ -3818,6 +3883,22 @@ impl Builder<'_, '_> {
         number(self.subjects, r#ref)
     }
 
+    fn parameter(&mut self, parameter: i64, subject: &Arc<Ref>) -> Arc<SQLiteParameter> {
+        let next = self.numbers.len() as i64 + 1;
+        Arc::new(SQLiteParameter {
+            number: *self.numbers.entry(parameter).or_insert(next),
+            parameter,
+            subject: self.number(subject),
+        })
+    }
+
+    fn count(&mut self, count: Count<i64>, subject: &Arc<Ref>) -> Count {
+        match count {
+            Count::Static(value) => Count::Static(value),
+            Count::Parameter(ordinal) => Count::Parameter(self.parameter(ordinal, subject)),
+        }
+    }
+
     fn aggregate(
         &mut self,
         found: &ProjectSQLAggregate,
@@ -3918,12 +3999,8 @@ impl Builder<'_, '_> {
                 })));
             }
             E::ProjectSQLParameterRead(e) => {
-                let next = self.numbers.len() as i64 + 1;
-                let number = *self.numbers.entry(e.parameter.ordinal).or_insert(next);
-                let subject = self.number(subject);
-                return Ok(SQLiteExpression::SQLiteParameter(Arc::new(
-                    SQLiteParameter { number, subject },
-                )));
+                let node = self.parameter(e.parameter.ordinal, subject);
+                return Ok(SQLiteExpression::SQLiteParameter(node));
             }
             _ => {}
         }
@@ -4121,6 +4198,21 @@ impl Builder<'_, '_> {
     fn window(&mut self, found: &ProjectSQLWindow) -> Got<SQLiteExpression> {
         let view = self.view;
         let admitted = view.window(found)?.ok_or(Missing)?;
+        // The placeholders are numbered in rendering order: the arguments, then the frame.
+        let argument = (admitted.argument.as_ref())
+            .map(|(r#use, field)| view.column(*field, self.number(r#use)));
+        let count = (admitted.count).map(|(n, r)| (self.count(n, &r), self.number(&r)));
+        let default = admitted.default.map(|(default, r)| match default {
+            LagDefault::Literal(literal) => {
+                SQLiteExpression::SQLiteLiteral(Arc::new(SQLiteLiteral {
+                    value: view.ast.get(literal).value.clone(),
+                    subject: self.number(&r),
+                }))
+            }
+            LagDefault::Parameter(parameter) => {
+                SQLiteExpression::SQLiteParameter(self.parameter(parameter, &r))
+            }
+        });
         let mut partition_by = Vec::new();
         for (r#use, field) in &admitted.partitions {
             let subject = self.number(r#use);
@@ -4133,13 +4225,14 @@ impl Builder<'_, '_> {
             let column = self.window_key(field, subject)?;
             order_by.push(self.key(column, Some(*descending), subject)?);
         }
-        let argument = (admitted.argument.as_ref())
-            .map(|(r#use, field)| view.column(*field, self.number(r#use)));
         let frame = admitted.frame.map(|(unit, start, end)| {
+            let mut bound = |(kind, offset): Bound<i64>| {
+                (kind, offset.map(|offset| self.count(offset, &found.policy)))
+            };
             Arc::new(SQLiteFrame {
                 unit,
-                start,
-                end,
+                start: bound(start),
+                end: bound(end),
                 subject: self.number(&found.policy),
             })
         });
@@ -4148,13 +4241,8 @@ impl Builder<'_, '_> {
         Ok(SQLiteExpression::SQLiteWindow(Arc::new(SQLiteWindow {
             function: accumulator(admitted.function, tag.as_deref()),
             argument,
-            count: admitted.count.map(|(n, r)| (n, self.number(&r))),
-            default: admitted.default.map(|(literal, r)| {
-                Arc::new(SQLiteLiteral {
-                    value: view.ast.get(literal).value.clone(),
-                    subject: self.number(&r),
-                })
-            }),
+            count,
+            default,
             partition_by,
             order_by,
             frame,
@@ -4314,12 +4402,18 @@ pub fn _expected_ast(
         let subject = builder.number(&item.r#ref);
         order_by.push(builder.key(column, Some(descending), subject)?);
     }
-    let limit = plan.result_limits.first().map(|found| {
-        Arc::new(SQLiteLimit {
-            value: found.value,
-            subject: builder.number(&found.r#ref),
+    let limit = (plan.result_limits.first())
+        .map(|found| {
+            let value = match &found.parameter {
+                None => Count::Static(found.value.ok_or(Missing)?),
+                Some(read) => Count::Parameter(read.parameter.ordinal),
+            };
+            Ok(Arc::new(SQLiteLimit {
+                value: builder.count(value, &found.r#ref),
+                subject: builder.number(&found.r#ref),
+            }))
         })
-    });
+        .transpose()?;
     let mut joins = Vec::new();
     for (alias, join) in (1..).zip(&view.joins) {
         let on = join
@@ -4390,32 +4484,18 @@ fn subject_ref(subjects: &Subjects, subject: Subject) -> Option<&Arc<Ref>> {
     }
 }
 
-/// `reads[subject].parameter` of a parameter node.
+/// The header parameter that a parameter node reads.
 fn parameter_of<'p>(
     plan: &'p ProjectSQLPlan,
-    subjects: &Subjects,
-    subject: Subject,
+    node: &SQLiteParameter,
 ) -> Got<&'p Arc<ProjectSQLQueryParameter>> {
-    let r#ref = subject_ref(subjects, subject).ok_or(Missing)?;
-    match plan
-        .expressions
-        .iter()
-        .rev()
-        .find(|e| Arc::ptr_eq(e.r#ref(), r#ref))
-    {
-        Some(E::ProjectSQLParameterRead(read)) => Ok(&read.parameter),
-        _ => Err(Missing),
-    }
+    let position = usize::try_from(node.parameter).map_err(|_| Missing)?;
+    plan.parameters.get(position).ok_or(Missing)
 }
 
 /// py: `_project/project_sqlite_emission.py:1686`: the AST's own SQL rules, over the plan's
 /// `Text` fields and parameters, and its size as counted from the plan.
-pub fn _holds(
-    ast: &Ast,
-    statement: &SQLiteSelect,
-    plan: &ProjectSQLPlan,
-    subjects: &Subjects,
-) -> Got<bool> {
+pub fn _holds(ast: &Ast, statement: &SQLiteSelect, plan: &ProjectSQLPlan) -> Got<bool> {
     let view = _View::new(ast, plan);
     let fields = (view.ports.iter().enumerate())
         .filter(|(_, port)| binary_collation(_type_name(port).as_deref()))
@@ -4423,15 +4503,7 @@ pub fn _holds(
         .collect();
     let mut texts = BTreeSet::new();
     for node in _parameters(statement) {
-        let Some(r#ref) = subject_ref(subjects, node.subject) else {
-            continue;
-        };
-        if plan
-            .expressions
-            .iter()
-            .any(|e| Arc::ptr_eq(e.r#ref(), r#ref))
-            && binary_collation(Some(&parameter_of(plan, subjects, node.subject)?.tag))
-        {
+        if binary_collation(Some(&parameter_of(plan, &node)?.tag)) {
             texts.insert(node.number);
         }
     }
@@ -4441,6 +4513,17 @@ pub fn _holds(
 
 /// py: `_project/project_sqlite_emission.py:1707`: each parameter node in rendering order.
 pub fn _parameters(ast: &SQLiteSelect) -> Vec<Arc<SQLiteParameter>> {
+    (nodes(ast).into_iter())
+        .filter_map(|node| match node {
+            SQLiteExpression::SQLiteParameter(parameter) => Some(parameter),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Every node that may hold a parameter, as often as the SQL writes it and in that order: neither
+/// an ON nor a key does.
+fn nodes(ast: &SQLiteSelect) -> Vec<SQLiteExpression> {
     let mut found = Vec::new();
     let mut pending: Vec<_> = ast
         .results
@@ -4449,18 +4532,57 @@ pub fn _parameters(ast: &SQLiteSelect) -> Vec<Arc<SQLiteParameter>> {
         .chain(ast.r#where.clone())
         .chain(ast.having.clone())
         .chain(ast.qualify.iter().map(|q| q.bound.clone()))
+        .chain(
+            (ast.limit.iter())
+                .filter_map(|limit| limit.value.parameter().cloned())
+                .map(SQLiteExpression::SQLiteParameter),
+        )
         .collect();
     pending.reverse();
     while let Some(node) = pending.pop() {
-        if let SQLiteExpression::SQLiteParameter(parameter) = node {
-            found.push(parameter);
-        } else {
-            pending.extend(
-                super::project_sqlite_sql::_children(&node)
-                    .into_iter()
-                    .rev(),
-            );
+        pending.extend(super::project_sqlite_sql::repeated(&node).cloned());
+        pending.extend(
+            super::project_sqlite_sql::_children(&node)
+                .into_iter()
+                .rev(),
+        );
+        found.push(node);
+    }
+    found
+}
+
+/// The parameters that give a `substr` index, a window count, a frame offset or a LIMIT, in
+/// rendering order, each with the least value that its place admits; every binding checks them.
+pub fn counts(ast: &SQLiteSelect) -> Vec<(Arc<SQLiteParameter>, i64)> {
+    let mut found = Vec::new();
+    let mut keep = |parameter: Option<&Arc<SQLiteParameter>>, least| {
+        found.extend(parameter.map(|node| (node.clone(), least)));
+    };
+    for node in nodes(ast) {
+        match &node {
+            SQLiteExpression::SQLiteScalar(call) if call.function == "substr" => {
+                for (index, least) in call.arguments.iter().skip(1).zip([1, 0]) {
+                    if let SQLiteExpression::SQLiteParameter(parameter) = index {
+                        keep(Some(parameter), least);
+                    }
+                }
+            }
+            SQLiteExpression::SQLiteWindow(window) => {
+                if let Some((count, _)) = &window.count {
+                    let positive = matches!(window.function.as_str(), "ntile" | "nth_value");
+                    keep(count.parameter(), i64::from(positive));
+                }
+                if let Some(frame) = &window.frame {
+                    for (_, offset) in [&frame.start, &frame.end] {
+                        keep(offset.as_ref().and_then(Count::parameter), 0);
+                    }
+                }
+            }
+            _ => {}
         }
+    }
+    if let Some(limit) = &ast.limit {
+        keep(limit.value.parameter(), 0);
     }
     found
 }
@@ -4704,10 +4826,10 @@ pub fn _columns(artifact: &SQLiteArtifact) -> Got<Vec<Value>> {
                 ensure(tag.is_some())?;
                 let (storage, domain) = match window.function.as_str() {
                     "min" | "max" | "first_value" | "last_value" | "nth_value" | "lag" | "lead"
-                        if window
-                            .default
-                            .as_ref()
-                            .is_none_or(|d| matches!(d.value, LiteralValue::None)) =>
+                        if window.default.as_ref().is_none_or(|d| {
+                            matches!(d, SQLiteExpression::SQLiteLiteral(l)
+                                    if matches!(l.value, LiteralValue::None))
+                        }) =>
                     {
                         read(&window.argument.clone().map(SQLiteExpression::SQLiteColumn))?
                     }
@@ -4823,10 +4945,24 @@ pub fn _document(artifact: &SQLiteArtifact) -> Got<Vec<u8>> {
         .iter()
         .filter(|t| t.kind == "parameter")
         .collect();
-    let numbers: HashMap<Subject, i64> = _parameters(&artifact.ast)
-        .iter()
-        .map(|node| (node.subject, node.number))
+    // A checked `Float` operation writes its operands several times: each writing is a read.
+    // The bounds of one frame have one subject, so the text tells them apart.
+    let read: HashMap<(Subject, Vec<u8>), Arc<SQLiteParameter>> = _parameters(&artifact.ast)
+        .into_iter()
+        .map(|node| {
+            (
+                (node.subject, format!("?{}", node.number).into_bytes()),
+                node,
+            )
+        })
         .collect();
+    let nodes = (placeholders.iter())
+        .map(|token| {
+            let span = usize::try_from(token.start).ok()?..usize::try_from(token.end).ok()?;
+            read.get(&(token.subject, artifact.sql.get(span)?.to_vec()))
+        })
+        .map(|node| node.ok_or(Missing))
+        .collect::<Got<Vec<_>>>()?;
     let mut requirements = Vec::new();
     for (i, demand) in artifact.assessment.assessment.demands.iter().enumerate() {
         let evidence = (demand.aspects.iter())
@@ -4844,8 +4980,8 @@ pub fn _document(artifact: &SQLiteArtifact) -> Got<Vec<u8>> {
         ]));
     }
     let mut parameter_uses = Vec::new();
-    for (i, token) in placeholders.iter().enumerate() {
-        let parameter = parameter_of(plan, subjects, token.subject)?;
+    for (i, (token, node)) in placeholders.iter().zip(&nodes).enumerate() {
+        let parameter = parameter_of(plan, node)?;
         requirements.push(object(vec![
             ("denominator", string("generated")),
             ("ordinal", int(i as i64)),
@@ -4868,10 +5004,7 @@ pub fn _document(artifact: &SQLiteArtifact) -> Got<Vec<u8>> {
                     ("parameter", int(parameter.ordinal)),
                 ]),
             ),
-            (
-                "server_index",
-                int(*numbers.get(&token.subject).ok_or(Missing)?),
-            ),
+            ("server_index", int(node.number)),
             (
                 "physical_type",
                 string(lookup(STORAGES, &parameter.tag).ok_or(Missing)?),
@@ -4945,29 +5078,43 @@ pub fn _document(artifact: &SQLiteArtifact) -> Got<Vec<u8>> {
         ),
     ];
     if !plan.parameters.is_empty() {
-        let mut written = HashMap::new();
-        for token in &placeholders {
-            let read = subject_ref(subjects, token.subject).ok_or(Missing)?;
-            *written.entry(id_of(read)).or_insert(0) += 1;
-        }
         let parameters = (plan.parameters.iter())
             .map(|p| {
-                // In plan order, each read as often as a check repeats it.
-                let reads = (plan.expressions.iter())
-                    .filter(|e| matches!(e, E::ProjectSQLParameterRead(read) if Arc::ptr_eq(&read.parameter, p)))
-                    .flat_map(|e| vec![_ref(Some(e.r#ref())); written.get(&id_of(e.r#ref())).copied().unwrap_or(0)])
+                let mut reads: Vec<_> = (nodes.iter())
+                    .filter(|node| node.parameter == p.ordinal)
+                    .filter_map(|node| subject_ref(subjects, node.subject))
                     .collect();
+                // In plan order, as every target lists them; a LIMIT is the last.
+                reads.sort_by_key(|read| {
+                    let kinds = ["expression", "window_argument", "window_policy"];
+                    let kind = kinds.iter().position(|kind| *kind == read.kind.value());
+                    (kind.unwrap_or(kinds.len()), read.position)
+                });
+                let reads = reads.into_iter().map(|read| _ref(Some(read))).collect();
                 object(vec![
                     ("parameter", int(p.ordinal)),
                     ("name", string(&ast.get(p.declaration).name)),
                     ("tag", string(&p.tag)),
-                    ("nullable", Value::Bool(p.value_type.nullability.value() == "nullable")),
+                    (
+                        "nullable",
+                        Value::Bool(p.value_type.nullability.value() == "nullable"),
+                    ),
                     ("reads", Value::Array(reads)),
                 ])
             })
             .collect();
         document.push(("parameters", Value::Array(parameters)));
-        document.push(("binding_obligations", Value::Array(Vec::new())));
+        let obligations = (counts(&artifact.ast).into_iter().enumerate())
+            .map(|(i, (node, _))| {
+                object(vec![
+                    ("obligation", int(i as i64)),
+                    ("kind", string("structural_count_interval")),
+                    ("subject", subject_value(subjects, node.subject)),
+                    ("parameters", Value::Array(vec![int(node.parameter)])),
+                ])
+            })
+            .collect();
+        document.push(("binding_obligations", Value::Array(obligations)));
     }
     let mut data = contract::canonical(&object(document)).map_err(|_| Missing)?;
     data.push(b'\n');
@@ -4984,7 +5131,7 @@ pub fn verify_artifact(artifact: &SQLiteArtifact) -> bool {
         let expected = _expected_ast(ast, plan, &artifact.contract, &mut subjects)?;
         if subjects.len() != artifact.subjects.len()
             || !same_select(&expected, &artifact.ast)
-            || !_holds(ast, &artifact.ast, plan, &artifact.subjects)?
+            || !_holds(ast, &artifact.ast, plan)?
             || render(&artifact.ast) != (artifact.sql.clone(), artifact.tokens.clone())
         {
             return Ok(false);
@@ -5082,7 +5229,7 @@ pub fn emit_sqlite_sql(
     };
     let mut subjects = Subjects::new();
     let built = _expected_ast(ast, plan, &contract, &mut subjects)
-        .and_then(|statement| Ok((_holds(ast, &statement, plan, &subjects)?, statement)));
+        .and_then(|statement| Ok((_holds(ast, &statement, plan)?, statement)));
     let statement = match built {
         Ok((true, statement)) => statement,
         _ => return blocked("PIE-B1008", "internal_plan_ast_correspondence"),

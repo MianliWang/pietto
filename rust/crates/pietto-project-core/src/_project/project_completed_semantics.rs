@@ -4254,10 +4254,12 @@ fn compiled_repeatable_operands(
     tag: &str,
     children: &[impl std::borrow::Borrow<Address>],
 ) -> _Compiled<bool> {
-    if children
-        .iter()
-        .all(|child| matches!(child.borrow().kind.as_str(), "read" | "literal"))
-    {
+    if children.iter().all(|child| {
+        matches!(
+            child.borrow().kind.as_str(),
+            "read" | "literal" | "parameter_read"
+        )
+    }) {
         return Ok(true);
     }
     match children {
@@ -4678,39 +4680,6 @@ pub fn compiled_float_key_admitted(
         && _compiled_float_key_cell(port, records)?.is_some())
 }
 
-/// py: `_project/project_completed_semantics.py:3389`. Whether this argument of aggregate
-/// `function` reads a query parameter, below an operation or through a `let:` value, which
-/// compile_query refuses (PIE-S2355) except through a `let:` name that is the whole argument of
-/// `count`, `avg`, `min` or `max`.
-pub fn _reads_a_parameter(
-    records: &_CompiledRecords,
-    function: Option<&str>,
-    address: &Address,
-) -> _Compiled<bool> {
-    #[cfg(feature = "forge-hooks")]
-    if let Some(replaced) = crate::_project::forge_hooks::hook::<
-        fn(&_CompiledRecords, Option<&str>, &Address) -> _Compiled<bool>,
-    >("semantics._reads_a_parameter")
-    {
-        return replaced(records, function, address);
-    }
-    if address.kind == "read" && matches!(function, Some("count" | "avg" | "min" | "max")) {
-        return Ok(false);
-    }
-    let address = _let_value(records, address)?;
-    if address.kind == "parameter_read" {
-        return Ok(true);
-    }
-    if address.kind == "operation" {
-        for operand in _compiled_tuple(_compiled_at(records, &address)?.get("operands")?)? {
-            if _reads_a_parameter(records, None, _compiled_address(operand)?)? {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
-
 /// py: `_project/project_completed_semantics.py:3406`. What `address` holds when it reads a
 /// `let:` name of its own statement: the `let:` value, through the stages that carry it on, a
 /// GROUP BY key included; `address` itself for a read of an input field, of an aggregate value
@@ -5011,6 +4980,35 @@ pub fn _spread_cell(
         return Ok(None);
     }
     port.mysql_compiled_spread_cell(records, entry)
+}
+
+/// The role of a LIMIT's or a frame offset's parameter: a signed 64-bit count from 0.
+const SIGNED64: &str = "signed64";
+
+/// The parameter reads that are a LIMIT or a frame offset.
+fn _signed64_reads(records: &_CompiledRecords) -> _Compiled<Vec<Address>> {
+    let mut found = Vec::new();
+    let mut keep = |value: &Value| {
+        found.extend(
+            value
+                .address()
+                .filter(|a| a.kind == "parameter_read")
+                .cloned(),
+        );
+    };
+    for record in records.values() {
+        match record.address.kind.as_str() {
+            "result" => keep(record.get("limit_literal")?),
+            "window_spec" => {
+                let frame = record.get("frame")?.tuple().unwrap_or_default();
+                for bound in frame.iter().filter_map(Value::tuple) {
+                    bound.iter().for_each(&mut keep);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(found)
 }
 
 /// The scalar record kinds a compiled fact derives (py 3755).
@@ -5566,9 +5564,7 @@ pub fn derive_compiled_semantics(
     };
     let spread_cell = _spread_cell(port, records, query, family)?;
     let (unique_operations, unique_reads) = mysql_unique_expression_sites(family, records)?;
-    if family == "mysql"
-        && (!port.mysql_compiled_typed_cells(records, query)? || !unique_operations)
-    {
+    if family == "mysql" && !unique_operations {
         return _compiled_fail("COMPILED_PHYSICAL_DOMAIN");
     }
     let ranked = _ranked_values(port, records, query, family)?;
@@ -5616,6 +5612,9 @@ pub fn derive_compiled_semantics(
                 counts.insert(_compiled_address(address)?.clone(), role.clone());
             }
         }
+    }
+    for address in _signed64_reads(records)? {
+        counts.insert(address, SIGNED64.to_owned());
     }
     let mut facts: HashMap<Address, Arc<CompiledScalarFact>> = HashMap::new();
     let mut active: HashSet<Address> = HashSet::new();
@@ -5944,31 +5943,18 @@ pub fn derive_compiled_semantics(
                 {
                     return _compiled_fail("COMPILED_AGGREGATE_SIGNATURE");
                 }
-                let mut reads = false;
-                for operand in &operands {
-                    if _reads_a_parameter(records, Some(function), operand)? {
-                        reads = true;
-                        break;
-                    }
+                let raw: Vec<Value> = operands
+                    .iter()
+                    .map(|o| Value::Address((**o).clone()))
+                    .collect();
+                let mut lets: Vec<Value> = _field_operands(port, function, &raw).to_vec();
+                for item in _compiled_tuple(get("order_by")?)? {
+                    lets.push(_compiled_at_value(records, item)?.get("value")?.clone());
                 }
-                if !reads {
-                    let raw: Vec<Value> = operands
-                        .iter()
-                        .map(|o| Value::Address((**o).clone()))
-                        .collect();
-                    let mut lets: Vec<Value> = _field_operands(port, function, &raw).to_vec();
-                    for item in _compiled_tuple(get("order_by")?)? {
-                        lets.push(_compiled_at_value(records, item)?.get("value")?.clone());
+                for item in &lets {
+                    if _reads_a_let_value(records, _compiled_address(item)?)? {
+                        return _compiled_fail("COMPILED_AGGREGATE_ARGUMENT");
                     }
-                    for item in &lets {
-                        if _reads_a_let_value(records, _compiled_address(item)?)? {
-                            reads = true;
-                            break;
-                        }
-                    }
-                }
-                if reads {
-                    return _compiled_fail("COMPILED_AGGREGATE_ARGUMENT");
                 }
                 if function == "count_distinct_tuple" {
                     for position in 1..operands.len() {
@@ -6023,12 +6009,22 @@ pub fn derive_compiled_semantics(
                     }
                 }
                 if function == "quantile"
-                    && delimiter
-                        .as_ref()
-                        .is_none_or(|d| d.address.kind != "literal")
+                    && delimiter.as_ref().is_none_or(|d| {
+                        !matches!(d.address.kind.as_str(), "literal" | "parameter_read")
+                    })
                 {
-                    // Its fraction is a literal, never a read.
+                    // Its fraction is a literal or a header parameter, never a field.
                     return _compiled_fail("COMPILED_AGGREGATE_ARGUMENT");
+                }
+                if function == "quantile"
+                    && let (Some(fraction), Some(bound)) = (&delimiter, &bound)
+                    && fraction.address.kind == "parameter_read"
+                {
+                    let read = _compiled_at(records, &fraction.address)?;
+                    let value = bound.get(_compiled_address(read.get("parameter")?)?);
+                    if !matches!(value, Some(PyValue::Float(q)) if (0.0..=1.0).contains(q)) {
+                        return _compiled_fail("COMPILED_BINDING_VALUE");
+                    }
                 }
                 let result = if port.filtered_functions().contains(&function) {
                     let inputs = (0..operands.len())
@@ -6361,6 +6357,8 @@ pub fn derive_compiled_semantics(
                                 &r#static,
                                 &typed.resolved_type.name,
                                 family,
+                                _default_parameter(records, arguments)?
+                                    .and_then(|parameter| bound.as_ref()?.get(parameter)),
                             )?;
                             // A parameter value is its carrier anchor: MySQL reads a SIGNED
                             // anchor like a literal's.
@@ -7107,19 +7105,48 @@ fn _scalar_call_type(
     Ok((result, error))
 }
 
+/// The header parameter that a window's `default` argument reads.
+fn _default_parameter<'a>(
+    records: &'a _CompiledRecords,
+    arguments: &'a Value,
+) -> _Compiled<Option<&'a Address>> {
+    for argument in _compiled_tuple(arguments)? {
+        if let [role, read] = _compiled_tuple(argument)?
+            && _is_str(role, "default")
+            && read.kind()? == "parameter_read"
+        {
+            let read = _compiled_at(records, _compiled_address(read)?)?;
+            return Ok(Some(_compiled_address(read.get("parameter")?)?));
+        }
+    }
+    Ok(None)
+}
+
 /// The rendered `default` of a window value function's static arguments (None: no default).
 fn _window_default(
     port: &dyn crate::ports::CompletionPort,
     r#static: &[(String, crate::ports::WindowStatic)],
     typed: &str,
     family: &str,
+    bound: Option<&crate::ports::PyValue>,
 ) -> _Compiled<Option<String>> {
-    use crate::ports::WindowStatic;
+    use crate::ports::{PyValue, WindowStatic};
     use pietto_ast::ast_nodes::LiteralValue;
     Ok(match r#static.iter().find(|(role, _)| role == "default") {
         None => None,
         Some((_, WindowStatic::Literal(LiteralValue::None))) => Some("NULL".to_owned()),
-        Some((_, WindowStatic::Parameter { .. })) => Some(port.window_binding_default().to_owned()),
+        Some((_, WindowStatic::Parameter { .. })) => {
+            let binding = port.window_binding_default();
+            // A bound Text gives its characters, as its realization does.
+            Some(match bound.filter(|_| typed == "Text") {
+                None => binding.to_owned(),
+                Some(PyValue::Str(text)) => {
+                    let text = text.as_str().ok_or(SchemaError::Python("ValueError"))?;
+                    format!("{binding} {}", text.chars().count())
+                }
+                Some(_) => format!("{binding} 0"),
+            })
+        }
         Some((_, WindowStatic::Literal(LiteralValue::Str(text)))) if typed == "Text" => {
             port._text_literal(text, family)
         }
@@ -7313,10 +7340,7 @@ pub fn verify_compiled_semantics(
     };
     let spread_cell = _spread_cell(port, records, query, family)?;
     let (unique_operations, unique_reads) = mysql_unique_expression_sites(family, records)?;
-    need(
-        family != "mysql" || port.mysql_compiled_typed_cells(records, query)? && unique_operations,
-        "SEMANTIC_DOMAIN",
-    )?;
+    need(family != "mysql" || unique_operations, "SEMANTIC_DOMAIN")?;
     let ranked = _ranked_values(port, records, query, family)?;
     let single_inputs = single_input_values(records)?;
     let (mysql_checked, mysql_sums, mysql_remainders) = if family == "mysql" {
@@ -7394,6 +7418,7 @@ pub fn verify_compiled_semantics(
             }
         }
     }
+    let signed64: HashSet<Address> = _signed64_reads(records)?.into_iter().collect();
     let mut null_parents: HashMap<Address, Vec<(&Arc<Record>, usize)>> = HashMap::new();
     for record in records.values().filter(|r| r.address.kind == "operation") {
         for (position, operand) in _compiled_tuple(record.get("operands")?)?.iter().enumerate() {
@@ -7604,7 +7629,10 @@ pub fn verify_compiled_semantics(
                 );
                 if !physical_required {
                     realization = None;
-                } else if let Some(role) = count_roles.get(&current) {
+                } else if let role = count_roles.get(&current)
+                    && let signed64 = signed64.contains(&current)
+                    && (signed64 || role.is_some())
+                {
                     need(
                         tag == "Int" && *declaration.get("nullable")? == Value::Bool(false),
                         "SEMANTIC_WINDOW_COUNT",
@@ -7616,8 +7644,13 @@ pub fn verify_compiled_semantics(
                             .map(|(_, bound)| *bound)
                             .ok_or(SchemaError::Python("KeyError"))
                     };
-                    let mut low = entry(port.count_lower(), role)?;
-                    let mut high = entry(port.count_upper(), family)?;
+                    let (mut low, mut high) = match role {
+                        Some(role) if !signed64 => (
+                            entry(port.count_lower(), role)?,
+                            entry(port.count_upper(), family)?,
+                        ),
+                        _ => (0, i64::MAX),
+                    };
                     if let Some(bound) = &bound_parameters {
                         let bound_value = bound
                             .get(&declaration.address)
@@ -7635,6 +7668,10 @@ pub fn verify_compiled_semantics(
                         .find(|(item, _)| *item == family)
                         .map(|(_, storage)| *storage)
                         .ok_or(SchemaError::Python("KeyError"))?;
+                    let storage = match family {
+                        "postgres" if signed64 => "pg_int8",
+                        _ => storage,
+                    };
                     realization = Some(Arc::new(Realization {
                         tag: "Int".to_owned(),
                         storage: _str_dict(&[("kind", storage)]),
@@ -7815,28 +7852,17 @@ pub fn verify_compiled_semantics(
                         && port.signature_arity(function, inputs.len() as i64),
                     "SEMANTIC_AGGREGATE_SIGNATURE",
                 )?;
-                let mut reads = false;
-                for item in &inputs {
-                    if _reads_a_parameter(records, Some(function), &item.address)? {
-                        reads = true;
-                        break;
-                    }
+                let mut lets: Vec<Value> =
+                    _field_operands(port, function, _compiled_tuple(get("arguments")?)?).to_vec();
+                for item in _compiled_tuple(get("order_by")?)? {
+                    lets.push(_compiled_at_value(records, item)?.get("value")?.clone());
                 }
-                if !reads {
-                    let mut lets: Vec<Value> =
-                        _field_operands(port, function, _compiled_tuple(get("arguments")?)?)
-                            .to_vec();
-                    for item in _compiled_tuple(get("order_by")?)? {
-                        lets.push(_compiled_at_value(records, item)?.get("value")?.clone());
-                    }
-                    for item in &lets {
-                        if _reads_a_let_value(records, _compiled_address(item)?)? {
-                            reads = true;
-                            break;
-                        }
-                    }
+                for item in &lets {
+                    need(
+                        !_reads_a_let_value(records, _compiled_address(item)?)?,
+                        "SEMANTIC_AGGREGATE_ARGUMENT",
+                    )?;
                 }
-                need(!reads, "SEMANTIC_AGGREGATE_ARGUMENT")?;
                 let distinct_tuple = function == "count_distinct_tuple";
                 if distinct_tuple && physical_required {
                     // Each field of a distinct-tuple count is one direct read.
@@ -8182,8 +8208,15 @@ pub fn verify_compiled_semantics(
                 realization = match argument {
                     _ if !physical_required => None,
                     Some(argument) if !port.window_aggregate_functions().contains(&function) => {
-                        let default =
-                            _window_default(port, &r#static, &typed.resolved_type.name, family)?;
+                        let default = _window_default(
+                            port,
+                            &r#static,
+                            &typed.resolved_type.name,
+                            family,
+                            _default_parameter(records, arguments)?.and_then(|parameter| {
+                                bound_parameters.as_ref()?.get(parameter).copied()
+                            }),
+                        )?;
                         // A parameter value is its own anchor (a MySQL SIGNED anchor reads like a
                         // literal), never a column origin.
                         let argument_origin = if reads[0].kind()? == "parameter_read" {

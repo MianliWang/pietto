@@ -133,6 +133,7 @@ fn with_column(query: &Query, edit: impl Fn(&mut AggregateValueColumn)) -> Query
                     order_by: old.order_by.clone(),
                     result_cast: old.result_cast.clone(),
                     extra_arguments: old.extra_arguments.clone(),
+                    repeats: old.repeats.clone(),
                 };
                 edit(&mut new);
                 let (old, new) = (old.clone(), Arc::new(new));

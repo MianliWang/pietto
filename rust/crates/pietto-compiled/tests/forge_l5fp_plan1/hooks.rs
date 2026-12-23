@@ -40,12 +40,6 @@ fn shared(name: &str) -> Option<Guard> {
             (|_, _, _| Ok(true))
                 as fn(&_CompiledRecords, &str, &CompiledScalarFact) -> _Compiled<bool>,
         ),
-        // `lambda *args: False`
-        "project_completed_semantics._reads_a_parameter" => semantics(
-            "semantics._reads_a_parameter",
-            (|_, _, _| Ok(false))
-                as fn(&_CompiledRecords, Option<&str>, &Address) -> _Compiled<bool>,
-        ),
         // `lambda records, address: address`
         "project_completed_semantics._let_value" => semantics(
             "semantics._let_value",

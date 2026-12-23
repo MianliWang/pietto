@@ -247,6 +247,8 @@ pub struct _Writer<'a> {
     pub clock_reads: i64,
     /// Whether an operand is written again, after the read that raises its own failures.
     unguarded: bool,
+    /// Whether the query has header parameters.
+    parameterized: bool,
     /// Whether MySQL reads the conditions being written inside an outer JOIN.
     outer: bool,
     /// The existence and membership tests of such a condition that compare with 1.
@@ -345,6 +347,10 @@ impl<'a> _Writer<'a> {
             WriterRequest::Project(r) => (r.family.as_str(), &r.premises, &r.sources),
             WriterRequest::Compiled(r) => (r.family.as_str(), &r.premises, &r.sources),
         };
+        let parameterized = match request {
+            WriterRequest::Project(r) => r.plan().is_ok_and(|plan| !plan.parameters.is_empty()),
+            WriterRequest::Compiled(r) => !r.plan().parameters.is_empty(),
+        };
         Self {
             ast,
             request,
@@ -359,6 +365,7 @@ impl<'a> _Writer<'a> {
             clock_index: None,
             clock_reads: 0,
             unguarded: false,
+            parameterized,
             outer: false,
             compared: Vec::new(),
             keyed: Vec::new(),

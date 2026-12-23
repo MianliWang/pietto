@@ -4,16 +4,20 @@
 //! the `Arc` pointers of the same objects, as in `_Export`.
 #![allow(clippy::arc_with_non_send_sync)]
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use pietto_ast::ast_nodes::Ast;
+use pietto_ast::ast_nodes::{Ast, Expr};
 use pietto_emit::_project::project_sql_emission::EmissionArtifactBase;
 use pietto_emit::_project::project_sql_emission_ast::{self as sql, Producer, RowColumn, Unit};
 use pietto_emit::_project::project_sql_emission_contract::PremiseScope;
 use pietto_emit::_project::project_sql_emission_joins::JoinOutput;
 use pietto_emit::_project::project_sql_emission_nested::CollectColumn;
-use pietto_emit::_project::project_sql_emission_rows::{RowOriginal, RowValue, StageColumn};
+use pietto_emit::_project::project_sql_emission_results::LimitValue;
+use pietto_emit::_project::project_sql_emission_rows::{
+    RowOriginal, RowValue, SQLParameterRead, StageColumn,
+};
 use pietto_emit::_project::project_sql_emission_windows::WindowSpecification;
 use pietto_emit::py::{
     ResultColumnOrResultGroupColumn as RC, SQLColumnOrSQLLiteralColumn as SC,
@@ -23,7 +27,9 @@ use pietto_plan::_project::project_sql_emission_parameters::{
     Original, Parameter, Slot, same_value, typed_null,
 };
 use pietto_plan::_project::project_sql_plan::ProjectSQLPlan;
-use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression;
+use pietto_plan::_project::project_sql_plan_expressions::{
+    ProjectSQLCountRead, ProjectSQLExpression,
+};
 use pietto_plan::_project::project_sql_plan_literals::{
     ProjectSQLLiteralContext, ProjectSQLLiteralRole,
 };
@@ -39,7 +45,7 @@ use pietto_project_core::ports::PyValue;
 use super::{RELATIONS, at, items, length, need, nth, raise, verify_description};
 use crate::_project::project_compiled_build::{
     _Export, Body, ColumnRef, Source, join_law, key, literal_column_value, node_identity,
-    operation_token, plan_ref_key, row_original, site_ordinal,
+    operation_token, original_key, plan_ref_key, row_original, site_ordinal,
 };
 use crate::ports::{ExecArtifactPort, NoExec};
 
@@ -1011,14 +1017,24 @@ impl<'a> Check<'a> {
         if bounds.len() != 2 {
             return raise("ValueError");
         }
-        for (bound, source) in bounds.iter().zip([resolved.start, resolved.end]) {
+        let mut reads = policy.frame_parameters.iter();
+        for ((bound, source), leaf) in (bounds.iter())
+            .zip([resolved.start, resolved.end])
+            .zip(&actual_frame.parameters)
+        {
             let source = self.ast.get(source.ok_or_else(attribute)?);
             need(
                 nth(bound, 0)? == s(source.kind.value())
                     && matches!(nth(bound, 1)?, Value::None) == source.offset.is_none(),
                 "EXPORT_WINDOW_BOUND",
             )?;
-            if let Some(offset) = source.offset {
+            if let Some(leaf) = leaf {
+                need(
+                    matches!(source.offset, Some(Expr::ParameterRefExpr(_))),
+                    "EXPORT_WINDOW_BOUND",
+                )?;
+                self.check_count(&nth(bound, 1)?, leaf, reads.next())?;
+            } else if let Some(offset) = source.offset {
                 let positions: Vec<usize> = (self.plan.literal_sites.iter().enumerate())
                     .filter(|(_, site)| site.position.literal.raw() == offset.raw())
                     .map(|(i, _)| i)
@@ -1030,6 +1046,37 @@ impl<'a> Check<'a> {
                 need(ok, "EXPORT_WINDOW_BOUND_SITE")?;
             }
         }
+        Ok(())
+    }
+
+    /// A LIMIT's or a frame offset's placeholder: the read of its header parameter in the plan.
+    fn check_count(
+        &self,
+        address: &Value,
+        leaf: &Arc<SQLParameterRead>,
+        read: Option<&Arc<ProjectSQLCountRead>>,
+    ) -> R<()> {
+        let is_read = |original: &Original| matches!((original, read), (Original::Count(found), Some(read)) if Arc::ptr_eq(found, read));
+        let record = at(self.records, address)?;
+        let natives = self.group("native_use");
+        if natives.len() != self.artifact.parameter_uses.len() {
+            return raise("ValueError");
+        }
+        let mut native = None;
+        for (r#use, found) in self.artifact.parameter_uses.iter().zip(natives) {
+            if Arc::ptr_eq(r#use, &leaf.r#use) {
+                native = Some(found.get("slot")?);
+            }
+        }
+        let ok = is_read(&leaf.original)
+            && is_read(&leaf.r#use.original)
+            && record.address.kind == "parameter_read"
+            && read.is_some_and(|read| {
+                record.get("parameter").ok()
+                    == Some(&addr("parameter", read.parameter.ordinal as usize))
+            })
+            && native == Some(address);
+        need(ok, "EXPORT_COUNT_PARAMETER")?;
         Ok(())
     }
 
@@ -1545,18 +1592,26 @@ impl<'a> Check<'a> {
                     == result
                         .limit
                         .as_ref()
-                        .map_or(Value::None, |l| Value::Int(l.value)),
+                        .map_or(Value::None, |l| match l.value {
+                            LimitValue::Static(value) => Value::Int(value),
+                            LimitValue::Parameter(_) => Value::None,
+                        }),
                 "EXPORT_LIMIT",
             )?;
-            if let Some(limit) = &result.limit {
+            if let Some(limit) = &result.limit
+                && let Some(leaf) = limit.parameter()
+            {
+                let read = limit.limit.parameter.as_ref();
+                self.check_count(record.get("limit_literal")?, leaf, read)?;
+            } else if let Some(limit) = &result.limit {
                 let literal = at(self.records, record.get("limit_literal")?)?;
                 let index = py_index(
                     self.plan.literal_sites.len(),
                     position(literal.get("site")?)?,
                 )?;
                 need(
-                    self.plan.literal_sites[index].position.literal.raw()
-                        == limit.limit.literal.raw(),
+                    limit.limit.literal().map(|literal| literal.raw())
+                        == Some(self.plan.literal_sites[index].position.literal.raw()),
                     "EXPORT_LIMIT_SITE",
                 )?;
             }
@@ -2243,6 +2298,8 @@ pub fn verify_export<E: ExecArtifactPort>(
         "EXPORT_USES",
     )?;
     let mut reads = check.group("parameter_read").iter();
+    // The record of each read, which every writing of the read in the SQL shares.
+    let mut found = HashMap::new();
     for (record, r#use) in natives.iter().zip(&artifact.parameter_uses) {
         let tail = vec![
             Value::Int(r#use.ordinal),
@@ -2253,7 +2310,10 @@ pub fn verify_export<E: ExecArtifactPort>(
             let Parameter::Project(parameter) = parameter else {
                 return raise("AttributeError");
             };
-            let read = reads.next();
+            let read = match found.entry(original_key(&r#use.original)) {
+                Entry::Occupied(read) => *read.get(),
+                Entry::Vacant(read) => *read.insert(reads.next()),
+            };
             let ok = match read {
                 None => false,
                 Some(read) => {

@@ -124,7 +124,7 @@ pub use scalars::{
     _row_realization, _target_checked, _temporal_carrier, _uuid_carrier, _verify_list_operation,
     _verify_row_value, _verify_value, TARGET_CHECKED, resolved_row_realization,
 };
-use scalars::{_failure_evidence, chain_of, same_chain};
+use scalars::{_failure_evidence, _verify_repeat, chain_of, same_chain};
 pub use select::{verify_requirements, verify_sql_ast, verify_sql_bytes};
 pub use sets::{_set_column_realization, _verify_set_unit, resolved_set_column_realization};
 use sets::{refs_eq, unit_column_at};
@@ -137,7 +137,7 @@ pub use windows::{
     _COUNT_LOWER, _COUNT_STORAGE, _COUNT_UPPER, _I64_MAX, _I64_MIN, _MYSQL_FIELD_DISPLAY,
     _PG_INT_BITS, _PG_INT_OF_BITS, _range_thresholds_exact, _verify_window_column,
     _window_frame_expectation, _window_integer_result, _window_parameter_argument,
-    _window_result_realization, FrameExpectation, resolved_window_integer_result,
+    _window_result_realization, FrameExpectation, count_leaf, resolved_window_integer_result,
     resolved_window_value_result,
 };
 
@@ -823,6 +823,25 @@ pub struct State {
     pub symbols: Vec<Arc<SQLSymbol>>,
     pub block_reads: Vec<Arc<ProjectSQLExpressionBlockUse>>,
 }
+impl State {
+    /// `check` of what the SQL writes again: the inventory counts the first writing alone.
+    pub fn again<T>(&mut self, check: impl FnOnce(&mut Self) -> Check<T>) -> Check<T> {
+        let counted = (
+            self.expressions.len(),
+            self.value_nodes.len(),
+            self.nodes,
+            self.symbols.len(),
+            self.block_reads.len(),
+        );
+        let result = check(self)?;
+        self.expressions.truncate(counted.0);
+        self.value_nodes.truncate(counted.1);
+        self.nodes = counted.2;
+        self.symbols.truncate(counted.3);
+        self.block_reads.truncate(counted.4);
+        Ok(result)
+    }
+}
 
 /// py: `_project/project_sql_emission_verification.py:3614`
 /// `producer` is the bound source when `source` is set, else the producer's terminal unit.
@@ -830,6 +849,13 @@ pub struct _BlockScope {
     pub r#use: Arc<ProjectSQLExpressionBlockUse>,
     pub producer: Producer,
     pub source: Option<Arc<ProjectSQLSourceBinding>>,
+    /// The bodies of a capturing let at each further writing of its read.
+    pub again: Vec<Producer>,
+}
+impl _BlockScope {
+    pub fn produces(&self, producer: &Producer) -> bool {
+        self.producer == *producer || self.again.contains(producer)
+    }
 }
 impl std::fmt::Debug for _BlockScope {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

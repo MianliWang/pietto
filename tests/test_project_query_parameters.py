@@ -262,84 +262,9 @@ def test_result_and_post_aggregate_positions_are_admitted(
 
 GROUPED = "    group by:\n        plain\n    select:\n        plain\n"
 REFUSED = {
-    "limit": ("    select:\n        id\n    limit cutoff\n", [(POSITION, 5, 11)]),
-    "call_argument": (
-        "    where id > abs(cutoff)\n    select:\n        id\n",
-        [(POSITION, 3, 20)],
-    ),
-    "fixed_value_argument": (
-        "    select:\n        id\n        s = substr(label, 1, cutoff)\n",
-        [(POSITION, 5, 30)],
-    ),
-    "length_argument": (
-        "    where len(word) > 1\n    select:\n        id\n",
-        [(POSITION, 3, 15)],
-    ),
-    "needle_rendered_twice": (
-        "    where starts_with(label, word)\n    select:\n        id\n",
-        [(POSITION, 3, 30)],
-    ),
-    "suffix_rendered_twice": (
-        "    where ends_with(label, word)\n    select:\n        id\n",
-        [(POSITION, 3, 28)],
-    ),
-    "replace_argument": (
-        "    select:\n        id\n        r = replace(label, word, label)\n",
-        [(POSITION, 5, 28)],
-    ),
-    "concat_argument": (
-        "    select:\n        id\n        c = concat(label, word)\n",
-        [(POSITION, 5, 27)],
-    ),
     "group_key": (
         "    group by:\n        cutoff\n    select:\n        n = count()\n",
         [(POSITION, 4, 9)],
-    ),
-    "group_key_let_alias": (
-        "    let j = id + cutoff\n    let k = j\n    group by:\n        k\n    select:\n        k\n        n = count()\n",
-        [(POSITION, 6, 9), (POSITION, 8, 9)],
-    ),
-    "group_key_with_join": (
-        (
-            "    let r = rows\n"
-            "    inner join r on rows.id == r.id\n"
-            "    let g = rows.id * cutoff\n"
-            "    group by:\n"
-            "        g\n"
-            "    select:\n"
-            "        g\n"
-            "        n = count()\n"
-        ),
-        [(POSITION, 7, 9), (POSITION, 9, 9)],
-    ),
-    "grouped_select": (
-        "    group by:\n        id\n    select:\n        id\n"
-        "        n = count()\n        c = cutoff\n",
-        [(POSITION, 8, 13)],
-    ),
-    "sum_of_dependent_let": (
-        "    let s = id + cutoff\n" + GROUPED + "        t = sum(s)\n",
-        [(POSITION, 8, 17)],
-    ),
-    "count_distinct_of_dependent_let": (
-        "    let s = id + cutoff\n" + GROUPED + "        t = count_distinct(s)\n",
-        [(POSITION, 8, 28)],
-    ),
-    "arithmetic_over_let_aggregate": (
-        "    let s = id + cutoff\n" + GROUPED + "        n = count(s) + 1\n",
-        [(POSITION, 8, 19)],
-    ),
-    "aggregate_of_parameter": (
-        GROUPED + "        n = count(cutoff)\n",
-        [(POSITION, 7, 19)],
-    ),
-    "stddev_of_parameter": (
-        GROUPED + "        s = stddev(cutoff)\n",
-        [(POSITION, 7, 20)],
-    ),
-    "aggregate_of_expression": (
-        GROUPED + "        n = count(id + cutoff)\n",
-        [(POSITION, 7, 24)],
     ),
     "grouped_order_key": (
         GROUPED + "        n = count()\n    order by:\n        cutoff\n",
@@ -348,48 +273,6 @@ REFUSED = {
     "constant_order_key": (
         "    select:\n        id\n    order by:\n        cutoff\n",
         [(POSITION, 6, 9)],
-    ),
-    "window_argument_operand": (
-        "    select:\n        id\n        w = lag(id, cutoff + 1) window(order by id)\n",
-        [(POSITION, 5, 21)],
-    ),
-    "window_partition": (
-        "    select:\n        id\n        r = row_number() window(partition by cutoff order by id)\n",
-        [(POSITION, 5, 46)],
-    ),
-    "grouped_window": (
-        "    group by:\n        id\n    select:\n        id\n        w = lag(id, cutoff) window(order by id)\n",
-        [(POSITION, 7, 21)],
-    ),
-    "window_order": (
-        "    let s = cutoff * 2\n    select:\n        id\n        r = row_number() window(order by s)\n",
-        [(POSITION, 6, 42)],
-    ),
-    "aggregate_without_group_by": (
-        "    select:\n        n = count()\n        v = cutoff\n",
-        [(POSITION, 5, 13)],
-    ),
-    "named_window": (
-        "    let w = window(order by cutoff)\n    select:\n        id\n        r = row_number() window w\n",
-        [(POSITION, 3, 29)],
-    ),
-    "frame_offset": (
-        "    select:\n        id\n        f = first_value(id) window(order by id rows between cutoff preceding and current row)\n",
-        [(POSITION, 5, 61)],
-    ),
-    "named_window_frame_offset": (
-        (
-            "    let w = window(order by id range between current row and cutoff following)\n    select:\n        id\n        f = first_value(id) window w\n"
-        ),
-        [(POSITION, 3, 62)],
-    ),
-    "frame_offset_through_let": (
-        "    let k = cutoff\n    select:\n        id\n        f = first_value(id) window(order by id groups between k preceding and current row)\n",
-        [(POSITION, 6, 63)],
-    ),
-    "named_window_through_let": (
-        "    let s = id + cutoff\n    let ordered = window(order by s)\n    select:\n        id\n        r = row_number() window ordered\n",
-        [(POSITION, 4, 35)],
     ),
     # A comparison chain reads its inner operand once per comparison; each
     # refused read there is reported once.
@@ -402,10 +285,128 @@ REFUSED = {
         [(POSITION, 6, 13)],
     ),
 }
+# Positions where a literal of the parameter's type stands, or where it is refused as here.
+FILLED = {
+    "limit": ("    select:\n        id\n    limit cutoff\n", []),
+    "call_argument": ("    where id > abs(cutoff)\n    select:\n        id\n", []),
+    "fixed_value_argument": (
+        "    select:\n        id\n        s = substr(label, 1, cutoff)\n",
+        [],
+    ),
+    "length_argument": ("    where len(word) > 1\n    select:\n        id\n", []),
+    "needle_rendered_twice": (
+        "    where starts_with(label, word)\n    select:\n        id\n",
+        [],
+    ),
+    "suffix_rendered_twice": (
+        "    where ends_with(label, word)\n    select:\n        id\n",
+        [],
+    ),
+    "replace_argument": (
+        "    select:\n        id\n        r = replace(label, word, label)\n",
+        [],
+    ),
+    "concat_argument": (
+        "    select:\n        id\n        c = concat(label, word)\n",
+        [],
+    ),
+    "group_key_let_alias": (
+        "    let j = id + cutoff\n    let k = j\n    group by:\n        k\n    select:\n        k\n        n = count()\n",
+        [("PIE-S2102", 6, 9)],
+    ),
+    "group_key_with_join": (
+        (
+            "    let r = rows\n"
+            "    inner join r on rows.id == r.id\n"
+            "    let g = rows.id * cutoff\n"
+            "    group by:\n"
+            "        g\n"
+            "    select:\n"
+            "        g\n"
+            "        n = count()\n"
+        ),
+        [],
+    ),
+    "grouped_select": (
+        (
+            "    group by:\n        id\n    select:\n        id\n"
+            "        n = count()\n        c = cutoff\n"
+        ),
+        [],
+    ),
+    "unknown_field_beside_a_dependent_key": (
+        (
+            "    let big = id > cutoff\n    group by big\n    select:\n"
+            "        n = count()\n        c = sum(nope)\n"
+        ),
+        [("PIE-S2102", 7, 17)],
+    ),
+    "sum_of_dependent_let": (
+        "    let s = id + cutoff\n" + GROUPED + "        t = sum(s)\n",
+        [],
+    ),
+    "count_distinct_of_dependent_let": (
+        "    let s = id + cutoff\n" + GROUPED + "        t = count_distinct(s)\n",
+        [("PIE-S2315", 8, 13)],
+    ),
+    "arithmetic_over_let_aggregate": (
+        "    let s = id + cutoff\n" + GROUPED + "        n = count(s) + 1\n",
+        [],
+    ),
+    "aggregate_of_parameter": (
+        GROUPED + "        n = count(cutoff)\n",
+        [("PIE-S2315", 7, 13)],
+    ),
+    "stddev_of_parameter": (
+        GROUPED + "        s = stddev(cutoff)\n",
+        [("PIE-S2315", 7, 13)],
+    ),
+    "aggregate_of_expression": (GROUPED + "        n = count(id + cutoff)\n", []),
+    "window_argument_operand": (
+        "    select:\n        id\n        w = lag(id, cutoff + 1) window(order by id)\n",
+        [("PIE-S2104", 5, 13)],
+    ),
+    "window_partition": (
+        "    select:\n        id\n        r = row_number() window(partition by cutoff order by id)\n",
+        [("PIE-S2103", 5, 13)],
+    ),
+    "grouped_window": (
+        "    group by:\n        id\n    select:\n        id\n        w = lag(id, cutoff) window(order by id)\n",
+        [("PIE-S2320", 3, 5)],
+    ),
+    "window_order": (
+        "    let s = cutoff * 2\n    select:\n        id\n        r = row_number() window(order by s)\n",
+        [("PIE-S2103", 6, 13)],
+    ),
+    "aggregate_without_group_by": (
+        "    select:\n        n = count()\n        v = cutoff\n",
+        [("PIE-S2312", 4, 13)],
+    ),
+    "named_window": (
+        "    let w = window(order by cutoff)\n    select:\n        id\n        r = row_number() window w\n",
+        [("PIE-S2103", 6, 13)],
+    ),
+    "frame_offset": (
+        "    select:\n        id\n        f = first_value(id) window(order by id rows between cutoff preceding and current row)\n",
+        [],
+    ),
+    "named_window_frame_offset": (
+        "    let w = window(order by id range between current row and cutoff following)\n    select:\n        id\n        f = first_value(id) window w\n",
+        [],
+    ),
+    "frame_offset_through_let": (
+        "    let k = cutoff\n    select:\n        id\n        f = first_value(id) window(order by id groups between k preceding and current row)\n",
+        [],
+    ),
+    "named_window_through_let": (
+        "    let s = id + cutoff\n    let ordered = window(order by s)\n    select:\n        id\n        r = row_number() window ordered\n",
+        [],
+    ),
+}
 
 
 @pytest.mark.parametrize(("clauses", "expected"), REFUSED.values(), ids=tuple(REFUSED))
-def test_positions_outside_the_available_roles_are_refused(
+def test_a_parameter_is_no_key_of_its_own(
     tmp_path: Path, clauses: str, expected: list[tuple[str, int, int]]
 ) -> None:
     body = HEADER_QUERY + clauses
@@ -415,20 +416,30 @@ def test_positions_outside_the_available_roles_are_refused(
     )
 
 
-def test_a_refused_read_in_a_def_argument_used_twice_is_reported_once(
+@pytest.mark.parametrize(("clauses", "expected"), FILLED.values(), ids=tuple(FILLED))
+def test_a_parameter_gets_what_a_literal_gets_in_its_place(
+    tmp_path: Path, clauses: str, expected: list[tuple[str, int, int]]
+) -> None:
+    written = clauses.replace("cutoff", "3").replace("word", '"x"')
+    for name, text in (("parameter", clauses), ("literal", written)):
+        body = HEADER_QUERY + text
+        assert _check(_project(tmp_path / name, body)) == (
+            int(bool(expected)),
+            expected,
+        )
+
+
+def test_a_refused_count_in_a_def_argument_used_twice_is_reported_once(
     tmp_path: Path,
 ) -> None:
     """The expansion writes the argument once per use of its parameter; the
-    refused read written there is one PIE-S2355."""
+    refused count written there is one PIE-S2358."""
     body = (
-        HEADER_QUERY
-        + "    select:\n        id\n        x = dbl(len(substr(label, cutoff, 1)))\n"
-        + "def dbl(v: Int) -> Int | None: return v + v\n"
+        "query q(cutoff: Int | None):\n    from rows\n"
+        "    select:\n        id\n        x = dbl(len(substr(label, cutoff, 1)))\n"
+        "def dbl(v: Int) -> Int | None: return v + v\n"
     )
-    assert _check(_project(tmp_path, body), messages=True) == (
-        1,
-        [(POSITION, POSITION_MESSAGE, 5, 35)],
-    )
+    assert _check(_project(tmp_path, body)) == (1, [(COUNT, 5, 35)])
 
 
 @pytest.mark.parametrize(
@@ -477,8 +488,8 @@ def test_an_output_taints_only_the_clauses_that_read_outputs(tmp_path: Path) -> 
     assert _check(_project(tmp_path / "rows", body)) == (0, [])
     # ORDER BY resolves the output: a key named alone that is both the input
     # field and an output of another value is ambiguous (no winner), the
-    # qualified key reads the input field, and a structural call argument or
-    # LIMIT that reads the output is refused.
+    # qualified key reads the input field, a call argument reads the output,
+    # and LIMIT reads no output.
     ordered = body + "    order by:\n        label\n"
     assert _check(_project(tmp_path / "order", ordered), messages=True) == (
         1,
@@ -495,12 +506,9 @@ def test_an_output_taints_only_the_clauses_that_read_outputs(tmp_path: Path) -> 
     qualified = body + "    order by:\n        rows.label\n"
     assert _check(_project(tmp_path / "qualified", qualified)) == (0, [])
     structural = body + "    order by:\n        substr(label, 1, 2)\n"
-    assert _check(_project(tmp_path / "substr", structural)) == (
-        1,
-        [(POSITION, 9, 16)],
-    )
+    assert _check(_project(tmp_path / "substr", structural)) == (0, [])
     limited = body + "    limit label\n"
-    assert _check(_project(tmp_path / "limit", limited)) == (1, [(POSITION, 8, 11)])
+    assert _check(_project(tmp_path / "limit", limited)) == (1, [("PIE-S2307", 8, 11)])
     # A named window key reads the shadowed input field too; a name with no
     # input field is unknown there, as in an inline window.
     for clause in ("partition by", "order by"):
@@ -835,34 +843,52 @@ def test_a_window_count_parameter_is_int_not_null(tmp_path: Path) -> None:
     )
 
 
-def test_other_window_positions_never_read_a_parameter(tmp_path: Path) -> None:
+def test_a_window_reads_a_parameter_wherever_it_reads_a_literal(
+    tmp_path: Path,
+) -> None:
     body = (
         "query q(cutoff: Int):\n"
         "    from rows\n"
-        "    let s = cutoff * 2\n"
-        "    let base = window(order by id groups between current row and s following)\n"
+        "    let s = id + cutoff\n"
+        "    let base = window(order by id groups between current row and cutoff following)\n"
         "    select:\n"
         "        id\n"
         "        f = first_value(id) window(order by id rows between cutoff preceding and current row)\n"
-        "        t = sum(cutoff) window(order by id)\n"
-        "        p = row_number() window(partition by cutoff order by s)\n"
-        "        n = lag(id, cutoff + 1) window(order by id)\n"
+        "        p = row_number() window(partition by id * cutoff order by s)\n"
         "        g = first_value(id) window base\n"
     )
-    message = "Query parameters are not available in this position."
+    written = body.replace("q(cutoff: Int)", "q").replace("cutoff", "3")
+    for name, text in (("parameter", body), ("literal", written)):
+        assert _check(_project(tmp_path / name, text)) == (0, [])
+
+
+@pytest.mark.parametrize("declared", ("Int | None", "Text"))
+@pytest.mark.parametrize(
+    ("clauses", "line", "column"),
+    (
+        ("    select:\n        id\n    limit n\n", 5, 11),
+        (
+            "    select:\n        id\n"
+            "        f = sum(id) window(order by id rows between n preceding and current row)\n",
+            5,
+            53,
+        ),
+        ("    select:\n        id\n        s = substr(label, n)\n", 5, 27),
+        ("    where substr(label, 1, n) is None\n    select:\n        id\n", 3, 28),
+    ),
+    ids=("limit", "frame_offset", "substr_start", "substr_count"),
+)
+def test_a_count_parameter_is_int_not_null(
+    tmp_path: Path, clauses: str, line: int, column: int, declared: str
+) -> None:
+    body = f"query q(n: {declared}):\n    from rows\n" + clauses
+    message = (
+        "A limit, frame offset or substr index parameter must be declared Int, "
+        "not Int | None."
+    )
     assert _check(_project(tmp_path, body), messages=True) == (
         1,
-        [
-            (POSITION, message, line, column)
-            for line, column in (
-                (4, 66),  # named-window frame offset through a let
-                (7, 61),  # frame offset
-                (8, 17),  # an argument of another window function
-                (9, 46),  # PARTITION BY key
-                (9, 62),  # ORDER BY key through a let
-                (10, 21),  # a read beneath an operator in an argument
-            )
-        ],
+        [(COUNT, message, line, column)],
     )
 
 
@@ -1024,13 +1050,12 @@ def test_a_query_whose_lets_read_its_header_is_never_an_input(
     assert _check(_project(tmp_path, body)) == (1, [(INPUT, 12, 9)])
 
 
-def test_a_grouped_window_never_reads_a_parameter_or_a_computed_key(
+def test_a_grouped_window_reads_a_parameter_but_no_computed_key(
     tmp_path: Path,
 ) -> None:
-    """A computed parameter key admits grouping, but a window over the grouped
-    output reads neither the parameter nor the key that depends on it."""
-    body = (
-        "query q(step: Int):\n"
+    """A window over the grouped output reads the parameter where it reads a
+    literal; a key it orders by is a field for both."""
+    computed = (
         "    from rows\n"
         "    let k = id * step\n"
         "    group by:\n"
@@ -1040,10 +1065,17 @@ def test_a_grouped_window_never_reads_a_parameter_or_a_computed_key(
         "        n = count()\n"
         "        a = lag(n, step) window(order by k)\n"
     )
-    assert _check(_project(tmp_path, body), messages=True) == (
-        1,
-        [(POSITION, POSITION_MESSAGE, 9, 20), (POSITION, POSITION_MESSAGE, 9, 42)],
-    )
+    field = computed.replace("id * step", "id")
+    for name, body, expected in (
+        ("computed", computed, [("PIE-S2103", 9, 13)]),
+        ("field", field, []),
+    ):
+        for value, text in (
+            ("parameter", "query q(step: Int):\n" + body),
+            ("literal", "query q:\n" + body.replace("step", "1")),
+        ):
+            root = _project(tmp_path / name / value, text)
+            assert _check(root) == (int(bool(expected)), expected)
 
 
 def test_gate_diagnostics_precede_header_diagnostics_in_each_file(

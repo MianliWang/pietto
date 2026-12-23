@@ -291,6 +291,9 @@ impl LeafOwner {
             (true, Original::WindowArgument(argument)) => Self::Parameter(Parameter::Project(
                 argument.parameter.clone().ok_or("AttributeError")?,
             )),
+            (true, Original::Count(read)) => {
+                Self::Parameter(Parameter::Project(read.parameter.clone()))
+            }
             (true, Original::Compiled(CV::CompiledParameterRead(read))) => {
                 Self::Parameter(Parameter::Compiled(read.parameter.clone()))
             }

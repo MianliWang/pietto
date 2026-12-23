@@ -407,38 +407,44 @@ impl RowCheck<'_> {
                 _ => None,
             })
             .chain(body.predicate.as_ref().map(|predicate| &predicate.value));
-        let mut reads: Vec<&Producer> = Vec::new();
-        let mut nodes = Vec::new();
+        let producers = |nodes: Vec<RowValue>| -> Vec<Producer> {
+            (nodes.into_iter())
+                .filter_map(|node| match node {
+                    RowValue::SQLBlockRead(read) if Arc::ptr_eq(&read.target.r#use, block_use) => {
+                        Some(read.target.producer.clone())
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut reads: Vec<Producer> = Vec::new();
+        let mut again: Vec<Producer> = Vec::new();
         for value in values {
-            nodes.extend(rows::value_nodes(value));
-        }
-        for node in &nodes {
-            if let RowValue::SQLBlockRead(read) = node
-                && Arc::ptr_eq(&read.target.r#use, block_use)
-            {
-                reads.push(&read.target.producer);
-            }
+            reads.extend(producers(rows::value_nodes(value)));
+            again.extend(producers(rows::rendered_value_nodes(value)));
         }
         for lateral in &body.laterals {
             if Arc::ptr_eq(&lateral.target.r#use, block_use) {
-                reads.push(&lateral.target.producer);
+                reads.push(lateral.target.producer.clone());
             }
         }
         let [terminal] = reads.as_slice() else {
             return Err("inline read count");
         };
-        self.verify_inline_chain(
-            &block_use.producer,
-            terminal,
-            &images,
-            produced,
-            by_join,
-            state,
-        )?;
+        // Each further writing that binds placeholders reads a body of its own.
+        again.retain(|producer| producer != terminal);
+        let verify = |body: &Producer, state: &mut State| {
+            self.verify_inline_chain(&block_use.producer, body, &images, produced, by_join, state)
+        };
+        verify(terminal, state)?;
+        for body in &again {
+            state.again(|state| verify(body, state))?;
+        }
         Ok(Some(Arc::new(_BlockScope {
             r#use: block_use.clone(),
-            producer: (*terminal).clone(),
+            producer: terminal.clone(),
             source: None,
+            again,
         })))
     }
 

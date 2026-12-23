@@ -555,6 +555,7 @@ pub fn _verify_join_unit(
                     r#use: block_use.clone(),
                     producer: Producer::Source((*candidate).clone()),
                     source: Some(source.clone()),
+                    again: Vec::new(),
                 }
             } else {
                 let producer = produced
@@ -564,6 +565,7 @@ pub fn _verify_join_unit(
                     r#use: block_use.clone(),
                     producer: Producer::Unit(producer.clone()),
                     source: None,
+                    again: Vec::new(),
                 }
             };
             available.insert(

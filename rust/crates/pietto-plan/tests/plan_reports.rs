@@ -456,7 +456,7 @@ fn single_match_records_keep_the_plans_originals() {
     assert!(records >= 3, "{records}");
     // EXCEPT membership under LIMIT 0 keeps the original warning.
     let (plan, report) = case("set_membership").report(ProjectSQLLiteralPolicy::BindSafeLiterals);
-    assert_eq!(plan.result_limits[0].value, 0);
+    assert_eq!(plan.result_limits[0].value, Some(0));
     assert!(report.single_matches[0].enforcement_required);
 }
 

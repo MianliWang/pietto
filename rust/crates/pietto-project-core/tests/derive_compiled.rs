@@ -292,13 +292,6 @@ impl CompletionPort for Stub {
     > {
         Ok(BTreeSet::new())
     }
-    fn mysql_compiled_typed_cells(
-        &self,
-        records: &_CompiledRecords,
-        entry: &Record,
-    ) -> _Compiled<bool> {
-        Ok(true)
-    }
     fn mysql_float_key_carrier(&self, tag: &str, representation: &str) -> Option<String> {
         None
     }

@@ -1049,7 +1049,8 @@ impl Image {
 }
 
 /// py: `_project/project_execution_binding_verification.py:563`
-/// A bound Int result has one exact range inside its carrier.
+/// A bound Int result has one exact range inside its carrier; its proof is that range or, for the
+/// length of a Text, the carrier.
 pub fn _int_range_discharged(
     image: &Image,
     _family: &str, // Python signature kept (RS-6); the check reads neither
@@ -1061,7 +1062,7 @@ pub fn _int_range_discharged(
     Ok(match (bounds, limits) {
         (Some(bounds), Some(limits)) => {
             !realization.binding
-                && realization.proven_int_range == Some(bounds)
+                && [Some(bounds), Some(limits)].contains(&realization.proven_int_range)
                 && limits.0 <= bounds.0
                 && bounds.0 <= bounds.1
                 && bounds.1 <= limits.1
@@ -1071,15 +1072,28 @@ pub fn _int_range_discharged(
 }
 
 /// py: `_project/project_execution_binding_verification.py:577`
-/// A bound Text result has an exact width.
+/// A bound Text result has an exact width, which fits the cast around MySQL's CONCAT or REPLACE.
 pub fn _text_width_discharged(
     image: &Image,
-    _family: &str, // Python signature kept (RS-6); the check reads neither
-    _named: &[PyValue],
+    family: &str,
+    _named: &[PyValue], // Python signature kept (RS-6); the check does not read it
 ) -> Result<bool, Raised> {
+    use pietto_emit::_project::project_sql_emission_rows as rows;
     let realization = image.realization()?;
+    let cast = match image {
+        Image::Value(RowValue::SQLOperation(operation))
+            if family == "mysql"
+                && matches!(operation.original.callee_name(), Some("concat" | "replace")) =>
+        {
+            rows::mysql_cast_width(operation)
+        }
+        _ => None,
+    };
     let width = match realization.domain.get("max_characters") {
-        Some(pyvalue::json::Value::Int(width)) => !width.decimal_unlimited().starts_with('-'),
+        Some(pyvalue::json::Value::Int(width)) => {
+            let width = width.decimal_unlimited().parse::<i128>();
+            width.is_ok_and(|width| width >= 0 && cast.is_none_or(|cast| width <= cast))
+        }
         _ => false,
     };
     Ok(realization.tag == "Text" && !realization.binding && width)
@@ -1095,12 +1109,15 @@ pub fn _count_interval_discharged(
     named: &[PyValue],
 ) -> Result<bool, Raised> {
     use pietto_emit::_project::project_sql_emission_windows::{
-        STRUCTURAL_COUNT_INTERVAL, STRUCTURAL_COUNT_STORAGE,
+        SIGNED64, STRUCTURAL_COUNT_INTERVAL, count_storage,
     };
-    let Image::Window(argument) = image else {
-        return Ok(false);
+    let (role, leaf) = match image {
+        Image::Window(argument) => (argument.role.as_str(), argument.parameter.as_ref()),
+        // A LIMIT or a frame offset.
+        Image::Value(RowValue::SQLParameterRead(leaf)) => (SIGNED64, Some(leaf)),
+        Image::Value(_) => return Ok(false),
     };
-    let Some(leaf) = &argument.parameter else {
+    let Some(leaf) = leaf else {
         return Ok(false);
     };
     // Test seam (feature `forge-hooks`): Python's `monkeypatch.setattr(windowing,
@@ -1113,7 +1130,7 @@ pub fn _count_interval_discharged(
     .unwrap_or(table);
     let interval = table
         .iter()
-        .find(|(key, _)| *key == (family, argument.role.as_str()))
+        .find(|(key, _)| *key == (family, role))
         .map(|(_, interval)| *interval);
     let ordinal = match &leaf.r#use.parameter {
         Some(Parameter::Compiled(p)) => Some(p.ordinal),
@@ -1133,11 +1150,7 @@ pub fn _count_interval_discharged(
         return Ok(false);
     };
     let realization = &leaf.realization;
-    let kind = STRUCTURAL_COUNT_STORAGE
-        .iter()
-        .find(|(f, _)| *f == family)
-        .map(|(_, kind)| *kind)
-        .ok_or_else(|| Raised::new("KeyError", family))?;
+    let kind = count_storage(family, role).ok_or_else(|| Raised::new("KeyError", family))?;
     Ok(low <= value
         && value <= high
         && realization.tag == "Int"
@@ -1184,10 +1197,12 @@ pub fn _discharged(
             .into_iter()
             .flat_map(|value| match value {
                 ValueRoot::Window(argument) => vec![Image::Window(argument)],
-                ValueRoot::Value(value) => spliced_value_nodes(std::slice::from_ref(&value))
-                    .into_iter()
-                    .map(Image::Value)
-                    .collect(),
+                ValueRoot::Value(value) | ValueRoot::Again(value) => {
+                    spliced_value_nodes(std::slice::from_ref(&value))
+                        .into_iter()
+                        .map(Image::Value)
+                        .collect()
+                }
             })
             .collect()
     };
@@ -1209,8 +1224,8 @@ pub fn _discharged(
     };
     let family = artifact.fields().family();
     for node in row_binding_obligations(&fields.ast.units) {
-        // `images[id(node)]`: an operation images its own re-derived node, a window argument's
-        // parameter read the re-derived argument.
+        // `images[id(node)]`: an operation, a LIMIT or a frame offset images its own re-derived
+        // node, a window argument's parameter read the re-derived argument.
         let (realization, index) = match &node {
             Obligation::Operation(operation) => (
                 &operation.realization,
@@ -1220,8 +1235,10 @@ pub fn _discharged(
             ),
             Obligation::Read(read) => (
                 &read.realization,
-                before.iter().position(|a| {
-                    matches!(a, Image::Window(w) if w.parameter.as_ref().is_some_and(|p| Arc::ptr_eq(p, read)))
+                before.iter().position(|a| match a {
+                    Image::Window(w) => w.parameter.as_ref().is_some_and(|p| Arc::ptr_eq(p, read)),
+                    Image::Value(RowValue::SQLParameterRead(p)) => Arc::ptr_eq(p, read),
+                    Image::Value(_) => false,
                 }),
             ),
         };

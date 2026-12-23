@@ -731,6 +731,7 @@ fn _key_value_form(expression: Expr) -> bool {
     matches!(
         expression,
         Expr::LiteralExpr(_)
+            | Expr::ParameterRefExpr(_)
             | Expr::NameExpr(_)
             | Expr::DottedNameExpr(_)
             | Expr::CallExpr(_)

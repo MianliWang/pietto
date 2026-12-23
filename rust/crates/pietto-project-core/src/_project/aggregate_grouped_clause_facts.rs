@@ -792,7 +792,6 @@ fn reads_otherwise(expression: Expr) -> bool {
             | Expr::RelationExistsExpr(_)
             | Expr::RelationMembershipExpr(_)
             | Expr::RelationScalarExpr(_)
-            | Expr::ParameterRefExpr(_)
     )
 }
 
@@ -2918,7 +2917,7 @@ pub fn group_key_links(
                 matches!(ast.get(id).callee, NameOrDotted::NameExpr(_))
                     && all(&ast.get(id).arguments)
             }
-            Expr::LiteralExpr(_) => true,
+            Expr::LiteralExpr(_) | Expr::ParameterRefExpr(_) => true,
             Expr::UnaryExpr(id) => all(&[ast.get(id).operand]),
             Expr::BinaryExpr(id) => all(&[ast.get(id).left, ast.get(id).right]),
             Expr::ComparisonExpr(id) => all(&[ast.get(id).left, ast.get(id).right]),

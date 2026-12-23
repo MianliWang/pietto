@@ -124,6 +124,9 @@ pub struct DuckDBStages {
     columns: Vec<OutputColumn>,
     width: i64,
     fields: i64,
+    // The header parameter that each placeholder reads, and those that give a count.
+    parameters: Vec<i64>,
+    counts: Vec<(IdRef, CountBounds)>,
 }
 
 impl std::fmt::Debug for DuckDBStages {
@@ -141,6 +144,9 @@ impl DuckDBStages {
     }
     pub(super) fn width(&self) -> i64 {
         self.width
+    }
+    pub(super) fn counts(&self) -> &[(IdRef, CountBounds)] {
+        &self.counts
     }
     pub(crate) fn tokens(&self) -> impl Iterator<Item = (&str, &str, &str)> {
         self.code.iter().map(|f| (&*f.text, f.kind, f.role))
@@ -181,6 +187,7 @@ impl DuckDBStages {
             having: None,
             order_by: vec![],
             limit: None,
+            parameters: self.parameters.clone(),
             joins: vec![],
         })
     }
@@ -319,6 +326,8 @@ struct Builder<'a> {
     column: Option<IdRef>,
     reads: Vec<(Option<IdRef>, IdRef)>,
     stages: Vec<Vec<IdRef>>,
+    // Each header parameter's placeholder.
+    numbers: IndexMap<i64, i64>,
     // The clause being built, and the first node refused in it.
     clause: Option<Refusal>,
     refused: Option<Refusal>,
@@ -451,6 +460,29 @@ impl Builder<'_> {
         self.part(owner, "literal", "literal", text);
         Some(shape)
     }
+    fn parameter(&mut self, owner: &IdRef, parameter: &ProjectSQLQueryParameter) -> Option<Shape> {
+        let node = placeholder(parameter, &mut self.numbers)?;
+        if data_column(&node.tag) {
+            return None;
+        }
+        for (text, kind, role) in node.fragments() {
+            self.part(owner, kind, role, text);
+        }
+        let mut shape = Shape::new(&node.tag, node.nullable);
+        shape.decimal = node.decimal;
+        Some(shape)
+    }
+    /// A parameter that gives a count between `least` and `most`.
+    fn count(
+        &mut self,
+        owner: &IdRef,
+        parameter: &ProjectSQLQueryParameter,
+        bounds: (i64, i64),
+    ) -> Option<Shape> {
+        (self.statement.counts).push((owner.clone(), (parameter.ordinal, bounds)));
+        self.parameter(owner, parameter)
+            .filter(|shape| shape.tag == "Int" && !shape.nullable)
+    }
     fn int_unary(&mut self, id: &IdRef, arg: &IdRef, depth: usize, op: &str) -> Option<Shape> {
         let prefix = match op {
             "abs" => "abs(",
@@ -519,6 +551,7 @@ impl Builder<'_> {
             E::ProjectSQLLiteral(_) | E::ProjectSQLBoundLiteral(_) => {
                 self.literal(id, e.expression())
             }
+            E::ProjectSQLParameterRead(read) => self.parameter(id, &read.parameter),
             E::ProjectSQLRelationExists(e) => {
                 self.syntax(id, "EXISTS (SELECT 1 FROM ");
                 self.relation(&self.target(&e.r#use)?.0.r#ref.clone())?;
@@ -935,7 +968,7 @@ impl Builder<'_> {
         let values = self.values;
         let (mut operands, mut kinds, mut nulls, mut written) = (vec![], vec![], vec![], vec![]);
         let mut decimal = None;
-        for arg in args {
+        for (position, arg) in args.iter().enumerate() {
             let start = self.statement.code.len();
             if null_literal(values, arg) {
                 self.part(arg, "literal", "literal", "NULL");
@@ -950,6 +983,11 @@ impl Builder<'_> {
                 // substr's start or round's digits.
                 operands.push(match values.constant(arg, &mut IndexMap::new(), None) {
                     Ok(Some((Constant::DuckDBLiteral(literal), _))) => Term::DuckDBLiteral(literal),
+                    Ok(Some((Constant::DuckDBParameter(node), _)))
+                        if fixed_argument(operator, position).is_some() =>
+                    {
+                        Term::DuckDBParameter(node)
+                    }
                     _ => Term::DuckDBRead(Arc::new(DuckDBRead {
                         field: None,
                         function: None,
@@ -962,6 +1000,12 @@ impl Builder<'_> {
                 }));
                 nulls.push(shape.nullable);
                 decimal = decimal.or(shape.decimal);
+            }
+            if let (Some((_, bounds)), E::ProjectSQLParameterRead(read)) =
+                (fixed_argument(operator, position), values.expression(arg))
+            {
+                let count = (read.parameter.ordinal, bounds);
+                self.statement.counts.push((arg.clone(), count));
             }
             written.push(self.statement.code.split_off(start));
         }
@@ -1189,14 +1233,18 @@ impl Builder<'_> {
                 .window_arguments
                 .iter()
                 .find(|a| a.r#ref == *key && a.window == *id)?;
-            if a.parameter.is_some() {
-                return None;
-            }
             self.comma(key, i);
             if name == "avg" {
                 self.syntax(key, "CAST(");
             }
-            let shape = if let Some(r) = &a.r#use {
+            let shape = if let Some(p) = &a.parameter {
+                if matches!(a.role.value(), "value" | "default") {
+                    self.parameter(key, p)?
+                } else {
+                    let least = i64::from(matches!(name, "ntile" | "nth_value"));
+                    self.count(key, p, (least, i64::MAX))?
+                }
+            } else if let Some(r) = &a.r#use {
                 let u = uses.iter().find(|u| u.r#ref == *r && u.window == *id)?;
                 self.read(u.input.as_ref()?, r)?
             } else if matches!(a.expression,Expr::LiteralExpr(l) if matches!(ast.get(l).value,LiteralValue::None))
@@ -1307,6 +1355,7 @@ impl Builder<'_> {
                 "window_frame",
                 format!("{unit} BETWEEN "),
             );
+            let mut reads = policy.frame_parameters.iter();
             let mut bounds = [resolved.start?, resolved.end?];
             if reversed {
                 bounds.reverse();
@@ -1329,16 +1378,21 @@ impl Builder<'_> {
                 } else {
                     let suffix = frames::OFFSET_BOUNDS.iter().find(|(k, _)| *k == kind)?.1;
                     let suffix = if reversed { "FOLLOWING" } else { suffix };
-                    let Expr::LiteralExpr(l) = b.offset? else {
-                        return None;
+                    let offset = match b.offset? {
+                        Expr::LiteralExpr(l) => {
+                            let LiteralValue::Int(n) = &ast.get(l).value else {
+                                return None;
+                            };
+                            let n = n.decimal_unlimited().parse::<i64>().ok()?;
+                            if n < 0 {
+                                return None;
+                            }
+                            Ok(n)
+                        }
+                        Expr::ParameterRefExpr(_) => Err(&reads.next()?.parameter),
+                        _ => return None,
                     };
-                    let LiteralValue::Int(n) = &ast.get(l).value else {
-                        return None;
-                    };
-                    let n = n.decimal_unlimited().parse::<i64>().ok()?;
-                    if n < 0 {
-                        return None;
-                    }
+                    let mut most = i64::MAX;
                     if unit == "RANGE" {
                         // As on the other project targets, prove every offset
                         // against a single non-null signed ordering domain.
@@ -1351,13 +1405,23 @@ impl Builder<'_> {
                         }
                         let (low, high) = input.bounds?;
                         let desc = policy.orders.first()?.effective_direction == "desc";
-                        if (kind == "offset_preceding") != desc {
-                            low.checked_sub(n)?;
+                        most = if (kind == "offset_preceding") != desc {
+                            low.checked_sub(i64::MIN).unwrap_or(most)
                         } else {
-                            high.checked_add(n)?;
+                            i64::MAX.checked_sub(high).unwrap_or(most)
+                        };
+                        if offset.as_ref().copied().unwrap_or(1) > most {
+                            return None;
                         }
                     }
-                    self.part(&policy.r#ref, "literal", "window_offset", n.to_string());
+                    match offset {
+                        Ok(n) => {
+                            self.part(&policy.r#ref, "literal", "window_offset", n.to_string());
+                        }
+                        Err(parameter) => {
+                            self.count(&policy.r#ref, parameter, (0, most))?;
+                        }
+                    }
                     self.syntax(&policy.r#ref, &format!(" {suffix}"));
                 }
             }
@@ -2266,7 +2330,14 @@ impl Builder<'_> {
                 "limit" => {
                     let l = p.result_limits.iter().find(|l| l.boundary == b.r#ref)?;
                     self.part(&l.r#ref, "syntax", "limit", " LIMIT ");
-                    self.part(&l.r#ref, "literal", "limit_value", l.value.to_string());
+                    match (&l.parameter, l.value) {
+                        (Some(read), _) => {
+                            self.count(&l.r#ref, &read.parameter, (0, i64::MAX))?;
+                        }
+                        (None, value) => {
+                            self.part(&l.r#ref, "literal", "limit_value", value?.to_string());
+                        }
+                    }
                 }
                 _ => return None,
             }
@@ -2383,8 +2454,10 @@ impl Builder<'_> {
                     && tag == "Text"
                     && matches!(
                         self.values.expression(&args[1]).expression(),
-                        Expr::LiteralExpr(_)
-                    ) =>
+                        Expr::LiteralExpr(_) | Expr::ParameterRefExpr(_)
+                    )
+                    && self.values.expression(&args[1]).value_type().nullability
+                        == EffectiveNullability::NonNull =>
             {
                 "string_agg"
             }
@@ -2703,8 +2776,7 @@ pub(super) fn build(
     contract: &DuckDBContract,
 ) -> (Result<Arc<DuckDBStages>, Option<Refusal>>, bool) {
     let plan = &values.plan;
-    if !plan.parameters.is_empty()
-        || (!plan.joins.is_empty() && !staged_inputs(plan))
+    if (!plan.joins.is_empty() && !staged_inputs(plan))
         || (plan.sources.is_empty() && plan.values_bodies.is_empty())
         || !plan.relationship_matches.is_empty()
         || !plan.single_matches.is_empty()
@@ -2753,12 +2825,15 @@ pub(super) fn build(
             columns: vec![],
             width: 0,
             fields: values.width,
+            parameters: vec![],
+            counts: vec![],
         },
         ctes: vec![],
         keep,
         column: None,
         reads: vec![],
         stages: vec![],
+        numbers: IndexMap::new(),
         clause: None,
         refused: None,
         wider: false,
@@ -2778,7 +2853,9 @@ pub(super) fn build(
     match built {
         Some(()) if builder.statement.columns.len() == plan.exports.len() => {
             builder.fence();
-            let settled = defs.len() > 1 || (first && !wider);
+            builder.statement.parameters = builder.numbers.into_keys().collect();
+            // One stage keeps its SQL for a statement with parameters.
+            let settled = defs.len() > 1 || (first && !wider && plan.parameters.is_empty());
             (Ok(Arc::new(builder.statement)), settled)
         }
         _ => (Err(builder.refused.or(builder.clause)), defs.len() > 1),

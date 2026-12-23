@@ -16,15 +16,21 @@ fn float_window(column: &WindowColumn) -> bool {
         && matches!(column.arguments.as_slice(), [argument] if read(argument))
 }
 
-/// The names under which MySQL's Float totals read their inline windows, after the authored ones.
+/// The names under which MySQL's Float totals, and PostgreSQL's over a frame that reads a
+/// parameter, read their inline windows, after the authored ones.
 pub(super) fn total_names(
     family: &str,
     stage: Option<&WindowStage>,
 ) -> Vec<(Arc<WindowColumn>, String)> {
     let mut names: Vec<(Arc<WindowColumn>, String)> = Vec::new();
-    for stage in stage.iter().filter(|_| family == "mysql") {
+    for stage in stage.iter() {
         for column in &stage.columns {
-            if float_window(column) && column.specification.symbol.is_none() {
+            let bound = (column.specification.frame.iter())
+                .any(|frame| frame.parameters.iter().any(Option::is_some));
+            if float_window(column)
+                && column.specification.symbol.is_none()
+                && (family == "mysql" || bound)
+            {
                 let index = stage.definitions.len() + names.len();
                 names.push((column.clone(), format!("w{index}")));
             }
@@ -128,12 +134,38 @@ impl RowBytes<'_> {
                     .ok_or("KeyError: frame unit")?
             };
             self.syn("window_frame_unit", reference, &format!("{unit} BETWEEN "))?;
+            let [start, end] = &frame.parameters;
+            self.frame_offset(start.as_deref(), reference)?;
             self.syn("window_frame_start", reference, &frame.start.1)?;
             self.syn("window_frame_and", reference, " AND ")?;
+            self.frame_offset(end.as_deref(), reference)?;
             self.syn("window_frame_end", reference, &frame.end.1)?;
             if let Some(spelling) = frame.exclusion.and_then(windowing::EXCLUSION_SPELLING) {
                 self.syn("window_frame_exclusion", reference, &format!(" {spelling}"))?;
             }
+        }
+        Ok(())
+    }
+
+    /// A LIMIT or a frame offset that a header parameter gives, bare on MySQL.
+    pub(super) fn count(&mut self, value: &rows::SQLParameterRead) -> Check<()> {
+        if self.pg() {
+            return self.parameter_read(value);
+        }
+        let subject = sub(value.original.r#ref());
+        self.t
+            .take("parameter", "Int", &subject, Some("?"), false)?;
+        Ok(())
+    }
+
+    fn frame_offset(
+        &mut self,
+        value: Option<&rows::SQLParameterRead>,
+        reference: &RenderSubject,
+    ) -> Check<()> {
+        if let Some(value) = value {
+            self.count(value)?;
+            self.syn("window_frame_offset", reference, " ")?;
         }
         Ok(())
     }
@@ -229,7 +261,7 @@ impl RowBytes<'_> {
     }
 
     /// Re-derive one window occurrence's exact bytes from its own plan.
-    /// `total` names the window of a MySQL Float total.
+    /// `total` names the window of a Float total.
     pub(super) fn window_value(
         &mut self,
         column: &WindowColumn,
@@ -301,9 +333,7 @@ impl RowBytes<'_> {
                     self.parameter_read(parameter)?;
                     self.syn("window_count_close", &reference, " AS pg_catalog.int4)")?;
                 } else {
-                    let subject = sub(parameter.original.r#ref());
-                    self.t
-                        .take("parameter", "Int", &subject, Some("?"), false)?;
+                    self.count(parameter)?;
                 }
             } else {
                 let literal = argument.literal.as_deref().ok_or("ValueError: SQL token")?;

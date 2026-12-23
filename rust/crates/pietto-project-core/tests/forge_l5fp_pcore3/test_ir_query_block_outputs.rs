@@ -381,7 +381,7 @@ fn test_replayed_no_join_order_limit_and_grouped_domain_are_exact() {
     .expect("replace(ordering)");
     assert!(copied.inputs.is_none());
     assert!(ordering.inputs.is_some());
-    assert_eq!(ordinary.limit.as_ref().expect("a limit").value, 1);
+    assert_eq!(ordinary.limit.as_ref().expect("a limit").value, Some(1));
     let grouped = completed(&b.outputs, "replay_grouped");
     let grouped_root = replay(&grouped);
     assert!(matches!(

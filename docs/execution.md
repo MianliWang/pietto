@@ -1233,13 +1233,10 @@ The values:
 ## Parameters
 
 A query can declare named parameters in its header, for example
-`query since(low: Int, note: Text | None):`, and read them in `let`,
-`where`, JOIN `on`, the items of an ungrouped `select`, `having`, `qualify`
-and ORDER BY keys, in a grouped query through a computed `let` group key or a
-`count`, `avg`, `min` or `max` of one `let`, and as a window argument: an
-`Int` or `Float` value, an `Int` `lag`/`lead` default, offset, `ntile` bucket
-count or `nth_value` position (see [Language](language.md); a `Text` or `Bool`
-window value or another default is blocked with `PIE-B1003`). Pietto sends each parameter to the server as a
+`query since(low: Int, note: Text | None):`, and read them wherever a literal
+of their type can stand, LIMIT and window frame offsets included (see
+[where a parameter cannot stand](language.md#where-a-parameter-cannot-stand)).
+Pietto sends each parameter to the server as a
 parameter of the prepared statement, under either literal policy, so the SQL
 text is the same for every binding: PostgreSQL reuses one `$n` per parameter,
 MySQL sends one `?` per read. `compile_query` gives the `pietto.sql-emission.v2`
@@ -1281,12 +1278,12 @@ each parameter as `(name, tag, nullable)` in declaration order, for example
   example `('floor', 'Decimal', False)`.
 - A value-dependent check that the template could not decide, listed as the
   artifact's `binding_obligations` (an `Int` result range, a `Text` result
-  width or a window count interval), is checked for each binding. A value it
-  does not accept, such as `low = 2**63 - 1` under `low + 1`, or a window
-  offset outside 0 to 2147483647 or a bucket count or position outside 1 to
-  2147483647, is `PIE-R1004` with `detail` `slot_value_out_of_range`. On
-  PostgreSQL
-  an `Int` result range that meets signed 64 bits is accepted, as for a slot
+  width or the interval of a count), is checked for each binding. A value it
+  does not accept, such as `low = 2**63 - 1` under `low + 1`, a negative LIMIT
+  or a bucket count of 0 ([the intervals](language.md#query-header-parameters-in-explicit-module-projects)),
+  is `PIE-R1004` with `detail` `slot_value_out_of_range`; a count on
+  `duckdb_arrow` and `sqlite_file` is `PIE-R1006` with
+  `parameter_value_mismatch:<ordinal>:<tag>`. On PostgreSQL an `Int` result range that meets signed 64 bits is accepted, as for a slot
   (see [Values](#values)), such as `low = 1` under `low + qty` over a
   `bigint` field, and the attempt may then fail with `PIE-R3003` and
   SQLSTATE 22003. Every binding derives the query again and checks that its
@@ -2508,10 +2505,8 @@ or a successful semantic check alone establishes none of those premises.
 - Only the literals of a `bind-safe` query can take other values (see
   [Values](#values)); a `preserve` query always runs with the literal values of
   its source. Declared parameters (see [Parameters](#parameters)) take the
-  types that each route admits: on PostgreSQL `Bool`, `Int`, `Float`,
-  `Text`, `Decimal`, `Date`, `Timestamp` and `UUID`. On MySQL the same
-  types are available, with the [typed SELECT and WHERE limits](language.md#query-header-parameters-in-explicit-module-projects)
-  on `Decimal`, `Date`, `Timestamp` and `UUID`.
+  types that each route admits: on PostgreSQL and MySQL `Bool`, `Int`,
+  `Float`, `Text`, `Decimal`, `Date`, `Timestamp` and `UUID`.
   [DuckDB](spec/duckdb-arrow-route-v1.md#admission) and
   [SQLite](spec/sqlite-project-v1.md#admission) accept `Int`, `Text`, `Bool`,
   `Float`, `Date`, `Timestamp` and `UUID`. DuckDB also accepts
@@ -2554,7 +2549,7 @@ or a successful semantic check alone establishes none of those premises.
   not read the null-safe comparison of `same_value` wherever it appears (a
   SELECT item, WHERE, a `let` or a JOIN `on`, where PostgreSQL writes it with
   `COALESCE`), an ordered `first` or `last`,
-  or a window function argument that reads a header parameter either. Modern
+  or a LIMIT or window function argument that reads a header parameter either. Modern
   source spellings such as an inclusive comparison chain or `Float(value)`
   still lower to the corresponding SQL operations and do not remove this
   boundary. On PostgreSQL, `save_recoverable` and `recover` render the first
@@ -2571,7 +2566,8 @@ or a successful semantic check alone establishes none of those premises.
   still fails closed at its first page, with `terminal` `FAILED` and no
   public reason.
 - On MySQL, `save_recoverable` and `recover` refuse a query in a form that
-  `0.1.11` refused, including a predicate or projection that requires
+  `0.1.11` refused, including a header parameter in a place or of a type
+  that `0.1.11` did not admit, a predicate or projection that requires
   the direct `Int` lower bound, the forms that Phase77 opens in `0.1.12`, each
   `same_value` in a JOIN `on`, a
   [set of `Float` rows](language.md#mysql-float-sets) other than `union all`, the

@@ -307,6 +307,7 @@ impl RowBytes<'_> {
                 .ok_or("AttributeError: parameter")?
                 .tag
                 .clone(),
+            Original::Count(read) => read.parameter.tag.clone(),
             _ => return Err("AttributeError: parameter"),
         };
         let opening = if self.family == "mysql" && tag == "UUID" {

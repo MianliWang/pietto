@@ -199,13 +199,7 @@ fn named_way(code: &str, detail: &str, family: Option<&str>) -> Option<String> {
                  other of the two and with a Text literal that writes its value in full, such as \
                  \"2024-03-01\" or \"2024-03-01 12:30:00\". In place of any other Text or number literal \
                  beside a Date or Decimal field, read a header parameter of the field's type, such as \
-                 `query q(since: Date):` with `where shipped >= since`, outside `any(...)`{}; otherwise, \
-                 {SINGLE_FILE}.",
-                if mysql {
-                    " and in a query that reads one source with no clause but `where`"
-                } else {
-                    ""
-                }
+                 `query q(since: Date):` with `where shipped >= since`; otherwise, {SINGLE_FILE}."
             ),
             "between_types_not_admitted" => format!(
                 "Give every value of the range one type and carrier. Beside a Date or Timestamp, a Text \

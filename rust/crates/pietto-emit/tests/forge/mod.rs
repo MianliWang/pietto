@@ -291,7 +291,7 @@ use pietto_emit::_project::project_sql_emission_ast::{
 };
 use pietto_emit::_project::project_sql_emission_joins::{JoinBody, JoinColumn, JoinInput};
 use pietto_emit::_project::project_sql_emission_results::{
-    ResultLimit, ResultOrder, ResultOrderItem, RowResultBody, RowResultUse,
+    LimitValue, ResultLimit, ResultOrder, ResultOrderItem, RowResultBody, RowResultUse,
 };
 use pietto_emit::_project::project_sql_emission_rows::{
     Realization, RowValue, SQLBlockRead, SQLBlockTarget, SQLCapturedReference, SQLListOperation,
@@ -585,7 +585,7 @@ pub fn limit_with(limit: &ResultLimit, value: i64) -> Arc<ResultLimit> {
     Arc::new(ResultLimit {
         limit: limit.limit.clone(),
         boundary: limit.boundary.clone(),
-        value,
+        value: LimitValue::Static(value),
     })
 }
 
@@ -951,6 +951,7 @@ impl<'a> Rewrite<'a> {
                     original: op.original.clone(),
                     kind: op.kind.clone(),
                     operands,
+                    repeats: op.repeats.clone(),
                     realization: op.realization.clone(),
                 })),
                 None => value.clone(),

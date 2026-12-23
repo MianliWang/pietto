@@ -290,8 +290,7 @@ Not this:
 - `row_number() window(order by id) + 1`, `1 if c else dense_rank() window w`:
   a window inside a larger expression (PIE-P1000).
 - a computed `let` key in a grouped window or a window over JOIN rows: key by
-  fields there (PIE-S2103); and one that reads a project query parameter
-  (PIE-S2355).
+  fields there (PIE-S2103).
 - single-file MySQL, a key `let` of computed Text (`let s = lower(t)`): emit
   with `--dialect postgres` (PIE-B1000).
 
@@ -900,8 +899,8 @@ query customer_order_stats:
   whose test is True; `sum(1 for o in c.xs if TEST)` counts those elements;
   `any(TEST for o in c.xs)` is whether some element's test is True.
 - `for o in c.xs` always means the elements of this row's list `c.xs`; the
-  body and the `if` test read only `o.field` and literals (a query parameter
-  there is PIE-S2355). A single name after `in` is a relation or `group`,
+  body and the `if` test read only `o.field`, literals and query parameters.
+  A single name after `in` is a relation or `group`,
   never a list, and `len` reads the list through its row too: write
   `len(c.xs)`, never `len(xs)`.
 - A row with no list (after an outer JOIN) gives None for all of them; `[]`

@@ -1,6 +1,7 @@
 //! Window realizations, frames and window columns.
 
 use super::*;
+use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLCountRead;
 
 /// py: `_project/project_sql_emission_verification.py:2329`
 /// Independently re-derive one window result's own physical realization.
@@ -72,10 +73,11 @@ pub fn _window_result_realization(
     let default = arguments
         .iter()
         .find(|item| item.role == "default")
-        .and_then(|item| match item.parameter {
-            Some(_) => Some(windowing::BINDING_DEFAULT),
-            None => item.literal.as_deref(),
+        .and_then(|item| match &item.parameter {
+            Some(leaf) => Some(windowing::parameter_default(leaf)),
+            None => item.literal.clone(),
         });
+    let default = default.as_deref();
     if let Some(leaf) = &value.parameter {
         // A parameter value is its own anchor: a SIGNED anchor displays 21.
         let origin = if leaf.physical_type == "my_signed_int" {
@@ -157,6 +159,12 @@ pub fn resolved_window_value_result(
             dict(&[("kind", "bool01")]),
             None,
         ));
+    }
+    if tag == "Text"
+        && let Some(default) = default.filter(|d| d.starts_with(windowing::BINDING_DEFAULT))
+    {
+        return windowing::binding_default_text(family, carrier, default, &nullable)
+            .ok_or("window Text default");
     }
     if tag == "Text" {
         let width = windowing::text_default_width(default, family);
@@ -393,6 +401,12 @@ pub fn _window_frame_expectation(
             continue;
         }
         let suffix = windowing::OFFSET_BOUNDS.iter().find(|(k, _)| *k == kind);
+        if let (Some((_, suffix)), Some(Expr::ParameterRefExpr(_))) = (suffix, bound.offset) {
+            // The threshold of a RANGE offset holds for 1 here and for its value at a binding.
+            bounds.push((kind.to_owned(), (*suffix).to_owned()));
+            offsets.push((kind.to_owned(), 1));
+            continue;
+        }
         let value = match bound.offset {
             Some(Expr::LiteralExpr(literal)) => match &ast.get(literal).value {
                 LiteralValue::Int(value) => value.decimal_unlimited().parse::<i64>().ok(),
@@ -475,6 +489,40 @@ pub const _COUNT_UPPER: &[(&str, i64)] = &[("postgres", (1 << 31) - 1), ("mysql"
 /// py: `_project/project_sql_emission_verification.py:3229`
 pub const _COUNT_STORAGE: &[(&str, &str)] = &[("postgres", "pg_int4"), ("mysql", "my_signed_int")];
 
+/// Whether a LIMIT's or a frame offset's placeholder is the one its retained read has.
+pub fn count_leaf(
+    family: &str,
+    leaf: &rows::SQLParameterRead,
+    read: &Arc<ProjectSQLCountRead>,
+) -> bool {
+    use parameters::{Original, Parameter};
+    let is_read = |original: &Original| matches!(original, Original::Count(found) if Arc::ptr_eq(found, read));
+    let storage = if family == "postgres" {
+        "pg_int8"
+    } else {
+        "my_signed_int"
+    };
+    let mut domain = dict(&[("kind", "int_range")]);
+    domain.insert("min".to_owned(), rows::str_value("0"));
+    domain.insert("max".to_owned(), rows::str_value(&_I64_MAX.to_string()));
+    let mut expected = Realization::new(
+        "Int",
+        dict(&[("kind", storage)]),
+        BoolOrStr::Bool(false),
+        domain,
+        Some((0, _I64_MAX)),
+    );
+    expected.binding = true;
+    expected.obligation = Some("structural_count_interval".to_owned());
+    is_read(&leaf.original)
+        && is_read(&leaf.r#use.original)
+        && leaf.r#use.slot.is_none()
+        && matches!(&leaf.r#use.parameter, Some(Parameter::Project(p)) if Arc::ptr_eq(p, &read.parameter))
+        && parameters::parameter_physical(family, "Int") == Some(leaf.physical_type.as_str())
+        && leaf.r#use.physical_type == leaf.physical_type
+        && _same_realization(&leaf.realization, &expected)
+}
+
 /// py: `_project/project_sql_emission_verification.py:3232`
 pub fn _window_parameter_argument(
     request: &PreparedEmission,
@@ -546,7 +594,7 @@ pub fn _window_parameter_argument(
         Arc::new(expected)
     } else if matches!(
         (role, parameter.tag.as_str()),
-        ("value", "Int") | ("value", "Float") | ("default", "Int")
+        ("value", "Int" | "Float") | ("default", "Int" | "Text")
     ) {
         rows::parameter_realization(
             family,
@@ -742,7 +790,8 @@ pub fn _verify_window_column(
         return Ok(false);
     }
     let mut referenced = None;
-    match &policy.named_use {
+    // A frame that holds a placeholder is written in place, never shared by name.
+    match (policy.named_use.as_ref()).filter(|_| policy.frame_parameters.is_empty()) {
         None => {
             if specification.symbol.is_some() {
                 return Ok(false);
@@ -831,7 +880,17 @@ pub fn _verify_window_column(
         match (&frame_expected, frame) {
             (None, None) => {}
             (Some((unit, start, end, exclusion)), Some(frame)) => {
+                let leaves: Vec<_> = frame.parameters.iter().flatten().collect();
                 if (&frame.unit, &frame.start, &frame.end) != (unit, start, end)
+                    || ([start, end].into_iter().zip(&frame.parameters)).any(
+                        |((kind, text), leaf)| {
+                            let bare = windowing::OFFSET_BOUNDS.contains(&(kind, text));
+                            bare != leaf.is_some()
+                        },
+                    )
+                    || leaves.len() != policy.frame_parameters.len()
+                    || !(leaves.iter().zip(&policy.frame_parameters))
+                        .all(|(leaf, read)| count_leaf(family, leaf, read))
                     || frame.exclusion != *exclusion
                     || windowing::frame_problem(Some(frame), family).is_some()
                     || windowing::excluded_ties_problem(family, function, &expected, Some(frame))

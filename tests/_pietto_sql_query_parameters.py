@@ -20,9 +20,19 @@ TYPED_FIELDS = (
     ("money", "Decimal(9, 2)", False),
 )
 
+# A nullable field of every type of a header parameter, two of Int, beside them.
+SCALAR_FIELDS = (
+    *TYPED_FIELDS,
+    ("a", "Int", True),
+    ("b", "Int", True),
+    ("x", "Float", True),
+    ("s", "Text", True),
+    ("r", "Bool", True),
+)
 
-def typed_case(root: Path, target: str, body: str) -> None:
-    """Write ``body`` over ``TYPED_FIELDS`` with the exact source carriers, the
+
+def typed_case(root: Path, target: str, body: str, fields=TYPED_FIELDS) -> None:
+    """Write ``body`` over ``fields`` with the exact source carriers, the
     identifier-case premise and the native parameter protocol, and its
     contract, for a public compile of it at ``root / target``."""
     entry, _, block = body.partition("\n")
@@ -30,7 +40,7 @@ def typed_case(root: Path, target: str, body: str) -> None:
         root / target,
         target,
         block,
-        fields=TYPED_FIELDS,
+        fields=fields,
         entry=entry,
         environment=(
             {

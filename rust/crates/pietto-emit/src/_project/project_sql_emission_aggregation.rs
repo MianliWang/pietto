@@ -333,8 +333,24 @@ pub struct AggregateValueColumn {
     pub order_by: Vec<Arc<AggregateOrderItem>>,
     pub result_cast: Option<String>,
     pub extra_arguments: Vec<rows::RowValue>,
+    /// The argument and the test of each further SUM or COUNT of MySQL's guarded sum or of a Float
+    /// total, where they hold a placeholder: each writing binds its own.
+    pub repeats: Vec<SumOperands>,
 }
+
+/// What one writing of a sum reads: its argument and, of a conditional sum, its test.
+pub type SumOperands = (rows::RowValue, Option<rows::RowValue>);
+
 impl AggregateValueColumn {
+    /// The argument and the test of the writing number `writing`, from 0.
+    pub fn summed(&self, writing: usize) -> (Option<&rows::RowValue>, Option<&rows::RowValue>) {
+        let again = writing.checked_sub(1).and_then(|at| self.repeats.get(at));
+        match again {
+            Some((argument, test)) => (Some(argument), test.as_ref()),
+            None => (self.argument.as_ref(), self.delimiter.as_ref()),
+        }
+    }
+
     /// py: line 269
     pub fn __repr__(&self) -> String {
         format!(
@@ -921,7 +937,9 @@ pub fn result_realization(
                 && is_true
                 && (family == "postgres"
                     || family == "mysql"
-                        && (rows::mysql_s03_operand(a) || window && mysql_signed_int(a)))
+                        && (rows::mysql_s03_operand(a)
+                            || mysql_bound_int(a)
+                            || window && mysql_summed_int(a)))
         });
         if !admitted {
             return refuse(
@@ -1066,7 +1084,6 @@ pub const _SPREAD_CELL_CLAUSES: &[&str] = &[
 
 /// py: `_project/project_sql_emission_aggregation.py:1151`
 pub const _SPREAD_CELL_EMPTY: &[&str] = &[
-    "parameters",
     "literal_slots",
     "bind_uses",
     "projections",
@@ -1295,14 +1312,6 @@ pub fn mysql_compiled_spread_cell(
     {
         return Ok(None);
     }
-    // Any header parameter record, read or not, leaves the cell.
-    let parameter = Address {
-        kind: "parameter".to_owned(),
-        position: 0,
-    };
-    if records.contains_key(&parameter) {
-        return Ok(None);
-    }
     if sum
         && (!matches!(_py_at(records, read.get("port")?)?.get("logical")?.tuple(),
                 Some([Value::Str(tag), ..]) if tag == "Decimal")
@@ -1420,11 +1429,20 @@ pub fn string_agg_argument_problem(argument: &Realization) -> Problem {
 /// An established MySQL signed operand. Only the proved physical range
 /// participates, never a narrower assertion in a source contract.
 pub(super) fn mysql_signed_int(value: &Realization) -> bool {
-    !value.binding && mysql_signed_range(value)
+    !value.binding && mysql_summed_int(value)
 }
 
-/// `mysql_signed_int`, or a value that a binding gives within the same range.
-pub(super) fn mysql_signed_range(value: &Realization) -> bool {
+/// The Int result of an operation that reads a header parameter: every value fits a signed Int
+/// once the binding has passed its range check.
+pub(super) fn mysql_bound_int(value: &Realization) -> bool {
+    value.binding
+        && value.storage == rows::dict(&[("kind", "my_signed_int")])
+        && mysql_summed_int(value)
+}
+
+/// An Int that a sum of rows or of a window reads, also one that a binding computes: such a
+/// value may keep the storage of a field, as `nullif(a, k)` does.
+pub(super) fn mysql_summed_int(value: &Realization) -> bool {
     value.tag == "Int"
         && mysql_distinct_member(value)
         && value
@@ -1574,7 +1592,7 @@ pub fn resolved_argument_problem(
             || family == "mysql"
                 && rows::extended_expressions(family)
                 && !direct_reference
-                && mysql_signed_int(realization)
+                && mysql_summed_int(realization)
             || mysql_sum && direct_reference && rows::mysql_sum_operand(realization)
             || mysql_s03 && direct_reference && rows::mysql_s03_operand(realization)
         {
@@ -1728,7 +1746,9 @@ pub fn result_cast(
     if function != "sum" || float_total_argument(family, argument) {
         return None;
     }
-    if family == "mysql" && argument.is_some_and(rows::mysql_s03_operand) {
+    if family == "mysql"
+        && argument.is_some_and(|a| rows::mysql_s03_operand(a) || mysql_bound_int(a))
+    {
         return None;
     }
     let (true, Some(realization)) = (family == "postgres", argument) else {
@@ -1772,6 +1792,40 @@ pub const MYSQL_SUM_GUARD: &[&[&str]] = &[
     ],
     &["aggregate_guard_close", ") AS SIGNED) END"],
 ];
+
+/// How many further writings of an aggregate's operands bind placeholders of their own.
+pub fn operand_repeats(
+    family: &str,
+    function: &str,
+    argument: Option<&rows::RowValue>,
+    test: Option<&rows::RowValue>,
+) -> usize {
+    if !argument
+        .into_iter()
+        .chain(test)
+        .any(rows::holds_placeholder)
+    {
+        return 0;
+    }
+    let tag = argument.and_then(node_realization);
+    sum_repeats(family, function, tag.map(|value| value.tag.as_str()))
+}
+
+/// How often MySQL's guard or a Float total writes the operands of a sum or a mean again (`tag`:
+/// the argument's type).
+pub fn sum_repeats(family: &str, function: &str, tag: Option<&str>) -> usize {
+    let guarded = function == "filtered_sum" || function == "sum" && tag == Some("Int");
+    if family == "mysql" && guarded {
+        MYSQL_SUM_GUARD.len() - 2
+    } else if matches!(function, "sum" | "avg") && tag == Some("Float") {
+        (float_total(family, function).iter())
+            .filter(|part| !matches!(part, TotalPart::Syntax(..)))
+            .count()
+            - 1
+    } else {
+        0
+    }
+}
 
 /// py: `_project/project_sql_emission_aggregation.py:1714`
 pub fn mysql_sum_guarded(ast: &Ast, family: &str, column: &AggregateValueColumn) -> bool {
@@ -2616,11 +2670,12 @@ pub enum CompiledArgument {
     Nested(Arc<crate::_project::project_sql_emission_unnest::NestedRead>),
 }
 
-/// One lowering-built aggregate output: `(argument, delimiters, order_by_values)`.
+/// One lowering-built aggregate output: `(argument, delimiters, order_by_values, repeats)`.
 pub type CompiledAggregateArgument = (
     Option<CompiledArgument>,
     Vec<rows::RowValue>,
     Vec<(rows::RowValue, String)>,
+    Vec<SumOperands>,
 );
 
 /// `records[records[address].get("source")]` of one output port address.
@@ -2641,7 +2696,7 @@ pub fn _ranked_compiled_stage(
 ) -> _Compiled<bool> {
     let outputs = _py_iter(record.get("outputs")?)?;
     let mut keys = Vec::new();
-    for (address, (argument, _, _)) in outputs.iter().zip(arguments) {
+    for (address, (argument, ..)) in outputs.iter().zip(arguments) {
         if _output_source(records, address)?.address.kind == "read" {
             keys.push(argument);
         }
@@ -2758,7 +2813,7 @@ pub fn build_compiled_stage(
         });
         let name = port.identity.name.clone();
         let symbol = SQLSymbol::new(position, port.r#ref.clone(), name.clone());
-        let (argument, delimiters, order_by_values) = supplied;
+        let (argument, delimiters, order_by_values, repeats) = supplied;
         let read = expression.address.kind == "read";
         if read && let Some(CompiledArgument::Nested(argument)) = argument {
             if !delimiters.is_empty() || !order_by_values.is_empty() {
@@ -3019,6 +3074,7 @@ pub fn build_compiled_stage(
             } else {
                 Vec::new()
             },
+            repeats: repeats.clone(),
         });
         values.push(column.clone());
         columns.push(RowColumn::AggregateValue(column));
@@ -3629,6 +3685,15 @@ pub fn build_stage(
             let (code, detail) = refusal.expect("AssertionError: a refusal has its problem");
             return fail(&code, &detail);
         };
+        let mut repeats = Vec::new();
+        for _ in 0..operand_repeats(family, function, argument.as_ref(), delimiter.as_ref()) {
+            let mut again = Vec::new();
+            for reference in &value.arguments {
+                again.push(build(reference, uses).map_err(refused)?);
+            }
+            let mut again = again.into_iter();
+            repeats.extend(again.next().map(|argument| (argument, again.next())));
+        }
         let label = format!("c{index}");
         // A row count has no scalar argument and still consumes the complete input BAG, so its
         // dependency is that whole input.
@@ -3684,6 +3749,7 @@ pub fn build_stage(
             delimiter,
             order_by,
             extra_arguments,
+            repeats,
         }))
     };
     let mut problems = Vec::new();
@@ -4207,7 +4273,6 @@ pub fn mysql_spread_cell(
         return false;
     };
     if !authored_kept
-        || !plan.parameters.is_empty()
         || !plan.literal_slots.is_empty()
         || !plan.bind_uses.is_empty()
         || !plan.projections.is_empty()

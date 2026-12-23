@@ -1,6 +1,7 @@
 //! Result bodies: ORDER BY and LIMIT.
 
 use super::*;
+use crate::_project::project_sql_emission_results::LimitValue;
 
 /// py: `_project/project_sql_emission_rendering.py:1679`: one result body: DISTINCT, the
 /// carried visible tuple, ORDER BY and LIMIT, over the definition's closed projection stage.
@@ -135,12 +136,12 @@ pub fn _result_select(w: &mut _Writer<'_>, body: &RowResultBody) -> Raises<()> {
     if let Some(limit) = &body.limit {
         let reference = Subject::from(&limit.limit.r#ref());
         w.syntax(" LIMIT ", "limit", &reference)?;
-        w.emit(
-            &limit.value.to_string(),
-            "literal",
-            "limit_value",
-            &reference,
-        )?;
+        match &limit.value {
+            LimitValue::Static(value) => {
+                w.emit(&value.to_string(), "literal", "limit_value", &reference)?;
+            }
+            LimitValue::Parameter(read) => w.count(read)?,
+        }
     }
     Ok(())
 }

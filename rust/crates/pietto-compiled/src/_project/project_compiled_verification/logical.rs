@@ -1325,7 +1325,7 @@ impl<'a> Logical<'a> {
         need(
             limits.len() <= 1
                 && *record.get("limit")?
-                    == limits.first().map_or(Value::None, |l| Value::Int(l.value)),
+                    == (limits.first().and_then(|l| l.value)).map_or(Value::None, Value::Int),
             "RETAINED_RESULT_LIMIT",
         )?;
         for (i, described) in self.outputs(record)?.iter().enumerate() {

@@ -709,7 +709,7 @@ pub fn resolved_row_realization(
             && !nullable_false
             && operands.len() == 2
             && (operands.iter())
-                .all(|item| rows::_typed_null(item) || grouping::mysql_signed_range(item))
+                .all(|item| rows::_typed_null(item) || grouping::mysql_summed_int(item))
     };
     let boolean = || {
         let kind = rows::BOOL_RESULT
@@ -1452,6 +1452,42 @@ fn widened(realization: &Realization) -> Arc<Realization> {
     })
 }
 
+/// The second writing of the operand at `link`, whose first has the realization `first`; the
+/// inventory counts one plan expression once.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn _verify_repeat(
+    ast: &Ast,
+    request: &PreparedEmission,
+    operand: &RowValue,
+    link: &Arc<Ref>,
+    columns: &Readables,
+    children: &Children,
+    state: &mut State,
+    reference_type: rows::ReferenceNode,
+    first: &Realization,
+) -> Check<()> {
+    if !Arc::ptr_eq(rows::root_expression(operand).r#ref(), link) {
+        return Err("operand repeat");
+    }
+    let realized = state.again(|state| {
+        _verify_row_value(
+            ast,
+            request,
+            operand,
+            link,
+            columns,
+            children,
+            state,
+            reference_type,
+        )
+    })?;
+    if _same_realization(&realized, first) {
+        Ok(())
+    } else {
+        Err("operand repeat")
+    }
+}
+
 /// py: `_project/project_sql_emission_verification.py:3764`
 /// Walk the supplied tree against retained operand links and stage ports.
 pub fn _verify_row_value(
@@ -1572,7 +1608,7 @@ pub fn _verify_row_value(
                 || !read.operands.is_empty()
                 || !target.r#use.is(&expected.r#use)
                 || !Arc::ptr_eq(&expected.r#use.r#ref, use_ref)
-                || target.producer != expected.producer
+                || !expected.produces(&target.producer)
                 || !is(
                     &target.source.as_ref().and_then(|s| s.as_project().cloned()),
                     &expected.source,
@@ -1968,6 +2004,33 @@ pub fn _verify_row_value(
                 _row_realization(ast, request, &expression, &operands, &operation.operands)?;
             if !_same_realization(&operation.realization, &expected) {
                 return Err("operator realization");
+            }
+            let mut repeats = operation.repeats.iter();
+            for (position, again) in rows::written_operand_order(
+                request.family.as_str(),
+                expected_kind,
+                rows::callee_name(&expression),
+                &expected.tag,
+                links.len(),
+                rows::constant_width(&operation.operands),
+            ) {
+                if !again || !rows::holds_placeholder(&operation.operands[position]) {
+                    continue;
+                }
+                _verify_repeat(
+                    ast,
+                    request,
+                    repeats.next().ok_or("operand repeat")?,
+                    &links[position],
+                    columns,
+                    children,
+                    state,
+                    reference_type,
+                    &operands[position],
+                )?;
+            }
+            if repeats.next().is_some() {
+                return Err("operand repeat");
             }
             Ok(operation.realization.clone())
         }

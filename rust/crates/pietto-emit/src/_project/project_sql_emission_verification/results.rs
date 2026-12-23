@@ -332,13 +332,15 @@ pub fn _verify_result_body(
 ) -> Check<()> {
     use crate::_project::project_sql_emission_ast::RowColumn;
     use crate::_project::project_sql_emission_results as resulting;
+    use crate::_project::project_sql_emission_results::LimitValue;
     use crate::_project::project_sql_emission_scopes::Terminal as T;
     use crate::py::ResultColumnOrResultGroupColumn as R;
-    use pietto_ast::ast_nodes::{Definition as D, LiteralValue as V};
+    use pietto_ast::ast_nodes::Definition as D;
     use pietto_plan::_project::project_sql_plan_results::{
         ProjectSQLResultKind as Kind, ProjectSQLResultPortRole as Role,
     };
     use pietto_project_core::py::DefinitionOrValuesRelationDefEtcab6652 as O;
+    use pietto_semantic::semantic::relation_limits::resolved_limit;
     use pietto_semantic::semantic::source_connectors::identifier_valid;
     type Port = Arc<ProjectSQLResultPort>;
     let by = |reference: &Arc<Ref>| Arc::as_ptr(reference);
@@ -697,22 +699,23 @@ pub fn _verify_result_body(
                     O::Definition(D::QueryDef(id)) => ast.get(*id).limit_clause,
                     _ => return Err("AttributeError"),
                 };
-                // `value.value != value.literal.value` (a Python int against the literal).
-                let literal_equal = match &ast.get(value.literal).value {
-                    V::Int(i) => i.decimal_unlimited() == value.value.to_string(),
-                    V::Bool(b) => i64::from(*b) == value.value,
-                    literal => literal.binary64() == Some(value.value as f64),
-                };
                 let image = body.limit.as_ref().ok_or("static limit")?;
+                let same_value = match (&image.value, value.value, &value.parameter) {
+                    (LimitValue::Static(actual), Some(expected), None) => *actual == expected,
+                    (LimitValue::Parameter(leaf), None, Some(read)) => {
+                        count_leaf(family, leaf, read)
+                    }
+                    _ => false,
+                };
+                let bound = value.value.unwrap_or(i64::MAX);
                 if !image.limit.is(value)
                     || !image.boundary.is(boundary)
                     || authored != Some(value.clause)
-                    || ast.get(value.clause).expression
-                        != pietto_ast::ast_nodes::Expr::LiteralExpr(value.literal)
-                    || image.value != value.value
-                    || !literal_equal
-                    || !(0..=value.maximum).contains(&value.value)
-                    || value.row_count_upper_bound != value.value
+                    || resolved_limit(ast, ast.get(value.clause).expression)
+                        != Some((value.operand.clone(), value.value))
+                    || !same_value
+                    || !(0..=value.maximum).contains(&bound)
+                    || value.row_count_upper_bound != bound
                 {
                     return Err("static limit");
                 }

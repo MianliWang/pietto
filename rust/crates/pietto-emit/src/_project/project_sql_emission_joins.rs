@@ -455,17 +455,14 @@ pub fn refused_full_way(
         )
     } else {
         // PostgreSQL compares two Float fields.
-        let (project, parameter) = if family == "mysql" {
-            ("MySQL project", "")
+        let project = if family == "mysql" {
+            "MySQL project"
         } else {
-            (
-                "project",
-                " in place of a literal beside a Date or Decimal field, read a header parameter of the \
-                 field's type in the key, in a `let` block; otherwise,",
-            )
+            "project"
         };
         format!(
-            "No {project} compares these types:{parameter} {SINGLE_FILE}; \
+            "No {project} compares these types: in place of a literal beside a Date or Decimal field, read a \
+             header parameter of the field's type in the key, in a `let` block; otherwise, {SINGLE_FILE}; \
              docs/project-package.md#a-full-join-as-a-union-all shows its FULL JOIN."
         )
     };

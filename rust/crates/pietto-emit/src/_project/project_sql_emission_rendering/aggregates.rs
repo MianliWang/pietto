@@ -114,11 +114,11 @@ pub(super) fn ranked_rows(
 fn sum_guard(
     w: &mut _Writer<'_>,
     reference: &Subject,
-    item: &mut dyn FnMut(&mut _Writer<'_>) -> Raises<()>,
+    item: &mut dyn FnMut(&mut _Writer<'_>, usize) -> Raises<()>,
 ) -> Raises<()> {
     for (position, pair) in grouping::MYSQL_SUM_GUARD.iter().enumerate() {
-        if position > 0 {
-            item(w)?;
+        if let Some(writing) = position.checked_sub(1) {
+            item(w, writing)?;
         }
         w.syntax(pair[1], pair[0], reference)?;
     }
@@ -162,23 +162,22 @@ pub fn _aggregate_value(
     let set = |cast: &Option<String>| cast.as_deref().is_some_and(|c| !c.is_empty());
     if family == "mysql" && function == "filtered_sum" {
         // S03: COALESCE(the guarded SUM of CASE WHEN test THEN x END, 0).
-        let test = match &column.delimiter {
-            Some(test)
-                if !column.distinct
-                    && column.order_by.is_empty()
-                    && !set(&column.argument_cast)
-                    && !set(&column.result_cast) =>
-            {
-                test
-            }
-            _ => return Err(unrenderable("MySQL conditional sum")),
-        };
+        if column.distinct
+            || !column.order_by.is_empty()
+            || set(&column.argument_cast)
+            || set(&column.result_cast)
+        {
+            return Err(unrenderable("MySQL conditional sum"));
+        }
         w.syntax("COALESCE(", "aggregate_zero_open", &reference)?;
-        sum_guard(w, &reference, &mut |w| {
+        sum_guard(w, &reference, &mut |w, writing| {
+            let (Some(argument), Some(test)) = column.summed(writing) else {
+                return Err(unrenderable("MySQL conditional sum"));
+            };
             w.syntax("CASE WHEN ", "aggregate_filter_open", &reference)?;
             w.scalar(test, alias)?;
             w.syntax(" THEN ", "aggregate_filter_then", &reference)?;
-            w.scalar(argument(column)?, alias)?;
+            w.scalar(argument, alias)?;
             w.syntax(" END", "aggregate_filter_close", &reference)
         })?;
         w.syntax(", 0)", "aggregate_zero_close", &reference)?;
@@ -189,7 +188,10 @@ pub fn _aggregate_value(
         if column.distinct || set(&column.argument_cast) || set(&column.result_cast) {
             return Err(unrenderable("MySQL sum"));
         }
-        sum_guard(w, &reference, &mut |w| w.scalar(argument(column)?, alias))?;
+        sum_guard(w, &reference, &mut |w, writing| {
+            let argument = column.summed(writing).0;
+            w.scalar(argument.ok_or_else(|| unrenderable("MySQL sum"))?, alias)
+        })?;
         w.enclose("aggregate", &reference, start);
         return Ok(());
     }
@@ -197,9 +199,11 @@ pub fn _aggregate_value(
         if column.distinct || set(&column.argument_cast) || set(&column.result_cast) {
             return Err(unrenderable("Float total"));
         }
+        let mut writings = 0..;
         float_total(w, function, &reference, &mut |w, spelling, half| {
             w.syntax(spelling, "aggregate_open", &reference)?;
-            w.scalar(argument(column)?, alias)?;
+            let argument = writings.next().and_then(|at| column.summed(at).0);
+            w.scalar(argument.ok_or_else(|| unrenderable("Float total"))?, alias)?;
             if half {
                 w.syntax(" * 0.5e0", "total_guard_half", &reference)?;
             }

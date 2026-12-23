@@ -70,10 +70,10 @@ use crate::_project::project_duckdb_contract::{
     read_duckdb_contract,
 };
 use crate::_project::project_duckdb_sql::{
-    DuckDBColumn, DuckDBComparison, DuckDBComputed, DuckDBJoin, DuckDBLiteral, DuckDBLogic,
-    DuckDBNullTest, DuckDBOrderKey, DuckDBParameter, DuckDBRead, DuckDBSelect, OPERATORS,
-    Predicate, RELATION, SIGNED64, SubjectPart, Test, Token, arithmetic_holds, ast_rules_hold,
-    int_bounds, literal_decimal, literal_holds, node_count, null, render, written,
+    DuckDBColumn, DuckDBComparison, DuckDBComputed, DuckDBJoin, DuckDBLimit, DuckDBLiteral,
+    DuckDBLogic, DuckDBNullTest, DuckDBOrderKey, DuckDBParameter, DuckDBRead, DuckDBSelect,
+    OPERATORS, Predicate, RELATION, SIGNED64, SubjectPart, Test, Token, arithmetic_holds,
+    ast_rules_hold, int_bounds, literal_decimal, literal_holds, node_count, null, render, written,
 };
 use crate::_project::project_sql_emission::{literal_text_excess, source_record};
 use crate::_project::project_sql_emission_aggregation::{is_source_definition, operator_kind};
@@ -343,9 +343,8 @@ const SUGGESTION_TEXTS: &[(&str, &str)] = &[
     ),
     (
         "parameter_not_admitted",
-        "declare non-null Int, Text, Bool, Float, Date, Timestamp or Decimal(p, s) parameters, \
-         p at most 38, and read each one in a where or having comparison or in selected \
-         arithmetic",
+        "declare Int, Text, Bool, Float, Date, Timestamp, UUID or Decimal(p, s) parameters, \
+         p at most 38, and read each one where this target takes a literal of its type",
     ),
     (
         "field_type_not_admitted",
@@ -599,6 +598,65 @@ pub fn _admitted_decimal(parameter: &ProjectSQLQueryParameter) -> Option<(i64, i
     parameter
         .decimal
         .filter(|decimal| decimal.0 <= MAX_PRECISION)
+}
+
+/// The placeholder of a parameter of an admitted type, numbered at its first read in `numbers`
+/// (parameter ordinal to placeholder).
+fn placeholder(
+    parameter: &ProjectSQLQueryParameter,
+    numbers: &mut IndexMap<i64, i64>,
+) -> Option<DuckDBParameter> {
+    let (tag, decimal) = (&parameter.tag, _admitted_decimal(parameter));
+    if !parameter_type(tag) || (tag == "Decimal") == decimal.is_none() {
+        return None;
+    }
+    let next = numbers.len() as i64 + 1;
+    Some(DuckDBParameter {
+        placeholder: *numbers.entry(parameter.ordinal).or_insert(next),
+        tag: tag.clone(),
+        decimal,
+        nullable: parameter.value_type.nullability == EffectiveNullability::Nullable,
+    })
+}
+
+/// The ordinal of a parameter that gives a window count, a frame offset, a LIMIT or a
+/// `fixed_argument`, with the least and greatest values that its place admits.
+pub type CountBounds = (i64, (i64, i64));
+
+/// The parameters that give a count in the statement; every binding checks them.
+pub fn counts(ast: &DuckDBSelect) -> Vec<CountBounds> {
+    match &ast.stages {
+        Some(stages) => stages.counts().iter().map(|(_, count)| *count).collect(),
+        None => (one_stage_counts(ast).into_iter())
+            .map(|(_, count)| count)
+            .collect(),
+    }
+}
+
+/// The counts of a statement without stages, each with its column, or none for the LIMIT.
+fn one_stage_counts(ast: &DuckDBSelect) -> Vec<(Option<usize>, CountBounds)> {
+    let count = |column, parameter: &DuckDBParameter, bounds| {
+        usize::try_from(parameter.placeholder - 1)
+            .ok()
+            .and_then(|number| ast.parameters.get(number))
+            .map(|ordinal| (column, (*ordinal, bounds)))
+    };
+    let mut found: Vec<_> = (ast.columns.iter().enumerate())
+        .filter_map(|(i, column)| Some((i, column.value.as_ref()?)))
+        .flat_map(|(i, node)| {
+            (node.operands.iter().enumerate()).filter_map(move |(position, operand)| {
+                let (_, bounds) = fixed_argument(&node.operator, position)?;
+                match operand {
+                    Term::DuckDBParameter(p) => count(Some(i), p, bounds),
+                    _ => None,
+                }
+            })
+        })
+        .collect();
+    if let Some(DuckDBLimit::Parameter(p)) = &ast.limit {
+        found.extend(count(None, p, (0, i64::MAX)));
+    }
+    found
 }
 
 /// py: `_project/project_duckdb_emission.py:349`
@@ -931,6 +989,22 @@ pub enum FieldKind {
     Decimal(i64, i64),
 }
 
+/// The type of an argument that a literal or a parameter gives, with the interval of its value,
+/// or of its number of characters where it is Text.
+pub(super) fn fixed_argument(
+    operator: &str,
+    position: usize,
+) -> Option<(&'static str, (i64, i64))> {
+    const MOST: i64 = i32::MAX as i64;
+    Some(match (operator, position) {
+        ("substr", 1) => ("Int", (1, MOST)),
+        ("substr", 2) => ("Int", (0, MOST)),
+        ("lpad", 1) => ("Int", (i32::MIN as i64, MOST)),
+        ("lpad", 2) => ("Text", (1, 1)),
+        _ => return None,
+    })
+}
+
 /// Check all argument types before DuckDB can choose implicit coercions. The
 /// form table first verifies arity and the closed set of result types.
 fn scalar_types(node: &DuckDBComputed, kinds: &[Option<FieldKind>]) -> bool {
@@ -968,10 +1042,22 @@ fn scalar_types(node: &DuckDBComputed, kinds: &[Option<FieldKind>]) -> bool {
     };
     let number = |i: usize| match &node.operands[i] {
         Term::DuckDBLiteral(l) => match &l.value {
-            PyValue::Int(n) => n.decimal_unlimited().parse::<i32>().ok(),
+            PyValue::Int(n) => n.decimal_unlimited().parse::<i64>().ok(),
             _ => None,
         },
         _ => None,
+    };
+    let fixed = |i: usize| {
+        let Some((tag, (least, most))) = fixed_argument(&node.operator, i) else {
+            return false;
+        };
+        let characters = || text(i).map(|s| s.chars().count() as i64);
+        match &node.operands[i] {
+            Term::DuckDBParameter(p) => p.tag == tag && !p.nullable,
+            _ => (number(i).filter(|_| tag == "Int"))
+                .or_else(|| characters().filter(|_| tag == "Text"))
+                .is_some_and(|value| (least..=most).contains(&value)),
+        }
     };
     match node.operator.as_str() {
         "now" => tags.is_empty(),
@@ -989,16 +1075,7 @@ fn scalar_types(node: &DuckDBComputed, kinds: &[Option<FieldKind>]) -> bool {
                     _ => false,
                 }
         }
-        "lpad" => {
-            tags[0] == "Text"
-                && number(1).is_some()
-                && text(2).is_some_and(|s| s.chars().count() == 1)
-        }
-        "substr" => {
-            tags[0] == "Text"
-                && number(1).is_some_and(|v| v > 0)
-                && number(2).is_some_and(|v| v >= 0)
-        }
+        "lpad" | "substr" => tags[0] == "Text" && fixed(1) && fixed(2),
         "len" | "trim" | "upper" | "lower" | "contains" | "starts_with" | "ends_with"
         | "concat" | "replace" | "matches" => tags.iter().all(|t| matches!(*t, "Text" | "")),
         "cast" => tags[0] == "Int",
@@ -1876,24 +1953,13 @@ impl<'a> _Values<'a> {
     ) -> Raises<Option<(Constant, FieldKind)>> {
         let mut expression = self.expression(r#ref);
         if let E::ProjectSQLParameterRead(read) = expression {
-            let parameter = &read.parameter;
-            let (tag, decimal) = (&parameter.tag, _admitted_decimal(parameter));
-            if !parameter_type(tag) || (tag == "Decimal") == decimal.is_none() {
-                return Ok(None);
-            }
-            let next = numbers.len() as i64 + 1;
-            let number = *numbers.entry(parameter.ordinal).or_insert(next);
-            let node = DuckDBParameter {
-                placeholder: number,
-                tag: tag.clone(),
-                decimal,
-                nullable: parameter.value_type.nullability == EffectiveNullability::Nullable,
-            };
-            let kind = match decimal {
-                None => FieldKind::Name(tag.clone()),
-                Some((precision, scale)) => FieldKind::Decimal(precision, scale),
-            };
-            return Ok(Some((Constant::DuckDBParameter(Arc::new(node)), kind)));
+            return Ok(placeholder(&read.parameter, numbers).map(|node| {
+                let kind = match node.decimal {
+                    None => FieldKind::Name(node.tag.clone()),
+                    Some((precision, scale)) => FieldKind::Decimal(precision, scale),
+                };
+                (Constant::DuckDBParameter(Arc::new(node)), kind)
+            }));
         }
         let logical = _logical(expression.value_type());
         let signed = matches!(expression, E::ProjectSQLUnary(u) if self.ast.get(u.expression).operator == "-");
@@ -2275,8 +2341,9 @@ impl<'a> _Rules<'a> {
             rules.ordered = rules.plan().sources.clone();
             rules.ordered.sort_by_key(|s| declaration_key(ast, s));
         }
+        let staged = !matches!(built, Err(None));
         rules.stages = built.ok();
-        rules.parameters()?;
+        rules.parameters(staged)?;
         rules.environment()?;
         rules.evidence()?;
         for source in rules.ordered.clone() {
@@ -2613,8 +2680,9 @@ impl<'a> _Rules<'a> {
     }
     /// py: line 1193
     /// Rule 9 at the declaration of the first unsupported or unread parameter,
-    /// or at the statement when a read is outside an admitted expression.
-    pub fn parameters(&mut self) -> Raises<()> {
+    /// or at the statement when a read is outside an admitted expression of one stage (the
+    /// staged builder places or refuses each read itself).
+    pub fn parameters(&mut self, staged: bool) -> Raises<()> {
         let (ast, plan) = (self.ast, self.plan().clone());
         let values = self.values();
         let mut placed: Vec<&ProjectSQLExpression> = Vec::new();
@@ -2656,7 +2724,21 @@ impl<'a> _Rules<'a> {
                 );
             }
         }
-        let ordinals: HashSet<i64> = self.reads.iter().map(|r| r.parameter.ordinal).collect();
+        let counts = (plan
+            .result_limits
+            .iter()
+            .filter_map(|l| l.parameter.as_ref()))
+        .chain(
+            plan.window_policies
+                .iter()
+                .flat_map(|p| &p.frame_parameters),
+        );
+        let ordinals: HashSet<i64> = (self.reads.iter().map(|r| r.parameter.ordinal))
+            .chain(counts.map(|read| read.parameter.ordinal))
+            .chain(
+                (plan.window_arguments.iter()).filter_map(|a| Some(a.parameter.as_ref()?.ordinal)),
+            )
+            .collect();
         let mut problem: Option<Option<Span>> = plan
             .parameters
             .iter()
@@ -2672,9 +2754,7 @@ impl<'a> _Rules<'a> {
                 .iter()
                 .any(|p| matches!(p, E::ProjectSQLParameterRead(r) if Arc::ptr_eq(r, read)))
         });
-        if problem.is_none()
-            && (unplaced || plan.window_arguments.iter().any(|a| a.parameter.is_some()))
-        {
+        if problem.is_none() && !staged && unplaced {
             problem = Some(self.statement.clone());
         }
         if let Some(location) = problem {
@@ -2714,7 +2794,7 @@ impl<'a> _Rules<'a> {
             || !self.values().computations()?.is_empty();
         for (rule, key, needed) in [
             (13.0, "operator_environment", operators_needed),
-            (14.0, "parameter_protocol", !self.reads.is_empty()),
+            (14.0, "parameter_protocol", !plan.parameters.is_empty()),
         ] {
             let found: Vec<&Arc<Premise>> = statement.iter().filter(|p| p.key == key).collect();
             if needed && found.is_empty() {
@@ -2723,27 +2803,26 @@ impl<'a> _Rules<'a> {
                 self.fail_at(rule, "PIE-B1005", &format!("{key}_premise_mismatch"));
             }
         }
-        let window_reads = plan
-            .window_arguments
-            .iter()
-            .filter(|a| a.parameter.is_some())
-            .count() as i64;
         // The placeholders the SQL writes: the checks of `Float` arithmetic repeat its
         // parameter operands.
-        let repeated: i64 = self
-            .values()
-            .computations()?
-            .iter()
-            .map(|node| {
-                let parameters = node
-                    .operands
-                    .iter()
-                    .filter(|o| matches!(o, Term::DuckDBParameter(_)))
-                    .count() as i64;
-                (written(node) - 1) * parameters
-            })
-            .sum();
-        if self.reads.len() as i64 + window_reads + repeated > limits.parameters {
+        let placeholders = match &self.stages {
+            Some(stages) => stages
+                .tokens()
+                .filter(|(_, kind, _)| *kind == "parameter")
+                .count(),
+            None => {
+                let limits = plan.result_limits.iter().filter(|l| l.parameter.is_some());
+                let mut repeated = limits.count();
+                for node in self.values().computations()? {
+                    let parameters = (node.operands.iter())
+                        .filter(|o| matches!(o, Term::DuckDBParameter(_)))
+                        .count();
+                    repeated += (written(&node) - 1) as usize * parameters;
+                }
+                self.reads.len() + repeated
+            }
+        };
+        if placeholders as i64 > limits.parameters {
             self.fail_at(15.0, "PIE-B1007", "parameter_occurrence_limit_exceeded");
         }
         let columns = limits.columns;
@@ -3238,7 +3317,16 @@ pub fn _expected_ast(ast: &Ast, plan: &Arc<ProjectSQLPlan>) -> Raises<Arc<DuckDB
             descending,
         }));
     }
-    let limit = plan.result_limits.first().map(|limit| limit.value);
+    let limit = match plan.result_limits.first() {
+        None => None,
+        Some(limit) => Some(match (&limit.parameter, limit.value) {
+            (Some(read), _) => placeholder(&read.parameter, &mut numbers)
+                .map(|node| DuckDBLimit::Parameter(Arc::new(node))),
+            (None, value) => value.map(DuckDBLimit::Static),
+        })
+        .map(|limit| limit.ok_or_else(|| Raised::value_error("a LIMIT must be admitted")))
+        .transpose()?,
+    };
     let mut joins = Vec::new();
     for join in &plan.joins {
         let evidence = values
@@ -3258,6 +3346,7 @@ pub fn _expected_ast(ast: &Ast, plan: &Arc<ProjectSQLPlan>) -> Raises<Arc<DuckDB
         having,
         order_by,
         limit,
+        parameters: numbers.into_keys().collect(),
         joins,
     }))
 }
@@ -3936,27 +4025,30 @@ pub fn _document(ast: &Ast, artifact: &DuckDBArtifact) -> Raises<Vec<u8>> {
         .iter()
         .filter(|t| t.kind == "parameter")
         .collect();
-    let mut reads: Vec<Arc<ProjectSQLQueryParameter>> = Vec::new();
+    // The placeholder number that each token writes and the parameter it reads.
+    let mut reads: Vec<(i64, Arc<ProjectSQLQueryParameter>)> = Vec::new();
     for token in &placeholders {
-        let subject = subject_of(&token.subject)?;
-        let read = subject.and_then(|r| match values.expression(&r) {
-            E::ProjectSQLParameterRead(read) => Some(read.parameter.clone()),
-            _ => None,
-        });
+        let read = usize::try_from(token.start + 1)
+            .ok()
+            .zip(usize::try_from(token.end).ok())
+            .and_then(|(start, end)| std::str::from_utf8(artifact.sql.get(start..end)?).ok())
+            .and_then(|digits| digits.parse::<i64>().ok())
+            .and_then(|number| {
+                let ordinal = *artifact
+                    .ast
+                    .parameters
+                    .get(usize::try_from(number - 1).ok()?)?;
+                let parameter = plan.parameters.get(usize::try_from(ordinal).ok()?)?;
+                Some((number, parameter.clone()))
+            });
         reads.push(
             read.ok_or_else(|| {
                 Raised::new("AttributeError", "object has no attribute 'parameter'")
             })?,
         );
     }
-    // Each parameter's placeholder, numbered at its first read in SQL order.
-    let mut numbers: IndexMap<i64, i64> = IndexMap::new();
-    for read in &reads {
-        let next = numbers.len() as i64 + 1;
-        numbers.entry(read.ordinal).or_insert(next);
-    }
     let mut parameter_uses = Vec::new();
-    for (i, (token, read)) in placeholders.iter().zip(&reads).enumerate() {
+    for (i, (token, (number, read))) in placeholders.iter().zip(&reads).enumerate() {
         let physical = PHYSICAL
             .iter()
             .find(|(tag, _)| *tag == read.tag)
@@ -3971,7 +4063,7 @@ pub fn _document(ast: &Ast, artifact: &DuckDBArtifact) -> Raises<Vec<u8>> {
                     ("parameter", int(read.ordinal)),
                 ]),
             ),
-            ("server_index", int(numbers[&read.ordinal])),
+            ("server_index", int(*number)),
             ("physical_type", string(physical)),
             (
                 "range",
@@ -4070,7 +4162,7 @@ pub fn _document(ast: &Ast, artifact: &DuckDBArtifact) -> Raises<Vec<u8>> {
                 let reads = placeholders
                     .iter()
                     .zip(&reads)
-                    .filter(|(_, read)| read.ordinal == p.ordinal)
+                    .filter(|(_, (_, read))| read.ordinal == p.ordinal)
                     .map(|(t, _)| Ok(_ref(subject_of(&t.subject)?.as_deref())))
                     .collect::<Raises<Vec<_>>>()?;
                 Ok(object([
@@ -4086,7 +4178,26 @@ pub fn _document(ast: &Ast, artifact: &DuckDBArtifact) -> Raises<Vec<u8>> {
             })
             .collect::<Raises<Vec<_>>>()?;
         document.push(("parameters", Value::Array(parameters)));
-        document.push(("binding_obligations", Value::Array(Vec::new())));
+        let owners: Vec<_> = match &artifact.ast.stages {
+            Some(stages) => stages.counts().iter().map(|(owner, _)| owner).collect(),
+            None => (one_stage_counts(&artifact.ast).into_iter())
+                .filter_map(|(column, _)| match column {
+                    Some(column) => plan.exports.get(column).map(|export| &export.r#ref),
+                    None => plan.result_limits.first().map(|limit| &limit.r#ref),
+                })
+                .collect(),
+        };
+        let obligations = (counts(&artifact.ast).into_iter().zip(owners).enumerate())
+            .map(|(i, ((parameter, _), owner))| {
+                object([
+                    ("obligation", int(i as i64)),
+                    ("kind", string("structural_count_interval")),
+                    ("subject", _ref(Some(owner))),
+                    ("parameters", Value::Array(vec![int(parameter)])),
+                ])
+            })
+            .collect();
+        document.push(("binding_obligations", Value::Array(obligations)));
     }
     let mut bytes = contract::canonical(&object_of(document))?;
     bytes.push(b'\n');
@@ -4302,6 +4413,7 @@ fn select_eq(left: &DuckDBSelect, right: &DuckDBSelect) -> bool {
         && optional(&left.having, &right.having)
         && left.order_by == right.order_by
         && left.limit == right.limit
+        && left.parameters == right.parameters
         && left.joins == right.joins
         && left.decimal_sums == right.decimal_sums
         && left.float_aggregates == right.float_aggregates
@@ -4685,6 +4797,7 @@ pub struct DuckDBExecutionFacts {
     pub result: Vec<(String, String, bool, Option<(i64, i64)>)>,
     pub parameters: Vec<(String, String, bool, Option<(i64, i64)>)>,
     pub placeholders: Vec<i64>,
+    pub counts: Vec<CountBounds>,
 }
 
 /// py: `_project/project_duckdb_emission.py:2012`
@@ -4854,6 +4967,7 @@ pub fn execution_facts(ast: &Ast, template: &DuckDBTemplate) -> Raises<Arc<DuckD
             .map(|((name, tag, nullable), p)| (name, tag, nullable, p.decimal))
             .collect(),
         placeholders: bound.into_iter().map(|(_, parameter)| parameter).collect(),
+        counts: counts(&artifact.ast),
     }))
 }
 

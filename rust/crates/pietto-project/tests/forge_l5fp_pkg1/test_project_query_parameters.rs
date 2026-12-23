@@ -76,18 +76,12 @@ fn naming(ast: &Ast, parsed: &ProjectParseCheckResult) -> (bool, bool) {
 /// tests/test_project_query_parameters.py::test_mixed_parameter_refusals_retain_rebased_direct_diagnostic_identity
 #[test]
 fn test_mixed_parameter_refusals_retain_rebased_direct_diagnostic_identity() {
-    let body = "query q(p: Int):\n    from rows\n    let held = p + 1\n    select:\n        n = lag(id, p + 1) window(order by held)\n";
+    let body = "query q(p: Int):\n    from rows\n    let held = p + 1\n    select:\n        n = lag(id, 1) window(order by held)\n    order by:\n        p + 1\n        held\n";
     let (ast, parsed) = parsed(body);
     assert!(!parsed.ok());
-    assert_eq!(
-        rows(&parsed),
-        [
-            row(POSITION, POSITION_MESSAGE, 5, 21),
-            row(POSITION, POSITION_MESSAGE, 5, 44),
-        ]
-    );
-    // The direct read (5, 21) is the raw diagnostic, deferred past normalization; (5, 44) is the
-    // indirect read through `held`, found only on the normalized query, so normalization ran.
+    // The key that reads the parameter itself is the raw diagnostic, deferred past normalization;
+    // the reads through `held`, in the window key and the last key, are refused nowhere.
+    assert_eq!(rows(&parsed), [row(POSITION, POSITION_MESSAGE, 7, 9)]);
     assert_eq!(naming(&ast, &parsed), NORMALIZED);
 }
 
@@ -97,20 +91,20 @@ const NORMALIZED: (bool, bool) = (false, true);
 /// tests/test_project_query_parameters.py::test_other_header_errors_keep_the_raw_result_and_diagnostic_objects
 #[test]
 fn test_other_header_errors_keep_the_raw_result_and_diagnostic_objects() {
-    let position = row(POSITION, POSITION_MESSAGE, 5, 21);
+    let position = row(POSITION, POSITION_MESSAGE, 7, 9);
     let cases: [(&str, &str, &str, &str, Vec<Row>); 4] = [
         (
             "declaration",
             "p: Json",
             "held = p + 1",
-            "n = lag(id, p + 1) window(order by held)",
+            "n = held\n    order by:\n        p + 1",
             vec![row(DECLARATION, KIND_MESSAGE, 1, 9), position.clone()],
         ),
         (
             "duplicate",
             "p: Int, p: Int",
             "held = p + 1",
-            "n = lag(id, p + 1) window(order by held)",
+            "n = held\n    order by:\n        p + 1",
             vec![
                 row("PIE-S2001", "Duplicate parameter name in query q: p", 1, 17),
                 position.clone(),
@@ -162,29 +156,29 @@ fn test_naming_refusal_restores_raw_parameter_errors_without_inventing_indirect_
             "    let held = p + 1\n    from rows\n",
             "A row-value let must follow FROM and every JOIN and precede WHERE",
             2,
-            5,
+            7,
         ),
         (
             "duplicate",
             "    from rows\n    let held = p + 1\n    let held = p + 2\n",
             "Duplicate query local name: held",
             4,
-            6,
+            8,
         ),
     ];
     for (case, bindings, message, naming_line, read_line) in cases {
         let body = format!(
-            "query q(p: Int):\n{bindings}    select:\n        n = lag(id, p + 1) window(order by held)\n"
+            "query q(p: Int):\n{bindings}    select:\n        n = held\n    order by:\n        p + 1\n"
         );
         let (ast, parsed) = parsed(&body);
         assert!(!parsed.ok(), "{case}");
-        // Only the raw direct read (column 21) follows the naming refusal: no indirect read
-        // through the refused `held` is invented.
+        // Only the raw direct read follows the naming refusal: no indirect read through the
+        // refused `held` is invented.
         assert_eq!(
             rows(&parsed),
             [
                 row("PIE-S2604", message, naming_line, 5),
-                row(POSITION, POSITION_MESSAGE, read_line, 21),
+                row(POSITION, POSITION_MESSAGE, read_line, 9),
             ],
             "{case}"
         );

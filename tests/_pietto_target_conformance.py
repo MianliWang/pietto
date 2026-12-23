@@ -702,14 +702,6 @@ def verify_emission_generation(value, target, expected, members):
                 ("PIE-B1003", "collect_not_admitted")
             ] * reads or not reads:
                 raise ValueError("wrong Collect refusal taxonomy")
-        elif status == "BLOCKED" and record["id"] == "Q_query_parameters":
-            # MySQL refuses each Decimal, Date, Timestamp and UUID header
-            # declaration once, in header order, outside its typed cells.
-            declared = {"typed_timestamp": 3, "typed_uuid": 2}[record["variant"]]
-            if [(b["code"], b["subject"]["detail"]) for b in document["blockers"]] != [
-                ("PIE-B1003", "parameter_type_not_admitted")
-            ] * declared:
-                raise ValueError("wrong typed parameter refusal taxonomy")
         elif status == "BLOCKED" and record["variant"] in SEMANTIC_REJECTIONS:
             # The public compile checks the project first: an arity or type
             # mismatch and a rejected VALUES body are semantic errors, not blockers.

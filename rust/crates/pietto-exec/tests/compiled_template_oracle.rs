@@ -741,7 +741,12 @@ fn project_template(
     ) else {
         panic!("{name}: not an emission outcome")
     };
-    let artifact = Artifact::EmissionArtifact(outcome.artifact.clone().expect("artifact"));
+    let artifact = Artifact::EmissionArtifact(
+        outcome
+            .artifact
+            .clone()
+            .unwrap_or_else(|| panic!("{name}: no artifact")),
+    );
     prepare_live_template(&artifact, None, None, compatibility)
 }
 

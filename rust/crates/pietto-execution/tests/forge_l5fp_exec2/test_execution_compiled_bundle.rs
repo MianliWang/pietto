@@ -508,7 +508,8 @@ fn test_mysql_cell_operations_reused_in_their_row_fail_compiled_and_pure_readers
 fn test_a_tampered_mysql_typed_bundle_fails_replay_and_load_bundle() {
     let built = built("typed/twice");
     untouched(&built);
-    // `_swapped_comparison`: a comparison that reads the parameter on its right reads it left.
+    // `_swapped_comparison`: a comparison that reads the parameter on its right reads it left. That
+    // is a statement of its own, no longer the built one.
     let swapped = |record: &Record| {
         if record.address.kind == "operation"
             && matches!(field(record, "operator"), W::Tuple(o) if o[0] == W::Str("comparison".into()))
@@ -533,13 +534,11 @@ fn test_a_tampered_mysql_typed_bundle_fails_replay_and_load_bundle() {
             }
         }
     };
-    refused(
-        &rewritten(&built.description, swapped),
-        "COMPILED_PHYSICAL_DOMAIN",
-    );
+    let [emitted, _] = replays(&rewritten(&built.description, swapped));
+    assert_ne!(emitted.expect("replay"), built.sql);
     refused(
         &rewritten(&built.description, claimed("parameter", "tag", "Timestamp")),
-        "COMPILED_PHYSICAL_DOMAIN",
+        "COMPILED_PLAN_USES",
     );
     refused(
         &rewritten(

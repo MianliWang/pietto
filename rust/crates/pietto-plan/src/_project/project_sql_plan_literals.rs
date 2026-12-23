@@ -18,6 +18,7 @@ use indexmap::IndexMap;
 use pietto_ast::ast_nodes::{
     Ast, Definition, Expr, Id, LiteralExpr, LiteralValue, NodeId, NodeKind,
 };
+use pietto_semantic::py::LiteralExprOrParameterRefExpr;
 use pietto_semantic::semantic::model::{TypeKind, ValueType, ValueTypeKind};
 
 use crate::_project::project_sql_plan::{
@@ -1029,6 +1030,9 @@ pub fn positions(
         add(&definition, root)?;
     }
     for limit in &plan.result_limits {
+        let LiteralExprOrParameterRefExpr::LiteralExpr(literal) = limit.operand else {
+            continue;
+        };
         let definition = boundaries
             .get(&limit.boundary)
             .ok_or_else(key_error)?
@@ -1038,7 +1042,7 @@ pub fn positions(
             &definition,
             plain(
                 ProjectSQLLiteralContext::ProjectSQLResultLimit(limit.clone()),
-                Expr::LiteralExpr(limit.literal),
+                Expr::LiteralExpr(literal),
                 R::Limit,
                 ProjectSQLLiteralEvidence::ProjectRelationLimitOrProjectIRProvidedCardinalityUpperBound(
                     limit.source.clone(),

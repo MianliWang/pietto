@@ -38,6 +38,10 @@ use pietto_project_core::_project::project_completed_semantics::_Compiled;
 use pietto_project_core::moved::_project::project_query_block_ir::CompiledIRReference;
 
 use crate::_project::project_sql_emission_aggregation as grouping;
+use crate::_project::project_sql_emission_rows::{self as rows, SQLParameterRead};
+use crate::_project::project_sql_emission_windows::count_parameter;
+use pietto_plan::_project::project_sql_emission_parameters::Uses;
+use pietto_semantic::semantic::relation_limits::resolved_limit;
 
 /// py: `_project/project_sql_emission_results.py:71`
 pub const ORDINARY: &str = "ordinary";
@@ -461,12 +465,35 @@ impl ResultOrder {
 pub struct ResultLimit {
     pub limit: OrCompiled<ProjectSQLResultLimit, CompiledResultBoundary>,
     pub boundary: ResultBlock,
-    pub value: i64,
+    pub value: LimitValue,
+}
+/// A LIMIT's static value, or its header parameter's placeholder.
+#[derive(Clone)]
+pub enum LimitValue {
+    Static(i64),
+    Parameter(Arc<SQLParameterRead>),
 }
 impl ResultLimit {
     /// py: line 306
     pub fn __repr__(&self) -> String {
-        format!("ResultLimit(value={}, limit=...)", self.value)
+        match &self.value {
+            LimitValue::Static(value) => format!("ResultLimit(value={value}, limit=...)"),
+            LimitValue::Parameter(_) => "ResultLimit(parameter=..., limit=...)".to_owned(),
+        }
+    }
+    /// The count of rows: the static value, or the one that a binding proves; else None.
+    pub fn count(&self) -> Option<i64> {
+        match &self.value {
+            LimitValue::Static(value) => Some(*value),
+            LimitValue::Parameter(read) => rows::bound_count(&read.realization),
+        }
+    }
+    /// The placeholder of a header parameter.
+    pub fn parameter(&self) -> Option<&Arc<SQLParameterRead>> {
+        match &self.value {
+            LimitValue::Static(_) => None,
+            LimitValue::Parameter(read) => Some(read),
+        }
     }
 }
 
@@ -1083,12 +1110,13 @@ pub fn build_result_body(
     r#final: bool,
     inline: bool,
     ordinal: bool,
+    mut native: Option<&mut Uses>,
 ) -> Result<Arc<RowResultBody>, Arc<crate::_project::project_sql_emission_contract::Blocker>> {
     use crate::_project::project_sql_emission_ast::{RowColumn, problem};
     use crate::_project::project_sql_emission_nested::{self as nested, GroupColumn};
     use crate::_project::project_sql_emission_rows as rows;
     use crate::_project::project_sql_emission_scopes::Terminal;
-    use pietto_ast::ast_nodes::{Definition as D, LiteralValue as V};
+    use pietto_ast::ast_nodes::Definition as D;
     use pietto_plan::_project::project_sql_plan_results::ProjectSQLResultPortKey as Key;
     use pietto_project_core::py::DefinitionOrValuesRelationDefEtcab6652 as O;
     use pietto_project_core::py::ProjectCompletedOutputFieldOrProjectRowEquivalenceInput as Selected;
@@ -1594,18 +1622,13 @@ pub fn build_result_body(
                     O::Definition(D::QueryDef(id)) => ast.get(*id).limit_clause,
                     _ => panic!("AttributeError: this definition has no attribute 'limit_clause'"),
                 };
-                // `value.value != value.literal.value` (a Python int against the literal).
-                let literal_equal = match &ast.get(value.literal).value {
-                    V::Int(i) => i.decimal_unlimited() == value.value.to_string(),
-                    V::Bool(b) => i64::from(*b) == value.value,
-                    literal => literal.binary64() == Some(value.value as f64),
-                };
+                let bound = value.value.unwrap_or(value.maximum);
                 if authored != Some(value.clause)
-                    || ast.get(value.clause).expression
-                        != pietto_ast::ast_nodes::Expr::LiteralExpr(value.literal)
-                    || !literal_equal
-                    || !(0..=value.maximum).contains(&value.value)
-                    || value.row_count_upper_bound != value.value
+                    || resolved_limit(ast, ast.get(value.clause).expression)
+                        != Some((value.operand.clone(), value.value))
+                    || value.value.is_none() != value.parameter.is_some()
+                    || !(0..=value.maximum).contains(&bound)
+                    || value.row_count_upper_bound != bound
                 {
                     return problem(
                         "PIE-B1004",
@@ -1614,10 +1637,22 @@ pub fn build_result_body(
                         None,
                     );
                 }
+                let realized = match (value.value, &value.parameter) {
+                    (Some(value), _) => LimitValue::Static(value),
+                    (None, read) => {
+                        let read = read.as_ref().expect("a LIMIT without a value reads one");
+                        match count_parameter(&request.family, read, native.as_deref_mut()) {
+                            Ok(read) => LimitValue::Parameter(read),
+                            Err((code, detail)) => {
+                                return problem(&code, &detail, &boundary.r#ref, None);
+                            }
+                        }
+                    }
+                };
                 limit = Some(Arc::new(ResultLimit {
                     limit: (*value).clone().into(),
                     boundary: boundary.clone().into(),
-                    value: value.value,
+                    value: realized,
                 }));
             }
         }
@@ -1883,12 +1918,21 @@ pub fn requirements<T>(
         }
     }
     if let Some(limit) = &body.limit {
-        result.push(requirement(
-            "static_limit",
-            &limit.limit.r#ref(),
-            "R21",
-            Vec::new(),
-        ));
+        let subject = limit.limit.r#ref();
+        result.push(match &limit.value {
+            LimitValue::Static(_) => requirement("static_limit", &subject, "R21", Vec::new()),
+            LimitValue::Parameter(_) => {
+                let protocol = (premises.iter())
+                    .filter(|p| {
+                        matches!(p.scope, PremiseScope::Statement)
+                            && ["operator_environment", "parameter_protocol"]
+                                .contains(&p.key.as_str())
+                    })
+                    .cloned()
+                    .collect();
+                requirement("query_parameter", &subject, "R04", protocol)
+            }
+        });
     }
     if !body.r#final && (body.order.is_some() || body.limit.is_some()) {
         result.push(requirement(
@@ -1981,7 +2025,11 @@ pub fn requirement_evidence(
         if let Some(limit) = body.limit.as_ref().filter(|_| kind == "static_limit")
             && limit.limit.r#ref().is(subject)
         {
-            return entry(vec![("value", int_value(limit.value))]);
+            // A parameter's LIMIT is a `query_parameter` requirement instead.
+            return match &limit.value {
+                LimitValue::Static(value) => entry(vec![("value", int_value(*value))]),
+                LimitValue::Parameter(_) => Vec::new(),
+            };
         }
     }
     Vec::new()
@@ -2067,7 +2115,8 @@ fn compiled_input(
 /// Use the original result carriers after resolved compiled admission; `unit_index` is the unit
 /// position, or the let's block count when inline. Returns the body (owned: `_emit_compiled`'s
 /// `nested_result` replaces fields before it is shared) and the references of the unit's own
-/// boundaries and ports, in creation order.
+/// boundaries and ports, in creation order; a further writing of the unit shares those of the
+/// first, `written`.
 pub fn build_compiled_result_body(
     request: &crate::_project::project_sql_emission_contract::CompiledPreparedEmission,
     definition: &Arc<crate::_project::project_sql_emission_scopes::ScopeDefinition>,
@@ -2079,6 +2128,8 @@ pub fn build_compiled_result_body(
     symbol: Option<Arc<SQLSymbol>>,
     cte_columns: Vec<Arc<SQLSymbol>>,
     order_reads: &[Arc<StageColumn>],
+    limit_read: Option<Arc<SQLParameterRead>>,
+    written: &[Arc<CompiledIRReference>],
 ) -> _Compiled<(RowResultBody, Vec<Arc<CompiledIRReference>>)> {
     use crate::_project::project_sql_emission_rows::{item, items, rec};
     use pietto_project_base::_project::project_compiled_schema::{CompiledError, MAX_RECORDS};
@@ -2111,11 +2162,13 @@ pub fn build_compiled_result_body(
     let mut boundaries: Vec<Arc<CompiledResultBoundary>> = Vec::new();
     let mut extra: Vec<Arc<CompiledIRReference>> = Vec::new();
     let mut boundary = |kind: &str, position: i64, value: Option<i64>| {
-        let reference = Arc::new(CompiledIRReference {
-            // shortcut: `plan.scope` is an untyped placeholder upstream (`py::Object`).
-            scope: pietto_project_core::py::Object,
-            kind: kind.to_owned(),
-            position: record.address.position * MAX_RECORDS as i64 + position,
+        let reference = written.get(extra.len()).cloned().unwrap_or_else(|| {
+            Arc::new(CompiledIRReference {
+                // shortcut: `plan.scope` is an untyped placeholder upstream (`py::Object`).
+                scope: pietto_project_core::py::Object,
+                kind: kind.to_owned(),
+                position: record.address.position * MAX_RECORDS as i64 + position,
+            })
         });
         extra.push(reference.clone());
         Arc::new(CompiledResultBoundary {
@@ -2212,8 +2265,13 @@ pub fn build_compiled_result_body(
         }));
     }
     let mut limit = None;
-    if let Some(value) = limit_int {
-        let selected = boundary("result_limit", 0, Some(value));
+    let limited = match (limit_int, limit_read) {
+        (Some(value), None) => Some(LimitValue::Static(value)),
+        (None, read) => read.map(LimitValue::Parameter),
+        (Some(_), Some(_)) => return fail("COMPILED_STATIC_LIMIT"),
+    };
+    if let Some(value) = limited {
+        let selected = boundary("result_limit", 0, limit_int);
         boundaries.push(selected.clone());
         limit = Some(Arc::new(ResultLimit {
             limit: OrCompiled::Compiled(selected.clone()),

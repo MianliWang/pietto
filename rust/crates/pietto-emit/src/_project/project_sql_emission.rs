@@ -2328,19 +2328,26 @@ pub fn _document(
         } else if kind == "query_parameter" {
             let subject = subject_ref(&item.subject);
             let position = usize::try_from(subject.position).expect("a position");
-            let ordinal = if subject.kind.value() == "window_argument" {
-                plan.window_arguments[position]
-                    .parameter
-                    .as_ref()
-                    .expect("AttributeError: 'NoneType' object has no attribute 'ordinal'")
-                    .ordinal
-            } else {
-                let E::ProjectSQLParameterRead(read) = &plan.expressions[position] else {
-                    panic!("AttributeError: a query_parameter requirement names a read")
-                };
-                read.parameter.ordinal
+            let read: Vec<_> = match subject.kind.value() {
+                "window_argument" => (plan.window_arguments[position].parameter.iter()).collect(),
+                "window_policy" => (plan.window_policies[position].frame_parameters.iter())
+                    .map(|read| &read.parameter)
+                    .collect(),
+                "result_limit" => (plan.result_limits[position].parameter.iter())
+                    .map(|read| &read.parameter)
+                    .collect(),
+                _ => match &plan.expressions[position] {
+                    E::ProjectSQLParameterRead(read) => vec![&read.parameter],
+                    _ => Vec::new(),
+                },
             };
-            evidence = vec![object(vec![("parameter", int(ordinal))])];
+            assert!(
+                !read.is_empty(),
+                "a query_parameter requirement names a read"
+            );
+            evidence = (read.into_iter())
+                .map(|parameter| object(vec![("parameter", int(parameter.ordinal))]))
+                .collect();
         } else if matches!(
             kind,
             "distinct_quotient"
@@ -2542,6 +2549,15 @@ pub fn _document(
                 .push(Original::WindowArgument(argument.clone()));
         }
     }
+    let counts = (plan.window_policies.iter())
+        .flat_map(|policy| &policy.frame_parameters)
+        .chain((plan.result_limits.iter()).filter_map(|limit| limit.parameter.as_ref()));
+    for read in counts {
+        reads
+            .entry(read.parameter.ordinal)
+            .or_default()
+            .push(Original::Count(read.clone()));
+    }
     document.push((
         "parameters",
         Value::Array(
@@ -2657,6 +2673,7 @@ fn binding_obligations(
                 .get(&Arc::as_ptr(&argument.window))
                 .unwrap_or_else(|| panic!("KeyError: window")))
             .clone(),
+            Original::Count(read) => read.owner.clone(),
             Original::Expression(expression) => expression.site().owner().clone(),
             Original::Compiled(_) => panic!("AttributeError: a compiled original"),
         }
@@ -2690,13 +2707,14 @@ fn binding_obligations(
             let root = match &original {
                 Original::Expression(expression) => expression.expression().raw(),
                 Original::WindowArgument(argument) => argument.expression.raw(),
+                Original::Count(read) => read.expression.raw(),
                 Original::Compiled(_) => unreachable!("owner_of refused it"),
             };
             // A `let:` binding reaches its readers as a stage column, never as a placeholder,
             // so dependence is read from the authored expression of the subject's own block; a
-            // window count checks only the one parameter its bare read names.
+            // count checks only the one parameter its bare read names.
             let mut parameters = parameter_ordinals(ast, *definition, root);
-            if !matches!(original, Original::WindowArgument(_)) {
+            if matches!(original, Original::Expression(_)) {
                 parameters.extend(in_lets.iter().copied());
             }
             object(vec![

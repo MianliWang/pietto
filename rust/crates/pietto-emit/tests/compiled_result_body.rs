@@ -347,7 +347,7 @@ fn summary(body: &RowResultBody, extra: &[Arc<CompiledIRReference>]) -> Vec<Stri
             "limit={} boundary={} value={}",
             r(&l.limit.r#ref()),
             r(&l.boundary.r#ref()),
-            l.value
+            l.count().expect("a static LIMIT")
         ));
     }
     for column in &body.columns {
@@ -443,6 +443,8 @@ fn cell(
         Some(symbol.clone()),
         cte.clone(),
         &reads,
+        None,
+        &[],
     );
     let expected = get(call, "out");
     match (actual, expected) {

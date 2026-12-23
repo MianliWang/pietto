@@ -1384,15 +1384,15 @@ impl<'a, E: ExecArtifactPort> _LogicalExport<'a, E> {
         }
         let (limit, literal) = match limits.first() {
             None => (Value::None, Value::None),
-            Some(limit) => (
-                Value::Int(limit.value),
-                at((self
-                    .base
-                    .literals
-                    .get(&limit.literal.raw().index())
-                    .cloned())
-                .ok_or_else(key_error)?),
-            ),
+            // A retained declaration has no header, so no parameter's LIMIT.
+            Some(limit) => {
+                let literal = limit.literal().ok_or_else(key_error)?;
+                let literal = self.base.literals.get(&literal.raw().index());
+                (
+                    Value::Int(limit.value.ok_or_else(key_error)?),
+                    at(literal.cloned().ok_or_else(key_error)?),
+                )
+            }
         };
         let declaration = self.definition_declaration(definition)?;
         let layout = tuple(self.layout(&address, ports.len()));

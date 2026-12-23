@@ -146,8 +146,8 @@ pub(super) fn unframed(function: &str) -> bool {
     RANKING.contains(&function) || matches!(function, "lag" | "lead" | "ntile")
 }
 
-/// The structural argument is a literal count. A parameter needs a separate
-/// binding proof for its range. SQLite coerces some invalid counts at runtime.
+/// The structural argument is a count of at least 0 or 1. SQLite coerces some invalid
+/// counts at runtime, so each binding checks a parameter's (`counts`).
 pub(super) fn window_signature(function: &str, field: bool, count: Option<i64>) -> bool {
     match function {
         "ntile" => !field && count.is_some_and(|n| n > 0),
@@ -171,18 +171,35 @@ pub const BOUNDS: &[(&str, &str)] = &[
     ("unbounded_following", "UNBOUNDED FOLLOWING"),
 ];
 
+/// A window's count, a frame's offset or a LIMIT: its value, or a header parameter (`P`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Count<P = Arc<SQLiteParameter>> {
+    Static(i64),
+    Parameter(P),
+}
+
+impl<P> Count<P> {
+    /// The value; for a parameter 1, which each of its places admits.
+    pub(super) fn sample(&self) -> i64 {
+        match self {
+            Self::Static(value) => *value,
+            Self::Parameter(_) => 1,
+        }
+    }
+    pub(super) fn parameter(&self) -> Option<&P> {
+        match self {
+            Self::Static(_) => None,
+            Self::Parameter(parameter) => Some(parameter),
+        }
+    }
+}
+
 /// A frame bound: a key of [`BOUNDS`] and its offset.
-pub type Bound = (String, Option<i64>);
+pub type Bound<P = Arc<SQLiteParameter>> = (String, Option<Count<P>>);
 
-/// A frame bound as a constant: its kind and offset.
-pub type ConstBound = (&'static str, Option<i64>);
-
-/// py: `_project/project_sqlite_sql.py:55`
-pub const WHOLE: (&str, ConstBound, ConstBound) = (
-    "range",
-    ("unbounded_preceding", None),
-    ("current_row", None),
-);
+/// py: `_project/project_sqlite_sql.py:55`: a frame's unit and the kinds of its bounds, which
+/// have no offset.
+pub const WHOLE: (&str, &str, &str) = ("range", "unbounded_preceding", "current_row");
 
 fn lookup(table: &[(&str, &'static str)], key: &str) -> Option<&'static str> {
     table
@@ -222,6 +239,8 @@ impl PartialEq for SQLiteLiteral {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SQLiteParameter {
     pub number: i64,
+    /// Its position in the header.
+    pub parameter: i64,
     pub subject: Subject,
 }
 
@@ -345,8 +364,9 @@ pub struct SQLiteFrame {
 pub struct SQLiteWindow {
     pub function: String,
     pub argument: Option<Arc<SQLiteColumn>>,
-    pub count: Option<(i64, Subject)>,
-    pub default: Option<Arc<SQLiteLiteral>>,
+    pub count: Option<(Count, Subject)>,
+    /// A literal or a parameter.
+    pub default: Option<SQLiteExpression>,
     pub partition_by: Vec<Arc<SQLiteKey>>,
     pub order_by: Vec<Arc<SQLiteKey>>,
     pub frame: Option<Arc<SQLiteFrame>>,
@@ -456,7 +476,7 @@ pub struct SQLiteKey {
 /// py: `_project/project_sqlite_sql.py:221`
 #[derive(Debug, Clone, PartialEq)]
 pub struct SQLiteLimit {
-    pub value: i64,
+    pub value: Count,
     pub subject: Subject,
 }
 
@@ -520,7 +540,8 @@ impl SQLiteSelect {
             .collect()
     }
 
-    /// The expression roots in rendering order: results, ONs, WHERE, HAVING, keys.
+    /// The expression roots in rendering order: results, ONs, WHERE, HAVING, keys, a LIMIT that
+    /// a parameter gives.
     fn roots(&self) -> Vec<SQLiteExpression> {
         let keys = self
             .group_by
@@ -535,6 +556,11 @@ impl SQLiteSelect {
             .chain(self.having.clone())
             .chain(self.qualify.iter().map(|q| q.bound.clone()))
             .chain(keys)
+            .chain(
+                (self.limit.iter())
+                    .filter_map(|limit| limit.value.parameter().cloned())
+                    .map(E::SQLiteParameter),
+            )
             .collect()
     }
 }
@@ -560,19 +586,35 @@ pub fn _children(node: &SQLiteExpression) -> Vec<SQLiteExpression> {
             .cloned()
             .chain(n.order_by.iter().map(|k| k.value.clone()))
             .collect(),
-        E::SQLiteWindow(n) => n
-            .argument
-            .iter()
-            .map(|column| E::SQLiteColumn(column.clone()))
-            .chain(
-                n.partition_by
-                    .iter()
-                    .chain(&n.order_by)
-                    .map(|key| key.value.clone()),
-            )
-            .collect(),
+        E::SQLiteWindow(n) => {
+            let parameter = |count: &Count| count.parameter().cloned().map(E::SQLiteParameter);
+            let bounds = n.frame.iter().flat_map(|frame| [&frame.start, &frame.end]);
+            n.argument
+                .iter()
+                .map(|column| E::SQLiteColumn(column.clone()))
+                .chain(n.count.iter().filter_map(|(count, _)| parameter(count)))
+                .chain((n.default.clone()).filter(|d| matches!(d, E::SQLiteParameter(_))))
+                .chain(
+                    n.partition_by
+                        .iter()
+                        .chain(&n.order_by)
+                        .map(|key| key.value.clone()),
+                )
+                .chain(bounds.filter_map(|(_, offset)| offset.as_ref().and_then(parameter)))
+                .collect()
+        }
         E::SQLiteExists(n) => vec![n.predicate.clone()],
         _ => vec![],
+    }
+}
+
+/// The argument that the SQL of `node` writes a second time, after all of its arguments.
+#[must_use]
+pub(super) fn repeated(node: &SQLiteExpression) -> Option<&SQLiteExpression> {
+    match node {
+        E::SQLiteScalar(n) if n.function == "lpad" => n.arguments.first(),
+        E::SQLiteScalar(n) if n.function == "replace_null" => n.arguments.last(),
+        _ => None,
     }
 }
 
@@ -1365,15 +1407,15 @@ impl Renderer<'_> {
             }
             Some(argument) => self.column(argument),
         }
-        if let Some((count, subject)) = n.count {
+        if let Some((count, subject)) = &n.count {
             if n.argument.is_some() {
-                self.emit(", ", "syntax", "separator", subject);
+                self.emit(", ", "syntax", "separator", *subject);
             }
-            self.emit(&count.to_string(), "literal", "literal", subject);
+            self.count(count, "literal", *subject);
         }
         if let Some(default) = &n.default {
-            self.emit(", ", "syntax", "separator", default.subject);
-            self.option(&E::SQLiteLiteral(default.clone()));
+            self.emit(", ", "syntax", "separator", default.subject());
+            self.option(default);
         }
         self.emit(") OVER (", "syntax", "over", n.subject);
         self.keys("PARTITION BY", &n.partition_by, n.subject, "");
@@ -1385,20 +1427,36 @@ impl Renderer<'_> {
             " "
         };
         if let Some(frame) = &n.frame {
-            let bound = |(kind, offset): &Bound| {
-                let sql = lookup(BOUNDS, kind).unwrap_or_else(|| panic!("KeyError: {kind:?}"));
-                offset.map_or_else(|| sql.to_owned(), |offset| format!("{offset} {sql}"))
-            };
             let unit =
                 lookup(UNITS, &frame.unit).unwrap_or_else(|| panic!("KeyError: {:?}", frame.unit));
-            let text = format!(
-                "{lead}{unit} BETWEEN {} AND {}",
-                bound(&frame.start),
-                bound(&frame.end)
-            );
+            // One token but for the placeholders of its offsets.
+            let mut text = format!("{lead}{unit} BETWEEN ");
+            for (position, (kind, offset)) in [&frame.start, &frame.end].into_iter().enumerate() {
+                let sql = lookup(BOUNDS, kind).unwrap_or_else(|| panic!("KeyError: {kind:?}"));
+                if position == 1 {
+                    text.push_str(" AND ");
+                }
+                match offset {
+                    None => {}
+                    Some(Count::Static(offset)) => text.push_str(&format!("{offset} ")),
+                    Some(Count::Parameter(parameter)) => {
+                        let before = std::mem::replace(&mut text, " ".to_owned());
+                        self.emit(&before, "syntax", "frame", frame.subject);
+                        self.value(&E::SQLiteParameter(parameter.clone()), false);
+                    }
+                }
+                text.push_str(sql);
+            }
             self.emit(&text, "syntax", "frame", frame.subject);
         }
         self.emit(")", "syntax", "close", n.subject);
+    }
+
+    fn count(&mut self, count: &Count, role: &'static str, subject: Subject) {
+        match count {
+            Count::Static(value) => self.emit(&value.to_string(), "literal", role, subject),
+            Count::Parameter(p) => self.value(&E::SQLiteParameter(p.clone()), false),
+        }
     }
 
     fn keys(&mut self, clause: &str, items: &[Arc<SQLiteKey>], owner: Subject, lead: &str) {
@@ -1657,7 +1715,7 @@ pub fn render(ast: &SQLiteSelect) -> (Vec<u8>, Vec<Token>) {
     r.keys("ORDER BY", &ast.order_by, ast.subject, " ");
     if let Some(limit) = &ast.limit {
         r.emit(" LIMIT ", "syntax", "clause", limit.subject);
-        r.emit(&limit.value.to_string(), "literal", "limit", limit.subject);
+        r.count(&limit.value, "limit", limit.subject);
     }
     (r.chunks, r.tokens)
 }
@@ -1741,7 +1799,11 @@ pub fn ast_rules_hold(
     if ast.having.is_some() && ast.group_by.is_empty() {
         return false; // SQLite runs a HAVING with no GROUP BY; Pietto has none
     }
-    if ast.limit.as_ref().is_some_and(|limit| limit.value < 0) {
+    if ast
+        .limit
+        .as_ref()
+        .is_some_and(|limit| limit.value.sample() < 0)
+    {
         return false;
     }
     let text = |node: &SQLiteExpression| match node {
@@ -1878,7 +1940,7 @@ pub fn ast_rules_hold(
                     return false;
                 }
                 if name == "lpad"
-                    && !matches!(n.arguments.as_slice(), [arg @ (E::SQLiteColumn(_) | E::SQLiteLiteral(_)), E::SQLiteLiteral(w), E::SQLiteLiteral(f)]
+                    && !matches!(n.arguments.as_slice(), [arg @ (E::SQLiteColumn(_) | E::SQLiteLiteral(_) | E::SQLiteParameter(_)), E::SQLiteLiteral(w), E::SQLiteLiteral(f)]
                         if text(arg) && padding(&w.value, &f.value).is_some())
                 {
                     return false;
@@ -1956,7 +2018,8 @@ pub fn ast_rules_hold(
                     || (matches!(function, "median" | "quantile")
                         && (!matches!(&n.argument, Some(E::SQLiteColumn(_)))
                             || n.second_argument.as_ref().is_some_and(|q| {
-                                !matches!(q, E::SQLiteLiteral(l) if l.value.binary64().is_some_and(|x| (0.0..=1.0).contains(&x)))
+                                !matches!(q, E::SQLiteParameter(_) if !text(q))
+                                    && !matches!(q, E::SQLiteLiteral(l) if l.value.binary64().is_some_and(|x| (0.0..=1.0).contains(&x)))
                             })))
                     || (function == "count_distinct"
                         && n.second_argument.is_some()
@@ -1978,7 +2041,10 @@ pub fn ast_rules_hold(
                             })))
                     || (function == "string_agg"
                         && (!matches!(&n.argument,Some(arg @ E::SQLiteColumn(_)) if text(arg))
-                            || !matches!(&n.second_argument,Some(E::SQLiteLiteral(arg)) if matches!(arg.value,LiteralValue::Str(_)))
+                            || !n.second_argument.as_ref().is_some_and(|arg| {
+                                matches!(arg, E::SQLiteParameter(_) if text(arg))
+                                    || matches!(arg, E::SQLiteLiteral(l) if matches!(l.value, LiteralValue::Str(_)))
+                            })
                             || n.order_by.iter().any(|k| {
                                 k.descending.is_none()
                                     || !matches!(k.value, E::SQLiteColumn(_))
@@ -2118,7 +2184,7 @@ pub fn _window_holds(node: &SQLiteWindow, text: &dyn Fn(&SQLiteExpression) -> bo
         || !window_signature(
             function,
             node.argument.is_some(),
-            node.count.map(|(n, _)| n),
+            node.count.as_ref().map(|(n, _)| n.sample()),
         )
     {
         return false;
@@ -2127,14 +2193,18 @@ pub fn _window_holds(node: &SQLiteWindow, text: &dyn Fn(&SQLiteExpression) -> bo
         if !matches!(function, "lag" | "lead") || node.count.is_none() {
             return false;
         }
-        if !matches!(default.value, LiteralValue::None) {
+        let of_text = match default {
+            E::SQLiteLiteral(n) if matches!(n.value, LiteralValue::None) => None,
+            E::SQLiteLiteral(n) if literal_text(&n.value, false).is_none() => return false,
+            E::SQLiteLiteral(n) => Some(matches!(n.value, LiteralValue::Str(_))),
+            E::SQLiteParameter(_) => Some(text(default)),
+            _ => return false,
+        };
+        if let Some(of_text) = of_text {
             let Some(field) = &node.argument else {
                 return false;
             };
-            if matches!(default.value, LiteralValue::Str(_))
-                != text(&E::SQLiteColumn(field.clone()))
-                || literal_text(&default.value, false).is_none()
-            {
+            if of_text != text(&E::SQLiteColumn(field.clone())) {
                 return false;
             }
         }
@@ -2164,15 +2234,15 @@ pub fn _window_holds(node: &SQLiteWindow, text: &dyn Fn(&SQLiteExpression) -> bo
         if lookup(BOUNDS, kind).is_none() || offset.is_none() == kind.starts_with("offset_") {
             return false;
         }
-        if offset.is_some_and(|offset| offset < 0 || frame.unit == "range") {
+        if (offset.as_ref()).is_some_and(|offset| offset.sample() < 0 || frame.unit == "range") {
             return false;
         }
     }
     if node.argument.is_none() && node.partition_by.is_empty() && node.order_by.is_empty() {
-        let (unit, (start, start_offset), (end, end_offset)) = WHOLE;
+        let (unit, start, end) = WHOLE;
         return frame.unit == unit
-            && frame.start == (start.to_owned(), start_offset)
-            && frame.end == (end.to_owned(), end_offset);
+            && frame.start == (start.to_owned(), None)
+            && frame.end == (end.to_owned(), None);
     }
     (function == "sum"
         && frame.unit == "rows"

@@ -206,6 +206,7 @@ impl<'a> _Writer<'a> {
             ) => read.parameter.tag.clone(),
             Original::WindowArgument(argument) => argument
                 .parameter.as_ref().ok_or_else(|| unrenderable("window parameter"))?.tag.clone(),
+            Original::Count(read) => read.parameter.tag.clone(),
             _ => return Err(unrenderable("parameter read")),
         };
         self.emit(&text, "parameter", &tag, &reference)?;

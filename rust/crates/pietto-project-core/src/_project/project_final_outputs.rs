@@ -1561,6 +1561,17 @@ impl ProjectIntKey {
         matches!(read, Expr::NameExpr(_) | Expr::DottedNameExpr(_)).then_some((operation, read))
     }
 
+    /// A field `+`, `-` or `*` a header parameter, which an ORDER key reads through its output only.
+    fn reads_parameter(ast: &Ast, expression: Expr) -> bool {
+        let Expr::BinaryExpr(id) = expression else {
+            return false;
+        };
+        let node = ast.get(id);
+        matches!(node.operator.as_str(), "+" | "-" | "*")
+            && matches!(node.left, Expr::NameExpr(_) | Expr::DottedNameExpr(_))
+            && matches!(node.right, Expr::ParameterRefExpr(_))
+    }
+
     /// A whole ORDER key can name one already checked output. This never
     /// resolves a reference inside another expression through a SELECT name.
     #[must_use]
@@ -1571,7 +1582,8 @@ impl ProjectIntKey {
         let expression = ast.get(selection.item).expression;
         if selection.aggregate_result_fact.is_some()
             || (!matches!(expression, Expr::NameExpr(_) | Expr::DottedNameExpr(_))
-                && Self::parse(ast, expression).is_none())
+                && Self::parse(ast, expression).is_none()
+                && !Self::reads_parameter(ast, expression))
         {
             return None;
         }
@@ -1933,8 +1945,9 @@ pub const CHECKED_ORDER_REASONS: &[ProjectRelationOrderingNonConcreteReason] = &
 pub struct ProjectRelationLimit {
     pub owner: std::sync::Arc<crate::_project::module_catalog::ProjectDeclarationOccurrence>,
     pub clause: pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::LimitClause>,
-    pub literal: pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::LiteralExpr>,
-    pub value: i64,
+    pub operand: pietto_semantic::py::LiteralExprOrParameterRefExpr,
+    /// None for a header parameter, whose bound is the largest LIMIT.
+    pub value: Option<i64>,
     pub row_count_upper_bound: i64,
 }
 impl PartialEq for ProjectRelationLimit {
@@ -1955,14 +1968,11 @@ impl ProjectRelationLimit {
         ast: &Ast,
         owner: &Arc<ProjectDeclarationOccurrence>,
         clause: Id<LimitClause>,
-        literal: Id<LiteralExpr>,
-        value: i64,
+        operand: LiteralExprOrParameterRefExpr,
+        value: Option<i64>,
     ) -> Arc<Self> {
         let valid = _limit_clause(ast, &_derived_definition(owner)) == Some(clause)
-            && ast.get(clause).expression == Expr::LiteralExpr(literal)
-            && matches!(&ast.get(literal).value,
-                LiteralValue::Int(exact) if exact.decimal_unlimited() == value.to_string())
-            && value >= 0;
+            && resolved_limit(ast, ast.get(clause).expression) == Some((operand.clone(), value));
         assert!(
             valid,
             "ValueError: Relation limit must retain one valid exact literal."
@@ -1970,9 +1980,9 @@ impl ProjectRelationLimit {
         Arc::new(Self {
             owner: Arc::clone(owner),
             clause,
-            literal,
+            operand,
             value,
-            row_count_upper_bound: value,
+            row_count_upper_bound: value.unwrap_or(MAX_RELATION_LIMIT),
         })
     }
 }
@@ -5900,12 +5910,12 @@ pub fn _relation_limit(
     let Some(clause) = _limit_clause(ast, &_derived_definition(owner)) else {
         return ProjectRelationLimitResult::None;
     };
-    let literal = ast.get(clause).expression;
+    let expression = ast.get(clause).expression;
     // `check_relation_limits(Script(definitions=(definition,)))`: the one
     // definition's limit is its only possible diagnostic.
-    if !_is_valid_limit(ast, literal) {
+    let Some((operand, value)) = resolved_limit(ast, expression) else {
         let span = ast
-            .node(literal.raw())
+            .node(expression.raw())
             .span()
             .expect("an expression is a Node");
         let diagnostic = Diagnostic::new(
@@ -5924,19 +5934,9 @@ pub fn _relation_limit(
         return ProjectRelationLimitResult::ProjectNonConcreteRelationLimit(
             ProjectNonConcreteRelationLimit::new(ast, owner, clause, vec![Arc::new(diagnostic)]),
         );
-    }
-    let Expr::LiteralExpr(literal) = literal else {
-        panic!("AssertionError: Valid relation limit lost its exact integer literal.");
     };
-    let LiteralValue::Int(value) = &ast.get(literal).value else {
-        panic!("AssertionError: Valid relation limit lost its exact integer literal.");
-    };
-    let value = value
-        .decimal_unlimited()
-        .parse::<i64>()
-        .expect("a valid relation limit fits in i64");
     ProjectRelationLimitResult::ProjectRelationLimit(ProjectRelationLimit::new(
-        ast, owner, clause, literal, value,
+        ast, owner, clause, operand, value,
     ))
 }
 
@@ -9617,7 +9617,7 @@ pub fn _distinct_global_input(
         ProjectConcreteEffectiveOutputEntry::ProjectCompletedEffectiveOutput(upstream) => upstream
             .limit
             .as_ref()
-            .is_some_and(|limit| limit.value <= 1),
+            .is_some_and(|limit| limit.row_count_upper_bound <= 1),
         ProjectConcreteEffectiveOutputEntry::ProjectExistingEffectiveOutput(upstream)
             if matches!(
                 upstream.owner.definition,
@@ -9638,7 +9638,7 @@ pub fn _distinct_global_input(
                         && Arc::ptr_eq(&operator.node, &upstream.fragment.root)
                 })
                 .count();
-            matches!(bound, ProjectRelationLimitResult::ProjectRelationLimit(bound) if bound.value <= 1)
+            matches!(bound, ProjectRelationLimitResult::ProjectRelationLimit(bound) if bound.row_count_upper_bound <= 1)
                 && operators == 1
         }
         _ => false,
@@ -13103,11 +13103,14 @@ use crate::_project::row_expression_type_facts::{
 use crate::py::DefinitionOrValuesRelationDefEtcab6652;
 use indexmap::IndexMap;
 use pietto_ast::ast_nodes::{
-    Ast, Definition, Expr, Id, LimitClause, LiteralExpr, LiteralValue, SelectItem, WindowExpr,
+    Ast, Definition, Expr, Id, LimitClause, LiteralValue, SelectItem, WindowExpr,
 };
 use pietto_diag::errors::{Diagnostic, Severity, SourceLocation};
+use pietto_semantic::py::LiteralExprOrParameterRefExpr;
 use pietto_semantic::semantic::model::{ValueType, ValueTypeKind};
-use pietto_semantic::semantic::relation_limits::{_INVALID_LIMIT_MESSAGE, _is_valid_limit};
+use pietto_semantic::semantic::relation_limits::{
+    _INVALID_LIMIT_MESSAGE, MAX_RELATION_LIMIT, resolved_limit,
+};
 use pietto_semantic::semantic::window_input_analysis::{
     WindowInputBinding, WindowInputOriginKind, WindowInputScope,
 };

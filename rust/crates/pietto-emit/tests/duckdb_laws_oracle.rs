@@ -68,6 +68,10 @@ fn duckdb_table_laws_match_the_oracle() {
                     (Value::Str(want), Ok(got)) if detail == "field_type_not_admitted" => {
                         want.as_str().unwrap().replace("Date and Timestamp fields", "Date, Timestamp, UUID, Bytes and Json fields") == got
                     }
+                    // The dump predates parameters wherever a literal stands.
+                    (Value::Str(_), Ok(got)) if detail == "parameter_not_admitted" => {
+                        got == "declare Int, Text, Bool, Float, Date, Timestamp, UUID or Decimal(p, s) parameters, p at most 38, and read each one where this target takes a literal of its type"
+                    }
                     (Value::Str(want), Ok(got)) if detail == "select_expression_not_admitted" => {
                         want.as_str().unwrap().replace(
                             "other computed values are not available on DuckDB",

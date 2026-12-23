@@ -28,6 +28,7 @@ import _pietto_sql_emission_public as emission_public
 from _pietto_sql_query_parameters import (
     COPIED_COPY,
     COPIED_VALUES,
+    SCALAR_FIELDS,
     typed_case,
 )
 from pietto import cli
@@ -78,6 +79,553 @@ def test_mysql_uuid_anchors_keep_parameter_order_and_byte_order(tmp_path, policy
         False,
         True,
     ]
+
+
+# Each place, its parameters and clauses, and its SQL on PostgreSQL and on MySQL.
+_PLACES = {
+    "limit": (
+        "n: Int",
+        "    select id\n    order by id\n    limit n\n",
+        "LIMIT CAST($1 AS pg_catalog.int8)",
+        "LIMIT ?",
+    ),
+    "frame": (
+        "n: Int",
+        "    select:\n        id\n"
+        "        t = first_value(id) window(order by id rows between n preceding and n following)\n",
+        "BETWEEN CAST($1 AS pg_catalog.int8) PRECEDING AND CAST($1 AS pg_catalog.int8) FOLLOWING)",
+        "ROWS BETWEEN ? PRECEDING AND ? FOLLOWING)",
+    ),
+    "window_key": (
+        "n: Int",
+        "    select:\n        id\n"
+        "        t = row_number() window(partition by id * n order by id)\n",
+        '("s0"."id" * CAST($1 AS pg_catalog.int8)) AS "c6"',
+        "(`s0`.`id` * CAST(? AS SIGNED)) AS `c6`",
+    ),
+    "same_value": (
+        "day: Date | None",
+        "    where same_value(d2, day)\n    select id\n",
+        '"d2" IS NOT DISTINCT FROM CAST($1 AS pg_catalog.date)',
+        "`d2` <=> CAST(? AS DATE)",
+    ),
+    "in_list": (
+        "day: Date",
+        "    where d2 in (day, d)\n    select id\n",
+        '"d2" IN (CAST($1 AS pg_catalog.date), "s0"."d")',
+        "`d2` IN (CAST(? AS DATE), `s0`.`d`)",
+    ),
+    "left_of_in": (
+        "n: Int",
+        "    where n in (id, 3)\n    select id\n",
+        'CAST($1 AS pg_catalog.int8) IN ("s0"."id", ',
+        "CAST(? AS SIGNED) IN (`s0`.`id`, ",
+    ),
+    "range_before_order": (
+        "at: Timestamp",
+        "    where ts > at\n    select id\n    order by id\n",
+        '"ts" > CAST($1 AS pg_catalog.timestamp)',
+        "`ts` > CAST(? AS DATETIME(6))",
+    ),
+    "function_argument": (
+        "day: Date",
+        "    select:\n        id\n        y = year(day)\n",
+        "EXTRACT(YEAR FROM CAST($1 AS pg_catalog.date))",
+        "YEAR(CAST(? AS DATE))",
+    ),
+    "let": (
+        "top: Decimal(9, 2)",
+        "    let k = coalesce(money, top)\n    select:\n        id\n        k\n",
+        'COALESCE("s0"."money", CAST($1 AS pg_catalog.numeric(9,2)))',
+        "COALESCE(`s0`.`money`, CAST(? AS DECIMAL(9,2)))",
+    ),
+    "join": (
+        "key: UUID",
+        "    let r = rows\n    left join r on r.id == rows.id and r.u == key\n"
+        "    select:\n        id = rows.id\n        other = r.id\n",
+        '"m1"."u" = CAST($1 AS pg_catalog.uuid)',
+        "`m1`.`u` = UUID_TO_BIN(?, 0)",
+    ),
+    "grouped": (
+        "day: Date",
+        "    where d >= day\n    group by d2\n    select:\n        d2\n        n = count()\n",
+        '"d" >= CAST($1 AS pg_catalog.date)',
+        "`d` >= CAST(? AS DATE)",
+    ),
+}
+
+
+@pytest.mark.parametrize("target", ["postgres", "mysql"])
+@pytest.mark.parametrize("policy", ["preserve", "bind-safe"])
+@pytest.mark.parametrize("place", sorted(_PLACES))
+def test_a_parameter_is_bound_where_a_literal_stands(tmp_path, place, policy, target):
+    header, clauses, *texts = _PLACES[place]
+    typed_case(tmp_path, target, f"query result({header}):\n    from rows\n{clauses}")
+    result = emission_public.decode_public(
+        compile_sql(
+            tmp_path / target,
+            module="main.pietto",
+            kind="query",
+            name="result",
+            dialect=target,
+            emission_contract="contract.json",
+            literal_policy=policy,
+        ).document
+    )
+    assert result["status"] == "VERIFIED"
+    assert texts[target == "mysql"] in result["sql"]
+    # A count is checked once for each place that reads it; no other place is.
+    counts = {"limit": 1, "frame": 2}.get(place, 0)
+    checks = [o["kind"] for o in result["binding_obligations"]]
+    assert checks.count("structural_count_interval") == counts
+
+
+@pytest.mark.parametrize("target", ["postgres", "mysql"])
+def test_mysql_refuses_a_parameter_as_the_offset_of_a_range_frame(tmp_path, target):
+    """MySQL computes `key - ?` in the type of the bound value, which its driver sends as
+    UNSIGNED: error 1690 where the bound is below 0. A literal has no such type."""
+    names = {"parameter": ("(n: Int)", "n"), "literal": ("", "1")}
+    results = {}
+    for name, (header, offset) in names.items():
+        clauses = (
+            "    select:\n        id\n        t = count(id)"
+            f" window(order by id range between {offset} preceding and current row)\n"
+        )
+        typed_case(
+            tmp_path / name, target, f"query result{header}:\n    from rows\n{clauses}"
+        )
+        results[name] = emission_public.decode_public(
+            compile_sql(
+                tmp_path / name / target,
+                module="main.pietto",
+                kind="query",
+                name="result",
+                dialect=target,
+                emission_contract="contract.json",
+                literal_policy="preserve",
+            ).document
+        )
+    assert results["literal"]["status"] == "VERIFIED"
+    if target == "postgres":
+        assert (
+            "RANGE BETWEEN CAST($1 AS pg_catalog.int8) PRECEDING"
+            in results["parameter"]["sql"]
+        )
+    else:
+        assert [
+            (b["code"], b["subject"]["detail"])
+            for b in results["parameter"]["blockers"]
+        ] == [("PIE-B1003", "window_frame_parameter_not_admitted")]
+
+
+def _scalar_result(
+    root: Path,
+    target: str,
+    header: str,
+    clauses: str,
+    *,
+    origin: str = "    from rows\n",
+    decode: Callable[[bytes], dict[str, Any]] = emission_public.decode_public,
+    **options: Any,
+):
+    """The public result of a query over ``SCALAR_FIELDS``."""
+    body = f"query result{header}:\n{origin}{clauses}"
+    typed_case(root, target, body, fields=SCALAR_FIELDS)
+    source = root / target / "main.pietto"
+    keyed = source.read_text().replace(
+        "source rows:", "    rows_key = unique(id)\nsource rows:"
+    )
+    source.write_text(keyed)
+    request = {"literal_policy": "preserve", **options}
+    return decode(
+        compile_sql(
+            root / target,
+            module="main.pietto",
+            kind="query",
+            name="result",
+            dialect=target,
+            emission_contract="contract.json",
+            **request,
+        ).document
+    )
+
+
+def _blocked(result: dict[str, Any]) -> list[tuple[str, str]]:
+    return [(b["code"], b["subject"]["detail"]) for b in result["blockers"]]
+
+
+# Each parameter type: its field, and a test that a call or a comparison makes of it.
+_TYPES = {
+    "Bool": ("r", "same_value({0}r, k)"),
+    "Date": ("d2", "{0}d2 >= k"),
+    "Decimal(9, 2)": ("money", "same_value({0}money, k)"),
+    "Float": ("x", "same_value({0}x, k)"),
+    "Int": ("a", "{0}a + k > {0}b"),
+    "Text": ("s", "starts_with({0}s, k)"),
+    "Timestamp": ("ts", "{0}ts in (k, {0}ts)"),
+    "UUID": ("u", "same_value({0}u, k)"),
+}
+
+
+@pytest.mark.parametrize("target", ["postgres", "mysql"])
+@pytest.mark.parametrize("declared", sorted(_TYPES))
+def test_a_call_inside_an_aggregate_binds_each_parameter_that_it_reads(
+    tmp_path, declared, target
+):
+    """A generator test and an aggregated value hold their calls as an aggregate argument,
+    whose reads the native occurrences once left out (PIE-B1008)."""
+    test = _TYPES[declared][1].format("o.")
+    items = {
+        "count": f"sum(1 for o in group if {test})",
+        "any": f"any({test} for o in group)",
+        "all": f"all({test} for o in group)",
+    }
+    if declared == "Text":
+        items["length"] = "sum(1 for o in group if len(o.s) > len(k))"
+    if declared == "Text" and target == "postgres":
+        items["concat"] = 'string_agg(concat(k, s), ",", order by id)'
+        items["coalesce"] = 'string_agg(coalesce(s, k), ",", order by id)'
+        items["both"] = 'string_agg(replace(s, k, k), ",", order by id)'
+    if target == "postgres":
+        items["sum"] = f"sum(o.a for o in group if {test})"
+    for name, item in items.items():
+        result = _scalar_result(
+            tmp_path / name,
+            target,
+            f"(k: {declared} | None)",
+            f"    group by b\n    select:\n        b\n        n = {item}\n",
+        )
+        assert result["status"] == "VERIFIED", (name, _blocked(result))
+        # A native use for each place that the SQL writes a placeholder in.
+        written = result["sql"].count("?" if target == "mysql" else "$1")
+        assert written >= 1
+        assert len(result["parameter_uses"]) == written, name
+
+
+@pytest.mark.parametrize("policy", ["preserve", "bind-safe"])
+@pytest.mark.parametrize("declared", sorted(_TYPES))
+def test_mysql_sums_beside_a_parameter_wherever_a_literal_stands(
+    tmp_path, declared, policy
+):
+    """A sum(Int) needs the type and the range of its argument. No parameter changes
+    either, so each stands where a literal does."""
+    test = _TYPES[declared][1].format("")
+    bodies = {
+        "where": f"    where {test}\n    group by b\n    select:\n        b\n        n = sum(a)\n",
+        "conditional": f"    where {test}\n    group by b\n    select:\n        b\n"
+        "        n = sum(o.a for o in group if o.a > 1)\n",
+        "join": "    let j = rows\n    inner join j on j.id == rows.id\n"
+        f"    where rows.{_TYPES[declared][0]} == k\n"
+        "    group by rows.b\n    select:\n        b = rows.b\n        n = sum(j.a)\n",
+        # One Float operation is as closed as a sum.
+        "float": f"    where {test}\n    select:\n        id\n        r = -x\n",
+    }
+    if declared == "Int":
+        grouped = "    group by b\n    select:\n        b\n        n = sum(a)\n"
+        bodies |= {
+            "test": "    group by b\n    select:\n        b\n"
+            "        n = sum(o.a for o in group if o.a > k and not (o.b > k))\n",
+            "having": f"{grouped}    having n <= k\n",
+            "having_key": f"{grouped}    having b != k\n",
+            "limit": f"{grouped}    order by n desc, b\n    limit k\n",
+            "on": "    let j = rows\n    inner join j on j.id == rows.id and j.id > k\n"
+            "    group by rows.b\n    select:\n        b = rows.b\n        n = sum(j.a)\n",
+        }
+    # Three levels, two of them tables of the module.
+    fields = "    select:\n        id\n        b\n        a\n" + "".join(
+        f"        {field}\n" for field, _ in _TYPES.values() if field != "a"
+    )
+    bodies["levels"] = (
+        bodies["where"]
+        + f"\ntable upper:\n    from lower\n{fields}"
+        + f"\ntable lower:\n    from rows\n{fields}"
+    )
+    for name, clauses in bodies.items():
+        nullable = "" if name == "limit" else " | None"
+        result = _scalar_result(
+            tmp_path / name,
+            "mysql",
+            f"(k: {declared}{nullable})",
+            clauses,
+            origin=f"    from {'upper' if name == 'levels' else 'rows'}\n",
+            literal_policy=policy,
+        )
+        assert result["status"] == "VERIFIED", (name, _blocked(result))
+
+
+@pytest.mark.parametrize("target", ["postgres", "mysql"])
+@pytest.mark.parametrize(
+    "declared,fee",
+    [
+        ("Int", "a + k"),
+        # These values keep the type of a field or of a length.
+        ("Int", "nullif(a, k)"),
+        ("Int", "len(substr(s, k, 2))"),
+        ("Text", "len(coalesce(s, k))"),
+        ("Text", "nullif(len(s), len(k))"),
+    ],
+)
+def test_a_window_adds_up_a_column_that_a_parameter_computes(
+    tmp_path, declared, fee, target
+):
+    origin = (
+        "    let fees:\n        from rows\n        select:\n            id\n"
+        f"            fee = {fee}\n    from fees\n"
+    )
+    clauses = (
+        "    select:\n        id\n        total = sum(fee) window(order by id)\n"
+        "        mean = avg(fee) window(order by id)\n"
+    )
+    result = _scalar_result(
+        tmp_path, target, f"(k: {declared})", clauses, origin=origin
+    )
+    assert result["status"] == "VERIFIED", _blocked(result)
+    assert result["sql"].count("?" if target == "mysql" else "$1") == 1
+
+
+def test_a_mysql_set_column_names_the_parameter_that_gives_its_width(tmp_path):
+    """Both sides of a set operation have one physical type, and a parameter's width is
+    its value's."""
+
+    def result(target: str, header: str, first: str):
+        origin = (
+            f"    let one:\n        from rows\n        select z = {first}\n"
+            "    let two:\n        from rows\n        select z = s\n"
+            "    let both:\n        union all one, two\n    from both\n"
+        )
+        root = tmp_path / f"{target}{len(header)}"
+        return _scalar_result(root, target, header, "    select z\n", origin=origin)
+
+    refused = result("mysql", "(k: Text)", "coalesce(s, k)")
+    assert _blocked(refused) == [
+        ("PIE-B1003", "set_column_parameter_width_not_admitted")
+    ]
+    assert "parameter" in refused["blockers"][0]["suggestion"]
+    assert result("mysql", "", 'coalesce(s, "x")')["status"] == "VERIFIED"
+    assert result("postgres", "(k: Text)", "coalesce(s, k)")["status"] == "VERIFIED"
+
+
+@pytest.mark.parametrize(
+    "item,reads",
+    [
+        ("sum(a + k)", 1),
+        ("sum(a * k + k)", 2),
+        ("sum(o.a for o in group if o.a > k)", 1),
+        ("sum(o.a for o in group if o.a > k or not (o.b > k))", 2),
+    ],
+)
+def test_a_mysql_sum_binds_the_parameter_in_each_writing_of_its_operands(
+    tmp_path, item, reads
+):
+    """The guard of a MySQL sum(Int) writes the operands three times, and a `?` binds
+    once. A check of the operands is one check."""
+    clauses = f"    group by b\n    select:\n        b\n        n = {item}\n"
+    mysql, postgres = (
+        _scalar_result(tmp_path, target, "(k: Int)", clauses)
+        for target in ("mysql", "postgres")
+    )
+    assert mysql["status"] == postgres["status"] == "VERIFIED", _blocked(mysql)
+    assert mysql["sql"].count("?") == len(mysql["parameter_uses"]) == 3 * reads
+    kinds = [
+        [obligation["kind"] for obligation in result["binding_obligations"]]
+        for result in (mysql, postgres)
+    ]
+    assert kinds[0] == kinds[1]
+
+
+@pytest.mark.parametrize(
+    "item,mysql,postgres", [("sum(x + k)", 3, 1), ("avg(x + k)", 4, 2)]
+)
+def test_a_float_total_binds_the_parameter_in_each_writing_of_its_argument(
+    tmp_path, item, mysql, postgres
+):
+    clauses = f"    group by b\n    select:\n        b\n        n = {item}\n"
+    for target, writings in (("mysql", mysql), ("postgres", postgres)):
+        result = _scalar_result(tmp_path, target, "(k: Float)", clauses)
+        assert result["status"] == "VERIFIED", _blocked(result)
+        assert len(result["parameter_uses"]) == writings, target
+
+
+@pytest.mark.parametrize("target", ["postgres", "mysql"])
+@pytest.mark.parametrize("function", ["sum", "avg"])
+def test_a_float_total_over_a_frame_binds_its_offset_once_in_the_window_clause(
+    tmp_path, function, target
+):
+    """The total has several calls, and its window stands after the other columns."""
+    frame = "window(order by id rows between {} preceding and current row)"
+    clauses = (
+        f"    select:\n        id\n        n = {function}(x) {frame.format('k')}\n"
+        f"        o = sum(a) {frame.format('m')}\n        p = lag(a, m) window(order by id)\n"
+    )
+    result = _scalar_result(tmp_path, target, "(k: Int, m: Int)", clauses)
+    assert result["status"] == "VERIFIED", _blocked(result)
+    owners = [use["owner"]["parameter"] for use in result["parameter_uses"]]
+    assert owners == [1, 1, 0]
+
+
+# A capturing let whose test reads the parameter, and the values that read it.
+_CAPTURED = {
+    "near": "        where others.id == rows.id and others.a + {k} > others.b\n"
+    "        select:\n            s\n            x\n",
+    "keys": "        where others.b == rows.b and others.a + {k} > 0\n"
+    "        select id\n",
+}
+_READS = {
+    "scalar": ("starts_with(s, scalar near.s)", 2, 2),
+    "scalar last": ("ends_with(s, scalar near.s)", 2, 2),
+    "in a call": ('starts_with(s, coalesce(scalar near.s, "x"))', 2, 2),
+    "concat": ('starts_with(s, concat(scalar near.s, "q"))', 2, 2),
+    "exists": ('starts_with(s, "a" if exists near else "b")', 2, 2),
+    "in": ('starts_with(s, "a" if a in keys else "b")', 2, 2),
+    "not in": ('ends_with("a" if a not in keys else "b", s)', 1, 1),
+    "beside": ("starts_with(s, scalar near.s) or exists keys", 3, 3),
+    "round": ("round(scalar near.x)", 5, None),
+    "lpad": ('lpad(scalar near.s, 5, "0")', 3, None),
+    "nested": ('starts_with(s, lpad(scalar near.s, 5, "0"))', 6, None),
+}
+
+
+@pytest.mark.parametrize("policy", ["preserve", "bind-safe"])
+@pytest.mark.parametrize(
+    "read,target",
+    [
+        (name, target)
+        for name, (_, *counts) in _READS.items()
+        for target, count in zip(("postgres", "mysql"), counts, strict=True)
+        if count
+    ],
+)
+def test_a_repeated_argument_binds_each_writing_of_the_let_that_it_reads(
+    tmp_path, read, target, policy
+):
+    """A call that writes its argument again writes the let that the argument reads again,
+    and each writing binds the placeholders inside (PIE-B1008 before)."""
+    item, *counts = _READS[read]
+    count = counts[target == "mysql"]
+    others = "\ntable others:\n    from rows\n    select:\n        id\n        a\n        b\n        s\n        x\n"
+    clauses = f"    select:\n        id\n        z = {item}\n{others}"
+    lets = "".join(
+        f"    let {name}:\n        capture rows\n        from others\n{body}"
+        for name, body in _CAPTURED.items()
+        if name in item
+    )
+    parameter, literal = (
+        _scalar_result(
+            tmp_path / name,
+            target,
+            header,
+            clauses,
+            origin=lets.replace("{k}", value) + "    from rows\n",
+            # The tests' own decoder takes a column as an argument written again.
+            decode=json.loads,
+            literal_policy=policy,
+        )
+        for name, header, value in (("p", "(k: Int)", "k"), ("l", "", "3"))
+    )
+    assert literal["status"] == parameter["status"] == "VERIFIED", _blocked(parameter)
+    uses = [use for use in parameter["parameter_uses"] if "parameter" in use["owner"]]
+    if policy == "preserve":
+        mark = (
+            "CAST(? AS SIGNED)" if target == "mysql" else "CAST($1 AS pg_catalog.int8)"
+        )
+        assert parameter["sql"].count(mark) == len(uses) == count
+        assert len(parameter["parameter_uses"]) == count
+    # A check inside the let is one check, whatever the number of writings.
+    assert len(parameter["binding_obligations"]) == lets.count("let ")
+    assert "binding_obligations" not in literal
+
+
+@pytest.mark.parametrize("target", ["postgres", "mysql"])
+def test_a_date_list_takes_a_parameter_beside_a_full_date_text(tmp_path, target):
+    clauses = '    where d in (k, "2026-01-02")\n    select:\n        id\n'
+    result = _scalar_result(tmp_path, target, "(k: Date)", clauses)
+    assert result["status"] == "VERIFIED", _blocked(result)
+    clauses = '    where d in (k, "2026-1-2")\n    select:\n        id\n'
+    result = _scalar_result(tmp_path / "short", target, "(k: Date)", clauses)
+    assert _blocked(result) == [("PIE-B1003", "membership_types_not_admitted")]
+    [blocker] = result["blockers"]
+    assert "a Text literal writes its value in full" in blocker["suggestion"]
+
+
+@pytest.mark.parametrize("target", ["postgres", "mysql"])
+@pytest.mark.parametrize("operator", ["+", "-", "*"])
+def test_an_order_name_reads_an_output_that_a_parameter_computes(
+    tmp_path, operator, target
+):
+    clauses = (
+        "    select:\n        id\n"
+        f"        fee = a {operator} k\n    order by fee desc, id\n"
+    )
+    result = _scalar_result(tmp_path, target, "(k: Int)", clauses)
+    assert result["status"] == "VERIFIED", _blocked(result)
+    assert result["sql"].count("?" if target == "mysql" else "$1") == 1
+
+
+_CHILD = """
+import json, resource, sys
+from pathlib import Path
+resource.setrlimit(resource.RLIMIT_AS, (int(sys.argv[2]), int(sys.argv[2])))
+from pietto.compiler import compile_sql
+result = compile_sql(
+    Path(sys.argv[1]), module="main.pietto", kind="query", name="result",
+    dialect=sys.argv[3], emission_contract="contract.json", literal_policy="preserve",
+)
+document = json.loads(result.document)
+print(json.dumps([document["status"], [b["subject"]["detail"] for b in document.get("blockers", [])]]))
+"""
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="RLIMIT_AS bounds a Linux process")
+@pytest.mark.parametrize(
+    "target,call,depth,refusal",
+    [
+        # Each PostgreSQL `round` of a Float writes its argument five times.
+        ("postgres", "round({})", 4, None),
+        ("postgres", "round({})", 7, "parameter_occurrence_limit_exceeded"),
+        ("postgres", "round({})", 14, "parameter_occurrence_limit_exceeded"),
+        ("postgres", "round({})", 40, "parameter_occurrence_limit_exceeded"),
+        # `starts_with` writes its second argument twice.
+        ("mysql", "(s if starts_with(s, {}) else s)", 6, None),
+        (
+            "mysql",
+            "(s if starts_with(s, {}) else s)",
+            24,
+            "parameter_occurrence_limit_exceeded",
+        ),
+        (
+            "mysql",
+            "(s if starts_with(s, {}) else s)",
+            40,
+            "parameter_occurrence_limit_exceeded",
+        ),
+    ],
+)
+def test_nested_calls_reach_a_limit_before_they_are_written(
+    tmp_path, target, call, depth, refusal
+):
+    """The compiler counts the placeholders of a tree before it writes the tree: the copies
+    of a nested argument grow as a power of the depth."""
+    import subprocess
+
+    kind = "Float" if "round" in call else "Text"
+    value = "k"
+    for _ in range(depth):
+        value = call.format(value)
+    clauses = f"    select:\n        id\n        z = {value}\n"
+    body = f"query result(k: {kind}):\n    from rows\n{clauses}"
+    typed_case(tmp_path, target, body, fields=SCALAR_FIELDS)
+    done = subprocess.run(
+        [sys.executable, "-c", _CHILD, tmp_path / target, str(3 * 2**30), target],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert done.returncode == 0, done.stderr[-2000:]
+    status, details = json.loads(done.stdout)
+    if refusal is None:
+        assert (status, details) == ("VERIFIED", [])
+    else:
+        assert (status, details) == ("BLOCKED", [refusal])
 
 
 def _respaced(document: dict[str, Any], at: int, more: int) -> dict[str, Any]:
@@ -320,20 +868,23 @@ def _locked_directory(
     _locked(root, output, monkeypatch)
 
 
+# MySQL holds no Decimal scale above 30, so it refuses a parameter declared so.
+_REFUSED_TYPE = "Decimal(40, 31)"
+
+
 @dataclass(frozen=True)
 class _Emits:
     """A stage after emission that only a VERIFIED document reaches: the run
     of an entry for a project root and a fresh
     output path; what the chain gets there as 0.2.1 emitted it, and what it
-    gets (``_refusal``); how many Date declarations it has and whether it
-    reads an upstream query; a step on each project before the runs (its
+    gets (``_refusal``); how many ``_REFUSED_TYPE`` declarations it has and
+    whether it reads an upstream query; a step on each project before the runs (its
     root, its output path and the test's monkeypatch); and the head of each
     other item's text
     rendering that 0.2.1 wrote on standard output after the chain's.
 
-    What 0.2.1 emitted is recorded: the chain run with the law of the typed
-    cells forced (``mysql_typed_cells`` true, so that no Date declaration is
-    refused) on the pure 0.2.3 release under CPython 3.13."""
+    What 0.2.1 emitted is recorded: the chain with a Date declaration, run on the
+    pure 0.2.3 release under CPython 3.13 with that declaration admitted."""
 
     run: Callable[[Path, Path], _Run]
     control: tuple[int, str | None]
@@ -500,7 +1051,7 @@ _ONCE_A_QUERY_EMITS: dict[str, _Emits] = {
 def test_a_typed_mysql_projection_chain_reaches_no_stage_of_an_emitted_query(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: str
 ) -> None:
-    """A MySQL projection chain that declares a Date reaches no stage after
+    """A MySQL projection chain that declares a refused type reaches no stage after
     emission that only a VERIFIED document reaches, where the chain as 0.2.1
     emitted it reaches that stage: emit-sql writes no --output file or
     directory and reports none of their refusals, nor project_path for
@@ -518,7 +1069,9 @@ def test_a_typed_mysql_projection_chain_reaches_no_stage_of_an_emitted_query(
         else ""
     )
     roots, outputs = {}, {}
-    header = ", ".join(f"p{index}: Date" for index in range(row.declarations))
+    header = ", ".join(
+        f"p{index}: {_REFUSED_TYPE}" for index in range(row.declarations)
+    )
     for name, where in (
         ("typed", ""),
         ("where", "    where id > 1\n"),
@@ -664,7 +1217,7 @@ _U, _X = "utf8", "unnamed"
 
 
 # Every cell of the cross product of the axes that decide how a run reports a
-# MySQL projection chain that its Date declaration refuses, read from
+# MySQL projection chain that its parameter's type refuses, read from
 # run_project_emit_sql, _emit_owner, _normalized_failure, the batch and the
 # writes of its output, and pietto.cli: the route (one query, selected by
 # --module, --kind and --name; the batch of the chain's module, selected by
@@ -763,7 +1316,9 @@ def _crossed_project(base: Path, root: Path, cell: _Cell, where: str) -> str:
     (root / "main.pietto").write_text(f"{shapes}export source rows\n")
     block = _NEIGHBOURS[cell.neighbour]
     files = {
-        _NAMED["module"][cell.module]: f"{_IMPORTED}query result(p0: Date):\n"
+        _NAMED["module"][
+            cell.module
+        ]: f"{_IMPORTED}query result(p0: {_REFUSED_TYPE}):\n"
         f"    from rows\n{where}    select:\n        id\n",
         _NAMED["beside"][cell.beside]: ""
         if block is None
@@ -906,7 +1461,7 @@ def test_a_typed_mysql_projection_chain_reports_as_its_where_twin_in_every_cell(
 ) -> None:
     """In every cell of route, format, output, neighbour and the names of
     the chain's module and of the neighbour's file, a MySQL projection chain
-    that declares a Date reports what the same header over a WHERE reports,
+    that declares a refused type reports what the same header over a WHERE reports,
     as the table gives it, and writes nothing; the Python entries report it
     as JSON on standard output does."""
     if cell.route != "single" and cell.output != "stdout":

@@ -1099,7 +1099,13 @@ impl Lowering<'_> {
                 })
                 .chain(key_exprs.into_iter().map(|v| Arc::new(Order::new(v))))
                 .collect();
-            select.limit = body.limit.as_ref().map(|l| IntOrExpr::Int(l.value));
+            select.limit = (body.limit.as_ref())
+                .map(|l| {
+                    l.count()
+                        .map(IntOrExpr::Int)
+                        .ok_or_else(|| Raised::value_error("REFINEMENT_LIMIT"))
+                })
+                .transpose()?;
         }
         select.r#where = filter;
         select.groups = groups;

@@ -25,6 +25,7 @@ use std::sync::LazyLock;
 use indexmap::{IndexMap, IndexSet};
 use pietto_emit::_project::project_sql_emission_ast as emission_ast;
 use pietto_emit::_project::project_sql_emission_contract::{Premise, PremiseScope};
+use pietto_emit::_project::project_sql_emission_rows as rows;
 use pietto_emit::_project::project_sql_emission_verification::_values_column_realization;
 use pietto_emit::_project::project_sql_emission_windows as windows;
 use pietto_project_base::_project::project_compiled_schema::{
@@ -433,6 +434,17 @@ impl<'a> Refs<'a> {
                 .map_or_else(|| fail("COMPILED_REFERENCE"), Ok),
             _ => fail("COMPILED_REFERENCE"),
         }
+    }
+
+    /// A LIMIT or a frame offset that reads a header parameter: an `Int` that is never None.
+    fn count(&self, item: &Value) -> R<()> {
+        let read = self.one(item, &["parameter_read"])?;
+        let parameter = self.one(read.get("parameter")?, &["parameter"])?;
+        need(
+            is(parameter.get("tag")?, "Int") && *parameter.get("nullable")? == Value::Bool(false),
+            "COUNT_PARAMETER",
+        )?;
+        Ok(())
     }
 
     fn all(&self, items: &Value, kinds: &[&str]) -> R<Vec<&'a Record>> {
@@ -1436,6 +1448,65 @@ fn coordinates(record: &Record) -> R<Vec<Value>> {
         .collect()
 }
 
+/// The leaves that a native use binds: a parameter read, or the literal of a slot.
+fn _bound_leaves(records: &Records) -> HashSet<&Address> {
+    (records.values())
+        .filter(|r| r.address.kind == "native_use")
+        .filter_map(|r| {
+            let leaf = r.get("slot").ok()?.address()?;
+            if leaf.kind != "slot" {
+                return Some(leaf);
+            }
+            records.get(leaf)?.get("literal").ok()?.address()
+        })
+        .collect()
+}
+
+/// The values of the capturing let that each operation reads in place, by that operation: those of
+/// the let's units without a layout position, from its last unit to its first.
+fn _let_values(records: &Records) -> HashMap<&Address, Vec<&Address>> {
+    let link = |r: &Record, name| r.get(name).ok().and_then(Value::address).cloned();
+    let inputs: HashMap<Address, Address> = (records.values())
+        .filter(|r| r.address.kind == "use")
+        .filter_map(|r| Some((link(r, "consumer")?, link(r, "producer")?)))
+        .collect();
+    let mut result: HashMap<&Address, Vec<&Address>> = HashMap::new();
+    for read in records.values() {
+        if read.address.kind != "expression_block_use" {
+            continue;
+        }
+        let Some(operation) = read.get("operation").ok().and_then(Value::address) else {
+            continue;
+        };
+        let mut next = link(read, "producer");
+        let mut seen = HashSet::new();
+        while let Some(unit) = next.as_ref().and_then(|a| records.get(a))
+            && matches!(unit.address.kind.as_str(), "row" | "result")
+            && unit_position(unit).is_ok_and(Value::is_none)
+            && seen.insert(&unit.address)
+        {
+            let values = ["values", "predicate", "limit_literal"].map(|name| unit.get(name).ok());
+            for value in values.into_iter().flatten() {
+                let listed = value.tuple().unwrap_or(std::slice::from_ref(value));
+                result.entry(operation).or_default().extend(
+                    (listed.iter().filter_map(Value::address))
+                        .filter(|a| AGGREGATE_ROW_VALUES.contains(&a.kind.as_str())),
+                );
+            }
+            next = inputs.get(&unit.address).cloned();
+        }
+    }
+    result
+}
+
+/// Whether a frame offset of `spec` reads a header parameter.
+fn _reads_a_count(spec: &Record) -> R<bool> {
+    let bounds = spec.get("frame")?.tuple().unwrap_or_default().iter();
+    Ok(bounds
+        .flat_map(|bound| bound.tuple().unwrap_or_default())
+        .any(|offset| offset.address().is_some_and(|a| a.kind == "parameter_read")))
+}
+
 /// py: `_project/project_compiled_verification.py:658`
 pub fn _verify_parameter_owners(records: &Records, entry: &Record) -> R<()> {
     let header = at(records, entry.get("declaration")?)?;
@@ -1461,8 +1532,13 @@ pub fn _verify_parameter_owners(records: &Records, entry: &Record) -> R<()> {
                     found.insert(a.clone());
                 }
                 Value::Address(a)
-                    if ["operation", "aggregate_value", "window_value"]
-                        .contains(&a.kind.as_str())
+                    if [
+                        "operation",
+                        "aggregate_value",
+                        "window_value",
+                        "window_spec",
+                    ]
+                    .contains(&a.kind.as_str())
                         && !seen.contains(a) =>
                 {
                     seen.insert(a.clone());
@@ -1555,6 +1631,16 @@ pub fn verify_description_with(value: &Description, laws: &dyn DescriptionLaws) 
     // exponential tree.
     let mut costs: HashMap<&Address, u64> = HashMap::new();
     let mut depths: HashMap<&Address, u64> = HashMap::new();
+    // What stands inside the capturing lets that a value reads in place. `costs` leaves it out, as
+    // the let's own unit holds it, but an operand that the SQL writes again brings it again.
+    let mut let_costs: HashMap<&Address, u64> = HashMap::new();
+    let let_values = _let_values(records);
+    let bound = _bound_leaves(records);
+    let target = (records.values()).find(|record| record.address.kind == "target");
+    let written_for = (target.map(|target| target.get("family")).transpose()?)
+        .and_then(text)
+        .unwrap_or_default();
+    let mut parameterized: HashSet<&Address> = HashSet::new();
     let mut active_values: HashSet<&Address> = HashSet::new();
     for address in records.keys() {
         if !AGGREGATE_ROW_VALUES.contains(&address.kind.as_str()) {
@@ -1574,11 +1660,12 @@ pub fn verify_description_with(value: &Description, laws: &dyn DescriptionLaws) 
             } else {
                 Vec::new()
             };
+            let inside = let_values.get(current).map_or(&[][..], Vec::as_slice);
             if !returning {
                 need(!active_values.contains(current), "EXPRESSION_CYCLE")?;
                 active_values.insert(current);
                 stack.push((current, true));
-                stack.extend(children.iter().rev().map(|c| (*c, false)));
+                stack.extend(children.iter().chain(inside).rev().map(|c| (*c, false)));
                 continue;
             }
             active_values.remove(current);
@@ -1596,6 +1683,40 @@ pub fn verify_description_with(value: &Description, laws: &dyn DescriptionLaws) 
                     .copied()
                     .map_or_else(|| raise("KeyError"), Ok)?;
                 depth = depth.max(depths.get(c).copied().unwrap_or(0));
+            }
+            let inside_cost = (children.iter().map(|c| let_costs[c]))
+                .chain(inside.iter().map(|c| costs[c] + let_costs[c]))
+                .sum();
+            let_costs.insert(current, inside_cost);
+            need(inside_cost <= MAX_RECORDS as u64, "EXPRESSION_EXPANSION")?;
+            if bound.contains(current)
+                || (children.iter().chain(inside)).any(|c| parameterized.contains(c))
+            {
+                parameterized.insert(current);
+            }
+            // The SQL writes some arguments again, and one that holds a placeholder binds again.
+            if let Some([Value::Str(role), Value::Str(callee)]) = (current.kind == "operation")
+                .then(|| record.get("operator"))
+                .transpose()?
+                .and_then(Value::tuple)
+            {
+                let tag = record.get("logical")?.tuple().and_then(<[Value]>::first);
+                let tag = tag.and_then(text).unwrap_or_default();
+                let constant = (children.get(1))
+                    .is_some_and(|width| matches!(width.kind.as_str(), "literal" | "null_literal"));
+                let count = children.len();
+                for (at, again) in rows::written_operand_order(
+                    written_for,
+                    role,
+                    Some(callee),
+                    tag,
+                    count,
+                    constant,
+                ) {
+                    if again && parameterized.contains(children[at]) {
+                        cost += costs[children[at]] + let_costs[children[at]];
+                    }
+                }
             }
             costs.insert(current, cost);
             depths.insert(current, 1 + depth);
@@ -2283,8 +2404,13 @@ pub fn verify_description_with(value: &Description, laws: &dyn DescriptionLaws) 
                     }
                 }
                 let limit = get("limit")?;
+                let operand = get("limit_literal")?;
+                let limited = !limit.is_none() || !operand.is_none();
                 if limit.is_none() {
-                    need(get("limit_literal")?.is_none(), "RESULT_LIMIT")?;
+                    // A header parameter's LIMIT has no value before a binding.
+                    if limited {
+                        refs.count(operand)?;
+                    }
                 } else {
                     let literal = refs.one(get("limit_literal")?, &["literal"])?;
                     let site = at(records, literal.get("site")?)?;
@@ -2305,7 +2431,7 @@ pub fn verify_description_with(value: &Description, laws: &dyn DescriptionLaws) 
                     need(ok, "RESULT_LIMIT")?;
                 }
                 need(
-                    truthy(get("distinct")?) || truthy(get("ordering")?) || !limit.is_none(),
+                    truthy(get("distinct")?) || truthy(get("ordering")?) || limited,
                     "RESULT_BOUNDARIES",
                 )?;
             }
@@ -2391,7 +2517,13 @@ pub fn verify_description_with(value: &Description, laws: &dyn DescriptionLaws) 
                 // check covers each of its reads.
                 let arguments = refs.all(
                     get("arguments")?,
-                    &["read", "literal", "null_literal", "operation"],
+                    &[
+                        "read",
+                        "literal",
+                        "null_literal",
+                        "parameter_read",
+                        "operation",
+                    ],
                 )?;
                 let order_by = refs.all(get("order_by")?, &["aggregate_order"])?;
                 let mut ordered = true;
@@ -2414,10 +2546,11 @@ pub fn verify_description_with(value: &Description, laws: &dyn DescriptionLaws) 
                     || (is_in(function, &["first", "last"])
                         && argument_count == 1
                         && !order_by.is_empty())
-                    // A `quantile` reads one value at its literal fraction.
+                    // A `quantile` reads one value at the fraction that a literal or a header
+                    // parameter gives.
                     || (f("quantile")
                         && argument_count == 2
-                        && arguments[1].address.kind == "literal"
+                        && matches!(arguments[1].address.kind.as_str(), "literal" | "parameter_read")
                         && order_by.is_empty())
                     // A conditional count reads its test; a conditional sum one direct field,
                     // then its test.
@@ -2550,8 +2683,12 @@ pub fn verify_description_with(value: &Description, laws: &dyn DescriptionLaws) 
                         let Some([_, offset]) = bound.tuple() else {
                             return fail("COMPILED_WINDOW_FRAME_BOUND");
                         };
-                        if !offset.is_none() {
-                            refs.one(offset, &["literal"])?;
+                        match offset.address().map(|a| a.kind.as_str()) {
+                            Some("parameter_read") => refs.count(offset)?,
+                            _ if offset.is_none() => {}
+                            _ => {
+                                refs.one(offset, &["literal"])?;
+                            }
                         }
                     }
                 }
@@ -2561,7 +2698,8 @@ pub fn verify_description_with(value: &Description, laws: &dyn DescriptionLaws) 
                 need(
                     nonnegative(get("ordinal")?)
                         && text(get("label")?).is_some_and(|l| !l.is_empty())
-                        && spec.get("named")?.is_none(),
+                        && spec.get("named")?.is_none()
+                        && !_reads_a_count(spec)?,
                     "WINDOW_DEFINITION",
                 )?;
             }
@@ -3302,10 +3440,6 @@ fn verify_description_closure(
                 }
                 composition_seen.insert(composition_value.clone());
                 let value_kind = kind_of(&composition_value)?;
-                need(
-                    value_kind != "parameter_read",
-                    "AGGREGATE_PARAMETER_POSITION",
-                )?;
                 if value_kind == "operation" {
                     let operation = at(records, &composition_value)?;
                     let (role, token) = pair(operation.get("operator")?)?;

@@ -377,9 +377,9 @@ TEXT_8B = (
     "remove NUL from the Text literal; DuckDB emission writes no NUL into SQL text"
 )
 TEXT_9 = (
-    "declare non-null Int, Text, Bool, Float, Date, Timestamp or Decimal(p, s)"
-    " parameters, p at most 38, and read each one in a where or having"
-    " comparison or in selected arithmetic"
+    "declare Int, Text, Bool, Float, Date, Timestamp, UUID or Decimal(p, s)"
+    " parameters, p at most 38, and read each one where this target takes a"
+    " literal of its type"
 )
 TEXT_10 = (
     "DuckDB emission reads Int, Text, Bool, Float, Date and Timestamp fields and"

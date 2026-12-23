@@ -640,6 +640,7 @@ fn operation(
             original: original.clone(),
             kind: "arithmetic".into(),
             operands: Vec::new(),
+            repeats: Vec::new(),
             realization: realization.clone(),
         }))
     };
@@ -647,6 +648,7 @@ fn operation(
         original: original.clone(),
         kind: kind.into(),
         operands: operands.iter().map(|r| operand(r)).collect(),
+        repeats: Vec::new(),
         realization: realization.clone(),
     }
 }
@@ -844,6 +846,7 @@ fn test_float_equivalence_admits_postgres_keys_and_order_each_finite() {
             original: equality.clone(),
             kind: "comparison".into(),
             operands: vec![read(0, "left"), read(1, "right")],
+            repeats: Vec::new(),
             realization: rows::_bool("postgres", &NOT_NULL),
         }));
         let admissible = |family| joins::full_admissible(&case.ast, &[], Some(&full), family);

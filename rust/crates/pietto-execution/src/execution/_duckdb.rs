@@ -31,7 +31,7 @@ use crate::execution::_sqlite::{CancelReply, execution_error, execution_failure,
 use crate::py::Value;
 use pietto_emit::_project::project_duckdb_contract::FAMILY;
 use pietto_emit::_project::project_duckdb_emission::{
-    DuckDBExecutionFacts, DuckDBSource, DuckDBSourceField, execution_facts,
+    CountBounds, DuckDBExecutionFacts, DuckDBSource, DuckDBSourceField, execution_facts,
 };
 use pietto_exec::_project::project_duckdb_result::{
     self as duckdb_result, DuckDBBatch, DuckDBBatches,
@@ -43,7 +43,7 @@ use pietto_plan::_project::project_sql_emission_parameters::{parameter_text, par
 use pietto_plan::_project::project_sql_plan::Raised as PlanRaised;
 use pietto_project_base::_project::project_compiled_schema::Value as CompiledValue;
 use pietto_project_core::ports::PyValue;
-use pyvalue::PyStr;
+use pyvalue::{PyInt, PyStr};
 
 /// `BindingError` (`project_execution_template`): value-free category words.
 const BINDING_ERROR: (&str, &str) = ("pietto._project.project_execution_template", "BindingError");
@@ -156,7 +156,10 @@ pub fn _bound(
         declared
             .iter()
             .map(|(name, tag, nullable, _)| (name.as_str(), tag.as_str(), *nullable)),
-        |ordinal, tag, value| parameter_valid(tag, value, FAMILY, declared[ordinal].3),
+        |ordinal, tag, value| {
+            parameter_valid(tag, value, FAMILY, declared[ordinal].3)
+                && counts_hold(&facts.counts, ordinal, value)
+        },
     )?
     .into_iter()
     .zip(declared)
@@ -215,6 +218,25 @@ pub(crate) fn _supplied<'a>(
             }
         })
         .collect()
+}
+
+/// Whether `value`, or a Text's number of characters, is within each interval that `counts` give
+/// the parameter at `ordinal`.
+pub(crate) fn counts_hold(counts: &[CountBounds], ordinal: usize, value: &PyValue) -> bool {
+    let characters;
+    let count = match value {
+        PyValue::Int(n) => Some(n),
+        PyValue::Str(text) => {
+            characters = PyInt::from(text.len() as u64);
+            Some(&characters)
+        }
+        _ => None,
+    };
+    (counts.iter())
+        .filter(|(parameter, _)| usize::try_from(*parameter) == Ok(ordinal))
+        .all(|(_, (least, most))| {
+            count.is_some_and(|n| PyInt::from(*least) <= *n && *n <= PyInt::from(*most))
+        })
 }
 
 /// `tuple(arguments[k] for k in places)`.

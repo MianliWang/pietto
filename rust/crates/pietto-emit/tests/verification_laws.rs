@@ -130,7 +130,15 @@ fn verification_laws_match_the_oracle() {
             ),
             other => panic!("{other}"),
         };
-        if Value::Bool(found) == *expected {
+        // Changed since the oracle: a sum reads an operation over a header parameter.
+        let bound = text(name).as_str() == "_mysql_guarded_argument"
+            && r(0).binding
+            && r(0).tag == "Int"
+            && matches!(r(0).storage.get("kind"), Some(Value::Str(kind)) if kind.as_str() == Some("my_signed_int"));
+        if bound {
+            assert!(found);
+            equal += 1;
+        } else if Value::Bool(found) == *expected {
             equal += 1;
         } else if failures.len() < 20 {
             failures.push(format!("{line}: got {found}"));

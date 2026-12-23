@@ -99,6 +99,10 @@ pub(super) fn verify(
             None => Tokens::compiled(family, rendered),
         },
         guarded: false,
+        parameterized: match (request, compiled) {
+            (Some(r), _) => !r.plan().map_err(|_| "ValueError")?.parameters.is_empty(),
+            (None, c) => c.is_some_and(|c| !c.plan().parameters.is_empty()),
+        },
         outer: false,
         compared: Vec::new(),
         keyed: Vec::new(),
@@ -212,6 +216,8 @@ struct RowBytes<'a> {
     t: Tokens<'a>,
     /// Whether an earlier read of the operand at hand stood under its guards.
     guarded: bool,
+    /// Whether the query has header parameters, whose binding gives other ranges.
+    parameterized: bool,
     /// Whether MySQL reads the conditions at hand inside an outer JOIN, and the existence and
     /// membership tests of such a condition, which must compare with 1.
     outer: bool,

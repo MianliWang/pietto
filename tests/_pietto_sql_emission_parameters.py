@@ -169,8 +169,7 @@ def decoded_arguments(document, bindings=None):
 
 
 PARAMETERIZED_FORMAT = "pietto.sql-emission.v2"
-# Header parameter carriers beyond the fixed-value tags, by family (MySQL
-# emits them only in its typed cells).
+# Header parameter carriers beyond the fixed-value tags, by family.
 PARAMETER_PHYSICAL = {
     "postgres": {
         "Decimal": "pg_numeric",
@@ -186,8 +185,9 @@ PARAMETER_PHYSICAL = {
     },
 }
 BINDING_OBLIGATION_KINDS = frozenset({"int_range_representable", "text_result_width"})
-# A window offset, bucket count or position (S04w): its subject is the window
-# argument the parameter fills, and MySQL renders it as a bare placeholder.
+# A window offset, bucket count or position (S04w), a frame offset or a LIMIT: its
+# subject is the window argument, the window policy or the limit that the parameter
+# fills, and MySQL renders it as a bare placeholder.
 COUNT_OBLIGATION = "structural_count_interval"
 
 
@@ -223,7 +223,7 @@ def _decode_parameterized_public(document, limits):
         if interval["kind"] == "expression_range":
             if interval["role"] == "anchor":
                 key = (interval["subject"]["kind"], interval["subject"]["position"])
-                anchors[key] = (interval["start"], interval["end"])
+                anchors.setdefault(key, []).append((interval["start"], interval["end"]))
             continue
         _need(interval["kind"] in {"identifier", "syntax", "literal", "parameter"})
         _need(interval["start"] == offset)
@@ -273,19 +273,35 @@ def _decode_parameterized_public(document, limits):
         for read in _records(parameter["reads"]):
             _reference(read)
             key = (read["kind"], read["position"])
-            _need(read["kind"] in {"expression", "window_argument"})
-            _need(key not in reads)
-            reads[key] = j
-    counts = set()
+            _need(
+                read["kind"]
+                in {"expression", "window_argument", "window_policy", "result_limit"}
+            )
+            # A frame may read a parameter at each of its two ends.
+            _need(key not in reads or read["kind"] == "window_policy")
+            reads.setdefault(key, []).append(j)
+    counts = {}
     for obligation in _records(document["binding_obligations"]):
         if type(obligation) is dict and obligation.get("kind") == COUNT_OBLIGATION:
             _reference(obligation.get("subject"))
-            subject = obligation["subject"]
-            counts.add((subject["kind"], subject["position"]))
+            subject = (obligation["subject"]["kind"], obligation["subject"]["position"])
+            counts.setdefault(subject, []).extend(obligation["parameters"])
+    # Every read of a count is checked once.
+    _need(
+        all(
+            key in reads and sorted(checked) == sorted(reads[key])
+            for key, checked in counts.items()
+        )
+        and all(
+            key in counts
+            for key in reads
+            if key[0] in {"window_policy", "result_limit"}
+        )
+    )
     placeholders = [i for i in lexical if i["kind"] == "parameter"]
     uses = _records(document["parameter_uses"])
     _need(len(uses) == len(placeholders) and len(uses) <= limits["parameters"])
-    first, seen_reads = {}, set()
+    first, unseen = {}, {key: list(read) for key, read in reads.items()}
     for i, (use, interval) in enumerate(zip(uses, placeholders, strict=True)):
         _keys(use, ("use", "owner", "server_index", "physical_type", "range"))
         _keys(use["range"], ("start", "end"))
@@ -308,16 +324,22 @@ def _decode_parameterized_public(document, limits):
                 header[owner["parameter"]]["tag"],
             )
             read = (subject["kind"], subject["position"])
-            _need(reads.get(read) == owner["parameter"] and read not in seen_reads)
-            seen_reads.add(read)
+            # A call that writes an argument again binds each read in it again.
+            again = subject["kind"] == "expression" and unseen.get(read) == []
+            _need(owner["parameter"] in (reads if again else unseen).get(read, ()))
+            if not again:
+                unseen[read].remove(owner["parameter"])
             # The placeholder sits inside the read's own typed anchor; only a
-            # MySQL window count is a bare placeholder.
+            # MySQL count is a bare placeholder.
             if family == "mysql" and read in counts:
                 _need(read not in anchors and tag == "Int")
             else:
-                _need(read in anchors)
-                start, end = anchors[read]
-                _need(start < interval["start"] and interval["end"] < end)
+                _need(
+                    any(
+                        start < interval["start"] and interval["end"] < end
+                        for start, end in anchors.get(read, ())
+                    )
+                )
         _need(
             interval["role"] == tag
             and use["physical_type"]
@@ -331,7 +353,7 @@ def _decode_parameterized_public(document, limits):
         _need(use["server_index"] == index)
         token = sql[interval["start"] : interval["end"]].decode()
         _need(token == ("$" + str(index) if family == "postgres" else "?"))
-    _need(seen_reads == set(reads))
+    _need(not any(unseen.values()))
     described = {}
     for requirement in _records(document["requirements"]):
         if requirement.get("kind") != "query_parameter":
@@ -345,7 +367,9 @@ def _decode_parameterized_public(document, limits):
         _reference(subject)
         key = (subject["kind"], subject["position"])
         _need(key in reads and key not in described)
-        _need(requirement["evidence"] == [{"parameter": reads[key]}])
+        evidence = requirement["evidence"]
+        _need(all(set(item) == {"parameter"} for item in evidence))
+        _need(sorted(item["parameter"] for item in evidence) == sorted(reads[key]))
         described[key] = True
     _need(set(described) == set(reads))
     for k, obligation in enumerate(_records(document["binding_obligations"])):
@@ -359,12 +383,12 @@ def _decode_parameterized_public(document, limits):
             and (
                 obligation["kind"] in BINDING_OBLIGATION_KINDS
                 and subject[0] == "expression"
-                # A count checks the one Int parameter its argument reads.
+                # A count checks the one Int parameter that gives it.
                 or obligation["kind"] == COUNT_OBLIGATION
-                and subject in reads
-                and depends == [reads[subject]]
-                and header[reads[subject]]["tag"] == "Int"
-                and header[reads[subject]]["nullable"] is False
+                and len(depends) == 1
+                and depends[0] in reads.get(subject, ())
+                and header[depends[0]]["tag"] == "Int"
+                and header[depends[0]]["nullable"] is False
             )
             and bool(depends)
             and all(_ordinal(j) and j < len(header) for j in depends)

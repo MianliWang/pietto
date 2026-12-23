@@ -989,9 +989,9 @@ def test_a_refused_join_beside_a_project_only_form_gets_a_way_in_the_project(
 def test_a_refused_filter_that_reads_a_header_parameter_becomes_a_join(
     tmp_path, target
 ):
-    """After the JOINs `any(...)` reads no header parameter, an earlier query takes none and
-    a query with a `let` block takes no `any(...)`, so the filter is a JOIN in a block: over
-    a source, a set operation and the rows of an earlier JOIN alike."""
+    """An earlier query takes no header parameter and a query with a `let` block takes no
+    `any(...)`, so a filter before the JOINs is a JOIN in a block: over a source, a set
+    operation and the rows of an earlier JOIN alike. After the JOINs the filter stands."""
     own = {"environment": PARAMETERS[target]}
     entry = "query result(low: Int):"
     test = "o.id == {0}.id and o.id > low"
@@ -1088,15 +1088,16 @@ def test_a_refused_filter_that_reads_a_header_parameter_becomes_a_join(
         **own,
     )
     assert public["status"] == "VERIFIED", public["blockers"]
+    after = (
+        f"{head}    left {on}\n    where any({test.format('rows')} for o in s)\n{tail}"
+    )
+    public = _emitted(tmp_path / "after", target, after, entry, **own)
+    assert public["status"] == "VERIFIED", public["blockers"]
     # What the hints say of `any(...)`.
     block = f"{entry}\n    let few:\n        from rows\n        where id > low\n        select id"
-    for name, declared, where, code in (
-        ("after", entry, f"any({test.format('rows')} for o in s)", "PIE-S2355"),
-        ("beside", block, "any(o.id == rows.id for o in s)", "PIE-S2334"),
-    ):
-        body = f"{head}    left {on}\n    where {where}\n{tail}"
-        public = _emitted(tmp_path / name, target, body, declared, **own)
-        assert code in [d["code"] for d in public["diagnostics"]], name
+    body = f"{head}    left {on}\n    where any(o.id == rows.id for o in s)\n{tail}"
+    public = _emitted(tmp_path / "beside", target, body, block, **own)
+    assert "PIE-S2334" in [d["code"] for d in public["diagnostics"]]
 
 
 @pytest.mark.parametrize("target", ["postgres", "mysql"])

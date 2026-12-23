@@ -80,8 +80,10 @@ impl RowBytes<'_> {
         let columns = ["`text`", "`width`"].into_iter().zip(operands);
         let columns: Vec<_> = columns.filter(|(_, operand)| pad_column(operand)).collect();
         let width = rows::realization_of(self.ast, &operands[1], self.family);
+        let varies = self.parameterized && chain_of(&operands[1]).is_none();
         let form: &[(usize, &str)] = match rows::proven_int_bounds(&width) {
             Some((_, 257..)) | None => &GUARDED_PAD,
+            Some(_) if varies => &GUARDED_PAD,
             Some(_) => &PAD,
         };
         let between = "scalar_call_separator";
@@ -167,14 +169,15 @@ impl RowBytes<'_> {
                 self.scalar(at(0)?, alias)?;
                 // No later copy holds the guards that the first one has.
                 let outer = std::mem::replace(&mut self.repeating, true);
-                for separator in [
+                let separators = [
                     " - TRUNCATE(",
                     ", 0)) >= 0.5 THEN TRUNCATE(",
                     ", 0) + CASE WHEN ",
                     " < 0 THEN -1.0 ELSE 1.0 END ELSE TRUNCATE(",
-                ] {
+                ];
+                for (separator, operand) in separators.into_iter().zip(&value.written()[1..]) {
                     self.syn("scalar_call_separator", &reference, separator)?;
-                    self.scalar(at(0)?, alias)?;
+                    self.scalar(operand, alias)?;
                 }
                 self.repeating = outer;
                 self.syn("scalar_call_close", &reference, ", 0) END)")?;
@@ -197,7 +200,7 @@ impl RowBytes<'_> {
                         self.syn("scalar_call_close", &reference, ")")?;
                     }
                     (1, "Float") => {
-                        for (role, text) in [
+                        let parts = [
                             ("scalar_call_open", "(CASE WHEN abs(("),
                             ("scalar_call_separator", ") - trunc("),
                             ("scalar_call_separator", ") ) >= 0.5 THEN trunc("),
@@ -206,9 +209,10 @@ impl RowBytes<'_> {
                                 "scalar_call_separator",
                                 " < 0 THEN -1.0 ELSE 1.0 END) ELSE trunc(",
                             ),
-                        ] {
+                        ];
+                        for ((role, text), operand) in parts.into_iter().zip(value.written()) {
                             self.syn(role, &reference, text)?;
-                            self.scalar(at(0)?, alias)?;
+                            self.scalar(operand, alias)?;
                         }
                         self.syn("scalar_call_close", &reference, " ) END)")?;
                     }
@@ -235,18 +239,20 @@ impl RowBytes<'_> {
                     format!(", {last}"),
                 ];
                 // A width that may leave int4 is read behind its own range.
+                let placed = operands.iter().any(rows::holds_placeholder);
                 let wide = name == "lpad"
                     && pg
-                    && rows::proven_int_bounds(&rows::realization_of(
-                        self.ast,
-                        at(1)?,
-                        self.family,
-                    ))
-                    .is_none_or(|(low, high)| low < -2_147_483_648 || high > 2_147_483_647);
+                    && ((placed || self.parameterized) && chain_of(at(1)?).is_none()
+                        || rows::proven_int_bounds(&rows::realization_of(
+                            self.ast,
+                            at(1)?,
+                            self.family,
+                        ))
+                        .is_none_or(|(low, high)| low < -2_147_483_648 || high > 2_147_483_647));
                 let failed = format!(" THEN CAST('{LPAD_RESULT_LIMIT}' || left(");
                 // Each operand's position and the text after it.
                 let (open, rest): (&str, &[(usize, &str)]) = match (name, self.family) {
-                    ("lpad", "postgres") if wide && self.guarded => (
+                    ("lpad", "postgres") if wide && self.guarded && !placed => (
                         "(CASE WHEN length(",
                         &[
                             (0, ") >= "),
@@ -312,11 +318,16 @@ impl RowBytes<'_> {
                 if Some(operands.len()) != rest.iter().map(|(position, _)| position + 1).max() {
                     return Err(family_error);
                 }
+                let written = value.written();
                 self.syn("scalar_call_open", &reference, open)?;
                 for (index, (position, text)) in rest.iter().enumerate() {
                     let guarded = self.guarded;
                     self.guarded |= rest[..index].iter().any(|(read, _)| read == position);
-                    self.scalar(at(*position)?, alias)?;
+                    let operand = match placed {
+                        true => *written.get(index).ok_or(family_error)?,
+                        false => at(*position)?,
+                    };
+                    self.scalar(operand, alias)?;
                     self.guarded = guarded;
                     let role = if index + 1 == rest.len() {
                         "scalar_call_close"
@@ -496,6 +507,7 @@ impl RowBytes<'_> {
                     self.scalar(at(1)?, alias)?;
                     self.syn("scalar_call_close", &reference, ") > 0)")?;
                 } else {
+                    let written = value.written();
                     let function = match (name, pg) {
                         ("starts_with", true) => "left",
                         ("starts_with", false) => "LEFT",
@@ -507,10 +519,10 @@ impl RowBytes<'_> {
                     self.syn("scalar_call_separator", &reference, ", ")?;
                     let length = if pg { "length(" } else { "CHAR_LENGTH(" };
                     self.syn("scalar_call_nested_open", &reference, length)?;
-                    self.scalar(at(1)?, alias)?;
+                    self.scalar(written[1], alias)?;
                     self.syn("scalar_call_nested_close", &reference, ")")?;
                     self.syn("scalar_call_operator", &reference, " ) = ")?;
-                    self.scalar(at(1)?, alias)?;
+                    self.scalar(written[2], alias)?;
                     self.syn("scalar_call_close", &reference, ")")?;
                 }
             }
@@ -555,7 +567,10 @@ impl RowBytes<'_> {
                     self.syn("scalar_call_open", &reference, &format!("{function}(CAST("))?;
                     self.scalar(at(0)?, alias)?;
                     self.syn("scalar_call_close", &reference, copy_end)?;
-                } else if name == "upper" && rows::repeatable_scalar_operands(self.ast, operands) {
+                } else if name == "upper"
+                    && rows::repeatable_scalar_operands(self.ast, operands)
+                    && !operands.iter().any(rows::reads_placeholder)
+                {
                     self.syn(
                         "scalar_call_open",
                         &reference,
@@ -595,16 +610,10 @@ impl RowBytes<'_> {
                 };
                 let cast = name == "concat"
                     || name == "replace"
-                        && characters(at(0)?) > Some(0)
-                        && characters(at(2)?) > Some(1);
+                        && (operands.iter().any(rows::reads_placeholder)
+                            || characters(at(0)?) > Some(0) && characters(at(2)?) > Some(1));
                 let (opening, closing) = if cast && self.family == "mysql" {
-                    let Some(width) = value
-                        .realization
-                        .domain
-                        .get("max_characters")
-                        .and_then(rows::int_wide)
-                        .filter(|w| (0..=16_777_216).contains(w))
-                    else {
+                    let Some(width) = rows::mysql_cast_width(value) else {
                         return Err("ValueError: text width");
                     };
                     (

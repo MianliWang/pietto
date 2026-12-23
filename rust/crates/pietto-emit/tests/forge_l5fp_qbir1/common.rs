@@ -277,6 +277,7 @@ pub fn result_over(
         result.r#final,
         inline,
         ordinal,
+        None,
     )
 }
 

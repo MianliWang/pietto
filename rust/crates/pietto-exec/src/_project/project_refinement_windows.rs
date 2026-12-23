@@ -181,6 +181,12 @@ pub fn lower_window(
         exclusion = resolved.exclusion.map(|e| e.value());
     }
 
+    // A header parameter's offset has the value of this binding.
+    let bound = specification.frame.iter().flat_map(|f| f.bound_offsets());
+    for (bound, offset) in bounds.iter_mut().zip(bound) {
+        bound.1 = offset.map(|n| PyValue::Int(n.into())).or(bound.1.take());
+    }
+
     let (z, b) = (format!("{prefix}member"), format!("{prefix}endpoint"));
     let partition = equality(
         &reads(&z, &partition_names),

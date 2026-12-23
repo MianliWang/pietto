@@ -4,14 +4,16 @@ use super::*;
 
 /// py: `_project/project_sql_emission_verification.py:2537`
 /// Independent image of a MySQL guarded SUM's argument: a BIGINT or INT of a source field
-/// (MC G1), a count or a guarded SUM, never per binding; emission's blockers, which
-/// verification re-derives first, pin each cell's own.
+/// (MC G1), a count, a guarded SUM or an operation, whose range a binding may check;
+/// emission's blockers, which verification re-derives first, pin each cell's own.
 pub fn _mysql_guarded_argument(realization: &Realization) -> bool {
+    let kinds: &[&str] = if realization.binding {
+        &["my_signed_int"]
+    } else {
+        &["my_bigint", "my_int", "my_signed_int"]
+    };
     realization.tag == "Int"
-        && ["my_bigint", "my_int", "my_signed_int"]
-            .iter()
-            .any(|kind| dict_eq(&realization.storage, &dict(&[("kind", kind)])))
-        && !realization.binding
+        && (kinds.iter()).any(|kind| dict_eq(&realization.storage, &dict(&[("kind", kind)])))
 }
 
 /// py: `_project/project_sql_emission_verification.py:2550`
@@ -186,9 +188,12 @@ pub fn _aggregate_result_realization(
             || tag != "Int"
             || !nullable_true
             || family != "postgres"
-                // S02, S03: the guarded SUM of a BIGINT or INT (MC G1).
+                // S02, S03: the guarded SUM of a BIGINT or INT (MC G1); over a window also of
+                // a SMALLINT and of what a binding computes in a field's storage.
                 && !(family == "mysql" && argument.is_some_and(|a| _mysql_guarded_argument(a)
-                    || window && !a.binding && a.storage == dict(&[("kind", "my_smallint")])))
+                    || window && ["my_smallint", "my_int", "my_bigint"]
+                        .iter()
+                        .any(|kind| a.storage == dict(&[("kind", kind)]))))
         {
             return Err("sum result domain");
         }
@@ -684,6 +689,30 @@ pub fn _verify_aggregate_body(
             }
         } else if argument.is_some() || function != "count" {
             return Err("row count keeps no scalar argument");
+        }
+        let test = column.delimiter.as_ref();
+        if column.repeats.len() != grouping::operand_repeats(family, function, argument, test) {
+            return Err("aggregate operand repeat");
+        }
+        for (again, test_again) in &column.repeats {
+            if test_again.is_some() != test.is_some() {
+                return Err("aggregate operand repeat");
+            }
+            let written = std::iter::once(again).chain(test_again);
+            for (at, (operand, first)) in written.zip(argument.into_iter().chain(test)).enumerate()
+            {
+                _verify_repeat(
+                    ast,
+                    request,
+                    operand,
+                    argument_at(value, at)?,
+                    &readable,
+                    children,
+                    state,
+                    reference_type,
+                    &rows::realization_of(ast, first, family),
+                )?;
+            }
         }
         if column.order_by.len() != value.order_by.len() {
             return Err("internal order denominator");

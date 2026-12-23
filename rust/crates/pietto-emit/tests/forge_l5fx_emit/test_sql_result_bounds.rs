@@ -1,3 +1,4 @@
+use pietto_emit::_project::project_sql_emission_results::LimitValue;
 use std::sync::Arc;
 
 use pietto_emit::_project::project_sql_emission_ast::{RowColumn, Unit};
@@ -254,7 +255,10 @@ fn test_plan_ast_corruptions_are_rejected_independently() {
                 ])
             ),
             "limit_removed" => graft!(body, limit = None),
-            "limit_changed" => graft!(body, limit = Some(Arc::new(graft!(limit, value = 3)))),
+            "limit_changed" => graft!(
+                body,
+                limit = Some(Arc::new(graft!(limit, value = LimitValue::Static(3))))
+            ),
             "visible_field_omitted" => graft!(
                 body,
                 columns = body.columns[..1].to_vec(),

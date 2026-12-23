@@ -108,6 +108,7 @@ fn test_q1_scalar_ast_and_bytes_tampering_are_rejected() {
                 original: operation.original.clone(),
                 kind: operation.kind.clone(),
                 operands: Vec::new(),
+                repeats: Vec::new(),
                 realization: operation.realization.clone(),
             }),
             "callee" => {
@@ -128,6 +129,7 @@ fn test_q1_scalar_ast_and_bytes_tampering_are_rejected() {
                     ))),
                     kind: operation.kind.clone(),
                     operands: operation.operands.clone(),
+                    repeats: Vec::new(),
                     realization: operation.realization.clone(),
                 })
             }

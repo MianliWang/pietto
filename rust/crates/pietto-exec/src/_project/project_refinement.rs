@@ -293,7 +293,7 @@ pub fn refuse_block_reads(artifact: &Artifact) -> Result<(), ValueError> {
         .collect();
     let unrefined = (row_value_roots(units).into_iter())
         .flat_map(|root| match root {
-            ValueRoot::Value(value) => value_nodes(&value),
+            ValueRoot::Value(value) | ValueRoot::Again(value) => value_nodes(&value),
             ValueRoot::Window(_) => Vec::new(),
         })
         .any(|node| {

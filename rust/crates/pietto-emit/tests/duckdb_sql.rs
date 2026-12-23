@@ -201,7 +201,8 @@ fn select(v: &Value) -> d::DuckDBSelect {
                 })
             })
             .collect(),
-        limit: oi(get(v, "limit")),
+        limit: oi(get(v, "limit")).map(d::DuckDBLimit::Static),
+        parameters: Vec::new(),
         joins: arr(get(v, "joins"))
             .iter()
             .map(|j| {

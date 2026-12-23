@@ -17,14 +17,15 @@ use std::sync::Arc;
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 
+use crate::execution::_duckdb::counts_hold;
 use crate::execution::_errors::{Failure, RESULT_ERROR, Raised, failure, request_failure};
 use crate::execution::_query::Template;
 use crate::py::Value;
-use pietto_emit::_project::project_duckdb_emission::TemplateFacts;
+use pietto_emit::_project::project_duckdb_emission::{CountBounds, TemplateFacts};
 use pietto_emit::_project::project_sqlite_contract::FAMILY;
 use pietto_emit::_project::project_sqlite_contract::SQLiteSource;
 use pietto_emit::_project::project_sqlite_emission::{
-    SQLiteArtifact, sum_proof_keys, verify_artifact,
+    SQLiteArtifact, counts, sum_proof_keys, verify_artifact,
 };
 use pietto_emit::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome;
 use pietto_exec::_project::project_duckdb_result::{
@@ -235,6 +236,9 @@ pub struct SQLiteExecutionFacts {
     pub result: Vec<(String, String, bool)>,
     pub uses: Vec<i64>,
     pub parameters: Vec<(String, String, bool)>,
+    /// Each parameter that is a window count, a frame offset or a LIMIT, with the least value
+    /// that its place admits: SQLite reads a negative LIMIT as none.
+    pub counts: Vec<CountBounds>,
     pub joined: bool,
     pub aggregated: bool,
     pub sum_keys: BTreeSet<usize>,
@@ -431,6 +435,9 @@ pub fn execution_facts(template: &Template) -> Result<Arc<SQLiteExecutionFacts>,
             .map(|(_, parameter)| parameter)
             .collect(),
         parameters: template.facts()?.7,
+        counts: (counts(&artifact.ast).into_iter())
+            .map(|(node, least)| (node.parameter, (least, i64::MAX)))
+            .collect(),
         joined: !plan.joins.is_empty(),
         aggregated: !plan.aggregations.is_empty(),
         sum_keys: sum_proof_keys(artifact).ok_or_else(binding)?,
@@ -452,8 +459,9 @@ pub fn _bound(
             .parameters
             .iter()
             .map(|(name, tag, nullable)| (name.as_str(), tag.as_str(), *nullable)),
-        |_, tag, value| {
+        |ordinal, tag, value| {
             parameter_valid(tag, value, FAMILY, None)
+                && counts_hold(&facts.counts, ordinal, value)
                 && !(tag == "Text"
                     && matches!(value, PyValue::Str(text) if text.code_points().any(|c| c == 0)))
         },

@@ -20,8 +20,9 @@ use pietto_emit::_project::project_sql_emission_contract::{
 };
 use pietto_emit::_project::project_sql_emission_joins::{JoinBody, JoinOutput};
 use pietto_emit::_project::project_sql_emission_nested::CollectColumn;
+use pietto_emit::_project::project_sql_emission_results::LimitValue;
 use pietto_emit::_project::project_sql_emission_rows::{
-    PlanRef, RowOriginal, RowValue, SQLBlockRead, SQLBlockTarget, StageColumn,
+    PlanRef, RowOriginal, RowValue, SQLBlockRead, SQLBlockTarget, SQLParameterRead, StageColumn,
 };
 use pietto_emit::_project::project_sql_emission_sets::SetBody;
 use pietto_emit::_project::project_sql_emission_unnest::UnnestRows;
@@ -319,11 +320,12 @@ type ListScope = (Option<Arc<sql::SQLSymbol>>, Address, Vec<Address>);
 /// A JOIN's input contexts: `(id(symbol), producer, use)`.
 type JoinInputs = [(usize, Source, Address)];
 
-/// `id(read)` of a native use's original: its expression's ref, or the window argument.
-fn original_key(original: &Original) -> usize {
+/// `id(read)` of a native use's original: its expression's ref, the window argument or the count.
+pub(crate) fn original_key(original: &Original) -> usize {
     match original {
         Original::Expression(e) => key(e.r#ref()),
         Original::WindowArgument(a) => key(a),
+        Original::Count(c) => key(c),
         Original::Compiled(_) => usize::MAX,
     }
 }
@@ -965,14 +967,15 @@ impl<'a, E: ExecArtifactPort> _Export<'a, E> {
         for r#use in uses {
             let owner = match (&r#use.parameter, &r#use.slot) {
                 (Some(Parameter::Project(parameter)), _) => {
-                    // One read record per placeholder occurrence, in native order.
-                    let read = self.add(
-                        "parameter_read",
-                        vec![at(parameters[&parameter.ordinal].clone())],
-                    )?;
-                    self.reads
-                        .insert(original_key(&r#use.original), read.clone());
-                    read
+                    // One record per read, in native order; a call that writes an operand again
+                    // binds its reads again.
+                    let original = original_key(&r#use.original);
+                    if !self.reads.contains_key(&original) {
+                        let parameter = parameters[&parameter.ordinal].clone();
+                        let read = self.add("parameter_read", vec![at(parameter)])?;
+                        self.reads.insert(original, read);
+                    }
+                    self.reads[&original].clone()
                 }
                 (None, Some(Slot::Project(slot))) => self.slots[&key(slot)].clone(),
                 _ => return Err(key_error()),
@@ -1818,21 +1821,27 @@ impl<'a, E: ExecArtifactPort> _Export<'a, E> {
         }
         let frame = match &specification.frame {
             None => Value::None,
-            Some(_) => {
+            Some(actual) => {
                 use pietto_semantic::py::ValidatedFrameOrValidatedFrameNotApplicable as F;
                 let F::ValidatedFrame(frame) = &policy.specification.frame else {
                     return Err(SchemaError::Python("AttributeError"));
                 };
                 let resolved = frame.resolved.clone();
-                let bound = |this: &Self, kind: &str, offset: Option<usize>| -> R<Value> {
+                let [first, last] = &actual.parameters;
+                let bound = |this: &Self,
+                             kind: &str,
+                             parameter: &Option<Arc<SQLParameterRead>>,
+                             offset: Option<usize>|
+                 -> R<Value> {
+                    let offset = match (parameter, offset) {
+                        // The read record of this offset's own native use.
+                        (Some(read), _) => this.reads.get(&original_key(&read.original)),
+                        (None, None) => return Ok(tuple(vec![s(kind), Value::None])),
+                        (None, Some(node)) => this.literals.get(&node),
+                    };
                     Ok(tuple(vec![
                         s(kind),
-                        match offset {
-                            None => Value::None,
-                            Some(node) => {
-                                at(this.literals.get(&node).cloned().ok_or_else(key_error)?)
-                            }
-                        },
+                        at(offset.cloned().ok_or_else(key_error)?),
                     ]))
                 };
                 let attribute = || SchemaError::Python("AttributeError");
@@ -1843,9 +1852,15 @@ impl<'a, E: ExecArtifactPort> _Export<'a, E> {
                     bound(
                         self,
                         start.kind.value(),
+                        first,
                         start.offset.map(|o| o.raw().index()),
                     )?,
-                    bound(self, end.kind.value(), end.offset.map(|o| o.raw().index()))?,
+                    bound(
+                        self,
+                        end.kind.value(),
+                        last,
+                        end.offset.map(|o| o.raw().index()),
+                    )?,
                     opt(resolved.exclusion.as_ref(), |e| s(e.value())),
                 ])
             }
@@ -2552,9 +2567,17 @@ impl<'a, E: ExecArtifactPort> _Export<'a, E> {
                 let (limit, limit_literal) = match &u.limit {
                     None => (Value::None, Value::None),
                     Some(limit) => {
-                        let node = limit.limit.literal.raw().index();
-                        let literal = self.literals.get(&node).cloned().ok_or_else(key_error)?;
-                        (Value::Int(limit.value), at(literal))
+                        let (value, literal) = match &limit.value {
+                            LimitValue::Static(value) => {
+                                let literal = limit.limit.literal().ok_or_else(key_error)?;
+                                let literal = self.literals.get(&literal.raw().index());
+                                (Value::Int(*value), literal)
+                            }
+                            LimitValue::Parameter(read) => {
+                                (Value::None, self.reads.get(&original_key(&read.original)))
+                            }
+                        };
+                        (value, at(literal.cloned().ok_or_else(key_error)?))
                     }
                 };
                 self.finish(

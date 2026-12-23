@@ -13,7 +13,7 @@
     clippy::enum_variant_names
 )] // Python names kept (RS-6)
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
@@ -23,10 +23,11 @@ use pietto_ast::ast_nodes::{
     NameOrDotted, NamedWindowDeclaration, NodeId, NodeKind, Nullability, OrderByClause,
     ParameterRefExpr, QualifyClause, QueryDef, QueryLetDeclaration, QueryParameter, RelationBody,
     SatisfyingClause, Script, SelectFrom, SelectItem, SetRelationDef, Span, TableDef, TypeExpr,
-    WhereClause, WindowExpr,
+    WhereClause, WindowExpr, WindowFrameBound,
 };
 use pietto_ast::syntax_admission::admitted_header;
 use pietto_diag::errors::{Diagnostic, Severity, SourceLocation};
+use pietto_semantic::semantic::aggregates::{SEMANTIC_AGGREGATE_NAMES, list_generator_of};
 
 use crate::_project::module_catalog::{
     ProjectDeclarationOccurrence, ProjectModuleCatalog, ProjectModuleCatalogSet,
@@ -51,6 +52,12 @@ pub const INPUT_CODE: &str = "PIE-S2356";
 pub const COUNT_CODE: &str = "PIE-S2358";
 /// py: `_project/query_parameters.py:78`
 pub const COUNT_MESSAGE: &str = "A window count parameter must be declared Int, not Int | None.";
+/// The same rule for the counts that are no window argument.
+pub const INDEX_MESSAGE: &str =
+    "A limit, frame offset or substr index parameter must be declared Int, not Int | None.";
+/// py: `_project/query_parameters.py:121`
+const _WINDOW_COUNT_POSITIONS: &[(&str, usize)] =
+    &[("lag", 1), ("lead", 1), ("ntile", 0), ("nth_value", 1)];
 /// py: `_project/query_parameters.py:79`
 pub const COLLISION_MESSAGE: &str =
     "Query parameter name is also a field, let, relation, output or window name.";
@@ -58,69 +65,6 @@ pub const COLLISION_MESSAGE: &str =
 pub const INPUT_MESSAGE: &str = "A query with parameters cannot be the input of another relation.";
 /// py: `_project/query_parameters.py:83`
 pub const _POSITION_MESSAGE: &str = "Query parameters are not available in this position.";
-/// py: `_project/query_parameters.py:86`
-pub const _LET_AGGREGATES: &[&str] = &["count", "avg", "min", "max"];
-/// py: `_project/query_parameters.py:90`: scalar builtins and the argument
-/// positions that carry a value (`None`: all).
-pub const _VALUE_ARGUMENTS: &[(&str, Option<&[usize]>)] = &[
-    ("lower", Some(&[0])),
-    ("upper", Some(&[0])),
-    ("trim", Some(&[0])),
-    ("contains", Some(&[0, 1])),
-    ("matches", Some(&[0, 1])),
-    ("starts_with", Some(&[0])),
-    ("ends_with", Some(&[0])),
-    ("nullif", Some(&[0, 1])),
-    ("coalesce", None),
-    ("sign", Some(&[0])),
-];
-/// py: `_project/query_parameters.py:102`: operators a parameter value may
-/// pass through on its way to a row result.
-pub const _SCALAR_OPERATORS: &[NodeKind] = &[
-    NodeKind::UnaryExpr,
-    NodeKind::BinaryExpr,
-    NodeKind::ComparisonExpr,
-    NodeKind::IsNullExpr,
-    NodeKind::BetweenExpr,
-    NodeKind::ConditionalExpr,
-    NodeKind::MembershipExpr,
-    NodeKind::CastExpr,
-];
-/// py: `_project/query_parameters.py:114`
-pub const _WINDOW_VALUE_POSITIONS: &[(&str, &[usize])] = &[
-    ("lag", &[0, 2]),
-    ("lead", &[0, 2]),
-    ("first_value", &[0]),
-    ("last_value", &[0]),
-    ("nth_value", &[0]),
-];
-/// py: `_project/query_parameters.py:121`
-pub const _WINDOW_COUNT_POSITIONS: &[(&str, usize)] =
-    &[("lag", 1), ("lead", 1), ("ntile", 0), ("nth_value", 1)];
-
-/// `name in SEMANTIC_AGGREGATE_NAMES` (`semantic/aggregates.py:97`).
-// shortcut: the 191f0eed value, copied while sem1's SEMANTIC_AGGREGATE_NAMES is a placeholder; call it once it lands.
-fn semantic_aggregate_name(name: &str) -> bool {
-    matches!(
-        name,
-        "avg"
-            | "count"
-            | "count_distinct"
-            | "first"
-            | "last"
-            | "max"
-            | "median"
-            | "min"
-            | "pstdev"
-            | "pvariance"
-            | "quantile"
-            | "stddev"
-            | "string_agg"
-            | "sum"
-            | "variance"
-    )
-}
-
 /// The fields of a `QueryDef` that `_header_bodies` builds for the entry
 /// query and each FROM-based relation let of it. Python builds a fresh
 /// `QueryDef` from the body's fields; no reader keys by that node's identity,
@@ -165,35 +109,6 @@ impl HeaderBody {
             naming_declarations: q.naming_declarations.clone(),
         }
     }
-}
-
-/// py: `_project/query_parameters.py:124`: the admitted bare reads of one
-/// window call: (value or default, counts).
-pub fn _window_parameter_arguments(
-    ast: &Ast,
-    window: Id<WindowExpr>,
-) -> (Vec<Id<ParameterRefExpr>>, Vec<Id<ParameterRefExpr>>) {
-    let window = ast.get(window);
-    let name = window.identity.name.as_str();
-    let arguments = &ast.get(window.call).arguments;
-    let reads = |positions: &[usize]| -> Vec<Id<ParameterRefExpr>> {
-        positions
-            .iter()
-            .filter_map(|&position| match arguments.get(position) {
-                Some(Expr::ParameterRefExpr(read)) => Some(*read),
-                _ => None,
-            })
-            .collect()
-    };
-    let values = _WINDOW_VALUE_POSITIONS
-        .iter()
-        .find(|(key, _)| *key == name)
-        .map_or(&[][..], |(_, positions)| positions);
-    let count = _WINDOW_COUNT_POSITIONS
-        .iter()
-        .find(|(key, _)| *key == name)
-        .map(|(_, position)| *position);
-    (reads(values), reads(count.as_slice()))
 }
 
 /// py: `_project/query_parameters.py:147`
@@ -497,41 +412,6 @@ pub fn _declaration_diagnostics(ast: &Ast, definition: &HeaderBody) -> Vec<Arc<D
     found
 }
 
-/// py: `_project/query_parameters.py:374`: let and output names whose value
-/// reads a parameter, directly or not.
-///
-/// A row expression sees input fields and lets, never a SELECT output, so
-/// an output only taints the clauses that resolve output names.
-pub fn _dependent_names(
-    ast: &Ast,
-    definition: &HeaderBody,
-) -> (BTreeSet<String>, BTreeSet<String>) {
-    let mut lets: BTreeSet<String> = BTreeSet::new();
-    if let Some(clause) = definition.let_clause {
-        for binding in &ast.get(clause).bindings {
-            let binding = ast.get(*binding);
-            if _reads(ast, binding.expression.raw(), &lets) {
-                lets.insert(binding.name.clone());
-            }
-        }
-    }
-    let mut outputs: BTreeSet<String> = BTreeSet::new();
-    for item in &definition.select_items {
-        let item = ast.get(*item);
-        let name = match (&item.alias, item.expression) {
-            (Some(alias), _) => Some(alias.clone()),
-            (None, Expr::NameExpr(name)) => Some(ast.get(name).name.clone()),
-            (None, _) => None,
-        };
-        if let Some(name) = name
-            && _reads(ast, item.expression.raw(), &lets)
-        {
-            outputs.insert(name);
-        }
-    }
-    (lets, outputs)
-}
-
 /// py: `_project/query_parameters.py:398`: ordinals of the parameters
 /// `root` reads, directly or through lets.
 pub fn parameter_ordinals(ast: &Ast, definition: Id<QueryDef>, root: NodeId) -> BTreeSet<i64> {
@@ -564,225 +444,52 @@ pub fn parameter_ordinals(ast: &Ast, definition: Id<QueryDef>, root: NodeId) -> 
     found
 }
 
-/// py: `_project/query_parameters.py:416`
-pub fn _reads(ast: &Ast, root: NodeId, dependent: &BTreeSet<String>) -> bool {
-    _value_nodes(ast, root).into_iter().any(|node| {
-        ast.kind(node) == NodeKind::ParameterRefExpr
-            || ast
-                .cast::<NameExpr>(node)
-                .is_some_and(|name| dependent.contains(&ast.get(name).name))
-    })
-}
-
-/// Whether some aggregate call outside a list generator appears in `root`.
-fn reads_aggregate(ast: &Ast, root: NodeId) -> bool {
-    _value_nodes(ast, root).into_iter().any(|node| {
-        let Some(call) = ast.cast::<CallExpr>(node) else {
-            return false;
-        };
-        let NameOrDotted::NameExpr(callee) = ast.get(call).callee else {
-            return false;
-        };
-        semantic_aggregate_name(&ast.get(callee).name)
-            && pietto_semantic::semantic::aggregates::list_generator_of(ast, Expr::CallExpr(call))
-                .is_none()
-    })
-}
-
-/// py: `_project/query_parameters.py:424`
+/// The reads that no value can replace: a GROUP BY key that names a parameter and an ORDER BY key
+/// that reads no field, binding or output; and each count position whose parameter is not `Int`.
+/// Every other position takes a parameter where it takes a literal of the parameter's type.
 pub fn _position_diagnostics(
     ast: &Ast,
     definition: &HeaderBody,
     position_diagnostics_out: Option<&mut Vec<Arc<Diagnostic>>>,
 ) -> Vec<Arc<Diagnostic>> {
-    let (lets, outputs) = _dependent_names(ast, definition);
-    let grouped = definition.group_by_clause.is_some()
-        || definition.satisfying_clause.is_some()
-        || definition.select_items.iter().any(|item| {
-            let expression = ast.get(*item).expression;
-            !matches!(expression, Expr::WindowExpr(_)) && reads_aggregate(ast, expression.raw())
-        });
-    let bindings: &[Id<LetBinding>] = match definition.let_clause {
-        None => &[],
-        Some(clause) => &ast.get(clause).bindings,
+    let mut positions: Vec<Arc<Diagnostic>> = Vec::new();
+    let mut refuse = |node| {
+        positions.push(_diagnostic(
+            POSITION_CODE,
+            _POSITION_MESSAGE,
+            node_span(ast, node),
+        ))
     };
-    let mut binding_by_name: BTreeMap<&str, Expr> = BTreeMap::new();
-    for binding in bindings {
-        let binding = ast.get(*binding);
-        binding_by_name
-            .entry(binding.name.as_str())
-            .or_insert(binding.expression);
-    }
-    let mut admitted: Vec<NodeId> = bindings
-        .iter()
-        .map(|binding| ast.get(*binding).expression.raw())
-        .collect();
-    let mut refused: Vec<NodeId> = Vec::new();
-    // A computed LET group key reads only its LET port (JOIN keys: later).
-    let mut keys: BTreeSet<&str> = BTreeSet::new();
     if let Some(clause) = definition.group_by_clause {
         for item in &ast.get(clause).items {
-            let computed_let = match ast.get(*item).key {
-                NameOrDotted::NameExpr(name) if definition.join_clauses.is_empty() => {
-                    let name = ast.get(name).name.as_str();
-                    binding_by_name
-                        .get(name)
-                        .is_some_and(|bound| {
-                            !matches!(bound, Expr::NameExpr(_) | Expr::DottedNameExpr(_))
-                        })
-                        .then_some(name)
-                }
-                _ => None,
-            };
-            match computed_let {
-                Some(name) => {
-                    keys.insert(name);
-                }
-                None => refused.push(item.raw()),
+            // A GROUP BY key is a bare name, never rewritten to a read.
+            if let NameOrDotted::NameExpr(key) = ast.get(*item).key
+                && definition
+                    .parameters
+                    .iter()
+                    .any(|parameter| ast.get(*parameter).name == ast.get(key).name)
+            {
+                refuse(key.raw());
             }
         }
-    }
-    if let Some(clause) = definition.where_clause {
-        admitted.push(ast.get(clause).expression.raw());
-    }
-    admitted.extend(definition.join_clauses.iter().filter_map(|clause| {
-        ast.get(*clause)
-            .on_clause
-            .map(|on| ast.get(on).expression.raw())
-    }));
-    let mut found: Vec<Arc<Diagnostic>> = Vec::new();
-    let mut windowed: BTreeSet<NodeId> = BTreeSet::new();
-    for item in &definition.select_items {
-        let expression = ast.get(*item).expression;
-        if let Expr::WindowExpr(window) = expression {
-            if !grouped {
-                let (values, counts) = _window_parameter_arguments(ast, window);
-                windowed.extend(values.iter().chain(&counts).map(|read| read.raw()));
-                for read in &counts {
-                    let read = ast.get(*read);
-                    if read.type_name != "Int" || read.nullability != Nullability::NotNull {
-                        found.push(_diagnostic(COUNT_CODE, COUNT_MESSAGE, &read.span));
-                    }
-                }
-            }
-            refused.push(expression.raw());
-        } else if !grouped {
-            admitted.push(expression.raw());
-        } else {
-            let key = matches!(
-                expression,
-                Expr::NameExpr(name) if keys.contains(ast.get(name).name.as_str())
-            );
-            if !(key || _let_aggregate(ast, expression.raw())) {
-                refused.push(expression.raw());
-            }
-        }
-    }
-    refused.extend(definition.named_windows.iter().map(|window| window.raw()));
-    // SATISFYING, QUALIFY, ORDER BY and LIMIT also resolve SELECT output
-    // names, so what they admit or refuse is checked against dependent
-    // outputs too.
-    let mut admitted_late: Vec<NodeId> = Vec::new();
-    let mut late: Vec<NodeId> = Vec::new();
-    if let Some(clause) = definition.satisfying_clause {
-        admitted_late.push(ast.get(clause).expression.raw());
-    }
-    if let Some(clause) = definition.qualify_clause {
-        admitted_late.push(ast.get(clause).expression.raw());
     }
     if let Some(clause) = definition.order_by_clause {
         for order in &ast.get(clause).items {
-            let expression = ast.get(*order).expression;
-            // A grouped ORDER key is a bare output name; an ungrouped one
-            // must read a field, let or output (a constant key orders nothing).
-            let refuse = if grouped {
-                !matches!(expression, Expr::NameExpr(_))
-            } else {
-                !_value_nodes(ast, expression.raw()).into_iter().any(|node| {
-                    matches!(
-                        ast.kind(node),
-                        NodeKind::NameExpr | NodeKind::DottedNameExpr
-                    )
-                })
-            };
-            if refuse {
-                late.push(expression.raw());
-            } else {
-                admitted_late.push(expression.raw());
+            let nodes = _value_nodes(ast, ast.get(*order).expression.raw());
+            if !nodes.iter().any(|node| {
+                matches!(
+                    ast.kind(*node),
+                    NodeKind::NameExpr | NodeKind::DottedNameExpr
+                )
+            }) {
+                nodes
+                    .into_iter()
+                    .filter(|node| ast.kind(*node) == NodeKind::ParameterRefExpr)
+                    .for_each(&mut refuse);
             }
         }
     }
-    if let Some(clause) = definition.limit_clause {
-        late.push(clause.raw());
-    }
-
-    // Beneath scalar operators and builtin value arguments a read stays
-    // admitted; below any other expression (a window, a structural argument
-    // or a relation read) it is refused.
-    for (roots, out) in [(&admitted, &mut refused), (&admitted_late, &mut late)] {
-        for root in roots {
-            let mut pending: Vec<NodeId> = vec![*root];
-            while let Some(node) = pending.pop() {
-                let kind = ast.kind(node);
-                if _SCALAR_OPERATORS.contains(&kind) {
-                    pending.extend(_children(ast, node));
-                } else if let Some(call) = ast.cast::<CallExpr>(node) {
-                    if _let_aggregate(ast, node) {
-                        continue;
-                    }
-                    let call = ast.get(call);
-                    let values: Option<&[usize]> = match call.callee {
-                        NameOrDotted::NameExpr(callee) => {
-                            let callee = ast.get(callee).name.as_str();
-                            _VALUE_ARGUMENTS
-                                .iter()
-                                .find(|(name, _)| *name == callee)
-                                .map_or(Some(&[][..]), |(_, positions)| *positions)
-                        }
-                        NameOrDotted::DottedNameExpr(_) => Some(&[]),
-                    };
-                    for (index, argument) in call.arguments.iter().enumerate() {
-                        if values.is_none_or(|values| values.contains(&index)) {
-                            pending.push(argument.raw());
-                        } else {
-                            out.push(argument.raw());
-                        }
-                    }
-                } else if !matches!(kind, NodeKind::ParameterRefExpr | NodeKind::NameExpr) {
-                    out.extend(_children(ast, node));
-                }
-            }
-        }
-    }
-    // A GROUP BY key is a bare name, never rewritten to a read.
-    let mut names: BTreeSet<String> = lets;
-    names.extend(
-        definition
-            .parameters
-            .iter()
-            .map(|parameter| ast.get(*parameter).name.clone()),
-    );
-    let names_and_outputs: BTreeSet<String> = names.union(&outputs).cloned().collect();
-    let mut positions: Vec<Arc<Diagnostic>> = Vec::new();
-    for (roots, visible) in [(&refused, &names), (&late, &names_and_outputs)] {
-        for root in roots {
-            for node in _value_nodes(ast, *root) {
-                let hit = if ast.kind(node) == NodeKind::ParameterRefExpr {
-                    !windowed.contains(&node)
-                } else {
-                    ast.cast::<NameExpr>(node)
-                        .is_some_and(|name| visible.contains(&ast.get(name).name))
-                };
-                if hit {
-                    positions.push(_diagnostic(
-                        POSITION_CODE,
-                        _POSITION_MESSAGE,
-                        node_span(ast, node),
-                    ));
-                }
-            }
-        }
-    }
+    let mut found = _count_diagnostics(ast, definition);
     if let Some(out) = position_diagnostics_out {
         out.extend(positions.iter().cloned());
     }
@@ -790,24 +497,254 @@ pub fn _position_diagnostics(
     found
 }
 
-/// py: `_project/query_parameters.py:560`: count/avg/min/max over one bare
-/// name (the LET it reads is checked).
-pub fn _let_aggregate(ast: &Ast, node: NodeId) -> bool {
-    let Some(call) = ast.cast::<CallExpr>(node) else {
-        return false;
+/// PIE-S2358 at each count that a parameter not declared `Int` gives: LIMIT, a frame offset, a
+/// `substr` index and a window's structural count.
+fn _count_diagnostics(ast: &Ast, definition: &HeaderBody) -> Vec<Arc<Diagnostic>> {
+    let mut roots: Vec<NodeId> = Vec::new();
+    let clauses = [
+        definition.let_clause.map(Id::raw),
+        definition.where_clause.map(Id::raw),
+        definition.satisfying_clause.map(Id::raw),
+        definition.qualify_clause.map(Id::raw),
+        definition.order_by_clause.map(Id::raw),
+        definition.limit_clause.map(Id::raw),
+    ];
+    roots.extend(clauses.into_iter().flatten());
+    roots.extend(definition.join_clauses.iter().map(|clause| clause.raw()));
+    roots.extend(definition.select_items.iter().map(|item| item.raw()));
+    roots.extend(definition.named_windows.iter().map(|window| window.raw()));
+    let mut found = Vec::new();
+    let mut check = |count: Option<&Expr>, message: &str| {
+        if let Some(Expr::ParameterRefExpr(read)) = count {
+            let read = ast.get(*read);
+            if read.type_name != "Int" || read.nullability != Nullability::NotNull {
+                found.push(_diagnostic(COUNT_CODE, message, &read.span));
+            }
+        }
     };
-    let call = ast.get(call);
-    let NameOrDotted::NameExpr(callee) = call.callee else {
-        return false;
+    for root in roots {
+        let mut pending = vec![root];
+        while let Some(node) = pending.pop() {
+            if let Some(clause) = ast.cast::<LimitClause>(node) {
+                check(Some(&ast.get(clause).expression), INDEX_MESSAGE);
+            } else if let Some(bound) = ast.cast::<WindowFrameBound>(node) {
+                check(ast.get(bound).offset.as_ref(), INDEX_MESSAGE);
+            } else if let Some(window) = ast.cast::<WindowExpr>(node) {
+                let window = ast.get(window);
+                if let Some((_, position)) = _WINDOW_COUNT_POSITIONS
+                    .iter()
+                    .find(|(name, _)| *name == window.identity.name)
+                {
+                    check(ast.get(window.call).arguments.get(*position), COUNT_MESSAGE);
+                }
+            } else if let Some(call) = ast.cast::<CallExpr>(node)
+                && let NameOrDotted::NameExpr(callee) = ast.get(call).callee
+                && ast.get(callee).name == "substr"
+            {
+                for argument in ast.get(call).arguments.iter().skip(1) {
+                    check(Some(argument), INDEX_MESSAGE);
+                }
+            }
+            pending.extend(_direct_children(ast, node));
+        }
+    }
+    found
+}
+
+/// Whether each parameter read stands where `0.1.11` admitted one: a row value beneath scalar
+/// operators and value arguments, a window function's own argument, or a LET that only such
+/// places read. R2 on MySQL recovers no other read (D77.67).
+pub fn recovery_reads(ast: &Ast, definition: Definition) -> bool {
+    let bodies = _header_bodies(ast, definition);
+    !bodies.is_empty() && bodies.iter().all(|body| body_recovery_reads(ast, body))
+}
+
+fn reads_parameter(ast: &Ast, root: NodeId, dependent: &BTreeSet<&str>) -> bool {
+    _value_nodes(ast, root).into_iter().any(|node| {
+        ast.kind(node) == NodeKind::ParameterRefExpr
+            || ast
+                .cast::<NameExpr>(node)
+                .is_some_and(|name| dependent.contains(ast.get(name).name.as_str()))
+    })
+}
+
+fn callee_name(ast: &Ast, node: NodeId) -> Option<&str> {
+    match ast.get(ast.cast::<CallExpr>(node)?).callee {
+        NameOrDotted::NameExpr(callee) => Some(ast.get(callee).name.as_str()),
+        NameOrDotted::DottedNameExpr(_) => None,
+    }
+}
+
+/// Whether `node` is one of the aggregates `0.1.11` let read a parameter's LET, over a bare name.
+fn let_aggregate(ast: &Ast, node: NodeId) -> bool {
+    matches!(
+        callee_name(ast, node),
+        Some("count" | "avg" | "min" | "max")
+    ) && matches!(_children(ast, node)[..], [argument] if ast.kind(argument) == NodeKind::NameExpr)
+}
+
+fn row_recovery_reads(ast: &Ast, root: NodeId, dependent: &BTreeSet<&str>) -> bool {
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        if let_aggregate(ast, node) {
+            continue;
+        }
+        let operator = matches!(
+            ast.kind(node),
+            NodeKind::UnaryExpr
+                | NodeKind::BinaryExpr
+                | NodeKind::ComparisonExpr
+                | NodeKind::IsNullExpr
+                | NodeKind::BetweenExpr
+                | NodeKind::ConditionalExpr
+                | NodeKind::MembershipExpr
+                | NodeKind::CastExpr
+        );
+        let callee = callee_name(ast, node);
+        for (index, child) in _children(ast, node).into_iter().enumerate() {
+            let value = match callee {
+                None => operator,
+                Some("coalesce" | "contains" | "matches" | "nullif") => true,
+                Some("lower" | "upper" | "trim" | "starts_with" | "ends_with" | "sign") => {
+                    index == 0
+                }
+                Some(_) => false,
+            };
+            if value {
+                pending.push(child);
+            } else if reads_parameter(ast, child, dependent) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn window_recovery_reads(ast: &Ast, window: Id<WindowExpr>, dependent: &BTreeSet<&str>) -> bool {
+    let arguments = matches!(
+        ast.get(window).identity.name.as_str(),
+        "lag" | "lead" | "first_value" | "last_value" | "nth_value" | "ntile"
+    );
+    _children(ast, window.raw()).into_iter().all(|child| {
+        if arguments && ast.kind(child) == NodeKind::CallExpr {
+            _children(ast, child).into_iter().all(|argument| {
+                ast.kind(argument) == NodeKind::ParameterRefExpr
+                    || !reads_parameter(ast, argument, dependent)
+            })
+        } else {
+            !reads_parameter(ast, child, dependent)
+        }
+    })
+}
+
+fn body_recovery_reads(ast: &Ast, body: &HeaderBody) -> bool {
+    let bindings: &[Id<LetBinding>] = match body.let_clause {
+        None => &[],
+        Some(clause) => &ast.get(clause).bindings,
     };
-    _LET_AGGREGATES.contains(&ast.get(callee).name.as_str())
-        && call.arguments.len() == 1
-        && matches!(call.arguments[0], Expr::NameExpr(_))
+    let mut lets = BTreeSet::new();
+    for binding in bindings {
+        let binding = ast.get(*binding);
+        if reads_parameter(ast, binding.expression.raw(), &lets) {
+            lets.insert(binding.name.as_str());
+        }
+    }
+    // SATISFYING, QUALIFY, ORDER BY and LIMIT also read SELECT output names.
+    let mut late = lets.clone();
+    for item in &body.select_items {
+        let item = ast.get(*item);
+        let name = match (&item.alias, item.expression) {
+            (Some(alias), _) => alias.as_str(),
+            (None, Expr::NameExpr(name)) => ast.get(name).name.as_str(),
+            (None, _) => continue,
+        };
+        if reads_parameter(ast, item.expression.raw(), &lets) {
+            late.insert(name);
+        }
+    }
+    let keys: Vec<NameOrDotted> = (body.group_by_clause.iter())
+        .flat_map(|clause| &ast.get(*clause).items)
+        .map(|item| ast.get(*item).key)
+        .collect();
+    let grouped = !keys.is_empty()
+        || body.satisfying_clause.is_some()
+        || body.select_items.iter().any(|item| {
+            let expression = ast.get(*item).expression;
+            !matches!(expression, Expr::WindowExpr(_))
+                && (_value_nodes(ast, expression.raw()).into_iter()).any(|node| {
+                    callee_name(ast, node).is_some_and(|name| {
+                        SEMANTIC_AGGREGATE_NAMES.contains(&name)
+                            && (ast.cast::<CallExpr>(node))
+                                .is_some_and(|call| list_generator_of(ast, call.into()).is_none())
+                    })
+                })
+        });
+    let is_key = |name: &str| {
+        (keys.iter())
+            .any(|key| matches!(*key, NameOrDotted::NameExpr(key) if ast.get(key).name == name))
+    };
+    let row = |root: NodeId| row_recovery_reads(ast, root, &lets);
+    let late_row = |root: NodeId| row_recovery_reads(ast, root, &late);
+    bindings
+        .iter()
+        .all(|binding| row(ast.get(*binding).expression.raw()))
+        && body
+            .where_clause
+            .is_none_or(|clause| row(ast.get(clause).expression.raw()))
+        && body.join_clauses.iter().all(|clause| {
+            (ast.get(*clause).on_clause).is_none_or(|on| row(ast.get(on).expression.raw()))
+        })
+        // A LET key reads its LET's port only in a query without a JOIN.
+        && (body.join_clauses.is_empty() || !lets.iter().any(|name| is_key(name)))
+        && body.select_items.iter().all(|item| {
+            let expression = ast.get(*item).expression;
+            match expression {
+                Expr::WindowExpr(window) if !grouped => window_recovery_reads(ast, window, &lets),
+                Expr::NameExpr(name) if is_key(&ast.get(name).name) => true,
+                _ if !grouped || let_aggregate(ast, expression.raw()) => row(expression.raw()),
+                _ => !reads_parameter(ast, expression.raw(), &lets),
+            }
+        })
+        && (body.named_windows.iter())
+            .all(|window| !reads_parameter(ast, window.raw(), &lets))
+        && body
+            .satisfying_clause
+            .is_none_or(|clause| late_row(ast.get(clause).expression.raw()))
+        && body
+            .qualify_clause
+            .is_none_or(|clause| late_row(ast.get(clause).expression.raw()))
+        && (body.order_by_clause.iter())
+            .flat_map(|clause| &ast.get(*clause).items)
+            .all(|order| {
+                let expression = ast.get(*order).expression;
+                if grouped && !matches!(expression, Expr::NameExpr(_)) {
+                    !reads_parameter(ast, expression.raw(), &late)
+                } else {
+                    late_row(expression.raw())
+                }
+            })
+        && body
+            .limit_clause
+            .is_none_or(|clause| !reads_parameter(ast, clause.raw(), &late))
 }
 
 /// py: `_project/query_parameters.py:574`: direct AST children, never a
 /// call's callee name; a window frame's offsets are children of its window.
 pub fn _children(ast: &Ast, node: NodeId) -> Vec<NodeId> {
+    let mut result: Vec<NodeId> = Vec::new();
+    for child in _direct_children(ast, node) {
+        match ast.kind(child) {
+            NodeKind::AuthoredWindowFrame | NodeKind::WindowFrameBound => {
+                result.extend(_children(ast, child));
+            }
+            _ => result.push(child),
+        }
+    }
+    result
+}
+
+/// `_children` with the frame and its bounds as nodes of their own.
+fn _direct_children(ast: &Ast, node: NodeId) -> Vec<NodeId> {
     if let Some(call) = ast.cast::<CallExpr>(node) {
         return ast
             .get(call)
@@ -824,12 +761,7 @@ pub fn _children(ast: &Ast, node: NodeId) -> Vec<NodeId> {
         };
         for child in items {
             if let FieldValue::Node(child) = child {
-                match ast.kind(child) {
-                    NodeKind::AuthoredWindowFrame | NodeKind::WindowFrameBound => {
-                        result.extend(_children(ast, child));
-                    }
-                    _ => result.push(child),
-                }
+                result.push(child);
             }
         }
     }

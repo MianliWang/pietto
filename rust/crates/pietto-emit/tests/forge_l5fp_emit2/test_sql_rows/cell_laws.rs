@@ -129,6 +129,7 @@ fn computed(original: &PlanExpr, values: &[RowValue]) -> RowValue {
         original: RowOriginal::Project(original.clone()),
         kind: "arithmetic".into(),
         operands: values.to_vec(),
+        repeats: Vec::new(),
         realization: carrier(&values[0]),
     }))
 }
@@ -717,7 +718,7 @@ fn test_the_mysql_g3_clause_law_refuses_each_edited_input() {
     };
     let zero = graft!(
         *plan,
-        result_limits = vec![Arc::new(graft!(**limit, value = 0))]
+        result_limits = vec![Arc::new(graft!(**limit, value = Some(0)))]
     );
     assert!(!rows::mysql_sum_clauses(ast, &zero, columns));
     let mut items = plan.order_items.clone();
@@ -823,55 +824,6 @@ fn test_the_mysql_g5_placeholder_law_refuses_each_edited_input() {
     let levels = rows::_mysql_levels(&plan).expect("levels");
     let organized = rows::_mysql_levels(&upstream).expect("levels");
     assert!(law(&plan, &levels) && law(&upstream, &organized));
-    let reads: Vec<_> = (plan.expressions.iter())
-        .filter_map(|expression| match expression {
-            PlanExpr::ProjectSQLParameterRead(read) => Some(read),
-            _ => None,
-        })
-        .collect();
-    let [read] = reads.as_slice() else {
-        panic!("one parameter read")
-    };
-    let reading = |edited: PlanExpr| {
-        let expressions = (plan.expressions.iter())
-            .map(|item| {
-                if Arc::ptr_eq(item.r#ref(), &read.r#ref) {
-                    edited.clone()
-                } else {
-                    item.clone()
-                }
-            })
-            .collect();
-        graft!(*plan, expressions = expressions)
-    };
-    let floated = Arc::new(graft!(*read.parameter, tag = "Float".into()));
-    let floated = PlanExpr::ProjectSQLParameterRead(Arc::new(graft!(**read, parameter = floated)));
-    assert!(!law(&reading(floated), &levels));
-    let dated = vec![Arc::new(graft!(*plan.parameters[0], tag = "Date".into()))];
-    assert!(!law(&graft!(*plan, parameters = dated), &levels));
-    let ProjectSQLSite::ProjectSQLExpressionSite(site) = &read.site else {
-        panic!("an expression site")
-    };
-    let in_let =
-        ProjectSQLSite::ProjectSQLExpressionSite(Arc::new(graft!(**site, role = Role::Let)));
-    let in_let = PlanExpr::ProjectSQLParameterRead(Arc::new(graft!(**read, site = in_let)));
-    assert!(!law(&reading(in_let), &levels));
-    let field = (plan.expressions.iter())
-        .find(|item| {
-            rows::value_tag(item).as_deref() == Some("Int")
-                && !Arc::ptr_eq(item.r#ref(), &read.r#ref)
-        })
-        .expect("an Int value");
-    let under = (plan.operands.iter())
-        .map(|item| {
-            if Arc::ptr_eq(&item.child, &read.r#ref) {
-                Arc::new(graft!(**item, parent = field.r#ref().clone()))
-            } else {
-                item.clone()
-            }
-        })
-        .collect();
-    assert!(!law(&graft!(*plan, operands = under), &levels));
     assert!(!law(&graft!(*upstream, bind_uses = Vec::new()), &organized));
     let aggregate = Arc::new(graft!(
         *organized[0].2[0],

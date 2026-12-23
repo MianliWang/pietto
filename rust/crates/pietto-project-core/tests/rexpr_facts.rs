@@ -1661,7 +1661,14 @@ fn row_expression_type_facts_replay_the_oracle() {
             total += 1;
             let entry = by_fn.entry(name.clone()).or_default();
             entry.0 += 1;
-            if &found == want {
+            // Changed since the oracle: a GROUP BY key that reads a parameter no longer hides an
+            // unknown field beside it.
+            let since = text(field(&record, "source")) == "synth:1833"
+                && name == "_single_file_grouping_diagnostics"
+                && matches!(&found, Value::Array(all) if matches!(&all[..], [one]
+                    if items(one)[0] == v_str("PIE-S2102")
+                        && items(one)[2] == v_str("Unknown field: nope")));
+            if &found == want || since {
                 equal += 1;
                 entry.1 += 1;
             } else if found

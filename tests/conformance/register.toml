@@ -6506,6 +6506,138 @@ authority = "Owner approval of 2026-12-21T00:36Z, all as recommended: Q19 of DEC
 reason = "Every MySQL statement that Pietto generates pins the two optimizer switches that its correctness needs, SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */, right after its own SELECT (lane engines, EN-6, 90-p95): on a server or session with either switch off, MySQL 8.4.12 returned wrong rows for some of them. Both are the server's defaults. Each cell was run with the base build and with this one: its new outcome is the base outcome with that hint, its token (role statement_hint) and the positions after it, nothing else, but for a bundle cell's build identity (b-en6/scripts/conf_pairs.py). Since Q17 (slice B2) the four bundle.* frames of a bundle cell are those of a pietto.compiled-execution.v3 bundle, as in RG-0001. A cell that another row holds too differs from its anchor by that row's difference and by the hint. The cell of harvest-file/046c9704265ed595 also holds a Float `x * y` of two values: single-file MySQL SQL writes it as CASE WHEN (x * y) = 0 AND x <> 0 AND y <> 0 THEN CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED) ELSE x * y END, so a product that rounds to zero raises error 1690 where it gave 0.0 (sheet v4 Q27; tests/test_sql_mysql_expressions.py). With that guard taken off too, the comparison holds as before. In the 133 cells of RG-P49-1 whose statement holds an INTERSECT or EXCEPT the hint has a third switch, hash_set_operations=off, for the reason given there (EN-22, 90-q83)."
 
 [[row]]
+id = "RG-PARAMS-1"
+category = "R-OPEN"
+between = "anchor~current"
+cells = [
+    "project.check.check::json-h-499c9e20d927::harvest/e6831e825558c18e::E0",
+    "project.check.check::json-h-d82b77837c35::harvest/b280600a5f32603f::E0",
+    "project.check.check::json-h-e6fe9b4da972::harvest/e783f5e36cfe6e5e::E0",
+    "project.check.check::json-tree::harvest-project/0299e14667a7a0ba::E0",
+    "project.check.check::json-tree::harvest-project/0317cc45e4b97e5e::E0",
+    "project.check.check::json-tree::harvest-project/0c5c075128b0286d::E0",
+    "project.check.check::json-tree::harvest-project/134e652885af6b8a::E0",
+    "project.check.check::json-tree::harvest-project/3e14d4f2b4e40582::E0",
+    "project.check.check::json-tree::harvest-project/44865eeb8787c371::E0",
+    "project.check.check::json-tree::harvest-project/745910cb0dc81144::E0",
+    "project.check.check::json-tree::harvest-project/88861a12a7198d4e::E0",
+    "project.check.check::json-tree::harvest-project/8a271856bc7ba692::E0",
+    "project.check.check::json-tree::harvest-project/9b9931aa641ac518::E0",
+    "project.check.check::json-tree::harvest-project/9bcebd5b98e326e4::E0",
+    "project.check.check::json-tree::harvest-project/ea1273cb938b3a24::E0",
+    "project.check.check::json-tree::harvest-project/ef121412695c2a40::E0",
+    "project.check.check::json-tree::harvest-project/fc6623764156d00c::E0",
+    "project.check.check::text-tree::harvest-project/0299e14667a7a0ba::E0",
+    "project.check.check::text-tree::harvest-project/0317cc45e4b97e5e::E0",
+    "project.check.check::text-tree::harvest-project/0c5c075128b0286d::E0",
+    "project.check.check::text-tree::harvest-project/134e652885af6b8a::E0",
+    "project.check.check::text-tree::harvest-project/3e14d4f2b4e40582::E0",
+    "project.check.check::text-tree::harvest-project/44865eeb8787c371::E0",
+    "project.check.check::text-tree::harvest-project/745910cb0dc81144::E0",
+    "project.check.check::text-tree::harvest-project/88861a12a7198d4e::E0",
+    "project.check.check::text-tree::harvest-project/8a271856bc7ba692::E0",
+    "project.check.check::text-tree::harvest-project/9b9931aa641ac518::E0",
+    "project.check.check::text-tree::harvest-project/9bcebd5b98e326e4::E0",
+    "project.check.check::text-tree::harvest-project/ea1273cb938b3a24::E0",
+    "project.check.check::text-tree::harvest-project/ef121412695c2a40::E0",
+    "project.check.check::text-tree::harvest-project/fc6623764156d00c::E0",
+    "project.explain::json-tree::harvest-project/0299e14667a7a0ba::E0",
+    "project.explain::json-tree::harvest-project/0317cc45e4b97e5e::E0",
+    "project.explain::json-tree::harvest-project/0c5c075128b0286d::E0",
+    "project.explain::json-tree::harvest-project/134e652885af6b8a::E0",
+    "project.explain::json-tree::harvest-project/3e14d4f2b4e40582::E0",
+    "project.explain::json-tree::harvest-project/44865eeb8787c371::E0",
+    "project.explain::json-tree::harvest-project/745910cb0dc81144::E0",
+    "project.explain::json-tree::harvest-project/88861a12a7198d4e::E0",
+    "project.explain::json-tree::harvest-project/8a271856bc7ba692::E0",
+    "project.explain::json-tree::harvest-project/9b9931aa641ac518::E0",
+    "project.explain::json-tree::harvest-project/9bcebd5b98e326e4::E0",
+    "project.explain::json-tree::harvest-project/ea1273cb938b3a24::E0",
+    "project.explain::json-tree::harvest-project/ef121412695c2a40::E0",
+    "project.explain::json-tree::harvest-project/fc6623764156d00c::E0",
+    "project.explain::text-tree::harvest-project/0299e14667a7a0ba::E0",
+    "project.explain::text-tree::harvest-project/0317cc45e4b97e5e::E0",
+    "project.explain::text-tree::harvest-project/0c5c075128b0286d::E0",
+    "project.explain::text-tree::harvest-project/134e652885af6b8a::E0",
+    "project.explain::text-tree::harvest-project/3e14d4f2b4e40582::E0",
+    "project.explain::text-tree::harvest-project/44865eeb8787c371::E0",
+    "project.explain::text-tree::harvest-project/745910cb0dc81144::E0",
+    "project.explain::text-tree::harvest-project/88861a12a7198d4e::E0",
+    "project.explain::text-tree::harvest-project/8a271856bc7ba692::E0",
+    "project.explain::text-tree::harvest-project/9b9931aa641ac518::E0",
+    "project.explain::text-tree::harvest-project/9bcebd5b98e326e4::E0",
+    "project.explain::text-tree::harvest-project/ea1273cb938b3a24::E0",
+    "project.explain::text-tree::harvest-project/ef121412695c2a40::E0",
+    "project.explain::text-tree::harvest-project/fc6623764156d00c::E0",
+]
+match = { count = 59, ids_sha256 = "b3ca9a9e9c955bdcc2548ab219414ba29f93fa62bd81187ac815c142aa821471" }
+approved = { by = "lead", record = "c1 landing dispatch params 2026-12-23: approved for the landed tree (lane params rounds 1-3, b-params draft register-rows.toml and REPORT-r3; the corpus on the landed tree, c1/land-params)" }
+authority = "Owner decision in docs/decisions.md#header-parameters-where-a-literal-stands-2026-12-21 (sheet v4 Q37, option A)"
+reproducer = "tests/test_project_query_parameters.py::test_a_parameter_gets_what_a_literal_gets_in_its_place"
+reason = "Q37: `check` and `explain` of a project whose query reads a header parameter in a position that 0.2.3 refused with PIE-S2355. The position is admitted, so PIE-S2355 is gone: the project checks (exit 1 to 0) or reports only the diagnostic that a literal gets in that place (exit 1), such as PIE-S2103 for a window key that is no field or PIE-S2315 for an aggregate of an expression. No other diagnostic changes."
+
+[[row]]
+id = "RG-PARAMS-2"
+category = "R-OPEN"
+between = "anchor~current"
+cells = [
+    "api.compiler::compile-all-sql::project/Q_query_parameters/typed_timestamp/mysql::E0",
+    "api.compiler::compile-all-sql::project/Q_query_parameters/typed_uuid/mysql::E0",
+    "api.compiler::compile-sql::project/Q_query_parameters/typed_timestamp/mysql::E0",
+    "api.compiler::compile-sql::project/Q_query_parameters/typed_uuid/mysql::E0",
+    "project.emit.bundle::compile-query-export::project/Q_query_parameters/typed_timestamp/mysql::E0",
+    "project.emit.bundle::compile-query-export::project/Q_query_parameters/typed_uuid/mysql::E0",
+    "project.emit.mysql::all-json::project/Q_query_parameters/typed_timestamp/mysql::E0",
+    "project.emit.mysql::all-json::project/Q_query_parameters/typed_uuid/mysql::E0",
+    "project.emit.mysql::all-output::project/Q_query_parameters/typed_timestamp/mysql::E0",
+    "project.emit.mysql::all-output::project/Q_query_parameters/typed_uuid/mysql::E0",
+    "project.emit.mysql::h-36b3bdd63262::harvest/40f2f831b1274015::E0",
+    "project.emit.mysql::h-682028cfc5e6::harvest/05e59afeae0e9017::E0",
+    "project.emit.mysql::h-858517aa6c42::harvest/07b022f36d88b430::E0",
+    "project.emit.mysql::h-858517aa6c42::harvest/2be29981384f97e9::E0",
+    "project.emit.mysql::h-91cfa990efc5::harvest/40f2f831b1274015::E0",
+    "project.emit.mysql::h-c702be24c148::harvest/07b022f36d88b430::E0",
+    "project.emit.mysql::h-c702be24c148::harvest/2be29981384f97e9::E0",
+    "project.emit.mysql::h-d3f5879deb12::harvest/40f2f831b1274015::E0",
+    "project.emit.mysql::h-e44682817885::harvest/18787203eee137be::E0",
+    "project.emit.mysql::h-f51e6e6ddd75::harvest/07b022f36d88b430::E0",
+    "project.emit.mysql::h-f51e6e6ddd75::harvest/2be29981384f97e9::E0",
+    "project.emit.mysql::json-h-04a8530e7252::harvest/40f2f831b1274015::E0",
+    "project.emit.mysql::json-h-4dbcb2314ddb::harvest/18787203eee137be::E0",
+    "project.emit.mysql::json-h-5282273606b4::harvest/05e59afeae0e9017::E0",
+    "project.emit.mysql::json-h-58627b650335::harvest/07b022f36d88b430::E0",
+    "project.emit.mysql::json-h-58627b650335::harvest/2be29981384f97e9::E0",
+    "project.emit.mysql::json-h-784a15cc1bf9::harvest/07b022f36d88b430::E0",
+    "project.emit.mysql::json-h-784a15cc1bf9::harvest/2be29981384f97e9::E0",
+    "project.emit.mysql::json-h-aee0c8f8a46f::harvest/07b022f36d88b430::E0",
+    "project.emit.mysql::json-h-aee0c8f8a46f::harvest/2be29981384f97e9::E0",
+    "project.emit.mysql::json-h-d17e3153d3a8::harvest/40f2f831b1274015::E0",
+    "project.emit.mysql::json-h-fe7b9bac754a::harvest/40f2f831b1274015::E0",
+    "project.emit.mysql::json::project/Q_query_parameters/typed_timestamp/mysql::E0",
+    "project.emit.mysql::json::project/Q_query_parameters/typed_uuid/mysql::E0",
+    "project.emit.mysql::text::project/Q_query_parameters/typed_timestamp/mysql::E0",
+    "project.emit.mysql::text::project/Q_query_parameters/typed_uuid/mysql::E0",
+]
+match = { count = 36, ids_sha256 = "8c1f322075d83a5b1b092b75eeff5709273d12ec28fd2f53424cb4ee9c8bcaae" }
+approved = { by = "lead", record = "c1 landing dispatch params 2026-12-23: approved for the landed tree (lane params rounds 1-3, b-params draft register-rows.toml and REPORT-r3; the corpus on the landed tree, c1/land-params)" }
+authority = "Owner decision in docs/decisions.md#header-parameters-where-a-literal-stands-2026-12-21 (sheet v4 Q38, option A)"
+reproducer = "tests/test_sql_query_parameters.py::test_a_parameter_is_bound_where_a_literal_stands"
+reason = "Q38: MySQL project emission, its bundle and the Python compile API of a query with a Decimal, Date, Timestamp or UUID parameter. 0.2.3 blocked it with PIE-B1003 query_parameter_type_not_admitted_on_target (exit 1); it is now VERIFIED with one prepared `?` per occurrence, such as CAST(? AS DATETIME(6)), and with the statement hint of RG-P95-1 (exit 0). A harvested project whose second query has a label that MySQL cannot hold stays blocked for it alone (exit 1, two cells, which RG-Q12-1 holds too for the word of that label). No SQL that 0.2.3 emitted changes but by that hint."
+
+[[row]]
+id = "RG-PARAMS-3"
+category = "R-OPEN"
+between = "anchor~current"
+cells = [
+    "exec.session::qualification::qualification/C23/parameter-unread-forward::E0",
+]
+match = { count = 1, ids_sha256 = "eb3d041d24bc9f08b28587bdaba82dfaf4667969ff34a74aa979e23a690b40ad" }
+approved = { by = "lead", record = "c1 landing dispatch params 2026-12-23: approved for the landed tree (lane params rounds 1-3, b-params draft register-rows.toml and REPORT-r3; the corpus on the landed tree, c1/land-params)" }
+authority = "Owner decision in docs/decisions.md#header-parameters-where-a-literal-stands-2026-12-21 (sheet v4 Q37, option A)"
+reproducer = "tests/test_sql_duckdb_emission.py::test_filter_and_parameter_refusals_report_their_sites"
+reason = "Q37: the suggestion of DuckDB's PIE-B1003 parameter_not_admitted, the duckdb_parameter_not_admitted of 0.2.3 (RG-Q12-1), named the few positions and types that 0.2.3 took. It now says that a parameter stands where DuckDB takes a literal of its type. Code, place and exit do not change."
+
+[[row]]
 id = "RG-PC-1"
 category = "R-OPEN"
 between = "anchor~current"
@@ -8052,8 +8184,6 @@ cells = [
     "api.compiler::compile-all-sql::project/L_retained_collection/unnest/mysql::E0",
     "api.compiler::compile-all-sql::project/O_named_later/union_dag/mysql::E0",
     "api.compiler::compile-all-sql::project/O_result_sharing/order_limit_self_join/mysql::E0",
-    "api.compiler::compile-all-sql::project/Q_query_parameters/typed_timestamp/mysql::E0",
-    "api.compiler::compile-all-sql::project/Q_query_parameters/typed_uuid/mysql::E0",
     "api.compiler::compile-all-sql::project/Q_table_function_series/ascending/mysql::E0",
     "api.compiler::compile-all-sql::project/Q_table_function_series/joined/mysql::E0",
     "api.compiler::compile-all-sql::project/S_set_boundaries/ordered_operands/mysql::E0",
@@ -8112,8 +8242,6 @@ cells = [
     "api.compiler::compile-sql::project/L_retained_collection/unnest/mysql::E0",
     "api.compiler::compile-sql::project/O_named_later/union_dag/mysql::E0",
     "api.compiler::compile-sql::project/O_result_sharing/order_limit_self_join/mysql::E0",
-    "api.compiler::compile-sql::project/Q_query_parameters/typed_timestamp/mysql::E0",
-    "api.compiler::compile-sql::project/Q_query_parameters/typed_uuid/mysql::E0",
     "api.compiler::compile-sql::project/Q_table_function_series/ascending/mysql::E0",
     "api.compiler::compile-sql::project/Q_table_function_series/joined/mysql::E0",
     "api.compiler::compile-sql::project/S_set_boundaries/ordered_operands/mysql::E0",
@@ -8191,8 +8319,6 @@ cells = [
     "project.emit.bundle::compile-query-export::project/L_retained_collection/unnest/mysql::E0",
     "project.emit.bundle::compile-query-export::project/O_named_later/union_dag/mysql::E0",
     "project.emit.bundle::compile-query-export::project/O_result_sharing/order_limit_self_join/mysql::E0",
-    "project.emit.bundle::compile-query-export::project/Q_query_parameters/typed_timestamp/mysql::E0",
-    "project.emit.bundle::compile-query-export::project/Q_query_parameters/typed_uuid/mysql::E0",
     "project.emit.bundle::compile-query-export::project/Q_table_function_series/ascending/mysql::E0",
     "project.emit.bundle::compile-query-export::project/Q_table_function_series/joined/mysql::E0",
     "project.emit.bundle::compile-query-export::project/S_set_boundaries/ordered_operands/mysql::E0",
@@ -8251,8 +8377,6 @@ cells = [
     "project.emit.mysql::all-json::project/L_retained_collection/unnest/mysql::E0",
     "project.emit.mysql::all-json::project/O_named_later/union_dag/mysql::E0",
     "project.emit.mysql::all-json::project/O_result_sharing/order_limit_self_join/mysql::E0",
-    "project.emit.mysql::all-json::project/Q_query_parameters/typed_timestamp/mysql::E0",
-    "project.emit.mysql::all-json::project/Q_query_parameters/typed_uuid/mysql::E0",
     "project.emit.mysql::all-json::project/Q_table_function_series/ascending/mysql::E0",
     "project.emit.mysql::all-json::project/Q_table_function_series/joined/mysql::E0",
     "project.emit.mysql::all-json::project/S_set_boundaries/ordered_operands/mysql::E0",
@@ -8302,8 +8426,6 @@ cells = [
     "project.emit.mysql::all-output::project/L_retained_collection/unnest/mysql::E0",
     "project.emit.mysql::all-output::project/O_named_later/union_dag/mysql::E0",
     "project.emit.mysql::all-output::project/O_result_sharing/order_limit_self_join/mysql::E0",
-    "project.emit.mysql::all-output::project/Q_query_parameters/typed_timestamp/mysql::E0",
-    "project.emit.mysql::all-output::project/Q_query_parameters/typed_uuid/mysql::E0",
     "project.emit.mysql::all-output::project/Q_table_function_series/ascending/mysql::E0",
     "project.emit.mysql::all-output::project/Q_table_function_series/joined/mysql::E0",
     "project.emit.mysql::all-output::project/S_set_boundaries/ordered_operands/mysql::E0",
@@ -8332,7 +8454,6 @@ cells = [
     "project.emit.mysql::h-24e271b51017::harvest/ec519864ac4c8df6::E0",
     "project.emit.mysql::h-25c2f778807e::harvest/30fdc1d1918420f2::E0",
     "project.emit.mysql::h-2c8b0a1a22e7::harvest/597b134f9a87ef39::E0",
-    "project.emit.mysql::h-36b3bdd63262::harvest/40f2f831b1274015::E0",
     "project.emit.mysql::h-39bd5f856ec5::harvest/532c3c49e116ca50::E0",
     "project.emit.mysql::h-3b885cbaad86::harvest/a5105a3952e50c7b::E0",
     "project.emit.mysql::h-48a0f2100a2f::harvest/be4243e86d8ae20b::E0",
@@ -8340,7 +8461,6 @@ cells = [
     "project.emit.mysql::h-50ab4c4be7b8::harvest/4c3c47bfe4c17409::E0",
     "project.emit.mysql::h-524bb6a4eb13::harvest/359c4c4eb503dd6d::E0",
     "project.emit.mysql::h-625ec6824436::harvest/5857a9a208644eeb::E0",
-    "project.emit.mysql::h-682028cfc5e6::harvest/05e59afeae0e9017::E0",
     "project.emit.mysql::h-687727ece52a::harvest/b92c44b1295f6021::E0",
     "project.emit.mysql::h-715e2d920d9b::harvest/290bafe27bfb9057::E0",
     "project.emit.mysql::h-727f247132ff::harvest/47f67db72966c56a::E0",
@@ -8351,10 +8471,7 @@ cells = [
     "project.emit.mysql::h-7b355e9f8b2b::harvest/8e91f13dd1ce9028::E0",
     "project.emit.mysql::h-7ca99db2a2ec::harvest/f06ed4cf81c7fc8f::E0",
     "project.emit.mysql::h-827ce33dad79::harvest/959278e108847e27::E0",
-    "project.emit.mysql::h-858517aa6c42::harvest/07b022f36d88b430::E0",
-    "project.emit.mysql::h-858517aa6c42::harvest/2be29981384f97e9::E0",
     "project.emit.mysql::h-888ba6f851ed::harvest/c51f418a4ec61f1b::E0",
-    "project.emit.mysql::h-91cfa990efc5::harvest/40f2f831b1274015::E0",
     "project.emit.mysql::h-9200e9af1ee0::harvest/2963149e1ccc7435::E0",
     "project.emit.mysql::h-950b04500dfe::harvest/1768b315771724c3::E0",
     "project.emit.mysql::h-950b04500dfe::harvest/67d7a71b386e7601::E0",
@@ -8366,16 +8483,10 @@ cells = [
     "project.emit.mysql::h-b61a3f4e798a::harvest/1ed6c89e4d1622e6::E0",
     "project.emit.mysql::h-b8ddaf576754::harvest/44bb13d686c67a0a::E0",
     "project.emit.mysql::h-b9bf075e575c::harvest/e8e20d48bc3f7bbf::E0",
-    "project.emit.mysql::h-c702be24c148::harvest/07b022f36d88b430::E0",
-    "project.emit.mysql::h-c702be24c148::harvest/2be29981384f97e9::E0",
     "project.emit.mysql::h-cb708ced5b28::harvest/4c3c47bfe4c17409::E0",
     "project.emit.mysql::h-d1a65aaf9a7e::harvest/8c204836ae37a033::E0",
-    "project.emit.mysql::h-d3f5879deb12::harvest/40f2f831b1274015::E0",
-    "project.emit.mysql::h-e44682817885::harvest/18787203eee137be::E0",
     "project.emit.mysql::h-f51e6e6ddd75::harvest/07b022f36d88b430::E0",
-    "project.emit.mysql::h-f51e6e6ddd75::harvest/2be29981384f97e9::E0",
     "project.emit.mysql::json-h-04a393ea30a0::harvest/290bafe27bfb9057::E0",
-    "project.emit.mysql::json-h-04a8530e7252::harvest/40f2f831b1274015::E0",
     "project.emit.mysql::json-h-0bd5c352c3d2::harvest/959278e108847e27::E0",
     "project.emit.mysql::json-h-2284d694db35::harvest/cdcbbcbfefd0bd50::E0",
     "project.emit.mysql::json-h-2d264ffaf027::harvest/8c204836ae37a033::E0",
@@ -8384,13 +8495,9 @@ cells = [
     "project.emit.mysql::json-h-4d6dc68923cf::harvest/1768b315771724c3::E0",
     "project.emit.mysql::json-h-4d6dc68923cf::harvest/67d7a71b386e7601::E0",
     "project.emit.mysql::json-h-4d6dc68923cf::harvest/ec519864ac4c8df6::E0",
-    "project.emit.mysql::json-h-4dbcb2314ddb::harvest/18787203eee137be::E0",
-    "project.emit.mysql::json-h-5282273606b4::harvest/05e59afeae0e9017::E0",
     "project.emit.mysql::json-h-52d922126107::harvest/d44adb0147127049::E0",
     "project.emit.mysql::json-h-55b043c2103e::harvest/47f67db72966c56a::E0",
     "project.emit.mysql::json-h-55cb79103657::harvest/787c6bf60a3b09bd::E0",
-    "project.emit.mysql::json-h-58627b650335::harvest/07b022f36d88b430::E0",
-    "project.emit.mysql::json-h-58627b650335::harvest/2be29981384f97e9::E0",
     "project.emit.mysql::json-h-5db496dd7eb9::harvest/1768b315771724c3::E0",
     "project.emit.mysql::json-h-5db496dd7eb9::harvest/67d7a71b386e7601::E0",
     "project.emit.mysql::json-h-5db496dd7eb9::harvest/ec519864ac4c8df6::E0",
@@ -8402,7 +8509,6 @@ cells = [
     "project.emit.mysql::json-h-75cf6e488fe8::harvest/44bb13d686c67a0a::E0",
     "project.emit.mysql::json-h-76a6676a97f2::harvest/99a8e33213fc3085::E0",
     "project.emit.mysql::json-h-784a15cc1bf9::harvest/07b022f36d88b430::E0",
-    "project.emit.mysql::json-h-784a15cc1bf9::harvest/2be29981384f97e9::E0",
     "project.emit.mysql::json-h-8fa984c63fd8::harvest/be4243e86d8ae20b::E0",
     "project.emit.mysql::json-h-9306eba5e91c::harvest/532c3c49e116ca50::E0",
     "project.emit.mysql::json-h-93bd65a580a1::harvest/3b8a0087f552a35a::E0",
@@ -8411,14 +8517,11 @@ cells = [
     "project.emit.mysql::json-h-99983c7c2861::harvest/b92c44b1295f6021::E0",
     "project.emit.mysql::json-h-a980ba682ac5::harvest/67d7a71b386e7601::E0",
     "project.emit.mysql::json-h-a980ba682ac5::harvest/ec519864ac4c8df6::E0",
-    "project.emit.mysql::json-h-aee0c8f8a46f::harvest/07b022f36d88b430::E0",
-    "project.emit.mysql::json-h-aee0c8f8a46f::harvest/2be29981384f97e9::E0",
     "project.emit.mysql::json-h-b5f01c242eaf::harvest/f06ed4cf81c7fc8f::E0",
     "project.emit.mysql::json-h-c18532cb91c7::harvest/2cff3f3557a491d9::E0",
     "project.emit.mysql::json-h-c18532cb91c7::harvest/333c93a1df8a5c5a::E0",
     "project.emit.mysql::json-h-c333531ca3f2::harvest/c51f418a4ec61f1b::E0",
     "project.emit.mysql::json-h-c639e1c9b0e8::harvest/da35da12531a10f8::E0",
-    "project.emit.mysql::json-h-d17e3153d3a8::harvest/40f2f831b1274015::E0",
     "project.emit.mysql::json-h-d385ce27796a::harvest/999ab2e8796fcaa4::E0",
     "project.emit.mysql::json-h-d3d4c00c4131::harvest/597b134f9a87ef39::E0",
     "project.emit.mysql::json-h-dad558ec071a::harvest/872576e7de4e3b5c::E0",
@@ -8428,7 +8531,6 @@ cells = [
     "project.emit.mysql::json-h-f16cfd53e66b::harvest/af45ac3cd91b93ce::E0",
     "project.emit.mysql::json-h-f5c63312ce2e::harvest/2963149e1ccc7435::E0",
     "project.emit.mysql::json-h-f8d5cab53127::harvest/e8e20d48bc3f7bbf::E0",
-    "project.emit.mysql::json-h-fe7b9bac754a::harvest/40f2f831b1274015::E0",
     "project.emit.mysql::json-h-fe979c190ba0::harvest/30fdc1d1918420f2::E0",
     "project.emit.mysql::json::project/A_window_groups/exclude/mysql::E0",
     "project.emit.mysql::json::project/F_float_values/fe_all/mysql::E0",
@@ -8462,8 +8564,6 @@ cells = [
     "project.emit.mysql::json::project/L_retained_collection/unnest/mysql::E0",
     "project.emit.mysql::json::project/O_named_later/union_dag/mysql::E0",
     "project.emit.mysql::json::project/O_result_sharing/order_limit_self_join/mysql::E0",
-    "project.emit.mysql::json::project/Q_query_parameters/typed_timestamp/mysql::E0",
-    "project.emit.mysql::json::project/Q_query_parameters/typed_uuid/mysql::E0",
     "project.emit.mysql::json::project/Q_table_function_series/ascending/mysql::E0",
     "project.emit.mysql::json::project/Q_table_function_series/joined/mysql::E0",
     "project.emit.mysql::json::project/S_set_boundaries/ordered_operands/mysql::E0",
@@ -8513,8 +8613,6 @@ cells = [
     "project.emit.mysql::text::project/L_retained_collection/unnest/mysql::E0",
     "project.emit.mysql::text::project/O_named_later/union_dag/mysql::E0",
     "project.emit.mysql::text::project/O_result_sharing/order_limit_self_join/mysql::E0",
-    "project.emit.mysql::text::project/Q_query_parameters/typed_timestamp/mysql::E0",
-    "project.emit.mysql::text::project/Q_query_parameters/typed_uuid/mysql::E0",
     "project.emit.mysql::text::project/Q_table_function_series/ascending/mysql::E0",
     "project.emit.mysql::text::project/Q_table_function_series/joined/mysql::E0",
     "project.emit.mysql::text::project/S_set_boundaries/ordered_operands/mysql::E0",
@@ -8605,7 +8703,7 @@ cells = [
     "project.emit.postgres::text::project/V_window_blocked/offset_range_keys/postgres::E0",
     "project.emit.sqlite::json-h-b0d84114d36b::harvest/c8f717a5393b6ad7::E0",
 ]
-match = { count = 586, ids_sha256 = "57f8a04df1402db464db3bfdc246aa06660ce350dcc89dd1abd3b983dd9b6b4d" }
+match = { count = 552, ids_sha256 = "637a7e7b573c6744fff8c2cf8c6e7788d142e57297bcb50fc47fe0bbd2ce2fd2" }
 approved = { by = "lead", record = "c1 landing dispatch N1 2026-12-22: approved for the landed tree (lane N1 rounds 1-2, b-n1 draft RG-Q12-1.toml and b-n1-check2; the same 621 cells on the landed tree, c1/land-n1)" }
 authority = "DECISIONS-v2 Q12 = C; owner 2026-12-21T00:36Z"
 reason = "Q12 names every public detail word by one scheme, <subject>_<problem> or internal_<label>. In these cells the only difference from the previous build is that word: subject.detail in the JSON of a BLOCKED project emission, the word after the reason in the text output, and the same word in the text and the emission of a compile error (compile_sql, compile_all_sql, compile_query and their bundles). Codes, reasons, order, locations, suggestions, exits and every emitted SQL statement are unchanged. docs/spec/diagnostics.md#detail-words lists the words, and the release note One scheme for the detail words of project SQL emission maps each old one."

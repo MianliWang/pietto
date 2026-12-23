@@ -1331,6 +1331,55 @@ fn test_window_parameters_compile_and_bind_their_count_interval() {
     }
 }
 
+const COUNTED: &str = "
+query counted(start: Int, length: Int, before: Int, most: Int):
+    from items
+    select:
+        id
+        part = substr(label, start, length)
+        low = min(id) window(order by id rows before preceding)
+    order by id
+    limit most
+";
+
+/// Each count that a parameter gives outside a window argument is checked before a connection.
+#[test]
+fn a_substr_index_a_frame_offset_and_a_limit_are_checked_when_they_are_bound() {
+    use super::{int, s};
+    use pietto_execution::py::Value;
+
+    let query = compiled_named(&example_with(COUNTED), "counted", "preserve");
+    let (top, max4) = (i64::MAX, i64::from(i32::MAX));
+    let run = |values: [i64; 4]| {
+        let names = ["start", "length", "before", "most"];
+        let named = names.into_iter().zip(values);
+        execute_query(
+            &query,
+            Value::Dict(named.map(|(name, value)| (s(name), int(value))).collect()),
+        )
+    };
+    for held in [[1, 0, 0, 0], [max4, max4, top, top]] {
+        let handle = run(held).unwrap_or_else(|e| panic!("{held:?}: {e:?}"));
+        assert_eq!(handle.outcome().end, "NOT_STARTED");
+        handle.close();
+    }
+    for refused in [
+        [0, 0, 0, 0],
+        [max4 + 1, 0, 0, 0],
+        [1, -1, 0, 0],
+        [1, max4 + 1, 0, 0],
+        [1, 0, -1, 0],
+        [1, 0, 0, -1],
+    ] {
+        let (code, detail, _) = super::refusal(run(refused));
+        assert_eq!(
+            (code.as_str(), detail.as_deref()),
+            ("PIE-R1004", Some("slot_value_out_of_range")),
+            "{refused:?}"
+        );
+    }
+}
+
 /// A real PostgreSQL rows owner the handle's `_outcome` reads (`_private_outcome(owner)`):
 /// `composition.attempt_facts(owner)` of the owner `prepare_attempt` builds for the documented
 /// example (unopened: no connection exists).

@@ -395,10 +395,13 @@ pub struct ProjectSQLResultLimit {
     pub boundary: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
     pub source: crate::py::ProjectRelationLimitOrProjectIRProvidedCardinalityUpperBound,
     pub clause: pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::LimitClause>,
-    pub literal: pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::LiteralExpr>,
-    pub value: i64,
+    pub operand: pietto_semantic::py::LiteralExprOrParameterRefExpr,
+    /// None for a header parameter (`parameter`).
+    pub value: Option<i64>,
     pub row_count_upper_bound: i64,
     pub maximum: i64,
+    pub parameter:
+        Option<std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLCountRead>>,
 }
 impl PartialEq for ProjectSQLResultLimit {
     /// Python identity (`eq=False` or a plain class).
@@ -407,6 +410,16 @@ impl PartialEq for ProjectSQLResultLimit {
     }
 }
 impl Eq for ProjectSQLResultLimit {}
+impl ProjectSQLResultLimit {
+    /// The LIMIT's literal, None for a header parameter.
+    pub fn literal(&self) -> Option<pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::LiteralExpr>> {
+        use pietto_semantic::py::LiteralExprOrParameterRefExpr as Operand;
+        match self.operand {
+            Operand::LiteralExpr(literal) => Some(literal),
+            Operand::ParameterRefExpr(_) => None,
+        }
+    }
+}
 impl std::hash::Hash for ProjectSQLResultLimit {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         std::ptr::hash(self, state)
@@ -1482,14 +1495,14 @@ pub fn build(
     };
     use crate::_project::project_sql_plan_aggregation as aggregation;
     use crate::_project::project_sql_plan_expressions::{
-        ProjectSQLStageKind, scalar_children, scalar_nodes,
+        ProjectSQLCountRead, ProjectSQLStageKind, scalar_children, scalar_nodes,
     };
     use crate::_project::project_sql_plan_windows::StageKey;
     use crate::py::{
         ProjectRelationLimitOrProjectIRProvidedCardinalityUpperBound as LimitSource,
         ProjectRowFieldOrValueType as Evidence, ProjectSQLPortOrProjectSQLResultPort as Terminal,
     };
-    use pietto_ast::ast_nodes::{Definition as D, Expr, LiteralValue};
+    use pietto_ast::ast_nodes::{Definition as D, Expr};
     use pietto_project_core::_project::project_final_outputs::{
         ProjectDistinctOrderProof as Proof, ProjectRelationOrderingResult as Ordering,
         ProjectRetainedTarget,
@@ -1499,6 +1512,7 @@ pub fn build(
         ProjectIRConcreteQueryBlockEntry as E, ProjectIRQueryBlockCardinality as Cardinality,
         ProjectIRQueryBlockOperatorEvidence as OperatorEvidence, ProjectIRSetOperandInput,
     };
+    use pietto_semantic::semantic::relation_limits::{MAX_RELATION_LIMIT, resolved_limit};
     use std::collections::HashMap;
     use std::sync::Arc;
     type Ref = Arc<ProjectSQLPlanRef>;
@@ -2010,23 +2024,24 @@ pub fn build(
                         ),
                         None => return Err(assertion()),
                     };
-                    let Expr::LiteralExpr(literal) = expression else {
-                        return Err(assertion());
-                    };
-                    let LiteralValue::Int(value) = &ast.get(literal).value else {
-                        return Err(assertion());
-                    };
-                    // shortcut: a LIMIT past i64 asserts here; the checker caps it at MAX_RELATION_LIMIT first.
-                    let value = value.decimal_unlimited().parse().map_err(|_| assertion())?;
+                    let (operand, value) = resolved_limit(ast, expression).ok_or_else(assertion)?;
+                    let limit_ref = alloc.r#ref(K::ResultLimit);
                     out.result_limits.push(Arc::new(ProjectSQLResultLimit {
-                        r#ref: alloc.r#ref(K::ResultLimit),
+                        parameter: ProjectSQLCountRead::of(
+                            ast,
+                            &plan.parameters,
+                            &limit_ref,
+                            &entry_owner(entry),
+                            expression,
+                        )?,
+                        r#ref: limit_ref,
                         boundary: boundary_ref.clone(),
                         source,
                         clause,
-                        literal,
+                        operand,
                         value,
                         row_count_upper_bound,
-                        maximum: pietto_semantic::semantic::relation_limits::MAX_RELATION_LIMIT,
+                        maximum: MAX_RELATION_LIMIT,
                     }));
                 }
             }

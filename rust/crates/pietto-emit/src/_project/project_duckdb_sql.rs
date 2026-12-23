@@ -163,6 +163,27 @@ pub struct DuckDBParameter {
     pub decimal: Option<(i64, i64)>,
     pub nullable: bool,
 }
+impl DuckDBParameter {
+    /// The placeholder in the cast to its type, as (text, token kind, token role).
+    pub(super) fn fragments(&self) -> [(String, &'static str, &'static str); 3] {
+        let cast = lookup(CASTS, self.tag.as_str())
+            .unwrap_or_else(|| panic!("KeyError: {:?}", self.tag))
+            .to_owned()
+            + &self.decimal.as_ref().map(_pair).unwrap_or_default();
+        [
+            ("CAST(".to_owned(), "syntax", "anchor_open"),
+            (format!("${}", self.placeholder), "parameter", "parameter"),
+            (format!(" AS {cast})"), "syntax", "anchor_close"),
+        ]
+    }
+}
+
+/// A LIMIT: a literal, or a header parameter that every binding checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DuckDBLimit {
+    Static(i64),
+    Parameter(Arc<DuckDBParameter>),
+}
 
 /// py: `_project/project_duckdb_sql.py:109`
 #[derive(Debug, Clone)]
@@ -457,7 +478,9 @@ pub struct DuckDBSelect {
     pub group_by: Vec<i64>,
     pub having: Option<crate::_project::project_duckdb_sql::Predicate>,
     pub order_by: Vec<std::sync::Arc<crate::_project::project_duckdb_sql::DuckDBOrderKey>>,
-    pub limit: Option<i64>,
+    pub limit: Option<DuckDBLimit>,
+    /// The ordinal of the header parameter that each placeholder reads, `$1`'s first.
+    pub parameters: Vec<i64>,
     pub joins: Vec<std::sync::Arc<crate::_project::project_duckdb_sql::DuckDBJoin>>,
 }
 impl DuckDBSelect {
@@ -884,14 +907,9 @@ impl Renderer<'_> {
                 subject,
             ),
             Term::DuckDBParameter(parameter) => {
-                self.emit("CAST(", "syntax", "anchor_open", subject);
-                let placeholder = format!("${}", parameter.placeholder);
-                self.emit(&placeholder, "parameter", "parameter", subject);
-                let cast = lookup(CASTS, parameter.tag.as_str())
-                    .unwrap_or_else(|| panic!("KeyError: {:?}", parameter.tag))
-                    .to_owned()
-                    + &parameter.decimal.as_ref().map(_pair).unwrap_or_default();
-                self.emit(&format!(" AS {cast})"), "syntax", "anchor_close", subject);
+                for (text, kind, role) in parameter.fragments() {
+                    self.emit(&text, kind, role, subject);
+                }
             }
             Term::DuckDBLiteral(literal) => {
                 let (before, text, after) = _literal(&literal.value);
@@ -993,7 +1011,13 @@ impl Renderer<'_> {
                     self.term(term, false, &key);
                     self.emit(") AS INTEGER)", "syntax", "guard", subject);
                 } else if null(term) {
-                    self.emit("NULL", "literal", "literal", &key);
+                    // DuckDB reads an untyped NULL beside `||` as a list.
+                    let null = if node.operator == "concat" {
+                        "CAST(NULL AS VARCHAR)"
+                    } else {
+                        "NULL"
+                    };
+                    self.emit(null, "literal", "literal", &key);
                 } else {
                     self.term(term, false, &key);
                 }
@@ -1227,9 +1251,17 @@ pub fn render(
             r.emit(direction, "syntax", "order_direction", &item);
         }
     }
-    if let Some(limit) = ast.limit {
-        r.emit(" LIMIT ", "syntax", "limit", &[N("limit")]);
-        r.emit(&limit.to_string(), "literal", "limit_value", &[N("limit")]);
+    if let Some(limit) = &ast.limit {
+        let subject = [N("limit")];
+        r.emit(" LIMIT ", "syntax", "limit", &subject);
+        match limit {
+            DuckDBLimit::Static(limit) => {
+                r.emit(&limit.to_string(), "literal", "limit_value", &subject);
+            }
+            DuckDBLimit::Parameter(p) => {
+                r.term(&Term::DuckDBParameter(p.clone()), false, &subject);
+            }
+        }
     }
     (r.chunks, r.tokens)
 }
@@ -1547,8 +1579,10 @@ pub fn ast_rules_hold(ast: &DuckDBSelect, fields: i64, labels: &[String]) -> boo
     }) {
         return false;
     }
-    if ast.limit.is_some_and(|limit| limit < 0) {
-        return false;
+    match &ast.limit {
+        Some(DuckDBLimit::Static(limit)) if *limit < 0 => return false,
+        Some(DuckDBLimit::Parameter(p)) if p.tag != "Int" || p.nullable => return false,
+        _ => {}
     }
     if ast
         .columns
@@ -1628,6 +1662,13 @@ pub fn ast_rules_hold(ast: &DuckDBSelect, fields: i64, labels: &[String]) -> boo
     }
     if let Some(having) = &ast.having
         && (!grouped || !rules.holds(having, true))
+    {
+        return false;
+    }
+    if let Some(DuckDBLimit::Parameter(p)) = &ast.limit
+        && rules
+            .term(&Term::DuckDBParameter(p.clone()), false)
+            .is_none()
     {
         return false;
     }

@@ -971,7 +971,7 @@ fn test_original_proofs_warning_risks_and_membership_remain_unfulfilled() {
         }
         if name == "set_membership" {
             assert!(!summary.enforcement_required.is_empty());
-            assert_eq!(product.report.plan.result_limits[0].value, 0);
+            assert_eq!(product.report.plan.result_limits[0].value, Some(0));
         }
     }
 }

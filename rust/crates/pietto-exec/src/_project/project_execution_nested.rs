@@ -774,10 +774,12 @@ pub fn _row_upper_bound(
                 if let Unit::Result(result) = unit
                     && let Some(limited) = &result.limit
                 {
-                    if limited.value < 0 {
+                    // A parameter's LIMIT bounds nothing before its binding.
+                    let count = limited.count().unwrap_or(i64::MAX);
+                    if count < 0 {
                         return _resource();
                     }
-                    value = value.min(limited.value);
+                    value = value.min(count);
                 }
                 value
             }

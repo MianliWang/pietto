@@ -248,12 +248,6 @@ pub trait CompletionPort: Send + Sync {
     ) -> crate::_project::project_completed_semantics::_Compiled<
         std::collections::BTreeSet<pietto_project_base::_project::project_compiled_schema::Address>,
     >;
-    /// `pietto._project.project_sql_emission_rows.mysql_compiled_typed_cells` (called from `project_completed_semantics:3584`, `project_completed_semantics:4996`)
-    fn mysql_compiled_typed_cells(
-        &self,
-        records: &_CompiledRecords,
-        entry: &Record,
-    ) -> _Compiled<bool>;
     /// `pietto._project.project_sql_emission_rows.mysql_float_key_carrier` (called from `project_completed_semantics:3069`)
     fn mysql_float_key_carrier(&self, tag: &str, representation: &str) -> Option<String>;
     /// `pietto._project.project_sql_emission_rows.mysql_s03_compiled` (called from `project_completed_semantics:3584`, `project_completed_semantics:4996`)
@@ -745,9 +739,9 @@ impl From<&pietto_ast::ast_nodes::LiteralValue> for PyValue {
 
 /// Moved down from `pietto-plan` (`project_sql_plan_windows`, which re-exports it): a static window
 /// argument as `project_sql_emission_windows.resolved_arguments` returns it: a literal `None`,
-/// `int` or `str`, or a header parameter's `ParameterStatic(nullable)`.
+/// `int` or `str`, or a header parameter's declared type and nullability.
 #[derive(Clone, Debug)]
 pub enum WindowStatic {
     Literal(pietto_ast::ast_nodes::LiteralValue),
-    Parameter { nullable: bool },
+    Parameter { tag: String, nullable: bool },
 }

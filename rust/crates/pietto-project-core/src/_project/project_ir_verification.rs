@@ -17,7 +17,7 @@
 
 use std::sync::Arc;
 
-use pietto_ast::ast_nodes::{Ast, Definition, Expr, LiteralValue};
+use pietto_ast::ast_nodes::{Ast, Definition};
 
 use crate::_project::aggregate_grouped_clause_facts::ProjectAggregateGroupedClauseReadinessStatus;
 use crate::_project::model::{
@@ -55,7 +55,7 @@ use crate::py::{
     DefinitionOrValuesRelationDefEtcab6652, GroupByItemOrOrderItemOrNameExprOrCallExpr,
     ProjectIRScalarFieldOutputOrProjectIRStageScalarFieldOutput,
 };
-use pietto_semantic::semantic::relation_limits::MAX_RELATION_LIMIT;
+use pietto_semantic::semantic::relation_limits::{MAX_RELATION_LIMIT, resolved_limit};
 
 /// py: `_project/project_ir_verification.py:110`
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -756,22 +756,13 @@ pub fn _independent_operator_kinds(
     Some(kinds)
 }
 
-/// The validated static LIMIT value of a `limit_clause`, if any.
+/// The validated row bound of a `limit_clause`, if any: a header parameter's is the largest LIMIT.
 fn static_limit(
     ast: &Ast,
     limit: Option<pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::LimitClause>>,
 ) -> Option<i64> {
-    let Expr::LiteralExpr(id) = ast.get(limit?).expression else {
-        return None;
-    };
-    let LiteralValue::Int(value) = &ast.get(id).value else {
-        return None;
-    };
-    value
-        .decimal_unlimited()
-        .parse::<i64>()
-        .ok()
-        .filter(|value| (0..=MAX_RELATION_LIMIT).contains(value))
+    resolved_limit(ast, ast.get(limit?).expression)
+        .map(|(_, value)| value.unwrap_or(MAX_RELATION_LIMIT))
 }
 
 /// py: `_project/project_ir_verification.py:700`

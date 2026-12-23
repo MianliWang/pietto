@@ -145,7 +145,8 @@ use crate::_project::project_sql_plan::{
     ProjectSQLPlanRef, ProjectSQLPort,
 };
 use crate::_project::project_sql_plan_expressions::{
-    CompiledPlanValue, CompiledQueryParameter, ProjectSQLExpression, ProjectSQLQueryParameter,
+    CompiledPlanValue, CompiledQueryParameter, ProjectSQLCountRead, ProjectSQLExpression,
+    ProjectSQLQueryParameter,
 };
 use crate::_project::project_sql_plan_literals::{
     ProjectSQLFixedLiteralValue, ProjectSQLLiteralSite, ProjectSQLLiteralSlot,
@@ -165,6 +166,8 @@ pub enum Original {
     Expression(ProjectSQLExpression),
     Compiled(CompiledPlanValue),
     WindowArgument(Arc<ProjectSQLWindowArgument>),
+    /// A LIMIT or frame offset that reads a header parameter.
+    Count(Arc<ProjectSQLCountRead>),
 }
 
 /// `original.ref`: the key of `occurrence_uses`.
@@ -181,6 +184,7 @@ impl Original {
             Self::Expression(e) => OriginalRef::Project(e.r#ref().clone()),
             Self::Compiled(c) => OriginalRef::Compiled(c.r#ref().clone()),
             Self::WindowArgument(a) => OriginalRef::Project(a.r#ref.clone()),
+            Self::Count(c) => OriginalRef::Project(c.r#ref.clone()),
         }
     }
 
@@ -190,6 +194,7 @@ impl Original {
             Self::Expression(e) => Some(e.value_type()),
             Self::Compiled(c) => Some(c.value_type()),
             Self::WindowArgument(a) => a.value_type.as_ref(),
+            Self::Count(c) => Some(&c.parameter.value_type),
         }
     }
 
@@ -712,6 +717,7 @@ pub fn allocate_uses(
             Original::WindowArgument(argument) => {
                 argument.parameter.clone().map(Parameter::Project)
             }
+            Original::Count(read) => Some(Parameter::Project(read.parameter.clone())),
             _ => None,
         };
         let owner = match (&named, original) {

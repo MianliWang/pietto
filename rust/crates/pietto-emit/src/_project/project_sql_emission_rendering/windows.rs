@@ -54,14 +54,41 @@ pub fn _window_specification(
         let unit = windowing::unit_spelling(w.family(), &frame.unit)
             .ok_or_else(|| unrenderable("window frame unit"))?;
         w.syntax(&format!("{unit} BETWEEN "), "window_frame_unit", reference)?;
+        let [start, end] = &frame.parameters;
+        w.frame_offset(start.as_deref(), reference)?;
         w.syntax(&frame.start.1, "window_frame_start", reference)?;
         w.syntax(" AND ", "window_frame_and", reference)?;
+        w.frame_offset(end.as_deref(), reference)?;
         w.syntax(&frame.end.1, "window_frame_end", reference)?;
         if let Some(spelling) = frame.exclusion.and_then(windowing::EXCLUSION_SPELLING) {
             w.syntax(&format!(" {spelling}"), "window_frame_exclusion", reference)?;
         }
     }
     Ok(())
+}
+
+impl _Writer<'_> {
+    /// A LIMIT or a frame offset that a header parameter gives: MySQL takes a bare placeholder
+    /// alone there.
+    pub(super) fn count(&mut self, value: &rows::SQLParameterRead) -> Raises<()> {
+        if self.family() == "mysql" {
+            let subject = Subject::from(value.original.r#ref());
+            return self.emit("?", "parameter", "Int", &subject);
+        }
+        self.parameter_read(value)
+    }
+
+    fn frame_offset(
+        &mut self,
+        value: Option<&rows::SQLParameterRead>,
+        reference: &Subject,
+    ) -> Raises<()> {
+        if let Some(value) = value {
+            self.count(value)?;
+            self.syntax(" ", "window_frame_offset", reference)?;
+        }
+        Ok(())
+    }
 }
 
 /// py: `_project/project_sql_emission_rendering.py:1452`: one generated WINDOW clause listing
@@ -133,7 +160,7 @@ fn window_over(
 
 /// py: `_project/project_sql_emission_rendering.py:1471`: one window occurrence: its
 /// spelling, then its exact OVER specification.
-/// `total` names the window of a MySQL Float total (`windowing::total_windows`).
+/// `total` names the window of a Float total (`windowing::total_windows`).
 pub fn _window_value(
     w: &mut _Writer<'_>,
     column: &WindowColumn,
@@ -226,8 +253,7 @@ pub fn _window_value(
             } else {
                 // MySQL refuses CAST(? AS SIGNED) as a LAG/LEAD offset or NTILE count; every
                 // MySQL count is a bare placeholder.
-                let subject = Subject::from(parameter.original.r#ref());
-                w.emit("?", "parameter", "Int", &subject)?;
+                w.count(parameter)?;
             }
         } else {
             let literal = argument

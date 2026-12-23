@@ -380,7 +380,7 @@ fn test_verifiers_reject_forged_window_parameters() {
         .filter_map(|root| match root {
             ValueRoot::Window(argument) => (argument.parameter.as_ref())
                 .map(|parameter| (argument.role.clone(), parameter.clone())),
-            ValueRoot::Value(_) => None,
+            ValueRoot::Value(_) | ValueRoot::Again(_) => None,
         })
         .collect();
         let with_domain = |r: &Realization, bounds: &[(&str, &str)], proven| {

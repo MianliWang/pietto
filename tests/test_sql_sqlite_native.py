@@ -1195,8 +1195,7 @@ def _parameter_cells() -> tuple[_Cell, ...]:
     comparison with its field and one with the parameter on the left) and in
     `where`; an optional one bound to NULL and to a value; numbers given by
     first read, not declaration; the signed 64-bit extremes; a decomposed
-    accent; and one in the `where` of an aggregated relation, since `check`
-    refuses a parameter as a grouped result (PIE-S2355)."""
+    accent; and one in the `where` of an aggregated relation."""
 
     position = tuple(_TYPES).index
     spellings = tuple(_COMPARISONS)
@@ -1296,6 +1295,94 @@ def _parameter_cells() -> tuple[_Cell, ...]:
             arguments=("a",),
         ),
     )
+
+
+# A parameter as a grouped result, in the arguments that the SQL writes twice and as
+# each count. They stay out of `_PROJECT_CELLS`, whose PostgreSQL replay binds.
+_PARAMETER_PLACES = (
+    _Cell(
+        "project-parameter-grouped-result",
+        _q(
+            _b("group by", "b"),
+            _b("select", "b", "rows = count()", "got = v"),
+            parameters="(v: Float)",
+        ),
+        ("b", "rows", "got"),
+        ((0, 3, -0.0), (1, 4, -0.0), (None, 2, -0.0)),
+        False,
+        arguments=(-0.0,),
+    ),
+    *(
+        _Cell(
+            f"project-parameter-text-calls-{name}",
+            _q(
+                _b(
+                    "select",
+                    "id",
+                    "part = substr(s, start, length)",
+                    'padded = lpad(old, 3, "0")',
+                    "changed = replace(s, old, new)",
+                ),
+                parameters=("(start: Int, length: Int, old: Text, new: Text | None)"),
+            ),
+            ("id", "part", "padded", "changed"),
+            tuple(
+                (
+                    row[0],
+                    None
+                    if row[2] is None
+                    else str(row[2])[start - 1 : start - 1 + length],
+                    old.rjust(3, "0"),
+                    # SQL is NULL for a NULL replacement, matched or not.
+                    None
+                    if row[2] is None or new is None
+                    else str(row[2]).replace(old, new),
+                )
+                for row in _ROWS
+            ),
+            False,
+            arguments=(start, length, old, new),
+        )
+        for name, (start, length, old, new) in (
+            ("bound", (1, 1, "a", "\U0001f600b")),
+            ("null", (2, INT_MAX, "a", None)),
+            ("past-the-end", (INT_MAX, 0, "A", "")),
+        )
+    ),
+    *(
+        _Cell(
+            f"project-parameter-counts-{limit}",
+            _q(
+                _b(
+                    "select",
+                    "id",
+                    "back = lag(id, k) window(order by id)",
+                    "part = ntile(k) window(order by id)",
+                    "own = nth_value(id, k) window(order by id)",
+                    "low = min(id) window(order by id rows between p preceding"
+                    " and k following)",
+                ),
+                "order by id",
+                "limit m",
+                parameters="(k: Int, p: Int, m: Int)",
+            ),
+            ("id", "back", "part", "own", "low"),
+            tuple(
+                (
+                    identifier,
+                    identifier - 2 if identifier > 2 else None,
+                    1 if identifier <= 5 else 2,
+                    2 if identifier >= 2 else None,
+                    max(1, identifier - before),
+                )
+                for identifier in range(1, 10)
+            )[:limit],
+            True,
+            arguments=(2, before, limit),
+        )
+        for before, limit in ((0, 0), (1, 4), (INT_MAX, INT_MAX))
+    ),
+)
 
 
 # Aliased cells (PL.47) read the `aliased` table, whose contract maps each
@@ -3264,6 +3351,7 @@ def test_each_cell_matches_its_prewritten_oracle(cell: _Cell, native: _Native) -
     "cell",
     (
         *_PROJECT_CELLS,
+        *_PARAMETER_PLACES,
         *_PROJECT_T4_CELLS,
         *_WINDOW_CELLS,
         *_PROJECT_PREDICATES,
@@ -5400,6 +5488,7 @@ def test_every_emitted_form_has_a_native_cell(
     cells = (
         *_CELLS,
         *_PROJECT_CELLS,
+        *_PARAMETER_PLACES,
         *_PROJECT_T4_CELLS,
         *_WINDOW_CELLS,
         *_PROJECT_PREDICATES,

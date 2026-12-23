@@ -31,6 +31,7 @@ use pietto_qbir::_project::project_query_block_ir_verification::ProjectIRQueryBl
 use pietto_qbir::py::PyId;
 use pietto_semantic::semantic::expressions::query_parameter_value_type;
 use pietto_semantic::semantic::model::{TypeKind, ValueTypeKind};
+use pietto_semantic::semantic::relation_limits::{MAX_RELATION_LIMIT, resolved_limit};
 use pietto_semantic::semantic::source_connectors::EXPLICIT_MODULE_CONNECTORS;
 
 use crate::_project::project_sql_plan::{
@@ -8895,12 +8896,11 @@ pub fn _result_structure(ast: &Ast, plan: &ProjectSQLPlan) -> Result<bool, Raise
                     let Some(clause) = limit_clause else {
                         return Ok(false);
                     };
-                    let Expr::LiteralExpr(literal) = ast.get(clause).expression else {
+                    let expression = ast.get(clause).expression;
+                    let Some((operand, limit)) = resolved_limit(ast, expression) else {
                         return Ok(false);
                     };
-                    let LiteralValue::Int(literal_value) = &ast.get(literal).value else {
-                        return Ok(false);
-                    };
+                    let expected = limit.unwrap_or(MAX_RELATION_LIMIT);
                     let source_id = source.as_ref().map(|c| {
                         union_id!(c; Cardinality { ProjectIRProvidedCardinalityUpperBound, ProjectRelationLimit })
                     });
@@ -8910,11 +8910,20 @@ pub fn _result_structure(ast: &Ast, plan: &ProjectSQLPlan) -> Result<bool, Raise
                     if !Arc::ptr_eq(&value.boundary, &boundary.r#ref)
                         || Some(value_source_id) != source_id
                         || value.clause != clause
-                        || value.literal != literal
-                        || literal_value.decimal_unlimited() != value.value.to_string()
-                        || value.maximum
-                            != pietto_semantic::semantic::relation_limits::MAX_RELATION_LIMIT
-                        || !(0 <= value.value && value.value <= value.maximum)
+                        || value.operand != operand
+                        || value.value != limit
+                        || value.maximum != MAX_RELATION_LIMIT
+                        || limit.is_none()
+                            != value.parameter.as_ref().is_some_and(|read| {
+                                read.verified(
+                                    ast,
+                                    &plan.parameters,
+                                    &value.r#ref,
+                                    &owner,
+                                    expression,
+                                )
+                            })
+                        || limit.is_some() && value.parameter.is_some()
                     {
                         return Ok(false);
                     }
@@ -8924,9 +8933,9 @@ pub fn _result_structure(ast: &Ast, plan: &ProjectSQLPlan) -> Result<bool, Raise
                                 if matches!(&o.evidence, Evidence::ProjectRelationLimit(x) if Arc::ptr_eq(x, s)));
                             if !Arc::ptr_eq(&s.owner, &owner)
                                 || s.clause != clause
-                                || s.literal != value.literal
+                                || s.operand != value.operand
                                 || s.value != value.value
-                                || s.row_count_upper_bound != value.value
+                                || s.row_count_upper_bound != expected
                                 || !evidenced
                             {
                                 return Ok(false);
@@ -8952,7 +8961,7 @@ pub fn _result_structure(ast: &Ast, plan: &ProjectSQLPlan) -> Result<bool, Raise
                         }
                         None => return Ok(false),
                     };
-                    if value.row_count_upper_bound != bound || bound != value.value {
+                    if value.row_count_upper_bound != bound || bound != expected {
                         return Ok(false);
                     }
                 }
@@ -11253,6 +11262,32 @@ pub fn _query_parameters(
             return Ok(false);
         }
     }
+    for policy in &plan.window_policies {
+        let Some(definition) = plan
+            .windows
+            .iter()
+            .find(|window| Arc::ptr_eq(&window.r#ref, &policy.window))
+            .and_then(|window| {
+                (plan.bindings.definitions.iter())
+                    .find(|definition| Arc::ptr_eq(&definition.r#ref, &window.definition))
+            })
+        else {
+            return Ok(false);
+        };
+        let owner = entry_owner(&definition.entry);
+        let offsets: Vec<Expr> =
+            crate::_project::project_sql_plan_windows::frame_offsets(ast, &policy.specification)
+                .into_iter()
+                .filter(|offset| matches!(offset, Expr::ParameterRefExpr(_)))
+                .collect();
+        if policy.frame_parameters.len() != offsets.len()
+            || !(policy.frame_parameters.iter().zip(offsets)).all(|(read, offset)| {
+                read.verified(ast, &plan.parameters, &policy.r#ref, &owner, offset)
+            })
+        {
+            return Ok(false);
+        }
+    }
     // A window argument read names its declaration by header position.
     Ok(plan.window_arguments.iter().all(|argument| {
         let Expr::ParameterRefExpr(read) = argument.expression else {
@@ -12007,8 +12042,7 @@ pub fn _verify_compiled_sql_plan(
             .address()
             .ok_or(SchemaError::Python("AttributeError"))?;
         let (original, slot, parameter, key, tag) = if owner.kind == "parameter_read" {
-            // One native occurrence per read; reads of one parameter share $n.
-            need(!owned.contains(owner), "PLAN_PARAMETER_READ_USE")?;
+            // One native occurrence per writing of a read; reads of one parameter share $n.
             owned.insert(owner.clone());
             let original = plan
                 .expressions

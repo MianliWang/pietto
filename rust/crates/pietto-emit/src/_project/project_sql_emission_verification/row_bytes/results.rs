@@ -1,6 +1,7 @@
 //! Re-read of result bodies.
 
 use super::*;
+use crate::_project::project_sql_emission_results::LimitValue;
 
 /// `{"asc": " ASC", "desc": " DESC"}[direction]`.
 pub(super) fn direction(direction: &str) -> Check<&'static str> {
@@ -128,9 +129,12 @@ impl RowBytes<'_> {
         if let Some(limit) = &body.limit {
             let reference = sub(&limit.limit.r#ref());
             self.syn("limit", &reference, " LIMIT ")?;
+            if let Some(read) = limit.parameter() {
+                return self.count(read);
+            }
             // `limit.limit.value`: a compiled boundary holds its static value too.
             let value = match &limit.limit {
-                OrCompiled::Project(l) => l.value,
+                OrCompiled::Project(l) => l.value.ok_or("TypeError: static limit value")?,
                 OrCompiled::Compiled(l) => l.value.ok_or("TypeError: static limit value")?,
             };
             if value < 0 {
@@ -143,7 +147,10 @@ impl RowBytes<'_> {
             // `re.fullmatch(r"0|[1-9][0-9]*", token)`.
             let canonical = token == "0"
                 || (token.bytes().all(|b| b.is_ascii_digit()) && !token.starts_with('0'));
-            if !canonical || token.parse::<i64>().ok() != Some(value) || limit.value != value {
+            if !canonical
+                || token.parse::<i64>().ok() != Some(value)
+                || !matches!(limit.value, LimitValue::Static(actual) if actual == value)
+            {
                 return Err("ValueError: static limit spelling");
             }
         }

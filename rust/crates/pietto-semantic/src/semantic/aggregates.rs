@@ -6,8 +6,8 @@ use std::sync::{Arc, LazyLock};
 use indexmap::IndexMap;
 use pietto_ast::ast_nodes::{
     Ast, BetweenExpr, BinaryExpr, CallExpr, CastExpr, ComparisonExpr, ConditionalExpr, Expr,
-    GeneratorExpr, Id, IsNullExpr, LiteralValue, MembershipExpr, NameOrDotted, OrderItem,
-    RelationMembershipExpr, UnaryExpr,
+    GeneratorExpr, Id, IsNullExpr, LiteralValue, MembershipExpr, NameOrDotted, Nullability,
+    OrderItem, RelationMembershipExpr, UnaryExpr,
 };
 use pietto_diag::errors::{Diagnostic, Severity};
 
@@ -1209,7 +1209,8 @@ pub fn is_supported_stddev_argument(value_type: &ValueType) -> bool {
 }
 
 /// py: `semantic/aggregates.py:1138` — PIE-S2104 at the fraction of a
-/// two-argument `quantile` that is not a Float literal from 0.0 to 1.0.
+/// two-argument `quantile` that is not a Float literal from 0.0 to 1.0 or a `Float` header
+/// parameter, whose range the database checks.
 pub fn quantile_fraction_diagnostic(
     ast: &Ast,
     expression: Id<CallExpr>,
@@ -1224,8 +1225,15 @@ pub fn quantile_fraction_diagnostic(
     let fraction = arguments[1];
     let float = match fraction {
         Expr::LiteralExpr(id) => ast.get(id).value.binary64(),
+        Expr::ParameterRefExpr(id)
+            if ast.get(id).type_name == "Float"
+                && ast.get(id).nullability == Nullability::NotNull =>
+        {
+            return None;
+        }
         _ => None,
     };
+    let parameter = matches!(fraction, Expr::ParameterRefExpr(_));
     let message = match float {
         Some(value) if (0.0..=1.0).contains(&value) => return None,
         Some(value) => format!(
@@ -1233,6 +1241,9 @@ pub fn quantile_fraction_diagnostic(
              the 90th percentile",
             pyvalue::float::repr(value)
         ),
+        None if parameter => {
+            "Invalid arguments for aggregate quantile: a parameter gives q only where it is declared `Float`".to_owned()
+        }
         None => "Invalid arguments for aggregate quantile: q must be a Float literal from 0.0 to 1.0, written in \
                  the call, such as quantile(x, 0.9)"
             .to_owned(),

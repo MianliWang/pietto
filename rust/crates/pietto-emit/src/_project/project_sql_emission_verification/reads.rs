@@ -33,6 +33,7 @@ pub fn _block_scopes(
                 r#use: r#use.clone(),
                 producer: Producer::Source(matches[0].clone()),
                 source: Some(source.clone()),
+                again: Vec::new(),
             }
         } else {
             let producer = produced.get(&r#use.producer).ok_or("block read producer")?;
@@ -40,6 +41,7 @@ pub fn _block_scopes(
                 r#use: r#use.clone(),
                 producer: Producer::Unit(producer.clone()),
                 source: None,
+                again: Vec::new(),
             }
         };
         result.insert(r#use.r#ref.clone(), Arc::new(scope));
@@ -109,7 +111,7 @@ pub fn _verify_block_membership(
         || !Arc::ptr_eq(&expected.r#use.r#ref, &membership.r#use)
         || expected.r#use.edge.column != Some(0)
         || value.column != Some(0)
-        || target.producer != expected.producer
+        || !expected.produces(&target.producer)
         || !is(
             &target.source.as_ref().and_then(|s| s.as_project().cloned()),
             &expected.source,

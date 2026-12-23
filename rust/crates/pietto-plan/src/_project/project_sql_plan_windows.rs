@@ -1769,6 +1769,23 @@ impl std::hash::Hash for ProjectSQLWindowArgument {
     }
 }
 
+/// The offsets of a frame's finite bounds, the start's first.
+pub fn frame_offsets(
+    ast: &pietto_ast::ast_nodes::Ast,
+    specification: &pietto_semantic::semantic::window_semantics::ValidatedWindowSpecification,
+) -> Vec<pietto_ast::ast_nodes::Expr> {
+    use pietto_semantic::py::ValidatedFrameOrValidatedFrameNotApplicable as V;
+    let resolved = match &specification.frame {
+        V::ValidatedFrame(frame) => &frame.resolved,
+        V::ValidatedFrameNotApplicable(frame) => &frame.resolved,
+    };
+    [resolved.start, resolved.end]
+        .into_iter()
+        .flatten()
+        .filter_map(|bound| ast.get(bound).offset)
+        .collect()
+}
+
 /// py: `_project/project_sql_plan_windows.py:840`
 pub struct ProjectSQLWindowPolicy {
     pub r#ref: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
@@ -1787,6 +1804,9 @@ pub struct ProjectSQLWindowPolicy {
     pub ir_operator: crate::py::ProjectIRLogicalOperatorOccurrenceOrProjectIRQueryBlockOperatorOccurrenceEtcacc49c,
     pub ir_policy: Option<crate::py::ProjectIRProvidedEvaluationPolicyOrProjectIRQueryBlockWindowPolicyEtcfa6346>,
     pub ir_effect: crate::py::ProjectIREffectEvidenceOrProjectIRQueryBlockEffectEvidence,
+    /// The frame offsets that header parameters give, the start's first.
+    pub frame_parameters:
+        Vec<std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLCountRead>>,
 }
 impl PartialEq for ProjectSQLWindowPolicy {
     /// Python identity (`eq=False` or a plain class).
@@ -2065,17 +2085,17 @@ pub fn resolved_result_type(
                 nulls.push(N::NonNull);
             }
             if let Some(default) = by_role("default") {
-                logical.push(
-                    if matches!(default, WindowStatic::Literal(L::None | L::Str(_))) {
-                        identity(value_type)?
-                    } else {
-                        LogicalTypeIdentity::new("Int", TypeKind::Builtin)?
-                    },
-                );
+                logical.push(match default {
+                    WindowStatic::Literal(L::None | L::Str(_)) => identity(value_type)?,
+                    WindowStatic::Parameter { tag, .. } => {
+                        LogicalTypeIdentity::new(tag, TypeKind::Builtin)?
+                    }
+                    WindowStatic::Literal(_) => LogicalTypeIdentity::new("Int", TypeKind::Builtin)?,
+                });
                 // A header-parameter default keeps its declared nullability.
                 let nullable = matches!(
                     default,
-                    WindowStatic::Literal(L::None) | WindowStatic::Parameter { nullable: true }
+                    WindowStatic::Literal(L::None) | WindowStatic::Parameter { nullable: true, .. }
                 );
                 nulls.push(if nullable { N::Nullable } else { N::NonNull });
             }

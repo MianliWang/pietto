@@ -1313,7 +1313,7 @@ pub fn reads_inline_limit(records: &Records, unit: &Value) -> Result<bool, Schem
         }
         let record = at(records, &current)?;
         if current.kind()? == "result"
-            && !record.get("limit")?.is_none()
+            && !record.get("limit_literal")?.is_none()
             && unit_position(record)?.is_none()
         {
             return Ok(true);

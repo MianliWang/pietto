@@ -170,7 +170,7 @@ def test_a_set_column_whose_width_awaits_a_binding(tmp_path, target):
         assert text["max_characters"] is None
         return
     assert [(b["code"], b["subject"]["detail"]) for b in result["blockers"]] == [
-        ("PIE-B1002", "set_column_storage_mismatch")
+        ("PIE-B1003", "set_column_parameter_width_not_admitted")
     ]
 
 
@@ -480,6 +480,18 @@ def test_mysql_decimal_sum_keeps_native_precision_and_scale(tmp_path, precision,
     result["columns"][0]["representation"]["storage"]["precision"] -= 1
     with pytest.raises(ValueError):
         public(probe.encoded(result))
+
+
+@pytest.mark.parametrize("header", ["(day: Date)", "(a: Int, b: Text | None)"])
+def test_mysql_decimal_sum_takes_a_header_that_nothing_reads(tmp_path, header):
+    source, contract = probe.mysql_decimal_sum(12, 2)
+    sql = []
+    for name, declared in (("plain", ""), ("header", header)):
+        text = source.replace("query result:", f"query result{declared}:")
+        _, data = probe.compile_case(tmp_path / name, text, probe.encoded(contract))
+        assert public(data)["status"] == "VERIFIED"
+        sql.append(document(data)["sql"])
+    assert sql[0] == sql[1]
 
 
 @pytest.mark.parametrize(

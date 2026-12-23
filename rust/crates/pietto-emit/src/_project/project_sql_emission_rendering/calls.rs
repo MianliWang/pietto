@@ -78,6 +78,13 @@ impl<'a> _Writer<'a> {
         Ok(())
     }
 
+    /// Whether a binding can change the proven range of a `lpad` width: that of any computed value
+    /// in a query with header parameters. Such a width stands under its guard, since no binding
+    /// may change the statement.
+    fn bound_width(&self, width: &RowValue) -> bool {
+        self.parameterized && rows::constant_of(width).is_none()
+    }
+
     /// MySQL `lpad`: it keeps a longer text, which LPAD() cuts, and fails the statement where
     /// LPAD() gives NULL for a text past the server's packet. A computed text or width is a column
     /// of a derived table, so that MySQL computes it once.
@@ -90,7 +97,7 @@ impl<'a> _Writer<'a> {
         let f = Some((fill, ""));
         let mut parts = vec![("CASE WHEN CHAR_LENGTH(", t), (") >= ", w), (" THEN ", t)];
         parts.extend(
-            if rows::mysql_guarded_pad(self.ast, self.family(), value) {
+            if self.bound_width(width) || rows::mysql_guarded_pad(self.ast, self.family(), value) {
                 vec![
                     (" ELSE COALESCE(LPAD(", t),
                     (", ", w),
@@ -123,7 +130,10 @@ impl<'a> _Writer<'a> {
             };
             self.syntax(part, role, &reference)?;
             match operand {
-                Some((operand, _)) if rows::repeated_in_place(operand) => {
+                // The fill, without a column, stands once.
+                Some((operand, column))
+                    if column.is_empty() || rows::repeated_in_place(operand) =>
+                {
                     self.scalar(operand, alias)?;
                 }
                 Some((_, column)) => {
@@ -201,7 +211,7 @@ impl<'a> _Writer<'a> {
                 // the fractional comparison uses the exact input value. The first
                 // copy alone holds the guards of the Float operations in it.
                 let outer = self.repeating;
-                for (part, role) in [
+                let parts = [
                     ("(CASE WHEN ABS(", "scalar_call_open"),
                     (" - TRUNCATE(", "scalar_call_separator"),
                     (", 0)) >= 0.5 THEN TRUNCATE(", "scalar_call_separator"),
@@ -210,9 +220,10 @@ impl<'a> _Writer<'a> {
                         " < 0 THEN -1.0 ELSE 1.0 END ELSE TRUNCATE(",
                         "scalar_call_separator",
                     ),
-                ] {
+                ];
+                for ((part, role), operand) in parts.into_iter().zip(value.written()) {
                     self.syntax(part, role, &reference)?;
-                    self.scalar(&operands[0], alias)?;
+                    self.scalar(operand, alias)?;
                     self.repeating = true;
                 }
                 self.repeating = outer;
@@ -246,9 +257,9 @@ impl<'a> _Writer<'a> {
                                 "scalar_call_separator",
                             ),
                         ];
-                        for (text, role) in texts {
+                        for ((text, role), operand) in texts.into_iter().zip(value.written()) {
                             self.syntax(text, role, &reference)?;
-                            self.scalar(&operands[0], alias)?;
+                            self.scalar(operand, alias)?;
                         }
                         self.syntax(" ) END)", "scalar_call_close", &reference)?;
                     }
@@ -267,10 +278,16 @@ impl<'a> _Writer<'a> {
                     format!(", 0), 108000) MONTH), INTERVAL {MYSQL_DATE_RAISE}("),
                     ", DATE_SUB(DATE '9999-12-31', INTERVAL LEAST(GREATEST(",
                 );
+                // An operand that holds a placeholder has the order of `written_operand_order`.
+                let placed = operands.iter().any(rows::holds_placeholder);
                 let wide = name == "lpad"
                     && postgres
                     && operands.get(1).is_some_and(|width| {
-                        rows::postgres_guarded_pad(&rows::realization_of(self.ast, width, family))
+                        placed && !rows::constant_width(operands)
+                            || self.bound_width(width)
+                            || rows::postgres_guarded_pad(&rows::realization_of(
+                                self.ast, width, family,
+                            ))
                     });
                 let held = format!(
                     " BETWEEN 0 AND {} THEN CAST(",
@@ -283,7 +300,7 @@ impl<'a> _Writer<'a> {
                 let (texts, positions): (&[&str], &[usize]) = match (name, family) {
                     // Of a width that int4 may not hold: a NULL text or width gives NULL. The
                     // failure reads both operands, or PostgreSQL would fold it while it plans.
-                    ("lpad", "postgres") if wide && self.unguarded => (
+                    ("lpad", "postgres") if wide && self.unguarded && !placed => (
                         &[
                             "(CASE WHEN length(",
                             ") >= ",
@@ -351,6 +368,7 @@ impl<'a> _Writer<'a> {
                 if operands.len() != if name == "lpad" { 3 } else { 2 } {
                     return Err(unrenderable("scalar call"));
                 }
+                let written = value.written();
                 for (index, text) in texts.iter().enumerate() {
                     let role = if index == 0 {
                         "scalar_call_open"
@@ -363,12 +381,12 @@ impl<'a> _Writer<'a> {
                     if let Some(&position) = positions.get(index) {
                         let unguarded = self.unguarded;
                         self.unguarded |= positions[..index].contains(&position);
-                        self.scalar(
-                            operands
-                                .get(position)
-                                .ok_or_else(|| unrenderable("scalar call"))?,
-                            alias,
-                        )?;
+                        let operand = if placed {
+                            written.get(index).copied()
+                        } else {
+                            operands.get(position)
+                        };
+                        self.scalar(operand.ok_or_else(|| unrenderable("scalar call"))?, alias)?;
                         self.unguarded = unguarded;
                     }
                 }
@@ -541,6 +559,7 @@ impl<'a> _Writer<'a> {
                     self.scalar(&operands[1], alias)?;
                     self.syntax(") > 0)", "scalar_call_close", &reference)?;
                 } else {
+                    let written = value.written();
                     let mut function = if name == "starts_with" {
                         "left"
                     } else {
@@ -555,10 +574,10 @@ impl<'a> _Writer<'a> {
                     self.syntax(", ", "scalar_call_separator", &reference)?;
                     let length = if postgres { "length(" } else { "CHAR_LENGTH(" };
                     self.syntax(length, "scalar_call_nested_open", &reference)?;
-                    self.scalar(&operands[1], alias)?;
+                    self.scalar(written[1], alias)?;
                     self.syntax(")", "scalar_call_nested_close", &reference)?;
                     self.syntax(" ) = ", "scalar_call_operator", &reference)?;
-                    self.scalar(&operands[1], alias)?;
+                    self.scalar(written[2], alias)?;
                     self.syntax(")", "scalar_call_close", &reference)?;
                 }
             }
@@ -612,23 +631,25 @@ impl<'a> _Writer<'a> {
                     ));
                 }
                 replaced_close.push(')');
-                let (before, after) = if rows::mysql_case(self.ast, name, &operands[0])
-                    == rows::MysqlCase::Copied
-                {
-                    (vec![copied], copy_close.to_owned())
-                } else if name == "upper" && rows::repeatable_scalar_operands(self.ast, operands) {
-                    (
-                        vec![
-                            format!("CASE WHEN CHAR_LENGTH({function}("),
-                            ")) < CHAR_LENGTH(".to_owned(),
-                            format!(") THEN {replaced}"),
-                            format!("{replaced_close} ELSE {copied}"),
-                        ],
-                        format!("{copy_close} END"),
-                    )
-                } else {
-                    (vec![replaced], replaced_close)
-                };
+                let (before, after) =
+                    if rows::mysql_case(self.ast, name, &operands[0]) == rows::MysqlCase::Copied {
+                        (vec![copied], copy_close.to_owned())
+                    } else if name == "upper"
+                        && rows::repeatable_scalar_operands(self.ast, operands)
+                        && !operands.iter().any(rows::reads_placeholder)
+                    {
+                        (
+                            vec![
+                                format!("CASE WHEN CHAR_LENGTH({function}("),
+                                ")) < CHAR_LENGTH(".to_owned(),
+                                format!(") THEN {replaced}"),
+                                format!("{replaced_close} ELSE {copied}"),
+                            ],
+                            format!("{copy_close} END"),
+                        )
+                    } else {
+                        (vec![replaced], replaced_close)
+                    };
                 for (index, text) in before.iter().enumerate() {
                     let role = if index == 0 {
                         "scalar_call_open"
@@ -648,14 +669,13 @@ impl<'a> _Writer<'a> {
                     (realization.domain.get("max_characters")).and_then(rows::int_wide)
                 };
                 let longer = name == "replace"
-                    && width(&value.realization)
-                        > width(&rows::realization_of(self.ast, &operands[0], family));
+                    && (operands.iter().any(rows::reads_placeholder)
+                        || width(&value.realization)
+                            > width(&rows::realization_of(self.ast, &operands[0], family)));
                 let (opening, closing) = if family == "mysql" && (name == "concat" || longer) {
                     // CONCAT metadata depends on storage widths and literal bytes, and MySQL
                     // types a REPLACE that adds characters too short: a stored one is cut.
-                    let Some(width) = width(&value.realization)
-                        .filter(|w| (0..=rows::MYSQL_PACKET_CHARACTERS).contains(w))
-                    else {
+                    let Some(width) = rows::mysql_cast_width(value) else {
                         return Err(unrenderable("scalar call"));
                     };
                     (

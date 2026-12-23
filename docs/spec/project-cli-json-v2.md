@@ -1092,10 +1092,12 @@ v1 reader rejects v2 by its tag. v2 is v1 with these differences:
 - `parameters`: one object per header parameter in header order,
   `{"parameter": j, "name", "tag", "nullable", "reads": [refs]}`; `reads`
   lists every rendered read in plan order: expression reads, then window
-  argument reads (`{"kind": "window_argument", "position": i}`). `tag` is
+  argument reads (`{"kind": "window_argument", "position": i}`), then the
+  frame offsets (`{"kind": "window_policy", "position": i}`) and the LIMITs
+  (`{"kind": "result_limit", "position": i}`). `tag` is
   `Bool`, `Int`, `Float`, `Text`, `Date`, `Timestamp`, `UUID` or, except on
   SQLite, `Decimal`. See [query header parameters](../language.md#query-header-parameters-in-explicit-module-projects)
-  for the positions allowed on each target. The last four types have the
+  for the positions of a read. The last four types have the
   following `parameter_uses[i].physical_type` values in accepted queries.
 
   | `tag` | PostgreSQL | MySQL | DuckDB | SQLite |
@@ -1119,28 +1121,48 @@ v1 reader rejects v2 by its tag. v2 is v1 with these differences:
   "parameter": j}, "server_index", "physical_type", "range"}`. Reads and
   bind-safe slots share one occurrence order. PostgreSQL, DuckDB and
   SQLite give each owner one `server_index`. MySQL gives each occurrence
-  its own `server_index`. DuckDB repeats a parameter operand of a checked `Float`
-  `+` or `-` twice and of a `*` four times, each an entry here and a read in
-  its `reads` ([SQL](duckdb-arrow-route-v1.md#sql)). SQLite repeats a parameter
+  its own `server_index`. A read has one entry for each time that the SQL
+  writes it: a call can write an argument more than once (`starts_with(note,
+  k)` and the text of `lpad` on PostgreSQL and MySQL), with each let with
+  `capture` lines that the argument reads, and the guard of a
+  MySQL [`sum(Int)`](../language.md#mysql-project-sumint-forms) writes its
+  operands three times. DuckDB repeats a parameter operand of a checked `Float`
+  `+` or `-` twice and of a `*` four times
+  ([SQL](duckdb-arrow-route-v1.md#sql)). On DuckDB and SQLite each of these
+  entries is also a read in `reads`; on PostgreSQL and MySQL `reads` names the
+  read once. SQLite repeats a parameter
   in and before a [checked `Float`
   operation](sqlite-project-v1.md#checked-float-results), which gives the
   counts, in the same way.
 - `binding_obligations`: `[{"obligation": k, "kind", "subject", "parameters"}]`
-  in rendering order, one per operation or window count argument whose check
-  waits for a binding. `kind` is `int_range_representable` (an Int result
-  range), `text_result_width` (a Text result width) or
-  `structural_count_interval` (a window count argument: an offset from 0, a
-  bucket count or position from 1, up to 2147483647 on PostgreSQL and
-  9223372036854775807 on MySQL). `subject` is an expression ref for an
-  operation and a window argument ref (`{"kind": "window_argument",
-  "position": i}`) for a count; `parameters` lists every parameter the subject
+  in rendering order, one per operation or count whose check waits for a
+  binding, however often the SQL writes it. `kind` is one of three.
+  - `int_range_representable`: the range of an Int result, on PostgreSQL and
+    MySQL.
+  - `text_result_width`: the width of a Text result, on PostgreSQL and MySQL.
+    There it also covers the start and count of `substr` and the width and
+    fill of `lpad`, whose own intervals the same check applies.
+  - `structural_count_interval`: a window count argument (an offset from 0, a
+    bucket count or position from 1, up to 2147483647 on PostgreSQL and
+    9223372036854775807 on the other targets), or a frame offset or LIMIT
+    (from 0 to 9223372036854775807). DuckDB also has this kind for the start
+    and count of `substr` and the width and fill of `lpad`, and SQLite for
+    the start and count of `substr`.
+
+  One check has no entry: a `Text` default of `lag` or `lead` on MySQL is
+  refused at binding above 16383 characters.
+  `subject` is an expression ref for an operation and, for a count,
+  the ref of its read above, but on DuckDB an argument of `substr` or `lpad`
+  has the ref of the output that it is in (`{"kind": "export", "position":
+  1}`). `parameters` lists every parameter the subject
   depends on, directly or through scalar `let` bindings, and, for an operation
   of a query with relation lets, every parameter that a let reads (a let column
   reaches its readers without its reads); a count names only the parameter it
   reads. It may name a parameter whose value cannot change the check, never
   omit one that can.
 - A generated requirement of kind `query_parameter` (rule R04, evidence
-  `[{"parameter": j}]`) describes each rendered read.
+  `[{"parameter": j}]`) describes each rendered read, once on PostgreSQL and
+  MySQL however often the SQL writes it.
 - A read inside an ORDER BY key, including a constant leaf under `select
   distinct`, only matches the key to the selected expression it restates. It
   is not rendered, so it has no `reads` entry, R04 requirement or

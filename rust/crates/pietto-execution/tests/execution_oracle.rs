@@ -1348,6 +1348,7 @@ fn execution_matches_the_oracle() {
                 let got = match string(get(&line, "route")).as_str() {
                     "sqlite" => _sqlite::_bound(
                         &SQLiteExecutionFacts {
+                            counts: Vec::new(),
                             sum_keys: Default::default(),
                             sources: vec![],
                             sql: String::new(),
@@ -1368,6 +1369,7 @@ fn execution_matches_the_oracle() {
                     ),
                     "duckdb" => _duckdb::_bound(
                         &DuckDBExecutionFacts {
+                            counts: Vec::new(),
                             sources: vec![],
                             sql: String::new(),
                             result: vec![],

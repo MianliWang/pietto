@@ -96,42 +96,55 @@ fn compatibility_of(line: &Value) -> Vec<CompiledValue> {
 
 /// These recorded refusals now compile. Keep the exact text of each description.
 fn admitted_mysql(id: &str) -> Option<Value> {
-    let (kind, length, pin, producer) = match id {
+    let (kind, length, pin, producer, parameters) = match id {
         "project/V_row_blocked/bool_comparison/mysql" => (
             "table",
             17559,
             "583a0d920bc980d0aaa8ff4f37ea931288c100c3c26e947da4f6bd376a3f3d5e",
             "92bdcb9e29c6922b038f87b6365069210920fd5e80665fcc86654ac995e9c05e",
+            "",
         ),
         "project/V_row_blocked/modulo/mysql" => (
             "table",
             17801,
             "1f4fa0998a683d2fb3485aac94d7767efc910d0bd2f5931e4b418b6f255bebc1",
             "b8e01e8875c0bc2abe4f886c937bb819e25caa730c586c89e97a64aa204f7ea0",
+            "",
         ),
         "project/V_aggregate_blocked/spread_float/mysql" => (
             "query",
             33751,
             "34099c20818894e80c4e0e6960d6148dbc78d8f57d428805a0ba08aa112a91ce",
             "00cc3476877e40aefdf5c9af540809c9dd1cff02de7abb1b2f2848abd12d1dcb",
+            "",
+        ),
+        "project/Q_query_parameters/typed_timestamp/mysql" => (
+            "query",
+            33058,
+            "ba7008138f94e07799c1c65d556b2f94157a22c8191fbc2c8f0016d922bbddb7",
+            "2c970535861da3c18fbb6cd756b18ccdf0834de52ad7249e3526d4de3c94acc9",
+            r#"["since","Timestamp",false],["day","Date",false],["floor","Decimal",false]"#,
         ),
         "project/F_float_values/fe_all/mysql" => (
             "query",
             46455,
             "eef388c8c66d2f4c641411d509fc4203bcc052dc0cd5505bfc0c735e46b46bc3",
             "1c3d8f3b6ddcb021a4cc9eb8b5737b8dda81cf40188703403f8d538a45ecf2aa",
+            "",
         ),
         "project/F_float_values/fi_negative/mysql" => (
             "query",
             34184,
             "065d37b592db02834c0120a3c28bd84e1d30d2e787a2ed47fda9a98fe2b2b19f",
             "f82f1c1ae2750d693fae8ee3173da0dc266a9bf4968640b02992baf2f635ac6b",
+            "",
         ),
         "project/F_float_values/fv_union/mysql" => (
             "query",
             15239,
             "2fae9a38557147fbe7db5163e880e5e8958ba272c42ac0c856b46e774fbe37c8",
             "b27bf81440fd0c2d44ae750e527a1ed1be697955771c7abb4786c691ca9dd69f",
+            "",
         ),
         _ => return None,
     };
@@ -139,12 +152,12 @@ fn admitted_mysql(id: &str) -> Option<Value> {
         r#"{{
             "status": "VERIFIED",
             "main_emits": false,
-            "live": {{"value": ["main.pietto","{kind}","result","mysql","8.4.12","preserve",[],[]]}},
+            "live": {{"value": ["main.pietto","{kind}","result","mysql","8.4.12","preserve",[],[{parameters}]]}},
             "export": {{"value": [
                 {length}, "{pin}", "{producer}",
                 "7b87e7b41085301c44f1a06afa3bdec26c3060837f2e24fabfbc208aa9c7eeae"
             ]}},
-            "load": {{"value": ["main.pietto","{kind}","result","mysql","8.4.12","preserve",[],[]]}}
+            "load": {{"value": ["main.pietto","{kind}","result","mysql","8.4.12","preserve",[],[{parameters}]]}}
         }}"#
     );
     Some(loads(&PyStr::from(json.as_str()), &mut Hooks::default()).expect("MySQL bundle facts"))

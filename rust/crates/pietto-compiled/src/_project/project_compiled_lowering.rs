@@ -439,9 +439,11 @@ pub fn _emit_compiled(
         bodies: IndexMap::new(),
         inline_bodies: IndexMap::new(),
         inline_units: HashSet::new(),
+        again: false,
         scopes: Vec::new(),
         captures: Vec::new(),
         subject_records: IndexSet::new(),
+        result_subjects: HashMap::new(),
     };
     let sources = lowering.sources(&active, &document, meaning.as_ref())?;
     lowering.bind_uses(&active)?;
@@ -602,9 +604,13 @@ struct Lowering<'a> {
     bodies: IndexMap<Address, Unit>,
     inline_bodies: IndexMap<Address, Unit>,
     inline_units: HashSet<Address>,
+    /// Whether the operand being built is a further writing of one that is built.
+    again: bool,
     scopes: Vec<(Address, Address, Arc<SQLSymbol>)>,
     captures: Vec<Capture>,
     subject_records: IndexSet<Arc<CompiledIRReference>>,
+    /// The references that each result unit adds, which every writing of its let shares.
+    result_subjects: HashMap<Address, Vec<Arc<CompiledIRReference>>>,
 }
 
 impl<'a> Lowering<'a> {
@@ -1049,10 +1055,27 @@ impl<'a> Lowering<'a> {
         let Some(identity) = self.plan.expression_identities.get(address).cloned() else {
             return fail("COMPILED_EXPRESSION_IDENTITY");
         };
+        let original = RowOriginal::Identity(identity);
+        let mut repeats = Vec::new();
+        let tag = &fact.value_type.resolved_type.name;
+        let constant = rows::constant_width(&operands);
+        let (callee, count) = (original.callee_name(), operands.len());
+        for (position, again) in
+            rows::written_operand_order(&self.family, kind, callee, tag, count, constant)
+        {
+            if again && rows::holds_placeholder(&operands[position]) {
+                let argument = addr(&arguments[position])?;
+                let outer = std::mem::replace(&mut self.again, true);
+                let value = self.scalar(argument, r#use, producer, join_contexts);
+                self.again = outer;
+                repeats.push(value?);
+            }
+        }
         Ok(RowValue::SQLOperation(Arc::new(SQLOperation {
-            original: RowOriginal::Identity(identity),
+            original,
             kind: kind.to_owned(),
             operands,
+            repeats,
             realization: realization(&fact)?,
         })))
     }
@@ -1408,7 +1431,7 @@ impl<'a> Lowering<'a> {
         self.captures.push(scope);
         let mut result = Ok(());
         for (position, unit_address) in chain.iter().rev().enumerate() {
-            if self.inline_bodies.contains_key(unit_address) {
+            if !self.again && self.inline_bodies.contains_key(unit_address) {
                 result = fail("COMPILED_INLINE_REUSE");
                 break;
             }
@@ -2004,12 +2027,14 @@ impl<'a> Lowering<'a> {
                 ) else {
                     return fail("COMPILED_COLLECT_READ");
                 };
-                arguments.push((Some(CompiledArgument::Nested(read)), Vec::new(), Vec::new()));
+                let read = Some(CompiledArgument::Nested(read));
+                arguments.push((read, Vec::new(), Vec::new(), Vec::new()));
                 continue;
             }
             if expression.address.kind == "read" {
                 let value = self.scalar(&expression.address, Some(r#use), Some(producer), None)?;
-                arguments.push((Some(CompiledArgument::Value(value)), Vec::new(), Vec::new()));
+                let value = Some(CompiledArgument::Value(value));
+                arguments.push((value, Vec::new(), Vec::new(), Vec::new()));
                 continue;
             }
             if expression.address.kind != "aggregate_value" {
@@ -2019,16 +2044,25 @@ impl<'a> Lowering<'a> {
             let order_by = items(expression.get("order_by")?)?;
             let first = match children.first() {
                 None => None,
-                Some(child) => Some(CompiledArgument::Value(self.scalar(
-                    addr(child)?,
-                    Some(r#use),
-                    Some(producer),
-                    None,
-                )?)),
+                Some(child) => {
+                    Some(self.scalar(addr(child)?, Some(r#use), Some(producer), None)?)
+                }
             };
             let mut rest = Vec::new();
             for child in children.iter().skip(1) {
                 rest.push(self.scalar(addr(child)?, Some(r#use), Some(producer), None)?);
+            }
+            let function = text(expression.get("function")?)?;
+            let writings =
+                grouping::operand_repeats(&self.family, function, first.as_ref(), rest.first());
+            let mut repeats = Vec::new();
+            for _ in 0..writings {
+                let mut again = Vec::new();
+                for child in children {
+                    again.push(self.scalar(addr(child)?, Some(r#use), Some(producer), None)?);
+                }
+                let mut again = again.into_iter();
+                repeats.extend(again.next().map(|argument| (argument, again.next())));
             }
             let mut orders = Vec::new();
             for order in order_by {
@@ -2041,7 +2075,7 @@ impl<'a> Lowering<'a> {
                 )?;
                 orders.push((value, text(order.get("direction")?)?.to_owned()));
             }
-            arguments.push((first, rest, orders));
+            arguments.push((first.map(CompiledArgument::Value), rest, orders, repeats));
         }
         Ok(arguments)
     }
@@ -2361,10 +2395,19 @@ impl<'a> Lowering<'a> {
                     .ok_or(SchemaError::Python("ValueError"))?;
                 order_reads.push(self.read_column(addr(read)?, &r#use, &producer)?);
             }
+            let limit = record.get("limit_literal")?;
+            let limit_read = match limit.address().filter(|a| a.kind == "parameter_read") {
+                None => None,
+                Some(read) => match self.scalar(read, Some(&r#use), Some(&producer), None)? {
+                    RowValue::SQLParameterRead(read) => Some(read),
+                    _ => return py("TypeError"),
+                },
+            };
             let Unit::Row(producer_row) = &producer_body else {
                 // shortcut: a result reads its projection's row body.
                 return py("TypeError");
             };
+            let written = self.result_subjects.get(&record.address);
             let (body, extra_subjects) = build_compiled_result_body(
                 self.request(),
                 &definition,
@@ -2376,8 +2419,11 @@ impl<'a> Lowering<'a> {
                 symbol,
                 cte_columns,
                 &order_reads,
+                limit_read,
+                written.map_or(&[], Vec::as_slice),
             )?;
-            self.subject_records.extend(extra_subjects);
+            self.subject_records.extend(extra_subjects.iter().cloned());
+            (self.result_subjects).insert(record.address.clone(), extra_subjects);
             Unit::Result(Arc::new(self.nested_result(
                 body,
                 record,

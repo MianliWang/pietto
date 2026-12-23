@@ -17,7 +17,7 @@
 
 use std::sync::Arc;
 
-use pietto_ast::ast_nodes::{Ast, Definition, GroupByItem, Id, LiteralValue, OrderItem};
+use pietto_ast::ast_nodes::{Ast, Definition, GroupByItem, Id, OrderItem};
 
 use crate::_project::model::{
     ProjectRelationRowSchemaState, ProjectRelationRowSchemaStatus, ProjectRowField,
@@ -40,7 +40,7 @@ use crate::py::{
     DefinitionOrValuesRelationDefEtcab6652, GroupByItemOrOrderItemOrNameExprOrCallExpr,
     ProjectIRScalarFieldOutputOrProjectIRStageScalarFieldOutput,
 };
-use pietto_semantic::semantic::relation_limits::MAX_RELATION_LIMIT;
+use pietto_semantic::semantic::relation_limits::{MAX_RELATION_LIMIT, resolved_limit};
 use pietto_semantic::semantic::window_semantics::WindowFunctionFramePolicy;
 
 /// The schema's fields in order (`tuple(schema.fields.values())`) of a concrete state.
@@ -884,21 +884,12 @@ impl ProjectIRProvidedCardinalityUpperBound {
     ) -> Arc<Self> {
         _validate_relation_evidence(&output, &evidence, "Cardinality bound");
         let (_, limit, _) = derived_clauses(ast, &evidence.owner.definition, "Cardinality bound");
-        let literal = match limit.map(|clause| ast.get(clause).expression) {
-            Some(pietto_ast::ast_nodes::Expr::LiteralExpr(id)) => &ast.get(id).value,
-            _ => panic!("ValueError: Cardinality bound requires an exact static integer LIMIT."),
-        };
-        let upper_bound = match literal {
-            LiteralValue::Int(value) => value
-                .decimal_unlimited()
-                .parse::<i64>()
-                .ok()
-                .filter(|value| (0..=MAX_RELATION_LIMIT).contains(value)),
-            _ => None,
-        };
-        let Some(upper_bound) = upper_bound else {
+        let Some((_, value)) =
+            limit.and_then(|clause| resolved_limit(ast, ast.get(clause).expression))
+        else {
             panic!("ValueError: Cardinality bound requires a valid static LIMIT.");
         };
+        let upper_bound = value.unwrap_or(MAX_RELATION_LIMIT);
         Arc::new(Self {
             output,
             evidence,

@@ -2295,19 +2295,14 @@ def test_a_full_join_on_two_types_emits_from_a_single_file(tmp_path, target):
     """A single file takes a FULL JOIN on Int fields of its two sides alone, so the test
     goes into the key of its side, or with both sides into the pairs of their keys."""
     fields, key = _FULL_FIELDS[target]
-    project, parameter = {
-        "postgres": (
-            "project",
-            " in place of a literal beside a Date or Decimal field, read a header parameter"
-            " of the field's type in the key, in a `let` block; otherwise,",
-        ),
-        "mysql": ("MySQL project", ""),
-    }[target]
+    project = {"postgres": "project", "mysql": "MySQL project"}[target]
     hint = (
         f"A FULL JOIN `on` takes only `==` and `same_value`, joined by `and`, between {fields}. Put a"
         f" test over one side in {key}, in an earlier query that the JOIN reads, such as"
         f" `k = id if region == 3 else None`. No {project} compares these types:"
-        f"{parameter} {probe.SINGLE_FILE};"
+        " in place of a literal beside a Date or Decimal field, read a header parameter"
+        " of the field's type in the key, in a `let` block; otherwise,"
+        f" {probe.SINGLE_FILE};"
         " docs/project-package.md#a-full-join-as-a-union-all shows its FULL JOIN."
     )
     keyed = "{}select id, k = id if {} else None\n"

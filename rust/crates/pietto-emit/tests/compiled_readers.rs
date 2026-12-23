@@ -140,11 +140,6 @@ fn readers_match_the_oracle() {
                 rows::mysql_compiled_float_join_statement(map, entry),
                 shown_set,
             ),
-            "mysql_compiled_typed_cells" => {
-                shown(rows::mysql_compiled_typed_cells(map, entry), |typed| {
-                    typed.to_string()
-                })
-            }
             "mysql_s03_compiled" => shown(rows::mysql_s03_compiled(map, entry), shown_set),
             "_mysql_s03_compiled" => shown(rows::_mysql_s03_compiled(map, entry), shown_set),
             "mysql_g8_compiled" => shown(rows::mysql_g8_compiled(map, entry), shown_set),

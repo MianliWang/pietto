@@ -635,7 +635,7 @@ pub fn _verify_compiled_emission<E: ExecArtifactPort>(
         let outputs = items(record.get("outputs")?)?.len() as i64;
         let distinct = truthy(record.get("distinct")?);
         let ordering = items(record.get("ordering")?)?.len() as i64;
-        let limit = !record.get("limit")?.is_none();
+        let limit = !record.get("limit_literal")?.is_none();
         let boundary_count = i64::from(distinct) + i64::from(ordering > 0) + i64::from(limit);
         if distinct {
             extra_keys.insert(("result_distinct".to_owned(), base));
@@ -707,6 +707,7 @@ pub fn _verify_compiled_emission<E: ExecArtifactPort>(
         spread_cell,
         inline_units,
         observed_bodies: HashMap::new(),
+        again: false,
         used_parameters: Vec::new(),
         current_bodies: Vec::new(),
         capture_scopes: Vec::new(),
@@ -820,6 +821,8 @@ struct Emission<'a> {
     spread_cell: Option<Address>,
     inline_units: HashSet<Address>,
     observed_bodies: HashMap<Address, Unit>,
+    /// Whether the operand being checked is a further writing of one that is checked.
+    again: bool,
     used_parameters: Vec<Arc<NativeUse>>,
     current_bodies: Vec<Unit>,
     capture_scopes: Vec<CaptureScope>,
@@ -956,7 +959,7 @@ impl<'a> Emission<'a> {
                 && chain.iter().all(ast::inline_body)
                 && addresses
                     .iter()
-                    .all(|a| !self.observed_bodies.contains_key(a)),
+                    .all(|a| self.again || !self.observed_bodies.contains_key(a)),
             category,
         )?;
         self.capture_scopes.push(scope);
@@ -1386,24 +1389,37 @@ impl<'a> Emission<'a> {
             .map(|child| cx.fact(child))
             .collect::<R<Vec<_>>>()?;
         let civil = civil_literals(role, token, &facts);
-        for position in rows::rendered_operand_order(kind, children.len()) {
+        let written = operation.written();
+        let positions = rows::written_operand_order(
+            self.family(),
+            kind,
+            operation.original.callee_name(),
+            &operation.realization.tag,
+            children.len(),
+            rows::constant_width(&operation.operands),
+        );
+        let mut repeats = 0;
+        for (operand, (position, again)) in written.into_iter().zip(positions) {
+            if again {
+                if !rows::holds_placeholder(&operation.operands[position]) {
+                    continue;
+                }
+                repeats += 1;
+            }
             if civil[position].is_some() {
-                self.literal(
-                    &operation.operands[position],
-                    &children[position],
-                    civil[position],
-                )?;
+                self.literal(operand, &children[position], civil[position])?;
                 continue;
             }
-            self.scalar(
-                &operation.operands[position],
-                &children[position],
-                producer,
-                r#use,
-                join_contexts,
-            )?;
+            let outer = self.again;
+            self.again |= again;
+            let checked = self.scalar(operand, &children[position], producer, r#use, join_contexts);
+            self.again = outer;
+            checked?;
         }
-        Ok(())
+        Ok(need(
+            operation.repeats.len() == repeats,
+            "EMISSION_OPERATION",
+        )?)
     }
 
     /// A literal, cast to its own type, or to the `Date` or `Timestamp` that a `Text` literal
@@ -1883,6 +1899,13 @@ impl<'a> Emission<'a> {
                     "EMISSION_UNIT",
                 )?;
                 super::verify_compiled_result_unit(body, record, cx, &self.observed_bodies, index)?;
+                if let Unit::Result(result) = body
+                    && let Some(read) = result.limit.as_ref().and_then(|limit| limit.parameter())
+                {
+                    let read = RowValue::SQLParameterRead(read.clone());
+                    let operand = addr(record.get("limit_literal")?)?;
+                    self.scalar(&read, operand, None, None, None)?;
+                }
                 self.observed_bodies
                     .insert(record.address.clone(), body.clone());
                 return Ok(());
@@ -2099,6 +2122,21 @@ impl<'a> Emission<'a> {
                                 Some(r#use),
                                 None,
                             )?;
+                        }
+                    }
+                    let frame = cx.rec(described.get("specification")?)?.get("frame")?;
+                    if let (Some(actual), false) = (&column.specification.frame, frame.is_none()) {
+                        for (leaf, at) in actual.parameters.iter().zip([1, 2]) {
+                            let offset = super::nth(&super::nth(frame, at)?, 1)?;
+                            let described = offset.address().filter(|a| a.kind == "parameter_read");
+                            need(
+                                leaf.is_some() == described.is_some(),
+                                "EMISSION_FRAME_OFFSET",
+                            )?;
+                            if let (Some(leaf), Some(offset)) = (leaf, described) {
+                                let leaf = RowValue::SQLParameterRead(leaf.clone());
+                                self.scalar(&leaf, offset, Some(producer), Some(r#use), None)?;
+                            }
                         }
                     }
                 }
@@ -2402,6 +2440,19 @@ impl<'a> Emission<'a> {
                     Some(r#use),
                     None,
                 )?;
+            }
+            let test = column.delimiter.as_ref();
+            need(
+                column.repeats.len()
+                    == grouping::operand_repeats(family, function, Some(argument), test),
+                "EMISSION_AGGREGATE_ARGUMENT",
+            )?;
+            for (argument, test) in &column.repeats {
+                self.scalar(argument, first, Some(producer), Some(r#use), None)?;
+                if let Some(test) = test {
+                    let address = get(&arguments, 1)?;
+                    self.scalar(test, address, Some(producer), Some(r#use), None)?;
+                }
             }
             for (order, address) in column.order_by.iter().zip(order_by.iter()) {
                 let described = cx.rec(address)?;

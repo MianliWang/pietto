@@ -11,9 +11,9 @@ use pietto_emit::_project::project_sql_emission_ast::{OrCompiled, Producer, RowB
 use pietto_emit::_project::project_sql_emission_joins::{self as joining, JoinInput, JoinOutput};
 use pietto_emit::_project::project_sql_emission_nested as collecting;
 use pietto_emit::_project::project_sql_emission_results::{
-    CompiledResultBoundary, PortObject, ResultBlock,
+    CompiledResultBoundary, LimitValue, PortObject, ResultBlock,
 };
-use pietto_emit::_project::project_sql_emission_rows::PlanRef;
+use pietto_emit::_project::project_sql_emission_rows::{self as rows, PlanRef};
 use pietto_emit::_project::project_sql_emission_rows::{Realization, StageColumn};
 use pietto_emit::_project::project_sql_emission_scopes::{PortOrCompiled, Terminal};
 use pietto_emit::_project::project_sql_emission_values::ValuesOutputColumn;
@@ -111,10 +111,11 @@ pub fn verify_compiled_result_unit(
     let distinct = truthy(record.get("distinct")?);
     let ordering = items(record.get("ordering")?)?;
     let limit = record.get("limit")?;
+    let operand = record.get("limit_literal")?;
     let kinds: Vec<&str> = [
         ("result_distinct", distinct),
         ("result_order", !ordering.is_empty()),
-        ("result_limit", !limit.is_none()),
+        ("result_limit", !operand.is_none()),
     ]
     .into_iter()
     .filter(|(_, enabled)| *enabled)
@@ -155,22 +156,26 @@ pub fn verify_compiled_result_unit(
         }
         need(ok, "RESULT_DISTINCT_FIELDS")?;
     }
-    match (limit, &body.limit) {
-        (Value::None, None) => {}
-        (Value::None, Some(_)) => need(false, "RESULT_LIMIT")?,
-        (value, actual) => {
-            let ok = match (value, actual) {
-                (Value::Int(n), Some(actual)) => {
-                    pietto_semantic::semantic::relation_limits::valid_resolved_limit(Some(
-                        &pyvalue::PyInt::from(*n),
-                    )) && actual.value == *n
-                        && matches!(&actual.limit, OrCompiled::Compiled(l) if l.value == Some(*n))
-                        && boundary_is(&actual.limit, cx.extra("result_limit", base)?)
-                }
-                _ => false,
-            };
-            need(ok, "RESULT_LIMIT")?;
-        }
+    need(body.limit.is_none() == operand.is_none(), "RESULT_LIMIT")?;
+    if let Some(actual) = &body.limit {
+        let read = matches!(operand, Value::Address(a) if a.kind == "parameter_read");
+        let value = match (limit, &actual.value) {
+            (Value::Int(n), LimitValue::Static(value)) if n == value && !read => {
+                Some(*n).filter(|n| {
+                    let n = pyvalue::PyInt::from(*n);
+                    pietto_semantic::semantic::relation_limits::valid_resolved_limit(Some(&n))
+                })
+            }
+            // The placeholder itself is checked with the unit's native uses.
+            (Value::None, LimitValue::Parameter(_)) if read => None,
+            _ => return need(false, "RESULT_LIMIT").map_err(Into::into),
+        };
+        need(
+            value.is_none() == read
+                && matches!(&actual.limit, OrCompiled::Compiled(l) if l.value == value)
+                && boundary_is(&actual.limit, cx.extra("result_limit", base)?),
+            "RESULT_LIMIT",
+        )?;
     }
     need(body.columns.len() == outputs.len(), "RESULT_COLUMNS")?;
     for (position, (column, address)) in body.columns.iter().zip(outputs.iter()).enumerate() {
@@ -518,6 +523,19 @@ impl WindowCheck<'_> {
                         .ok_or(SchemaError::Python("KeyError"))?;
                     bounds.push((kind.to_owned(), spelling.to_owned()));
                 } else {
+                    let suffix = (windowing::OFFSET_BOUNDS.iter())
+                        .find(|(k, _)| *k == kind)
+                        .map(|(_, s)| *s)
+                        .ok_or(SchemaError::Python("KeyError"))?;
+                    if let Some(read) = address.address().filter(|a| a.kind == "parameter_read") {
+                        // The leaf itself is checked with the unit's native uses. Its value is
+                        // known at a binding; before it 1 stands for any but 0.
+                        let proven = (cx.facts.get(read))
+                            .and_then(|fact| rows::bound_count(fact.realization.as_ref()?));
+                        bounds.push((kind.to_owned(), suffix.to_owned()));
+                        offsets.push((kind.to_owned(), i128::from(proven.unwrap_or(1))));
+                        continue;
+                    }
                     let number = match cx.rec(address)?.get("value")? {
                         Value::Scalar(scalar) => match &scalar.value {
                             pietto_project_base::_project::project_compiled_schema::ScalarValue::Int(n) => Some(*n),
@@ -528,10 +546,6 @@ impl WindowCheck<'_> {
                     let Some(number) = number.filter(|n| *n >= 0) else {
                         return need(false, "WINDOW_FRAME_OFFSET").map_err(Into::into);
                     };
-                    let suffix = (windowing::OFFSET_BOUNDS.iter())
-                        .find(|(k, _)| *k == kind)
-                        .map(|(_, s)| *s)
-                        .ok_or(SchemaError::Python("KeyError"))?;
                     bounds.push((kind.to_owned(), format!("{number} {suffix}")));
                     offsets.push((kind.to_owned(), i128::from(number)));
                 }

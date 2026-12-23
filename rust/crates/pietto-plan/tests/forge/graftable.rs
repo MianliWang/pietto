@@ -159,7 +159,7 @@ graftable! {
     pietto_plan::_project::project_sql_plan_results::ProjectSQLOrderExpression { r#ref, item, position, expression, value_type, operands, r#use }
     pietto_plan::_project::project_sql_plan_results::ProjectSQLOrderUse { r#ref, item, position, source, scope, ports, requirement }
     pietto_plan::_project::project_sql_plan_results::ProjectSQLHiddenOrderRequirement { r#ref, item, scope, source, proof, properties, determinants, requested, input_images, value_type }
-    pietto_plan::_project::project_sql_plan_results::ProjectSQLResultLimit { r#ref, boundary, source, clause, literal, value, row_count_upper_bound, maximum }
+    pietto_plan::_project::project_sql_plan_results::ProjectSQLResultLimit { r#ref, boundary, source, clause, operand, parameter, value, row_count_upper_bound, maximum }
     pietto_plan::_project::project_sql_plan_results::ProjectSQLResultExport { r#ref, definition, canonical, port }
     pietto_plan::_project::project_sql_plan_results::ProjectSQLResultDemand { r#ref, subject, kind, witness, origin }
     pietto_plan::_project::project_sql_plan_results::ResultOriginContext { definitions, boundaries, distincts, orders, items }
@@ -208,7 +208,7 @@ graftable! {
     pietto_plan::_project::project_sql_plan_windows::ProjectSQLWindow { r#ref, block, definition, position, source, selected, authored, effective, function, context, inputs, uses, arguments, result, value_type, policy }
     pietto_plan::_project::project_sql_plan_windows::ProjectSQLWindowUse { r#ref, window, source, role, position, role_position, expression, input, binding, value_type }
     pietto_plan::_project::project_sql_plan_windows::ProjectSQLWindowArgument { r#ref, window, position, role, expression, value_type, r#use, parameter }
-    pietto_plan::_project::project_sql_plan_windows::ProjectSQLWindowPolicy { r#ref, window, specification, partitions, orders, modifiers, named_use, namespace, ranking, distribution, bucket_count, navigation, frame_value, ir_operator, ir_policy, ir_effect }
+    pietto_plan::_project::project_sql_plan_windows::ProjectSQLWindowPolicy { r#ref, window, specification, partitions, orders, modifiers, named_use, namespace, ranking, distribution, bucket_count, navigation, frame_value, frame_parameters, ir_operator, ir_policy, ir_effect }
     pietto_plan::_project::project_sql_plan_windows::ProjectSQLQualifySite { r#ref, owner, block, role, ordinal, occurrence, evidence, aggregate, references }
     pietto_plan::_project::project_sql_plan_windows::ProjectSQLWindowReference { r#ref, site, expression, value_type, reference, port, symbol }
     pietto_plan::_project::project_sql_plan_windows::ProjectSQLWindowProjection { r#ref, window, block, semantic, source, input, export }

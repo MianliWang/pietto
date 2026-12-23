@@ -349,7 +349,7 @@ fn test_the_ast_rules_keep_each_window_to_its_tier() {
     assert!(count.frame.is_some() && total.frame.is_some());
     let sliding = Arc::new(SQLiteFrame {
         unit: "rows".into(),
-        start: ("offset_preceding".into(), Some(1)),
+        start: ("offset_preceding".into(), Some(Count::Static(1))),
         ..(**total.frame.as_ref().unwrap()).clone()
     });
     assert!(holds("s", win(total.clone()), same));
@@ -375,21 +375,21 @@ fn test_the_ast_rules_keep_each_window_to_its_tier() {
     let mut navigation = total.clone();
     navigation.function = "lag".into();
     navigation.frame = None;
-    navigation.count = Some((0, 0));
+    navigation.count = Some((Count::Static(0), 0));
     assert!(holds("s", win(navigation.clone()), same));
-    navigation.count = Some((-1, 0));
+    navigation.count = Some((Count::Static(-1), 0));
     assert!(!holds("s", win(navigation.clone()), same));
     navigation.function = "nth_value".into();
     navigation.frame = total.frame.clone();
     navigation.count = None;
     assert!(!holds("s", win(navigation.clone()), same));
-    navigation.count = Some((0, 0));
+    navigation.count = Some((Count::Static(0), 0));
     assert!(!holds("s", win(navigation), same));
     let mut buckets = rank.clone();
     buckets.function = "ntile".into();
-    buckets.count = Some((2, 0));
+    buckets.count = Some((Count::Static(2), 0));
     assert!(holds("r", win(buckets.clone()), same));
-    buckets.count = Some((0, 0));
+    buckets.count = Some((Count::Static(0), 0));
     assert!(!holds("r", win(buckets), same));
     // A window reads a column, never arithmetic.
     assert!(total.argument.is_some());
@@ -641,7 +641,7 @@ fn test_the_verifier_keeps_the_checks_of_a_float_value() {
             false,
             window(&|n| {
                 let frame = n.frame.as_mut().expect("a frame");
-                Arc::make_mut(frame).start = ("offset_preceding".into(), Some(1));
+                Arc::make_mut(frame).start = ("offset_preceding".into(), Some(Count::Static(1)));
             }),
         ),
     ] {

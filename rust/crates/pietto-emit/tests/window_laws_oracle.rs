@@ -77,6 +77,7 @@ fn window_laws_match_the_oracle() {
                     start: ("current_row".to_owned(), "CURRENT ROW".to_owned()),
                     end: ("current_row".to_owned(), "CURRENT ROW".to_owned()),
                     exclusion: text(get(&doc, "exclusion")).map(|name| exclusion(&name)),
+                    parameters: [None, None],
                 };
                 let target = text(get(&doc, "target")).expect("target");
                 // MySQL has gained the GROUPS frame without an offset since the dump, but no EXCLUDE.
@@ -174,6 +175,7 @@ fn a_mysql_groups_frame_takes_no_offset() {
             start,
             end,
             exclusion: None,
+            parameters: [None, None],
         };
         let detail = windowing::frame_problem(Some(&frame), "mysql").map(|(_, detail)| detail);
         let expected = refused.then_some("window_frame_groups_not_admitted");
@@ -201,6 +203,7 @@ fn recovery_opens_no_mysql_group_frame_or_text_count() {
         start: ("current_row".to_owned(), "CURRENT ROW".to_owned()),
         end: ("current_row".to_owned(), "CURRENT ROW".to_owned()),
         exclusion: None,
+        parameters: [None, None],
     };
     let flag = Realization::new(
         "Bool",

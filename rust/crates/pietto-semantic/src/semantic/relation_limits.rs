@@ -5,6 +5,9 @@ use std::sync::Arc;
 use pietto_ast::ast_nodes::{Ast, Definition, Expr, Id, LiteralValue, Script};
 use pietto_diag::errors::{Diagnostic, Severity, SourceLocation};
 
+use crate::py::LiteralExprOrParameterRefExpr;
+use crate::semantic::window_navigation_analysis::_is_count_parameter;
+
 /// py: `semantic/relation_limits.py:8`
 pub const MAX_RELATION_LIMIT: i64 = 9223372036854775807;
 
@@ -50,12 +53,27 @@ pub fn check_relation_limits(ast: &Ast, script: Id<Script>) -> Vec<Arc<Diagnosti
 
 /// py: `semantic/relation_limits.py:40`
 pub fn _is_valid_limit(ast: &Ast, expression: Expr) -> bool {
+    resolved_limit(ast, expression).is_some()
+}
+
+/// A valid LIMIT operand with its static value. A count parameter has none: each binding is
+/// checked against the target's interval.
+pub fn resolved_limit(
+    ast: &Ast,
+    expression: Expr,
+) -> Option<(LiteralExprOrParameterRefExpr, Option<i64>)> {
     match expression {
         Expr::LiteralExpr(id) => match &ast.get(id).value {
-            LiteralValue::Int(value) => valid_resolved_limit(Some(value)),
-            _ => false,
+            LiteralValue::Int(value) if valid_resolved_limit(Some(value)) => {
+                let value = value.decimal_unlimited().parse().ok()?;
+                Some((LiteralExprOrParameterRefExpr::LiteralExpr(id), Some(value)))
+            }
+            _ => None,
         },
-        _ => false,
+        Expr::ParameterRefExpr(id) if _is_count_parameter(ast, expression) => {
+            Some((LiteralExprOrParameterRefExpr::ParameterRefExpr(id), None))
+        }
+        _ => None,
     }
 }
 

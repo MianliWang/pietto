@@ -1834,9 +1834,8 @@ may reuse admitted selected outputs; they gain no new expression syntax.
 MySQL project emission admits an authored outer composition when it admits
 each of its aggregates and scalars alone.
 The existing two-query route remains available within its target's existing
-rules. Project Decimal `avg`, nested aggregates and new SELECT parameter
-positions are not admitted; parameter reads there remain PIE-S2355. A legal
-WHERE parameter stays legal beside composition, but an emission observation
+rules. Project Decimal `avg` and nested aggregates are not admitted. A
+parameter may stand in a composition, but an emission observation
 containing parameter reads remains `OUTSIDE_SCHEMA` for portable export.
 When one authored literal has a specialized use across SELECT and HAVING,
 all reads derived from that identity preserve its value. Equal literal text
@@ -2029,24 +2028,27 @@ integer extremum is cast to `SIGNED`. [Windows](language.md#windows) states
 their results.
 
 PostgreSQL projects also emit signed-`Int` `/` and `%`, same-type `Float`
-`/` and exact binary64 `%`, and a static `Text` literal default of `lag` or
+`/` and exact binary64 `%`, and a `Text` literal or header parameter as the default of `lag` or
 `lead`, when their physical realization and required evidence close. A zero
 divisor raises the PostgreSQL error 22012; Float arithmetic can also fail
 with checked 22003. MySQL projects emit `Float` `/` of two finite `my_double`
 values under a guard that raises error 1690 where PostgreSQL fails
-([Float division](language.md#float-division)). MySQL projects accept a static `Text` default for
+([Float division](language.md#float-division)). MySQL projects accept such a `Text` default for
 `lag` and `lead` over a `VARCHAR` or `CHAR` column with `utf8mb4_0900_bin` and NO PAD.
 The result width is the greater of the input's VARCHAR length and the
 literal's UTF-8 byte length. Both must be at most 512. The logical value
 bound uses the character count of the literal. Wider results can appear
-as BLOB through a derived table and stay blocked with PIE-B1003.
+as BLOB through a derived table and stay blocked with PIE-B1003. A header
+parameter as the default gives the width when it is bound, up to 16383
+characters: a longer value fails with `PIE-R1004` `slot_value_out_of_range`
+before a connection.
 
 MySQL projects also emit signed-`Int` `/` (as `DIV`) and `%`, whose zero
 divisor raises error 1690 under a guard unless the dividend is NULL
 ([Int division](language.md#int-division)), and `Float %` over two `DOUBLE`
 fields in the `0.1.12` (Phase77 S15) cell that the [language page](language.md)
 states, where a zero divisor returns NULL.
-Nonliteral Text defaults remain refused.
+A `Text` default that a field gives remains refused.
 
 `check --project` also accepts the following forms, which
 `emit-sql --project` reports BLOCKED on both dialects whatever the contract
@@ -2055,7 +2057,7 @@ declares:
 - a comparison of a `Float` with an `Int` (`price > 1`; write `price > 1.0`)
   or of a `Decimal` value with a literal (`amount > 1.5`);
 - `Decimal` division outside a SELECT item (below);
-- a nonliteral `Text` default of `lag` or `lead` (a header parameter or field);
+- a `Text` default of `lag` or `lead` that a field gives;
 - `Int` arithmetic whose range lies wholly outside signed 64 bits, such as
   `9223372036854775807 + 1`, with `PIE-B1002`.
   The range uses the storage type, not the declared `int_range`. On
@@ -2313,8 +2315,7 @@ query orders_and_customers:
   the first.
 - No query of a project compares two types but a Date and a Timestamp, Decimals
   of two precisions or scales, such as `amount > 1.5`, or, on MySQL, two Float
-  fields. On PostgreSQL a header parameter of the field's type can stand for that
-  literal in `k`.
+  fields. A header parameter of the field's type can stand for that literal in `k`.
   Otherwise emit from a single file. It takes a FULL JOIN on Int fields of its two
   sides, such as `k`, and no `union all`. For a test over both sides, a query
   pairs their unique keys first, as `pairs` does here:
@@ -2353,10 +2354,11 @@ query orders_over_credit:
 
 #### A filter that reads a header parameter
 
-After the last JOIN `any(...)` reads no header parameter, no earlier query has
-the parameter, and a query with a `let` block takes no `any(...)`. The filter
-becomes a JOIN in a `let` block, and so does a filter that reads a column of a
-JOIN on a parameter:
+After the last JOIN `any(...)` reads a header parameter like any other value. It
+cannot stand there where a RIGHT or FULL JOIN follows the filter, no earlier query
+has the parameter, and a query with a `let` block takes no `any(...)`. There the
+filter becomes a JOIN in a `let` block, and so does a filter that reads a column of
+a JOIN on a parameter. These two show the form before a LEFT JOIN:
 
 ```pietto PIE-S2346 PIE-S2345 PIE-S2346 PIE-S2345
 shape Order:

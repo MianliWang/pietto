@@ -389,7 +389,8 @@ fn lines(raw: &str) -> Vec<String> {
                             return Err(Skip);
                         }
                         let value = scalar(&RecordValue::Address(expression.address.clone()))?;
-                        arguments.push((Some(CompiledArgument::Value(value)), vec![], vec![]));
+                        let value = Some(CompiledArgument::Value(value));
+                        arguments.push((value, vec![], vec![], vec![]));
                         continue;
                     }
                     if expression.address.kind != "aggregate_value" {
@@ -416,7 +417,7 @@ fn lines(raw: &str) -> Vec<String> {
                             direction.clone(),
                         ));
                     }
-                    arguments.push((argument, delimiters, order_by));
+                    arguments.push((argument, delimiters, order_by, vec![]));
                 }
                 Ok(arguments)
             })();

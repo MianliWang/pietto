@@ -183,6 +183,9 @@ pub const _MYSQL_CELL_PLAN_TABLES: &[&str] = &[
     "literal_sites",
     "operands",
     "origins",
+    // A header parameter stands wherever a literal of its type does (Q38), so none keeps a
+    // statement from a cell.
+    "parameters",
     "projections",
     "result_exports",
     "result_ports",
@@ -244,9 +247,6 @@ pub const _MYSQL_CLAUSE_AUTHORED: &[&str] = &[
 
 /// py: `_project/project_sql_emission_rows.py:221`
 pub const MYSQL_SUM_HAVING_KEY_KINDS: &[&str] = &["my_bigint", "my_int"];
-
-/// py: `_project/project_sql_emission_rows.py:225`
-pub const MYSQL_SUM_HAVING_PARAMETER_COMPARISONS: &[&str] = &[">", ">="];
 
 /// py: `_project/project_sql_emission_rows.py:230`
 pub const _MYSQL_UPSTREAM_CARRIERS: &[(&str, &str)] = &[
@@ -325,17 +325,16 @@ pub fn mysql_checked_query(
     lets: bool,
     clauses: bool,
     organized: bool,
-    parameters: bool,
     joins: bool,
 ) -> bool {
     use pietto_plan::py::ProjectSQLBoundaryOrProjectSQLJoinTail as Boundary;
     let middle: &[Stage] = if aggregate { &[Stage::Aggregate] } else { &[] };
-    // MC G6: JOIN rows take no G3 clause, G4 organization or G5 placeholder.
+    // MC G6: JOIN rows take no G3 clause, G4 organization or bind-safe slot.
     let joined = joins && !plan.joins.is_empty();
-    let (slots, clauses, organized, parameters) = if joined {
-        (false, false, false, false)
+    let (slots, clauses, organized) = if joined {
+        (false, false, false)
     } else {
-        (slots, clauses, organized, parameters)
+        (slots, clauses, organized)
     };
     let levels = if AS_MAIN.get() || plan.blocks.len() > plan.let_values.len() + 7 {
         None
@@ -410,7 +409,7 @@ pub fn mysql_checked_query(
             Some(body) => body.set.iter().any(|name| {
                 !_MYSQL_CELL_AUTHORED.contains(name)
                     && !(clauses && !upstream && _MYSQL_CLAUSE_AUTHORED.contains(name))
-                    && !(parameters && !upstream && *name == "parameters")
+                    && !(!upstream && *name == "parameters")
                     && !(organized && *name == "named_windows")
                     // MC G6: each JOIN's binding `let x = S` is a naming declaration beside the
                     // value `let`s.
@@ -451,7 +450,6 @@ pub fn mysql_checked_query(
             *held
                 && !_MYSQL_CELL_PLAN_TABLES.contains(name)
                 && !(slots && _MYSQL_SLOT_PLAN_TABLES.contains(name))
-                && !(parameters && *name == "parameters")
                 && !(lets && *name == "let_values")
                 && !(clauses && _MYSQL_CLAUSE_PLAN_TABLES.contains(name))
                 && !(joined && _MYSQL_JOIN_PLAN_TABLES.contains(name))
@@ -928,11 +926,18 @@ pub fn mysql_join_law(
             } else if !((operator == ">" || operator == ">=")
                 && join.kind.value() != "right"
                 && matches!(&left, Some((1, Some(crate::py::BoolOrStr::Bool(false)))))
-                && matches!(literal, Some(literal @ PlanExpr::ProjectSQLLiteral(l))
-                    if value_tag(literal).as_deref() == Some("Int")
-                        && unsigned_literal(&ast.get(l.expression).value)
-                        && ast.inlined_arguments(Expr::LiteralExpr(l.expression)).is_empty()
-                        && written(&ast.get(l.expression).span)))
+                && match literal {
+                    Some(literal @ PlanExpr::ProjectSQLLiteral(l)) => {
+                        value_tag(literal).as_deref() == Some("Int")
+                            && unsigned_literal(&ast.get(l.expression).value)
+                            && ast
+                                .inlined_arguments(Expr::LiteralExpr(l.expression))
+                                .is_empty()
+                            && written(&ast.get(l.expression).span)
+                    }
+                    Some(PlanExpr::ProjectSQLParameterRead(read)) => read.parameter.tag == "Int",
+                    _ => false,
+                })
             {
                 return false;
             }
@@ -988,7 +993,7 @@ pub fn mysql_checked_cell(
         && occurrence.raw() == expression.node()
         && !values.is_empty()
         && crate::frames::genexpr(|| values.iter().all(mysql_field))
-        && mysql_checked_query(ast, plan, false, false, false, false, false, false, false)
+        && mysql_checked_query(ast, plan, false, false, false, false, false, false)
 }
 
 /// py: `_project/project_sql_emission_rows.py:684`
@@ -1046,16 +1051,16 @@ pub fn mysql_sum_query(
     if let Some(spy) = crate::_project::forge_hooks::hook::<MysqlSumQuery>("rows.mysql_sum_query") {
         spy(ast, plan, stage, keys, columns);
     }
-    if !mysql_checked_query(ast, plan, true, true, true, true, true, true, true) {
+    if !mysql_checked_query(ast, plan, true, true, true, true, true, true) {
         return false;
     }
     // MC G7: a statement with a conditional sum takes none of G3's clauses, G4's organization,
-    // G5's placeholders or G6's JOINs.
+    // G5's bind-safe slots or G6's JOINs.
     if plan
         .aggregates
         .iter()
         .any(|value| name(value).as_deref() == Some("filtered_sum"))
-        && !mysql_checked_query(ast, plan, true, false, true, false, false, false, false)
+        && !mysql_checked_query(ast, plan, true, false, true, false, false, false)
     {
         return false;
     }
@@ -1285,7 +1290,7 @@ pub fn mysql_sum_smallint(
     {
         return true;
     }
-    own && mysql_checked_query(ast, plan, true, false, false, false, false, false, false)
+    own && mysql_checked_query(ast, plan, true, false, false, false, false, false)
         && plan.aggregates.iter().all(|value| {
             !matches!(
                 function_name(ast, &value.source).as_deref(),
@@ -1298,8 +1303,8 @@ pub fn mysql_sum_smallint(
 }
 
 /// py: `_project/project_sql_emission_rows.py:974`
-/// MC G5: the header parameters and bind-safe slots of an S02 query (see the Python
-/// docstring). Linear in the plan.
+/// MC G5: each bind-safe slot of an S02 query stands in a WHERE. A header parameter stands
+/// wherever a literal of its type does (Q38). Linear in the plan.
 pub fn mysql_sum_placeholders(plan: &ProjectSQLPlan, levels: &[Level<'_>]) -> bool {
     #[cfg(feature = "forge-hooks")]
     if let Some(spy) = crate::_project::forge_hooks::hook::<fn(&ProjectSQLPlan, &[Level<'_>])>(
@@ -1307,20 +1312,9 @@ pub fn mysql_sum_placeholders(plan: &ProjectSQLPlan, levels: &[Level<'_>]) -> bo
     ) {
         spy(plan, levels);
     }
-    if plan.parameters.is_empty() && plan.literal_slots.is_empty() {
+    if plan.literal_slots.is_empty() {
         return true;
     }
-    let parents: std::collections::HashMap<At, &std::sync::Arc<ProjectSQLPlanRef>> = plan
-        .operands
-        .iter()
-        .map(|item| (_at(&item.child), &item.parent))
-        .collect();
-    let r#where: std::collections::HashSet<At> = plan
-        .filters
-        .iter()
-        .filter(|item| filter_role(item) == Role::Where)
-        .map(|item| _at(&item.predicate))
-        .collect();
     let blocks_of = |level: &Level<'_>| -> std::collections::HashSet<At> {
         level.2.iter().map(|block| _at(&block.r#ref)).collect()
     };
@@ -1339,40 +1333,13 @@ pub fn mysql_sum_placeholders(plan: &ProjectSQLPlan, levels: &[Level<'_>]) -> bo
         matches!(expression.site(), ProjectSQLSite::ProjectSQLExpressionSite(site)
             if site.role == Role::Where && blocks.contains(&_at(&site.block)))
     };
-    // Every operation above `expression` has a Bool result, up to a WHERE predicate.
-    let guarded = |expression: &PlanExpr| {
-        let mut reference = expression.r#ref();
-        for _ in 0..plan.expressions.len() {
-            let Some(parent) = parents.get(&_at(reference)) else {
-                return r#where.contains(&_at(reference));
-            };
-            match _planned(plan, parent) {
-                Some(above) if value_tag(above).as_deref() == Some("Bool") => {}
-                _ => return false,
-            }
-            reference = parent;
-        }
-        false
-    };
-    for expression in &plan.expressions {
-        if let PlanExpr::ProjectSQLParameterRead(read) = expression
-            && !(read.parameter.tag != "Float"
-                && (read.site.role() == Role::Satisfying
-                    || placed(expression, &selected) && guarded(expression)))
-        {
-            return false;
-        }
-    }
     let uses: std::collections::HashSet<At> = plan
         .bind_uses
         .iter()
         .map(|item| _at(&item.slot.r#ref))
         .collect();
     let both: std::collections::HashSet<At> = selected.union(&plain).copied().collect();
-    plan.parameters
-        .iter()
-        .all(|parameter| matches!(parameter.tag.as_str(), "Bool" | "Int" | "Float" | "Text"))
-        && uses == plan.literal_slots.iter().map(|slot| _at(&slot.r#ref)).collect()
+    uses == plan.literal_slots.iter().map(|slot| _at(&slot.r#ref)).collect()
         && plan.bind_uses.iter().all(|item| {
             matches!(_planned(plan, &item.expression), Some(expression @ PlanExpr::ProjectSQLBoundLiteral(_))
                 if placed(expression, &both))
@@ -1388,7 +1355,7 @@ enum SumTarget<'a> {
 
 /// py: `_project/project_sql_emission_rows.py:1051`
 /// MC G3: the HAVING, ORDER BY, LIMIT and DISTINCT of an S02 query, which need a GROUP BY key
-/// (MC G5's parameter lines included; see the Python docstring).
+/// (see the Python docstring).
 pub fn mysql_sum_clauses(ast: &Ast, plan: &ProjectSQLPlan, columns: &StageColumns) -> bool {
     use crate::_project::project_sql_emission_aggregation::function_name;
     let satisfying: Vec<_> = plan
@@ -1481,15 +1448,7 @@ pub fn mysql_sum_clauses(ast: &Ast, plan: &ProjectSQLPlan, columns: &StageColumn
                 &ast.get(literal.expression).value,
                 LiteralValue::Int(value) if !value.decimal_unlimited().starts_with('-')
             ),
-            // MC G5: a non-null Int header parameter, by `>` or `>=`.
-            Some(PlanExpr::ProjectSQLParameterRead(parameter)) => {
-                parameter.parameter.tag == "Int"
-                    && matches!(
-                        nullability(parameter.parameter.value_type.nullability),
-                        crate::py::BoolOrStr::Bool(false)
-                    )
-                    && MYSQL_SUM_HAVING_PARAMETER_COMPARISONS.contains(&operator)
-            }
+            Some(PlanExpr::ProjectSQLParameterRead(read)) => read.parameter.tag == "Int",
             _ => false,
         };
         if !(MYSQL_TYPED_COMPARISONS.contains(&operator)
@@ -1538,19 +1497,15 @@ pub fn mysql_sum_clauses(ast: &Ast, plan: &ProjectSQLPlan, columns: &StageColumn
         && satisfying.len() <= 1
         && read.iter().all(Option::is_some)
         && (sums == 0 || read.len() == 1)
-        // MC G5: beside a placeholder, HAVING's one line reads a sum.
-        && !(!read.is_empty()
-            && sums == 0
-            && (!plan.literal_slots.is_empty()
-                || plan
-                    .expressions
-                    .iter()
-                    .any(|item| matches!(item, PlanExpr::ProjectSQLParameterRead(_)))))
+        // MC G5: beside a bind-safe slot, HAVING's one line reads a sum.
+        && (read.is_empty() || sums > 0 || plan.literal_slots.is_empty())
         && plan.orders.len() <= 1
         && keys.iter().all(Option::is_some)
         && plan.result_limits.len() <= 1
         && plan.result_limits.iter().all(|limit| {
-            limit.value >= 1 && matches!(keys.first(), Some(Some(SumTarget::Aggregate(_))))
+            // A header parameter's LIMIT has no value here.
+            limit.value.is_none_or(|value| value >= 1)
+                && matches!(keys.first(), Some(Some(SumTarget::Aggregate(_))))
         })
         && !(!plan.distincts.is_empty() && plan.aggregates.iter().any(|item| is(item, "avg")))
 }
@@ -1652,7 +1607,8 @@ pub fn mysql_filtered_sum_cell(
 
 /// py: `_project/project_sql_emission_rows.py:1263`
 /// MC G7: a conditional sum's test as realized: `not`, `and` and `or` over source-field Bool
-/// reads, their `is None`, and BIGINT or INT field reads `>` an Int literal (`N` or `-N`).
+/// reads, their `is None`, and BIGINT or INT field reads `>` an Int literal (`N` or `-N`) or an
+/// Int header parameter.
 pub fn mysql_sum_test(ast: &Ast, value: &RowValue) -> bool {
     let operation = match value {
         RowValue::SQLStageReference(r) => {
@@ -1708,10 +1664,11 @@ pub fn mysql_sum_test(ast: &Ast, value: &RowValue) -> bool {
     mysql_field(left)
         && matches!(left, RowValue::SQLStageReference(r)
             if MYSQL_SUM_CARRIERS.iter().any(|carrier| dict_eq(&r.realization.storage, &dict(carrier))))
-        && anchor.is_some_and(|anchor| {
-            matches!(&anchor.operand, Leaf::SQLLiteral(literal)
-                if matches!(&literal.value, PyValue::Int(v) if !v.decimal_unlimited().starts_with('-')))
-        })
+        && (matches!(right, RowValue::SQLParameterRead(read) if read.realization.tag == "Int")
+            || anchor.is_some_and(|anchor| {
+                matches!(&anchor.operand, Leaf::SQLLiteral(literal)
+                    if matches!(&literal.value, PyValue::Int(v) if !v.decimal_unlimited().starts_with('-')))
+            }))
 }
 
 /// py: `_project/project_sql_emission_rows.py:1322`
@@ -1918,7 +1875,7 @@ pub fn mysql_remainder_cells(
         return replaced(ast, plan, items, columns);
     }
     let mut cells = PlanCells::new();
-    if !mysql_checked_query(ast, plan, false, false, false, false, false, false, false)
+    if !mysql_checked_query(ast, plan, false, false, false, false, false, false)
         || plan.blocks[0].kind != Stage::Projection
     {
         return cells;
@@ -3043,8 +3000,6 @@ struct CellWalk<'a> {
     units: usize,
     marked: HashSet<&'a Address>,
     slotted: HashSet<&'a Value>,
-    parameters: HashMap<&'a Address, &'a Record>,
-    reads: HashSet<&'a Address>,
     held: HashMap<&'a Address, Vec<&'a Address>>,
 }
 
@@ -3439,29 +3394,7 @@ impl<'a> CellWalk<'a> {
             }
             if !(_MYSQL_TYPED_OPERATORS(operator)
                 && items(pair)?.len() == 2
-                && matches!(item(pair, 1)?.kind()?, "literal" | "parameter_read"))
-            {
-                return Ok(false);
-            }
-            let literal = self.at(item(pair, 1)?)?;
-            if kind_eq(item(pair, 1)?, "parameter_read")? {
-                // MC G5: a non-null Int header parameter, by `>` or `>=`.
-                let parameter = literal
-                    .get("parameter")?
-                    .address()
-                    .and_then(|address| self.parameters.get(address));
-                let Some(parameter) = parameter else {
-                    return Ok(false);
-                };
-                if !(text_is(parameter.get("tag")?, "Int")
-                    && *parameter.get("nullable")? == Value::Bool(false))
-                    || !MYSQL_SUM_HAVING_PARAMETER_COMPARISONS
-                        .iter()
-                        .any(|comparison| operator.is_pair("comparison", comparison))
-                {
-                    return Ok(false);
-                }
-            } else if !(text_is(literal.get("tag")?, "Int") && unsigned_int(literal.get("value")?))
+                && _mysql_compiled_bound(self.records, item(pair, 1)?)?)
             {
                 return Ok(false);
             }
@@ -3481,9 +3414,13 @@ impl<'a> CellWalk<'a> {
             };
             keys.push(self.clause_value(aggregate, item, MYSQL_SUM_KEY_KINDS)?);
         }
-        let limit = match self.result {
-            None => &Value::None,
-            Some(result) => result.get("limit")?,
+        // A header parameter's LIMIT, which may be 0, has no value.
+        let (limit, limited) = match self.result {
+            None => (&Value::None, false),
+            Some(result) => (
+                result.get("limit")?,
+                !result.get("limit_literal")?.is_none(),
+            ),
         };
         let values = items(aggregate.get("values")?)?;
         if !value_truthy(aggregate.get("keys")?) || read.contains(&None) {
@@ -3497,8 +3434,8 @@ impl<'a> CellWalk<'a> {
         {
             return Ok(false);
         }
-        // MC G5: beside a placeholder, HAVING's one line reads a sum.
-        if (!self.reads.is_empty() || !self.slotted.is_empty())
+        // MC G5: beside a bind-safe slot, HAVING's one line reads a sum.
+        if !self.slotted.is_empty()
             && !read.is_empty()
             && !try_any(&read, |item| {
                 Ok(values.contains(item) && text_is(self.function(item)?, "sum"))
@@ -3522,8 +3459,8 @@ impl<'a> CellWalk<'a> {
         })? {
             return Ok(false);
         }
-        if !(limit.is_none()
-            || matches!(limit, Value::Int(n) if *n >= 1)
+        if !(!limited
+            || matches!(limit, Value::None | Value::Int(1..))
                 && keys
                     .first()
                     .is_some_and(|key| key.is_some_and(|key| values.contains(key))))
@@ -3536,9 +3473,8 @@ impl<'a> CellWalk<'a> {
             && try_any(values, |item| Ok(text_is(self.function(item)?, "avg")))?))
     }
 
-    /// `tree(row, boolean)` of placeholders_law: `row` and the operations under its predicate,
-    /// through Bool ones alone when `boolean`.
-    fn tree(&self, row: Option<&'a Record>, boolean: bool) -> _Compiled<HashSet<&'a Address>> {
+    /// `tree(row)` of placeholders_law: `row` and the operations under its predicate.
+    fn tree(&self, row: Option<&'a Record>) -> _Compiled<HashSet<&'a Address>> {
         let mut found = HashSet::new();
         let Some(row) = row else {
             return Ok(found);
@@ -3552,9 +3488,6 @@ impl<'a> CellWalk<'a> {
             if found.contains(address) {
                 continue;
             }
-            if boolean && !text_is(item(self.at(node)?.get("logical")?, 0)?, "Bool") {
-                continue;
-            }
             found.insert(address);
             pending.extend(items(self.at(node)?.get("operands")?)?);
         }
@@ -3563,7 +3496,7 @@ impl<'a> CellWalk<'a> {
 
     /// MC G5 (see the Python docstring).
     fn placeholders_law(&self) -> _Compiled<bool> {
-        if self.parameters.is_empty() && self.slotted.is_empty() {
+        if self.slotted.is_empty() {
             return Ok(true);
         }
         let selected = match self.r#where {
@@ -3579,35 +3512,12 @@ impl<'a> CellWalk<'a> {
                 }
             }
         }
-        let mut allowed = self.tree(selected, true)?;
-        allowed.extend(self.tree(self.satisfying, false)?);
-        let mut bound = self.tree(selected, false)?;
-        bound.extend(self.tree(plain, false)?);
-        let mut tags: HashMap<&Address, &Value> = HashMap::new();
-        for (address, record) in &self.parameters {
-            tags.insert(*address, record.get("tag")?);
-        }
-        let within = |held: Option<&Vec<&Address>>, set: &HashSet<&Address>| {
-            held.is_some_and(|held| !held.is_empty() && held.iter().all(|a| set.contains(a)))
-        };
-        Ok(tags
-            .values()
-            .all(|tag| matches!(text_of(tag), Some("Bool" | "Int" | "Float" | "Text")))
-            && try_all(&self.reads, |read| {
-                let tag = self
-                    .at_address(read)?
-                    .get("parameter")?
-                    .address()
-                    .and_then(|address| tags.get(address));
-                Ok(
-                    tag.is_some_and(|tag| !tag.is_none() && !text_is(tag, "Float"))
-                        && within(self.held.get(read), &allowed),
-                )
-            })?
-            && self
-                .slotted
-                .iter()
-                .all(|slot| within(slot.address().and_then(|a| self.held.get(a)), &bound)))
+        let mut bound = self.tree(selected)?;
+        bound.extend(self.tree(plain)?);
+        Ok(self.slotted.iter().all(|slot| {
+            (slot.address().and_then(|a| self.held.get(a)))
+                .is_some_and(|held| !held.is_empty() && held.iter().all(|a| bound.contains(a)))
+        }))
     }
 
     /// The tag and physical storage of the field a read of a marked port reads.
@@ -3748,8 +3658,6 @@ pub fn mysql_compiled_cells(
     let mut marked: HashSet<&Address> = HashSet::new();
     let mut named: HashMap<&Address, Vec<&Address>> = HashMap::new();
     let mut slotted: HashSet<&Value> = HashSet::new();
-    let mut parameters: HashMap<&Address, &Record> = HashMap::new();
-    let mut reads: HashSet<&Address> = HashSet::new();
     let mut held: HashMap<&Address, Vec<&Address>> = HashMap::new();
     for (address, record) in records {
         let (address, record) = (&**address, &**record);
@@ -3759,16 +3667,8 @@ pub fn mysql_compiled_cells(
                 slotted.insert(record.get("literal")?);
                 continue;
             }
-            "native_use" => continue,
-            // MC G5: a header parameter and each read of one.
-            "parameter" => {
-                parameters.insert(address, record);
-                continue;
-            }
-            "parameter_read" => {
-                reads.insert(address);
-                continue;
-            }
+            // A header parameter stands wherever a literal of its type does (Q38).
+            "native_use" | "parameter" | "parameter_read" => continue,
             _ => {}
         }
         if !_MYSQL_CELL_RECORDS.contains(&kind)
@@ -3786,9 +3686,7 @@ pub fn mysql_compiled_cells(
                     Value::Address(item) if item.kind == "operation" => {
                         named.entry(item).or_default().push(address);
                     }
-                    Value::Address(item)
-                        if matches!(item.kind.as_str(), "parameter_read" | "literal") =>
-                    {
+                    Value::Address(item) if item.kind == "literal" => {
                         held.entry(item).or_default().push(address);
                     }
                     _ => {}
@@ -3828,8 +3726,6 @@ pub fn mysql_compiled_cells(
         units: units.len(),
         marked,
         slotted,
-        parameters,
-        reads,
         held,
     };
     let terminal_values = items(terminal.get("values")?)?;
@@ -3844,8 +3740,8 @@ pub fn mysql_compiled_cells(
         let both = || [Some(aggregate), walk.inner].into_iter().flatten();
         if !walk.lets.is_empty() && !_mysql_compiled_lets(records, &chain[2..], aggregate)?
             || !walk.placeholders_law()?
-            // MC G6: no header parameter or bind-safe slot over JOIN rows.
-            || !joins.is_empty() && (!walk.parameters.is_empty() || !walk.slotted.is_empty())
+            // MC G6: no bind-safe slot over JOIN rows.
+            || !joins.is_empty() && !walk.slotted.is_empty()
             // MC G7: beside a conditional sum, at either level, G2's cell alone.
             || try_any(both(), |unit| {
                 try_any(items(unit.get("values")?)?, |value| {
@@ -3854,8 +3750,6 @@ pub fn mysql_compiled_cells(
             })? && (!walk.clauses.is_empty()
                 || !walk.upper.is_empty()
                 || !joins.is_empty()
-                || !walk.parameters.is_empty()
-                || !walk.reads.is_empty()
                 || !walk.slotted.is_empty())
         {
             return empty();
@@ -3895,7 +3789,6 @@ pub fn mysql_compiled_cells(
             || !joins.is_empty()
             || !walk.lets.is_empty()
             || !walk.clauses.is_empty()
-            || !walk.parameters.is_empty()
             || !walk.slotted.is_empty()
             || !walk.own_law(aggregate, CellWalk::field)?
             || !try_all(&values, |value| {
@@ -3934,9 +3827,6 @@ pub fn mysql_compiled_cells(
             }
         }
         return Ok((BTreeSet::new(), sums, BTreeSet::new()));
-    }
-    if !walk.parameters.is_empty() {
-        return empty();
     }
     let selected: &[Value] = if walk.r#where.is_none() {
         terminal_values
@@ -4057,20 +3947,10 @@ pub fn _mysql_compiled_joins(records: &_CompiledRecords, joins: &[&Record]) -> _
                 linked = true;
                 continue;
             }
-            let literal = if kind_eq(item(operands, 1)?, "literal")? {
-                Some(rec(records, item(operands, 1)?)?)
-            } else {
-                None
-            };
             let holds = matches!(text_of(comparison), Some(">" | ">="))
                 && !text_is(kind, "right")
                 && left.is_some_and(|(side, nullable)| side == 1 && text_is(nullable, "non_null"))
-                && match literal {
-                    Some(literal) => {
-                        text_is(literal.get("tag")?, "Int") && unsigned_int(literal.get("value")?)
-                    }
-                    None => false,
-                };
+                && _mysql_compiled_bound(records, item(operands, 1)?)?;
             if !holds {
                 return Ok(false);
             }
@@ -4080,6 +3960,19 @@ pub fn _mysql_compiled_joins(records: &_CompiledRecords, joins: &[&Record]) -> _
         }
     }
     Ok(true)
+}
+
+/// An unsigned Int literal, or a read of an Int header parameter.
+fn _mysql_compiled_bound(records: &_CompiledRecords, address: &Value) -> _Compiled<bool> {
+    let record = match address.kind()? {
+        "literal" => rec(records, address)?,
+        "parameter_read" => {
+            let parameter = rec(records, rec(records, address)?.get("parameter")?)?;
+            return Ok(text_is(parameter.get("tag")?, "Int"));
+        }
+        _ => return Ok(false),
+    };
+    Ok(text_is(record.get("tag")?, "Int") && unsigned_int(record.get("value")?))
 }
 
 /// `read(address)` of _mysql_compiled_joins: (side, nullability) of a read of an Int port of
@@ -4151,14 +4044,13 @@ pub fn _mysql_compiled_test(
             let negated = rec(records, right)?;
             if negated.get("operator")?.is_pair("unary", "-")
                 && items(negated.get("operands")?)?.len() == 1
+                && kind_eq(item(negated.get("operands")?, 0)?, "literal")?
             {
                 right = item(negated.get("operands")?, 0)?;
             }
         }
         matches!(kind(left)?.as_deref(), Some("my_bigint" | "my_int"))
-            && kind_eq(right, "literal")?
-            && text_is(rec(records, right)?.get("tag")?, "Int")
-            && unsigned_int(rec(records, right)?.get("value")?)
+            && _mysql_compiled_bound(records, right)?
     } else {
         false
     };
@@ -5315,13 +5207,6 @@ pub fn mysql_compiled_float_join_statement(
     Ok(address_set(cells))
 }
 
-const _MYSQL_CELL_CLAUSES: &[&str] = &[
-    "distinct_clause",
-    "order_by_clause",
-    "limit_clause",
-    "qualify_clause",
-];
-
 /// py: `_project/project_sql_emission_rows.py:4298`
 pub const MYSQL_TYPED_COMPARISONS: &[&str] = &["==", "!=", "<", "<=", ">", ">="];
 
@@ -5333,408 +5218,6 @@ pub fn _MYSQL_TYPED_OPERATORS(operator: &Value) -> bool {
     MYSQL_TYPED_COMPARISONS
         .iter()
         .any(|comparison| operator.is_pair("comparison", comparison))
-}
-
-/// py: `_project/project_sql_emission_rows.py:4301`
-pub const _MYSQL_TYPED_PLAN_FIELDS: &[&str] = &[
-    "literal_policy",
-    "parameters",
-    "literal_sites",
-    "literal_slots",
-    "bind_uses",
-    "fixed_envelope",
-    "scope",
-    "bindings",
-    "sources",
-    "blocks",
-    "input_uses",
-    "source_ports",
-    "input_ports",
-    "all_exports",
-    "exports",
-    "projections",
-    "boundaries",
-    "symbols",
-    "origins",
-    "demands",
-    "expression_sites",
-    "expressions",
-    "operands",
-    "stage_ports",
-    "filters",
-    "result_ports",
-    "result_exports",
-];
-
-/// py: `_project/project_sql_emission_rows.py:4335`
-pub const _MYSQL_TYPED_RECORDS: &[&str] = &[
-    "entry",
-    "target",
-    "premise",
-    "expression_context",
-    "policy",
-    "declaration",
-    "source",
-    "source_unique",
-    "provider",
-    "field",
-    "use",
-    "port",
-    "literal",
-    "null_literal",
-    "read",
-    "operation",
-    "site",
-    "slot",
-    "native_use",
-    "parameter",
-    "parameter_read",
-    "row",
-    "requirement_origin",
-    "requirement",
-    "requirement_link",
-    "output",
-];
-
-/// py: `_project/project_sql_emission_rows.py:4367`
-/// Whether every Decimal, Date and Timestamp header parameter of a MySQL plan is read and
-/// each read is in its cell; never while emission derives as main (AS_MAIN).
-pub fn mysql_typed_cells(ast: &Ast, plan: &ProjectSQLPlan) -> bool {
-    use pietto_plan::_project::project_sql_emission_parameters::HEADER_PHYSICAL;
-    use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLStagePortKind;
-    use pietto_plan::py::ProjectSQLBoundaryOrProjectSQLJoinTail as Boundary;
-    use std::collections::{HashMap, HashSet};
-    type Ptr = *const ProjectSQLPlanRef;
-    if AS_MAIN.get() {
-        return false;
-    }
-    let typed = HEADER_PHYSICAL
-        .iter()
-        .find(|(family, _)| *family == "mysql")
-        .map_or(&[][..], |(_, tags)| *tags);
-    let is_typed = |tag: &str| typed.iter().any(|(t, _)| *t == tag);
-    let declared: HashSet<_> = plan
-        .parameters
-        .iter()
-        .filter(|p| is_typed(&p.tag))
-        .map(std::sync::Arc::as_ptr)
-        .collect();
-    if declared.is_empty() {
-        return true;
-    }
-    let reads: Vec<_> = plan
-        .expressions
-        .iter()
-        .filter_map(|e| match e {
-            PlanExpr::ProjectSQLParameterRead(read) if is_typed(&read.parameter.tag) => Some(read),
-            _ => None,
-        })
-        .collect();
-    let owner = &plan.scope.selected_owner;
-    let body = authored_body(
-        ast,
-        pietto_project_core::_project::module_catalog::occ_def_raw(&owner.definition),
-    );
-    let kinds: Vec<Stage> = plan.blocks.iter().map(|block| block.kind).collect();
-    if reads
-        .iter()
-        .map(|read| std::sync::Arc::as_ptr(&read.parameter))
-        .collect::<HashSet<_>>()
-        != declared
-        || plan_tables(plan)
-            .iter()
-            .any(|(name, held)| *held && !_MYSQL_TYPED_PLAN_FIELDS.contains(name))
-        || plan.sources.len() != 1
-        || plan.bindings.definitions.len() != 2
-        || kinds != [Stage::Projection] && kinds != [Stage::Where, Stage::Projection]
-        || plan.blocks.iter().any(|block| {
-            !matches!(&block.boundary, Boundary::ProjectSQLBoundary(b)
-                if b.reason == ProjectSQLBoundaryReason::SourceInput)
-        })
-        || body.is_some_and(|body| {
-            body.set.iter().any(|name| {
-                _MYSQL_CELL_CLAUSES.contains(name)
-                    || matches!(
-                        *name,
-                        "let_clause" | "join_clauses" | "join_filters" | "named_windows"
-                    )
-            })
-        })
-    {
-        return false;
-    }
-    let at = |reference: Option<&std::sync::Arc<ProjectSQLPlanRef>>| _planned(plan, reference?);
-    let mut parents: HashMap<Ptr, Vec<&std::sync::Arc<ProjectSQLPlanRef>>> = HashMap::new();
-    for operand in &plan.operands {
-        parents
-            .entry(std::sync::Arc::as_ptr(&operand.child))
-            .or_default()
-            .push(&operand.parent);
-    }
-    let parents_of = |reference: Ptr| parents.get(&reference).map_or(&[][..], Vec::as_slice);
-    // `parents.get(reference, []) == ([] if parent is None else [parent])`, by identity.
-    let named_once = |reference: Ptr, parent: Option<Ptr>| {
-        let above = parents_of(reference);
-        above.len() == usize::from(parent.is_some())
-            && above
-                .iter()
-                .zip(parent)
-                .all(|(a, b)| std::sync::Arc::as_ptr(a) == b)
-    };
-    // The comparisons each WHERE predicate reaches through `and` and `or` alone, every node
-    // named once, by its parent; each node is visited once.
-    let mut compared: HashSet<Ptr> = HashSet::new();
-    let mut pending: Vec<(&std::sync::Arc<ProjectSQLPlanRef>, Option<Ptr>)> =
-        plan.filters.iter().map(|f| (&f.predicate, None)).collect();
-    while let Some((reference, parent)) = pending.pop() {
-        let Some(node) = at(Some(reference)) else {
-            continue;
-        };
-        if !named_once(std::sync::Arc::as_ptr(reference), parent) {
-            continue;
-        }
-        match node {
-            PlanExpr::ProjectSQLBinary(binary)
-                if matches!(ast.get(binary.expression).operator.as_str(), "and" | "or") =>
-            {
-                let parent = Some(std::sync::Arc::as_ptr(reference));
-                pending.push((&binary.left, parent));
-                pending.push((&binary.right, parent));
-            }
-            PlanExpr::ProjectSQLComparison(_) => {
-                compared.insert(std::sync::Arc::as_ptr(reference));
-            }
-            _ => {}
-        }
-    }
-    let ports: HashMap<Ptr, _> = plan
-        .stage_ports
-        .iter()
-        .map(|p| (std::sync::Arc::as_ptr(&p.r#ref), p))
-        .collect();
-    let inputs: HashSet<Ptr> = plan
-        .input_ports
-        .iter()
-        .map(|p| std::sync::Arc::as_ptr(&p.r#ref))
-        .collect();
-    let projected: HashSet<Ptr> = plan
-        .projections
-        .iter()
-        .map(|p| std::sync::Arc::as_ptr(&p.expression))
-        .collect();
-    for read in reads {
-        let ProjectSQLSite::ProjectSQLExpressionSite(site) = &read.site else {
-            return false;
-        };
-        let above = parents_of(std::sync::Arc::as_ptr(&read.r#ref));
-        if !std::sync::Arc::ptr_eq(&site.owner, owner) {
-            return false;
-        }
-        if site.role == Role::Select {
-            if !above.is_empty()
-                || !projected.contains(&std::sync::Arc::as_ptr(&read.r#ref))
-                || occurrence_expression(ast, &site.occurrence).raw() != read.expression.raw()
-            {
-                return false;
-            }
-            continue;
-        }
-        let comparison = match above {
-            [parent] => at(Some(parent)),
-            _ => None,
-        };
-        let comparison = match comparison {
-            Some(PlanExpr::ProjectSQLComparison(comparison)) => Some(comparison),
-            _ => None,
-        };
-        let field = comparison.and_then(|c| at(Some(&c.left)));
-        let port = field
-            .and_then(crate::_project::project_sql_emission_scopes::expression_port)
-            .and_then(|port| ports.get(&std::sync::Arc::as_ptr(port)));
-        // Python indexes `above[0]` here; a WHERE read always has a parent operation.
-        if site.role != Role::Where
-            || !above
-                .first()
-                .is_some_and(|parent| compared.contains(&std::sync::Arc::as_ptr(parent)))
-            || !comparison.is_some_and(|c| {
-                std::sync::Arc::ptr_eq(&c.right, &read.r#ref)
-                    && MYSQL_TYPED_COMPARISONS.contains(&ast.get(c.expression).operator.as_str())
-            })
-            || !matches!(field, Some(PlanExpr::ProjectSQLReference(_)))
-            || !port.is_some_and(|port| {
-                port.kind == ProjectSQLStagePortKind::Input
-                    && inputs.contains(&std::sync::Arc::as_ptr(&port.source))
-            })
-            || value_tag(field.expect("a reference")).as_deref()
-                != Some(read.parameter.tag.as_str())
-        {
-            return false;
-        }
-    }
-    true
-}
-
-/// py: `_project/project_sql_emission_rows.py:4482`
-/// mysql_typed_cells from the compiled records alone (see the Python docstring).
-pub fn mysql_compiled_typed_cells(records: &_CompiledRecords, entry: &Record) -> _Compiled<bool> {
-    use pietto_plan::_project::project_sql_emission_parameters::HEADER_PHYSICAL;
-    let typed = HEADER_PHYSICAL
-        .iter()
-        .find(|(family, _)| *family == "mysql")
-        .map_or(&[][..], |(_, tags)| *tags);
-    let is_typed =
-        |tag: &Value| text_of(tag).is_some_and(|tag| typed.iter().any(|(t, _)| *t == tag));
-    // Parameter records are numbered from 0 (RECORD_ORDER): with no typed one nothing is
-    // placed, as the pass below would find (PL.49).
-    let mut position = 0;
-    loop {
-        let Some(parameter) = records.get(&Address::new("parameter", position)) else {
-            return Ok(true);
-        };
-        if is_typed(parameter.get("tag")?) {
-            break;
-        }
-        position += 1;
-    }
-    let mut named: HashMap<&Address, Vec<&Address>> = HashMap::new();
-    let mut declared: HashSet<&Address> = HashSet::new();
-    let (mut reads, mut units): (Vec<&Address>, Vec<&Record>) = (vec![], vec![]);
-    let mut kinds: HashSet<&str> = HashSet::new();
-    for (address, record) in records {
-        let (address, record) = (&**address, &**record);
-        let kind = address.kind.as_str();
-        kinds.insert(kind);
-        if kind == "parameter" && is_typed(record.get("tag")?) {
-            declared.insert(address);
-        } else if kind == "parameter_read"
-            && is_typed(rec(records, record.get("parameter")?)?.get("tag")?)
-        {
-            reads.push(address);
-        } else if matches!(kind, "row" | "source") {
-            units.push(record);
-        }
-        if matches!(kind, "requirement" | "port" | "native_use") {
-            continue;
-        }
-        let mut pending: Vec<&Value> = record.values.iter().collect();
-        while let Some(item) = pending.pop() {
-            match item {
-                Value::Tuple(inner) => pending.extend(inner),
-                Value::Address(item)
-                    if matches!(item.kind.as_str(), "operation" | "parameter_read") =>
-                {
-                    named.entry(item).or_default().push(address);
-                }
-                _ => {}
-            }
-        }
-    }
-    if declared.is_empty() {
-        return Ok(true);
-    }
-    let owner = entry.get("declaration")?;
-    let terminal = rec(records, entry.get("terminal")?)?;
-    let sources: Vec<&Record> = units
-        .iter()
-        .filter(|unit| unit.address.kind == "source")
-        .copied()
-        .collect();
-    let below: Vec<&Record> = units
-        .iter()
-        .filter(|unit| unit.address.kind == "row" && unit.address != terminal.address)
-        .copied()
-        .collect();
-    let source = (sources.len() == 1).then(|| sources[0]);
-    let r#where = below.first().copied();
-    let mut parameters: HashSet<&Value> = HashSet::new();
-    for read in &reads {
-        parameters.insert(records[*read].get("parameter")?);
-    }
-    let Some(source) = source.filter(|_| {
-        kinds.iter().all(|kind| _MYSQL_TYPED_RECORDS.contains(kind))
-            && parameters.len() == declared.len()
-            && parameters
-                .iter()
-                .all(|parameter| among(parameter, &declared))
-    }) else {
-        return Ok(false);
-    };
-    if below.len() > 1
-        || terminal.address.kind != "row"
-        || !text_is(terminal.get("stage")?, "projection")
-        || terminal.get("owner")? != owner
-        || !names(terminal.get("input")?, &r#where.unwrap_or(source).address)
-    {
-        return Ok(false);
-    }
-    if let Some(r#where) = r#where
-        && (r#where.address.kind != "row"
-            || !text_is(r#where.get("stage")?, "where")
-            || r#where.get("owner")? != owner
-            || !names(r#where.get("input")?, &source.address))
-    {
-        return Ok(false);
-    }
-    // The comparisons the WHERE row's predicate reaches through `and` and `or` operations
-    // alone, every operation named once, by its parent.
-    let mut compared: HashSet<&Address> = HashSet::new();
-    let mut pending: Vec<(&Value, &Address)> = match r#where {
-        Some(r#where) => vec![(r#where.get("predicate")?, &r#where.address)],
-        None => vec![],
-    };
-    while let Some((value, parent)) = pending.pop() {
-        let Some(address) = value
-            .address()
-            .filter(|address| address.kind == "operation")
-        else {
-            continue;
-        };
-        if !named
-            .get(address)
-            .is_some_and(|users| users.len() == 1 && users[0] == parent)
-        {
-            continue;
-        }
-        let operator = rec(records, value)?.get("operator")?;
-        if operator.is_pair("binary", "and") || operator.is_pair("binary", "or") {
-            for child in items(rec(records, value)?.get("operands")?)? {
-                pending.push((child, address));
-            }
-        } else if _MYSQL_TYPED_OPERATORS(operator) {
-            compared.insert(address);
-        }
-    }
-    for read in &reads {
-        let above = named.get(*read).map_or(&[][..], Vec::as_slice);
-        if above.len() == 1 && *above[0] == terminal.address {
-            continue;
-        }
-        let Some(r#where) = r#where else {
-            return Ok(false);
-        };
-        if above.len() != 1 || !compared.contains(above[0]) {
-            return Ok(false);
-        }
-        let operands = items(records[above[0]].get("operands")?)?;
-        let field = if operands.len() == 2 && kind_eq(&operands[0], "read")? {
-            Some(rec(records, &operands[0])?)
-        } else {
-            None
-        };
-        let Some(field) = field else {
-            return Ok(false);
-        };
-        let port = rec(records, field.get("port")?)?;
-        if !names(&operands[1], read)
-            || field.get("use")? != r#where.get("use")?
-            || !names(port.get("owner")?, &source.address)
-            || item(port.get("logical")?, 0)?
-                != rec(records, records[*read].get("parameter")?)?.get("tag")?
-        {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
 
 /// py: `_project/project_sql_emission_rows.py:4607`
@@ -6026,7 +5509,12 @@ pub fn mysql_s03_statement(ast: &Ast, request: &PreparedEmission) -> bool {
             "join_clauses",
             "naming_declarations",
         ];
-        let clauses_allowed = ["order_by_clause", "satisfying_clause", "where_clause"];
+        let clauses_allowed = [
+            "order_by_clause",
+            "satisfying_clause",
+            "where_clause",
+            "parameters",
+        ];
         let body = authored_body(ast, id)?;
         if body
             .set
@@ -7047,10 +6535,15 @@ impl<'a> S03Walk<'a> {
 }
 
 /// py: `_project/project_sql_emission_rows.py:4635`
-/// `_MYSQL_CELL_RECORDS | {"join", "join_value"}`, as its membership test.
+/// `_MYSQL_CELL_RECORDS | {"join", "join_value"}` and a header parameter's records, as its
+/// membership test.
 #[allow(non_snake_case)] // the Python set, as its membership test
 pub fn _MYSQL_S03_RECORDS(kind: &str) -> bool {
-    _MYSQL_CELL_RECORDS.contains(&kind) || matches!(kind, "join" | "join_value")
+    _MYSQL_CELL_RECORDS.contains(&kind)
+        || matches!(
+            kind,
+            "join" | "join_value" | "native_use" | "parameter" | "parameter_read"
+        )
 }
 
 /// py: `_project/project_sql_emission_rows.py:5148`
@@ -7658,6 +7151,7 @@ pub fn mysql_g8_statement(ast: &Ast, request: &PreparedEmission) -> bool {
             "join_clauses",
             "naming_declarations",
             "where_clause",
+            "parameters",
         ];
         let body = authored_body(ast, id).expect("a query or table");
         if definition.from_clause.binding_name.is_some()
@@ -8110,6 +7604,13 @@ impl std::hash::Hash for SQLParameterRead {
     }
 }
 
+/// The value that a binding proves of a header parameter's count, None before one.
+pub fn bound_count(realization: &Realization) -> Option<i64> {
+    (realization.proven_int_range)
+        .filter(|(low, high)| low == high)
+        .map(|(value, _)| value)
+}
+
 /// `parameter_realization`'s type, the `forge-hooks` replacement's (`physical.parameter_realization`).
 #[cfg(feature = "forge-hooks")]
 pub type ParameterRealization =
@@ -8520,7 +8021,44 @@ pub struct SQLOperation {
     pub original: RowOriginal,
     pub kind: String,
     pub operands: Vec<RowValue>,
+    /// The further reads of an operand that holds a placeholder and that the SQL writes again.
+    pub repeats: Vec<RowValue>,
     pub realization: std::sync::Arc<crate::_project::project_sql_emission_rows::Realization>,
+}
+impl SQLOperation {
+    /// Each operand where the SQL writes it, in the SQL's order.
+    pub fn written(&self) -> Vec<&RowValue> {
+        let mut repeats = self.repeats.iter();
+        (self.written_order().into_iter())
+            .map(|(position, again)| {
+                let operand = &self.operands[position];
+                let repeat = (again && holds_placeholder(operand)).then(|| repeats.next());
+                repeat.flatten().unwrap_or(operand)
+            })
+            .collect()
+    }
+
+    /// The operand positions in the order in which the SQL first writes them.
+    fn first_writings(&self) -> Vec<usize> {
+        let order = self.written_order().into_iter();
+        (order.filter(|(_, again)| !again))
+            .map(|(position, _)| position)
+            .collect()
+    }
+
+    fn written_order(&self) -> Vec<(usize, bool)> {
+        let mysql = (self.realization.storage.get("kind")).is_some_and(
+            |kind| matches!(kind, pyvalue::json::Value::Str(kind) if kind.starts_with("my_")),
+        );
+        written_operand_order(
+            if mysql { "mysql" } else { "postgres" },
+            &self.kind,
+            self.original.callee_name(),
+            &self.realization.tag,
+            self.operands.len(),
+            constant_width(&self.operands),
+        )
+    }
 }
 impl PartialEq for SQLOperation {
     /// Python identity (`eq=False` or a plain class).
@@ -8585,10 +8123,16 @@ pub enum Scoped {
     Column(std::sync::Arc<StageColumn>),
     Nested(std::sync::Arc<crate::_project::project_sql_emission_unnest::NestedRead>),
     Target(std::sync::Arc<SQLBlockTarget>),
+    /// One target for each place where the SQL writes a read whose let holds a placeholder.
+    Writings(Writings),
     Capture(std::sync::Arc<SQLCaptureScope>),
     Symbol(std::sync::Arc<crate::_project::project_sql_emission_ast::SQLSymbol>),
     List(std::sync::Arc<SQLListOperation>),
 }
+
+/// The targets of one read that the SQL still has to write, in the SQL's order.
+pub type Writings =
+    std::rc::Rc<std::cell::RefCell<std::collections::VecDeque<std::sync::Arc<SQLBlockTarget>>>>;
 
 /// The scope one row value reads (Python's one `columns` dict).
 pub type RowScope = indexmap::IndexMap<ScopeKey, Scoped>;
@@ -8602,17 +8146,18 @@ pub fn scoped<'a>(
 }
 
 /// `columns.get(reference)` when it is a block target of that very use (`type(target) is
-/// SQLBlockTarget and target.use.ref is reference`).
-fn scoped_target<'a>(
-    columns: &'a RowScope,
+/// SQLBlockTarget and target.use.ref is reference`): each further read of `Writings` takes the
+/// next one, as `take_use` does for a placeholder.
+fn scoped_target(
+    columns: &RowScope,
     reference: &std::sync::Arc<ProjectSQLPlanRef>,
-) -> Option<&'a std::sync::Arc<SQLBlockTarget>> {
-    match scoped(columns, reference) {
-        Some(Scoped::Target(target)) if std::sync::Arc::ptr_eq(&target.r#use.r#ref, reference) => {
-            Some(target)
-        }
-        _ => None,
-    }
+) -> Option<std::sync::Arc<SQLBlockTarget>> {
+    let target = match scoped(columns, reference)? {
+        Scoped::Target(target) => target.clone(),
+        Scoped::Writings(targets) => targets.borrow_mut().pop_front()?,
+        _ => return None,
+    };
+    std::sync::Arc::ptr_eq(&target.r#use.r#ref, reference).then_some(target)
 }
 impl PartialEq for SQLCaptureScope {
     /// Python identity (`eq=False` or a plain class).
@@ -9764,6 +9309,25 @@ fn _of_branches(
     Some(std::sync::Arc::new(waiting))
 }
 
+/// The Text result of a call whose width the binding of a header parameter fixes.
+pub(super) fn deferred_text(
+    family: &str,
+    value: &Realization,
+    nullable: &crate::py::BoolOrStr,
+) -> Option<std::sync::Arc<Realization>> {
+    let mut open = value.clone();
+    open.binding = true;
+    for map in [&mut open.domain, &mut open.storage] {
+        for key in ["max_characters", "length"] {
+            if let Some(width) = map.get_mut(key) {
+                *width = pyvalue::json::Value::Null;
+            }
+        }
+    }
+    let profile = TEXT_PROFILE.iter().find(|(f, _)| *f == family)?.1;
+    _binding_text_result(family, &open, nullable, Some(profile))
+}
+
 /// py: `_project/project_sql_emission_rows.py:6864`
 pub fn _text_carrier_result(
     family: &str,
@@ -10021,6 +9585,80 @@ pub fn rendered_operand_order(kind: &str, count: usize) -> Vec<usize> {
     }
 }
 
+/// The operand positions in the order that the SQL writes them, and whether it wrote each before:
+/// the SQL of these calls repeats one. The order holds for an operand that holds a placeholder,
+/// which MySQL's `lpad` reads once, from its derived table; `constant_width` is whether a
+/// constant gives the width of a `lpad`, which PostgreSQL then casts without a guard.
+pub fn written_operand_order(
+    family: &str,
+    kind: &str,
+    callee: Option<&str>,
+    tag: &str,
+    count: usize,
+    constant_width: bool,
+) -> Vec<(usize, bool)> {
+    let mysql = family == "mysql";
+    let order = match (callee, count) {
+        (Some("starts_with" | "ends_with"), 2) => vec![0, 1, 1],
+        (Some("lpad"), 3) if mysql => vec![2, 0, 1],
+        (Some("lpad"), 3) if constant_width => vec![0, 1, 0, 0, 1, 2],
+        (Some("lpad"), 3) => vec![0, 1, 0, 0, 1, 1, 0, 1, 0, 1, 2],
+        (Some("add_months"), 2) if mysql => vec![1, 1, 1, 0, 1, 1],
+        (Some("add_months"), 2) => vec![0, 1, 1],
+        (Some("round"), 1) if tag == "Float" => vec![0; 5],
+        _ => rendered_operand_order(kind, count),
+    };
+    let again = |at: usize| order[..at].contains(&order[at]);
+    (0..order.len()).map(|at| (order[at], again(at))).collect()
+}
+
+/// Whether a constant is the width among the operands of a `lpad`.
+pub fn constant_width(operands: &[RowValue]) -> bool {
+    operands
+        .get(1)
+        .is_some_and(|width| constant_of(width).is_some())
+}
+
+/// The characters that the cast around MySQL's CONCAT or REPLACE keeps: its operands' widths, or,
+/// where a placeholder gives one that the statement does not know, the widest VARCHAR; the binding
+/// checks the result.
+pub fn mysql_cast_width(value: &SQLOperation) -> Option<i128> {
+    if value.operands.iter().any(reads_placeholder) {
+        return Some(MYSQL_VARCHAR_CHARACTERS);
+    }
+    (value
+        .realization
+        .domain
+        .get("max_characters")
+        .and_then(int_wide))
+    .filter(|width| (0..=MYSQL_PACKET_CHARACTERS).contains(width))
+}
+
+/// Whether the SQL of `value` holds a placeholder, which each writing of it binds again: one of
+/// its own, or one in a capturing let that it reads.
+pub fn holds_placeholder(value: &RowValue) -> bool {
+    use crate::_project::project_sql_emission_ast::{Producer, inline_body, inline_values};
+    reads_placeholder(value)
+        || value_nodes(value).iter().any(|node| {
+            matches!(node, RowValue::SQLBlockRead(read)
+                if matches!(&read.target.producer, Producer::Unit(unit)
+                    if inline_body(unit) && inline_values(unit).iter().any(holds_placeholder)))
+        })
+}
+
+/// Whether a placeholder is a node of `value` itself, outside every let that it reads.
+pub fn reads_placeholder(value: &RowValue) -> bool {
+    use pietto_plan::_project::project_sql_emission_parameters::{
+        ValueNode, value_nodes as leaves,
+    };
+    value_nodes(value).iter().any(|node| match node {
+        RowValue::SQLParameterRead(_) => true,
+        RowValue::SQLAnchor(_) | RowValue::SQLUnary(_) => constant_of(node)
+            .is_some_and(|chain| matches!(leaves(&chain).last(), Some(ValueNode::SQLParameter(_)))),
+        _ => false,
+    })
+}
+
 /// py: `_project/project_sql_emission_rows.py:7012`
 /// Preorder original nodes of one authored tree, following its operand links.
 pub fn tree_nodes(
@@ -10030,32 +9668,164 @@ pub fn tree_nodes(
     Vec<pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression>,
     pietto_plan::_project::project_sql_plan::Raised,
 > {
-    _tree_nodes(plan, reference, false)
+    _tree_nodes(plan, "", reference, None)
 }
 
 /// py: `_project/project_sql_emission_rows.py:7017`
 /// Preorder original nodes in the order the SQL renderer visits them.
 pub fn rendered_tree_nodes(
     plan: &pietto_plan::_project::project_sql_plan::ProjectSQLPlan,
+    family: &str,
     reference: &std::sync::Arc<pietto_plan::_project::project_sql_plan::ProjectSQLPlanRef>,
+    let_size: LetSize,
 ) -> Result<
     Vec<pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression>,
     pietto_plan::_project::project_sql_plan::Raised,
 > {
-    _tree_nodes(plan, reference, true)
+    _tree_nodes(plan, family, reference, Some(let_size))
+}
+
+/// The callee and the arguments of a call, in a row expression or in an aggregate's argument.
+fn call_of(
+    expression: &pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression,
+) -> Option<(&str, &[std::sync::Arc<ProjectSQLPlanRef>])> {
+    use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression as E;
+    match expression {
+        E::ProjectSQLScalarCall(e) => Some((&e.callee_symbol.name, &e.arguments)),
+        E::ProjectSQLAggregateArgumentCall(e) => Some((&e.callee_symbol.name, &e.arguments)),
+        _ => None,
+    }
+}
+
+/// Whether a plan node is a literal, or signs over one.
+fn plan_constant(plan: &ProjectSQLPlan, reference: &std::sync::Arc<ProjectSQLPlanRef>) -> bool {
+    match _planned(plan, reference) {
+        Some(PlanExpr::ProjectSQLLiteral(_) | PlanExpr::ProjectSQLBoundLiteral(_)) => true,
+        Some(PlanExpr::ProjectSQLUnary(sign)) => plan_constant(plan, &sign.operand),
+        _ => false,
+    }
+}
+
+/// The operands of one plan node in the order that the SQL writes them, and whether it wrote
+/// each before.
+fn written_children(
+    plan: &ProjectSQLPlan,
+    family: &str,
+    expression: &pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression,
+) -> Vec<(std::sync::Arc<ProjectSQLPlanRef>, bool)> {
+    use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression as E;
+    if let Some((callee, arguments)) = call_of(expression) {
+        let tag = value_tag(expression).unwrap_or_default();
+        let constant =
+            callee == "lpad" && (arguments.get(1)).is_some_and(|w| plan_constant(plan, w));
+        let count = arguments.len();
+        return written_operand_order(family, "scalar_call", Some(callee), &tag, count, constant)
+            .into_iter()
+            .map(|(position, again)| (arguments[position].clone(), again))
+            .collect();
+    }
+    let fields = match expression {
+        E::ProjectSQLListOperation(e) => e.body.iter().chain(&e.condition).cloned().collect(),
+        _ => child_fields(expression),
+    };
+    let kind = if matches!(expression, E::ProjectSQLConditional(_)) {
+        "conditional"
+    } else {
+        ""
+    };
+    rendered_operand_order(kind, fields.len())
+        .into_iter()
+        .map(|i| (fields[i].clone(), false))
+        .collect()
+}
+
+/// What the SQL writes of one authored tree and of the capturing lets that it reads: the
+/// placeholders, and the nodes that it writes again. Counted before the tree is walked in
+/// rendering order, because each call that repeats an argument multiplies both.
+#[derive(Clone, Copy, Default)]
+pub struct WrittenSize {
+    pub placeholders: i64,
+    pub repeated: i64,
+    pub nodes: i64,
+}
+impl WrittenSize {
+    pub fn add(&mut self, other: Self) {
+        self.placeholders = self.placeholders.saturating_add(other.placeholders);
+        self.repeated = self.repeated.saturating_add(other.repeated);
+        self.nodes = self.nodes.saturating_add(other.nodes);
+    }
+}
+
+/// The size of the capturing let that a node reads in place; nothing for any other node.
+pub type LetSize<'a> =
+    &'a dyn Fn(&PlanExpr) -> Result<WrittenSize, pietto_plan::_project::project_sql_plan::Raised>;
+
+type WrittenSizes = std::collections::HashMap<*const ProjectSQLPlanRef, WrittenSize>;
+
+fn written_sizes(
+    plan: &pietto_plan::_project::project_sql_plan::ProjectSQLPlan,
+    family: &str,
+    reference: &std::sync::Arc<ProjectSQLPlanRef>,
+    let_size: LetSize,
+) -> Result<WrittenSizes, pietto_plan::_project::project_sql_plan::Raised> {
+    use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression as E;
+    let mut sizes = WrittenSizes::new();
+    // Preorder: each operand stands after its parent.
+    for node in tree_nodes(plan, reference)?.iter().rev() {
+        let bound = matches!(
+            node,
+            E::ProjectSQLParameterRead(_) | E::ProjectSQLBoundLiteral(_)
+        );
+        let mut size = WrittenSize {
+            placeholders: i64::from(bound),
+            repeated: 0,
+            nodes: 1,
+        };
+        size.add(let_size(node)?);
+        for (child, again) in written_children(plan, family, node) {
+            let mut child = sizes[&std::sync::Arc::as_ptr(&child)];
+            // A second writing matters only for the placeholders that it binds again.
+            if again && child.placeholders == 0 {
+                continue;
+            }
+            if again {
+                child.repeated = child.nodes;
+            }
+            size.add(child);
+        }
+        sizes.insert(std::sync::Arc::as_ptr(node.r#ref()), size);
+    }
+    Ok(sizes)
+}
+
+/// The `WrittenSize` of one authored tree.
+///
+/// # Errors
+/// As `tree_nodes`.
+pub fn written_size(
+    plan: &pietto_plan::_project::project_sql_plan::ProjectSQLPlan,
+    family: &str,
+    reference: &std::sync::Arc<ProjectSQLPlanRef>,
+    let_size: LetSize,
+) -> Result<WrittenSize, pietto_plan::_project::project_sql_plan::Raised> {
+    Ok(written_sizes(plan, family, reference, let_size)?[&std::sync::Arc::as_ptr(reference)])
 }
 
 /// py: `_project/project_sql_emission_rows.py:7022`
 pub fn _tree_nodes(
     plan: &pietto_plan::_project::project_sql_plan::ProjectSQLPlan,
+    family: &str,
     reference: &std::sync::Arc<pietto_plan::_project::project_sql_plan::ProjectSQLPlanRef>,
-    render_order: bool,
+    render_order: Option<LetSize>,
 ) -> Result<
     Vec<pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression>,
     pietto_plan::_project::project_sql_plan::Raised,
 > {
     use pietto_plan::_project::project_sql_plan::Raised;
-    use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression as E;
+    let sizes = match render_order {
+        Some(let_size) => written_sizes(plan, family, reference, let_size)?,
+        None => WrittenSizes::new(),
+    };
     let mut result = Vec::new();
     let mut pending = vec![(reference.clone(), false)];
     let mut active = std::collections::HashSet::new();
@@ -10076,30 +9846,31 @@ pub fn _tree_nodes(
             ));
         }
         active.insert(std::sync::Arc::as_ptr(&current));
+        // A call without a placeholder keeps its authored order, which binds nothing.
+        let bound = sizes
+            .get(&std::sync::Arc::as_ptr(&current))
+            .is_some_and(|size| size.placeholders > 0);
         pending.push((current, true));
         result.push(expression.clone());
-        let children = match expression {
-            E::ProjectSQLScalarCall(e) => e.arguments.clone(),
-            E::ProjectSQLListOperation(e) => e.body.iter().chain(&e.condition).cloned().collect(),
-            E::ProjectSQLMembership(_) => child_fields(expression),
-            _ => {
-                let fields = child_fields(expression);
-                if render_order {
-                    let kind = if matches!(expression, E::ProjectSQLConditional(_)) {
-                        "conditional"
-                    } else {
-                        ""
-                    };
-                    rendered_operand_order(kind, fields.len())
-                        .into_iter()
-                        .map(|i| fields[i].clone())
-                        .collect()
-                } else {
-                    fields
-                }
-            }
+        let written = match call_of(expression) {
+            Some((_, arguments)) if !bound => arguments
+                .iter()
+                .map(|child| (child.clone(), false))
+                .collect(),
+            _ => written_children(plan, family, expression),
         };
-        pending.extend(children.into_iter().rev().map(|child| (child, false)));
+        pending.extend(
+            written
+                .into_iter()
+                .rev()
+                .filter(|(child, again)| {
+                    !again
+                        || sizes
+                            .get(&std::sync::Arc::as_ptr(child))
+                            .is_some_and(|size| size.placeholders > 0)
+                })
+                .map(|(child, _)| (child, false)),
+        );
     }
     Ok(result)
 }
@@ -10109,11 +9880,13 @@ pub fn _tree_nodes(
 pub fn rendered_constant_chains(
     ast: &Ast,
     plan: &ProjectSQLPlan,
+    family: &str,
     reference: &std::sync::Arc<ProjectSQLPlanRef>,
+    let_size: LetSize,
 ) -> Result<Vec<ConstantChain>, pietto_plan::_project::project_sql_plan::Raised> {
     Ok(_constant_chains(
         ast,
-        &rendered_tree_nodes(plan, reference)?,
+        &rendered_tree_nodes(plan, family, reference, let_size)?,
         plan,
     ))
 }
@@ -10187,6 +9960,7 @@ fn operation(
         original: original.clone().into(),
         kind: kind.to_owned(),
         operands,
+        repeats: Vec::new(),
         realization,
     }))
 }
@@ -10592,7 +10366,7 @@ pub fn build_row_value(
                 return Err(("PIE-B1001", "internal_expression_block_use_outside_scope"));
             };
             let column = target.r#use.edge.column;
-            let Some(read) = column.and_then(|column| block_column(target, column)) else {
+            let Some(read) = column.and_then(|column| block_column(&target, column)) else {
                 return Err(("PIE-B1001", "internal_scalar_read_column_missing"));
             };
             let realization = scalar_read_realization(&read.1);
@@ -10719,7 +10493,7 @@ pub const TARGET_CHECKED_TEXT_PACKET: &str = "target_checked_text_packet";
 /// PostgreSQL MIN / -1 also fails, with an overflow's SQLSTATE. Kept from the project JSON.
 pub const TARGET_CHECKED_SIGNED64_DIVISION: &str = "target_checked_signed64_division";
 
-use super::project_sql_emission_aggregation::{mysql_signed_int, mysql_signed_range};
+use super::project_sql_emission_aggregation::{mysql_signed_int, mysql_summed_int};
 
 /// py: `_project/project_sql_emission_rows.py:7434`
 /// The exact interval and physical operands must support a checked operation.
@@ -10772,12 +10546,7 @@ pub fn original_operator<'a>(
 pub fn callee_name(
     original: &pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression,
 ) -> Option<&str> {
-    use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression as E;
-    match original {
-        E::ProjectSQLScalarCall(c) => Some(c.callee_symbol.name.as_str()),
-        E::ProjectSQLAggregateArgumentCall(c) => Some(c.callee_symbol.name.as_str()),
-        _ => None,
-    }
+    call_of(original).map(|(callee, _)| callee)
 }
 
 /// py: `_project/project_sql_emission_rows.py:7458`
@@ -11563,7 +11332,7 @@ pub fn resolved_binary_realization(
         let division = not_false
             && family == "mysql"
             && extended_expressions(family)
-            && (pair.iter()).all(|value| _typed_null(value) || mysql_signed_range(value));
+            && (pair.iter()).all(|value| _typed_null(value) || mysql_summed_int(value));
         let kind = if remainder || division {
             // |l % r| < |r|, and MySQL's `MIN % -1` is 0; |l DIV r| <= |l|, but for
             // `MIN DIV -1`, which MySQL refuses.
@@ -12423,7 +12192,52 @@ pub fn _scalar_call(
             || symbol.name == "round" && mysql_round_operands(&values, 0),
         family == "mysql" && mysql_checked_cell(ast, &plan, expression, &values),
     )?;
-    Ok(operation(expression, "scalar_call", values, checked))
+    if family == "mysql"
+        && symbol.name == "concat"
+        && (values.iter().zip(&realized))
+            .any(|(value, text)| text.binding && text.tag == "Text" && !reads_placeholder(value))
+    {
+        // CONCAT writes its result's width, which no earlier stage's placeholder tells here.
+        return Err(("PIE-B1004", "text_concat_result_bound_missing"));
+    }
+    if family == "mysql"
+        && symbol.name == "replace"
+        && checked.binding
+        && !values.iter().any(reads_placeholder)
+        && !(get(&realized[2].domain, "max_characters").and_then(int_wide))
+            .is_some_and(|width| width <= 1)
+    {
+        // As CONCAT, a REPLACE that can add characters.
+        return Err(("PIE-B1004", "text_replace_result_bound_missing"));
+    }
+    let mut repeats = Vec::new();
+    for (position, again) in written_operand_order(
+        family,
+        "scalar_call",
+        Some(&symbol.name),
+        tag,
+        values.len(),
+        constant_width(&values),
+    ) {
+        if again && holds_placeholder(&values[position]) {
+            let operand = [refs[position]];
+            repeats.extend(_operands(
+                ast,
+                request,
+                columns,
+                &operand,
+                uses,
+                reference_type,
+            )?);
+        }
+    }
+    Ok(RowValue::SQLOperation(std::sync::Arc::new(SQLOperation {
+        original: expression.clone().into(),
+        kind: "scalar_call".to_owned(),
+        operands: values,
+        repeats,
+        realization: checked,
+    })))
 }
 
 /// py: `_project/project_sql_emission_rows.py:9304`
@@ -12553,7 +12367,7 @@ pub fn _relation_membership(
         return Err(("PIE-B1001", "internal_expression_block_use_outside_scope"));
     };
     let column = if target.r#use.edge.column == Some(0) {
-        block_read_column(target)
+        block_read_column(&target)
     } else {
         None
     };
@@ -12759,21 +12573,25 @@ pub(super) fn repeatable_scalar_operands(ast: &Ast, values: &[RowValue]) -> bool
                 if matches!(anchor.operand, SQLLiteralOrSQLParameter::SQLLiteral(_)))
             && _float_literal_value(ast, value).is_some();
     }
-    values
-        .iter()
-        .all(|v| matches!(v, RowValue::SQLStageReference(_) | RowValue::SQLAnchor(_)))
+    values.iter().all(|v| {
+        matches!(
+            v,
+            RowValue::SQLStageReference(_) | RowValue::SQLAnchor(_) | RowValue::SQLParameterRead(_)
+        )
+    })
 }
 
-/// Whether MySQL's `lpad` writes this operand again at each use: a column or a constant. It
-/// computes any other once, as a column of a derived table.
+/// Whether MySQL's `lpad` writes this operand again at each use: a column or a constant without a
+/// placeholder. It computes any other once, as a column of a derived table.
 pub(super) fn repeated_in_place(value: &RowValue) -> bool {
-    !matches!(
-        value,
-        RowValue::SQLParameterRead(_)
-            | RowValue::SQLOperation(_)
-            | RowValue::SQLBlockRead(_)
-            | RowValue::SQLListOperation(_)
-    )
+    !reads_placeholder(value)
+        && !matches!(
+            value,
+            RowValue::SQLParameterRead(_)
+                | RowValue::SQLOperation(_)
+                | RowValue::SQLBlockRead(_)
+                | RowValue::SQLListOperation(_)
+        )
 }
 
 /// Whether MySQL reads this value from a subquery: a read of another relation, or a `lpad` that
@@ -12998,6 +12816,8 @@ pub fn resolved_scalar_call_realization(
     let static_values = static_values.unwrap_or(&nones);
     let same = |r: &Realization| realized(tag, r.storage.clone(), nullable, r.domain.clone());
     let max_characters = |r: &Realization| get(&r.domain, "max_characters").and_then(int_wide);
+    // The binding of a header parameter fixes its width or index, and the result's with it.
+    let deferred = values.iter().any(|value| value.binding);
     if name == "round" {
         if !matches!(family, "postgres" | "mysql") || value.tag != tag {
             return Err(SIGNATURE);
@@ -13124,10 +12944,15 @@ pub fn resolved_scalar_call_realization(
             .ok_or(("PIE-B1004", "text_case_result_bound_missing"));
     }
     if name == "len" && values.len() == 1 && value.tag == "Text" && tag == "Int" {
+        let storage = dict(&[("kind", if postgres { "pg_int8" } else { "my_bigint" })]);
+        if value.binding
+            && let Some(result) = deferred_int(Some(&storage), nullable)
+        {
+            return Ok(result);
+        }
         let Some(maximum) = max_characters(value).filter(|maximum| *maximum >= 0) else {
             return Err(("PIE-B1004", "text_length_bound_missing"));
         };
-        let storage = dict(&[("kind", if postgres { "pg_int8" } else { "my_bigint" })]);
         let Some(checked) = checked_wide(Some(&storage), 0, maximum, nullable) else {
             return Err(("PIE-B1002", "text_length_out_of_range"));
         };
@@ -13148,12 +12973,15 @@ pub fn resolved_scalar_call_realization(
         {
             return Err(SIGNATURE);
         }
+        if deferred && let Some(result) = deferred_text(family, value, nullable) {
+            return Ok(result);
+        }
         let (start, count) = (proven_int_bounds(&values[1]), proven_int_bounds(&values[2]));
         let (Some(start), Some(count), Some(maximum)) = (start, count, max_characters(value))
         else {
             return Err(("PIE-B1004", "substring_result_bound_missing"));
         };
-        if count.0 < 0 || count.1 < 0 {
+        if start.0 < 1 || count.0 < 0 {
             return Err(("PIE-B1004", "substring_result_bound_missing"));
         }
         if postgres && !int4_bounds(&[start.0, start.1, count.0, count.1]) {
@@ -13177,6 +13005,9 @@ pub fn resolved_scalar_call_realization(
         let (Some(input_maximum), Some(replacement_maximum)) =
             (max_characters(text), max_characters(replacement))
         else {
+            if deferred && let Some(result) = deferred_text(family, text, nullable) {
+                return Ok(result);
+            }
             return Err(("PIE-B1004", "text_replace_result_bound_missing"));
         };
         // A PostgreSQL text holds 1 GB, so a bound that stops at i128's largest value holds.
@@ -13200,9 +13031,16 @@ pub fn resolved_scalar_call_realization(
         if width.tag != "Int"
             || fill.tag != "Text"
             || !opts_eq(&_text_domain(fill), &_text_domain(text))
-            || !fill_literal.is_some_and(|fill| fill.len() == 1)
+            || !fill_literal.map_or_else(
+                // A bound parameter's width is its exact number of characters.
+                || fill.binding || max_characters(fill) == Some(1),
+                |fill| fill.len() == 1,
+            )
         {
             return Err(SIGNATURE);
+        }
+        if deferred && let Some(result) = deferred_text(family, text, nullable) {
+            return Ok(result);
         }
         let (Some(bounds), Some(maximum)) = (proven_int_bounds(width), max_characters(text)) else {
             return Err(("PIE-B1004", "lpad_result_bound_missing"));
@@ -13259,6 +13097,9 @@ pub fn resolved_scalar_call_realization(
         }
         let widths: Option<Vec<i128>> = concrete.iter().map(|item| max_characters(item)).collect();
         let Some(widths) = widths else {
+            if deferred && let Some(result) = deferred_text(family, concrete[0], nullable) {
+                return Ok(result);
+            }
             return Err(("PIE-B1004", "text_concat_result_bound_missing"));
         };
         let total = widths.into_iter().fold(0, i128::saturating_add);
@@ -13457,22 +13298,36 @@ pub fn realization_of(ast: &Ast, value: &RowValue, family: &str) -> std::sync::A
 /// Preorder image of one admitted tree; constant chains stay a single leaf.
 pub fn value_nodes(value: &RowValue) -> Vec<RowValue> {
     let _frame = crate::frames::enter("value_nodes");
-    _value_nodes(value, false)
+    _value_nodes(value, NodeOrder::Plan)
 }
 
 /// py: `_project/project_sql_emission_rows.py:10040`
 /// Preorder image of one admitted tree in SQL rendering order.
 pub fn rendered_value_nodes(value: &RowValue) -> Vec<RowValue> {
-    _value_nodes(value, true)
+    _value_nodes(value, NodeOrder::Rendered)
+}
+
+/// `rendered_value_nodes` without the operands that the SQL writes again: they state no more
+/// than their first writing.
+pub fn required_value_nodes(value: &RowValue) -> Vec<RowValue> {
+    _value_nodes(value, NodeOrder::Required)
+}
+
+/// The nodes that `_value_nodes` lists, and their order.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum NodeOrder {
+    Plan,
+    Rendered,
+    Required,
 }
 
 /// py: `_project/project_sql_emission_rows.py:10045`
-pub fn _value_nodes(value: &RowValue, render_order: bool) -> Vec<RowValue> {
+pub fn _value_nodes(value: &RowValue, order: NodeOrder) -> Vec<RowValue> {
     let _frame = crate::frames::enter("_value_nodes");
     let mut result = vec![value.clone()];
     let mut extend = |operands: &mut dyn Iterator<Item = &RowValue>| {
         for operand in operands {
-            result.extend(_value_nodes(operand, render_order));
+            result.extend(_value_nodes(operand, order));
         }
     };
     match value {
@@ -13485,12 +13340,18 @@ pub fn _value_nodes(value: &RowValue, render_order: bool) -> Vec<RowValue> {
             crate::frames::genexpr(|| extend(&mut list.operands.iter()));
         }
         RowValue::SQLOperation(operation) => {
-            let order = if render_order {
-                rendered_operand_order(&operation.kind, operation.operands.len())
+            if order == NodeOrder::Rendered && !operation.repeats.is_empty() {
+                extend(&mut operation.written().into_iter());
             } else {
-                (0..operation.operands.len()).collect()
-            };
-            extend(&mut order.into_iter().map(|i| &operation.operands[i]));
+                let count = operation.operands.len();
+                let order = match order {
+                    NodeOrder::Plan => (0..count).collect(),
+                    NodeOrder::Rendered => operation.first_writings(),
+                    // A call states the same in whichever order its SQL reads the operands.
+                    NodeOrder::Required => rendered_operand_order(&operation.kind, count),
+                };
+                extend(&mut order.into_iter().map(|i| &operation.operands[i]));
+            }
         }
         _ => {}
     }

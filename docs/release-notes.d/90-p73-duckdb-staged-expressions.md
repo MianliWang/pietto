@@ -49,8 +49,8 @@ A refused node of a staged statement that one stage refuses too is now
 reported once, at its own site, under the rule of the clause that holds it.
 The one-stage rules no longer blame the JOIN, the `from` or a `group by` key
 around it. A statement that the stage path does not take keeps the one-stage
-blockers, such as one with a header parameter, one over a source with a
-`UUID`, `Bytes` or `Json` field or a single query that joins without a window;
+blockers, such as one over a source with a `UUID`, `Bytes` or `Json` field or
+a single query that joins without a window;
 [Multiple stages](../spec/duckdb-arrow-route-v1.md#multiple-stages) and
 [Compile refusals](../spec/duckdb-arrow-route-v1.md#compile-refusals) give the
 conditions. The suggestion of `group_key_not_admitted` now says how to

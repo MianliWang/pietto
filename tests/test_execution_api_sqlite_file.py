@@ -760,6 +760,62 @@ def test_a_float_parameter_is_finite_before_any_file_opens(tmp_path: Path) -> No
     assert not (tmp_path / "absent.db").exists()
 
 
+COUNTS = """query q(start: Int, length: Int, back: Int, before: Int, most: Int):
+    from orders
+    select:
+        id
+        part = substr(note, start, length)
+        earlier = lag(id, back) window(order by id)
+        low = min(id) window(order by id rows before preceding)
+    order by id
+    limit most
+"""
+
+
+def test_a_count_outside_its_place_is_refused_before_any_file_opens(
+    tmp_path: Path,
+) -> None:
+    query = _compiled(tmp_path / "p", COUNTS)
+    access = execution.SQLiteFileInput(tmp_path / "absent.db")
+    held = {"start": 1, "length": 0, "back": 0, "before": 0, "most": 0}
+    for ordinal, (name, least) in enumerate(held.items()):
+        for value in (least - 1, -(2**63), 2**63, True, None):
+            refused = _refusal(query, access=access, parameters={**held, name: value})
+            assert refused == (
+                "PIE-R1006",
+                f"parameter_value_mismatch:{ordinal}:Int",
+            ), name
+    assert not (tmp_path / "absent.db").exists()
+
+
+@NATIVE
+def test_a_bound_count_reads_as_its_literal(tmp_path: Path) -> None:
+    query = _compiled(tmp_path / "p", COUNTS)
+    path = _database(tmp_path / "db", ROWS)
+    columns = (
+        ("id", "int64", False),
+        ("part", "string", True),
+        ("earlier", "int64", True),
+        ("low", "int64", True),
+    )
+    top = 2**63 - 1
+    for values, expected in (
+        ((1, 1, 1, 1, 9), [(1, "a", None, 1), (2, None, 1, 1), (3, "b", 2, 2)]),
+        ((1, top, 0, 0, 2), [(1, "a", 1, 1), (2, None, 2, 2)]),
+        (
+            (top, 1, top, top, top),
+            [(1, "", None, 1), (2, None, None, 1), (3, "", None, 1)],
+        ),
+        ((1, 1, 1, 1, 0), []),
+    ):
+        names = ("start", "length", "back", "before", "most")
+        _judged(
+            _handle(query, path, parameters=dict(zip(names, values, strict=True))),
+            expected,
+            columns,
+        )
+
+
 def test_a_bundle_refuses_a_sqlite_query(
     filtered_query: execution.CompiledQuery,
 ) -> None:

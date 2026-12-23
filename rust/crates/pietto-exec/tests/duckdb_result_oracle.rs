@@ -91,6 +91,7 @@ fn result(value: &Value) -> Vec<Column> {
 
 fn facts(result: Vec<Column>) -> DuckDBExecutionFacts {
     DuckDBExecutionFacts {
+        counts: Vec::new(),
         sources: Vec::new(),
         sql: String::new(),
         result,

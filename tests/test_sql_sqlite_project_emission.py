@@ -634,6 +634,15 @@ def test_a_text_literal_that_spells_no_civil_value_is_refused(
     assert details(document) == [("PIE-B1003", "expression_not_admitted")]
 
 
+@pytest.mark.parametrize("call", ("date_of", "hour", "minute"))
+def test_a_calendar_call_over_none_is_refused(tmp_path: Path, call: str) -> None:
+    contract = sqlite.contract(sqlite.source_entry("events", CIVIL_FIELDS))
+    body = f"query result:\n    from events\n    select:\n        z = {call}(None)\n"
+    status, document = emit(tmp_path, body, contract, CIVIL_HEADER)
+    assert status == "BLOCKED"
+    assert details(document) == [("PIE-B1003", "expression_not_admitted")]
+
+
 ANY_POSITIONS = (
     "the selected relation's where or select, not in a let or a where before a JOIN"
 )

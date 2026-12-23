@@ -336,19 +336,16 @@ def test_a_block_with_known_columns_is_read_only_with_exactly_one(
     )
 
 
-def test_header_parameters_and_reads_keep_their_own_positions(
+def test_a_header_parameter_is_a_left_value_and_its_query_is_never_read(
     tmp_path: Path,
 ) -> None:
-    """A parameter is not a left value of `in`, and a parameterized query is
-    never read by `exists`, `scalar` or `in`."""
+    """A parameter is a left value of `in` where a literal is, and a
+    parameterized query is never read by `exists`, `scalar` or `in`."""
     assert _check(
         tmp_path / "operand",
         IDS + "query result(cutoff: Int):\n    from lhs\n"
         "    where cutoff in ids\n    select:\n        id\n",
-    ) == (
-        1,
-        [("PIE-S2355", "Query parameters are not available in this position.", 12, 11)],
-    )
+    ) == (0, [])
     parameterized = (
         "query p(cutoff: Int):\n    from rhs\n    where id > cutoff\n"
         "    select:\n        id\n"

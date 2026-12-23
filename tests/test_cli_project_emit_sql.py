@@ -835,7 +835,7 @@ def test_explicit_project_requires_configured_explicit_modules(
         ),
         (
             "query q(n: Int):\n    from result\n    select:\n        x = 1\n"
-            "    limit n\n",
+            "    order by n\n",
             ("PIE-S2355", "Query parameters are not available in this position."),
         ),
     ],
@@ -2382,7 +2382,7 @@ def test_a_refused_form_is_named_at_its_place_with_the_way_past_it(
         ' value in full, such as "2024-03-01" or "2024-03-01 12:30:00". In place of'
         " any other Text or number literal beside a Date or Decimal field, read a"
         " header parameter of the field's type, such as `query q(since: Date):` with"
-        f" `where shipped >= since`, outside `any(...)`; otherwise, {probe.SINGLE_FILE}.\n",
+        f" `where shipped >= since`; otherwise, {probe.SINGLE_FILE}.\n",
     )
     arguments[8] = "joined_forms"
     code, out, err = run(arguments)

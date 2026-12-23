@@ -17,7 +17,7 @@
 
 use std::sync::Arc;
 
-use pietto_ast::ast_nodes::{Ast, Definition, Expr, LiteralValue};
+use pietto_ast::ast_nodes::{Ast, Definition, Expr};
 
 use crate::_project::aggregate_grouped_clause_facts::ProjectAggregateGroupedClauseReadinessStatus;
 use crate::_project::model::ProjectRelationRowSchemaStatus;
@@ -37,7 +37,7 @@ use crate::_project::project_ir_properties::{
     ProjectIRUnavailableProvidedProperty,
 };
 use crate::py::DefinitionOrValuesRelationDefEtcab6652;
-use pietto_semantic::semantic::relation_limits::MAX_RELATION_LIMIT;
+use pietto_semantic::semantic::relation_limits::_is_valid_limit;
 
 /// py: `_project/project_ir_operators.py:56`
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -206,13 +206,7 @@ pub fn _expected_operator_kinds(
     }
     // Only a validated static limit is an operator; completed semantics owns
     // an invalid one and its PIE-S2307.
-    if let Some(Expr::LiteralExpr(id)) = definition.limit_expression
-        && let LiteralValue::Int(value) = &ast.get(id).value
-        && value
-            .decimal_unlimited()
-            .parse::<i64>()
-            .is_ok_and(|value| (0..=MAX_RELATION_LIMIT).contains(&value))
-    {
+    if (definition.limit_expression).is_some_and(|limit| _is_valid_limit(ast, limit)) {
         kinds.push(K::Limit);
     }
     kinds

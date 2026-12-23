@@ -645,7 +645,12 @@ impl<'a> _Rules<'a> {
                     .map(|item| item.direction.clone())
                     .collect();
             }
-            limit = body.limit.as_ref().map(|l| IntOrExpr::Int(l.value));
+            limit = (body.limit.as_ref())
+                .map(|l| {
+                    (l.count().map(IntOrExpr::Int))
+                        .ok_or_else(|| Raised::value_error("REFINEMENT_LIMIT"))
+                })
+                .transpose()?;
         }
         let name_at = |i: usize| {
             public
@@ -1678,6 +1683,10 @@ fn compiled_frame(
         let offset = item(&bound, 1)?;
         let offset = if offset.is_none() {
             None
+        } else if offset.address().is_some_and(|a| a.kind == "parameter_read") {
+            // The value that this binding proves; the binding's own check compared it.
+            let frame = original.specification.frame.as_ref();
+            (frame.and_then(|f| f.bound_offsets()[index - 1])).map(|n| PyValue::Int(n.into()))
         } else {
             let Record::Scalar(scalar) =
                 at(offset.address())?.get("value").map_err(schema_raised)?

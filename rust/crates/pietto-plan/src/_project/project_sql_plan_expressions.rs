@@ -11,6 +11,14 @@
     clippy::enum_variant_names
 )] // Python names kept (RS-6)
 
+use std::sync::Arc;
+
+use pietto_ast::ast_nodes::{Ast, Expr, Id, ParameterRefExpr};
+use pietto_project_core::_project::module_catalog::ProjectDeclarationOccurrence;
+use pietto_semantic::semantic::model::EffectiveNullability;
+
+use crate::_project::project_sql_plan::{ProjectSQLPlanRef, Raised};
+
 /// py: `_project/project_sql_plan_expressions.py:92`
 pub const _KNOWN_EXPRESSIONS: &[pietto_ast::ast_nodes::NodeKind] = {
     use pietto_ast::ast_nodes::NodeKind as K;
@@ -481,6 +489,79 @@ impl Eq for ProjectSQLQueryParameter {}
 impl std::hash::Hash for ProjectSQLQueryParameter {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         std::ptr::hash(self, state)
+    }
+}
+
+/// The entry query's header parameter that `read` names, by position and name.
+pub fn read_parameter(
+    ast: &Ast,
+    parameters: &[Arc<ProjectSQLQueryParameter>],
+    read: Id<ParameterRefExpr>,
+) -> Result<Arc<ProjectSQLQueryParameter>, Raised> {
+    let read = ast.get(read);
+    usize::try_from(read.ordinal)
+        .ok()
+        .and_then(|ordinal| parameters.get(ordinal))
+        .filter(|parameter| ast.get(parameter.declaration).name == read.name)
+        .cloned()
+        .ok_or_else(|| Raised::value_error("Parameter read is outside its entry query."))
+}
+
+/// A header parameter that gives a LIMIT or a frame offset, which no row expression holds. Its
+/// `ref` is the limit's or the window policy's.
+pub struct ProjectSQLCountRead {
+    pub r#ref: Arc<ProjectSQLPlanRef>,
+    pub owner: Arc<ProjectDeclarationOccurrence>,
+    pub expression: Id<ParameterRefExpr>,
+    pub parameter: Arc<ProjectSQLQueryParameter>,
+}
+impl PartialEq for ProjectSQLCountRead {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+impl Eq for ProjectSQLCountRead {}
+impl std::hash::Hash for ProjectSQLCountRead {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::ptr::hash(self, state)
+    }
+}
+impl ProjectSQLCountRead {
+    /// The read of `expression`, None for a static count.
+    pub fn of(
+        ast: &Ast,
+        parameters: &[Arc<ProjectSQLQueryParameter>],
+        r#ref: &Arc<ProjectSQLPlanRef>,
+        owner: &Arc<ProjectDeclarationOccurrence>,
+        expression: Expr,
+    ) -> Result<Option<Arc<Self>>, Raised> {
+        let Expr::ParameterRefExpr(expression) = expression else {
+            return Ok(None);
+        };
+        Ok(Some(Arc::new(Self {
+            r#ref: r#ref.clone(),
+            owner: owner.clone(),
+            expression,
+            parameter: read_parameter(ast, parameters, expression)?,
+        })))
+    }
+
+    /// Whether this is the read of `expression` in the count that `ref` names.
+    pub fn verified(
+        &self,
+        ast: &Ast,
+        parameters: &[Arc<ProjectSQLQueryParameter>],
+        r#ref: &Arc<ProjectSQLPlanRef>,
+        owner: &Arc<ProjectDeclarationOccurrence>,
+        expression: Expr,
+    ) -> bool {
+        Arc::ptr_eq(&self.r#ref, r#ref)
+            && Arc::ptr_eq(&self.owner, owner)
+            && Expr::ParameterRefExpr(self.expression) == expression
+            && read_parameter(ast, parameters, self.expression)
+                .is_ok_and(|parameter| Arc::ptr_eq(&parameter, &self.parameter))
+            && self.parameter.tag == "Int"
+            && self.parameter.value_type.nullability == EffectiveNullability::NonNull
     }
 }
 

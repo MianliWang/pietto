@@ -98,7 +98,10 @@ fn key(value: &Value) -> Arc<SQLiteKey> {
 
 fn bound(value: &Value) -> Bound {
     let p = arr(value);
-    (s(&p[0]), (!matches!(p[1], Value::Null)).then(|| int(&p[1])))
+    (
+        s(&p[0]),
+        (!matches!(p[1], Value::Null)).then(|| Count::Static(int(&p[1]))),
+    )
 }
 
 fn expr(value: &Value) -> SQLiteExpression {
@@ -112,6 +115,7 @@ fn expr(value: &Value) -> SQLiteExpression {
         })),
         "param" => E::SQLiteParameter(Arc::new(SQLiteParameter {
             number: int(&p[1]),
+            parameter: int(&p[1]) - 1,
             subject: sub(&p[2]),
         })),
         "cmp" => E::SQLiteComparison(Arc::new(SQLiteComparison {
@@ -209,7 +213,7 @@ fn select(value: &Value) -> SQLiteSelect {
         limit: match get(value, "limit") {
             Value::Null => None,
             limit => Some(Arc::new(SQLiteLimit {
-                value: int(&arr(limit)[0]),
+                value: Count::Static(int(&arr(limit)[0])),
                 subject: sub(&arr(limit)[1]),
             })),
         },

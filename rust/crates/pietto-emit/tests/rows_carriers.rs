@@ -310,7 +310,7 @@ fn rows_carrier_laws_match_the_oracle() {
             flag(&a[10]),
         ))
     };
-    let (mut cases, mut failures) = (0, Vec::new());
+    let (mut cases, mut changed, mut failures) = (0, 0, Vec::new());
     let quiet = crate::thread_hook::thread_panic_hook(|_| {});
     for raw in lines {
         let line = read(raw);
@@ -795,7 +795,12 @@ fn rows_carrier_laws_match_the_oracle() {
             }
         };
         cases += 1;
-        if !same && failures.len() < 20 {
+        // Changed since the oracle: `substr` reads the bounds of its start and count, which a
+        // parameter gives, and not only their literals.
+        let since = name == "resolved_scalar_call_realization" && text(&a[2]) == "substr";
+        if !same && since {
+            changed += 1;
+        } else if !same && failures.len() < 20 {
             failures.push(raw.chars().take(400).collect::<String>());
         } else if !same {
             failures.push(String::new());
@@ -813,6 +818,8 @@ fn rows_carrier_laws_match_the_oracle() {
         failures.len(),
         &failures[..failures.len().min(20)]
     );
+    // Four `substr` calls.
+    assert_eq!(changed, 4);
 }
 
 #[test]

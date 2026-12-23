@@ -289,6 +289,14 @@ pub const _GROUPS: &[(&[&str], &str)] = &[
         "Use the documented window function, argument and frame surface for this target, or keep this window in check/plan; unsupported modifiers cannot be enabled by a contract premise.",
     ),
     (
+        &["window_frame_parameter_not_admitted"],
+        "MySQL computes the bounds of a RANGE frame in the type of the bound value, which its driver sends as UNSIGNED, so a bound below 0 fails. Write the offset as a literal, or emit this query for PostgreSQL. A ROWS frame takes the parameter, but it counts rows, not key values.",
+    ),
+    (
+        &["set_column_parameter_width_not_admitted"],
+        "Only the binding of the header parameter fixes the width of this MySQL Text column, and the columns of a set operation need one width. Compute the value in the query that reads the set operation, or emit this query for PostgreSQL.",
+    ),
+    (
         &[
             "output_evidence_missing",
             "call_evidence_missing",
@@ -520,11 +528,6 @@ pub(crate) fn named_way(code: &str, detail: &str, family: &str) -> Option<String
     if code != owner {
         return None;
     }
-    let one_source = if family == "mysql" {
-        " and in a query that reads one source with no clause but `where`"
-    } else {
-        ""
-    };
     let way = match detail {
         "contract_storage_mismatch" => format!(
             "Give this field in the contract the storage of its column and a domain that the storage holds, \
@@ -572,7 +575,7 @@ pub(crate) fn named_way(code: &str, detail: &str, family: &str) -> Option<String
              the two and with a Text literal that writes its value in full, such as \"2024-03-01\" or \
              \"2024-03-01 12:30:00\". In place of any other Text or number literal beside a Date or Decimal \
              field, read a header parameter of the field's type, such as `query q(since: Date):` with \
-             `where shipped >= since`, outside `any(...)`{one_source}; otherwise, {SINGLE_FILE}."
+             `where shipped >= since`; otherwise, {SINGLE_FILE}."
         ),
         "between_types_not_admitted" => format!(
             "Give every value of the range one type and carrier. Beside a Date or Timestamp, a Text literal \

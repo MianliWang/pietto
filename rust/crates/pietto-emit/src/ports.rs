@@ -283,13 +283,6 @@ impl pietto_project_core::ports::CompletionPort for CompletionPortImpl {
     > {
         crate::_project::project_sql_emission_rows::mysql_compiled_float_statement(records, entry)
     }
-    fn mysql_compiled_typed_cells(
-        &self,
-        records: &_CompiledRecords,
-        entry: &Record,
-    ) -> _Compiled<bool> {
-        crate::_project::project_sql_emission_rows::mysql_compiled_typed_cells(records, entry)
-    }
     fn mysql_float_key_carrier(&self, tag: &str, representation: &str) -> Option<String> {
         crate::_project::project_sql_emission_rows::mysql_float_key_carrier(tag, representation)
             .map(str::to_owned)

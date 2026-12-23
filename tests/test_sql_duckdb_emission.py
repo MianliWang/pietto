@@ -1645,9 +1645,9 @@ B2_SUGGESTIONS = {
         "remove NUL from the Text literal; DuckDB emission writes no NUL into SQL text"
     ),
     "parameter_not_admitted": (
-        "declare non-null Int, Text, Bool, Float, Date, Timestamp or Decimal(p, s)"
-        " parameters, p at most 38, and read each one in a where or having"
-        " comparison or in selected arithmetic"
+        "declare Int, Text, Bool, Float, Date, Timestamp, UUID or Decimal(p, s)"
+        " parameters, p at most 38, and read each one where this target takes a"
+        " literal of its type"
     ),
     "field_type_not_admitted": (
         "DuckDB emission reads Int, Text, Bool, Float, Date, Timestamp, UUID, Bytes and Json fields"
@@ -1868,7 +1868,7 @@ def test_filter_and_parameter_refusals_report_their_sites(tmp_path: Path) -> Non
             (10, 14),
         ),
         (
-            filtered(">=") + "        unsupported = amount * (id + min_amount)\n",
+            filtered(">=") + "        unsupported = abs(min_amount)\n",
             ("PIE-B1003", "parameter_not_admitted"),
             (10, 1),
         ),

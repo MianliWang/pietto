@@ -955,7 +955,7 @@ and [DuckDB projects](spec/duckdb-arrow-route-v1.md#admission).
 | `sum(1 for o in group if t)`, `sum(o.f for o in group if t)` ([Aggregates](#aggregates-and-grouping)) | `COUNT(CASE WHEN t THEN 1 END)`; `COALESCE(CAST(SUM(CASE WHEN t THEN CAST(f AS pg_catalog.int8) END) AS pg_catalog.int8), 0)` | count `COUNT(CASE WHEN t THEN 1 END)`; sum refused (PIE-B1000) | as PostgreSQL single file, `schema_version = 2` (PIE-S2334 in a `schema_version = 1` project); no JOIN inputs | the same count for a field-reading Boolean test. The sum needs the [checked MySQL sum forms](#aggregates-and-grouping) or is PIE-B1004 |
 | `any(t for o in group)`, `all(t for o in group)` ([Aggregates](#aggregates-and-grouping)) | `(COUNT(CASE WHEN t THEN 1 END) > 0)`; `(COUNT(CASE WHEN t THEN NULL ELSE 1 END) = 0)` | as PostgreSQL, an integer 0/1 | as PostgreSQL single file, `schema_version = 2` (PIE-S2334 in a `schema_version = 1` project); no JOIN inputs | as single-file MySQL for a Boolean test that reads a field |
 | `max(a, b)`, `min(a, b)` ([Expressions](#expressions)) | `CASE WHEN` of `<`/`>` and `IS NOT NULL`; `Int`, `Decimal`, `Float`, `Text`, `Date`, `Timestamp`, `UUID`, `Bool` | as PostgreSQL; a `Bool` result arrives as an integer 0, 1 or NULL, as every computed `Bool` does on MySQL | `Int`, `Decimal`, `Float`, `Text`, `Date`, `Timestamp`, `UUID` as their comparison and conditional are; `Bool` refused (PIE-B1003) | as PostgreSQL project |
-| `lpad(s, width, fill)` ([Expressions](#expressions)) | `CASE WHEN length(s) >= width THEN s ELSE lpad(...) END`; a literal width outside the signed 32-bit range refused (PIE-S2385 at check) | `CASE WHEN CHAR_LENGTH(s) >= width THEN s ELSE LPAD(...) END`; a result past the server's packet fails | emitted for a width with a proven bound; one that can leave the signed 32-bit range has a guard, and a result above 268,435,454 characters fails with `lpad_result_limit_exceeded`; refused for a width with no value in that range (PIE-B1002) and for one without a bound (PIE-B1004) | emitted for a width proven in the signed 32-bit range; a result past the server's packet fails with `lpad_result_limit_exceeded`; refused for another width (PIE-B1002) and for one without a bound (PIE-B1004) |
+| `lpad(s, width, fill)` ([Expressions](#expressions)) | `CASE WHEN length(s) >= width THEN s ELSE lpad(...) END`; a literal width outside the signed 32-bit range refused (PIE-S2385 at check) | `CASE WHEN CHAR_LENGTH(s) >= width THEN s ELSE LPAD(...) END`; a result past the server's packet fails | emitted for a width with a proven bound; one that can leave the signed 32-bit range, or a computed one beside a header parameter, has a guard, and a result above 268,435,454 characters fails with `lpad_result_limit_exceeded`; refused for a width with no value in that range (PIE-B1002) and for one without a bound (PIE-B1004) | emitted for a width proven in the signed 32-bit range; a result past the server's packet fails with `lpad_result_limit_exceeded`; refused for another width (PIE-B1002) and for one without a bound (PIE-B1004) |
 | `add_months(d, n)` ([Expressions](#expressions)) | `d + make_interval(years => 8000, months => n)` in a guard, less 8000 years | `DATE_ADD(d, INTERVAL n MONTH)`, `d` in a guard | emitted; a `None` argument refused (PIE-B1003) | as single-file MySQL for a Date and an integer month offset |
 | `quarter`, `weekday`, `day_of_year`, `iso_year`, `iso_week`, `second`, `microsecond`, `months_between`, `add_months` of a `Timestamp`, `date_trunc` units `quarter`, `week` and `second` ([Expressions](#expressions)) | refused (PIE-B1000) | refused (PIE-B1000) | refused (PIE-B1003 `call_signature_not_admitted`; a unit `date_trunc_unit_not_admitted`; an ORDER BY key `order_expression_not_admitted`) | as PostgreSQL project |
 | `now()` ([Expressions](#expressions)) | `(statement_timestamp() AT TIME ZONE 'UTC')`, in SELECT items and WHERE | `UTC_TIMESTAMP(6)`, in SELECT items and WHERE | emitted, compiled and bound as a template | `UTC_TIMESTAMP(6)` in SELECT items and WHERE, including `date_of(now())` |
@@ -1968,8 +1968,11 @@ SQL on PostgreSQL, MySQL, DuckDB and SQLite also admits these final keys.
   followed by `order by fee, id` orders by the selected value. Writing
   `order by -fee` would instead require an input named `fee`.
 
-Use these forms without a JOIN, grouping, windows, DISTINCT or a scalar
-`let`. On DuckDB use a query without header parameters. SQLite must
+Use the first form without a JOIN, grouping, windows, DISTINCT or a scalar
+`let`. The query can read header parameters elsewhere, but the number beside
+the key's field is a written literal. In the second form it can be an `Int`
+parameter on PostgreSQL, MySQL and DuckDB (`select id, fee = amount + step`
+with `order by fee, id`). SQLite must
 prove that every intermediate fits a signed 64-bit
 integer. On the other three targets, overflow can fail the statement.
 Ascending keys put NULL first on MySQL and last on the other three targets.
@@ -4251,10 +4254,9 @@ query customer_order_stats:
 
 `for o in c.xs` reads the elements of this row's own list: the body and the
 `if` test read only fields of `o` (`o.paid`), each with the type and
-nullability of the collected let's field, and literals. Any other name in
-them, a field of the row itself included, is PIE-S2334 suggesting to read the
-row's values outside the generator, and a query header parameter is
-PIE-S2355 `Query parameters are not available in this position.` A single
+nullability of the collected let's field, literals and query header
+parameters. Any other name in them, a field of the row itself included, is
+PIE-S2334 suggesting to read the row's values outside the generator. A single
 name after `in` is a relation or `group` (generators in `any(...)` and
 conditional aggregates), never a list: a `sum` generator over a name that is
 no relation, `let` or `group` is PIE-S2301 ``Unknown or unavailable generator
@@ -4496,9 +4498,10 @@ subtraction and multiplication with an Int. Two Decimals can add or
 subtract with a parameter when their scales differ. The same-scale case
 and Decimal-by-Decimal multiplication with a parameter remain blocked
 (PIE-B1003 `decimal_operand_not_admitted`).
-A PostgreSQL `Timestamp` or `UUID` value
+A `Timestamp` value on PostgreSQL and MySQL, and a `UUID` value on PostgreSQL,
 carries its meaning only from a source field or, for a `Timestamp`, from a
-selected `now()`, so selecting such a parameter as an output emits, compiles,
+selected `now()`, so selecting such a parameter as an output, itself or in an
+expression such as `date_trunc("month", since)`, emits, compiles,
 exports and binds, but `execute()` refuses it when it prepares the result and
 `save()` when it describes the binding
 (PIE-R1004 `QUERY_NOT_EXECUTABLE`, detail `parameter_output_not_admitted`, or
@@ -4510,30 +4513,9 @@ read as `CAST(? AS DECIMAL(p,s))`, `CAST(? AS DATE)`, `CAST(? AS DATETIME(6))`
 or `UUID_TO_BIN(?, 0)`. It sends canonical text and uses one `?` per read
 in rendering order. The zero swap flag keeps the standard order of all
 sixteen UUID bytes. A direct UUID parameter output keeps its header
-ordinal through compilation and execution. These typed reads are allowed
-in two positions, as the whole value of a SELECT item of the emitted
-query, or as the right operand of `==`, `!=`, `<`, `<=`, `>` or `>=` whose
-left operand is a field of the query's source with the parameter's type, in
-a comparison that the WHERE reaches through `and` and `or` alone
-(`where ts >= since and (d == day or d == other)`). The query reads its one
-source directly through one WHERE at most, with no `let`, JOIN, GROUP BY or
-other aggregate, window, HAVING, QUALIFY, DISTINCT, ORDER BY, LIMIT or read of
-another relation, and reads every such parameter it declares. Emitting any other MySQL
-query that declares one of these four types, read or not, is BLOCKED with
-PIE-B1003 `parameter_type_not_admitted` at each such
-declaration, as before; a query whose reads all sit in those positions but
-that another rule refuses reports that same list. Emission reports these
-entries only for a query whose body it comes to write, as a projection, as
-rows or as a JOIN; a query that it refuses before that reports its other
-refusals without them. Such a query is one with a plan-stage refusal, such
-as `order_by_evidence_missing` (`order by None is None`) or `expression_evidence_missing` (an
-output `z = None`); one whose stages carry more columns than half its
-generated-node limit, refused with PIE-B1007 `generated_structure_limit_exceeded`
-before it is assessed; one whose statement has a table-function input (such
-as a read of a `generate_series` query), a Collect read or an
-Unnest; one refused with `field_meaning_not_admitted`; and one whose shape emission does
-not write (`query_clause_not_admitted`, `set_operand_not_admitted`,
-`join_shape_not_admitted` or `query_shape_not_admitted`).
+ordinal through compilation and execution. These four types stand wherever
+a literal of theirs does, beside a `sum` of an `Int` too, under the rules of
+the operator that reads them.
 
 DuckDB project SQL writes a `Decimal(p, s)`, `Date` or `Timestamp` read as
 `CAST($n AS DECIMAL(p,s))`, `CAST($n AS DATE)` or `CAST($n AS TIMESTAMP)`.
@@ -4554,34 +4536,29 @@ also admit a `UUID` parameter in a direct projection, a NULL test, or
 SQLite also supports [civil dates and timestamps](spec/sqlite-project-v1.md#civil-dates-and-timestamps).
 It has no Decimal parameter mapping.
 
-A read, or a `let` binding or output whose value reads one, is available
-beneath unary, binary, comparison, null-test, BETWEEN, conditional,
-literal-list `in` and `Float` conversion and the value arguments of `lower`,
-`upper`, `trim`, `contains` and `matches` (both arguments), `starts_with`/`ends_with` (the text, not
-the prefix or suffix), `coalesce` (all), `nullif` (both) and `sign`, in these
-positions:
+A read stands wherever a literal of the parameter's type can, directly or
+through a `let` binding: in `let` bindings, `where`, JOIN `on`, `having`,
+`qualify`, SELECT items, grouped ones included, function and aggregate
+arguments, `in` lists, window arguments, the keys of a window, and an ORDER BY
+or GROUP BY key that is computed from a field. It also gives a count: the
+operand of LIMIT, a window frame offset, the start and count of `substr`, the
+`lag`/`lead` offset, the `ntile` bucket count and the `nth_value` position. A
+rule that needs the written literal still needs it
+([below](#where-a-parameter-cannot-stand)).
 
-- `let` bindings, `where`, JOIN `on` (a read itself: an `on` names no such `let`)
-  and the SELECT items of a query without GROUP BY, HAVING or aggregates;
-- `having` comparisons, which take a read itself or an aggregate output whose
-  value reads one, not such a group key;
-- `qualify`, which takes a read itself, a window or aggregate output whose value
-  reads one and, in a query with a JOIN and no GROUP BY, a `let` whose value reads
-  one. Any other such `let` or output is no name there (PIE-S2332): select the
-  value in a `let` block of the query and read its column;
-- ORDER BY keys that name a `let` binding or restate a selected expression
-  (`order by id + cutoff` with `id` and `s = id + cutoff` selected); a restated
-  key reuses that SELECT value, so a read in an ORDER key renders no placeholder
-  of its own, and under `select distinct` a read counts as a constant leaf.
-  Outside a grouped query, the simple `Int` output keys described under
-  Sources and relations do not take a parameter as an operand;
-- in a grouped query, a SELECT item that names a computed group key or applies
-  `count`, `avg`, `min` or `max` to one `let` name, and an ORDER BY key that
-  names an output;
-- a GROUP BY key that names a computed `let` binding in a query without JOIN
-  inputs (`let bucket = amount * weight` with `group by bucket`).
+```pietto PIE-S2346 PIE-S2346 PIE-S2346 PIE-S2346
+query latest(n: Int, back: Int, initial: Text, status: Text | None):
+    from orders
+    where starts_with(note, initial) and same_value(note, status)
+    select:
+        id
+        moving = sum(amount) window(order by id rows back preceding)
+    order by:
+        id desc
+    limit n
+```
 
-For example:
+A grouped query reads the `let` columns that hold the values:
 
 ```pietto PIE-S2346 PIE-S2346
 query weighted(weight: Int, bonus: Int | None):
@@ -4601,29 +4578,31 @@ query weighted(weight: Int, bonus: Int | None):
 ```
 
 A nullable parameter bound to NULL makes `boosted` NULL in every row, so `n` is
-0 and `mean` is NULL. Every other position is refused (PIE-S2355), whether it
-reads the parameter or a `let` binding or output that reads it: LIMIT, window
-expressions and named windows (frame offsets included) except the window
-arguments below, other call arguments (such as the bounds of `substr`, `len`,
-`replace` and the prefix of `starts_with`), a GROUP BY key that names
-a parameter, an alias or a key of a JOIN query, other grouped SELECT items (a
-direct read, `sum`, `count_distinct`, an aggregate of an expression or of a
-parameter), a grouped ORDER BY key that is not an output name, and an ORDER BY
-key that reads no field, binding or output. An output that reads a parameter
-counts only in HAVING, QUALIFY, ORDER BY and LIMIT; elsewhere its name reads
-the input field it may shadow. A position that a literal cannot use either keeps
-the literal's diagnostic. A query with parameters is never the input of another
+0 and `mean` is NULL. An ORDER BY key that restates a selected expression
+(`order by id + cutoff` with `id` and `s = id + cutoff` selected) reuses that
+SELECT value, so its read renders no placeholder of its own, and under
+`select distinct` a read counts as a constant leaf. An output that reads a
+parameter counts only in HAVING, QUALIFY, ORDER BY and LIMIT; elsewhere its
+name reads the input field it may shadow.
+
+A query with parameters is never the input of another
 relation, a relation let or the body of a declaration with lets included, nor
 read by `exists`, `scalar` or `in` (PIE-S2356). Headers stay PIE-S2346 in
 single-file analysis, in LEGACY_FLAT projects, on a VALUES, set-operation or
 table-function FROM body and beside a relation let whose FROM is a table
 function, whether or not that let reads a parameter.
 
-In a window call that is a SELECT item of a query without GROUP BY, HAVING
-or aggregates, a bare read is also available as a window argument: the value
-of `lag`, `lead`, `first_value`, `last_value` and `nth_value`, the default of
-`lag`/`lead`, and a structural count — the `lag`/`lead` offset, the `ntile`
-bucket count and the `nth_value` position:
+A count parameter must be declared `Int`, not `Int | None` (PIE-S2358), and
+each binding is checked: LIMIT and a frame offset take 0 to
+9223372036854775807, a `lag`/`lead` offset is at least 0, and a bucket count
+and a position at least 1, all three at most 2147483647 on PostgreSQL. The
+start of `substr` is at least 1 and its count at least 0, both at most
+2147483647 on PostgreSQL and DuckDB. The
+parameter that gives the fill of `lpad` must be declared `Text`, and its value
+must be one character. A `lag`/`lead` result with a
+parameter offset may be NULL, as for any nonzero offset, even if the binding
+is 0. With a `Text` parameter as the default, each binding gives the width of
+the result, on MySQL up to 16383 characters:
 
 ```pietto PIE-S2346 PIE-S2346
 query neighbours(step: Int, fill: Int):
@@ -4634,15 +4613,31 @@ query neighbours(step: Int, fill: Int):
         bucket = ntile(step) window(order by id)
 ```
 
-A count parameter must be declared `Int`, not `Int | None` (PIE-S2358). A value
-parameter must be `Int` or `Float` and a `lag`/`lead` default parameter `Int`:
-`check` accepts the other tags, but `emit-sql` blocks a `Text` or `Bool` value
-with PIE-B1003 `window_parameter_not_admitted` and any other
-default with PIE-B1003 `window_default_not_admitted`. A
-`lag`/`lead` result with a parameter offset may be NULL, as for any nonzero
-offset, even if the binding is 0. Any other window argument, window PARTITION BY and ORDER BY
-keys, frame offsets and a read nested in an operator inside a window argument
-stay refused (PIE-S2355).
+#### Where a parameter cannot stand
+
+| Position | Diagnostic | Reason |
+| --- | --- | --- |
+| a GROUP BY key that names the parameter itself | PIE-S2355 | the key would be the same in every row; name a `let` computed from a field |
+| an ORDER BY key that reads no field, binding or output | PIE-S2355 | the key would be the same in every row |
+| an ORDER BY key such as `amount + k` whose value is not selected | PIE-B1003 `order_expression_not_admitted` (`order_key_not_admitted` on DuckDB and SQLite) | the [key's own calculation](#sources-and-relations) takes a written number; select the value (`fee = amount + k`) and order by its name, which PostgreSQL, MySQL and DuckDB admit |
+| the digits of `round(x, digits)` | PIE-S2104 | the digits give the result's type |
+| the unit of `date_trunc(unit, x)` | PIE-S2104 | the unit selects the SQL |
+| a value of a window function (`lag(k, 1)`) on PostgreSQL and MySQL, but for `Int` and `Float` | PIE-B1003 `window_parameter_not_admitted` | every row would have the same value; a literal value is refused there too, with PIE-B1001 `window_value_outside_pre_window_input` |
+| a value of a window function on SQLite | PIE-B1003 `window_not_admitted` | SQLite takes a field there, and no literal either |
+| the default of `lag` and `lead` on PostgreSQL and MySQL, but for `Int` and `Text` | PIE-B1003 `window_default_not_admitted` | as a literal default of these types |
+| a `Date` or `Timestamp` default of `lag` and `lead` on SQLite | PIE-B1003 `window_not_admitted` | the default must be an `Int`, `Float`, `Text` or `Bool` |
+| an operand of a `Float` `*` or `/` on MySQL | PIE-B1003 `float_operand_parameter_not_admitted` | the [guard](#mysql-float-arithmetic-cell) of the operation writes each operand several times; name the parameter in a `let` (`let r = rate`), which the guard can read again |
+| an operand of an `Int` `/` or `%` on MySQL in which the parameter can hide a NULL or a failure, such as `a / (b - n)` | PIE-B1003 `binary_operator_not_admitted` | the [guard](#int-division) reads the parameter once; name the operand in a `let` |
+| a `Float` GROUP BY key on MySQL that a parameter computes, such as `x + k` | PIE-B1003 `group_key_type_not_admitted` | the [key's rule](#float-values) takes a written number |
+| the number of a MySQL `sum` form that admits one number alone, such as `having paid >= 0` over a conditional sum | PIE-B1004 `sum_range_proof_missing` | the [form](#mysql-project-sumint-forms) admits no other literal either |
+| a column of a MySQL set operation whose width a parameter gives, such as `coalesce(note, k)` or `substr(note, 1, n)` | PIE-B1003 `set_column_parameter_width_not_admitted` | every side must have one physical type, and the width is the bound value's; compute the value after the set operation |
+| a `Decimal` parameter, or a value computed from one, as a column of `select distinct` or of a set operation | PIE-S2339, PIE-S2343 `decimal_parameters_missing_or_unpropagated` | only a column of a source brings a checked precision and scale there, so every computed `Decimal` is refused |
+| on SQLite, `Int` arithmetic, unary `-` and `abs`, the pattern of `like`, and the width and fill of `lpad` | PIE-B1003 `expression_not_admitted` | SQLite turns an `Int` out of range into a `REAL` without an error, and the pattern, width and fill select the SQL |
+| a ROWS offset of a window `sum` on SQLite | PIE-B1003 `window_sum_frame_not_admitted` | the sum must fit its type for every number of rows that the parameter may give |
+| the offset of a RANGE frame on MySQL | PIE-B1003 `window_frame_parameter_not_admitted` | MySQL computes the frame's bounds in the type of the bound value, which its driver sends as UNSIGNED, so a bound below 0 is an error; write the offset as a literal |
+| `concat`, and a `replace` that can add characters, on MySQL over a column of an earlier stage whose width a parameter gives, such as `lag(note, 1, fill)` in a relation `let` | PIE-B1004 `text_concat_result_bound_missing`, `text_replace_result_bound_missing` | the SQL writes the width of the result; put the parameter in the call itself |
+| on PostgreSQL and MySQL, `scalar latest.note` where a parameter gives the width of `note` inside a let with `capture` lines, as an argument of `concat`, `nullif`, `coalesce`, `replace`, `substr`, `lpad`, `lower`, `upper` or `len`, in a conditional or left of `in` | PIE-B1003, PIE-B1004 | such a read does not carry a width that only the binding gives; select it, compare it, or write the call inside the let |
+| any `Decimal` parameter on SQLite | PIE-B1003 `parameter_not_admitted` | SQLite has no exact decimal type |
 
 The relation lets of an admitted entry query read its header as its own body does:
 
@@ -4663,8 +4658,7 @@ query recent_orders(cutoff: Int, label: Text | None):
 ```
 
 A bare name equal to a parameter reads it in every FROM-based let of the
-query, under the same position rules, and a let's own `let` bindings and
-outputs that read it are refused where the query's would be (PIE-S2355). The
+query, under the same position rules. The
 name must also differ from every let name of the query and from every name
 visible in each let's body: its input fields, `let` names, JOIN bindings,
 outputs and named windows (PIE-S2354, at the parameter); a let's unaliased
@@ -4683,13 +4677,24 @@ placeholder under both literal policies (`CAST($n AS pg_catalog.int8)`,
 every read of a parameter, also across the CTE stages of its lets and inside
 the subqueries and LATERAL derived tables of its lets with `capture` lines,
 MySQL writes one `?` per read in rendering order, and bind-safe literal slots
-share the same numbering. On MySQL a `?` inside a let or table that the
+share the same numbering. Where the SQL of a call writes an argument more than
+once, such as `starts_with(note, k)` on MySQL, or the guard of a MySQL
+[`sum`](#mysql-project-sumint-forms) its operands three times, or a `sum` or
+`avg` of a `Float`, each writing of
+a read has its own placeholder, all bound to the one value. So has a read
+inside a let with `capture` lines that such an argument reads, as in
+`starts_with(note, scalar latest.note)`: the SQL writes the let again too. On
+MySQL a `?` inside a let or table that the
 statement reads more than once, also through a relation that reads it, can
 follow extra spaces that keep the server from binding an earlier value in its
 place ([`value_space`](spec/project-cli-json-v2.md)). One statement renders at
-most 65,535 placeholders, every read and every slot use counted, also under a
+most 65,535 placeholders, every writing of a read and every slot use counted,
+also under a
 larger declared `resource_limits` value; more is refused (`PIE-B1007`,
-`parameter_occurrence_limit_exceeded`). The SQL never depends on a value. The unbound
+`parameter_occurrence_limit_exceeded`). Calls nested in an argument that the SQL writes
+again multiply, so the expressions are counted as they are written, before any
+SQL is, and too many are `PIE-B1007` `generated_structure_limit_exceeded`; compute the
+inner call in a relation `let` to write it once. The SQL never depends on a value. The unbound
 template keeps each parameter's declared carrier; a check that needs the value,
 such as the range of `cutoff + 1` or of a later `next_day + 1`, is listed as a
 binding obligation naming every parameter it depends on (for a query with
@@ -4710,17 +4715,20 @@ BIGINT `amount` the obligation of `amount * weight` holds only for a weight of
 QUALIFY read renders in the predicate over the aggregate or window stage, and a
 group key or aggregate reads the LET column that holds the value.
 
-A window value or Int default renders the same typed placeholder. A structural
-count is int4 on PostgreSQL and renders `CAST(CAST($n AS pg_catalog.int8) AS
+A window value, an `Int` default and a `Text` default render the same typed
+placeholder. LIMIT and a frame offset render `CAST($n AS pg_catalog.int8)` on
+PostgreSQL and a bare `?` on MySQL, and a frame that holds a `?` is written in
+its window call, once per call. A structural count is int4 on PostgreSQL and renders `CAST(CAST($n AS pg_catalog.int8) AS
 pg_catalog.int4)`. MySQL refuses `CAST(? AS SIGNED)` as a `lag`/`lead` offset
 or an `ntile` bucket count, so every MySQL count, the `nth_value` position
 included, renders a bare `?`. A count binding must lie in the target's
 interval: an offset from 0 and a bucket count or position from 1, up to
 2147483647 on PostgreSQL and 9223372036854775807 on MySQL (binding obligation
-`structural_count_interval`), and a binding outside it is refused before
-execution. A Bool or Text value argument and a non-Int default are refused at
-emission (PIE-B1003), as the same default literals are, except a static `Text`
-literal default ([emission rules](project-package.md#emission-rules)).
+`structural_count_interval`, as for LIMIT and a frame offset), and a binding
+outside it is refused before execution. A value argument that is not `Int` or
+`Float` and a
+default that is not `Int` or `Text` are refused at emission (PIE-B1003), as the
+same default literals are ([emission rules](project-package.md#emission-rules)).
 
 ## Expressions
 
@@ -4907,7 +4915,7 @@ The earlier query also serves each place that reads no such `let`:
   `where` can test the quotient instead;
 - `qualify`, which reads a `let` that names a field and, in a query without
   GROUP BY, one computed from fields; only beside a JOIN does it read any other, such
-  as a constant or one that reads a header parameter (PIE-S2332);
+  as a constant or one that reads only a header parameter (PIE-S2332);
 - an operand over the row of an `any(...)`, which reads the earlier query then;
 - a `let` with `capture` lines, which takes no `let` of its own (PIE-S2370).
 
@@ -5067,8 +5075,8 @@ declared in the query's own module, read by name (`a` or `nums.a`, also in
 parentheses), and every other SELECT item is a direct read of a `BIGINT` or
 `DOUBLE` field of that source or another such `%`. As written the query
 reads that source directly and holds no `let`, WHERE, window, JOIN,
-GROUP BY or aggregate, HAVING, DISTINCT, ORDER BY, LIMIT, header parameter
-(read or not), bind-safe `?`, set operand or read of another relation, and
+GROUP BY or aggregate, HAVING, DISTINCT, ORDER BY, LIMIT, read of a header
+parameter, bind-safe `?`, set operand or read of another relation, and
 no operand or item is a `def` argument. The SQL is the bare `(a % b)`, which
 MySQL computes as `fmod` for `DOUBLE`; a zero divisor returns NULL there,
 so the result's nullability is unknown. Single-file PostgreSQL and MySQL
@@ -5511,9 +5519,8 @@ A `Float` compares as Python floats do: `-0.0` and `0.0` match and each row
 keeps its own bits. Where MySQL may keep `-0.0` and `0.0` apart, `same_value`
 compares [the sums with zero](#mysql-float-equality), as `==` does, and then
 needs no `COALESCE` beside an `==`. A query
-header parameter is not yet a `same_value` operand: `where same_value(a, k)`
-is PIE-S2355 (`Query parameters are not available in this position`), while
-`where a == k` is admitted. A `having` condition admits no function call, so
+header parameter is an operand as a literal is: `where same_value(a, k)`
+keeps the rows where both are NULL when `k` is bound to None. A `having` condition admits no function call, so
 `having same_value(c, 3)` is PIE-S2327 (`Unsupported having expression form:
 function call`) in single files and projects alike, as any call there is.
 Beside an untyped all-`None` value, as in `same_value(coalesce(None, None),
@@ -5672,11 +5679,11 @@ without a shape, is rendered `CAST(x AS text)`, since `||` of a `jsonb`, an
 array or a `bytea` value is no text concatenation. Single-file MySQL SQL
 renders `CONCAT(a, b, c)`. PostgreSQL project SQL (`emit-sql --project`)
 gives the result the arguments' one Text profile and a width of the sum of
-their widths (a `None` argument adds none); it refuses `concat` of only
-`None` values (PIE-B1003 `call_signature_not_admitted`) and of a
-`Text` whose width each binding fixes (PIE-B1004
-`text_concat_result_bound_missing`). MySQL projects also require a common
-text profile and a known total width. MySQL computes a CONCAT type from
+their widths (a `None` argument adds none, and a binding gives `call_signature_not_admitted`), as the width of a
+parameter); it refuses `concat` of only `None` values (PIE-B1003
+`call_signature_not_admitted`). MySQL projects also require a common
+text profile and a known total width: a column of an earlier stage whose
+width a parameter gives is PIE-B1004 `text_concat_result_bound_missing`. MySQL computes a CONCAT type from
 physical widths and the bytes of a literal. Pietto casts the result to the
 sum of the character bounds, using utf8mb4 and `utf8mb4_0900_bin`. A bound
 of up to 16,383 characters is a `VARCHAR` and a longer one a `TEXT`, up to
@@ -5699,8 +5706,8 @@ text literal. MySQL sorts long texts, columns and computed ones alike, only in a
 `order by` or a window took texts of 20,000 bytes and ended with error 1038 at
 30,000, which a route reports as PIE-R3003. Raise it for such texts.
 For example, `concat(code, "雪", code)` with a 64-character code has a
-129-character bound. A query
-header parameter read in a `concat` argument is PIE-S2355, as for `replace`.
+129-character bound. The bound of a call that reads a `Text` query header
+parameter comes with each binding, as for `replace`.
 Single-file `explain` types each `concat`; `explain --project` lists the
 column types that `check --project` computes, in a package-root project too.
 
@@ -5708,14 +5715,14 @@ column types that `check --project` computes, in a package-root project too.
 characters, and never shortens it: a `s` of `width` characters or more, and
 any `s` beside a width of 0 or less, is `s` itself, as Python's
 `s.rjust(width, fill)` gives, where SQL `LPAD` cuts a longer value (and MySQL
-`LPAD` gives NULL for a negative width). `fill` is one character written in
-the call as a `Text` literal, such as `"0"` or `" "`; there is no default. It
-is `None` when `s` or `width` is `None`, so it is `Text | None` when either may
+`LPAD` gives NULL for a negative width). `fill` is one character: a `Text`
+literal written in the call, such as `"0"` or `" "`, or a query header
+parameter; there is no default. It is `None` when `s` or `width` is `None`, so it is `Text | None` when either may
 be `None`, and a `None` `s` is read as a `Text`. A call with two arguments is
 PIE-S2104 `Invalid arguments for function lpad: expected 3, got 2; fill must be
-a one-character Text literal, such as "0"`, and a fill that is not a
-one-character `Text` literal written in the call (a field, a `let` name,
-`None`, `""`, `"00"`) is PIE-S2104 `Invalid arguments for function lpad: fill
+a one-character Text literal, such as "0"`, and a fill that is neither a
+one-character `Text` literal written in the call nor a parameter (a field, a
+`let` name, `None`, `""`, `"00"`) is PIE-S2104 `Invalid arguments for function lpad: fill
 must be a one-character Text literal, such as "0"`. An unknown `rjust` call, in
 any letter case, and Python's method form `code.rjust(5, "0")` are PIE-S2103
 with the hint ``write `lpad(s, width, fill)`, which pads like Python
@@ -5777,7 +5784,8 @@ MySQL's `LPAD` gives NULL, with a warning only, for a result that may take more
 than `max_allowed_packet` at four bytes a character: from 16,777,217 characters
 at the default of 64 MiB, and from 257 at the least setting. Unless the width
 is a literal of at most 256 in a single file, or has that proven bound in a
-project, both modes therefore write `LPAD(s, width, 'f')` as
+project (a computed width only without a header parameter), both modes
+therefore write `LPAD(s, width, 'f')` as
 `COALESCE(LPAD(s, width, 'f'), CASE WHEN s IS NOT NULL AND width IS NOT NULL
 THEN CAST(9223372036854775807 AS SIGNED) + CAST(6 AS SIGNED) END)`. The
 statement then fails with error 1690 in place of the lost text, which
@@ -6640,7 +6648,7 @@ WHERE ("ordered_at" BETWEEN '2026-01-01 00:00:00' AND '2026-12-31 23:59:59') AND
   `def low(x: Int | None) -> Bool | None: return x < 3 or x < 4` is one
   PIE-S2105 at the call, also when the call is itself an argument. This holds
   in a single-file check and in a project check, a JOIN ON condition and a
-  query header parameter read in a position that refuses it (PIE-S2355)
+  query header parameter that cannot give a count (PIE-S2358)
   included. A def body is checked at the def before any call, and there a
   single-file check reports an error in a call as often as its expansion
   makes it, except an argument mismatch (PIE-S2395), which is reported once
@@ -6715,8 +6723,7 @@ This first version adds no casts, constructors, conditionals, comparisons,
 windows or generators around aggregates, no nested aggregates, no non-key
 raw fields outside aggregates, and no references to another output of the
 same SELECT. A window beside such an output reads the group's keys and direct
-aggregates, never the composed output (PIE-S2102 at its name). Aggregate
-SELECT parameter positions remain PIE-S2355.
+aggregates, never the composed output (PIE-S2102 at its name).
 Over an unknown input row a composition whose count result can be typed may
 pass `check`, but emission retains its refusal. The existing two-query route
 remains accepted; the [worked example](../examples/queries/aggregate_composition.pietto)
@@ -6804,8 +6811,7 @@ product of exactly -2⁶³, which PostgreSQL returns, unless a factor is 1 or -1
 The `my_signed_int` result
 retains the part of its computed range inside signed 64 bits. Query
 parameters still require their binding checks. `abs` on an `Int` has the
-same overflow boundary as unary minus and takes no query header parameter
-(PIE-S2355). `abs` of a `Float` or `Decimal` keeps its argument's carrier. It also admits `avg(Int)` for a direct
+same overflow boundary as unary minus. `abs` of a `Float` or `Decimal` keeps its argument's carrier. It also admits `avg(Int)` for a direct
 Int input with `int_range` evidence, casting that input to the target Float
 carrier before aggregation. Empty and all-NULL inputs remain NULL. A project
 `min` or `max` keeps its argument's carrier, except that on MySQL a grouped
@@ -6840,8 +6846,10 @@ signed 64-bit range, and a sum outside that range is the run-time error
 SQLSTATE 22003, never a wrong value, by the same rule. Project MySQL SQL uses a guarded sum because
 `CAST(DECIMAL AS SIGNED)` alone clamps out-of-range totals. An admitted
 signed integer row expression such as `sum(qty * 2)` checks each operation
-and guards the exact sum before converting it to `SIGNED`. The three uses
-of the argument in the guard are identical. A direct field sum still
+and guards the exact sum before converting it to `SIGNED`. An operand can be
+an `Int` header parameter (`sum(qty * factor)`). The three uses
+of the argument in the guard are identical, so a parameter there has three
+`?`. A direct field sum still
 requires one of the forms below. Otherwise emission reports PIE-B1004
 (`sum_range_proof_missing`). A single file emits `SUM`.
 
@@ -6855,9 +6863,9 @@ field of that source or not at all, selects only that key (under any name,
 or not at all) and direct aggregates, of which its aggregation holds `sum`,
 `count` and `min` only, and as written holds no `let` (a relation alias
 or a window, read or not, included),
-window, JOIN, HAVING, DISTINCT, ORDER BY, LIMIT, header parameter (read or
-not), bind-safe `?` or read of another relation (an imported source, aliased
-or not, included). There it emits `CASE WHEN SUM(x) > 9223372036854775807 THEN
+window, JOIN, HAVING, DISTINCT, ORDER BY, LIMIT, bind-safe `?` or read of
+another relation (an imported source, aliased or not, included). There it
+emits `CASE WHEN SUM(x) > 9223372036854775807 THEN
 CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED) WHEN SUM(x) <
 -9223372036854775808 THEN CAST(-9223372036854775808 AS SIGNED) - CAST(1 AS
 SIGNED) ELSE CAST(SUM(x) AS SIGNED) END`: the exact `DECIMAL` sum is
@@ -6993,44 +7001,46 @@ what follows on both databases and every route: each `sum` of an
 aggregating upstream is a column of its aggregation stage that the query
 reads under no filter, so an out-of-range one fails the whole statement.
 
-Since `0.2.2` (MC G5), a statement in that cell may also hold placeholders.
-The selected query may declare header parameters of type `Bool`, `Int`,
-`Float` or `Text`, nullable or not (`query result(lo: Int, label: Text |
-None):`), read or not. A parameter is read only in the query's own WHERE,
-over its source or a plain upstream, where every operation over the read
-up to the WHERE's predicate has a `Bool` result (such as a comparison,
-`is None`, `not`, `and` or `or`; a `Bool` read may also stand alone), so
-that no check of the statement waits for a bound value; or as the right
-side of a HAVING line that reads a `sum` and is its block's only line,
-the parameter a non-null `Int` that the line compares by `>` or `>=`
-(`x > lo`). Under `bind-safe` a WHERE literal of the query or of a plain
+A query of these forms, and of every form below, may declare header
+parameters. No parameter changes the type or the range of what a `sum`
+adds up, so each stands wherever the form takes any literal of its type: in
+the WHERE, under every operator
+and call that takes the literal there; as the right side of a HAVING line,
+under all six comparisons; as the LIMIT; as the `L` of a conditional sum's
+`o.f > L`; and, with a JOIN, as the number of an `on` comparison. A
+parameter that nothing reads puts nothing in the SQL. A part that a form
+below admits with one written number alone, such as `paid >= 0` in the MC
+s03n paragraph, takes no other literal and no parameter.
+
+Since `0.2.2` (MC G5), a statement in that cell may also hold bind-safe
+placeholders. Under `bind-safe` a WHERE literal of the query or of a plain
 upstream is a placeholder bound with its value (a negative literal a
 minus over its magnitude's) where the MySQL SQL binds one; a literal it
 keeps inline, such as the direct `Int` minimum `-9223372036854775808`,
 a `coalesce` default, a `contains` needle, a HAVING literal or a LIMIT,
 stays inline
-(`where coalesce(a, 0) > 3` binds the 3 alone). A parameter of another type
-(`Decimal(p, s)`, `Date`, `Timestamp`, `UUID`, which keep their
-PIE-B1003 alone), a `Float` parameter that is read, a read under a minus
-or `Int` arithmetic in the WHERE (`id > -lo`, `id > lo + 1`, which leave a
-binding obligation), a parameter or a placeholder beside a HAVING line
-that reads no `sum`, a nullable parameter on a HAVING line, a bind-safe
-literal in an aggregating upstream's WHERE, a placeholder in a statement
+(`where coalesce(a, 0) > 3` binds the 3 alone). A bind-safe
+literal in an aggregating upstream's WHERE, one in a statement
 with a conditional `sum` (whose test's literals the G7 paragraph below
-keeps inline under `bind-safe`), a header parameter, read or not, or a
-placeholder beside S02's own `SMALLINT` reads (a `SMALLINT` GROUP BY key,
+keeps inline under `bind-safe`), one beside S02's own `SMALLINT` reads (a
+`SMALLINT` GROUP BY key,
 or a `count` or `min` of a `SMALLINT` field), which keep S02's own cell as
 the G1 paragraph states, and everything the paragraphs above exclude keep
 the blockers they have without G5, object for object. Each `sum` is the
 cell's guarded `SUM`; everything else, every placeholder, its cast, owner,
 physical type and server index and every fixed value included, is the
 MySQL SQL of the same statement under the same header and policy with
-each `sum` written `max`, and a parameter that nothing reads puts nothing
-in the SQL. A compiled template re-derives the statement for each binding
+each `sum` written `max`. A compiled template re-derives the statement for
+each binding
 and replays the same bytes. The G5 two-database qualification observed
 what follows on both databases: G3's evaluation rules above hold with
 each bound value in place of the literal it stands for, under prepared
-execution as under the text protocol.
+execution as under the text protocol. A parameter bound to None has one more
+case. A HAVING line or arithmetic that reads it beside a `sum` gives NULL
+whatever the total is, and a database may leave such a total out: where it is
+outside the 64-bit range, a custom plan of PostgreSQL answers without it (a
+HAVING line then keeps no group), and a generic plan of PostgreSQL and MySQL
+fail with the range error.
 
 Since `0.2.2` (MC G8), MySQL project SQL also emits each `sum` of an `Int` of a
 statement whose definitions form a chain of levels: the selected `query` or
@@ -7076,7 +7086,7 @@ a lower aggregate level without a key or a `sum`, a per-order level over other
 sources, keys, carriers or JOIN (S03's and MC G6's below among them, but for
 what the MC s03n paragraph below opens), a relation alias, an unread window, an
 imported definition, a read qualified by a definition's name, HAVING, ORDER BY,
-LIMIT, DISTINCT, a header parameter, a bind-safe `?` (which MC G3 to G5 above
+LIMIT, DISTINCT, a bind-safe `?` (which MC G3 to G5 above
 open over one or two levels only) and everything the paragraphs above exclude
 keep the blockers they have without G8, object for object: PIE-B1004
 `sum_range_proof_missing` at the sums of the lowest definition
@@ -7114,7 +7124,7 @@ in the selected module and read by its own name, each read and test written
 plainly: a relation alias, an imported source or definition, a read
 qualified by its source's name in C1 to C4, parentheses, another test,
 `let`, JOIN kind, ON order, key or carrier, WHERE, HAVING, ORDER BY, LIMIT,
-DISTINCT, a header parameter, a third level (over these sources; MC G8
+DISTINCT, a third level (over these sources; MC G8
 above opens chains over the style page's) or another aggregate keeps
 PIE-B1004 `sum_range_proof_missing`, unless the MC G6, G7 or
 s03n paragraph below opens it. A `sum` there is S02's
@@ -7136,7 +7146,7 @@ read of the joined input and one of an earlier input in either order, and,
 in an `inner` or `left` JOIN only, of comparisons of a read of a non-null
 `Int` field of the joined input, then `>` or `>=`, then an `Int` literal
 written as a number in the `on` itself (`left join i on i.order_id ==
-orders.id and i.units > 0`). A sum, the other aggregates and the keys
+orders.id and i.units > 0`) or an `Int` header parameter. A sum, the other aggregates and the keys
 follow G2 over fields of any input, qualified by the input's name or bare
 where one input has the field (S02's own key does not, nor does a `min` of
 a `SMALLINT` field, which S02's own cell alone takes, as the G1 paragraph
@@ -7151,7 +7161,7 @@ a literal comparison alone) or with another conjunct (a `Text` equality, an
 or of an earlier input, with the literal first, negative, a `def` argument or
 in a relationship's body, or in a `right` JOIN, a `def` call), a JOIN of a
 query or table or with no `let`, a JOIN in an upstream definition, and
-HAVING, ORDER BY, LIMIT, DISTINCT, a relation alias, a header parameter or a
+HAVING, ORDER BY, LIMIT, DISTINCT, a relation alias or a
 bind-safe `?` over JOIN rows keep the blockers they have without G6, object
 for object. Each `sum` is the cell's guarded `SUM` over the JOIN stage's
 column; the JOIN stage, the keys, the other aggregates, WHERE and GROUP BY
@@ -7168,7 +7178,8 @@ whose TEST is built with `not`, `and`, `or` and parentheses, to any depth,
 from a read `o.b` of a `Bool` field, nullable or not, its `o.b is None`,
 and `o.f > L` of a `BIGINT` or `INT` field, nullable or not, or of a GROUP
 BY key of such a field read by its own name (`customer > 2`, emitted as
-`o.customer > 2`), with `L` an `Int` literal written `N` or `-N`. A `def`
+`o.customer > 2`), with `L` an `Int` literal written `N` or `-N` or an `Int`
+header parameter, which has one `?` in each of the guard's three uses. A `def`
 call anywhere in TEST counts as what it inlines to, with or without
 arguments (`big(o.id)` with `def big(x: Int) -> Bool: return x > 3`, or
 `o.id > three()`), and a read qualified by its source's name counts as in
@@ -7184,7 +7195,7 @@ or `min` of a `SMALLINT` field) beside any conditional sum, an argument that
 is an expression or a `let` name, the conditional count, a conditional sum
 inside an expression, in a statement with a conditional sum what only G3
 to G6 above open (HAVING, ORDER BY, LIMIT, DISTINCT, a relation alias, an
-unread window, an imported source, an upstream, a header parameter, a
+unread window, an imported source, an upstream, a
 bind-safe `?` and a JOIN, but what the MC s03n paragraph below opens), and
 everything the paragraphs above exclude keep the blockers they have without G7,
 object for object: `if o.id >= 3` keeps
@@ -7468,7 +7479,7 @@ is one of the forms only under all of these conditions:
   its own name, for C1.
 - **Spelling.** Each read and test is written as its row writes it: no
   parentheses, no other `let`, test, aggregate, group key, JOIN kind or ON
-  order, and no WHERE, HAVING, ORDER BY, LIMIT, DISTINCT, header parameter
+  order, and no WHERE, HAVING, ORDER BY, LIMIT, DISTINCT
   or third level, but what the MC G6 paragraph above opens for J1 to J3,
   the G7 paragraph for C1 to C4 and the s03n paragraph for C1, T1 and T2.
   In a statement that the s03n paragraph opens, the spellings it lists
@@ -7569,8 +7580,9 @@ The cast checks the result and raises SQLSTATE 22003 on overflow.
 
 MySQL project SQL emits native `SUM(x)` for a single direct Decimal field
 of one source when the query or table selects that aggregate alone over
-the whole source. It takes no other clauses, parameters or intermediate
-relations. The input is `Decimal(p, s)`, nullable or non-null, with
+the whole source. It takes no other clauses or intermediate relations, and
+no read of a header parameter has a place in it; the query may declare one.
+The input is `Decimal(p, s)`, nullable or non-null, with
 `p <= 43` and `s <= min(p, 30)`. The result is `Decimal(p + 22, s) | None`,
 NULL for an empty source or all NULL values. For example, the result here
 is `Decimal(34, 2) | None`.
@@ -7850,9 +7862,7 @@ None for no value and 0.0 for one, where Python raises; an empty or all-None
 input gives None. Any other argument type, `Decimal` included, is PIE-S2314
 (`expects Int or Float field argument`); an expression, a literal or a `let`
 name is PIE-S2315 in a single file and in a project (where `min` and `max` take
-a `let` name and these four do not). In a project a query header parameter
-argument is refused earlier, with PIE-S2355, as for every aggregate outside
-`count`, `avg`, `min` and `max`. The four take the positions of the other
+a `let` name and these four do not). The four take the positions of the other
 non-window aggregates; in a window each is PIE-S2103 with the suffix `window
 aggregates are sum, count, avg, min and max`, in a single file and in a
 project, and without the suffix where the relation admits no such window (a
@@ -7934,8 +7944,11 @@ infinity, without an error.
 the 90th percentile; any other second argument is PIE-S2104, at that argument
 (`q 1.5 is outside 0.0 to 1.0` for a Float literal out of range, `q must be a
 Float literal from 0.0 to 1.0, written in the call` for an Int literal, a
-signed literal, a field, a `let` name or an expression). Any other argument
-type, `Decimal`, `Date` and `Timestamp` included, is PIE-S2314 (`expects Int or
+signed literal, a field, a `let` name or an expression). A
+[header parameter](#query-header-parameters-in-explicit-module-projects) declared
+`Float` also gives `q`: on PostgreSQL a binding outside 0.0 to 1.0 is refused, and
+SQLite refuses the value when the statement reads a row. DuckDB takes only the
+literal `0.5`. Any other argument type, `Decimal`, `Date` and `Timestamp` included, is PIE-S2314 (`expects Int or
 Float field argument`). In a single file or explicit module, a `let` chain
 may rename the value field. After `let v = orders.amount` and `let w = v`,
 `median(w)` and `quantile(w, 0.9)` read that same field. A computation,
@@ -8186,9 +8199,8 @@ PIE-S2334 row of
 [diagnostics](spec/diagnostics.md). A `schema_version = 1` project refuses
 every generator at check with PIE-S2334 (``sum(... for ...): a
 schema_version = 1 project has no generator in the current syntax; set
-schema_version = 2 to check it``). In a project TEST reads no query header
-parameter yet (PIE-S2355 `Query parameters are not available in this
-position.`, as for every aggregate argument, with no suggestion). TEST reads
+schema_version = 2 to check it``). In a project TEST also reads query header
+parameters (`if o.id > cutoff`). It reads
 no `let` of the query, a computed GROUP BY key included (PIE-S2334
 ``Generator reads the let k outside its member; write the let's expression
 over fields of o, such as `o.f` ``): write the let's expression with member
@@ -8937,8 +8949,7 @@ an EXPLICIT_MODULES project computes it in the stage before the window and
 orders or partitions by that column. A computed key that may be None is
 ordered as a nullable field key is. A grouped window, whose keys are GROUP BY
 keys and aggregates, and a window over JOIN inputs, in single files and
-projects, keep the field-only rule. A computed key that reads a
-query parameter stays PIE-S2355. Single-file MySQL refuses a computed Text
+projects, keep the field-only rule. Single-file MySQL refuses a computed Text
 key (PIE-B1000, `MySQL does not support a computed Text window
 key`): MySQL could compare such a value under the connection collation rather
 than a column's. A two-database differential (PostgreSQL 18.6, MySQL 8.4.12)

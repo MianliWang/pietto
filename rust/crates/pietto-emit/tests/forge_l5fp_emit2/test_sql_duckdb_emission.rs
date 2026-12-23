@@ -19,9 +19,9 @@ use pietto_emit::_project::project_duckdb_emission::{
     verify_artifact,
 };
 use pietto_emit::_project::project_duckdb_sql::{
-    DuckDBColumn, DuckDBComparison, DuckDBComputed, DuckDBJoin, DuckDBLiteral, DuckDBLogic,
-    DuckDBNullTest, DuckDBOrderKey, DuckDBParameter, DuckDBRead, DuckDBSelect, Predicate, RELATION,
-    ast_rules_hold, render,
+    DuckDBColumn, DuckDBComparison, DuckDBComputed, DuckDBJoin, DuckDBLimit, DuckDBLiteral,
+    DuckDBLogic, DuckDBNullTest, DuckDBOrderKey, DuckDBParameter, DuckDBRead, DuckDBSelect,
+    Predicate, RELATION, ast_rules_hold, render,
 };
 use pietto_emit::_project::project_sql_emission_cli::{POLICIES, emit_project, serialize_emission};
 use pietto_emit::py::DuckDBReadOrDuckDBLiteralOrDuckDBParameter as Operand;
@@ -237,6 +237,7 @@ fn select(columns: Vec<Arc<DuckDBColumn>>, r#where: Option<Predicate>) -> DuckDB
         having: None,
         order_by: Vec::new(),
         limit: None,
+        parameters: Vec::new(),
         joins: Vec::new(),
     }
 }
@@ -1100,7 +1101,7 @@ fn test_a_forged_grouped_artifact_is_refused() {
             ..ast.clone()
         },
         DuckDBSelect {
-            limit: Some(5),
+            limit: Some(DuckDBLimit::Static(5)),
             ..ast.clone()
         },
         DuckDBSelect {
@@ -1154,7 +1155,7 @@ fn test_a_forged_grouped_artifact_is_refused() {
             ..ast.clone()
         },
         DuckDBSelect {
-            limit: Some(-1),
+            limit: Some(DuckDBLimit::Static(-1)),
             ..ast.clone()
         },
     ];

@@ -57,6 +57,7 @@ use crate::semantic::model::{
 };
 use crate::semantic::relationship_predicates::RelationshipCallFailure;
 use crate::semantic::row_lookup::{bare_field, has_bare_field, qualified_field};
+use crate::semantic::window_navigation_analysis::_is_count_parameter;
 
 /// py: `semantic/expressions.py:106`
 pub use crate::semantic::relations::RelationDefinition;
@@ -2543,7 +2544,8 @@ pub fn _window_literal_range_diagnostics(
         && offsets.iter().any(|&(offset, value)| {
             !literal_int(ast, value).is_some_and(|(value, _)| {
                 value.is_some_and(|value| (0..=_SIGNED64_MAX).contains(&value))
-            }) && !_reads_erroneous_let(ast, offset, input_schema, let_expressions, erroneous_lets)
+            }) && !_is_count_parameter(ast, value)
+                && !_reads_erroneous_let(ast, offset, input_schema, let_expressions, erroneous_lets)
         })
     {
         messages.push(format!(
@@ -7242,11 +7244,17 @@ pub const _LPAD_FILL_HINT: &str = "fill must be a one-character Text literal, su
 /// py: `semantic/expressions.py:5913`
 #[must_use]
 pub fn _invalid_lpad_fill_diagnostic(ast: &Ast, expression: Id<CallExpr>) -> Arc<Diagnostic> {
+    let parameter = matches!(ast.get(expression).arguments[2], Expr::ParameterRefExpr(_));
+    let hint = if parameter {
+        "a parameter gives fill only where it is declared `Text`"
+    } else {
+        _LPAD_FILL_HINT
+    };
     _call_diagnostic(
         ast,
         expression,
         "PIE-S2104",
-        &format!("Invalid arguments for function lpad: {_LPAD_FILL_HINT}"),
+        &format!("Invalid arguments for function lpad: {hint}"),
     )
 }
 
@@ -7254,8 +7262,16 @@ pub fn _invalid_lpad_fill_diagnostic(ast: &Ast, expression: Id<CallExpr>) -> Arc
 #[must_use]
 pub fn _lpad_fill(ast: &Ast, expression: Id<CallExpr>) -> bool {
     let fill = ast.get(expression).arguments[2];
-    matches!(fill, Expr::LiteralExpr(id)
-        if matches!(&ast.get(id).value, LiteralValue::Str(text) if text.chars().count() == 1))
+    match fill {
+        Expr::LiteralExpr(id) => {
+            matches!(&ast.get(id).value, LiteralValue::Str(text) if text.chars().count() == 1)
+        }
+        // Each binding is checked for its one character.
+        Expr::ParameterRefExpr(id) => {
+            ast.get(id).type_name == "Text" && ast.get(id).nullability == Nullability::NotNull
+        }
+        _ => false,
+    }
 }
 
 /// py: `semantic/expressions.py:5931`
@@ -7272,7 +7288,8 @@ pub fn _valid_static_substr_bounds(ast: &Ast, expression: Id<CallExpr>) -> bool 
             Some(value) => value >= 0,
             None => !negative,
         });
-    positive && non_negative
+    (positive || _is_count_parameter(ast, arguments[1]))
+        && (non_negative || _is_count_parameter(ast, arguments[2]))
 }
 
 /// py: `semantic/expressions.py:5943`

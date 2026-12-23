@@ -70,6 +70,7 @@ fn test_mysql_g7_test_sign_belongs_to_the_unary_operator() {
             original: operation.original.clone(),
             kind: operation.kind.clone(),
             operands: vec![left.clone(), right],
+            repeats: Vec::new(),
             realization: operation.realization.clone(),
         }));
         assert!(!mysql_sum_test(&case.ast, &forged));

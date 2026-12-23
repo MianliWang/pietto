@@ -44,8 +44,7 @@ fn naming() -> String {
 
 fn after_naming() -> String {
     format!(
-        "{USES}query lagged(p: Int):\n    from users\n    let held = p + 1\n    select:\n        \
-         n = lag(id, 1) window(order by held)\n"
+        "{USES}query lagged(who: Int):\n    let who = users\n    from users\n    select:\n        id\n"
     )
 }
 
@@ -181,7 +180,7 @@ fn cases() -> Vec<(&'static str, Case)> {
                     ("a.pietto", "PIE-S2102"),
                     ("b.pietto", "PIE-S2604"),
                     ("c.pietto", "PIE-P1000"),
-                    ("d.pietto", "PIE-S2355"),
+                    ("d.pietto", "PIE-S2354"),
                     ("f.pietto", "PIE-S2703"),
                 ],
             },
@@ -210,7 +209,7 @@ fn cases() -> Vec<(&'static str, Case)> {
                     ("b.pietto", "PIE-S2705"),
                     ("c.pietto", "PIE-P1000"),
                     ("d.pietto", "PIE-S2604"),
-                    ("e.pietto", "PIE-S2355"),
+                    ("e.pietto", "PIE-S2354"),
                     ("g.pietto", "PIE-S2705"),
                 ],
             },

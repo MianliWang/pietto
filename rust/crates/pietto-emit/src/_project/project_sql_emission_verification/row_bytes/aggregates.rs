@@ -167,9 +167,10 @@ impl RowBytes<'_> {
             if column.distinct || set(&column.argument_cast) || set(&column.result_cast) {
                 return Err("ValueError: MySQL sum shape");
             }
-            for (role, text) in SUM_GUARD {
+            for (writing, (role, text)) in SUM_GUARD.into_iter().enumerate() {
                 self.syn(role, &reference, text)?;
-                self.scalar(argument()?, alias)?;
+                let argument = column.summed(writing).0;
+                self.scalar(argument.ok_or("AttributeError: argument")?, alias)?;
             }
             self.syn("aggregate_guard_close", &reference, ") AS SIGNED) END")?;
             self.span("aggregate", &reference, start);
@@ -177,24 +178,23 @@ impl RowBytes<'_> {
         }
         if mysql && function == "filtered_sum" {
             // S03: COALESCE(the guarded SUM of CASE WHEN test THEN x END, 0).
-            let test = match &column.delimiter {
-                Some(test)
-                    if !column.distinct
-                        && column.order_by.is_empty()
-                        && !set(&column.argument_cast)
-                        && !set(&column.result_cast) =>
-                {
-                    test
-                }
-                _ => return Err("ValueError: MySQL conditional sum shape"),
-            };
+            if column.distinct
+                || !column.order_by.is_empty()
+                || set(&column.argument_cast)
+                || set(&column.result_cast)
+            {
+                return Err("ValueError: MySQL conditional sum shape");
+            }
             self.syn("aggregate_zero_open", &reference, "COALESCE(")?;
-            for (role, text) in SUM_GUARD {
+            for (writing, (role, text)) in SUM_GUARD.into_iter().enumerate() {
+                let (Some(argument), Some(test)) = column.summed(writing) else {
+                    return Err("ValueError: MySQL conditional sum shape");
+                };
                 self.syn(role, &reference, text)?;
                 self.syn("aggregate_filter_open", &reference, "CASE WHEN ")?;
                 self.scalar(test, alias)?;
                 self.syn("aggregate_filter_then", &reference, " THEN ")?;
-                self.scalar(argument()?, alias)?;
+                self.scalar(argument, alias)?;
                 self.syn("aggregate_filter_close", &reference, " END")?;
             }
             self.syn("aggregate_guard_close", &reference, ") AS SIGNED) END")?;
@@ -210,9 +210,12 @@ impl RowBytes<'_> {
             if column.distinct || set(&column.argument_cast) || set(&column.result_cast) {
                 return Err("ValueError: Float total");
             }
+            let mut writing = 0;
             self.float_total(function, &reference, &mut |r, spelling, half| {
                 r.syn("aggregate_open", &reference, spelling)?;
-                r.scalar(argument()?, alias)?;
+                let argument = column.summed(writing).0;
+                r.scalar(argument.ok_or("AttributeError: argument")?, alias)?;
+                writing += 1;
                 if half {
                     r.syn("total_guard_half", &reference, " * 0.5e0")?;
                 }

@@ -5779,13 +5779,6 @@ PER_TARGET_STATUS = {
             ("S_set_boundaries", "except_read_twice"),
         )
     },
-    # D73.14: MySQL refuses each Decimal, Date, Timestamp and UUID
-    # declaration of these variants, whose reads sit outside its typed cells.
-    ("Q_query_parameters", "typed_timestamp"): {
-        "postgres": "VERIFIED",
-        "mysql": "BLOCKED",
-    },
-    ("Q_query_parameters", "typed_uuid"): {"postgres": "VERIFIED", "mysql": "BLOCKED"},
     # R15 admits GROUPS and its exclusion on PostgreSQL only; MySQL keeps a
     # typed blocker and is never given an emulation.
     ("A_window_groups", "exclude"): {"postgres": "VERIFIED", "mysql": "BLOCKED"},
@@ -6045,6 +6038,21 @@ def temporal_project(
         "Decimal(9, 2)": (
             {"kind": "pg_numeric" if pg else "my_decimal", "precision": 9, "scale": 2},
             {"kind": "decimal", "precision": 9, "scale": 2},
+        ),
+        "Bool": ({"kind": "pg_bool" if pg else "my_bool01"}, {"kind": "bool01"}),
+        "Float": (
+            {"kind": "pg_float8" if pg else "my_double"},
+            {"kind": "finite_float", "format": "binary64"},
+        ),
+        "Text": (
+            {"kind": "pg_text"} if pg else {"kind": "my_varchar", "length": 40},
+            {
+                "kind": "text",
+                "max_characters": 40,
+                "encoding": "UTF8" if pg else "utf8mb4",
+                "collation": "C" if pg else "utf8mb4_0900_bin",
+                "padding": "NO PAD",
+            },
         ),
     }
     given = representations or {}

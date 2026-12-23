@@ -254,6 +254,7 @@ fn operation_with(
         original: operation.original.clone(),
         kind: kind.map_or_else(|| operation.kind.clone(), Into::into),
         operands: operands.unwrap_or_else(|| operation.operands.clone()),
+        repeats: Vec::new(),
         realization: realization.unwrap_or_else(|| operation.realization.clone()),
     }))
 }

@@ -68,15 +68,13 @@ blockers of a JOIN and the INNER JOIN below; the message, the JSON `suggestion`
 - PIE-B1003 `comparison_types_not_admitted` says that a `Date` or `Timestamp`
   compares with a `Text` literal that writes its value in full, and that a header
   parameter of the field's type stands in for any other literal beside a `Date` or
-  `Decimal` field (on MySQL in a query that reads one source with no clause but
-  `where`), and PIE-B1005
-  `decimal_comparison_parameters_conflict` says that a project compares only
-  Decimals of one precision and scale. Each names the single file for the rest.
+  `Decimal` field, and PIE-B1005 `decimal_comparison_parameters_conflict` says
+  that a project compares only Decimals of one precision and scale. Each names the
+  single file for the rest.
 - Each refusal of a FULL JOIN `on` says which `==` and `same_value` tests of fields
   the target takes, and names a key that is `None` where a test over one side fails and,
   for any other condition, a `union all`. For two types, which no project
-  compares, it names the single file, and on PostgreSQL a header parameter in
-  place of a literal.
+  compares, it names a header parameter in place of a literal, and the single file.
 - An INNER JOIN whose `on` tests a column that an earlier query computes by a
   comparison, `and`, `or`, `matches(...)`, arithmetic or a conditional now emits
   in a project. It was PIE-B1002 `join_output_nullability_drift`. So does one
@@ -112,8 +110,6 @@ blockers of a JOIN and the INNER JOIN below; the message, the JSON `suggestion`
 
 The pages add the rule of `sum` and `avg` arguments, the MySQL
 `div_precision_increment` of a Decimal `avg` or division (`mysql_rows` leaves
-the server's value), the NULL-last order on MySQL, MySQL's header parameters of
-type `Date`, `Decimal`, `Timestamp` and `UUID` only in a one-source query with no
-clause but `where`, and PostgreSQL project SQL's `$n` order. The style guide no longer says
+the server's value), the NULL-last order on MySQL, and PostgreSQL project SQL's `$n` order. The style guide no longer says
 that MySQL emits no conditional sum and that a MySQL project emits no
 conditional count and no `any` or `all` over a group.

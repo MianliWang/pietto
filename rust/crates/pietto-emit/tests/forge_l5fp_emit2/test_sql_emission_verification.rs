@@ -133,6 +133,7 @@ fn test_range_thresholds_are_direction_sensitive_and_inclusive() {
         start: ("current_row".into(), String::new()),
         end: ("current_row".into(), String::new()),
         exclusion: None,
+        parameters: [None, None],
     };
     for (domain, order, text, passes) in table.iter().filter(|row| row.3) {
         assert!(passes);
@@ -450,6 +451,7 @@ fn test_missing_or_contradictory_key_domains_are_internal_evidence_faults() {
         start: ("offset_preceding".into(), String::new()),
         end: ("current_row".into(), String::new()),
         exclusion: None,
+        parameters: [None, None],
     };
     let offsets = [("offset_preceding".to_owned(), 1_i64)];
     let wide = [("offset_preceding".to_owned(), 1_i128)];
@@ -607,6 +609,7 @@ fn test_coordinated_unsafe_offsets_and_intervals_meet_the_independent_walk() {
             start: ("offset_preceding".into(), format!("{I64_MAX} PRECEDING")),
             end: frame.end.clone(),
             exclusion: frame.exclusion,
+            parameters: [None, None],
         });
         WindowSpecification {
             frame: Some(frame),

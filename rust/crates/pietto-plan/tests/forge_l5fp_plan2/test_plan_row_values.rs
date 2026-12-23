@@ -777,7 +777,7 @@ fn test_an_ordered_capturing_let_keeps_its_result_bounds_in_the_plan() {
     let [limit] = &plan.result_limits[..] else {
         panic!("one limit")
     };
-    assert_eq!(limit.value, 1);
+    assert_eq!(limit.value, Some(1));
     for mutation in ["limit_value", "limit_bound", "other_let"] {
         let candidate = match mutation {
             // The ORDER BY and LIMIT moved to the other capturing let.
@@ -787,7 +787,10 @@ fn test_an_ordered_capturing_let_keeps_its_result_bounds_in_the_plan() {
                     .collect();
                 graft!(plan, result_boundaries = moved)
             }
-            "limit_value" => graft!(plan, result_limits = vec![graft_arc!(limit, value = 2)]),
+            "limit_value" => graft!(
+                plan,
+                result_limits = vec![graft_arc!(limit, value = Some(2))]
+            ),
             _ => graft!(
                 plan,
                 result_limits = vec![graft_arc!(limit, row_count_upper_bound = 2)]

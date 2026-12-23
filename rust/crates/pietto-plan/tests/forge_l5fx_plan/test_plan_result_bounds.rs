@@ -214,8 +214,10 @@ fn test_result_field_grafts_fail_closed() {
             ),
             "limit_value" => graft!(
                 plan,
-                result_limits =
-                    forge::with_entry(&plan.result_limits, 0, |_| graft_arc!(limit, value = 2))
+                result_limits = forge::with_entry(&plan.result_limits, 0, |_| graft_arc!(
+                    limit,
+                    value = Some(2)
+                ))
             ),
             "limit_bound" => graft!(
                 plan,
@@ -440,7 +442,7 @@ fn test_pending_single_match_and_errors_survive_limit_zero() {
                 .iter()
                 .any(|d| Arc::ptr_eq(d, diagnostic))
         );
-        assert_eq!(view.limits()[0].value, 0);
+        assert_eq!(view.limits()[0].value, Some(0));
         let bad = source.clone() + "query broken:\n    from lhs\n    select:\n        missing\n";
         let bad_roots = forge::joined_roots("limit_zero_bad", &bad);
         assert!(!bad_roots.completed.ok);

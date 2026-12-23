@@ -147,8 +147,9 @@ fn duckdb_expectations(input: &str, want: &mut Vec<(&str, Json)>) {
         "C22/A2" => "07e14cc965f3f57de32c6aa09941d6a325d249ecd13d8e28ce6d953066de401a",
         // A3 gives both nested additions a BIGINT conversion before use.
         "C22/A3" => "36773c3157610e57d87ee5b3807c7c8da37d1b0e7dcfa7a04ffad28108842020",
-        "C22/A4" => "6e5a8ef85cafacaad3f7678052c2a2d6db24039354e14542316356a19c5ea2b4",
-        "C22/B1" => "6e5a8ef85cafacaad3f7678052c2a2d6db24039354e14542316356a19c5ea2b4",
+        // A4 and B1 project as A3 does, over a stage whose filter reads the parameters.
+        "C22/A4" => "e24e3fd9d8c598bc90539de6f3c8e1b8ed92def61411ed15f2dc5fe634b6f0e4",
+        "C22/B1" => "fb40f14c14ced799dcf84a9a120c8deb773bbdcea82fbe572aa5ad1219d402f2",
         // T1's stage, read once, is inlined and selects only the fields read later.
         "C22/T1" => "008d7fad52e379858cd5fcde7d116f91e98b7caf6e0d81226f7e745085a49d26",
         "C22/T2" => "bc9436a2d73e625c7a763fc72fa51e9bb9cb1b1849bf11f68f7866feb7562347",
@@ -158,6 +159,9 @@ fn duckdb_expectations(input: &str, want: &mut Vec<(&str, Json)>) {
         }
         "C23/field-beyond-38-digits-forward" => {
             "68d206633bb1a457961af31e0494f697ebdcd5451f4a503238d1c4f52bfc1ae5"
+        }
+        "C23/parameter-unread-forward" => {
+            "9c108d103a64540fa96f0f46f49266e6ba257793fb7c9142601688f63f50a400"
         }
         "C24/inf-minus-inf-forward" => {
             "804d3aea2452c52c5ceb9ad41e0739420428d8ed472053204c79dbf149368510"
@@ -186,7 +190,7 @@ fn duckdb_expectations(input: &str, want: &mut Vec<(&str, Json)>) {
             "9c09e1c73f99e8f450739be884776cbac5605827241d102e324f172d844bf07b"
         }
         "C26/right-join-parameter-forward" => {
-            "808c0480058e9b1740b65ab6e3c46b02e2f0ce0091b2172c1836404e382f9eaa"
+            "c3390004ca5d26337289cdc18ce08a9923496d63f379cdac95ca2dd8caf468c4"
         }
         _ => return,
     };
@@ -196,6 +200,8 @@ fn duckdb_expectations(input: &str, want: &mut Vec<(&str, Json)>) {
     if !matches!(
         cell,
         "C22/A3"
+            | "C22/A4"
+            | "C22/B1"
             | "C22/T1"
             | "C22/T2"
             | "C24/division-forward"
@@ -236,20 +242,32 @@ fn duckdb_expectations(input: &str, want: &mut Vec<(&str, Json)>) {
                 "for a scalar projection use a supported call such as year(day) or len(note)",
             )
         };
-        out[3] = s(&hint);
+        out[3] = s(&hint.replace(
+            "declare non-null Int, Text, Bool, Float, Date, Timestamp or Decimal(p, s) parameters, p at \
+             most 38, and read each one in a where or having comparison or in selected arithmetic",
+            "declare Int, Text, Bool, Float, Date, Timestamp, UUID or Decimal(p, s) parameters, p at \
+             most 38, and read each one where this target takes a literal of its type",
+        ));
         return;
     }
-    let has_k = cell == "C24/int-param-forward";
-    let parameters = if has_k {
-        vec![Json::Array(vec![s("k"), s("Int"), Json::Bool(false)])]
-    } else {
-        vec![]
+    let declared: &[(&str, &str)] = match cell {
+        "C22/A4" => &[("low", "Int"), ("label", "Text")],
+        "C22/B1" => &[("min_amount", "Int")],
+        "C24/int-param-forward" => &[("k", "Int")],
+        _ => &[],
     };
+    let parameters = (declared.iter())
+        .map(|(name, tag)| Json::Array(vec![s(name), s(tag), Json::Bool(false)]))
+        .collect();
     *out = vec![
         s("query"),
         s("live"),
         s("main.pietto"),
-        s(if has_k { "query" } else { "table" }),
+        s(if declared.is_empty() {
+            "table"
+        } else {
+            "query"
+        }),
         s("result"),
         s("duckdb"),
         s("2.0.1"),

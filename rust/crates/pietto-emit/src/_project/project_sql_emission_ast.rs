@@ -13,7 +13,8 @@
 )] // Python names kept (RS-6)
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use pietto_ast::ast_nodes::AuthoredJoinKind;
@@ -23,7 +24,7 @@ use pietto_plan::_project::project_sql_plan_aggregation::{
     ProjectSQLAggregate, ProjectSQLAggregateProjection, ProjectSQLAggregation, ProjectSQLGroupKey,
 };
 use pietto_plan::_project::project_sql_plan_expressions::{
-    ProjectSQLExpressionRole, ProjectSQLSite, ProjectSQLStagePort,
+    ProjectSQLCountRead, ProjectSQLExpressionRole, ProjectSQLSite, ProjectSQLStagePort,
 };
 use pietto_plan::_project::project_sql_plan_joins::{
     ProjectSQLJoin, ProjectSQLJoinInput, ProjectSQLJoinPort, ProjectSQLRelationshipMatch,
@@ -4186,24 +4187,23 @@ pub fn _header_parameter_blockers(
     plan: &ProjectSQLPlan,
     family: &str,
 ) -> Vec<Arc<Blocker>> {
-    use pietto_plan::_project::project_sql_emission_parameters::{
-        HEADER_PHYSICAL, parameter_physical,
-    };
-    let closed = family == "mysql" && !rows::mysql_typed_cells(ast, plan);
-    let header = |tag: &str| {
-        HEADER_PHYSICAL
-            .iter()
-            .find(|(f, _)| *f == family)
-            .expect("KeyError: HEADER_PHYSICAL[family]")
-            .1
-            .iter()
-            .any(|(t, _)| *t == tag)
-    };
+    use pietto_plan::_project::project_sql_emission_parameters::{parameter_physical, physical};
+    use pietto_project_core::_project::query_parameters::recovery_reads;
+    use pietto_project_core::py::DefinitionOrValuesRelationDefEtcab6652 as OccDef;
+    // R2 recovers on MySQL no parameter form that 0.1.11 refused (D77.67).
+    let recovery = family == "mysql" && rows::RECOVERY_PROFILE.get();
+    let unqualified = recovery
+        && !plan.parameters.is_empty()
+        && !matches!(
+            plan.scope.selected_owner.definition,
+            OccDef::Definition(definition) if recovery_reads(ast, definition)
+        );
     plan.parameters
         .iter()
         .filter(|p| {
             parameter_physical(family, &p.tag).is_none()
-                || closed && header(&p.tag)
+                || unqualified
+                || recovery && physical(family, &p.tag).is_none()
                 || p.decimal.is_some_and(|(precision, scale)| {
                     !rows::decimal_fits_target(family, precision, scale)
                 })
@@ -4260,12 +4260,13 @@ fn refused(problems: Vec<Arc<Blocker>>) -> Realized {
     }))
 }
 
-/// A row value root of one stage, in rendering order: a plan expression, or a header-parameter
-/// window argument.
+/// A row value root of one stage, in rendering order: a plan expression, or a header parameter
+/// as a window argument, a frame offset or a LIMIT.
 #[derive(Clone)]
 enum Root {
     Expression(Arc<Ref>),
     Window(Arc<ProjectSQLWindowArgument>),
+    Count(Arc<ProjectSQLCountRead>),
 }
 
 /// One retained item a stage export takes (`claims`): its type is Python's dispatch.
@@ -4291,7 +4292,7 @@ impl Item {
 /// `_inline_target`'s answer: the read's target, None in another block of the reader, or
 /// False when the let cannot be realized there.
 enum InlineTarget {
-    Target(Arc<rows::SQLBlockTarget>),
+    Target(rows::Scoped),
     Elsewhere,
     Failed,
 }
@@ -4302,6 +4303,9 @@ struct Acc {
     problems: Vec<Arc<Blocker>>,
     fieldless: Vec<Arc<Blocker>>,
     nodes: i64,
+    /// The nodes that calls write again for a placeholder in their argument, which `nodes` does
+    /// not count.
+    repeated: i64,
 }
 
 /// `realize_rows`' realized units (written only by a non-inline stage walk).
@@ -4501,29 +4505,44 @@ impl Realizer<'_> {
                         .get(&stage.r#ref)
                         .into_iter()
                         .flatten()
-                        .flat_map(|value| value.arguments.iter().cloned())
+                        .flat_map(|value| {
+                            // MySQL's guarded sum and a Float total write their operands again.
+                            let function = grouping::function_name(self.ast, &value.source);
+                            let tag = (value.arguments.first())
+                                .and_then(|argument| rows::_planned(&self.plan, argument))
+                                .and_then(rows::value_tag);
+                            let function = function.as_deref().unwrap_or_default();
+                            let writings =
+                                1 + grouping::sum_repeats(self.family, function, tag.as_deref());
+                            std::iter::repeat_n(value.arguments.iter().cloned(), writings).flatten()
+                        })
                         .map(Root::Expression)
                         .collect();
                     result.push((arguments, vec![]));
                 }
                 "window" => {
-                    // Header-parameter window arguments, in column and call order.
-                    let arguments = self
-                        .window_blocks
-                        .get(&block.r#ref)
-                        .into_iter()
-                        .flatten()
-                        .flat_map(|window| {
-                            self.window_argument
-                                .get(&window.r#ref)
-                                .into_iter()
-                                .flatten()
-                        })
-                        .filter(|argument| argument.parameter.is_some())
-                        .cloned()
-                        .map(Root::Window)
-                        .collect();
-                    result.push((arguments, vec![]));
+                    // Header-parameter window arguments and frame offsets, in column and call
+                    // order, then the offsets that the WINDOW clause writes.
+                    let (mut roots, mut last) = (Vec::new(), Vec::new());
+                    for window in self.window_blocks.get(&block.r#ref).into_iter().flatten() {
+                        let arguments = self.window_argument.get(&window.r#ref);
+                        roots.extend(
+                            (arguments.into_iter().flatten())
+                                .filter(|argument| argument.parameter.is_some())
+                                .cloned()
+                                .map(Root::Window),
+                        );
+                        let arguments = arguments.map_or(&[][..], |found| found.as_slice());
+                        let after = windowing::planned_frame_last(self.ast, window, arguments);
+                        let policy = self.window_policy.get(&window.r#ref);
+                        (if after { &mut last } else { &mut roots }).extend(
+                            (policy.into_iter())
+                                .flat_map(|policy| &policy.frame_parameters)
+                                .cloned()
+                                .map(Root::Count),
+                        );
+                    }
+                    result.push((roots, last));
                 }
                 _ => {
                     // A captured let collected here renders inside its lateral, after the
@@ -4537,16 +4556,83 @@ impl Realizer<'_> {
                         .collect();
                     for value in self.collect_reads.get(&block.r#ref).into_iter().flatten() {
                         if self.inline.contains(&value.producer) {
-                            let (inner, blocks) = &self.blocks_by_definition[&value.producer];
-                            let parts = self.stage_roots(inner, blocks);
-                            roots.extend(nested_roots(&parts, parts.len()));
+                            roots.extend(self.let_roots(&value.producer));
                         }
                     }
-                    result.push((roots, vec![]));
+                    // The LIMIT of the result over this projection renders last.
+                    let boundaries = self.result_groups.get(&definition.original.r#ref);
+                    let limits = (self.plan.result_limits.iter())
+                        .filter(|limit| {
+                            (boundaries.into_iter().flatten())
+                                .any(|boundary| Arc::ptr_eq(&boundary.r#ref, &limit.boundary))
+                        })
+                        .filter_map(|limit| limit.parameter.clone().map(Root::Count))
+                        .collect();
+                    result.push((roots, limits));
                 }
             }
         }
         result
+    }
+
+    /// The value roots of a capturing let, in rendering order.
+    fn let_roots(&self, producer: &Arc<Ref>) -> Vec<Root> {
+        let (definition, blocks) = &self.blocks_by_definition[producer];
+        let parts = self.stage_roots(definition, blocks);
+        nested_roots(&parts, parts.len())
+    }
+
+    /// The capturing let whose body stands in place of `node`.
+    fn inline_let(&self, node: &ProjectSQLExpression) -> Option<&Arc<Ref>> {
+        let producer = self.producers.get(inline_read_use(node)?)?;
+        self.inline.contains(producer).then_some(producer)
+    }
+
+    /// What the SQL writes of the capturing let that `node` reads.
+    fn let_size(
+        &self,
+        node: &ProjectSQLExpression,
+    ) -> Result<rows::WrittenSize, pietto_plan::_project::project_sql_plan::Raised> {
+        let mut size = rows::WrittenSize::default();
+        for root in self
+            .inline_let(node)
+            .map_or_else(Vec::new, |p| self.let_roots(p))
+        {
+            size.add(match root {
+                Root::Expression(root) => {
+                    rows::written_size(&self.plan, self.family, &root, &|node| self.let_size(node))?
+                }
+                Root::Window(_) | Root::Count(_) => rows::WrittenSize {
+                    placeholders: 1,
+                    repeated: 0,
+                    nodes: 1,
+                },
+            });
+        }
+        Ok(size)
+    }
+
+    /// How often the SQL of a block writes one of its reads.
+    fn writings(
+        &self,
+        definition: &ScopeDefinition,
+        block: &Arc<ProjectSQLSelectBlock>,
+        r#use: &Arc<Ref>,
+    ) -> usize {
+        let parts = self.stage_roots(definition, std::slice::from_ref(block));
+        (nested_roots(&parts, parts.len()).iter())
+            .filter_map(|root| match root {
+                Root::Expression(root) => {
+                    rows::rendered_tree_nodes(&self.plan, self.family, root, &|node| {
+                        self.let_size(node)
+                    })
+                    .ok()
+                }
+                Root::Window(_) | Root::Count(_) => None,
+            })
+            .flatten()
+            .filter(|node| inline_read_use(node).is_some_and(|read| Arc::ptr_eq(read, r#use)))
+            .count()
     }
 
     /// The native occurrences of one root, in rendering order (Python's `collect`).
@@ -4559,33 +4645,54 @@ impl Realizer<'_> {
                 occurrences.push((Original::WindowArgument(argument.clone()), physical));
                 return;
             }
-            Root::Expression(reference) => reference,
-        };
-        let structure = |raised: pietto_plan::_project::project_sql_plan::Raised| {
-            assert!(
-                raised.class == "ValueError",
-                "{}: {}",
-                raised.class,
-                raised.message
-            );
-        };
-        let chains = match rows::rendered_constant_chains(self.ast, &self.plan, reference) {
-            Ok(chains) => chains,
-            Err(raised) => {
-                structure(raised);
-                self.add(
-                    "PIE-B1008",
-                    "internal_expression_tree_structure",
-                    reference,
-                    None,
-                );
+            Root::Count(read) => {
+                let physical = parameters::parameter_physical(self.family, &read.parameter.tag);
+                occurrences.push((Original::Count(read.clone()), physical));
                 return;
             }
+            Root::Expression(reference) => reference,
         };
-        let rendered = match rows::rendered_tree_nodes(&self.plan, reference) {
-            Ok(rendered) => rendered,
+        // The size comes first: calls that repeat an argument multiply it at each level, so the
+        // walks below stay within the limits.
+        let let_size = |node: &ProjectSQLExpression| self.let_size(node);
+        let walked =
+            rows::written_size(&self.plan, self.family, reference, &let_size).and_then(|size| {
+                let limits = resource_limits(self.request);
+                let mut acc = self.acc.borrow_mut();
+                acc.repeated = acc.repeated.saturating_add(size.repeated);
+                let placeholders = size.placeholders.saturating_add(occurrences.len() as i64);
+                let exceeded = if placeholders > limits.parameters {
+                    Some("parameter_occurrence_limit_exceeded")
+                } else {
+                    (acc.repeated > limits.nodes).then_some("generated_structure_limit_exceeded")
+                };
+                if let Some(detail) = exceeded {
+                    if !acc.problems.iter().any(|problem| problem.detail == detail) {
+                        acc.problems.push(plan_blocker("PIE-B1007", detail));
+                    }
+                    return Ok(None);
+                }
+                Ok(Some((
+                    rows::rendered_constant_chains(
+                        self.ast,
+                        &self.plan,
+                        self.family,
+                        reference,
+                        &let_size,
+                    )?,
+                    rows::rendered_tree_nodes(&self.plan, self.family, reference, &let_size)?,
+                )))
+            });
+        let (chains, rendered) = match walked {
+            Ok(Some(walked)) => walked,
+            Ok(None) => return,
             Err(raised) => {
-                structure(raised);
+                assert!(
+                    raised.class == "ValueError",
+                    "{}: {}",
+                    raised.class,
+                    raised.message
+                );
                 self.add(
                     "PIE-B1008",
                     "internal_expression_tree_structure",
@@ -4605,7 +4712,7 @@ impl Realizer<'_> {
             };
             let end = start
                 + value.map_or(0, |value| {
-                    rows::rendered_tree_nodes(&self.plan, value)
+                    rows::rendered_tree_nodes(&self.plan, self.family, value, &let_size)
                         .unwrap_or_else(|raised| panic!("{}: {}", raised.class, raised.message))
                         .len()
                 });
@@ -4625,13 +4732,7 @@ impl Realizer<'_> {
             }
         }
         for (position, node) in rendered.iter().enumerate() {
-            if INLINE_READS(node)
-                && inline_read_use(node).is_some_and(|u| {
-                    self.producers
-                        .get(u)
-                        .is_some_and(|producer| self.inline.contains(producer))
-                })
-            {
+            if self.inline_let(node).is_some() {
                 native.push((inline_key(position, node), Leaf::Node(node.clone())));
             }
         }
@@ -4639,10 +4740,8 @@ impl Realizer<'_> {
         for (_, leaf) in native {
             match leaf {
                 Leaf::Node(node) if INLINE_READS(&node) => {
-                    let producer = &self.producers[inline_read_use(&node).expect("a read")];
-                    let (definition, blocks) = &self.blocks_by_definition[producer];
-                    let parts = self.stage_roots(definition, blocks);
-                    for inner in nested_roots(&parts, parts.len()) {
+                    let producer = self.inline_let(&node).expect("a read of an inline let");
+                    for inner in self.let_roots(producer) {
                         self.collect(&inner, occurrences);
                     }
                 }
@@ -4822,11 +4921,11 @@ impl Realizer<'_> {
                     continue;
                 }
                 if self.inline.contains(&block_use.producer) {
-                    match self._inline_target(block_use, block, &scan, &available, uses) {
+                    let count = self.writings(definition, block, &block_use.r#ref);
+                    match self._inline_target(block_use, block, &scan, &available, count, uses) {
                         InlineTarget::Failed => return None,
                         InlineTarget::Target(target) => {
-                            readable
-                                .insert(scope_key(&block_use.r#ref), rows::Scoped::Target(target));
+                            readable.insert(scope_key(&block_use.r#ref), target);
                         }
                         InlineTarget::Elsewhere => {}
                     }
@@ -5619,6 +5718,7 @@ impl Realizer<'_> {
                         false,
                         true,
                         ordinal,
+                        Some(uses),
                     );
                     let result = match result {
                         Ok(result) => result,
@@ -5651,6 +5751,7 @@ impl Realizer<'_> {
                     selected,
                     false,
                     ordinal,
+                    Some(uses),
                 );
                 let result = match result {
                     Ok(result) => result,
@@ -5682,6 +5783,7 @@ impl Realizer<'_> {
         block: &ProjectSQLSelectBlock,
         scan: &Scan,
         available: &Available,
+        writings: usize,
         uses: &mut Uses,
     ) -> InlineTarget {
         use pietto_qbir::py::ProjectIRExpressionBlockUseOrProjectIRJoinInputCorrespondence as R;
@@ -5735,28 +5837,48 @@ impl Realizer<'_> {
             );
         }
         let (definition, blocks) = &self.blocks_by_definition[&block_use.producer];
-        let inner = self.realize_stages(definition, blocks, &[], Some(&scopes), uses);
-        let Some(last) = inner.as_ref().and_then(|inner| inner.last()) else {
-            if inner.is_some() {
-                self.add(
-                    "PIE-B1001",
-                    "internal_inline_let_without_body",
-                    &block_use.r#ref,
-                    None,
-                );
-            }
+        let mut target = || {
+            let inner = self.realize_stages(definition, blocks, &[], Some(&scopes), uses);
+            let Some(last) = inner.as_ref().and_then(|inner| inner.last()) else {
+                if inner.is_some() {
+                    self.add(
+                        "PIE-B1001",
+                        "internal_inline_let_without_body",
+                        &block_use.r#ref,
+                        None,
+                    );
+                }
+                return None;
+            };
+            Some(Arc::new(rows::SQLBlockTarget {
+                r#use: block_use.clone().into(),
+                producer: Producer::Unit(last.clone()),
+                source: None,
+                symbol: SQLSymbol::new(
+                    0,
+                    block_use.r#ref.clone(),
+                    format!("e{}", block_use.r#ref.position),
+                ),
+            }))
+        };
+        let Some(first) = target() else {
             return InlineTarget::Failed;
         };
-        InlineTarget::Target(Arc::new(rows::SQLBlockTarget {
-            r#use: block_use.clone().into(),
-            producer: Producer::Unit(last.clone()),
-            source: None,
-            symbol: SQLSymbol::new(
-                0,
-                block_use.r#ref.clone(),
-                format!("e{}", block_use.r#ref.position),
-            ),
-        }))
+        if writings < 2 {
+            return InlineTarget::Target(rows::Scoped::Target(first));
+        }
+        // Each further writing binds its own placeholders in a body of its own, whose nodes
+        // `repeated` counts.
+        let nodes = self.acc.borrow().nodes;
+        let mut targets = VecDeque::from([first]);
+        for _ in 1..writings {
+            let Some(again) = target() else {
+                return InlineTarget::Failed;
+            };
+            targets.push_back(again);
+        }
+        self.acc.borrow_mut().nodes = nodes;
+        InlineTarget::Target(rows::Scoped::Writings(Rc::new(RefCell::new(targets))))
     }
 
     /// Realize a capturing let as the LATERAL right input of its JOIN; `Ok(None)` when the
@@ -5981,9 +6103,7 @@ pub fn realize_rows(ast: &Ast, request: &Arc<PreparedEmission>) -> Realized {
                 .iter()
                 .find(|c| Arc::ptr_eq(&c.read, &join.inputs.1))
             {
-                let (inner, inner_blocks) = &r.blocks_by_definition[&lateral.inner];
-                let parts = r.stage_roots(inner, inner_blocks);
-                ordered.extend(nested_roots(&parts, parts.len()));
+                ordered.extend(r.let_roots(&lateral.inner));
             }
             if let Some(on) = &join.on {
                 ordered.push(Root::Expression(on.clone()));
@@ -6001,12 +6121,14 @@ pub fn realize_rows(ast: &Ast, request: &Arc<PreparedEmission>) -> Realized {
     if !r.acc.borrow().problems.is_empty() {
         return refused(r.acc.into_inner().problems);
     }
-    let allocated = match parameters::allocate_uses(
-        ast,
-        family,
-        &occurrences,
-        resource_limits(request).parameters,
-    ) {
+    let limit = resource_limits(request).parameters;
+    if occurrences.len() as i64 > limit {
+        return refused(vec![plan_blocker(
+            "PIE-B1007",
+            "parameter_occurrence_limit_exceeded",
+        )]);
+    }
+    let allocated = match parameters::allocate_uses(ast, family, &occurrences, limit) {
         Ok(allocated) => allocated,
         Err(raised) => {
             assert!(
@@ -6354,7 +6476,7 @@ pub fn value_requirements<R: EmissionRequest + ?Sized>(
 ) -> Vec<GeneratedRequirement> {
     let family = request.family();
     let mut result = Vec::new();
-    for node in rows::rendered_value_nodes(value) {
+    for node in rows::required_value_nodes(value) {
         let (original, realization, operands, evidence) = match &node {
             RowValue::SQLParameterRead(read) => {
                 result.push(GeneratedRequirement::new(
@@ -7036,7 +7158,12 @@ pub fn _row_body_requirements<R: EmissionRequest + ?Sized>(
                         )),
                 );
                 result.push(plain("window_specification", policy(), "R15"));
-                for parameter in column.arguments.iter().filter_map(|a| a.parameter.as_ref()) {
+                // The frame's offsets that parameters give are one requirement of its policy.
+                let offsets = (column.specification.frame.iter()).flat_map(|f| &f.parameters);
+                for parameter in (column.arguments.iter())
+                    .filter_map(|a| a.parameter.as_ref())
+                    .chain(offsets.flatten().next())
+                {
                     result.push(GeneratedRequirement::new(
                         "query_parameter",
                         parameter.original.r#ref(),
@@ -7111,7 +7238,7 @@ pub fn _row_body_requirements<R: EmissionRequest + ?Sized>(
 
 /// py: `_project/project_sql_emission_ast.py:3760`
 /// An inline let body's value roots in rendering order: its own columns, its inline
-/// predecessor, then its own predicate (a result body has neither columns nor a predicate).
+/// predecessor, then its own predicate or LIMIT.
 pub fn inline_values(body: &Unit) -> Vec<RowValue> {
     let mut values: Vec<RowValue> = match body {
         Unit::Row(b) => b
@@ -7127,12 +7254,21 @@ pub fn inline_values(body: &Unit) -> Vec<RowValue> {
     if let Some(inner) = inline_input(body) {
         values.extend(inline_values(&inner));
     }
+    values.extend(limit_value(body));
     if let Unit::Row(b) = body
         && let Some(predicate) = &b.predicate
     {
         values.push(predicate.value.clone());
     }
     values
+}
+
+/// The placeholder of a result body's LIMIT, which renders last.
+fn limit_value(body: &Unit) -> Option<RowValue> {
+    let Unit::Result(body) = body else {
+        return None;
+    };
+    (body.limit.as_ref()?.parameter()).map(|read| RowValue::SQLParameterRead(read.clone()))
 }
 
 /// py: `_project/project_sql_emission_ast.py:3772`
@@ -7191,7 +7327,7 @@ pub fn row_parameter_leaves(units: &[Unit]) -> Vec<ParameterLeaf> {
                 result.extend(argument.parameter.iter().cloned().map(ParameterLeaf::Read));
                 continue;
             }
-            ValueRoot::Value(value) => value,
+            ValueRoot::Value(value) | ValueRoot::Again(value) => value,
         };
         for node in spliced_value_nodes(std::slice::from_ref(&value)) {
             match &node {
@@ -7233,7 +7369,7 @@ impl ParameterLeaf {
 
 /// py: `_project/project_sql_emission_ast.py:3854`
 /// Nodes whose check waits for a binding, in exact rendering order: row operations and
-/// header-parameter structural window counts (`query.units`, or a row query's bodies).
+/// header-parameter counts (`query.units`, or a row query's bodies).
 pub fn row_binding_obligations(units: &[Unit]) -> Vec<Obligation> {
     let mut result = Vec::new();
     for value in row_value_roots(units) {
@@ -7245,12 +7381,28 @@ pub fn row_binding_obligations(units: &[Unit]) -> Vec<Obligation> {
                     result.push(Obligation::Read(parameter.clone()));
                 }
             }
+            // The second writing of an operand is the same check.
+            ValueRoot::Again(_) => {}
             ValueRoot::Value(value) => {
+                let first = result.len();
                 for node in spliced_value_nodes(std::slice::from_ref(&value)) {
-                    if let RowValue::SQLOperation(operation) = node
-                        && operation.realization.obligation.is_some()
-                    {
-                        result.push(Obligation::Operation(operation));
+                    match node {
+                        // The second writing of an operand is the same check.
+                        RowValue::SQLOperation(operation)
+                            if operation.realization.obligation.is_some()
+                                && !result[first..].iter().any(|seen| {
+                                    matches!(seen, Obligation::Operation(seen)
+                                        if seen.original == operation.original)
+                                }) =>
+                        {
+                            result.push(Obligation::Operation(operation));
+                        }
+                        RowValue::SQLParameterRead(read)
+                            if read.realization.obligation.is_some() =>
+                        {
+                            result.push(Obligation::Read(read));
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -7259,10 +7411,11 @@ pub fn row_binding_obligations(units: &[Unit]) -> Vec<Obligation> {
     result
 }
 
-/// A rendered value root: a row value, or a window argument.
+/// A rendered value root: a row value, one that the SQL writes again, or a window argument.
 #[derive(Clone)]
 pub enum ValueRoot {
     Value(RowValue),
+    Again(RowValue),
     Window(Arc<windowing::WindowArgument>),
 }
 
@@ -7285,8 +7438,12 @@ pub fn row_value_roots(units: &[Unit]) -> Vec<ValueRoot> {
                 continue;
             }
             Unit::Row(body) => body,
-            _ => continue,
+            _ => {
+                result.extend(limit_value(unit).map(ValueRoot::Value));
+                continue;
+            }
         };
+        let mut last = Vec::new();
         for column in &body.columns {
             match column {
                 RowColumn::Value(c) => result.push(ValueRoot::Value(c.value.clone())),
@@ -7295,6 +7452,10 @@ pub fn row_value_roots(units: &[Unit]) -> Vec<ValueRoot> {
                         result.push(ValueRoot::Value(argument.clone()));
                         result.extend(c.delimiter.iter().cloned().map(ValueRoot::Value));
                         result.extend(c.extra_arguments.iter().cloned().map(ValueRoot::Value));
+                        for (argument, test) in &c.repeats {
+                            result.push(ValueRoot::Again(argument.clone()));
+                            result.extend(test.iter().cloned().map(ValueRoot::Again));
+                        }
                         result.extend(
                             c.order_by
                                 .iter()
@@ -7304,6 +7465,15 @@ pub fn row_value_roots(units: &[Unit]) -> Vec<ValueRoot> {
                 }
                 RowColumn::Window(c) => {
                     result.extend(c.arguments.iter().cloned().map(ValueRoot::Window));
+                    let after = windowing::frame_last(c);
+                    (if after { &mut last } else { &mut result }).extend(
+                        (c.specification
+                            .frame
+                            .iter()
+                            .flat_map(|frame| &frame.parameters))
+                        .flatten()
+                        .map(|read| ValueRoot::Value(RowValue::SQLParameterRead(read.clone()))),
+                    );
                 }
                 _ => {}
             }
@@ -7312,6 +7482,7 @@ pub fn row_value_roots(units: &[Unit]) -> Vec<ValueRoot> {
         if let Some(predicate) = &body.predicate {
             result.push(ValueRoot::Value(predicate.value.clone()));
         }
+        result.append(&mut last);
     }
     result
 }
