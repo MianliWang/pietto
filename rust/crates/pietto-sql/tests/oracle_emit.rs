@@ -1,11 +1,13 @@
 //! Differential tests: each backend's emitter over every oracle ScriptIR of the dump
 //! (`tools/irsql/ir_dump.py`), artifacts and diagnostics, or the exception raised, byte for byte. The dump is
 //! `IRSQL_DUMP`, or else the subset `tests/fixtures/ir.jsonl` (`tools/l2tests/pick_subsets.py`) and
-//! the edge cases of `tests/fixtures/ir_edges.jsonl` (`dump_text`).
+//! the edge cases of `tests/fixtures/ir_edges.jsonl` (`dump_text`). The fixtures' MySQL texts carry the
+//! statement's optimizer hint, which the oracle did not write.
 
 use pietto_ir::oracle_codec::{dec_ScriptIR, get, int, list, lookup, opt, parse, py_s, s, s_ref};
 use pietto_sql::sql::model::SqlResult;
 use pietto_sql::sql::mysql::emit_mysql_sql;
+use pietto_sql::sql::mysql_render::MYSQL_HINT;
 use pietto_sql::sql::postgres::emit_postgres_sql;
 use pietto_sql::sql::render::SqlResultOf;
 
@@ -158,7 +160,7 @@ fn compare(
                 assert_eq!(diagnostic.lines().count(), 2);
                 assert!(diagnostic.contains("first_bad. Unsupported MySQL function call: matches"));
                 format!(
-                    "A first_bad relation\nSELECT\n    `email` AS `email`\nFROM `users`\nWHERE REGEXP_LIKE(`email`, '@', 'c')\n{artifacts}"
+                    "A first_bad relation\nSELECT {MYSQL_HINT}\n    `email` AS `email`\nFROM `users`\nWHERE REGEXP_LIKE(`email`, '@', 'c')\n{artifacts}"
                 )
             }
             None if label.starts_with("mysql")

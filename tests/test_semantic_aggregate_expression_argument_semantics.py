@@ -721,7 +721,7 @@ def test_direct_aggregate_inside_satisfying_still_uses_s2308() -> None:
         (
             "mysql",
             "mysql.table",
-            "SELECT\n    SUM((`amount` + `tax`)) AS `total`\nFROM `orders`",
+            "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    SUM((`amount` + `tax`)) AS `total`\nFROM `orders`",
         ),
     ],
 )

@@ -6,6 +6,7 @@
 //! `prepare_guarded_template`. A cell compares the template artifact's class, repr, SQL bytes,
 //! requirement/fixed/use counts, the scope's obligation and enforcement counts and the slot count.
 //! `PIETTO_COMPILED_GUARDED=<file>` runs a fuller dump.
+//! The fixtures' MySQL texts carry the statement's optimizer hint, added by hand.
 
 use std::sync::Arc;
 

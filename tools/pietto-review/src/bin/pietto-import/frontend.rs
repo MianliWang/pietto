@@ -7,6 +7,7 @@ mod filter;
 
 use std::{collections::BTreeSet, thread};
 
+use pietto_emit::_project::project_sql_emission_rendering::MYSQL_HINT;
 use sqlparser::{
     ast::{
         BinaryOperator, CastKind, DataType, Expr, Function, FunctionArg, FunctionArgExpr,
@@ -17,7 +18,7 @@ use sqlparser::{
     dialect::dialect_from_str,
     keywords::Keyword,
     parser::{Parser, ParserError},
-    tokenizer::{Token, Tokenizer},
+    tokenizer::{Token, Tokenizer, Whitespace},
 };
 
 #[derive(Clone)]
@@ -139,6 +140,15 @@ pub(super) fn parser_error(error: ParserError) -> &'static str {
     }
 }
 
+/// How often the text holds the hint of Pietto's own MySQL queries. It restates two defaults of the
+/// server, so every command reads the query as if it were absent.
+fn pinned(sql: &str, dialect: &str) -> usize {
+    match dialect {
+        "mysql" => sql.matches(MYSQL_HINT).count(),
+        _ => 0,
+    }
+}
+
 // Bound lexical work first. The parser's recursion counter does not cover all
 // code paths (notably JOINs), and left-associative trees can be deep on drop.
 // Finish parsing, translation and destruction on one bounded, joined stack.
@@ -156,9 +166,11 @@ pub(super) fn with_parser<T: Send>(
     if sql.contains('\0') {
         return Err("sql_syntax");
     }
-    if ["/*!", "/*M!", "/*m!", "/*+"]
+    let pinned = pinned(sql, dialect);
+    if ["/*!", "/*M!", "/*m!"]
         .iter()
         .any(|marker| sql.contains(marker))
+        || sql.matches("/*+").count() > pinned
     {
         return Err("sql_conditional_comment");
     }
@@ -170,9 +182,15 @@ pub(super) fn with_parser<T: Send>(
             .stack_size(32 * 1024 * 1024)
             .spawn_scoped(scope, move || {
                 let dialect = dialect_from_str(dialect).ok_or("sql_dialect")?;
-                let tokens = Tokenizer::new(&*dialect, sql)
+                let mut tokens = Tokenizer::new(&*dialect, sql)
                     .tokenize_with_location()
                     .map_err(|_| "sql_syntax")?;
+                if pinned > 0 {
+                    // The parser would put the hint into its tree, where the allowlist takes none.
+                    tokens.retain(|t| {
+                        !matches!(&t.token, Token::Whitespace(Whitespace::MultiLineComment(c)) if c.starts_with('+'))
+                    });
+                }
                 let (mut count, mut depth, mut joins) = (0, 0usize, 0);
                 for token in &tokens {
                     match &token.token {
@@ -1314,6 +1332,20 @@ mod tests {
             "SELECT /*+ hint */ 1",
         ] {
             assert_eq!(inspect(q, "mysql"), Err("sql_conditional_comment"));
+        }
+        // Pietto's own hint, byte for byte and on MySQL alone.
+        let own = format!("SELECT {MYSQL_HINT} 1");
+        assert_eq!(inspect(&own, "mysql"), Ok(1));
+        for q in [
+            own.replace("firstmatch=on", "firstmatch=off"),
+            own.replace(" */", " MAX_EXECUTION_TIME(9) */"),
+            own.replace("1", "(SELECT /*+ hint */ 1)"),
+            own.replace("1", "1 /*! +1 */"),
+        ] {
+            assert_eq!(inspect(&q, "mysql"), Err("sql_conditional_comment"), "{q}");
+        }
+        for dialect in ["postgres", "duckdb", "sqlite"] {
+            assert_eq!(inspect(&own, dialect), Err("sql_conditional_comment"));
         }
         for q in ["{{ ref('t') }}", "{% if t %}", "{# note #}"] {
             assert_eq!(inspect(q, "postgres"), Err("sql_template"));

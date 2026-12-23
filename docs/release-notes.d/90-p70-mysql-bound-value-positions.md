@@ -11,5 +11,7 @@ CTE's `(`, so it could bind an earlier value in its place.
 The compiler now writes the fewest spaces before such a `?` that move it past
 the offset of every earlier value, in `emit-sql`, `compile_query`, bundles,
 `execute` and the statements of `save_recoverable` and `recover`. A moved `?`
-has one more `syntax` range, of role `value_space`. Every other statement
-keeps its bytes, and PostgreSQL, DuckDB and SQLite statements never change.
+has one more `syntax` range, of role `value_space`. Every other MySQL statement
+keeps its bytes apart from the
+[optimizer hint](../language.md#mysqls-optimizer-switches) that every MySQL
+query now has, and PostgreSQL, DuckDB and SQLite statements never change.

@@ -2,6 +2,7 @@
 //! (`ranked_records`, `mysql_compiled_spread_cell`) against the oracle dump
 //! `tools/emit2/dump_ranked.py`: the corpus bundles whose entry reaches an aggregate and the
 //! oracle tests' six ranked MySQL bundles, each as is and under seeded one-edit mutants.
+//! The fixtures' MySQL texts carry the statement's optimizer hint, added by hand.
 use std::sync::Arc;
 
 use pietto_emit::_project::project_sql_emission_aggregation as grouping;

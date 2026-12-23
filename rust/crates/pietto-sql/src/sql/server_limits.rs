@@ -98,6 +98,13 @@ pub fn excess(sql: &[u8], mysql: bool) -> Option<Excess> {
     }
 }
 
+/// Where the SELECT of a MySQL statement starts: its first outside parentheses, after its CTEs.
+pub(crate) fn statement_select(sql: &[u8]) -> Option<usize> {
+    let scan = Scan::new(sql, true);
+    let select = scan.find(0..scan.tokens.len(), &[b"SELECT"]);
+    scan.tokens.get(select).map(|token| token.start)
+}
+
 /// The spaces that MySQL needs to keep the bound values of a statement apart: as many more before
 /// the `?` at each offset.
 ///
@@ -192,7 +199,8 @@ struct Token {
     names: usize,
 }
 
-/// The tokens of emitted SQL, which has no comment and closes each quote and parenthesis.
+/// The tokens of emitted SQL, which closes each quote and parenthesis and has no comment but
+/// MySQL's hint, which is none of them.
 fn tokens(sql: &[u8]) -> Vec<Token> {
     let mut found: Vec<Token> = Vec::new();
     let mut open = Vec::new();
@@ -209,6 +217,12 @@ fn tokens(sql: &[u8]) -> Vec<Token> {
         let kind = match first {
             byte if byte.is_ascii_whitespace() => {
                 at += 1;
+                continue;
+            }
+            b'/' if sql.get(at + 1) == Some(&b'*') => {
+                let text = sql.get(at..).unwrap_or_default();
+                at += (text.windows(2).position(|end| end == b"*/"))
+                    .map_or(text.len(), |end| end + 2);
                 continue;
             }
             b'"' | b'`' | b'\'' => {

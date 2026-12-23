@@ -18,7 +18,7 @@ use std::sync::Arc;
 use pietto_ast::ast_nodes::Ast;
 use pietto_emit::_project::project_sql_emission_aggregation::AggregateValueColumn;
 use pietto_emit::_project::project_sql_emission_rendering::{
-    _Writer, _aggregate_value, SQLSizeLimit, Subject, spaced,
+    _Writer, _aggregate_value, MYSQL_HINT, SQLSizeLimit, Subject, spaced,
 };
 use pietto_emit::_project::project_sql_emission_rows::{RowValue, SQLOperation, SQLParameterRead};
 use pietto_emit::_project::project_sql_emission_windows::{SPELLING, WindowColumn};
@@ -1018,15 +1018,15 @@ impl Renderer<'_, '_> {
             }
             SelectOrSetQuery::Select(select) => select,
         };
+        self.emit("SELECT ")?;
         self.select(select)
     }
 
+    /// What follows the SELECT.
     fn select(&mut self, value: &Select) -> Result<(), Raised> {
-        self.emit(if value.distinct {
-            "SELECT DISTINCT "
-        } else {
-            "SELECT "
-        })?;
+        if value.distinct {
+            self.emit("DISTINCT ")?;
+        }
         for (i, (name, expression)) in value.columns.iter().enumerate() {
             if i > 0 {
                 self.emit(", ")?;
@@ -1147,6 +1147,10 @@ pub fn render(
             r.emit(")")?;
         }
         r.emit(" ")?;
+    }
+    r.emit("SELECT ")?;
+    if family == "mysql" {
+        r.emit(&format!("{MYSQL_HINT} "))?;
     }
     r.select(&statement.query)?;
     let clock_uses = r.uses.iter().filter(|u| u.domain == "clock").count() as i64;

@@ -4,6 +4,7 @@
 //! the cases `fixtures/forge_l5fp_plan1/closure.json` holds as the test builds them
 //! (`stage2/prep/l5fp-plan1/dump_closure.py`, 0.2.3 oracle): the `imported_reexport*` records with
 //! `{target}` substituted, the `seven_*` projects (`seven_artifact`) and the `refined` case names.
+//! The fixtures' MySQL texts carry the statement's optimizer hint, added by hand.
 
 use std::sync::Arc;
 

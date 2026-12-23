@@ -199,7 +199,7 @@ def test_integer_division_truncates_and_widens_narrow_postgres_operands(
         f'SELECT\n    {postgres_sql} AS "value"\nFROM "rows"'
     )
     assert sql(source("mysql"), "mysql")["divided"] == (
-        f"SELECT\n    {mysql_sql} AS `value`\nFROM `rows`"
+        f"SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    {mysql_sql} AS `value`\nFROM `rows`"
     )
 
 
@@ -224,7 +224,7 @@ def test_division_of_a_call_over_an_unknown_row_is_typed_by_its_signature() -> N
         'SELECT\n    CAST(length("t") AS bigint) / 2 AS "value"\nFROM "raw"'
     )
     assert sql(source("mysql"), "mysql")["divided"] == (
-        "SELECT\n    CHAR_LENGTH(`t`) DIV 2 AS `value`\nFROM `raw`"
+        "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    CHAR_LENGTH(`t`) DIV 2 AS `value`\nFROM `raw`"
     )
 
 
@@ -312,7 +312,7 @@ def test_null_arithmetic_has_the_type_of_its_known_operand() -> None:
     assert check(typed) == ()
     assert output_types(typed)["w"] == ("Int", "nullable")
     assert sql(typed, "mysql")["typed"] == (
-        "SELECT\n    (CAST(NULL AS SIGNED) + `n`) DIV 2 AS `v`,\n"
+        "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    (CAST(NULL AS SIGNED) + `n`) DIV 2 AS `v`,\n"
         "    CAST(NULL AS SIGNED) % `f1` AS `w`\nFROM `rows`"
     )
 
@@ -1194,7 +1194,9 @@ def test_existing_unqualified_sql_bytes_remain_stable() -> None:
     )
 
     assert postgres == {"selected": 'SELECT\n    "text" AS "text"\nFROM "rows"'}
-    assert mysql == {"selected": "SELECT\n    `text` AS `text`\nFROM `rows`"}
+    assert mysql == {
+        "selected": "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    `text` AS `text`\nFROM `rows`"
+    }
 
 
 def test_qualified_sql_bytes_from_slice1_remain_stable() -> None:
@@ -1222,7 +1224,7 @@ def test_qualified_sql_bytes_from_slice1_remain_stable() -> None:
     }
     assert mysql == {
         "selected": (
-            "SELECT\n    `mysql_rows`.`text` AS `text`\n"
+            "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    `mysql_rows`.`text` AS `text`\n"
             "FROM `rows` AS `mysql_rows`\n"
             "WHERE `mysql_rows`.`active` = TRUE"
         )

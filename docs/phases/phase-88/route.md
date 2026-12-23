@@ -6,7 +6,9 @@ Phase88. PL.161 (P88-1 A) separated the opt-in rewrites in this route
 and automatic flattening (88F). The owner closed the 88F proposal on
 December 14, 2026. 88B still needs a Gate 1 addendum. PL.105 limits
 the compiler to a choice among equivalent forms of the authored query.
-It never connects to, observes, hints or executes a database.
+It never connects to, observes or executes a database, and it hints one
+only where a MySQL statement pins, for its correctness alone, an optimizer
+switch whose defect a recorded measurement shows.
 
 ## Gate 0
 

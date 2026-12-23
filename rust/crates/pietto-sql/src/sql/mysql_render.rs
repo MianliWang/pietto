@@ -4,6 +4,37 @@
 use pietto_ir::ir::model::StaticValue;
 
 use crate::sql::render::{SqlError, SqlErrorKind, SqlResultOf};
+use crate::sql::server_limits::statement_select;
+
+/// The optimizer switches that every MySQL statement Pietto generates pins, for its correctness
+/// alone. A switch enters only with a recorded measurement on MySQL 8.4.12 of the wrong rows that
+/// it cures (EN-1); both restate the server's default, so a default session plans as without them.
+///
+/// - `derived_merge=on`: with it off MySQL stores every relation, and a statement that reads one
+///   twice loses its rows: `s1.jsonl` and `s1b.jsonl` (k1-1016, k1-4167, k1-7703,
+///   mem-min+carried-key), `s11-priv.jsonl` for a reader with SELECT alone.
+/// - `firstmatch=on`: with it off a bare NOT EXISTS over a JOIN returns wrong rows: `s1b.jsonl`
+///   (k1-6693).
+macro_rules! pins {
+    () => {
+        "SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on')"
+    };
+}
+
+/// The pins, for a statement that writes a hint comment of its own.
+pub const MYSQL_PINS: &str = pins!();
+
+/// The comment that goes right after the SELECT of a statement, once.
+pub const MYSQL_HINT: &str = concat!("/*+ ", pins!(), " */");
+
+/// A single-file statement with the pins after its own SELECT.
+pub fn hinted(sql: String) -> SqlResultOf<String> {
+    let select = statement_select(sql.as_bytes())
+        .and_then(|select| sql.split_at_checked(select))
+        .and_then(|(ctes, body)| Some((ctes, body.strip_prefix("SELECT")?)));
+    let (ctes, body) = select.ok_or_else(|| mysql_error("MySQL SQL requires a SELECT"))?;
+    Ok(format!("{ctes}SELECT {MYSQL_HINT}{body}"))
+}
 
 /// py: `sql/mysql_render.py:9`
 pub const MYSQL_IDENTIFIER_MAX_CHARACTERS: usize = 64;

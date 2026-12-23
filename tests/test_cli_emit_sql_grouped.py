@@ -7,6 +7,7 @@ from typing import cast
 import pytest
 
 import pietto.cli as cli
+from _pietto_sql_emission_document import MYSQL_HINT
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -153,7 +154,7 @@ EXPRESSION_ARGUMENT_POSTGRES_NO_GROUP_SQL = (
 )
 
 EXPRESSION_ARGUMENT_MYSQL_NO_GROUP_SQL = (
-    "SELECT\n"
+    "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
     "    SUM((`amount` + `tax`)) AS `total`,\n"
     "    AVG((`score` * `weight`)) * 1e0 AS `weighted`,\n"
     "    COUNT(DISTINCT LOWER(`status`)) AS `normalized`,\n"
@@ -172,7 +173,7 @@ EXPRESSION_ARGUMENT_POSTGRES_GROUPED_SQL = (
 )
 
 EXPRESSION_ARGUMENT_MYSQL_GROUPED_SQL = (
-    "SELECT\n"
+    "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
     "    `region` AS `region`,\n"
     "    SUM((`amount` + `tax`)) AS `total`,\n"
     "    COUNT(DISTINCT LOWER(TRIM(`status`))) AS `normalized`\n"
@@ -224,7 +225,7 @@ COUNT_EXPRESSION_POSTGRES_NO_GROUP_SQL = (
 )
 
 COUNT_EXPRESSION_MYSQL_NO_GROUP_SQL = (
-    "SELECT\n"
+    "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
     "    COUNT((`amount` + `tax`)) AS `amount_tax`,\n"
     "    COUNT((`amount` + 1)) AS `amount_one`,\n"
     "    COUNT(LOWER(`status`)) AS `lowered`,\n"
@@ -244,7 +245,7 @@ COUNT_EXPRESSION_POSTGRES_GROUPED_SQL = (
 )
 
 COUNT_EXPRESSION_MYSQL_GROUPED_SQL = (
-    "SELECT\n"
+    "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
     "    `region` AS `region`,\n"
     "    COUNT((`amount` + `tax`)) AS `amount_tax`,\n"
     "    COUNT(LOWER(`status`)) AS `lowered`,\n"
@@ -328,7 +329,7 @@ GROUPED_ORDER_POSTGRES_SQL = (
 )
 
 GROUPED_ORDER_MYSQL_SQL = (
-    "SELECT\n"
+    "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
     "    `region` AS `region`,\n"
     "    SUM((`amount` + `tax`)) AS `total`\n"
     "FROM `orders`\n"
@@ -359,7 +360,7 @@ NUMERIC_LITERAL_POSTGRES_SQL = (
 )
 
 NUMERIC_LITERAL_MYSQL_SQL = (
-    "SELECT\n"
+    "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
     "    `region` AS `region`,\n"
     "    SUM((`amount` + 1)) AS `total`,\n"
     "    AVG((`score` * 2)) * 1e0 AS `average`\n"
@@ -618,8 +619,11 @@ def test_downstream_from_grouped_cli_json_defines_the_grouped_relation_as_a_cte(
     ]
     assert expected_from in downstream_sql
     quote = '"' if dialect == "postgres" else "`"
+    # Only the statement's own SELECT has the hint, not the CTE's.
+    hint = f" {MYSQL_HINT}" if dialect == "mysql" else ""
+    grouped_sql = cast(str, artifacts[0]["sql"]).replace(hint, "", 1)
     assert downstream_sql.startswith(
-        f"WITH {quote}grouped_orders{quote} AS (\n{artifacts[0]['sql']}\n)\nSELECT\n"
+        f"WITH {quote}grouped_orders{quote} AS (\n{grouped_sql}\n)\nSELECT{hint}\n"
     )
     assert downstream_sql.count("SELECT") == 2
     assert downstream_sql.count("GROUP BY") == 1

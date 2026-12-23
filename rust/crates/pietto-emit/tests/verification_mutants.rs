@@ -19,7 +19,7 @@ use pietto_emit::_project::project_sql_emission_ast::GeneratedRequirement;
 use pietto_emit::_project::project_sql_emission_cli::{_emit_owner, _prepare_emission_context};
 use pietto_emit::_project::project_sql_emission_rendering::{RenderedSQL, RenderingEvent};
 use pietto_emit::_project::project_sql_emission_verification::{
-    verify_row_bytes, verify_row_generated_requirements,
+    verify_row_bytes, verify_row_generated_requirements, verify_sql_bytes,
 };
 use pietto_emit::py::{
     EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome,
@@ -775,6 +775,66 @@ fn rewritten_site_role_admits_r1_and_refuses_every_forged_record() {
         );
     }
     assert_eq!(rows, 1, "the rewritten-site rows");
+}
+
+/// The verifier of each statement form takes a MySQL statement only with its two switches pinned
+/// right after its own SELECT, not in one of a CTE's body: not without them, with another value,
+/// order or number of them, or with the hint twice.
+#[test]
+fn verifiers_refuse_a_mysql_statement_with_another_hint() {
+    const HINT: &str = "/*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ ";
+    let statements = [
+        ("plain", "", "SELECT ", 1),
+        (
+            "named",
+            "table kept:\n    from others\n    select id\n",
+            ") SELECT ",
+            2,
+        ),
+        (
+            "rows",
+            "table kept:\n    from others\n    group by:\n        key\n    select:\n        id = count()\n",
+            ") SELECT ",
+            3,
+        ),
+    ];
+    for (name, relation, before, selects) in statements {
+        let read = if relation.is_empty() { "rows" } else { "kept" };
+        let query = format!("{relation}query result:\n    from {read}\n    select id\n");
+        let artifact = mysql_result(&format!("verification_hint_{name}"), &query);
+        let base = artifact.base().expect("base");
+        let verifies = |rendered: &RenderedSQL| {
+            match base.ast {
+                Q::SQLSelect(_) => verify_sql_bytes(&base.arena, &base.ast, rendered),
+                _ => verify_row_bytes(&base.arena, &base.ast, rendered),
+            }
+            .expect("verdict")
+        };
+        assert_eq!(matches!(base.ast, Q::SQLSelect(_)), name != "rows");
+        let sql = std::str::from_utf8(&base.rendered.sql).expect("UTF-8");
+        assert_eq!(sql.matches("SET_VAR").count(), 1, "{sql}");
+        let (head, _) = sql.split_once(HINT).expect("a hint");
+        assert!(head.ends_with(before), "{sql}");
+        assert_eq!(head.matches("SELECT ").count(), selects, "{sql}");
+        let (same, count) = reformed(&base.rendered, &[("statement_hint", HINT)]);
+        assert!(count == 1 && verifies(&same), "{name}");
+        for other in [
+            "",
+            "/*+ SET_VAR(optimizer_switch='derived_merge=on') */ ",
+            "/*+ SET_VAR(optimizer_switch='derived_merge=off,firstmatch=on') */ ",
+            "/*+ SET_VAR(optimizer_switch='firstmatch=on,derived_merge=on') */ ",
+            "/*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on,semijoin=on') */ ",
+            "/*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */",
+            "/* SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ ",
+            &HINT.repeat(2),
+        ] {
+            let (edited, _) = reformed(&base.rendered, &[("statement_hint", other)]);
+            assert!(!verifies(&edited), "{name}: {other:?}");
+        }
+        let every = format!("SELECT {HINT}");
+        let moves = [("statement_hint", ""), ("select", every.as_str())];
+        assert!(!verifies(&reformed(&base.rendered, &moves).0), "{name}");
+    }
 }
 
 /// The verifier reads from MySQL text exactly the spaces that the writer puts before a `?` of a

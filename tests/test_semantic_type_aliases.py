@@ -6,6 +6,7 @@ from typing import Any
 import pytest
 
 import _pietto_cli_public as cli
+from _pietto_sql_emission_document import MYSQL_HINT
 
 DIALECTS = [("postgres.table", "postgres", '"'), ("mysql.table", "mysql", "`")]
 
@@ -203,7 +204,7 @@ def test_alias_operands_and_aggregate_arguments_emit_the_base_typed_sql(
         # MySQL returns a rank as BIGINT UNSIGNED, so it is cast to SIGNED.
         rank = f"CAST({rank} AS SIGNED)"
         assert sql == [
-            "SELECT\n"
+            f"SELECT {MYSQL_HINT}\n"
             f"    {q}id{q} AS {q}id{q},\n"
             f"    {q}age{q} + 1 AS {q}older{q},\n"
             f"    {q}age{q} * 2 AS {q}doubled{q},\n"
@@ -217,14 +218,14 @@ def test_alias_operands_and_aggregate_arguments_emit_the_base_typed_sql(
             "ORDER BY\n"
             f"    {q}age{q} * 2 DESC,\n"
             f"    {q}id{q} ASC",
-            "SELECT\n"
+            f"SELECT {MYSQL_HINT}\n"
             f"    SUM({q}amount{q}) AS {q}total{q},\n"
             f"    AVG({q}fee{q}) AS {q}mean{q},\n"
             f"    MAX({q}amount{q}) AS {q}top{q},\n"
             f"    MIN({q}age{q}) AS {q}low{q},\n"
             f"    {ages} AS {q}ages{q}\n"
             f"FROM {q}orders{q}",
-            "SELECT\n"
+            f"SELECT {MYSQL_HINT}\n"
             f"    {q}region{q} AS {q}region{q},\n"
             f"    {rank} AS {q}r{q},\n"
             f"    SUM({q}amount{q}) AS {q}total{q},\n"

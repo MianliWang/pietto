@@ -6,6 +6,7 @@
 //! root is then lowered as `prepare_compiled_template` does (`emit_compiled` over its slot
 //! values), which must render the oracle template's SQL (`vpure.sql`, written by
 //! `stage2/prep/compiledfix/dump_sql.py`).
+//! The fixtures' MySQL texts carry the statement's optimizer hint, added by hand.
 
 use crate::common;
 

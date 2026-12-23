@@ -10,7 +10,7 @@
     {
       "kind": "relation",
       "name": "recent_active_users",
-      "sql": "SELECT\n    `id` AS `id`,\n    LOWER(`email`) AS `normalized`\nFROM `users`\nWHERE `active` = TRUE\nORDER BY\n    `created_at` DESC,\n    `id` ASC\nLIMIT 100"
+      "sql": "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    `id` AS `id`,\n    LOWER(`email`) AS `normalized`\nFROM `users`\nWHERE `active` = TRUE\nORDER BY\n    `created_at` DESC,\n    `id` ASC\nLIMIT 100"
     }
   ],
   "output": null

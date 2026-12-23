@@ -11,6 +11,7 @@
 //! `tests/fixtures/nonutf8_cells.jsonl` from `stage2/prep/carryfix/cells.py --dump` (lane
 //! carryfix) holds w85's cells: each run builds its own fresh tree (files, directories and
 //! symlinks), and the tree after the run is compared too, so a write to the wrong file shows.
+//! The fixtures' MySQL texts carry the statement's optimizer hint, added by hand.
 
 #![cfg(unix)]
 

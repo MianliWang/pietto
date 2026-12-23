@@ -144,6 +144,13 @@ impl<'a> Tokens<'a> {
         Ok((token, event.start, event.end))
     }
 
+    /// The switches that a MySQL statement pins, once, right after its own SELECT.
+    pub(crate) fn statement_hint(&mut self, subject: &RenderSubject) -> Check<()> {
+        let hint = format!("{} ", pietto_sql::sql::mysql_render::MYSQL_HINT);
+        self.take("syntax", "statement_hint", subject, Some(&hint), false)?;
+        Ok(())
+    }
+
     /// The role of the next token, if any.
     pub(crate) fn peek(&self) -> Option<&str> {
         self.events.clone().next().map(|event| event.role.as_str())

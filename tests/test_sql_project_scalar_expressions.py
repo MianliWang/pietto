@@ -5,6 +5,7 @@ import json
 import _pietto_sql_emission as probe
 import _pietto_sql_emission_public as emission_public
 import pytest
+from _pietto_sql_emission_document import MYSQL_HINT
 
 
 TARGETS = ("postgres", "mysql")
@@ -754,7 +755,8 @@ def test_select_distinct_orders_by_a_let_that_is_one_any(tmp_path, target, polic
         _verify_execution_replay(tmp_path / spelling, target, "query", policy)
         statements.append(document["sql"])
     assert statements[0] == statements[1]
-    assert "SELECT DISTINCT" in statements[0] and "ORDER BY" in statements[0]
+    select = f"SELECT {MYSQL_HINT} DISTINCT" if target == "mysql" else "SELECT DISTINCT"
+    assert select in statements[0] and "ORDER BY" in statements[0]
 
 
 @pytest.mark.parametrize("target", TARGETS)

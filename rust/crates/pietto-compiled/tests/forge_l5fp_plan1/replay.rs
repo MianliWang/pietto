@@ -25,6 +25,7 @@
 //! class), the same `RequestRejected` code and detail, or the same SQL. A call the test made while
 //! a monkeypatch was active is replayed only under the replacements the caller installs for those
 //! patch names (`replay_hooked`, the `forge-hooks` seams); otherwise the caller reports it.
+//! The fixtures' MySQL texts carry the statement's optimizer hint, added by hand.
 
 use std::sync::{Arc, OnceLock};
 

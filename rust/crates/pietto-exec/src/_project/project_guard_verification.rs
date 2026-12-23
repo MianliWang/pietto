@@ -430,7 +430,7 @@ impl<'a> _Read<'a> {
             read.identifier(&item.symbol.name)
         };
         let one = format!("{}one", p.prefix);
-        self.take("SELECT ")?;
+        self.bytes.statement_select()?;
         for (i, subject) in statement.subjects.iter().enumerate() {
             if i > 0 {
                 self.take(", ")?;
@@ -632,7 +632,10 @@ impl<'a> _Read<'a> {
             };
             let mut added = false;
             for event in &original.events {
-                if event.start < start || event.end > end || event.role == "value_space" {
+                if event.start < start
+                    || event.end > end
+                    || matches!(event.role.as_str(), "value_space" | "statement_hint")
+                {
                     continue;
                 }
                 if last
@@ -722,7 +725,8 @@ impl<'a> _Read<'a> {
             self.take(")")?;
         }
         if statement.kind == "guard" {
-            self.take(" SELECT ")?;
+            self.take(" ")?;
+            self.bytes.statement_select()?;
             self.names(&guards)?;
             self.take(" FROM ")?;
             self.identifier(&format!("{prefix}guards"))?;
@@ -771,7 +775,8 @@ impl<'a> _Read<'a> {
                 self.column("g", name)?;
                 self.take(" = 0")?;
             }
-            self.take(") SELECT ")?;
+            self.take(") ")?;
+            self.bytes.statement_select()?;
             self.identifier(&channel)?;
             for name in &guards {
                 self.take(", ")?;
@@ -798,7 +803,8 @@ impl<'a> _Read<'a> {
                 self.take(&format!(" {}", direction.to_uppercase()))?;
             }
         } else {
-            self.take(" SELECT ")?;
+            self.take(" ")?;
+            self.bytes.statement_select()?;
             for (i, (name, column)) in public.iter().zip(&p.output.columns).enumerate() {
                 if i > 0 {
                     self.take(", ")?;

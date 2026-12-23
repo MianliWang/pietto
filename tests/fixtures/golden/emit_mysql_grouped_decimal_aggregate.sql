@@ -1,5 +1,5 @@
 -- decimal_order_stats_by_status
-SELECT
+SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */
     `status` AS `status`,
     SUM(`amount`) AS `total_amount`,
     AVG(`amount`) AS `average_amount`,

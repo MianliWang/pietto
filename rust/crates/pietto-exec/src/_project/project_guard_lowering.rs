@@ -75,7 +75,9 @@ pub fn original_fragments(program: &GuardProgram) -> Result<Vec<OriginalFragment
         .map(|(i, (unit, (low, high)))| OriginalFragment {
             unit: unit.clone(),
             events: (rendered.events.iter())
-                .filter(|e| low <= e.start && e.end <= high && e.role != "value_space")
+                .filter(|e| low <= e.start && e.end <= high)
+                // The guard statement places the spaces and the hint of its own text.
+                .filter(|e| !matches!(e.role.as_str(), "value_space" | "statement_hint"))
                 .cloned()
                 .collect(),
             position: i as i64,

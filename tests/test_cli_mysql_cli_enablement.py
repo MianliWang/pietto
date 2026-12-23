@@ -100,8 +100,9 @@ def test_mysql_backend_diagnostics_use_exit_one_and_preserve_order(
     assert cli.main(["emit-sql", str(mysql_failure), "--dialect", "mysql"]) == 1
 
     captured = capsys.readouterr()
-    # second_ok defines first_ok, the table it reads, as a CTE.
-    assert captured.out.count("SELECT\n") == 4
+    # second_ok defines first_ok, the table it reads, as a CTE; that SELECT has no hint.
+    assert captured.out.count("SELECT /*+ SET_VAR(") == 3
+    assert captured.out.count("SELECT\n") == 1
     assert captured.out.index("FROM `users`") < captured.out.index("FROM `first_ok`")
     assert [
         line.split(": ", maxsplit=1)[1].split(".", maxsplit=1)[0]

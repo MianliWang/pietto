@@ -1,5 +1,5 @@
 -- recent_active_users
-SELECT
+SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */
     `id` AS `id`,
     LOWER(`email`) AS `normalized`
 FROM `users`

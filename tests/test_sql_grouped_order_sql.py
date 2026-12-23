@@ -175,7 +175,7 @@ def test_grouped_order_by_aggregate_outputs_render_underlying_expressions(
         (
             "mysql.table",
             "mysql",
-            "SELECT\n"
+            "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
             "    `region` AS `region`,\n"
             "    SUM((`amount` + `tax`)) AS `total`\n"
             "FROM `orders`\n"

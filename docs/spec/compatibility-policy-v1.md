@@ -144,8 +144,11 @@ It keeps as well every other authored form or order that
 such as a `not in` never rewritten to a literal list or a COALESCE and a
 correlated read never rewritten to a JOIN or deduplicated by key.
 A target's specified lowering, such as the `EXISTS` of a `where any(...)`
-after a LEFT JOIN or MySQL's two branches of a FULL JOIN
-([single-file JOINs](../language.md#single-file-joins)), is not a rewrite.
+after a LEFT JOIN, MySQL's two branches of a FULL JOIN
+([single-file JOINs](../language.md#single-file-joins)) or the optimizer
+switches that every MySQL query pins
+([MySQL's optimizer switches](../language.md#mysqls-optimizer-switches)),
+is not a rewrite.
 A compile-time optimizer's
 rewrite comes only behind an option that a caller enables explicitly: no
 release through `0.2.6` has such an option, and `0.2.7` adds

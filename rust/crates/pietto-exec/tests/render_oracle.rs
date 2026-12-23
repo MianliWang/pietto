@@ -9,6 +9,8 @@
 //! The MySQL statements of eight input projects that read a relation that MySQL stores twice, which
 //! round 4 of lane marker refused, are dropped from the fixtures by hand; five of them now read a
 //! copy of the relation for each read, which these oracle facts do not hold.
+//! The fixtures' MySQL texts carry the statement's optimizer hint, added by hand; a statement
+//! without it, or with another, is refused beside those facts.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -434,6 +436,23 @@ fn mutants(n: &NativeStatement) -> Vec<(&'static str, NativeStatement)> {
     ]
 }
 
+/// The statement without its hint, and with it changed or written twice.
+fn unpinned(sql: &[u8]) -> Vec<Vec<u8>> {
+    let sql = std::str::from_utf8(sql).expect("UTF-8");
+    let hint = "/*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ ";
+    assert_eq!(sql.matches(hint).count(), 1, "{sql}");
+    [
+        "",
+        "/* a comment */ ",
+        &hint.replace("firstmatch=on", "firstmatch=off"),
+        &hint.replace("derived_merge=on,", ""),
+        &hint.repeat(2),
+    ]
+    .iter()
+    .map(|other| sql.replace(hint, other).into_bytes())
+    .collect()
+}
+
 fn found(artifact: &Artifact, statement: &Arc<Statement>, clock: Option<&PyValue>) -> Found {
     let base = match artifact {
         Artifact::EmissionArtifact(a) => a.base().expect("exact"),
@@ -471,6 +490,26 @@ fn found(artifact: &Artifact, statement: &Arc<Statement>, clock: Option<&PyValue
                 })
                 .collect();
             verdicts.sort();
+            if artifact.fields().family() == "mysql" {
+                for sql in unpinned(&native.sql) {
+                    let mutant = NativeStatement {
+                        statement: native.statement.clone(),
+                        sql,
+                        uses: native.uses.clone(),
+                        arguments: native.arguments.clone(),
+                    };
+                    let refusal = _Bytes::new(&mutant, artifact, &pages, clock)
+                        .and_then(|mut b| b.run())
+                        .expect_err("another hint");
+                    // `_SQL`, or `_IDENTIFIER` where a second hint stands in a name's place.
+                    assert!(
+                        refusal.message.starts_with("REFINEMENT_NATIVE_"),
+                        "{}: {}",
+                        refusal.message,
+                        String::from_utf8_lossy(&mutant.sql)
+                    );
+                }
+            }
             Found::Ok(
                 String::from_utf8(native.sql.clone()).expect("UTF-8"),
                 native

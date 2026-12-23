@@ -24,6 +24,7 @@ from _pietto_sql_emission_document import (
     _records,
     _reference,
     _selected_scan,
+    _without_hint,
     _without_value_spaces,
 )
 from _pietto_sql_emission_parameters import (
@@ -328,7 +329,9 @@ def _validated_public(data: bytes) -> dict[str, Any]:
             )
         )
         plain = (
-            _without_value_spaces(document) if target["family"] == "mysql" else document
+            _without_hint(_without_value_spaces(document))
+            if target["family"] == "mysql"
+            else document
         )
         if parameterized:
             _decode_parameterized_public(plain, limits)
@@ -340,6 +343,7 @@ def _validated_public(data: bytes) -> dict[str, Any]:
             _decode_fixed_public(plain, limits)
             return document
         _need(document["fixed_values"] == [] and document["parameter_uses"] == [])
+        whole, document, sql = document, plain, plain["sql"].encode("utf-8")
         fields = []
         for ordinal, column in enumerate(document["columns"]):
             _keys(
@@ -648,7 +652,7 @@ def _validated_public(data: bytes) -> dict[str, Any]:
                 actual["subject"]
                 == (subject if subject is not None else {"kind": kind, "position": i})
             )
-        return document
+        return whole
     except (
         KeyError,
         IndexError,

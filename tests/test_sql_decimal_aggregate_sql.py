@@ -423,7 +423,7 @@ def test_mysql_refuses_a_decimal_sum_that_mysql_may_clamp(tmp_path: Path) -> Non
     sql = {item["name"]: item["sql"] for item in run.json["artifacts"]}
     assert (
         sql["g46"]
-        == "SELECT\n    `k` AS `k`,\n    SUM(`a46`) AS `total`\nFROM `h`\nGROUP BY\n    `k`"
+        == "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    `k` AS `k`,\n    SUM(`a46`) AS `total`\nFROM `h`\nGROUP BY\n    `k`"
     )
     assert "SUM(SUM(`c40`)) OVER (ORDER BY `k` ASC) AS `running`" in sql["running40"]
     assert "SUM(`plain`) AS `total`" in sql["bare"]

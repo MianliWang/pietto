@@ -23,6 +23,7 @@ use pietto_emit::_project::project_sql_emission_inspection::{
     InspectionColumn, last_columns, unit_columns,
 };
 use pietto_emit::_project::project_sql_emission_joins::{JoinBody, JoinOutput};
+use pietto_emit::_project::project_sql_emission_rendering::MYSQL_HINT;
 use pietto_emit::_project::project_sql_emission_results::RowResultUse;
 use pietto_emit::_project::project_sql_emission_rows::{
     Realization, RowValue, SQLBlockRead, SQLOperation, StageColumn, int_of,
@@ -2074,6 +2075,15 @@ impl<'a> _Bytes<'a> {
         Ok(())
     }
 
+    /// The statement's own SELECT, right after which a MySQL one pins its switches, once.
+    pub(crate) fn statement_select(&mut self) -> Result<(), Raised> {
+        self.take("SELECT ")?;
+        if self.family == "mysql" {
+            self.take(&format!("{MYSQL_HINT} "))?;
+        }
+        Ok(())
+    }
+
     /// py: line 1155
     pub fn identifier(&mut self, expected: &str) -> Result<(), Raised> {
         _need(!expected.contains('\0'), "IDENTIFIER")?;
@@ -2676,15 +2686,15 @@ impl<'a> _Bytes<'a> {
             }
             SelectOrSetQuery::Select(select) => select,
         };
+        self.take("SELECT ")?;
         self.select(value)
     }
 
+    /// What follows the SELECT.
     fn select(&mut self, value: &Select) -> Result<(), Raised> {
-        self.take(if value.distinct {
-            "SELECT DISTINCT "
-        } else {
-            "SELECT "
-        })?;
+        if value.distinct {
+            self.take("DISTINCT ")?;
+        }
         for (i, (name, expression)) in value.columns.iter().enumerate() {
             if i > 0 {
                 self.take(", ")?;
@@ -2753,6 +2763,7 @@ impl<'a> _Bytes<'a> {
             }
             self.take(" ")?;
         }
+        self.statement_select()?;
         self.select(&statement.query)?;
         _need(
             self.position == self.text.len() && self.uses.len() == native.uses.len(),

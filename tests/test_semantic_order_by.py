@@ -9,6 +9,7 @@ import pytest
 import pietto.cli as cli
 import pietto.sql as sql_api
 from _pietto_semantic_expressions import analysis, diagnostics, emitted_sql, run_json
+from _pietto_sql_emission_document import MYSQL_HINT
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 POSTGRES_PREFIX = (
@@ -315,7 +316,7 @@ def test_qualified_key_reads_the_input_field_beside_an_output_of_its_name() -> N
         'ORDER BY\n    "users"."created_at" DESC'
     )
     assert mysql["artifacts"][0]["sql"] == (
-        "SELECT\n    LOWER(`email`) AS `created_at`\nFROM `users` AS `users`\n"
+        "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    LOWER(`email`) AS `created_at`\nFROM `users` AS `users`\n"
         "ORDER BY\n    `users`.`created_at` DESC"
     )
 
@@ -339,7 +340,7 @@ def test_select_lists_a_let_name_that_order_by_reads() -> None:
         'ORDER BY\n    CAST("id" AS bigint) * 2 DESC'
     )
     assert mysql["artifacts"][0]["sql"] == (
-        "SELECT\n    `id` AS `id`,\n    `id` * 2 AS `total`\nFROM `users`\n"
+        "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    `id` AS `id`,\n    `id` * 2 AS `total`\nFROM `users`\n"
         "ORDER BY\n    `id` * 2 DESC"
     )
     # Before: PIE-S2329 refused selecting `g`, a `let` that renames the GROUP
@@ -580,9 +581,9 @@ def test_mysql_qualifies_a_captured_field_inside_an_order_key() -> None:
     # Before: MySQL emitted `created_at` + 1 and SUM(`created_at`), names that
     # MySQL documents it looks up among the SELECT aliases first.
     assert [artifact["sql"] for artifact in mysql["artifacts"]] == [
-        "SELECT\n    `id` AS `id`,\n    `id` AS `created_at`\nFROM `users`\n"
+        "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    `id` AS `id`,\n    `id` AS `created_at`\nFROM `users`\n"
         "ORDER BY\n    `users`.`created_at` + 1 DESC,\n    LOWER(`email`) ASC",
-        "SELECT\n    `email` AS `email`,\n    SUM(`created_at`) AS `created_at`\n"
+        "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    `email` AS `email`,\n    SUM(`created_at`) AS `created_at`\n"
         "FROM `users`\nGROUP BY\n    `email`\n"
         "ORDER BY\n    SUM(`users`.`created_at`) DESC",
     ]
@@ -639,7 +640,7 @@ def test_mysql_unaliased_true_false_null_item_names_capture_the_key() -> None:
     # item every input key is qualified, `id` too.
     assert mysql["diagnostics"] == []
     assert mysql["artifacts"][0]["sql"] == (
-        "SELECT\n    `id` AS `id`,\n    TRUE,\n    FALSE,\n    NULL,\n"
+        "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    `id` AS `id`,\n    TRUE,\n    FALSE,\n    NULL,\n"
         "    'amount',\n    1\n"
         "FROM `sales`.`rows`\nORDER BY\n    `rows`.`TRUE` ASC,\n"
         "    `rows`.`fAlSe` ASC,\n    `rows`.`NULL` ASC,\n"
@@ -836,8 +837,9 @@ def test_input_key_is_never_captured_with_or_without_a_shape(
             if order == '"price" + 1':
                 order = 'CAST("price" AS bigint) + 1'
         assert emitted["diagnostics"] == []
+        select = f"SELECT {MYSQL_HINT}" if connector == "mysql" else "SELECT"
         assert [artifact["sql"] for artifact in emitted["artifacts"]] == [
-            f"SELECT\n    {quote}id{quote} AS {quote}id{quote},\n    {projection}\n"
+            f"{select}\n    {quote}id{quote} AS {quote}id{quote},\n    {projection}\n"
             f"FROM {quote}items{quote}\nORDER BY\n    {order} ASC\nLIMIT 1"
         ]
 
@@ -1150,7 +1152,7 @@ def test_postgres_and_mysql_render_exact_multiline_order_by() -> None:
     )
     assert mysql["diagnostics"] == []
     assert mysql["artifacts"][0]["sql"] == (
-        "SELECT\n"
+        "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
         "    `id` AS `id`\n"
         "FROM `users`\n"
         "ORDER BY\n"

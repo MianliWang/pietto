@@ -247,7 +247,7 @@ def test_relationship_metadata_does_not_participate_in_qualified_lookup(
         (
             "mysql.table",
             "app_users",
-            "SELECT\n"
+            "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
             "    `users`.`email` AS `email`\n"
             "FROM `app_users` AS `users`\n"
             "WHERE `users`.`active` = TRUE\n"
@@ -276,7 +276,7 @@ def test_qualified_sql_uses_narrow_logical_input_alias(
         (
             "mysql.table",
             "app_users",
-            "SELECT\n    `email` AS `email`\nFROM `app_users`",
+            "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    `email` AS `email`\nFROM `app_users`",
         ),
     ],
     ids=["postgres", "mysql"],

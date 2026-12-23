@@ -94,7 +94,7 @@ def test_direct_renderers_render_supported_expression_argument_aggregates(
         f'SELECT\n    {expected_postgres} AS "{alias}"\nFROM "orders"'
     ]
     assert _emit(tmp_path, _source("mysql.table", projection), "mysql") == [
-        f"SELECT\n    {expected_mysql} AS `{alias}`\nFROM `orders`"
+        f"SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    {expected_mysql} AS `{alias}`\nFROM `orders`"
     ]
 
 
@@ -115,7 +115,7 @@ def test_direct_renderers_render_supported_expression_argument_aggregates(
         (
             "mysql.table",
             "mysql",
-            "SELECT\n"
+            "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
             "    SUM((`amount` + `tax`)) AS `total`,\n"
             "    AVG((`score` * `weight`)) * 1e0 AS `weighted`,\n"
             "    SUM((`price` + `price`)) AS `decimal_total`,\n"
@@ -160,7 +160,7 @@ def test_backends_emit_no_group_aggregate_expression_argument_sql(
         (
             "mysql.table",
             "mysql",
-            "SELECT\n"
+            "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
             "    `region` AS `region`,\n"
             "    SUM((`amount` + `tax`)) AS `total`,\n"
             "    COUNT(DISTINCT LOWER(TRIM(`status`))) AS `normalized`\n"
@@ -206,7 +206,7 @@ def test_backends_emit_grouped_aggregate_expression_argument_sql(
         (
             "mysql.table",
             "mysql",
-            "SELECT\n"
+            "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
             "    `region` AS `region`,\n"
             "    SUM((`amount` + `tax`)) AS `total`\n"
             "FROM `orders`\n"
@@ -252,7 +252,7 @@ def test_grouped_satisfying_uses_underlying_aggregate_expression_not_alias(
         (
             "mysql.table",
             "mysql",
-            "SELECT\n"
+            "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
             "    SUM((`orders`.`amount` + `orders`.`tax`)) AS `total`,\n"
             "    COUNT(DISTINCT LOWER(`orders`.`status`)) AS `normalized`\n"
             "FROM `physical_orders` AS `orders`",
@@ -296,13 +296,13 @@ def test_backends_preserve_source_aliases_for_qualified_expression_leaves(
             "mysql",
             "mysql.table",
             "total = sum(amount + tax)",
-            "SELECT\n    SUM((`amount` + `tax`)) AS `total`\nFROM `orders`",
+            "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    SUM((`amount` + `tax`)) AS `total`\nFROM `orders`",
         ),
         (
             "mysql",
             "mysql.table",
             "normalized = count_distinct(lower(status))",
-            "SELECT\n"
+            "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
             "    COUNT(DISTINCT LOWER(`status`)) AS `normalized`\n"
             "FROM `orders`",
         ),
@@ -350,13 +350,13 @@ def test_cli_text_emits_supported_expression_argument_sql(
             "mysql",
             "mysql.table",
             "total = sum(amount + tax)",
-            "SELECT\n    SUM((`amount` + `tax`)) AS `total`\nFROM `orders`",
+            "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    SUM((`amount` + `tax`)) AS `total`\nFROM `orders`",
         ),
         (
             "mysql",
             "mysql.table",
             "normalized = count_distinct(lower(status))",
-            "SELECT\n"
+            "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
             "    COUNT(DISTINCT LOWER(`status`)) AS `normalized`\n"
             "FROM `orders`",
         ),
@@ -466,7 +466,7 @@ DECIMAL_PRODUCT_SOURCE = (
         (
             "mysql",
             "mysql.table",
-            "SELECT\n"
+            "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
             "    `region` AS `region`,\n"
             "    SUM((`price` * `rate`)) AS `direct`,\n"
             "    AVG((`price` * `price`)) AS `average`,\n"

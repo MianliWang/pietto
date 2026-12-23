@@ -19,6 +19,8 @@
 //!   a relation cycle member report the cycle's PIE-S2302 (and the `scalar` read's PIE-S2348, as
 //!   for a read of any failing relation). The semantic fact builder once built that relation
 //!   without its input (0.2.3: a ValueError; native: a panic; fuzzdiff2 F3).
+//!
+//! The fixtures' MySQL texts carry the statement's optimizer hint, added by hand.
 
 use std::path::Path;
 use std::process::{Command, Stdio};

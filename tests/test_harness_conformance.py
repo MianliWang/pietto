@@ -182,8 +182,16 @@ def test_the_comparator_sees_each_damage_kind(cells) -> None:
     assert compare.selftest(record) == {kind: True for kind in compare.selftest(record)}
 
 
-def test_the_identity_mask_hides_only_well_formed_identities(cells, tmp_path) -> None:
-    ident = next(i for i in cells.ids if i in cells.masks)
+def _masked_cell(cells, register) -> str:
+    """A cell of the masked row: only the build identity differs from its anchor."""
+    (row,) = [r for r in register["row"] if r["id"] == "RG-0001"]
+    return next(i for i in cells.ids if i in row["cells"])
+
+
+def test_the_identity_mask_hides_only_well_formed_identities(
+    cells, register, tmp_path
+) -> None:
+    ident = _masked_cell(cells, register)
     current, blobs = run.run_cell(cells, sys.executable, ident, tmp_path / "w")
     stdout = blobs[current["stdout"]["sha256"]]
     masked, values = compare.identity_mask(stdout) or (b"", {})
@@ -217,11 +225,7 @@ def test_an_injected_difference_fails(cells, register, all_ids, route) -> None:
 
 
 def test_an_unregistered_difference_fails(cells, register, all_ids) -> None:
-    ident = next(
-        i
-        for i in cells.ids
-        if i.startswith("project.emit.bundle::") and i in cells.masks
-    )
+    ident = _masked_cell(cells, register)
     # The masked row covers this cell's identity only, not a stdout that differs otherwise.
     verdict = _one_finding(cells, register, all_ids, ident)
     assert verdict["counts"]["unregistered"] == 1

@@ -47,7 +47,7 @@ def test_approved_function_mappings_are_uppercase_and_recursive(
     tmp_path: Path,
 ) -> None:
     assert _selected(tmp_path, "a = lower(trim(email))", "b = len(email)") == (
-        "SELECT\n    LOWER(TRIM(`email`)) AS `a`,\n"
+        "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    LOWER(TRIM(`email`)) AS `a`,\n"
         "    CHAR_LENGTH(`email`) AS `b`\nFROM `t`"
     )
 
@@ -117,7 +117,7 @@ def test_contains_searches_a_literal_under_the_collation_of_the_column(
     not the column's, and REPLACE's result keeps its first argument's. Only a text
     without a column beside a column needs the longer form."""
     assert _selected(tmp_path, f"a = contains({value}, {searched})") == (
-        f"SELECT\n    {expected} > 0 AS `a`\nFROM `t`"
+        f"SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    {expected} > 0 AS `a`\nFROM `t`"
     )
 
 
@@ -146,7 +146,10 @@ def test_a_nullif_of_a_computed_constant_number_is_read_through_coalesce(
     """MySQL computes a constant once, and IS NULL of a NULLIF that compares it with a
     number of another MySQL type then takes it for NULL in every row."""
     sql = _where(tmp_path, condition)
-    assert sql == f"SELECT\n    `id` AS `id`\nFROM `t`\nWHERE {expected}"
+    assert (
+        sql
+        == f"SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    `id` AS `id`\nFROM `t`\nWHERE {expected}"
+    )
 
 
 # The checker refuses each shape before any backend sees it; the backend's own
@@ -196,7 +199,7 @@ def test_mysql_refuses_unproven_function_shapes(
 
 def test_q1_int_to_float_cast_uses_explicit_double(tmp_path: Path) -> None:
     assert _selected(tmp_path, "a = Float(id)") == (
-        "SELECT\n    CAST(`id` AS DOUBLE) AS `a`\nFROM `t`"
+        "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    CAST(`id` AS DOUBLE) AS `a`\nFROM `t`"
     )
 
 
@@ -233,7 +236,7 @@ def test_is_null_ir_renders_both_forms(
 
 def test_between_ir_renders_inclusive_predicate(tmp_path: Path) -> None:
     assert _where(tmp_path, "18 <= age <= 65") == (
-        "SELECT\n    `id` AS `id`\nFROM `t`\nWHERE `age` BETWEEN 18 AND 65"
+        "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    `id` AS `id`\nFROM `t`\nWHERE `age` BETWEEN 18 AND 65"
     )
 
 
@@ -242,7 +245,7 @@ def test_unary_ir_renders_approved_operators(
     operator: str, expected: str, tmp_path: Path
 ) -> None:
     assert _selected(tmp_path, f"a = {operator}1") == (
-        f"SELECT\n    {expected} AS `a`\nFROM `t`"
+        f"SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    {expected} AS `a`\nFROM `t`"
     )
 
 
@@ -263,7 +266,7 @@ def test_binary_ir_renders_approved_operators(
     expression: str, expected: str, tmp_path: Path
 ) -> None:
     assert _selected(tmp_path, f"a = {expression}") == (
-        f"SELECT\n    {expected} AS `a`\nFROM `t`"
+        f"SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    {expected} AS `a`\nFROM `t`"
     )
 
 

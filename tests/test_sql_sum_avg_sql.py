@@ -239,7 +239,7 @@ def test_mysql_float_totals_fail_where_mysql_reads_an_overflow_as_zero(
     assert (run.code, run.err) == (0, b"")
     assert run.text == (
         "-- station_levels\n"
-        "SELECT\n"
+        "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
         "    `station` AS `station`,\n"
         "    SUM(`level`) * 1e0 AS `total`,\n"
         "    2.0 / (SUM(`level`) * 1e0) AS `share`,\n"
@@ -308,7 +308,7 @@ def test_mysql_windows_of_other_totals_keep_their_sql(tmp_path: Path) -> None:
     assert (run.code, run.err) == (0, b"")
     assert run.text == (
         "-- running\n"
-        "SELECT\n"
+        "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
         "    `id` AS `id`,\n"
         "    MIN(`level`) OVER (ORDER BY `id` ASC) AS `lowest`,\n"
         "    AVG(CAST(`hits` AS DOUBLE)) OVER (ORDER BY `id` ASC) AS `mean_hits`,\n"

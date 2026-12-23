@@ -293,7 +293,7 @@ def test_direct_count_distinct_inside_satisfying_still_uses_s2308() -> None:
         (
             "mysql",
             "mysql.table",
-            "SELECT\n"
+            "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
             "    COUNT(DISTINCT LOWER(`status`)) AS `normalized`\n"
             "FROM `orders`",
         ),

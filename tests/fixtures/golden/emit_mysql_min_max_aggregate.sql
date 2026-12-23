@@ -1,5 +1,5 @@
 -- order_extremes
-SELECT
+SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */
     MIN(`amount`) AS `smallest_amount`,
     MAX(`score`) AS `highest_score`,
     MIN(`orders`.`order_date`) AS `first_order_date`,

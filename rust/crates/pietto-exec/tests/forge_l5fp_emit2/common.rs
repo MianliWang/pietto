@@ -1,6 +1,7 @@
 //! The recorded worlds of pietto-emit's `forge_l5fp_emit2` fixture, emitted through the CLI's
 //! owner path (`_prepare_emission_context`, `_emit_owner`: `build_case`'s pipeline), and the
 //! compiled round trip.
+//! The fixtures' MySQL texts carry the statement's optimizer hint, added by hand.
 
 use std::path::PathBuf;
 use std::sync::Arc;

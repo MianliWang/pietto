@@ -12,6 +12,7 @@ use pietto_drivers::mysql::conn::{Connection, Row};
 use pietto_emit::_project::project_sql_emission_ast::{
     Producer, Unit, ValueRoot, inline_body, inline_values, row_value_roots,
 };
+use pietto_emit::_project::project_sql_emission_rendering::MYSQL_HINT;
 use pietto_emit::_project::project_sql_emission_rows::{RowOriginal, RowValue, value_nodes};
 use pietto_emit::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery as Q;
 use pietto_ir::ir::model::{SymbolId, SymbolNamespace};
@@ -52,12 +53,11 @@ use crate::py::ArtifactFields;
 /// py: `_project/project_execution_mysql_context.py:27`
 pub const EPOCH_SQL: &str = "SELECT t.THREAD_ID,e.EVENT_ID,e.STATE,e.ACCESS_MODE,e.ISOLATION_LEVEL,e.AUTOCOMMIT,@@server_uuid,CURRENT_USER(),CURRENT_ROLE(),DATABASE() FROM performance_schema.threads t JOIN performance_schema.events_transactions_current e USING(THREAD_ID) WHERE t.PROCESSLIST_ID=%s AND t.PROCESSLIST_USER=%s";
 
-/// py: `_project/project_execution_mysql_context.py:32`, and two settings that Pietto's MySQL SQL
-/// takes at their defaults: internal temporary tables in `TempTable` (with `MEMORY`, MySQL 8.4.12
-/// loses rows of a FULL JOIN over a relation that it stores) and `derived_merge=on`, which merges
-/// a relation into each of its readers (with it off, MySQL stores every relation, and one that a
-/// statement reads twice loses rows once its table leaves memory).
-pub const CONTEXT_SQL: &str = "SELECT VERSION(),CURRENT_USER(),CURRENT_ROLE(),CONNECTION_ID(),DATABASE(),@@transaction_isolation,@@character_set_client,@@character_set_connection,@@character_set_results,@@collation_connection,@@sql_mode,@@time_zone,@@lower_case_table_names,@@cte_max_recursion_depth,@@server_uuid,@@max_allowed_packet,@@internal_tmp_mem_storage_engine,@@optimizer_switch";
+/// py: `_project/project_execution_mysql_context.py:32`, and a setting that Pietto's MySQL SQL
+/// takes at its default and cannot pin for a reader with SELECT alone: internal temporary tables in
+/// `TempTable` (with `MEMORY`, MySQL 8.4.12 loses rows of a FULL JOIN over a relation that it
+/// stores). The optimizer switches need no check, as each statement pins those it needs.
+pub const CONTEXT_SQL: &str = "SELECT VERSION(),CURRENT_USER(),CURRENT_ROLE(),CONNECTION_ID(),DATABASE(),@@transaction_isolation,@@character_set_client,@@character_set_connection,@@character_set_results,@@collation_connection,@@sql_mode,@@time_zone,@@lower_case_table_names,@@cte_max_recursion_depth,@@server_uuid,@@max_allowed_packet,@@internal_tmp_mem_storage_engine";
 
 /// py: `_project/project_execution_mysql_context.py:39`
 pub const SQL_MODE: &str = "ONLY_FULL_GROUP_BY,STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION";
@@ -167,7 +167,7 @@ pub fn native_context(owner: &MySQLExecution) -> Result<Vec<Native>, MySQLError>
     let (_, rows) = data_read(owner, CONTEXT_SQL, &[])?;
     let a = owner.access();
     let strength = strength(owner, "-");
-    let head = rows.len() == 1 && rows[0].len() == 18 && {
+    let head = rows.len() == 1 && rows[0].len() == 17 && {
         let row = &rows[0];
         is(&row[0], release(owner))
             && is(&row[1], &a.account)
@@ -194,7 +194,6 @@ pub fn native_context(owner: &MySQLExecution) -> Result<Vec<Native>, MySQLError>
             && string(&row[14]).is_some_and(|s| !s.is_empty())
             && whole(&row[15]).is_some_and(|n| n > 0)
             && is(&row[16], "TempTable")
-            && string(&row[17]).is_some_and(|s| s.split(',').any(|item| item == "derived_merge=on"))
     };
     if !valid {
         return Err(exec("MYSQL_NATIVE_CONTEXT"));
@@ -764,8 +763,8 @@ pub fn admit_sources(
             .map(|n| identifier(n, "mysql"))
             .collect::<Result<Vec<_>, _>>()?
             .join(",");
-        let select = "SELECT ".to_owned() + &columns + " FROM " + &relation;
-        let (meta, rows) = data_read(owner, &(select.clone() + " LIMIT 0"), &[])?;
+        let probe = format!("SELECT {columns} FROM {relation} LIMIT 0");
+        let (meta, rows) = data_read(owner, &probe, &[])?;
         if !rows.is_empty() || definition.len() != 1 {
             return Err(exec("SOURCE_DOMAIN"));
         }
@@ -775,7 +774,9 @@ pub fn admit_sources(
             .join(" OR ");
         let (_, collisions) = data_read(
             owner,
-            &(select + " GROUP BY " + &columns + " HAVING " + &nulls + " OR COUNT(*)<>1 LIMIT 1"),
+            &format!(
+                "SELECT {MYSQL_HINT} {columns} FROM {relation} GROUP BY {columns} HAVING {nulls} OR COUNT(*)<>1 LIMIT 1"
+            ),
             &[],
         )?;
         let read = if names.is_empty() {

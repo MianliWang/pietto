@@ -1,5 +1,5 @@
 -- order_extremes_by_status
-SELECT
+SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */
     `status` AS `status`,
     MIN(`amount`) AS `smallest_amount`,
     MAX(`created_at`) AS `latest_created_at`

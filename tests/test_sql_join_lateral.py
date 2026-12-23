@@ -99,7 +99,7 @@ PARAMETER_OVER_LATERAL_SQL = {
         "`e0`)), `p2` (`c0`, `c1`) AS (SELECT `t5`.`c0` AS `c0`, `t5`.`c2` AS "
         "`c1` FROM `p1` AS `t5`), `p3` (`c0`, `c1`) AS (SELECT `s4`.`c0` AS "
         "`c0`, `s4`.`c1` AS `c1` FROM `p2` AS `s4` WHERE ((`s4`.`c0` > CAST(? "
-        "AS SIGNED)) AND (`s4`.`c1` <> CAST(? AS SIGNED)))) SELECT `t7`.`c0` "
+        "AS SIGNED)) AND (`s4`.`c1` <> CAST(? AS SIGNED)))) SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ `t7`.`c0` "
         "AS `a` FROM `p3` AS `t7`"
     ),
 }
@@ -264,7 +264,7 @@ GROUPED_LEFT_SQL = {
         "`phase66`.`phase66 rhs é` AS `s0` WHERE (`s0`.`order.id` > "
         "`m0`.`order.id`)) AS `t1`) AS `m1` ON CAST(TRUE AS SIGNED)), "
         "`p1` (`c0`, `c1`) AS (SELECT `t0`.`c2` AS `c0`, COUNT(*) AS `c1` FROM "
-        "`p0` AS `t0` GROUP BY `t0`.`c2`) SELECT `t3`.`c0` AS `later_id`, "
+        "`p0` AS `t0` GROUP BY `t0`.`c2`) SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ `t3`.`c0` AS `later_id`, "
         "`t3`.`c1` AS `n` FROM `p1` AS `t3`"
     ),
 }

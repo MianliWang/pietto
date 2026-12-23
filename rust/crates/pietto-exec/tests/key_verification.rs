@@ -528,7 +528,7 @@ fn the_mysql_scan_collates_text_normalizes_floats_and_ends_at_the_time_left() {
     };
     assert_eq!(
         mysql_key_scan(&key, 20.0).expect("a scan"),
-        "SELECT /*+ MAX_EXECUTION_TIME(10000) */ SQL_BIG_RESULT 1 FROM `sales ``eu```.`orders` WHERE (`tier` IS NOT NULL) AND (`na``me` IS NOT NULL) AND (`x` IS NOT NULL) GROUP BY `tier`, `na``me` COLLATE utf8mb4_0900_bin, CASE WHEN `x` = 0 THEN 0e0 ELSE `x` END HAVING (count(*) > 1) LIMIT 1"
+        "SELECT /*+ MAX_EXECUTION_TIME(10000) SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ SQL_BIG_RESULT 1 FROM `sales ``eu```.`orders` WHERE (`tier` IS NOT NULL) AND (`na``me` IS NOT NULL) AND (`x` IS NOT NULL) GROUP BY `tier`, `na``me` COLLATE utf8mb4_0900_bin, CASE WHEN `x` = 0 THEN 0e0 ELSE `x` END HAVING (count(*) > 1) LIMIT 1"
     );
     for (remaining, n) in [
         (10.0, 10_000),
@@ -539,7 +539,9 @@ fn the_mysql_scan_collates_text_normalizes_floats_and_ends_at_the_time_left() {
         (1e-9, 1),
     ] {
         let scan = mysql_key_scan(&key, remaining).expect("a scan");
-        let head = format!("SELECT /*+ MAX_EXECUTION_TIME({n}) */ SQL_BIG_RESULT 1 FROM ");
+        let head = format!(
+            "SELECT /*+ MAX_EXECUTION_TIME({n}) SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ SQL_BIG_RESULT 1 FROM "
+        );
         assert!(scan.starts_with(&head), "{remaining}: {scan}");
     }
     let bad = RelationKey {
@@ -564,7 +566,7 @@ fn the_mysql_switch_scans_the_keys_of_the_same_records() {
     assert!(!verify_keys(&mysql_request(&count_template, false)));
     let request = mysql_request(&count_template, true);
     assert!(verify_keys(&request));
-    let head = "SELECT /*+ MAX_EXECUTION_TIME(10000) */ SQL_BIG_RESULT 1 FROM `p87`.";
+    let head = "SELECT /*+ MAX_EXECUTION_TIME(10000) SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ SQL_BIG_RESULT 1 FROM `p87`.";
     let scans: Vec<String> = (keys_to_verify(&request).expect("keys").iter())
         .map(|key| mysql_key_scan(key, 20.0).expect("a scan"))
         .collect();

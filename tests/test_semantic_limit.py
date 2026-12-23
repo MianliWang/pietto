@@ -147,7 +147,10 @@ def test_postgres_and_mysql_render_exact_canonical_limit_sql() -> None:
     ).values()
 
     assert postgres == 'SELECT\n    "id" AS "id"\nFROM "users"\nLIMIT 7'
-    assert mysql == "SELECT\n    `id` AS `id`\nFROM `users`\nLIMIT 7"
+    assert (
+        mysql
+        == "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    `id` AS `id`\nFROM `users`\nLIMIT 7"
+    )
 
 
 def test_cli_text_and_json_v1_carry_limit_without_new_options(

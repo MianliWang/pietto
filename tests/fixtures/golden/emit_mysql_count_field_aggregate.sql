@@ -1,5 +1,5 @@
 -- order_completeness
-SELECT
+SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */
     COUNT(*) AS `total`,
     COUNT(`amount`) AS `known_amounts`,
     COUNT(`orders`.`score`) AS `known_scores`

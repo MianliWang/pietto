@@ -47,7 +47,7 @@ fn test_rendered_byte_corruptions_are_rejected() {
                 "order_by_moved_into_cte",
             ],
         ) {
-            "distinct_dropped_from_bytes" => sql.replacen("SELECT DISTINCT ", "SELECT ", 1),
+            "distinct_dropped_from_bytes" => sql.replacen("DISTINCT ", "", 1),
             "direction_swapped_in_bytes" => sql.replacen(" DESC LIMIT", " ASC  LIMIT", 1),
             "limit_value_changed_in_bytes" => sql.replacen(" LIMIT 2", " LIMIT 1", 1),
             "key_rendered_as_ordinal" => {

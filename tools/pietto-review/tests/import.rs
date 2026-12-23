@@ -925,6 +925,30 @@ fn mysql_counts_keep_the_input_grain_and_do_not_turn_nullable_counts_into_rows()
 }
 
 #[test]
+fn a_mysql_query_that_pietto_wrote_reads_as_without_its_hint() {
+    let w = mysql_report("own-hint", 12, false);
+    let read = |sql: &str| {
+        w.write(MYSQL[1], sql);
+        let plan = w.ok(&["review-plan", MYSQL[1], "mysql"]);
+        let effects = w.ok(&["review-effects", MYSQL[1], "mysql"]);
+        w.ok(&MYSQL);
+        w.review_for("mysql", &["d"]);
+        let generated = w.read("reviews/first/generated.sql");
+        fs::remove_dir_all(w.0.join("reviews/first")).unwrap();
+        let effect = effects["statements"][0]["effect"].clone();
+        (plan["inputs"].clone(), effect, generated)
+    };
+    let hint = "/*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ ";
+    let plain = read("SELECT delta_cents AS d FROM app.entries");
+    assert_eq!(plain.0[0]["references"], json!(["delta_cents"]));
+    let hinted = format!("SELECT {hint}delta_cents AS d FROM app.entries");
+    assert_eq!(read(&hinted), plain);
+    let own = plain.2;
+    assert_eq!(own.matches(hint).count(), 1);
+    assert_eq!(read(&own), read(&own.replace(hint, "")));
+}
+
+#[test]
 fn mysql_amount_sum_needs_a_specific_non_null_integer_key_and_native_result_width() {
     let sql = "SELECT SUM(price) AS total FROM app.entries";
     let mut cmd = MYSQL.to_vec();

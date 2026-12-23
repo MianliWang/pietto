@@ -211,8 +211,86 @@ def test_mysql_final_numbered_sets_name_their_columns_by_position(tmp_path, form
     )
     document = emission_public.decode_public(data)
     assert [column["label"] for column in document["columns"]] == ["K", "k"]
-    assert "SELECT `u2`.`c0` AS `K`, `u2`.`c1` AS `k` FROM ((SELECT " in document["sql"]
+    assert (
+        "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ `u2`.`c0` AS `K`, `u2`.`c1` AS `k` FROM ((SELECT "
+        in document["sql"]
+    )
     assert " AS `K`, " not in document["sql"].split(" FROM ((SELECT ", 1)[1]
+
+
+_HINT = b"/*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ "
+
+
+def _hinted(document, text, at=None):
+    """The document with ``text`` for its hint, no token for no text; or, once its hint is
+    gone, with ``text`` as one right after the token ``at``."""
+    old = at or next(r for r in document["ranges"] if r["role"] == "statement_hint")
+    start, end = (at["end"] if at else old["start"]), old["end"]
+    sql, ranges = document["sql"].encode(), []
+    for item in document["ranges"]:
+        if at or item is not old:
+            moved = {
+                k: item[k] + len(text) - (end - start)
+                for k in ("start", "end")
+                if item[k] > start or item[k] == start and k == "start"
+            }
+            ranges.append({**item, **moved})
+        if item is old and text:
+            token = {"role": "statement_hint", "start": start, "end": start + len(text)}
+            ranges.append({**item, **token})
+    sql = sql[:start] + text + sql[end:]
+    return {**document, "sql": sql.decode(), "ranges": ranges}
+
+
+@pytest.mark.parametrize(
+    ("relation", "body"),
+    [
+        ("", "    from rows\n    select a = id\n"),
+        ("", "    from rows\n    where id > 1\n    select a = id\n"),
+        (
+            "table kept:\n    from rows\n    select id\n",
+            "    from kept\n    select a = id\n",
+        ),
+        (
+            "table kept:\n    from rows\n    select distinct id\n",
+            "    from kept\n    select a = id\n",
+        ),
+    ],
+    ids=["select", "row", "named select", "named row"],
+)
+def test_a_mysql_statement_pins_its_optimizer_switches_once(relation, body):
+    """MySQL's rows are right only with two optimizer switches on, so each statement
+    sets them for itself, after its own SELECT: MySQL reads no hint of a CTE's."""
+    source = f"{relation}query result:\n{body}"
+    postgres = _build(_item("postgres", source))
+    assert postgres["status"] == "VERIFIED" and "/*+" not in postgres["sql"]
+    document = _build(_item("mysql", source))
+    assert document["status"] == "VERIFIED"
+    assert document["sql"].count("SET_VAR(") == 1
+    before = document["sql"].split(_HINT.decode())[0]
+    named = before != "SELECT "
+    assert not named or before.endswith(") SELECT ")
+
+    def refused(changed):
+        with pytest.raises(ValueError):
+            emission_public.decode_public(probe.encoded(changed))
+
+    assert probe.encoded(_hinted(document, _HINT)) == probe.encoded(document)
+    emission_public.decode_public(probe.encoded(document))
+    for text in (
+        b"",
+        _HINT.replace(b",firstmatch=on", b""),
+        _HINT.replace(b"derived_merge=on", b"derived_merge=off"),
+        _HINT.replace(b"firstmatch=on", b"firstmatch=on,semijoin=on"),
+        _HINT.replace(b"/*+", b"/* "),
+        _HINT.replace(b"*/ ", b"*/"),
+        _HINT * 2,
+    ):
+        refused(_hinted(document, text))
+    if named:
+        bare = _hinted(document, b"")
+        first = next(r for r in bare["ranges"] if r["role"] == "select")
+        refused(_hinted(bare, _HINT, first))
 
 
 I64_MAX = (1 << 63) - 1

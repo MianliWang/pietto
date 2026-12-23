@@ -7,6 +7,7 @@
 //! (`tests/fixtures/forge_l5fp_qbir1_r2.jsonl`). A replay rebuilds each project, compiles it through
 //! this crate and makes the same calls; each port asserts its test's own expectations on them and
 //! that every call's outcome is the recorded one.
+//! The fixtures' MySQL facts hold the statement's optimizer hint, added by hand.
 #![allow(dead_code)]
 
 use std::path::PathBuf;

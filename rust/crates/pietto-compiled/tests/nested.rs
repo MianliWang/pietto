@@ -12,6 +12,7 @@
 //! stores twice, `mysql-except_over_twice` and `mysql-intersect_over_input_key`, keep the oracle's
 //! payload; their SQL and inspection, which `tests/lowering.rs` reads, are kept by hand, as MySQL
 //! emission now reads a copy of that relation for each read.
+//! The fixtures' MySQL texts carry the statement's optimizer hint, added by hand.
 
 use crate::common;
 

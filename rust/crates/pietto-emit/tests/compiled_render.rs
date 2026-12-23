@@ -9,6 +9,7 @@
 //! `row_generated_requirements`. Every entry of the payload's compiled requirement report gives
 //! its `compiled_original_rule` without and with generated scopes. `PIETTO_COMPILED_RENDER=<file>`
 //! runs a full `--all` dump instead (every payload whose plan verifies).
+//! The fixtures' MySQL facts hold the statement's optimizer hint, added by hand.
 
 // The emission nodes hold plan objects with interior mutability, as the crate's own `Arc`s do.
 #![allow(clippy::arc_with_non_send_sync)]

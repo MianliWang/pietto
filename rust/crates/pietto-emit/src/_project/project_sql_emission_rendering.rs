@@ -59,6 +59,7 @@ use crate::_project::project_sql_emission_windows::{
 use crate::py::StageColumnOrNestedRead;
 use pietto_plan::py::SQLNullOrSQLAnchorOrSQLUnary as Constant;
 use pietto_project_core::py::BoolOrStr;
+pub use pietto_sql::sql::mysql_render::{MYSQL_HINT, MYSQL_PINS};
 use pietto_sql::sql::server_limits::value_spaces;
 
 mod aggregates;
@@ -254,6 +255,8 @@ pub struct _Writer<'a> {
     /// `nullable_units` of a MySQL statement, and its `mysql_copies`.
     nullable: HashSet<Unit>,
     copied: HashSet<Unit>,
+    /// Whether the next SELECT is a MySQL statement's own, which takes `MYSQL_HINT`.
+    unhinted: bool,
 }
 
 impl<'a> _Writer<'a> {
@@ -312,6 +315,7 @@ impl<'a> _Writer<'a> {
             stored: HashSet::new(),
             nullable: HashSet::new(),
             copied: HashSet::new(),
+            unhinted: false,
         }
     }
 
@@ -380,7 +384,17 @@ impl<'a> _Writer<'a> {
     }
 
     fn syntax(&mut self, text: &str, role: &str, subject: &Subject) -> Raises<()> {
-        self.emit(text, "syntax", role, subject)
+        self.emit(text, "syntax", role, subject)?;
+        if self.unhinted && text == "SELECT " {
+            self.unhinted = false;
+            self.emit(
+                &format!("{MYSQL_HINT} "),
+                "syntax",
+                "statement_hint",
+                subject,
+            )?;
+        }
+        Ok(())
     }
 
     /// py: line 298

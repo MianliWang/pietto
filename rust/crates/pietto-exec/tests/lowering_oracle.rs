@@ -8,6 +8,7 @@
 //! The MySQL statements of eight input projects that read a relation that MySQL stores twice, which
 //! round 4 of lane marker refused, are dropped from the fixtures by hand; five of them now read a
 //! copy of the relation for each read, which these oracle facts do not hold.
+//! The fixtures' MySQL facts hold the statement's optimizer hint, added by hand.
 #![allow(clippy::arc_with_non_send_sync)] // syntax holds non-Sync plan values; the test is single-threaded
 
 use std::path::PathBuf;

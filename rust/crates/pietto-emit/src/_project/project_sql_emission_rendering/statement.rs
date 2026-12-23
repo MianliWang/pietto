@@ -99,6 +99,7 @@ pub fn render_sql(
         let with_body = Subject::from(&select.definition.original.r#ref());
         w.syntax(" ", "with_body", &with_body)?;
     }
+    w.unhinted = w.family() == "mysql";
     body(&mut w, select, &scope)?;
     w.rendered(crate::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery::SQLSelect(
         select.clone(),
@@ -272,6 +273,7 @@ fn render_units(w: &mut _Writer<'_>, units: &[Unit]) -> Raises<()> {
         w.syntax(" ", "with_body", &unit_subject(final_body)?)?;
         w.outer = false;
     }
+    w.unhinted = w.family() == "mysql";
     _unit_select(w, final_body)
 }
 

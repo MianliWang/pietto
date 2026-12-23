@@ -269,8 +269,10 @@ input. Match physical names and qualifiers exactly. Use backticks for
 quoted MySQL identifiers and double quotes for DuckDB and SQLite. Labels
 must remain distinct ignoring ASCII case. Omit CTEs. DuckDB and
 MySQL have additional forms below. Only DuckDB accepts a trailing
-comment and selected ordering. Prefer ordinary spaces, tabs or
-line breaks. A Unicode line separator can become part of a DuckDB label.
+comment and selected ordering. The one comment that MySQL accepts is the
+[hint](../../docs/language.md#mysqls-optimizer-switches) of a query that
+Pietto wrote. Prefer ordinary spaces, tabs or line breaks. A Unicode line
+separator can become part of a DuckDB label.
 SQLite rejects a vertical tab at the start of a whitespace sequence.
 
 If the source has a column named like a keyword, confirm the intent

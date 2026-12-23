@@ -9,6 +9,7 @@ from typing import cast
 import pytest
 
 import _pietto_cli_public as cli_public
+from _pietto_sql_emission_document import MYSQL_HINT
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -80,8 +81,9 @@ def test_direct_renderers_support_count_distinct_field_types(
             "table stats:\n    from orders\n    select:\n"
             f"        n = count_distinct({field_name})\n"
         )
+        select = f"SELECT {MYSQL_HINT}" if dialect == "mysql" else "SELECT"
         assert _tuple_sql(tmp_path, source, dialect) == [
-            f"SELECT COUNT(DISTINCT {quote}{field_name}{quote}) AS {quote}n{quote}"
+            f"{select} COUNT(DISTINCT {quote}{field_name}{quote}) AS {quote}n{quote}"
             f" FROM {quote}orders{quote}"
         ]
 
@@ -271,7 +273,9 @@ def test_count_distinct_of_several_fields_is_native_on_mysql(tmp_path: Path) -> 
         TUPLE_SOURCE.format(target="mysql")
         + "    select:\n        n = count_distinct(status, customer_id)\n",
         "mysql",
-    ) == ["SELECT COUNT(DISTINCT `status`, `customer_id`) AS `n` FROM `shop`.`orders`"]
+    ) == [
+        "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ COUNT(DISTINCT `status`, `customer_id`) AS `n` FROM `shop`.`orders`"
+    ]
     _tuple_sql(
         tmp_path,
         TUPLE_SOURCE.format(target="mysql")

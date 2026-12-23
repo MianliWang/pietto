@@ -733,7 +733,7 @@ def test_mysql_keeps_a_relation_whose_any_reads_a_constant_through_a_full_join(
     assert run.code == (1 if copies is None else 0), run.json
     if copies is not None:
         sql = run.json["artifacts"][-1]["sql"]
-        body = sql.split("`flagged` AS (\n", 1)[1].split("\n)\nSELECT\n", 1)[0]
+        body = sql.split("`flagged` AS (\n", 1)[1].split("\n)\nSELECT /*+", 1)[0]
         assert ("`__pietto_full`.`__pietto_full_1` = " in body) == (join == "full")
         assert sql.count(f"(\n{body}\nLIMIT 18446744073709551615\n)") == copies
         assert ("JOIN `flagged`" in sql) == (copies == 0)

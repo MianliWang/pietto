@@ -19,6 +19,7 @@ from _pietto_semantic_join_asof import (
     asof_query,
     project_contract,
 )
+from _pietto_sql_emission_document import MYSQL_HINT
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 GOLDEN_INPUT = "tests/fixtures/postgres/join_mvp.pietto"
@@ -324,8 +325,9 @@ def test_cli_refuses_one_join_relation_and_keeps_other_artifacts(
     )
     captured = capsys.readouterr()
     quote = "`" if dialect == "mysql" else '"'
+    select = f"SELECT {MYSQL_HINT}" if dialect == "mysql" else "SELECT"
     expected_sql = (
-        f"SELECT\n    {quote}id{quote} AS {quote}id{quote}\n"
+        f"{select}\n    {quote}id{quote} AS {quote}id{quote}\n"
         f"FROM {quote}shop{quote}.{quote}rows{quote}"
     )
     backend = "MySQL" if dialect == "mysql" else "PostgreSQL"

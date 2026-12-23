@@ -1,5 +1,5 @@
 -- FirstRelation
-SELECT
+SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */
     `id` AS `id`,
     `email` AS `email`
 FROM `app`.`users`
@@ -13,6 +13,6 @@ SELECT
 FROM `app`.`users`
 WHERE `active` = TRUE
 )
-SELECT
+SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */
     LOWER(TRIM(`email`)) AS `normalized_email`
 FROM `FirstRelation`;

@@ -9,6 +9,7 @@ use pietto_semantic::semantic::model::DeclaredDigits;
 
 use crate::sql::model::{SqlArtifact, SqlArtifactKind, SqlResult};
 use crate::sql::mysql_relations::{MySqlEmission, refuse_clamped_sums, render_mysql_relation};
+use crate::sql::mysql_render::hinted;
 use crate::sql::postgres::{
     OUTPUT_LIMIT_BYTES, definition_facts, over_output_limit, over_server_limit,
 };
@@ -70,7 +71,9 @@ fn emit(
         let DefinitionIR::RelationIR(relation) = definition else {
             continue;
         };
-        match render_mysql_relation(relation, &sources, &relations, &mut emission, true, None) {
+        match render_mysql_relation(relation, &sources, &relations, &mut emission, true, None)
+            .and_then(hinted)
+        {
             Ok(sql) => {
                 emitted = emitted.saturating_add(sql.len());
                 if emitted > limit {

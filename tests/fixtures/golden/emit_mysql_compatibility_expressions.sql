@@ -1,5 +1,5 @@
 -- expression_compatibility
-SELECT
+SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */
     LOWER(TRIM(`email`)) AS `normalized`,
     CHAR_LENGTH(`email`) AS `text_length`,
     `score` = 10 AS `equal`,

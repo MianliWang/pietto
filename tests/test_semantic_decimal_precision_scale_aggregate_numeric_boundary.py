@@ -133,7 +133,7 @@ def test_decimal_precision_scale_alias_aggregate_arguments_read_as_decimal() -> 
         (
             "mysql.table",
             "mysql",
-            "SELECT\n"
+            "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
             "    SUM(`money`) AS `alias_total`,\n"
             "    AVG(`money`) AS `alias_average`,\n"
             "    MAX(`money`) AS `alias_largest`,\n"

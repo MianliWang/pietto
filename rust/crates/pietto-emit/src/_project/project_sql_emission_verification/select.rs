@@ -509,6 +509,9 @@ fn _verify_sql_bytes(
                 Scanned::SQLNamedUse(s) => (&s.r#use, &s.symbol),
             };
             tokens.take("syntax", "select", owner, Some("SELECT "), false)?;
+            if family == "mysql" && matches!(owner, RenderSubject::Scope(_)) {
+                tokens.statement_hint(owner)?;
+            }
             for (position, column) in body.columns.iter().enumerate() {
                 let (projection, export, label, symbol) = match column {
                     C::SQLColumn(c) => (&c.projection, &c.export, &c.label, &c.symbol),

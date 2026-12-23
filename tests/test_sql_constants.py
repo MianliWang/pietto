@@ -22,7 +22,7 @@ SELECT = {
         '    CAST("at" AS date) = DATE \'2024-01-31\' AS "same_day",\n'
     ),
     "mysql": (
-        "SELECT\n    `id` AS `id`,\n"
+        "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    `id` AS `id`,\n"
         "    DATE '2024-01-31' AS `as_of`,\n"
         "    TIMESTAMP '2024-01-31 08:30:00.250000' AS `stamped`,\n"
         "    _utf8mb4 X'69742773205c206f6b' AS `tag`,\n"

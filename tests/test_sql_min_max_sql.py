@@ -10,6 +10,7 @@ from typing import cast
 import pytest
 
 import _pietto_cli_public as cli_public
+from _pietto_sql_emission_document import MYSQL_HINT
 
 import pietto.cli as cli
 
@@ -396,8 +397,9 @@ def test_min_max_of_a_let_name_is_written_as_its_value(
         return f"{quote}{name}{quote}"
 
     amount = 'CAST("amount" AS bigint)' if dialect == "postgres" else q("amount")
+    select = f"SELECT {MYSQL_HINT}" if dialect == "mysql" else "SELECT"
     assert artifact["sql"] == (
-        "SELECT\n"
+        f"{select}\n"
         + (f"    {q('status')} AS {q('status')},\n" if grouped else "")
         + f"    MAX(({amount} * 2)) AS {q('high')},\n"
         f"    MIN({q('score')}) AS {q('low')},\n"
@@ -450,7 +452,7 @@ def test_mysql_max_of_a_timestamp_date_trunc_is_datetime6(tmp_path: Path) -> Non
     )
 
     assert artifact["sql"] == (
-        "SELECT\n"
+        "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
         "    MAX(CAST(TIMESTAMP(DATE_SUB(DATE(`seen`), INTERVAL"
         " (DAYOFMONTH(`seen`) - 1) DAY)) AS DATETIME(6))) AS `last`\n"
         "FROM `orders`"

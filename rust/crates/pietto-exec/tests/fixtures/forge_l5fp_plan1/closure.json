@@ -30,7 +30,7 @@
     "pietto.toml": "schema_version = 2\n[sources]\ninclude = [\"*.pietto\"]\n"
    },
    "name": "seven_39_values",
-   "sql": "SELECT `s0`.`stamp` AS `occurred_at`, `s0`.`optional_stamp` AS `maybe_time`, `s0`.`identifier` AS `key_value`, `s0`.`optional_identifier` AS `maybe_key`, `s0`.`number` AS `number`, `s0`.`flag` AS `flag`, `s0`.`ratio` AS `ratio`, `s0`.`label` AS `label`, `s0`.`amount` AS `amount` FROM `phase66`.`p68seven39_values` AS `s0`",
+   "sql": "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ `s0`.`stamp` AS `occurred_at`, `s0`.`optional_stamp` AS `maybe_time`, `s0`.`identifier` AS `key_value`, `s0`.`optional_identifier` AS `maybe_key`, `s0`.`number` AS `number`, `s0`.`flag` AS `flag`, `s0`.`ratio` AS `ratio`, `s0`.`label` AS `label`, `s0`.`amount` AS `amount` FROM `phase66`.`p68seven39_values` AS `s0`",
    "target": "mysql"
   },
   {
@@ -50,7 +50,7 @@
     "pietto.toml": "schema_version = 2\n[sources]\ninclude = [\"*.pietto\"]\n"
    },
    "name": "seven_39_empty",
-   "sql": "SELECT `s0`.`stamp` AS `occurred_at`, `s0`.`optional_stamp` AS `maybe_time`, `s0`.`identifier` AS `key_value`, `s0`.`optional_identifier` AS `maybe_key`, `s0`.`number` AS `number`, `s0`.`flag` AS `flag`, `s0`.`ratio` AS `ratio`, `s0`.`label` AS `label`, `s0`.`amount` AS `amount` FROM `phase66`.`p68seven39_empty` AS `s0`",
+   "sql": "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ `s0`.`stamp` AS `occurred_at`, `s0`.`optional_stamp` AS `maybe_time`, `s0`.`identifier` AS `key_value`, `s0`.`optional_identifier` AS `maybe_key`, `s0`.`number` AS `number`, `s0`.`flag` AS `flag`, `s0`.`ratio` AS `ratio`, `s0`.`label` AS `label`, `s0`.`amount` AS `amount` FROM `phase66`.`p68seven39_empty` AS `s0`",
    "target": "mysql"
   },
   {
@@ -70,7 +70,7 @@
     "pietto.toml": "schema_version = 2\n[sources]\ninclude = [\"*.pietto\"]\n"
    },
    "name": "seven_39_null",
-   "sql": "SELECT `s0`.`stamp` AS `occurred_at`, `s0`.`optional_stamp` AS `maybe_time`, `s0`.`identifier` AS `key_value`, `s0`.`optional_identifier` AS `maybe_key`, `s0`.`number` AS `number`, `s0`.`flag` AS `flag`, `s0`.`ratio` AS `ratio`, `s0`.`label` AS `label`, `s0`.`amount` AS `amount` FROM `phase66`.`p68seven39_null` AS `s0`",
+   "sql": "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ `s0`.`stamp` AS `occurred_at`, `s0`.`optional_stamp` AS `maybe_time`, `s0`.`identifier` AS `key_value`, `s0`.`optional_identifier` AS `maybe_key`, `s0`.`number` AS `number`, `s0`.`flag` AS `flag`, `s0`.`ratio` AS `ratio`, `s0`.`label` AS `label`, `s0`.`amount` AS `amount` FROM `phase66`.`p68seven39_null` AS `s0`",
    "target": "mysql"
   },
   {
@@ -90,7 +90,7 @@
     "pietto.toml": "schema_version = 2\n[sources]\ninclude = [\"*.pietto\"]\n"
    },
    "name": "seven_65_values",
-   "sql": "SELECT `s0`.`stamp` AS `occurred_at`, `s0`.`optional_stamp` AS `maybe_time`, `s0`.`identifier` AS `key_value`, `s0`.`optional_identifier` AS `maybe_key`, `s0`.`number` AS `number`, `s0`.`flag` AS `flag`, `s0`.`ratio` AS `ratio`, `s0`.`label` AS `label`, `s0`.`amount` AS `amount` FROM `phase66`.`p68seven65_values` AS `s0`",
+   "sql": "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ `s0`.`stamp` AS `occurred_at`, `s0`.`optional_stamp` AS `maybe_time`, `s0`.`identifier` AS `key_value`, `s0`.`optional_identifier` AS `maybe_key`, `s0`.`number` AS `number`, `s0`.`flag` AS `flag`, `s0`.`ratio` AS `ratio`, `s0`.`label` AS `label`, `s0`.`amount` AS `amount` FROM `phase66`.`p68seven65_values` AS `s0`",
    "target": "mysql"
   }
  ]

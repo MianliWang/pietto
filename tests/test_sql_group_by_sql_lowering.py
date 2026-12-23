@@ -7,6 +7,7 @@ from typing import Any, cast
 import pytest
 
 import _pietto_cli_public as cli_public
+from _pietto_sql_emission_document import MYSQL_HINT
 
 import pietto.cli as cli
 
@@ -304,9 +305,11 @@ def test_downstream_from_grouped_relation_defines_it_as_a_cte(
     ]
     downstream_sql = artifacts[1]["sql"]
     assert downstream_sql.endswith(expected_from)
+    # Only the statement's own SELECT has the hint, not the CTE's.
+    hint = f" {MYSQL_HINT}" if dialect == "mysql" else ""
     assert downstream_sql.startswith(
         f"WITH {expected_from.removeprefix('FROM ')} AS (\n"
-        f"{artifacts[0]['sql']}\n)\nSELECT\n"
+        f"{artifacts[0]['sql'].replace(hint, '', 1)}\n)\nSELECT{hint}\n"
     )
     assert downstream_sql.count("SELECT") == 2
     assert downstream_sql.count("GROUP BY") == 1
@@ -368,15 +371,16 @@ def test_single_file_float_group_by_and_zero_literal_keep_their_bytes(
     )
     assert result["diagnostics"] == []
     grouped, zero = (artifact["sql"] for artifact in result["artifacts"])
+    select = f"SELECT {MYSQL_HINT}" if dialect == "mysql" else "SELECT"
     assert grouped == (
-        "SELECT\n"
+        f"{select}\n"
         f"    {q}price{q} AS {q}price{q},\n"
         f"    COUNT(*) AS {q}n{q}\n"
         f"FROM {q}m{q}\n"
         "GROUP BY\n"
         f"    {q}price{q}"
     )
-    assert zero == f"SELECT\n    -0.0 AS {q}z{q}\nFROM {q}m{q}"
+    assert zero == f"{select}\n    -0.0 AS {q}z{q}\nFROM {q}m{q}"
 
 
 _DIALECTS = (
@@ -712,7 +716,7 @@ def test_mysql_reads_a_computed_group_key_inside_an_expression_by_min(
         "    select bucket, twice = bucket * 2, more = count() + bucket, top = max(bucket)\n"
         "    having twice > 0 and top != 7\n    order by twice desc, bucket\n",
     ) == (
-        "SELECT `amount` - 2 AS `bucket`, MIN(`amount` - 2) * 2 AS `twice`, "
+        "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ `amount` - 2 AS `bucket`, MIN(`amount` - 2) * 2 AS `twice`, "
         "COUNT(*) + MIN(`amount` - 2) AS `more`, MAX((`amount` - 2)) AS `top` "
         "FROM `orders` GROUP BY `amount` - 2 "
         "HAVING ((MIN(`amount` - 2) * 2) > 0) AND (MAX((`amount` - 2)) <> 7) "
@@ -732,7 +736,7 @@ ANY_KEY = (
         pytest.param(
             "    let k = lower(region)\n    group by k\n"
             '    select region = concat(k, "!"), n = count()\n    order by region\n',
-            "SELECT CONCAT(MIN(ANY_VALUE(LOWER(`region`))), '!') AS `region`, COUNT(*) AS `n` "
+            "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ CONCAT(MIN(ANY_VALUE(LOWER(`region`))), '!') AS `region`, COUNT(*) AS `n` "
             "FROM `orders` GROUP BY LOWER(`region`) "
             "ORDER BY CONCAT(MIN(ANY_VALUE(LOWER(`orders`.`region`))), '!') ASC",
             id="a Text key, in an output with the name of its field",
@@ -740,7 +744,7 @@ ANY_KEY = (
         pytest.param(
             "    let k = amount > 2\n    group by k\n"
             "    select yes = coalesce(k, False), n = count()\n    having yes == True\n",
-            "SELECT COALESCE(MIN(`amount` > 2), FALSE) AS `yes`, COUNT(*) AS `n` "
+            "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ COALESCE(MIN(`amount` > 2), FALSE) AS `yes`, COUNT(*) AS `n` "
             "FROM `orders` GROUP BY `amount` > 2 "
             "HAVING COALESCE(MIN(`amount` > 2), FALSE) = TRUE",
             id="a Bool key",
@@ -748,28 +752,28 @@ ANY_KEY = (
         pytest.param(
             "    let low = amount - 2\n    let k = low * tax\n    group by low, k\n"
             "    select both = k + low, n = count()\n",
-            "SELECT MIN((`amount` - 2) * `tax`) + MIN(`amount` - 2) AS `both`, COUNT(*) AS `n` "
+            "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ MIN((`amount` - 2) * `tax`) + MIN(`amount` - 2) AS `both`, COUNT(*) AS `n` "
             "FROM `orders` GROUP BY `amount` - 2, (`amount` - 2) * `tax`",
             id="a key inside a key",
         ),
         pytest.param(
             "    let k = any(o.id == orders.amount for o in orders)\n    group by k\n"
             "    select k, n = count()\n    order by k\n",
-            f"SELECT MIN({ANY_KEY}) AS `k`, COUNT(*) AS `n` FROM `orders` AS `orders` "
+            f"SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ MIN({ANY_KEY}) AS `k`, COUNT(*) AS `n` FROM `orders` AS `orders` "
             f"GROUP BY {ANY_KEY} ORDER BY MIN({ANY_KEY}) ASC",
             id="an any(...) key, unknown to MySQL as a whole item too",
         ),
         pytest.param(
             "    let k = None + amount\n    group by k\n"
             "    select half = k * 0.5, n = count()\n",
-            "SELECT CAST(MIN(CAST(NULL AS SIGNED) + `amount`) AS DOUBLE) * 0.5 AS `half`, "
+            "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ CAST(MIN(CAST(NULL AS SIGNED) + `amount`) AS DOUBLE) * 0.5 AS `half`, "
             "COUNT(*) AS `n` FROM `orders` GROUP BY CAST(NULL AS SIGNED) + `amount`",
             id="a key that is always None, with its number type",
         ),
         pytest.param(
             "    let k = amount - 2\n    let one = 1\n    group by k, amount, one\n"
             "    select twice = k * 2, next = one + 1, n = count()\n    having twice > 0\n",
-            "SELECT (`amount` - 2) * 2 AS `twice`, 1 + 1 AS `next`, COUNT(*) AS `n` "
+            "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ (`amount` - 2) * 2 AS `twice`, 1 + 1 AS `next`, COUNT(*) AS `n` "
             "FROM `orders` GROUP BY `amount` - 2, `amount`, COALESCE(1, 1) "
             "HAVING ((`amount` - 2) * 2) > 0",
             id="a key over another key and a constant, known to MySQL",
@@ -777,7 +781,7 @@ ANY_KEY = (
         pytest.param(
             "    let k = amount - 2\n    group by k\n    select twice = k * 2, n = count()\n"
             "    qualify rank() window(order by n) < 3 and twice > 0\n",
-            "SELECT `twice`, `n` FROM ( SELECT MIN(`amount` - 2) * 2 AS `twice`, "
+            "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ `twice`, `n` FROM ( SELECT MIN(`amount` - 2) * 2 AS `twice`, "
             "COUNT(*) AS `n`, CAST(RANK() OVER (ORDER BY COUNT(*) ASC) AS SIGNED) AS "
             "`__pietto_qualify_0` FROM `orders` GROUP BY `amount` - 2 ) AS `__pietto_qualify` "
             "WHERE (`__pietto_qualify_0` < 3) AND (`twice` > 0)",

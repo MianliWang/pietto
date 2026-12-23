@@ -110,7 +110,7 @@ POSTGRES_FRAMES_SQL = '''SELECT
     FIRST_VALUE("value") OVER (ORDER BY "id" ASC RANGE CURRENT ROW EXCLUDE GROUP) AS "range_value"
 FROM "rows"'''
 
-MYSQL_NATIVE_SQL = """SELECT
+MYSQL_NATIVE_SQL = """SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */
     NTH_VALUE(`value`, 2) FROM FIRST RESPECT NULLS OVER (`child` ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS `result`
 FROM `rows`
 WINDOW

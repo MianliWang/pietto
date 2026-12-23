@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use pietto_ir::ir::model::{CallIR, ExpressionIR, FieldRefIR, LiteralIR, ScriptIR, StaticValue};
 use pietto_sql::sql::model::SqlResult;
+use pietto_sql::sql::mysql_render::MYSQL_HINT;
 
 use super::{
     callable, compile_at, mysql, names, rel, relation_named, s, source_named, src, swapped, text,
@@ -56,7 +57,8 @@ fn test_reserved_alias_is_backtick_quoted() {
     });
     let result = mysql(&swapped(&script_ir, &[(rel(&relation), rel(&bad))]));
     assert!(
-        (result.artifacts[0].sql).starts_with("SELECT\n    `email` AS `order`\n"),
+        (result.artifacts[0].sql)
+            .starts_with(&format!("SELECT {MYSQL_HINT}\n    `email` AS `order`\n")),
         "{}",
         result.artifacts[0].sql
     );

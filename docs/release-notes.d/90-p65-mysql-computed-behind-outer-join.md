@@ -26,16 +26,12 @@ second of an `intersect`, `except`, a relation whose SQL holds a parameter or
 one that picks among tied rows, is refused (PIE-B1003
 `relation_read_limit_exceeded`, PIE-B1000 in single files). A LATERAL let
 with that LIMIT is computed again for each outer row. `mysql_rows` refuses
-`MEMORY` temporary tables, `derived_merge=off` and computed source view
-columns. The two settings count under `max_bytes` with the rest of the
-session's context: about 600 bytes more than in `0.2.3` at each read of it,
-which an attempt of one batch makes about ten times.
+`MEMORY` temporary tables and computed source view columns.
 
 A value longer than the whole `max_bytes` now fails the attempt with
 PIE-R3004 like any read past the limit, with a PIE-R5001 cleanup failure where
-the cleanup's own read is then refused. Such values include MySQL's default
-`optimizer_switch` of 579 bytes, a long text in a `NOT NULL` column on
-`mysql_rows`, a catalog value on `postgres_rows`, a key-scan value, which is
+the cleanup's own read is then refused. Such values include a long text
+in a `NOT NULL` column on `mysql_rows`, a catalog value on `postgres_rows`, a key-scan value, which is
 new with `verify_keys`, and a guard statement's argument, such as a long text
 parameter. `0.2.3` gave the unclassified PIE-R3999 for a catalog value, for a
 guard statement's argument, for a session-context value on `mysql_rows`
@@ -47,5 +43,7 @@ and without COMMIT. The same read before the ROLLBACK of an early `close()`
 raises nothing, sends no ROLLBACK, and is `outcome.primary` PIE-R3004
 (`0.2.3`: PIE-R3006 for both).
 
-Other targets, and MySQL statements without such a value behind an outer JOIN
-or a second read of such a relation, keep their SQL.
+Other targets keep their SQL. MySQL statements without such a value behind an
+outer JOIN or a second read of such a relation keep theirs apart from the
+[optimizer hint](../language.md#mysqls-optimizer-switches) that every MySQL
+query now has.

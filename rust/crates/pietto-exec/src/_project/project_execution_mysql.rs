@@ -568,7 +568,7 @@ impl MySQLExecution {
         for row in rows {
             for v in row {
                 // No per-value ceiling: a value longer than the whole budget, such as a long
-                // `@@optimizer_switch`, is this budget's `EXECUTION_RESOURCE_LIMIT` (PIE-R3004)
+                // view definition, is this budget's `EXECUTION_RESOURCE_LIMIT` (PIE-R3004)
                 // below, not R2's `REFINEMENT_RESOURCE_LIMIT`.
                 charge += value_size(&result_value(v.clone()), i64::MAX)? + 8;
             }

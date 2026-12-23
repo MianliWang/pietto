@@ -1,5 +1,5 @@
 -- decimal_order_stats
-SELECT
+SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */
     SUM(`amount`) AS `total_amount`,
     SUM(`orders`.`amount`) AS `total_amount_qualified`,
     AVG(`amount`) AS `average_amount`,

@@ -3,6 +3,7 @@
 //! `tests/fixtures/compile.vectors` (or `PIETTO_COMPILE_VECTORS`); the inputs are read from the
 //! exec baseline (`tests/fixtures/projects`). A compiled query is also exported, and its bundle
 //! loaded under its own records, a wrong pin, a wrong compatibility and less its last byte.
+//! The fixtures' MySQL facts hold the statement's optimizer hint, added by hand.
 
 #[path = "common/projects.rs"]
 mod projects;

@@ -148,7 +148,14 @@ fn distinct_keeps_text_and_nullable_keys_on_each_matching_connector() {
         };
         assert!(result.diagnostics.is_empty(), "{family}: {result:?}");
         let sql = &result.artifacts[0].sql;
-        assert!(sql.starts_with("SELECT DISTINCT\n"), "{sql}");
+        let select = match family {
+            "mysql" => format!(
+                "SELECT {} DISTINCT\n",
+                pietto_sql::sql::mysql_render::MYSQL_HINT
+            ),
+            _ => "SELECT DISTINCT\n".into(),
+        };
+        assert!(sql.starts_with(&select), "{sql}");
         assert!(
             sql.contains("WHERE ") && sql.contains("ORDER BY\n"),
             "{sql}"

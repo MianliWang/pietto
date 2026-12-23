@@ -105,6 +105,7 @@ pub(super) fn verify(
         extended: HashSet::new(),
         named: HashSet::new(),
         copied: HashSet::new(),
+        unhinted: false,
     };
     let (last, ctes) = units.split_last().ok_or("IndexError")?;
     r.names = (ctes.iter().enumerate())
@@ -149,6 +150,7 @@ pub(super) fn verify(
         return Err("AttributeError: scan");
     }
     r.body = ctes.len();
+    r.unhinted = family == "mysql";
     r.unit_select(last)?;
     let stored = |i: usize| stored_rows(&ctes[i], r.stored.contains(&ctes[i]));
     if family == "mysql" {
@@ -170,7 +172,7 @@ pub(super) fn verify(
             return Ok(false);
         }
     }
-    Ok(r.t.finished() && r.t.ranges_match(rendered))
+    Ok(!r.unhinted && r.t.finished() && r.t.ranges_match(rendered))
 }
 
 struct RowBytes<'a> {
@@ -197,11 +199,17 @@ struct RowBytes<'a> {
     extended: HashSet<Unit>,
     named: HashSet<usize>,
     copied: HashSet<usize>,
+    /// Whether the next SELECT is a MySQL statement's own, which pins its switches.
+    unhinted: bool,
 }
 
 impl RowBytes<'_> {
     fn syn(&mut self, role: &str, subject: &RenderSubject, text: &str) -> Check<()> {
         self.t.take("syntax", role, subject, Some(text), false)?;
+        if self.unhinted && text == "SELECT " {
+            self.unhinted = false;
+            self.t.statement_hint(subject)?;
+        }
         Ok(())
     }
 

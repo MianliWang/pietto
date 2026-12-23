@@ -7,7 +7,7 @@ import json
 import re
 from typing import Any, cast
 
-from _pietto_sql_emission import _need
+from _pietto_sql_emission import _need, encoded
 
 
 def _keys(value, keys):
@@ -503,19 +503,66 @@ def _without_value_spaces(document):
     if not spaces:
         return document
 
+    return _cut(document, spaces)
+
+
+# The text that every MySQL statement holds once: two optimizer switches that Pietto
+# needs on for its rows to be correct, whatever the session set.
+MYSQL_HINT = "/*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */"
+
+
+def _without_hint(document):
+    """The document without the hint of its statement's own `SELECT`.
+
+    MySQL reads the switches of a statement only from the hint after that `SELECT`,
+    not from one in a CTE's body.
+    """
+    sql = document["sql"].encode()
+    tokens = [
+        item
+        for item in _records(document["ranges"])
+        if item["kind"] != "expression_range"
+    ]
+    words = [sql[item["start"] : item["end"]].decode() for item in tokens]
+    start = 0
+    for at, item in enumerate(tokens):
+        if item["role"] == "with_body":
+            start = at
+    _need("SELECT " in words[start:], "a MySQL statement without a SELECT")
+    at = words.index("SELECT ", start) + 1
+    hints = [i for i, item in enumerate(tokens) if item["role"] == "statement_hint"]
+    _need(hints == [at] and words[at] == MYSQL_HINT + " ", "wrong MySQL statement hint")
+    before, hint = tokens[at - 1 : at + 1]
+    place = {"role": "select", "start": 0, "end": 0}
+    _need(
+        encoded({**hint, **place}) == encoded({**before, **place}),
+        "wrong MySQL statement hint",
+    )
+    return _cut(document, [(hint["start"], hint["end"] - hint["start"])])
+
+
+def _cut(document, spans):
+    """The document without the syntax tokens at `spans`, in order of their place."""
+    starts = {at for at, _ in spans}
+
     def moved(item):
         start, end = (
-            item[key] - sum(width for at, width in spaces if at < item[key])
+            item[key] - sum(width for at, width in spans if at < item[key])
             for key in ("start", "end")
         )
         return {**item, "start": start, "end": end}
 
-    for at, width in reversed(spaces):
+    sql = document["sql"].encode()
+    for at, width in reversed(spans):
         sql = sql[:at] + sql[at + width :]
     return {
         **document,
         "sql": sql.decode(),
-        "ranges": [moved(item) for item in ranges if item["role"] != "value_space"],
+        "ranges": [
+            moved(item)
+            for item in _records(document["ranges"])
+            if item["kind"] != "syntax" or item["start"] not in starts
+        ],
         "parameter_uses": [
             {**use, "range": moved(use["range"])}
             for use in _records(document["parameter_uses"])

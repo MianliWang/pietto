@@ -86,7 +86,7 @@ def test_direct_renderers_render_count_expression_arguments(
         f'SELECT\n    {expected_postgres} AS "{alias}"\nFROM "orders"'
     ]
     assert _emit(tmp_path, _source("mysql.table", projection), "mysql") == [
-        f"SELECT\n    {expected_mysql} AS `{alias}`\nFROM `orders`"
+        f"SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    {expected_mysql} AS `{alias}`\nFROM `orders`"
     ]
 
 
@@ -108,7 +108,7 @@ def test_direct_renderers_render_count_expression_arguments(
         (
             "mysql.table",
             "mysql",
-            "SELECT\n"
+            "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
             "    `region` AS `region`,\n"
             "    COUNT((`amount` + `tax`)) AS `amount_tax`,\n"
             "    COUNT(LOWER(`status`)) AS `lowered`,\n"

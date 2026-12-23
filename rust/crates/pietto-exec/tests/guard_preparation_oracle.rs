@@ -9,6 +9,8 @@
 //! `verify_statement` of each kind and the refusals of program and statement mutants
 //! (`project_guard_verification.verify_program`, `verify_statement`); then the same over programs
 //! that carry a refinement of their preparation (`refined`: `refined_guard_syntax`, `_Read.refined`).
+//! The fixtures' MySQL texts carry the statement's optimizer hint, added by hand; a statement
+//! without it, or with another, is refused beside those facts.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -987,6 +989,23 @@ fn repr(value: &PyValue) -> String {
     }
 }
 
+/// The statement without its hint, and with it changed or written twice.
+fn unpinned(sql: &[u8]) -> Vec<Vec<u8>> {
+    let sql = std::str::from_utf8(sql).expect("UTF-8");
+    let hint = "/*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ ";
+    assert_eq!(sql.matches(hint).count(), 1, "{sql}");
+    [
+        "",
+        "/* a comment */ ",
+        &hint.replace("firstmatch=on", "firstmatch=off"),
+        &hint.replace("derived_merge=on,", ""),
+        &hint.repeat(2),
+    ]
+    .iter()
+    .map(|other| sql.replace(hint, other).into_bytes())
+    .collect()
+}
+
 /// `native_facts` of `dump_guard_preparation.py`: `render_guard` of each statement kind and
 /// `verify_native_guard`'s verdicts on it and seven mutants.
 fn native_facts(prepared: &Arc<GuardedPreparation>, program: &Arc<GuardProgram>) -> Value {
@@ -1120,6 +1139,29 @@ fn native_facts(prepared: &Arc<GuardedPreparation>, program: &Arc<GuardProgram>)
                 with(&restated, sql.clone(), uses.clone(), args.clone()),
             ),
         ];
+        if fields.family() == "mysql" {
+            // A data statement without a guard is the original's own bytes.
+            let code = match kind == "data" && st.subjects.is_empty() {
+                true => "GUARD_ORIGINAL_DATA_CORRESPONDENCE",
+                // `_SQL`, or `_IDENTIFIER` where a second hint stands in a name's place.
+                false => "REFINEMENT_NATIVE_",
+            };
+            for sql in unpinned(sql) {
+                let shown = String::from_utf8_lossy(&sql).into_owned();
+                let mutant = NativeGuardStatement {
+                    statement: st.clone(),
+                    sql,
+                    uses: uses.clone(),
+                    arguments: args.clone(),
+                };
+                let refusal = verify_native_guard(&mutant).expect_err("another hint");
+                assert!(
+                    refusal.message.starts_with(code),
+                    "{}: {shown}",
+                    refusal.message
+                );
+            }
+        }
         Ok(sorted(vec![
             ("sql", text(std::str::from_utf8(sql).expect("UTF-8"))),
             (

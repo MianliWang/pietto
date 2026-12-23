@@ -1,5 +1,5 @@
 -- LiteralCompatibility
-SELECT
+SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */
     'O''Reilly' AS `QuotedText`,
     _utf8mb4 X'5c273b202d2d' AS `EscapedText`,
     _utf8mb4 X'080a0d09' AS `ControlText`,

@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from _pietto_sql_emission_document import MYSQL_HINT
 from pietto import cli
 
 SOURCE = """shape Order:
@@ -83,12 +84,13 @@ def test_mysql_emits_each_relation_that_reads_a_constant(
         "SELECT\n    `id` AS `id`\nFROM `orders`\n"
         "WHERE (`created` >= DATE '2024-01-31') AND (`amount` > {lo})"
     )
+    # Only the statement's own SELECT has the hint, not the CTE's.
     expected = {
-        "recent": recent,
+        "recent": recent.replace("SELECT", f"SELECT {MYSQL_HINT}", 1),
         "later": f"WITH `recent` AS (\n{recent}\n)\n"
-        "SELECT\n    `id` AS `id`\nFROM `recent`",
-        "by_def": "SELECT\n    `id` AS `id`\nFROM `orders`\nWHERE `amount` > {lo}",
-        "by_relationship": "SELECT\n    `orders`.`id` AS `oid`\n"
+        f"SELECT {MYSQL_HINT}\n    `id` AS `id`\nFROM `recent`",
+        "by_def": "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    `id` AS `id`\nFROM `orders`\nWHERE `amount` > {lo}",
+        "by_relationship": "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    `orders`.`id` AS `oid`\n"
         "FROM `orders` AS `orders`\nINNER JOIN `tags` AS `tags` ON "
         "(`orders`.`id` = `tags`.`id`) AND (`tags`.`weight` > {lo})",
     }

@@ -7,7 +7,7 @@ use pietto_ast::ast_nodes::Ast;
 use pietto_emit::_project::project_sql_emission_ast::Producer;
 use pietto_emit::_project::project_sql_emission_joins::{JoinBody, JoinInput};
 use pietto_emit::_project::project_sql_emission_rendering::{
-    _Writer, _join_condition, RenderingEvent, Subject, spaced,
+    _Writer, _join_condition, MYSQL_HINT, RenderingEvent, Subject, spaced,
 };
 use pietto_plan::_project::project_sql_emission_parameters::{NativeUse, PyValue};
 use pietto_plan::_project::project_sql_plan::Raised;
@@ -460,8 +460,15 @@ pub fn render_guard(statement: &Arc<GuardStatement>) -> Result<NativeGuardStatem
             }
             out.text(")")?;
         }
+        // The statement's own SELECT.
+        let select = if postgres {
+            "SELECT "
+        } else {
+            &format!("SELECT {MYSQL_HINT} ")
+        };
         if statement.kind == "guard" {
-            out.text(" SELECT ")?;
+            out.text(" ")?;
+            out.text(select)?;
             out.names(&guards)?;
             out.text(" FROM ")?;
             out.identifier(&guard_name)?;
@@ -510,7 +517,8 @@ pub fn render_guard(statement: &Arc<GuardStatement>) -> Result<NativeGuardStatem
                 out.column("g", name)?;
                 out.text(" = 0")?;
             }
-            out.text(") SELECT ")?;
+            out.text(") ")?;
+            out.text(select)?;
             out.identifier(&channel)?;
             for name in &guards {
                 out.text(", ")?;
@@ -537,7 +545,8 @@ pub fn render_guard(statement: &Arc<GuardStatement>) -> Result<NativeGuardStatem
                 out.text(&format!(" {}", direction.to_uppercase()))?;
             }
         } else {
-            out.text(" SELECT ")?;
+            out.text(" ")?;
+            out.text(select)?;
             for (i, (name, original)) in public.iter().zip(&p.output.columns).enumerate() {
                 if i > 0 {
                     out.text(", ")?;

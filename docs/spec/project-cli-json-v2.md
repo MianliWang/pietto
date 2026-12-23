@@ -883,6 +883,12 @@ row passes ([why](../language.md#relation-blocks-in-projects)). Its additive
 field and another relation ends in the `syntax` role `every_row`
 (` LIMIT 18446744073709551615`), and its JOIN in the same test.
 
+Every MySQL statement sets two optimizer switches right after its own `SELECT`
+([why](../language.md#mysqls-optimizer-switches)): the additive `syntax` role
+`statement_hint` (`/*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */`
+and a space), once per statement, with the subject and the origins of the
+`SELECT` token right before it.
+
 On MySQL a `?` in the body of a CTE that the statement reads more than once,
 also through a CTE that reads it, can follow extra spaces, as in
 `CAST(  ? AS SIGNED)`. MySQL 8.4 parses such a body again for each read but

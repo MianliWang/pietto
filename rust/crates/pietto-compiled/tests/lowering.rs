@@ -5,6 +5,7 @@
 //! runs a fuller dump. A cell that reaches a named `todo!()` (a path or upstream function not
 //! ported yet) is counted as pending under its message. A line with `inspection` also compares
 //! the compiled branch of `inspect_project_sql_emission` (exec's template preparation runs it).
+//! The fixtures' MySQL texts carry the statement's optimizer hint, added by hand.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

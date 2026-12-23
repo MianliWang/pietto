@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 import _pietto_cli_public as cli_public
+from _pietto_sql_emission_document import MYSQL_HINT
 
 _PREFIX = """shape Row:
     id: Int
@@ -808,17 +809,18 @@ def test_relation_any_sql_is_unchanged_beside_generator_calls(
     ).json
 
     q = quote
+    select = f"SELECT {MYSQL_HINT}" if target == "mysql" else "SELECT"
     assert (result["ok"], result["diagnostics"]) == (True, [])
     assert [artifact["sql"] for artifact in result["artifacts"]] == [
-        f"SELECT\n    {q}id{q} AS {q}id{q}\nFROM {q}shop{q}.{q}customers{q} AS "
+        f"{select}\n    {q}id{q} AS {q}id{q}\nFROM {q}shop{q}.{q}customers{q} AS "
         f"{q}customers{q}\nWHERE EXISTS (SELECT 1 FROM {q}shop{q}.{q}orders{q} AS "
         f"{q}_pietto_value_1{q} WHERE {q}_pietto_value_1{q}.{q}customer_id{q} = "
         f"{q}customers{q}.{q}id{q})",
-        f"SELECT\n    {q}id{q} AS {q}id{q}\nFROM {q}shop{q}.{q}customers{q} AS "
+        f"{select}\n    {q}id{q} AS {q}id{q}\nFROM {q}shop{q}.{q}customers{q} AS "
         f"{q}customers{q}\nWHERE NOT EXISTS (SELECT 1 FROM {q}shop{q}.{q}orders{q} "
         f"AS {q}_pietto_value_2{q} WHERE ({q}_pietto_value_2{q}.{q}customer_id{q} = "
         f"{q}customers{q}.{q}id{q}) AND {q}_pietto_value_2{q}.{q}paid{q})",
-        f"SELECT\n    {q}id{q} AS {q}id{q}\nFROM {q}shop{q}.{q}orders{q} AS "
+        f"{select}\n    {q}id{q} AS {q}id{q}\nFROM {q}shop{q}.{q}orders{q} AS "
         f"{q}orders{q}\nWHERE EXISTS (SELECT 1 FROM {q}shop{q}.{q}orders{q} AS "
         f"{q}_pietto_value_3{q} WHERE ({q}_pietto_value_3{q}.{q}customer_id{q} = "
         f"{q}orders{q}.{q}customer_id{q}) AND ({q}_pietto_value_3{q}.{q}id{q} <> "

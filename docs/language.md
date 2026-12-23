@@ -2715,17 +2715,56 @@ other than a column of what the view reads, a bare literal or an operation
 that is NULL when such a column is NULL (PIE-R2007
 `MYSQL_VIEW_COMPUTED_COLUMN`); SQL that you run yourself has no such check.
 
+### MySQL's optimizer switches
+
+Every MySQL query that Pietto writes, in a project or a single file, and each
+key or guard check, sets two optimizer switches for itself, right after its own
+`SELECT`:
+
+```sql
+SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ ...
+```
+
+Both are MySQL 8.4's defaults, so at a default session the statement keeps its
+plan. They matter only where a session or the server turns one off, as MySQL
+8.4.12 then gives wrong rows without an error:
+
+- With `derived_merge=off` MySQL stores every relation, and a statement that
+  reads one twice loses rows: 56,431 rows instead of 76,286 on one large set.
+- With `firstmatch=off` it gives wrong rows for a `NOT EXISTS` condition that it
+  plans as a semijoin.
+
+The hint holds for that statement alone, needs no privilege and changes no
+session. In a measurement at a default session, 684 of 684 statements kept
+their plan, and 1,063 statements took 1.00 to 1.03 times as long with the hint
+in the median, 1.07 to 1.16 times at the 90th percentile and 1.84 times at
+most. Keep the hint when you run the SQL yourself.
+
+MySQL discards the hint, without a warning, from the body of a view that it
+stores. A statement that reads a view made from Pietto's SQL runs under its
+session's switches, and with one of the two off it can give the wrong rows
+above. Put the same hint right after the `SELECT` of the statement that reads
+the view; it holds for the view's body too.
+
+The hint does not cover internal temporary tables in `MEMORY`: a session that
+sets `internal_tmp_mem_storage_engine` to it can lose rows of a FULL JOIN over a
+relation that MySQL stores. Only an account with `SESSION_VARIABLES_ADMIN` or
+`SYSTEM_VARIABLES_ADMIN` can set that variable, also through a hint. The
+`mysql_rows` route refuses such a session
+([MySQL rows](execution.md#mysql-rows)); SQL that you run yourself has no such
+check.
+
 ### MySQL relations that a statement reads twice
 
-MySQL 8.4 at its default `derived_merge=on` merges a relation into each of its
-readers, but it stores a relation with grouping, DISTINCT, a limit or windows,
-a set operation, `values` or an output with an `any` that reads, or stands
-beside, a column of its row that is not a constant in one temporary table for
-the whole statement. Once that table leaves memory, as it does when it outgrows
-`tmp_table_size` or with `big_tables` on, MySQL 8.4.12 loses rows of a second
-read of it, fails with error 1146 or stops the server; `intersect` and `except`
-lost rows or failed with error 1030 even in memory. A project writes a FULL
-JOIN as a set operation of its own
+With the [switches](#mysqls-optimizer-switches) that a statement pins, MySQL 8.4
+merges a relation into each of its readers, but it stores a relation with
+grouping, DISTINCT, a limit or windows, a set operation, `values` or an output
+with an `any` that reads, or stands beside, a column of its row that is not a
+constant in one temporary table for the whole statement. Once that table leaves
+memory, as it does when it outgrows `tmp_table_size` or with `big_tables` on,
+MySQL 8.4.12 loses rows of a second read of it, fails with error 1146 or stops
+the server; `intersect` and `except` lost rows or failed with error 1030 even in
+memory. A project writes a FULL JOIN as a set operation of its own
 ([MySQL project FULL JOIN](#mysql-project-full-join)) and the windows of a
 relation with a `sum` window in a derived table that MySQL computes for each
 read, and counts as stored every relation with an `any(...)` or another
@@ -2760,9 +2799,7 @@ at most one row, an aggregate without `group by` or an empty `values`, is read
 by name. Read the relation at most twice, or emit the statement for
 PostgreSQL. A relation that has only Pietto's own LIMIT (above) reports
 `outer_relation_read_limit_exceeded`: select its key as well, so that the
-JOIN tests that column instead. The `mysql_rows` route refuses a session with
-`derived_merge=off` ([MySQL rows](execution.md#mysql-rows));
-SQL that you run yourself has no such check.
+JOIN tests that column instead.
 
 ### Backward asof JOIN
 

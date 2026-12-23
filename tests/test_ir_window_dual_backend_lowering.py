@@ -7,6 +7,7 @@ import pytest
 import _pietto_cli_public as cli_public
 import pietto
 import pietto.sql as public_sql
+from _pietto_sql_emission_document import MYSQL_HINT
 
 
 IDENTITIES = (
@@ -90,7 +91,10 @@ def _expected_single_window_sql(identity: str, *, dialect: str) -> str:
     }:
         # MySQL returns a rank or bucket as BIGINT UNSIGNED; it is cast to SIGNED.
         expression = f"CAST({expression} AS SIGNED)"
-    return f"SELECT\n    {expression} AS {quote}result{quote}\nFROM {quote}rows{quote}"
+    select = f"SELECT {MYSQL_HINT}" if dialect == "mysql" else "SELECT"
+    return (
+        f"{select}\n    {expression} AS {quote}result{quote}\nFROM {quote}rows{quote}"
+    )
 
 
 @pytest.mark.parametrize("_case", range(8))

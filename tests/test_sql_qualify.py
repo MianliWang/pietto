@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from _pietto_sql_emission_document import MYSQL_HINT
 from pietto import cli
 
 
@@ -62,7 +63,8 @@ def _quoted(sql: str, dialect: str) -> str:
     if dialect == "postgres":
         return sql
     # MySQL returns a rank or bucket as BIGINT UNSIGNED; it is cast to SIGNED.
-    return _RANK_CALL.sub(r"CAST(\g<0> AS SIGNED)", sql).replace('"', "`")
+    sql = _RANK_CALL.sub(r"CAST(\g<0> AS SIGNED)", sql).replace('"', "`")
+    return sql.replace("SELECT", f"SELECT {MYSQL_HINT}", 1)
 
 
 # Over a source without a shape a QUALIFY or ORDER BY name that is no selected

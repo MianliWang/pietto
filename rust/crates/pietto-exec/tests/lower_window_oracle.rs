@@ -2,6 +2,7 @@
 //! emissions of the corpus projects that use a window (copied in-crate from
 //! `baseline/corpus/inputs/project`), lowered with three key sets and rendered; the oracle facts
 //! are `tools/exec2/dump_lower_window.py` (191f0eed).
+//! The fixtures' MySQL facts hold the statement's optimizer hint, added by hand.
 #![allow(clippy::arc_with_non_send_sync)] // syntax holds non-Sync plan values; the test is single-threaded
 
 use std::path::PathBuf;

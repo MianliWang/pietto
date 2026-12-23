@@ -14,6 +14,7 @@ from _pietto_semantic_expressions import (
     diagnostics,
     emitted_sql,
 )
+from _pietto_sql_emission_document import MYSQL_HINT
 
 SOURCE_PREFIX = (
     "shape Order:\n"
@@ -644,8 +645,9 @@ def test_a_single_file_selects_a_let_that_renames_a_key_field(
     # Each read keeps its own spelling, as reads of the field itself do.
     selected = qualified if "." in value else bare
     grouped = qualified if "." in value + key else bare
+    select = f"SELECT {MYSQL_HINT}" if dialect == "mysql" else "SELECT"
     expected = (
-        f"SELECT\n    {selected} AS {q}{output}{q},\n    COUNT(*) AS {q}n{q}\n"
+        f"{select}\n    {selected} AS {q}{output}{q},\n    COUNT(*) AS {q}n{q}\n"
         f"FROM {q}orders{q}"
         + (f" AS {q}orders{q}" if "." in value + key else "")
         + f"\nGROUP BY\n    {grouped}"

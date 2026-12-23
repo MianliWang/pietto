@@ -184,7 +184,7 @@ def test_representative_postgres_and_mysql_sql_bytes_remain_exact() -> None:
         'WHERE "rows"."active" = TRUE'
     )
     assert mysql["selected"] == (
-        "SELECT\n"
+        "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
         "    `mysql_rows`.`text` AS `text`,\n"
         "    `count` + 1 AS `value`\n"
         "FROM `rows` AS `mysql_rows`\n"

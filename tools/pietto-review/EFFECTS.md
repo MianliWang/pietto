@@ -82,7 +82,10 @@ a recognized `COPY FROM STDIN` payload or a parser limit produces
 ordinal and starting position when known. A boundary error also points to
 the unexpected token. File-wide checks can fail before any statement is
 parsed. They exclude NULs, template opening markers, conditional comments and
-optimizer hint markers even inside strings. The shared parser limits the
+optimizer hint markers even inside strings. The one exception is the
+[hint](../../docs/language.md#mysqls-optimizer-switches) that Pietto writes into
+each MySQL query, byte for byte: it restates two of the server's defaults, and
+every command reads the query as if it were absent. The shared parser limits the
 whole file to 256 non-whitespace tokens, eight JOIN keywords and nesting and
 parser recursion limits of 16. Review unsupported scripts in their original
 toolchain, keeping delimiters, transaction boundaries and raw bytes intact.

@@ -345,7 +345,7 @@ pub(crate) fn translate(
     }
     if sources.iter().any(|s| s.namespace != database)
         || sql.contains("--") && (dialect != "duckdb" || !trailing_comment(sql))
-        || sql.contains("/*")
+        || sql.matches("/*").count() > super::pinned(sql, dialect)
         || sql.contains('#')
     {
         return Err("sql_source");

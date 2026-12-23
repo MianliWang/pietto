@@ -1574,7 +1574,9 @@ against the data each time the following condition holds.
   "schema"."relation" WHERE ("k1" IS NOT NULL) AND ("k2" IS NOT NULL) GROUP
   BY "k1" COLLATE "C", "k2" HAVING (count(*) > 1) LIMIT 1`, with `COLLATE
   "C"` on `Text` fields only. On `mysql_rows` it is ``SELECT /*+
-  MAX_EXECUTION_TIME(n) */ SQL_BIG_RESULT 1 FROM `schema`.`relation` WHERE
+  MAX_EXECUTION_TIME(n)
+  SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */
+  SQL_BIG_RESULT 1 FROM `schema`.`relation` WHERE
   (`k1` IS NOT NULL) AND (`k2` IS NOT NULL) GROUP BY `k1` COLLATE
   utf8mb4_0900_bin, CASE WHEN `k2` = 0 THEN 0e0 ELSE `k2` END HAVING
   (count(*) > 1) LIMIT 1``, with `COLLATE utf8mb4_0900_bin` on `Text` fields
@@ -2003,17 +2005,23 @@ route, cursor API or whole-result materializer.
   `user`. Each attempt observes its own data and control sessions, requalifies
   its compiled sources, and treats the schemas declaration as an explicit managed
   deployment premise, not a grant or proof of compliance.
+- **Optimizer switches.** The route admits a session with any
+  `optimizer_switch`. Each statement that reads your rows, a guard or key check
+  too, pins the two switches that a right answer depends on, and so does the SQL
+  that `emit-sql` writes for you to run elsewhere, except as the body of a view
+  ([MySQL's optimizer switches](language.md#mysqls-optimizer-switches)). With
+  `subquery_to_derived=on`, which is not MySQL's default, MySQL refuses some
+  statements with its error 3973, and the attempt fails with `PIE-R3003`.
 - **Internal temporary tables.** An attempt whose session has
-  `internal_tmp_mem_storage_engine` set to `MEMORY`, or whose `optimizer_switch`
-  has `derived_merge=off`, fails as it opens, before any source is read, with
-  `PIE-R3999` and the detail `MYSQL_NATIVE_CONTEXT`. Pietto's MySQL SQL takes
-  MySQL's defaults: with `MEMORY` tables MySQL 8.4.12 lost rows of a FULL JOIN
-  over a relation that it stores, and with `derived_merge=off` it stores every
-  relation, so that a statement that reads one twice lost rows once its table
-  left memory. Its default `TempTable` tables lose such rows too once a table
-  leaves memory, as it does when it outgrows `tmp_table_size` or with
-  `big_tables` on, so Pietto writes a copy of such a relation for each of two
-  reads, and refuses more reads, when it compiles the statement
+  `internal_tmp_mem_storage_engine` set to `MEMORY` fails as it opens, before
+  any source is read, with `PIE-R3999` and the detail `MYSQL_NATIVE_CONTEXT`:
+  with `MEMORY` tables MySQL 8.4.12 lost rows of a FULL JOIN over a relation
+  that it stores, and no hint sets this variable for an account without
+  `SESSION_VARIABLES_ADMIN` or `SYSTEM_VARIABLES_ADMIN`. The default `TempTable`
+  tables lose such rows too once a table leaves memory, as it does when it
+  outgrows `tmp_table_size` or with `big_tables` on, so Pietto writes a copy of
+  such a relation for each of two reads, and refuses more reads, when it
+  compiles the statement
   ([MySQL relations that a statement reads twice](language.md#mysql-relations-that-a-statement-reads-twice)).
 - **Views and tables as sources.** Each attempt reads `SHOW CREATE VIEW` for
   every source that is a view and every view that such a view reads, and

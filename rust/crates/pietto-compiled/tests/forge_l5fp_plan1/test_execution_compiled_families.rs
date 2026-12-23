@@ -14,6 +14,7 @@
 //! (`tests/fixtures/forge_l5fp_plan1/replay.json.gz`, `replay.rs`) and ends as the oracle's did.
 //! The rows that also call the public `load_bundle` live in pietto-execution's
 //! `tests/forge_l5fp_plan1.rs`.
+//! The fixtures' MySQL texts carry the statement's optimizer hint, added by hand.
 
 use crate::forge_l5fp_plan1::lane::compare;
 use crate::forge_l5fp_plan1::replay::replayed;

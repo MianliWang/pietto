@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 use pietto_emit::_project::project_sql_emission_ast::OrCompiled;
+use pietto_emit::_project::project_sql_emission_rendering::MYSQL_PINS;
 use pietto_emit::_project::project_sql_emission_windows::AGGREGATE;
 use pietto_plan::_project::project_sql_plan::Raised;
 use pietto_project_base::_project::project_compiled_schema::{Address, Record, SchemaError, Value};
@@ -191,7 +192,7 @@ pub fn postgres_key_scan(key: &RelationKey) -> Result<String, Raised> {
 /// As [`postgres_key_scan`]'s.
 pub fn mysql_key_scan(key: &RelationKey, remaining: f64) -> Result<String, Raised> {
     let ms = (remaining * 1000.0).ceil().clamp(1.0, 10_000.0) as u64;
-    let head = format!("SELECT /*+ MAX_EXECUTION_TIME({ms}) */ SQL_BIG_RESULT 1");
+    let head = format!("SELECT /*+ MAX_EXECUTION_TIME({ms}) {MYSQL_PINS} */ SQL_BIG_RESULT 1");
     key_scan(key, "mysql", &head, |field, column| {
         match field.type_name.as_str() {
             "Text" => format!("{column} COLLATE utf8mb4_0900_bin"),
