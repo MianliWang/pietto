@@ -25,6 +25,7 @@ use pietto_plan::_project::project_sql_plan::build_project_sql_plan;
 use pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralPolicy;
 use pietto_plan::_project::project_sql_plan_verification::verify_project_sql_plan;
 use pietto_project_base::_project::project_compiled_schema::{SchemaError, Value};
+use pietto_project_base::_project::recorded_payload::{decode, encode};
 use pietto_project_core::_project::project_completed_semantics::with_project_single_match_requests;
 use pietto_project_core::_project::project_single_match::{
     ProjectSingleMatchAssessment, ProjectSingleMatchRequest, ProjectSingleMatchScope,
@@ -80,7 +81,12 @@ fn compatibility(manifest: &Path) -> Vec<Value> {
 }
 
 /// The Rust payload of one case, or the failure as the oracle names it.
-fn payload(directory: &Path, dialect: &str, compatibility: Vec<Value>) -> Result<String, String> {
+fn payload(
+    directory: &Path,
+    dialect: &str,
+    compatibility: Vec<Value>,
+    producer: &str,
+) -> Result<String, String> {
     let policy = ProjectSQLLiteralPolicy::PreserveLiterals;
     let (outcome, ..) = emit_project_as_main(
         &pyvalue::os::fsdecode(directory.as_os_str()),
@@ -156,7 +162,8 @@ fn payload(directory: &Path, dialect: &str, compatibility: Vec<Value>) -> Result
         compatibility,
         Arc::new(DescriptionCheckImpl(common::Exec)),
     )
-    .map(|built| String::from_utf8(built.payload).expect("utf-8"))
+    .and_then(|built| Ok(encode(&built.description, producer)?))
+    .map(|raw| String::from_utf8(raw).expect("utf-8"))
     .map_err(|error| rendered(&error))
 }
 
@@ -179,7 +186,10 @@ fn retained_components_match_the_oracle() {
         let directory = manifest.join("tests/fixtures/retained").join(&id);
         let dialect = text(get(&line, "dialect").expect("dialect"));
         let compatibility = compatibility.clone();
-        match std::panic::catch_unwind(|| payload(&directory, &dialect, compatibility)) {
+        let producer = (expected.as_ref().ok()).map_or_else(String::new, |raw| {
+            decode(raw.as_bytes()).expect("the oracle's payload").1
+        });
+        match std::panic::catch_unwind(|| payload(&directory, &dialect, compatibility, &producer)) {
             Err(error) => {
                 let message = (error.downcast_ref::<String>().cloned())
                     .or_else(|| error.downcast_ref::<&str>().map(|s| (*s).to_owned()))

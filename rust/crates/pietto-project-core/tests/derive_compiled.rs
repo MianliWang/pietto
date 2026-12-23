@@ -19,8 +19,9 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use pietto_project_base::_project::project_compiled_schema::{
-    Address, Description, Record, SchemaError, Value, content_pin, decode, encode,
+    Address, Description, Record, SchemaError, Value,
 };
+use pietto_project_base::_project::recorded_payload::decode;
 use pietto_project_core::_project::model::CompiledProjectInput;
 use pietto_project_core::_project::project_completed_semantics::{
     _Compiled, _CompiledRecords, CompiledCompletedSemanticResult, CompiledScalarFact,
@@ -784,16 +785,8 @@ fn compare(line: &str) -> Option<String> {
     if raw.contains("\"window_value\"") {
         return None;
     }
-    let description = Arc::new(decode(raw.as_bytes()).expect("decodes"));
-    let pin = content_pin(&encode(&description).expect("encodes")).expect("pins");
-    let root = CompiledProjectInput::new(
-        Arc::clone(&description),
-        pin,
-        description.producer.clone(),
-        description.compatibility.clone(),
-        Arc::new(Check),
-    )
-    .expect("loads");
+    let (description, _) = decode(raw.as_bytes()).expect("decodes");
+    let root = CompiledProjectInput::new(Arc::new(description), Arc::new(Check)).expect("verifies");
     let mut rejections = HashMap::new();
     let Json::Array(joins) = item(&case, "rejections") else {
         panic!("rejections")

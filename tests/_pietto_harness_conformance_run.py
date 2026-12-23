@@ -28,9 +28,9 @@ import threading
 import time
 
 from _pietto_harness_conformance_compare import (
-    IDENTITY_FRAMES,
     LSP_HEADER,
     api_frames,
+    bundle_digest,
     diff,
     judge,
     masked_digest,
@@ -467,8 +467,8 @@ def compare_cells(
     release's stored outcomes (``anchor~current``), on the anchor's interpreter and platform only
     (``Incomparable`` elsewhere). With ``against``, the ``outcomes`` of the same run's install
     on the anchor's platform, another platform's install is compared with those instead
-    (``linux~platform``); each build has its own code identity, so the identity frames are
-    masked there without a row, and a cell that ADMISSION's route refuses there by design
+    (``linux~platform``); each build has its own code identity, and the reference release's
+    bundles their own format, so a masked difference needs no row there, and a cell that ADMISSION's route refuses there by design
     (``refused_by_admission``) stands for its exit code, its stdout and the companion files
     (``companions``) that only the anchor run changed, since the refusal opens no file, its
     other parts compared; the verdict names those cells (``refused_by_admission``). The
@@ -501,7 +501,9 @@ def compare_cells(
         n, ident = item
         current, blobs = run_cell(corpus, python, ident, work / str(n))
         records[ident] = current
-        masks[ident] = masked_digest(blobs.get(current["stdout"]["sha256"]))
+        stdout = blobs.get(current["stdout"]["sha256"])
+        # A bundle of the reference release has another format: its other frames are compared.
+        masks[ident] = masked_digest(stdout) or bundle_digest(stdout)
         if against is None:
             reference = corpus.index[ident]
             return ident, diff(
@@ -510,7 +512,6 @@ def compare_cells(
         found = diff(
             against["cells"][ident], current, nothing, blobs.get, against["masks"]
         )
-        stdout = blobs.get(current["stdout"]["sha256"])
         if found and refused_by_admission(corpus, ident, current, stdout, runtime[1]):
             refused.append(ident)
             void = {"exit", "stdout"} | {
@@ -518,11 +519,7 @@ def compare_cells(
                 for rel in companions(corpus, ident) - set(current["files"])
             }
             found = [f for f in found if f["part"] not in void]
-        return ident, [
-            f
-            for f in found
-            if (f["class"], f.get("fields")) != ("masked", list(IDENTITY_FRAMES))
-        ]
+        return ident, [f for f in found if f["class"] != "masked"]
 
     started = time.monotonic()
     if jobs > 1:

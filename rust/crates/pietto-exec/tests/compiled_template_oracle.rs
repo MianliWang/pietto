@@ -14,8 +14,8 @@
 //! (original and seven alternative slot and header vectors, value, header and count refusals),
 //! and the `result` owner of each `tests/fixtures/compiled_binding_projects.jsonl` project (Pietto's
 //! `COMPILED_POSITIONS` and `WINDOW_COUNTS`: the window count checks the corpus lacks). Each
-//! binding's `describe_compiled_binding` on the three routes (fields through `_wire`) and its
-//! `compatible_compiled_values` with the original case's binding; the dump's `--plain` adds the
+//! binding's `describe_compiled_binding` on the three routes (fields through `_wire`); the recorded
+//! `compatible` key compared two bundles' bindings, which a bundle's pin does now; the dump's `--plain` adds the
 //! slot- and header-free templates whose description has a collection output or a field meaning.
 //! The MySQL statements of eight input projects that read a relation that MySQL stores twice, which
 //! round 4 of lane marker refused, are dropped from the fixtures by hand; five of them now read a
@@ -37,15 +37,18 @@ use pietto_exec::_project::project_execution_binding_verification::{
     _compiled_correspondence, _discharged,
 };
 use pietto_exec::_project::project_execution_template::{
-    ExecutionBinding, ExecutionTemplate, bind_values, compatible_compiled_values,
-    describe_compiled_binding, prepare_live_template,
+    ExecutionBinding, ExecutionTemplate, bind_values, describe_compiled_binding,
+    prepare_live_template,
 };
 use pietto_exec::py::{ArtifactFields, EmissionArtifactOrCompiledEmissionArtifact as Artifact};
 use pietto_plan::_project::project_sql_emission_parameters::{
     Date, Datetime, DecimalValue, Parameter, PyValue, Slot,
 };
 use pietto_plan::_project::project_sql_plan::Raised;
-use pietto_project_base::_project::project_compiled_schema::Value as CompiledValue;
+use pietto_project_base::_project::project_compiled_schema::{
+    QueryBundle, Value as CompiledValue, content_pin,
+};
+use pietto_project_base::_project::recorded_payload::encode as encode_description;
 use pyvalue::json::{Key, Value};
 use pyvalue::json_read::{Hooks, loads};
 use pyvalue::{PyInt, PyStr};
@@ -303,6 +306,18 @@ fn compiled_templates_match_the_oracle() {
     assert!(pending.is_empty(), "pending: {pending:?}");
 }
 
+/// The first `[name, text]` pair in a recorded value.
+fn member(value: &Value, name: &str) -> Option<String> {
+    match value {
+        Value::Array(items) => match items.as_slice() {
+            [key, Value::Str(found)] if *key == text(name) => Some(found.as_str()?.to_owned()),
+            items => items.iter().find_map(|item| member(item, name)),
+        },
+        Value::Object(fields) => fields.iter().find_map(|(_, item)| member(item, name)),
+        _ => None,
+    }
+}
+
 fn pair(kind: &str, value: impl Into<String>) -> Value {
     list([text(kind), text(&value.into())])
 }
@@ -512,14 +527,23 @@ fn execution(
 }
 
 /// `describe_compiled_binding` on each route (`dump_compiled_binding.describe`): every field
-/// but the binding reference through `_wire`, and whether the reference is the binding's own.
+/// but the binding reference through `_wire`, and whether the reference is the binding's own. A
+/// job's description starts with the two records of the query's bundle.
 fn description(binding: &Arc<ExecutionBinding>) -> Value {
     use pietto_project_base::_project::project_compiled_schema::_wire;
+    let ArtifactFields::Compiled(fields) = binding.artifact.fields() else {
+        panic!("a compiled artifact")
+    };
+    let bundle = fields.request.verification.completed.root.bundle.get();
+    let bundle = bundle.expect("the recorded bundle");
     let mut found = Vec::new();
     for route in ["mysql_rows", "postgres_adbc", "postgres_rows"] {
         let value = match describe_compiled_binding(binding, route) {
             Ok(value) => {
-                let mut items = Vec::new();
+                let mut items = vec![
+                    list([text("content_pin"), text(&bundle.pin)]),
+                    list([text("producer"), text(&bundle.producer)]),
+                ];
                 for (name, field) in value.fields() {
                     if name == "binding_reference" {
                         continue;
@@ -552,7 +576,7 @@ fn bound(
     template: &Arc<ExecutionTemplate>,
     case: &Value,
     compatibility: &[CompiledValue],
-) -> (Vec<(&'static str, Value)>, Option<Arc<ExecutionBinding>>) {
+) -> Vec<(&'static str, Value)> {
     let supplied: Vec<_> = match get(case, "values").expect("values") {
         // The dump's short vector: every slot but the first (BINDING_SLOTS by count).
         Value::Null => (template.slots[1..].iter())
@@ -575,11 +599,8 @@ fn bound(
         ("header", get(case, "header").expect("header").clone()),
         ("values", get(case, "values").expect("values").clone()),
     ];
-    let (mut object, binding) = match bind_values(template, &supplied, named.as_deref()) {
-        Err(raised) => (
-            vec![("error", list([text(raised.class), text(&raised.message)]))],
-            None,
-        ),
+    let mut object = match bind_values(template, &supplied, named.as_deref()) {
+        Err(raised) => vec![("error", list([text(raised.class), text(&raised.message)]))],
         Ok(binding) => {
             let ArtifactFields::Compiled(artifact) = binding.artifact.fields() else {
                 panic!("a compiled binding")
@@ -667,11 +688,11 @@ fn bound(
                     })),
                 ),
             ]);
-            (facts, Some(binding))
+            facts
         }
     };
     object.extend(given);
-    (object, binding)
+    object
 }
 
 /// A fixture project's `result` owner (`compiled_binding_projects.py`), emitted as the CLI does,
@@ -800,7 +821,6 @@ fn checked_mysql_binding(id: &str, cases: &Value, case: &Value) -> Option<Value>
         };
         array(source)[i.decimal_unlimited().parse::<usize>().unwrap()].clone()
     }));
-    fields.retain(|(key, _)| !matches!(key, Key::Str(k) if k.as_str() == Some("compatible")));
     for (key, value) in &mut fields {
         let Key::Str(k) = key else { panic!("key") };
         match k.as_str() {
@@ -811,12 +831,6 @@ fn checked_mysql_binding(id: &str, cases: &Value, case: &Value) -> Option<Value>
             _ => {}
         }
     }
-    let compatible =
-        get(original, "header") == Some(header) && get(original, "values") == Some(values);
-    fields.insert(
-        1,
-        (Key::Str(PyStr::from("compatible")), Value::Bool(compatible)),
-    );
     Some(Value::Object(fields))
 }
 
@@ -861,30 +875,30 @@ fn compiled_bindings_match_the_oracle() {
         };
         templates += 1;
         let expected = get(&line, "cases").expect("cases");
+        // A binding names its query's bundle. The recorded one held the text of the description, so
+        // that text stands for it here, with the producer that the recording names.
+        let ArtifactFields::Compiled(fields) = template.artifact.fields() else {
+            panic!("a compiled artifact")
+        };
+        let root = &fields.request.verification.completed.root;
+        let producer = member(expected, "producer").unwrap_or_default();
+        root.bundle.get_or_init(|| {
+            let payload = encode_description(&root.description, &producer).expect("the text");
+            Arc::new(QueryBundle {
+                pin: content_pin(&payload),
+                payload,
+                producer,
+                compatibility: String::new(),
+            })
+        });
         let Value::Object(want) = expected else {
             panic!("cases")
         };
         let found: Vec<_> = (want.iter())
             .map(|(name, case)| (name, bound(&template, case, &compatibility)))
             .collect();
-        let original = (found.iter())
-            .find(|(name, _)| matches!(name, Key::Str(n) if n.as_str() == Some("original")))
-            .and_then(|(_, (_, binding))| binding.clone());
-        for ((name, (mut object, binding)), (_, case)) in found.into_iter().zip(want) {
+        for ((name, mut object), (_, case)) in found.into_iter().zip(want) {
             cases += 1;
-            if let (Some(original), Some(binding)) = (&original, binding) {
-                let postgres = original.artifact.fields().family() == "postgres";
-                let route = if postgres {
-                    "postgres_rows"
-                } else {
-                    "mysql_rows"
-                };
-                let value = match compatible_compiled_values(original, &binding, route) {
-                    Ok(same) => Value::Bool(same),
-                    Err(raised) => list([text(raised.class), text(&raised.message)]),
-                };
-                object.push(("compatible", value));
-            }
             object.sort_by_key(|(key, _)| *key);
             let got = Value::Object(
                 (object.into_iter())
@@ -892,7 +906,12 @@ fn compiled_bindings_match_the_oracle() {
                     .collect(),
             );
             let revised = checked_mysql_binding(&id, expected, case);
-            let case = revised.as_ref().unwrap_or(case);
+            let mut case = revised.unwrap_or_else(|| case.clone());
+            if let Value::Object(fields) = &mut case {
+                fields.retain(
+                    |(key, _)| !matches!(key, Key::Str(k) if k.as_str() == Some("compatible")),
+                );
+            }
             if format!("{got:?}") != format!("{case:?}") {
                 failures.push(format!("{id} {name:?}:\n  got  {got:?}\n  want {case:?}"));
             }

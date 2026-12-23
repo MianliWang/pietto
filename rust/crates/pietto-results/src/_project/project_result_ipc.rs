@@ -126,8 +126,8 @@ fn plain(value: &Wire) -> Result<Json, Raise> {
     })
 }
 
-/// py: `_project/project_result_ipc.py:70`: source-free compiled roots have no portable source
-/// document; their identity is the pinned root plus the complete checked public shape.
+/// py: `_project/project_result_ipc.py:70`: a compiled root's identity is the pin of its query
+/// bundle plus the complete checked public shape.
 fn compiled_digest(
     ast: &pietto_ast::ast_nodes::Ast,
     contract: &PiettoResultContract,
@@ -135,6 +135,9 @@ fn compiled_digest(
 ) -> Result<[u8; 32], Raise> {
     verify_result_contract(ast, contract, &contract.authority)?;
     let root = &checked.completed.root;
+    let Some(bundle) = root.bundle.get() else {
+        return fail("ROOT");
+    };
     let text = |value: &str| Json::Str(PyStr::from(value));
     let int = |value: i64| Json::Int(PyInt::from(value));
     let scalar = |leaf: &ResultField| -> Result<Json, Raise> {
@@ -213,7 +216,7 @@ fn compiled_digest(
             Key::Str(PyStr::from("multiplicity")),
             plain(&multiplicity.value)?,
         ),
-        (Key::Str(PyStr::from("pin")), text(&root.expected_pin)),
+        (Key::Str(PyStr::from("pin")), text(&bundle.pin)),
         (Key::Str(PyStr::from("query")), query),
     ]);
     let options = DumpsOptions {

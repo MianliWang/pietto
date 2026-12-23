@@ -16,7 +16,7 @@ use pyvalue::json::Value;
 
 use crate::forge::{artifact, supported};
 use crate::forge_l5fp_emit2::forge_l5fp_emit2::common::{
-    cases, columns, document, emit, expected, field, round_trip, sql_of, text,
+    cases, columns, compiled_input, document, emit, expected, field, sql_of, text,
 };
 
 const FILE: &str = "test_sql_project_scalar_expressions";
@@ -48,7 +48,7 @@ fn assert_verified(outcome: &Arc<EmissionOutcome>, id: &str) {
 fn compiled(
     live: &pietto_exec::py::EmissionArtifactOrCompiledEmissionArtifact,
 ) -> (String, Vec<u8>) {
-    let (emitted, _) = emit_compiled(&round_trip(live), &[], None, &ExecArtifactPortImpl)
+    let (emitted, _) = emit_compiled(&compiled_input(live), &[], None, &ExecArtifactPortImpl)
         .unwrap_or_else(|_| panic!("emit_compiled"));
     (emitted.request.family.clone(), emitted.rendered.sql.clone())
 }
@@ -193,7 +193,7 @@ fn test_q1_scalar_surface_is_verified_through_both_project_targets() {
         let outcome = emit(&calls[0]);
         assert_verified(&outcome, id);
         let live = artifact(&outcome);
-        let template = prepare_compiled_template(&round_trip(&live), &supported())
+        let template = prepare_compiled_template(&compiled_input(&live), &supported())
             .unwrap_or_else(|_| panic!("prepare_compiled_template"));
         assert_eq!(sql_of(&template.artifact), sql_of(&live), "{id}");
         let document = document(&outcome);
@@ -255,7 +255,7 @@ fn assert_lpad_now_cells(outcome: &Arc<EmissionOutcome>, id: &str) {
     assert!(verified(outcome), "{id}");
     let live = artifact(outcome);
     let sql = sql_of(&live);
-    let loaded = round_trip(&live);
+    let loaded = compiled_input(&live);
     let (emitted, _) = emit_compiled(&loaded, &[], None, &ExecArtifactPortImpl)
         .unwrap_or_else(|_| panic!("emit_compiled"));
     assert_eq!(emitted.rendered.sql, sql, "{id}");

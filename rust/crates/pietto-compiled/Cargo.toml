@@ -24,11 +24,11 @@ pietto-qbir = { path = "../pietto-qbir" }
 pietto-ast = { path = "../pietto-ast" }
 pietto-emit = { path = "../pietto-emit" }
 pietto-semantic = { path = "../pietto-semantic" }
-pietto-syntax = { path = "../pietto-syntax" }
 pyvalue = { path = "../pyvalue" }
-sha2 = { version = "=0.11.3", default-features = false }
 
 [dev-dependencies]
+# The recorded compiled descriptions of the fixtures (`recorded_payload`).
+pietto-project-base = { path = "../pietto-project-base", features = ["forge-records"] }
 # The recorded forge inputs (tests/fixtures/forge_l5fp_plan1/*.gz); flate2 1.1.11 is in Cargo.lock.
 flate2 = "=1.1.11"
 pietto-project = { path = "../pietto-project" }

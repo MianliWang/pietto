@@ -20,8 +20,7 @@ use crate::execution::_errors::{
 use crate::execution::_saved;
 use crate::execution::_workspace::_store_root;
 use crate::py::Value;
-use pietto_exec::py::ArtifactFields;
-use pietto_jobs::_project::project_job_runtime::{SinkTarget, Trust};
+use pietto_jobs::_project::project_job_runtime::SinkTarget;
 use pietto_jobs::_project::project_job_sink as private_sink;
 use pietto_jobs::_project::project_job_workspace::Number;
 use pietto_jobs::_project::project_public_jobs::{self as jobs, PendingClose};
@@ -282,16 +281,7 @@ pub fn relay_live(
         }
         ControlFlow::Continue((_, job, generation)) => (job, generation),
     };
-    let ArtifactFields::Compiled(artifact) = template.artifact.fields() else {
-        unreachable!("_checked_request accepted a compiled root")
-    };
-    let root = &artifact.request.verification.completed.root;
-    let trust = Trust {
-        pin: root.expected_pin.clone(),
-        producer: root.accepted_producer.clone(),
-        compatibility: root.accepted_compatibility.clone(),
-        supported: supported.to_vec(),
-    };
+    let trust = _saved::_trust(template, supported);
     let ran = jobs::relay(
         &ws.root,
         &ws.identity,

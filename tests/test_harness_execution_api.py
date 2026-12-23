@@ -713,7 +713,7 @@ def test_installed_consumer_cases_satisfy_the_checker(installed_facts):
         ),
         (
             lambda f: f["bundles"]["result"]["refusals"].update(
-                tampered=["PIE-R1008", "COMPILED_JSON", False, False]
+                tampered=["PIE-R1008", "bundle_format_mismatch", False, False]
             ),
             "BUNDLE_REFUSALS",
         ),
@@ -788,7 +788,7 @@ def test_installed_consumer_cases_satisfy_the_checker(installed_facts):
         ),
         (
             lambda f: f["code_change"]["run"]["result"]["refusals"].update(
-                relabeled=["PIE-R1005", "PUBLIC_BUNDLE_CODE_IDENTITY", False, False]
+                relabeled=["PIE-R1005", "accepted_compatibility_mismatch", False, False]
             ),
             "CODE_CHANGE",
         ),

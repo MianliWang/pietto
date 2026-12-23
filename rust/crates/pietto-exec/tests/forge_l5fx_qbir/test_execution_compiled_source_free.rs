@@ -1,7 +1,7 @@
 //! The source-free half of these tests is a `forbid` (INDEX §4, Q2): Python replaces the parser,
 //! the project checks, both semantic builders and the existence-generator rewrites with a
 //! function that fails, removes the build directory and moves the working directory, then
-//! loads and emits. Here the build directory is removed before `load_compiled` and the public
+//! loads and emits. Here the build directory is removed before `build_compiled` and the public
 //! result (SQL bytes, output labels, logical types) must equal the source build's. The
 //! never-reached stages are linked into this crate (pietto-compiled -> pietto-emit ->
 //! pietto-project), so no crate edge excludes them; counting their calls needs Q2(b)
@@ -12,7 +12,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use pietto_compiled::_project::project_compiled_build::build_compiled;
-use pietto_compiled::_project::project_compiled_loading::load_compiled;
 use pietto_compiled::ports::DescriptionCheckImpl;
 use pietto_emit::_project::project_sql_emission::EmissionOutcome;
 use pietto_emit::_project::project_sql_emission_cli::{_emit_owner, _prepare_emission_context};
@@ -95,38 +94,21 @@ fn build_only(source: &str, contract: &str) -> Arc<EmissionOutcome> {
     outcome
 }
 
-/// `build_compiled(artifact)` then `load_compiled(built.payload, expected_pin=built.pin,
-/// accepted_producer=built.producer, accepted_compatibility=built.compatibility)`.
-fn round_trip(artifact: &Artifact) -> Arc<CompiledProjectInput> {
+/// `build_compiled(artifact)`.
+fn compiled_input(artifact: &Artifact) -> Arc<CompiledProjectInput> {
     let pietto_exec::py::ArtifactFields::Project(base) = artifact.fields() else {
         panic!("a live artifact")
     };
-    let check = || Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl));
-    let built = build_compiled(
+    build_compiled(
         &base.arena,
         base,
         None,
         None,
         &ExecArtifactPortImpl,
         supported(),
-        check(),
+        Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl)),
     )
-    .unwrap_or_else(|_| panic!("build_compiled"));
-    let loaded = load_compiled(
-        &built.payload,
-        &built.pin,
-        &built.producer,
-        &built.compatibility,
-        &supported(),
-        check(),
-        &ExecArtifactPortImpl,
-    )
-    .unwrap_or_else(|_| panic!("load_compiled"));
-    assert!(
-        !Arc::ptr_eq(&loaded, &built.root),
-        "loaded is not built.root"
-    );
-    loaded
+    .unwrap_or_else(|_| panic!("build_compiled"))
 }
 
 /// `tuple(record.get(name) for record in loaded.records.values() if record.address.kind ==
@@ -159,7 +141,7 @@ fn any_source_free_round_trip(function: &str, labels: &[&str]) -> Vec<Arc<Compil
             .rendered()
             .sql
             .clone();
-        let root = round_trip(&artifact(&emitted));
+        let root = compiled_input(&artifact(&emitted));
         let observed = prepare_compiled_template(&root, &supported()).expect("compiled template");
         let pietto_exec::py::ArtifactFields::Compiled(compiled) = observed.artifact.fields() else {
             panic!("{target}: a compiled artifact")
@@ -243,7 +225,7 @@ fn signed_minimum_stays_inline_when_an_ordinary_slot_binds_the_same_value() {
                 .expect("SQL")
                 .contains(&min.to_string())
         );
-        let root = round_trip(&live.artifact);
+        let root = compiled_input(&live.artifact);
         let loaded = prepare_compiled_template(&root, &supported()).expect("loaded template");
         for template in [&live, &loaded] {
             assert_eq!(template.slots.len(), 1, "{target}");
@@ -261,7 +243,7 @@ fn signed_minimum_stays_inline_when_an_ordinary_slot_binds_the_same_value() {
         // Here the slot is valid, but negating its replacement would overflow.
         let negated = source.replace("renamed = 1", "renamed = -1");
         let live = template_with(Some(&negated), target, None, None);
-        let root = round_trip(&live.artifact);
+        let root = compiled_input(&live.artifact);
         let loaded = prepare_compiled_template(&root, &supported()).expect("loaded template");
         for template in [&live, &loaded] {
             assert!(bind_one(template, int(min + 1)).is_ok());
@@ -322,7 +304,7 @@ fn test_all_bindable_tags_a_b_a_current_evidence() {
             let expected: Vec<_> = (values.iter())
                 .map(|v| bind_one(&live, v.clone()).expect("source binding"))
                 .collect();
-            let root = round_trip(&live.artifact);
+            let root = compiled_input(&live.artifact);
             let loaded = prepare_compiled_template(&root, &supported()).expect("loaded template");
             let mut observed = Vec::new();
             for (value, reference) in values.iter().zip(&expected) {
@@ -400,7 +382,7 @@ fn test_actual_build_then_new_roots_and_text_rederivation() {
         panic!("a live artifact")
     };
     let expected_sql = base.rendered.sql.clone();
-    let loaded = round_trip(&live.artifact);
+    let loaded = compiled_input(&live.artifact);
     let derive =
         |value: PyValue| derive_compiled_semantics(&CompletionPortImpl, &loaded, &[value], None);
     let a = derive(string("a")).expect("a");

@@ -1473,8 +1473,8 @@ cleanup failures (`PIE-R3006`, `PIE-R5001`) and dropped handles.
 `tests/test_execution_api_queries.py` covers query bundles and values: export
 and load under the caller's own records (each record required, the installed
 code compared before the bytes are read, changed bytes, mixed records and SQL
-text refused, guarded or refined bundles refused, the honest limit of a pin
-computed from changed bytes), exact values per slot, repeated calls that share
+text refused, changed inputs under the accepted producer refused before
+anything compiles), exact values per slot, repeated calls that share
 only the template, invalidation by a patched code identity and the snapshot of
 a compiled project, and a fresh `-I` process that loads a bundle whose project
 is gone without reading a project file or connecting. These tests need
@@ -1517,7 +1517,7 @@ Gate 2 seal, and again whenever any of their inputs changes:
 `src/pietto/execution`, `project_public_execution`, the PostgreSQL rows owner,
 the shared request and environment checks in `project_execution` (including
 `pinned_modules`, `refuse_ambient` and `verify_postgres_deployment`),
-`project_compiled_loading`, `project_execution_template`,
+`project_compiled_schema`, `project_execution_template`,
 `project_arrow_result`, the Example, Query bundles and server-setup blocks of
 [Execution](execution.md), or `tests/_pietto_execution_api*.py`. Each
 `report.json` records the probe, docs and wheel digests and is archived with

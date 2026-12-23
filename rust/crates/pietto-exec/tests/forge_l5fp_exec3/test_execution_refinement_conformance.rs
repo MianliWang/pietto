@@ -47,7 +47,7 @@ fn test_complete_admitted_family_correspondence() {
             // uses two outer joins and preserves both sets of unmatched NULLs.
             let (root, legacy) = closed(|| super::common::built_at(&key));
             assert_eq!(legacy.status, "BLOCKED");
-            let (outcome, main_emits, _) = emit_live(
+            let (outcome, main_emits, ..) = emit_live(
                 &PyStr::from(root.to_str().expect("UTF-8")),
                 &PyStr::from("main.pietto"),
                 "query",

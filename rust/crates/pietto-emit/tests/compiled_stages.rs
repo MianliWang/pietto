@@ -30,8 +30,9 @@ use pietto_emit::_project::project_sql_emission_windows::{
 use pietto_emit::ports::CompletionPortImpl;
 use pietto_plan::_project::project_sql_plan::{CompiledSQLPlan, build_compiled_sql_plan};
 use pietto_project_base::_project::project_compiled_schema::{
-    Address, Description, SchemaError, Value as RecordValue, content_pin, decode, encode,
+    Address, Description, SchemaError, Value as RecordValue,
 };
+use pietto_project_base::_project::recorded_payload::decode;
 use pietto_project_core::_project::model::CompiledProjectInput;
 use pietto_project_core::_project::project_completed_semantics::derive_compiled_semantics;
 use pietto_project_core::moved::_project::project_query_block_ir::CompiledIRReference;
@@ -320,22 +321,8 @@ fn window_line(columns: &IndexMap<Address, Arc<WindowColumn>>, stage: &WindowSta
 
 fn plan_of(raw: &str) -> Arc<CompiledSQLPlan> {
     let port = CompletionPortImpl;
-    let description = decode(raw.as_bytes()).expect("golden payload decodes");
-    let pin = content_pin(&encode(&description).expect("encode")).expect("pin");
-    let (producer, compatibility) = (
-        description.producer.clone(),
-        description.compatibility.clone(),
-    );
-    let root = Arc::new(
-        CompiledProjectInput::new(
-            Arc::new(description),
-            pin,
-            producer,
-            compatibility,
-            Arc::new(Accepted),
-        )
-        .expect("root"),
-    );
+    let (description, _) = decode(raw.as_bytes()).expect("golden payload decodes");
+    let root = CompiledProjectInput::new(Arc::new(description), Arc::new(Accepted)).expect("root");
     let completed = derive_compiled_semantics(&port, &root, &[], None).expect("derive");
     let ir = build_compiled_query_block_ir(&completed).expect("ir");
     build_compiled_sql_plan(&port, &ir).expect("plan")

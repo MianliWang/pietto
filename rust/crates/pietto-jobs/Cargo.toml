@@ -47,6 +47,8 @@ arrow-select = { version = "=60.2.0", default-features = false }
 
 [dev-dependencies]
 pietto-jobs = { path = ".", features = ["forge-seam"] }
+# The recorded compiled descriptions of the fixtures (`recorded_payload`).
+pietto-project-base = { path = "../pietto-project-base", features = ["forge-records"] }
 # Only payloads_match_the_oracle: the oracle's batches arrive as IPC stream bytes.
 arrow-ipc = { version = "=60.2.0", default-features = false }
 # The forge ports' `match=` patterns (already in the lock).

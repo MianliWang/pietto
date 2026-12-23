@@ -12,7 +12,7 @@ use pietto_exec::_project::project_execution_mysql::MySQLExecution;
 use pietto_exec::_project::project_execution_postgres::PostgresExecution;
 use pietto_exec::_project::project_execution_postgres_adbc::PostgresADBCExecution;
 use pietto_exec::_project::project_execution_template::{
-    ExecutionBinding, ExecutionSlot, ExecutionTemplate, bind_values, prepare_live_template,
+    ExecutionBinding, ExecutionSlot, ExecutionTemplate, bind_values,
 };
 use pietto_exec::py::PostgresAccessOrMySQLAccess as Access;
 use pietto_plan::_project::project_sql_emission_parameters::PyValue;
@@ -62,13 +62,9 @@ pub fn built(seed: &str) -> &'static Seeded {
     })
 }
 
-/// `compiled_template(directory, target="mysql")`'s live template: the same small source over
+/// `compiled_template(directory, target="mysql")`'s template: the same small source over
 /// a MySQL emission contract (`emission_input("mysql")` plus the probe's two statement premises).
 pub fn mysql_template() -> Arc<ExecutionTemplate> {
-    use pietto_emit::_project::project_sql_emission_cli::{_emit_owner, _prepare_emission_context};
-    use pietto_emit::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome;
-    use pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralPolicy;
-
     let source = forge::SMALL_SOURCE.replace("postgres.table", "mysql.table");
     let field = |i: usize, name: &str| {
         format!(
@@ -81,34 +77,7 @@ pub fn mysql_template() -> Arc<ExecutionTemplate> {
         field(0, "id"),
         field(1, "other"),
     );
-    let root = forge::scratch("mysql-template");
-    std::fs::write(
-        root.join("pietto.toml"),
-        "schema_version = 2\n[sources]\ninclude = [\"*.pietto\"]\n",
-    )
-    .expect("pietto.toml");
-    std::fs::write(root.join("main.pietto"), source).expect("main.pietto");
-    std::fs::write(root.join("contract.json"), contract).expect("contract.json");
-    let Ok(context) = _prepare_emission_context(&root, &"contract.json".into()) else {
-        panic!("no emission context")
-    };
-    let [owner] = context.owners.as_slice() else {
-        panic!("probe selection is not unique")
-    };
-    let Outcome::EmissionOutcome(outcome) = _emit_owner(
-        &context,
-        owner,
-        "mysql",
-        ProjectSQLLiteralPolicy::BindSafeLiterals,
-        false,
-    ) else {
-        panic!("not an emission outcome")
-    };
-    assert_eq!(outcome.status, "VERIFIED", "the MySQL fixture emits");
-    let artifact = pietto_exec::py::EmissionArtifactOrCompiledEmissionArtifact::EmissionArtifact(
-        outcome.artifact.clone().expect("artifact"),
-    );
-    prepare_live_template(&artifact, None, None, forge::supported()).expect("prepare_live_template")
+    forge::compiled_template_of(&source, &contract, false).template
 }
 
 /// A Python int.

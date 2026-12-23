@@ -4393,7 +4393,7 @@ binding obligation naming every parameter it depends on (for a query with
 relation lets, also every parameter that a let reads) and runs at every
 binding. A query whose parameters are all unread still emits this template;
 like any statement that renders no placeholder, it needs no `parameter_protocol`
-premise. `compile_query` and `export_bundle` keep the unbound template, and
+premise. `compile_query` and `load_bundle` give the unbound template, and
 `execute(..., parameters=...)` binds it on every route; saving, relaying,
 recovery and saved reads take the same `parameters` (see
 [Parameters](execution.md#parameters)).

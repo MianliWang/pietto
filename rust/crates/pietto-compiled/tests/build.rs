@@ -2,7 +2,7 @@
 //! `tools/compiled/dump_build.py` (oracle 191f0eed, the corpus inputs of the
 //! `project.emit.bundle` cells). Each VERIFIED cell is emitted again in Rust
 //! (`emit_project_as_main`, cwd = the corpus `inputs` directory) and its primary description,
-//! encoded, must equal the oracle's bytes, with the oracle's `supported_compatibility()` passed
+//! written as 0.2.3 wrote it, must equal the oracle's bytes, with the oracle's `supported_compatibility()` passed
 //! as the context value. `PIETTO_COMPILED_BUILD=<file>` runs another dump;
 //! `PIETTO_CORPUS_INPUTS=<dir>` names the inputs directory the dump ran in.
 //!
@@ -19,7 +19,8 @@ use pietto_compiled::_project::project_compiled_build::_Export;
 use pietto_compiled::_project::project_compiled_verification::verify_export;
 use pietto_emit::_project::project_sql_emission_cli::{POLICIES, emit_project_as_main};
 use pietto_emit::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome;
-use pietto_project_base::_project::project_compiled_schema::{SchemaError, Value, encode};
+use pietto_project_base::_project::project_compiled_schema::{SchemaError, Value};
+use pietto_project_base::_project::recorded_payload::{decode, encode};
 use pyvalue::PyStr;
 use pyvalue::json::{Key, Value as Json};
 use pyvalue::json_read::{Hooks, loads};
@@ -79,10 +80,15 @@ fn export(line: &Json) -> Option<Result<String, String>> {
     };
     let artifact = outcome.artifact.as_ref()?.base()?;
     let compatibility = compatibility(get(line, "compatibility")?);
+    let producer = get(line, "primary").map_or_else(String::new, |primary| {
+        decode(text(primary).as_bytes())
+            .expect("the oracle's payload")
+            .1
+    });
     let result = _Export::new(&artifact.arena, artifact, &common::Exec, compatibility)
         .and_then(|mut exporter| exporter.run())
         .and_then(|description| {
-            // `build_compiled` reads the export back before it encodes it.
+            // `build_compiled` reads the export back.
             verify_export(
                 &description,
                 &artifact.arena,
@@ -91,7 +97,7 @@ fn export(line: &Json) -> Option<Result<String, String>> {
                 None,
                 &common::Exec,
             )?;
-            encode(&description).map_err(SchemaError::from)
+            encode(&description, &producer).map_err(SchemaError::from)
         });
     Some(match result {
         Ok(raw) => Ok(String::from_utf8(raw).expect("utf-8")),

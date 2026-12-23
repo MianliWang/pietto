@@ -20,10 +20,10 @@ use std::sync::Arc;
 use crate::execution::_errors::{
     Raised, RequestRejected, failure, request_failure, workspace_failure,
 };
-use crate::execution::_query::{CompiledQuery, Template};
+use crate::execution::_query::CompiledQuery;
 use crate::execution::_saved::{
-    _checked_request, _limits, _named, _ran, _refuse, _registered, _request_parts, _schemas,
-    SaveReply,
+    _bundled, _checked_request, _limits, _named, _ran, _refuse, _registered, _request_parts,
+    _schemas, _trust, SaveReply,
 };
 use crate::execution::_saved_read::{_int, _text};
 use crate::execution::_workspace::_reply;
@@ -32,7 +32,7 @@ use pietto_exec::_project::project_execution_template::{ExecutionBinding, Execut
 use pietto_exec::_project::project_public_r2_proposal::{
     check_live_refinement, prepare_live_refinement,
 };
-use pietto_exec::py::{ArtifactFields, EmissionArtifactOrCompiledEmissionArtifact as Artifact};
+use pietto_exec::py::EmissionArtifactOrCompiledEmissionArtifact as Artifact;
 use pietto_jobs::_project::project_job_extraction as extraction;
 use pietto_jobs::_project::project_job_runtime::Trust;
 use pietto_jobs::_project::project_job_store::{self as store, OperationResult};
@@ -84,55 +84,35 @@ pub fn _inputs(source_requirements: &Value, artifact: &Artifact) -> Vec<R2Source
     }
 }
 
-/// The checked query: `_checked_request` accepted a `CompiledQuery` with a live template.
+/// The checked query and its bundled template.
 fn _live(query: &Value) -> (&CompiledQuery, &Arc<ExecutionTemplate>) {
     let Value::Object(Instance::CompiledQuery(query)) = query else {
         unreachable!("_checked_request accepted a CompiledQuery")
     };
-    let Template::Live(template) = &query._template else {
-        unreachable!("_checked_request accepted a live template")
-    };
-    (query, template)
+    (query, _bundled(query))
 }
 
 /// py: `execution/_r2.py:39`: rejoin caller-held public records to the live query before store
-/// reads. The query is one `_checked_request` accepted (a live template with a compiled root).
+/// reads. `template` is the bundled one of the query that `_checked_request` accepted.
 ///
 /// # Errors
-/// PIE-R1008 PUBLIC_R2_TRUST unless the three are the root's `str`s.
+/// PIE-R1008 PUBLIC_R2_TRUST unless the three are the `str`s of the query's bundle.
 pub fn _recovery_trust(
-    query: &CompiledQuery,
+    template: &ExecutionTemplate,
     expected_pin: &Value,
     accepted_producer: &Value,
     accepted_compatibility: &Value,
-) -> Result<(String, String, Vec<CompiledValue>), RequestRejected> {
-    let Template::Live(template) = &query._template else {
-        unreachable!("_checked_request accepted a live template")
-    };
-    let ArtifactFields::Compiled(artifact) = template.artifact.fields() else {
-        unreachable!("_checked_request accepted a compiled root")
-    };
-    let root = &artifact.request.verification.completed.root;
-    let (Value::Str(pin), Value::Str(producer), Value::Str(compatibility)) =
-        (expected_pin, accepted_producer, accepted_compatibility)
-    else {
-        return Err(_refuse("PIE-R1008", "PUBLIC_R2_TRUST"));
-    };
-    let Some(last) = root.accepted_compatibility.last() else {
-        let error = Raised::new(("builtins", "IndexError"), "tuple index out of range");
-        return Err(RequestRejected::new(request_failure(&error, true)));
-    };
-    if pin.as_str() != Some(&root.expected_pin)
-        || producer.as_str() != Some(&root.accepted_producer)
-        || !matches!(last, CompiledValue::Str(text) if compatibility.as_str() == Some(text))
+    supported: &[CompiledValue],
+) -> Result<Trust, RequestRejected> {
+    let trust = _trust(template, supported);
+    let is = |value: &Value, record: &str| matches!(value, Value::Str(text) if text.as_str() == Some(record));
+    if !is(expected_pin, &trust.pin)
+        || !is(accepted_producer, &trust.producer)
+        || !matches!(supported.last(), Some(CompiledValue::Str(code)) if is(accepted_compatibility, code))
     {
         return Err(_refuse("PIE-R1008", "PUBLIC_R2_TRUST"));
     }
-    Ok((
-        root.expected_pin.clone(),
-        root.accepted_producer.clone(),
-        root.accepted_compatibility.clone(),
-    ))
+    Ok(trust)
 }
 
 /// py: `execution/_r2.py:53`: `project_public_jobs.register_generation`, line for line.
@@ -275,11 +255,12 @@ pub fn recover(
                 .map(Some)
         }
     })?;
-    let (pin, producer, compatibility) = _recovery_trust(
-        live,
+    let trust = _recovery_trust(
+        template,
         expected_pin,
         accepted_producer,
         accepted_compatibility,
+        supported,
     )?;
     let Value::Object(Instance::WorkspaceRef(ws)) = workspace else {
         unreachable!("_checked_request accepted a WorkspaceRef")
@@ -300,9 +281,9 @@ pub fn recover(
                 generation,
                 checkpoint,
                 &supplied,
-                &pin,
-                &producer,
-                &compatibility,
+                &trust.pin,
+                &trust.producer,
+                &trust.compatibility,
                 Some(&inputs),
                 prepared.clone(),
                 named.as_ref(),
@@ -333,9 +314,9 @@ pub fn recover(
                 checkpoint,
                 purpose,
                 &supplied,
-                &pin,
-                &producer,
-                &compatibility,
+                &trust.pin,
+                &trust.producer,
+                &trust.compatibility,
                 seconds,
                 Some(&inputs),
                 prepared.clone(),
@@ -353,12 +334,6 @@ pub fn recover(
         ControlFlow::Break(reply) => return Ok(Arc::new(reply)),
         ControlFlow::Continue(()) => {}
     }
-    let trust = Trust {
-        pin,
-        producer,
-        compatibility,
-        supported: supported.to_vec(),
-    };
     let ran = jobs::recover_recoverable(
         &ws.root,
         &ws.identity,

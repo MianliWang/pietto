@@ -25,7 +25,7 @@ execute-duckdb extra) against the ``--against`` outcomes, a comparison that only
 its own differences; PY's install is then compared with PY023's records, and its exec
 cells with the ``--against`` outcomes. A difference from PY023 in a cell that an
 ``anchor~current`` row names is that row's approved change from the reference release:
-held, not failed (``anchor_registered``), unless the row masks only the identity frames,
+held, not failed (``anchor_registered``), unless the row masks only the bundle frames,
 which this comparison masks without a row.
 Exit 0 when the install passes its checks and is equal outside the register; 1 otherwise.
 A pack, corpus or register defect raises, as does an install on another interpreter or
@@ -89,12 +89,12 @@ def hold_anchor_rows(
 
     rows: dict[str, list[str]] = {}
     for row in register.get("row", []):
-        # compare_cells masks the identity frames here without a row, so a row that
+        # compare_cells masks the bundle frames here without a row, so a row that
         # masks only those holds no other difference of its cells.
-        identity = row["category"] == "MASKED" and set(row["masked"]) <= set(
-            compare.IDENTITY_FRAMES
+        bundle = row["category"] == "MASKED" and set(row["masked"]) <= set(
+            compare.BUNDLE_FRAMES
         )
-        if row["between"] == "anchor~current" and not identity:
+        if row["between"] == "anchor~current" and not bundle:
             for ident in compare.matched(row, ids):
                 rows.setdefault(ident, []).append(row["id"])
     held, failures = {}, []

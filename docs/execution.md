@@ -437,14 +437,9 @@ in the compiled source order, including guarded and refined sources and sources
 read only inside a relation let or through an `exists`, `scalar` or `in`
 read; a partial, reordered or substituted tuple is refused. It is not an option
 on `compile_query`. A source read only inside a let with `capture` lines is a
-compiled source like any other; the bundle records each capture line with
-every field of the outer row input it captures, and `load_bundle` refuses
-(`PIE-R1008`) capture records whose line numbers do not count 0, 1, ... or
-whose fields are not exactly one such input in field order, a let read
-LATERAL by a JOIN other than CROSS, INNER or LEFT, and, in a MySQL bundle, a
-`scalar` or `in` read of a let that ends in ORDER BY or LIMIT: that read is
-PostgreSQL only, and `compile_query` for MySQL refuses it with `PIE-B1003`
-before any connection or workspace. After that source
+compiled source like any other. A `scalar` or `in` read of a let that ends in
+ORDER BY or LIMIT is PostgreSQL only: `compile_query` for MySQL refuses it
+with `PIE-B1003` before any connection or workspace. After that source
 check, `save_recoverable` and `recover` refuse unsupported R2 shapes with
 `PIE-R1004` before any workspace access or connection. They first check
 whether the query, or a relation it reads, groups by
@@ -740,8 +735,8 @@ and fresh trust, source, value and deployment inputs.
   on every route; `export_bundle`, `save`, `save_recoverable`, `recover` and
   `relay_live` refuse it with `PIE-R1004` and `detail` `PACKAGE_ROOT_ENTRY`
   before they open a workspace, sink or connection (`export_bundle` of a
-  DuckDB or SQLite query gives that route's own detail first): a compiled
-  record holds no package identity yet. A refused emission is
+  DuckDB or SQLite query gives that route's own detail first): a bundle
+  holds no package identity yet. A refused emission is
   `CompileRejected` as above.
 - `compile_query` checks the whole emission contract as the command does, so
   a contract the command refuses is refused in the same way, also for a source
@@ -751,10 +746,9 @@ and fresh trust, source, value and deployment inputs.
   expression over one, wherever the contract declares it (one declared in the
   entry of a source the query does not read moves to `environment`), written
   as canonical JSON (sorted keys, no whitespace). The query's `emission` and
-  bundle carry that contract, and its bundle records are computed from it, so
-  changing how the contract describes a source the query does not read never
-  changes them. The command keeps echoing the whole contract, with the same
-  SQL.
+  bundle carry that contract, so changing how the contract describes a source
+  the query does not read never changes the bundle or its records. The command
+  keeps echoing the whole contract, with the same SQL.
 - A `CompiledQuery` exposes `origin` (`"live"` from `compile_query`, `"bundle"`
   from `load_bundle`), `module`, `kind`, `name`, `dialect`, `release`,
   `literal_policy`, `slots` (the tag of each value slot, see [Values](#values)),
@@ -770,10 +764,8 @@ and fresh trust, source, value and deployment inputs.
   `payload`, and three records that name them, `pin`, `producer` and
   `compatibility`. `load_bundle(payload, *, expected_pin, accepted_producer,
   accepted_compatibility) -> CompiledQuery` loads exactly the bytes your
-  records name. See [Query bundles](#query-bundles). A query that declares
-  parameters has a `pietto.compiled-execution.v2` bundle that carries their
-  names, types and reads but no value; a DuckDB or SQLite query exports
-  none.
+  records name. See [Query bundles](#query-bundles). A bundle holds no
+  parameter value; a DuckDB or SQLite query exports none.
 - `PostgresAccess(host, port, database, user, password, sslmode="require",
   ca_file=None)` is the explicit connection input; `repr()` and `str()` show
   `password=<redacted>`, and it cannot be pickled or copied. `ca_file` is the
@@ -822,9 +814,7 @@ and fresh trust, source, value and deployment inputs.
   Session, binding, read-only transaction and result checks still apply.
   Other queries without physical input are refused before connection
   (`PIE-R1003`). A MySQL query with a table-function input is BLOCKED by `compile_query`
-  (`PIE-B1003`) even beside a physical source, and a bundle whose compiled
-  table function claims a MySQL target is refused by `load_bundle`
-  (`PIE-R1008`).
+  (`PIE-B1003`) even beside a physical source.
 - `ExecutionLimits(batch_rows=256, batch_bytes=1 MiB, max_rows=1048576,
   max_bytes=64 MiB, seconds=20.0)` bounds one attempt; `seconds` is its
   deadline, `max_bytes` also counts the route's qualifying profile and catalog
@@ -1047,16 +1037,37 @@ first ([Declared-key verification](#declared-key-verification)).
 
 `load_bundle()` checks `payload`, `expected_pin`, `accepted_producer` and
 `accepted_compatibility` in this order, each given (`PIE-R1001`) and then of
-the right type (`PIE-R1002`). It then checks that the installed code is the
-code `accepted_compatibility` names (`PIE-R1005`), before it reads the bytes;
-that the bytes are not empty and at most 32 MiB (`PIE-R1002`); that they are
-the bytes `expected_pin` names (`PIE-R1007`); that they decode, verify and name
-the accepted producer and compatibility (`PIE-R1008`); that the query is one
-`compile_query` can produce (`PIE-R1004`); and that it becomes an execution
-template (`PIE-R1004`, or `PIE-R1005` when the code changed in between). Bytes
-whose bracket nesting the bounded reader refuses before it hashes them are
-malformed (`PIE-R1008`), whatever the pin. `export_bundle()` checks that
-`query` is given (`PIE-R1001`) and is a `CompiledQuery` (`PIE-R1002`).
+the right type (`PIE-R1002`). Then it checks, in this order:
+
+| `code` | `detail` | What is wrong |
+| --- | --- | --- |
+| `PIE-R1005` | `accepted_compatibility_mismatch` | the installed code is not the code `accepted_compatibility` names |
+| `PIE-R1002` | `bundle_size_out_of_range` | the payload is empty or larger than 32 MiB |
+| `PIE-R1007` | `bundle_pin_mismatch` | the payload is not the bytes `expected_pin` names |
+| `PIE-R1008` | `bundle_format_mismatch` | the payload is not one `pietto.compiled-execution.v3` document in canonical JSON, or it says in another way what `export_bundle` writes (see below) |
+| `PIE-R1008` | `bundle_compatibility_mismatch` | the payload names other code than `accepted_compatibility` |
+| `PIE-R1008` | `bundle_producer_mismatch` | the inputs in the payload are not the ones `accepted_producer` names |
+| `PIE-R1008` | `bundle_inputs_failed` | the inputs in the payload do not compile |
+
+Nothing is compiled before `accepted_producer` is confirmed. One query has one
+bundle, so a payload that compiles is still refused with
+`bundle_format_mismatch` when `export_bundle` of its query would write other
+bytes: a module's text is not in canonical form, or the payload holds a module
+that the query's module does not import, or a part of the contract that the
+query does not read. The compiled query then becomes an execution template
+(`PIE-R1004`). A saved job that holds a
+bundle which fails one of these checks is refused with `PIE-R1009` and the same
+`detail`.
+
+`export_bundle()` checks that `query` is given (`PIE-R1001`) and is a
+`CompiledQuery` (`PIE-R1002`), builds the bundle, compiles it as `load_bundle`
+does and compares the SQL, the slots with their values and the parameters with
+the query's own. It refuses with `PIE-R1004`:
+
+| `detail` | Meaning |
+| --- | --- |
+| `bundle_inputs_unrepresentable` | a module of the query is longer than 1 MiB in canonical form, the whole bundle than 32 MiB, or the emission document of the canonical form than its limit: 16 MiB, or the contract's `artifact_bytes`. The document holds source positions, so a query just below that limit as you wrote it can be over it in canonical form |
+| `internal_bundle_mismatch` | the bundle does not give the same query. This is a defect in Pietto: please report it |
 
 Error text never contains a password, driver message, SQL text, value or bundle
 content, and a public error is not chained to the private or driver exception
@@ -1252,11 +1263,9 @@ each parameter as `(name, tag, nullable)` in declaration order, for example
 
 All of these checks run in `execute()`, before any connection.
 
-`export_bundle` keeps the unbound template: the bundle of a query that
-declares parameters has the format marker `pietto.compiled-execution.v2` and
-carries the declared names, types and reads but no value. `load_bundle`
-returns a query with the same `parameters`, and each `execute()` of it binds
-anew (see [Query bundles](#query-bundles)).
+A bundle holds no parameter value. `load_bundle` returns a query with the same
+`parameters`, and each `execute()` of it binds anew (see
+[Query bundles](#query-bundles)).
 
 The saved-result calls take the same `parameters` argument; anything but
 `None` or a dict with string keys is `PIE-R1002` (`PUBLIC_PARAMETERS_TYPE`)
@@ -1304,23 +1313,40 @@ before the workspace opens.
 and three records of 64 lowercase hexadecimal characters each:
 
 - `pin`, the content identity of exactly these bytes;
-- `producer`, the identity of the project's source files, of the query's
-  emission contract (see `compile_query` in [API](#api)) and of the code that
-  built the bytes;
+- `producer`, the identity of the inputs in the bytes and of the code that
+  compiled them;
 - `compatibility`, the identity of the Pietto code that was installed when
   the query was compiled; only installed code with that identity loads and
   runs the bytes.
 
+The bytes are what the compiler read, not what it made of it. A
+`pietto.compiled-execution.v3` bundle is one canonical JSON document with:
+
+- the full text of every module that the query's module imports, directly or
+  through other modules, and of the query's own module. The text is in
+  canonical form: without comments, in one formatting;
+- the emission contract as far as the query reads it (see `compile_query` in
+  [API](#api));
+- the query's module, kind and name, the dialect, the literal policy and the
+  code identity.
+
+`load_bundle` compiles these inputs again. So comments, formatting and modules
+that the query's module does not import leave the bundle and its records as
+they were, and a bundle that is changed after its export is refused: what
+loads is what the inputs named by `producer` compile to. A bundle of the
+example is about 2 KB.
+
 `load_bundle(payload, *, expected_pin, accepted_producer,
 accepted_compatibility)` returns a `CompiledQuery` with `origin` `"bundle"`
 that runs exactly like the query it was exported from: the same SQL, the same
-slots and, for `values=None`, the same values. It reads no project file. Each
-load is a new query, and nothing about an accepted bundle is remembered. A
-query that declares parameters travels as its unbound template under the
-format marker `pietto.compiled-execution.v2`, with the same `parameters`; each
-`execute()` of the loaded query binds them anew. A reader that knows only the
-`pietto.compiled-execution.v1` marker refuses such bytes, and bytes whose
-marker does not match their content are malformed (`PIE-R1008`).
+slots and, for `values=None`, the same values. It reads no project file. A
+load takes about as long as the compile of the query, and an export up to twice
+as long, because it loads its own bytes to check them. Each load is a new query,
+and nothing about an accepted bundle is remembered, so keep the loaded query to
+run it more than once. A query that declares parameters has the same `parameters`
+after the load; each `execute()` binds them anew. The bundles of earlier
+releases (`pietto.compiled-execution.v1` and `.v2`) are not read: export the
+query again.
 
 `bundle_query.py` sits next to `run_query.py` in the example. It builds the
 bundle from `demo-exec` with `bind-safe` literals, then loads it and runs it
@@ -1395,27 +1421,31 @@ A bundle never vouches for itself. Each entry has its own trust basis:
 | Entry | What it trusts | Where that comes from |
 | --- | --- | --- |
 | `compile_query` | the project files under the root you name, read once when compiling, and the installed code | your own project |
-| `load_bundle` | exactly the bytes `expected_pin` names, built from the inputs `accepted_producer` names, for the code `accepted_compatibility` names | your own records, typically taken from `export_bundle` when you build the bundle and kept apart from where the bytes travel |
+| `load_bundle` | exactly the bytes `expected_pin` names, holding the inputs `accepted_producer` names, for the code `accepted_compatibility` names; all three are computed from the bytes or the installed code and compared before anything is compiled | your own records, typically taken from `export_bundle` when you build the bundle and kept apart from where the bytes travel |
 
 - The three records are required keyword arguments without a default. Pietto
   never takes them from the bytes, a file beside them or the environment, and
   it has no function that turns bytes you pass, or the installed code alone,
   into a record: records come only from `export_bundle` of a query that you
-  compiled or loaded yourself. The bundle's own producer and compatibility are
-  compared with yours, never adopted.
-- The pin is a content identity, not a signature. It protects the bytes only
-  when it comes from your own records: whoever can change the bytes can also
-  compute a pin for the changed bytes, and changed bytes loaded with such a pin
-  are accepted. Keep the records where the sender of the bytes cannot change
-  them. Pietto has no signing, registry or revocation. The records are
-  deterministic identities of the content, not secrets: they confirm a guess
-  of the query's literals and names, so where the literals matter, keep the
-  records as confidential as the bundle.
-- A bundle holds the query's literal values, names and the query's emission
-  contract in clear text, nothing of how the contract describes a source the
-  query does not read, and never an access, a premise, a credential or the
-  state of an attempt: exporting before and after attempts gives the same
-  bytes. Treat a bundle like the query's source. Pietto never shows its
+  compiled or loaded yourself. The producer is computed from the bytes and the
+  compatibility is read from them; both are compared with yours, never adopted.
+- The pin and the producer are content identities, not signatures. They
+  protect the bytes only when they come from your own records: whoever can
+  change the bytes can also compute both for the changed bytes, and changed
+  bytes loaded with such records are accepted when they compile. With either
+  record from your own export they are refused. Keep the records where the
+  sender of the bytes cannot change them. Pietto has no signing, registry or
+  revocation. The records are deterministic identities of the content, not
+  secrets: they confirm a guess of the query's literals and names, so where
+  the literals matter, keep the records as confidential as the bundle.
+- A bundle is source: it holds the canonical text of every module that the
+  query's module imports, with its own, in clear text, also the definitions
+  that the query does not read, and the query's emission contract. It holds no
+  comment, no module outside those imports, nothing of how the contract
+  describes a source the query does not read, and never an access, a premise, a
+  credential or the state of an attempt: exporting before and after attempts
+  gives the same bytes. Give a bundle only to those who may read these
+  modules. Pietto never shows its
   content: errors carry category words only, and `repr()` of a `QueryBundle`
   shows only the length of its payload.
 - A loaded query is an ordinary direct query: every `execute()` takes its own
@@ -1423,11 +1453,12 @@ A bundle never vouches for itself. Each entry has its own trust basis:
   sources (`PIE-R1002` otherwise), and the sources are requalified in every
   attempt. No SQL text enters through a bundle: bytes that are not a bundle,
   SQL text included, are refused with `PIE-R1008` even under their own pin.
-- Only queries that `compile_query` can produce are loaded; a bundle with a
-  guard program or a refinement is refused with `PIE-R1004`.
+- Only queries that `compile_query` can produce are loaded, because a load is
+  a compile.
 - The same query of the same project files, contract and literal policy,
   compiled by the same installed code, gives byte-identical bundles wherever
-  the project directory is.
+  the project directory is, and whatever its comments, formatting and
+  modules outside the imports of the query's module are.
 - A bundle loads only while the installed code has the identity that its
   compatibility names. A bundle from other code is refused with `PIE-R1005`,
   and a saved job from other code with `PIE-R1009` (`detail`
@@ -1481,8 +1512,8 @@ refused by it.
 | The access, role, password or premise | Each call uses its own; the server authorizes each attempt. | Not applicable. |
 | Database definitions, privileges or rows | Requalified and authorized in each attempt (`PIE-R2007`, `PIE-R3003`). | Not applicable. |
 | An installed Pietto file or its `RECORD`, including any upgrade | `PIE-R1005` for every query compiled or loaded before; it works again when the code is restored. | The old records: `PIE-R1005`. The old bytes relabeled with the new compatibility: `PIE-R1008`. |
-| The bundle bytes | Nothing for a query already loaded; it keeps what it loaded. | Changed bytes under the old pin: `PIE-R1007` (`PIE-R1008` when the change breaks the bracket nesting that is checked before hashing). |
-| The project's source files or contract | Nothing for a query already compiled: it is a snapshot, and the edits take effect with the next `compile_query`. | A new export has another producer and pin; records of two exports mixed together are refused (`PIE-R1007`, `PIE-R1008`). A change only to how the contract describes sources the query does not read, or only to its formatting, keeps the producer and pin, so that query's bundle and saved jobs stay valid. |
+| The bundle bytes | Nothing for a query already loaded; it keeps what it loaded. | Changed bytes under the old pin: `PIE-R1007`. Under a new pin and the old producer: `PIE-R1008`. |
+| The project's source files or contract | Nothing for a query already compiled: it is a snapshot, and the edits take effect with the next `compile_query`. | A new export has another producer and pin; records of two exports mixed together are refused (`PIE-R1007`, `PIE-R1008`). A change only to comments, to formatting, to modules that the query's module does not import, or to how the contract describes sources the query does not read keeps the producer and pin, so that query's bundle and saved jobs stay valid. |
 
 ## Bounded Collect and Unnest
 
@@ -1494,7 +1525,7 @@ one collection while the result retains another collection. Named and imported
 producers, ordinary JOIN carry, scalar filtering and header parameters preserve
 the whole nested field. Grouped child producers are admitted; a collection itself
 is never a scalar grouping, comparison or ordering key. The public live path
-uses the compiled graph, as does a loaded source-free bundle.
+uses the compiled graph, as does a loaded bundle.
 
 Each collection keeps its child's authored ordering, including the documented
 lack of a tie-break guarantee. A missing outer-JOIN container is `None`, distinct
@@ -2281,7 +2312,7 @@ the no-state statement below.
 | `import pietto.execution` | none | whether `OPENSSL_ia32cap` or `OPENSSL_armcap` is in `os.environ`, before the extension loads (see below); Python modules; reading any name but `PostgresAccess`, `MySQLAccess`, `DuckDBArrowInput`, `SQLiteFileInput`, `PostgresDeploymentPremise`, `MySQLDeploymentPremise` and `ExecutionLimits` first imports its owner and `hashlib`, which lets CPython's OpenSSL read `OPENSSL_CONF` or the system `openssl.cnf` | none | no driver, no PyArrow, no saved-result job module (reading a saved-result name such as `save` or `create_workspace` first imports its owner) |
 | `compile_query(...)` | none; no schema is read | `pietto.toml`, the selected sources and the contract under the project root; the installed Pietto files and the `pietto` distribution's `RECORD` | none | none |
 | attributes, `repr()` of the value objects, `CompiledQuery`, `QueryBundle` and an unopened handle | none | none | none | none |
-| `export_bundle(...)` | none | none; the bytes are encoded in memory | none | none |
+| `export_bundle(...)` | none | none; the bytes are encoded and compiled in memory | none | none |
 | `load_bundle(...)` | none | the installed Pietto files and the `RECORD` of the `pietto` distribution, for the code identity; no project file, nothing looked up next to the bytes and no environment variable | none | none |
 | `execute(...)`, with or without `values` | none | the installed code and its `RECORD` again, to bind afresh | none | none |
 | `pa.schema(result)` | none | the `METADATA` and `RECORD` of pyarrow | none | PyArrow 26.0.1 if it was not already imported |
@@ -2427,11 +2458,9 @@ or a successful semantic check alone establishes none of those premises.
   results follows their separate format, code-identity and trust contract;
   rerunning is a new database execution (see
   [upgrading](project-package.md#installing-a-release)).
-- The pin of a bundle is a content identity, not a signature, and protects the
-  bytes only when it comes from your own records. There is no signing,
-  registry or revocation.
-- Bundles with a guard program or a refinement, which `compile_query` does not
-  produce, are refused (`PIE-R1004`).
+- The pin and the producer of a bundle are content identities, not signatures,
+  and protect the bytes only when they come from your own records. There is no
+  signing, registry or revocation.
 - R2 checks every page against its own reading of native SQL. Its existing
   unsupported expression domain includes conditional CASE, BETWEEN,
   literal-list IN, CAST, scalar calls other than `now()` and NOT, and R2 does

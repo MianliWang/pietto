@@ -183,8 +183,14 @@ fn format_source_with(
 pub fn canonical_source(source: &str) -> Result<String, FormatRefusedError> {
     let formatted = format_source(source, None)?.source;
     let text = formatted.and_then(|formatted| canonical_text(&formatted));
-    text.filter(|text| canonical_text(text).as_ref() == Some(text))
+    text.filter(|text| is_canonical_source(text))
         .ok_or_else(|| FormatRefusedError("the source has no canonical text".to_owned()))
+}
+
+/// Whether `source` is its own [`canonical_source`], at a third of that call's cost.
+#[must_use]
+pub fn is_canonical_source(source: &str) -> bool {
+    canonical_text(source).as_deref() == Some(source)
 }
 
 /// Whether a `(` after the token opens its arguments: a name, or a keyword used like one.

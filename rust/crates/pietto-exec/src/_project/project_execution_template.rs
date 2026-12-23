@@ -108,6 +108,11 @@ pub struct ExecutionTemplate {
     pub guarded: Option<Arc<GuardedPreparation>>,
     pub parameters: Vec<Arc<ExecutionParameter>>,
 }
+impl std::fmt::Debug for ExecutionTemplate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ExecutionTemplate")
+    }
+}
 impl PartialEq for ExecutionTemplate {
     /// Python identity (`eq=False` or a plain class).
     fn eq(&self, other: &Self) -> bool {
@@ -678,8 +683,6 @@ fn _bind(
 /// job store writes each through `_wire`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompiledBindingDescription {
-    pub content_pin: String,
-    pub producer: String,
     pub compatibility: Vec<CompiledValue>,
     pub query: Vec<CompiledValue>,
     pub binding_reference: String,
@@ -704,8 +707,6 @@ impl CompiledBindingDescription {
         let text = |s: &String| CompiledValue::Str(s.clone());
         let tuple = |v: &Vec<CompiledValue>| CompiledValue::Tuple(v.clone());
         vec![
-            ("content_pin", text(&self.content_pin)),
-            ("producer", text(&self.producer)),
             ("compatibility", tuple(&self.compatibility)),
             ("query", tuple(&self.query)),
             ("binding_reference", text(&self.binding_reference)),
@@ -889,9 +890,7 @@ pub fn describe_compiled_binding(
             Ok(CompiledValue::Tuple(item))
         };
         Ok(CompiledBindingDescription {
-            content_pin: root.expected_pin.clone(),
-            producer: root.accepted_producer.clone(),
-            compatibility: root.accepted_compatibility.clone(),
+            compatibility: root.description.compatibility.clone(),
             query: vec![
                 CompiledValue::Address(root.description.query.clone()),
                 get(entry, "declaration")?,
@@ -939,31 +938,6 @@ pub fn describe_compiled_binding(
     })
 }
 
-/// py: `_project/project_execution_template.py:508`
-/// Exact protected vectors within one accepted query/build namespace.
-///
-/// # Errors
-/// Either binding's `describe_compiled_binding` refusal.
-pub fn compatible_compiled_values(
-    left: &Arc<ExecutionBinding>,
-    right: &Arc<ExecutionBinding>,
-    route: &str,
-) -> Result<bool, Raised> {
-    pietto_project_base::_project::project_verification_scope::entry(|| {
-        let a = describe_compiled_binding(left, route)?;
-        let b = describe_compiled_binding(right, route)?;
-        let unreferenced = |d: CompiledBindingDescription| CompiledBindingDescription {
-            binding_reference: String::new(),
-            ..d
-        };
-        Ok(unreferenced(a) == unreferenced(b)
-            && check::atoms_eq(
-                &[left.values.as_slice(), &left.parameters].concat(),
-                &[right.values.as_slice(), &right.parameters].concat(),
-            ))
-    })
-}
-
 /// A compiled schema refusal as the raised exception (`CompiledError` and its category, or the
 /// Python class).
 pub(crate) fn schema_raised(error: SchemaError) -> Raised {
@@ -997,18 +971,17 @@ fn compiled_artifact(
 
 /// py: `_project/project_execution_template.py:522`
 /// Prepare this accepted compiled structure without any source lookup. `supported` is
-/// `project_compiled_loading.supported_compatibility()`, the composition root's code identity
-/// (crate-dag 4.2: a context value).
+/// `supported_compatibility()`, the composition root's code identity (crate-dag 4.2: a context
+/// value).
 pub fn prepare_compiled_template(
     root: &Arc<CompiledProjectInput>,
     supported: &[CompiledValue],
 ) -> Result<Arc<ExecutionTemplate>, Raised> {
     use pietto_compiled::_project::project_compiled_lowering::emit_compiled;
-    use pietto_compiled::_project::project_compiled_verification::verify_source_query;
     use pietto_project_base::_project::project_compiled_schema::{Address, ScalarValue};
     pietto_project_base::_project::project_verification_scope::entry(|| {
         root.verify().map_err(schema_raised)?;
-        if root.accepted_compatibility != supported {
+        if root.description.compatibility != supported {
             return Err(binding_raised("COMPILED_COMPATIBILITY"));
         }
         let record = |address: Option<&Address>| {
@@ -1036,7 +1009,6 @@ pub fn prepare_compiled_template(
             emit_compiled(root, &values, None, &crate::ports::ExecArtifactPortImpl)
                 .map_err(schema_raised)?,
         );
-        verify_source_query(&root.description).map_err(schema_raised)?;
         let policy = record(Some(&Address::new("policy", 0)))?;
         let guarded = match policy.get("guarded").map_err(schema_raised)? {
             CompiledValue::None => false,
@@ -1089,7 +1061,7 @@ pub fn prepare_live_template(
             crate::_project::project_refinement_verification::verify_refinement(refinement)?;
         }
         let check = Arc::new(DescriptionCheckImpl(crate::ports::ExecArtifactPortImpl));
-        let built = build_compiled(
+        let root = build_compiled(
             &base.arena,
             base,
             guarded,
@@ -1099,6 +1071,6 @@ pub fn prepare_live_template(
             check,
         )
         .map_err(schema_raised)?;
-        prepare_compiled_template(&built.root, supported)
+        prepare_compiled_template(&root, supported)
     })
 }

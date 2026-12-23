@@ -148,7 +148,7 @@ def preflight_refusals(execution: Any, inputs: Inputs) -> None:
             accepted_producer=bundle.producer,
             accepted_compatibility=bundle.compatibility,
         ),
-        "COMPILED_CONTENT_PIN",
+        "bundle_pin_mismatch",
     )
     _refused(
         lambda: execution.open_workspace(

@@ -1217,13 +1217,14 @@ fn guarded_exports() -> std::collections::HashMap<i64, Value> {
     .collect()
 }
 
-/// `build_compiled(prepared.artifact, guarded=prepared)` against the oracle's payload, pin and
-/// producer (the dump's compatibility is the supported one); `None` when equal.
+/// `build_compiled(prepared.artifact, guarded=prepared)` against the oracle's payload (the
+/// dump's compatibility is the supported one); `None` when equal.
 fn guarded_export(prepared: &Arc<GuardedPreparation>, line: &Value) -> Option<String> {
     use pietto_compiled::_project::project_compiled_build::build_compiled;
     use pietto_compiled::ports::DescriptionCheckImpl;
     use pietto_exec::ports::ExecArtifactPortImpl;
     use pietto_project_base::_project::project_compiled_schema::Value as CompiledValue;
+    use pietto_project_base::_project::recorded_payload::encode;
     if let Some(error) = get(line, "build") {
         return Some(format!("the oracle refused it: {error:?}"));
     }
@@ -1252,15 +1253,14 @@ fn guarded_export(prepared: &Arc<GuardedPreparation>, line: &Value) -> Option<St
         Ok(built) => built,
         Err(error) => return Some(format!("refused: {error:?}")),
     };
-    let payload: String = built.payload.iter().map(|b| format!("{b:02x}")).collect();
-    let want = (
-        s(get(line, "raw").expect("raw")),
-        s(get(line, "pin").expect("pin")),
-    );
-    if payload != want.0 {
-        let at = (payload.bytes().zip(want.0.bytes()))
+    let producer = s(get(line, "producer").expect("producer"));
+    let payload = encode(&built.description, &producer).expect("the recorded text");
+    let payload: String = payload.iter().map(|b| format!("{b:02x}")).collect();
+    let want = s(get(line, "raw").expect("raw"));
+    (payload != want).then(|| {
+        let at = (payload.bytes().zip(want.bytes()))
             .position(|(a, b)| a != b)
-            .unwrap_or(payload.len().min(want.0.len()))
+            .unwrap_or(payload.len().min(want.len()))
             / 2;
         let text = |hex: &str| -> String {
             let bytes: Vec<u8> = (0..hex.len())
@@ -1270,25 +1270,24 @@ fn guarded_export(prepared: &Arc<GuardedPreparation>, line: &Value) -> Option<St
             String::from_utf8_lossy(&bytes[at.saturating_sub(120)..(at + 120).min(bytes.len())])
                 .into_owned()
         };
-        return Some(format!(
+        format!(
             "payload byte {at}:\n  rust:   {}\n  oracle: {}",
             text(&payload),
-            text(&want.0)
-        ));
-    }
-    (built.pin != want.1 || built.producer != s(get(line, "producer").expect("producer")))
-        .then(|| "pin or producer".to_owned())
+            text(&want)
+        )
+    })
 }
 
-/// `program_facts` of the guarded compiled root the oracle exported for this case: its payload
-/// loaded, prepared twice with `prepare_compiled_template` (the second one is the foreign
+/// `program_facts` of the guarded compiled root the oracle exported for this case: the root of
+/// its description, prepared twice with `prepare_compiled_template` (the second one is the foreign
 /// program), as `tools/compiled/dump_guarded.py` records `program`.
 fn compiled_program(line: &Value) -> Value {
-    use pietto_compiled::_project::project_compiled_loading::load_compiled;
     use pietto_compiled::ports::DescriptionCheckImpl;
     use pietto_exec::_project::project_execution_template::prepare_compiled_template;
     use pietto_exec::ports::ExecArtifactPortImpl;
     use pietto_project_base::_project::project_compiled_schema::Value as CompiledValue;
+    use pietto_project_base::_project::recorded_payload::decode;
+    use pietto_project_core::_project::model::CompiledProjectInput;
     let raw = s(get(line, "raw").expect("raw"));
     let raw: Vec<u8> = (0..raw.len())
         .step_by(2)
@@ -1303,16 +1302,12 @@ fn compiled_program(line: &Value) -> Value {
             _ => CompiledValue::Str(s(item)),
         })
         .collect();
-    let root = load_compiled(
-        &raw,
-        &s(get(line, "pin").expect("pin")),
-        &s(get(line, "producer").expect("producer")),
-        &compatibility,
-        &compatibility,
+    let (description, _) = decode(&raw).expect("the oracle's description");
+    let root = CompiledProjectInput::new(
+        Arc::new(description),
         Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl)),
-        &ExecArtifactPortImpl,
     )
-    .expect("the oracle's root loads");
+    .expect("the oracle's root");
     let guarded = || {
         prepare_compiled_template(&root, &compatibility)
             .expect("template")

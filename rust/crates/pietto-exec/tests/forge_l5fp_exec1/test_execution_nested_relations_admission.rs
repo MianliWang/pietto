@@ -7,7 +7,6 @@
 use std::sync::Arc;
 
 use pietto_compiled::_project::project_compiled_build::build_compiled;
-use pietto_compiled::_project::project_compiled_loading::load_compiled;
 use pietto_compiled::_project::project_compiled_lowering::emit_compiled;
 use pietto_compiled::ports::DescriptionCheckImpl;
 use pietto_drivers::Value as DriverValue;
@@ -107,32 +106,21 @@ fn live(key: &str) -> Artifact {
     Artifact::EmissionArtifact(built(key).artifact.clone().expect("an artifact"))
 }
 
-/// `emit_compiled(load_compiled(build_compiled(artifact)), ())`.
+/// `emit_compiled(build_compiled(artifact), ())`.
 fn compiled(artifact: &Artifact) -> Artifact {
     let ArtifactFields::Project(base) = artifact.fields() else {
         panic!("a live artifact")
     };
-    let check = Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl));
-    let build = build_compiled(
+    let loaded = build_compiled(
         &base.arena,
         base,
         None,
         None,
         &ExecArtifactPortImpl,
         supported(),
-        check.clone(),
+        Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl)),
     )
     .unwrap_or_else(|e| panic!("build_compiled: {e:?}"));
-    let loaded = load_compiled(
-        &build.payload,
-        &build.pin,
-        &build.producer,
-        &build.compatibility,
-        &supported(),
-        check,
-        &ExecArtifactPortImpl,
-    )
-    .unwrap_or_else(|e| panic!("load_compiled: {e:?}"));
     let (emitted, _) = emit_compiled(&loaded, &[], None, &ExecArtifactPortImpl)
         .unwrap_or_else(|e| panic!("emit_compiled: {e:?}"));
     Artifact::CompiledEmissionArtifact(emitted)
@@ -693,7 +681,7 @@ fn template_operations(
 }
 
 /// The manifest's `bag_one` guarded preparation as a compiled template
-/// (`prepare_compiled_template(build_compiled(artifact, guarded=guarded).root)`).
+/// (`prepare_compiled_template(build_compiled(artifact, guarded=guarded))`).
 fn guarded_template() -> Arc<pietto_exec::_project::project_execution_template::ExecutionTemplate> {
     let prepared = crate::forge_l5fp_exec1::forge_l5fp_exec1::common::try_record(0)
         .unwrap_or_else(|e| panic!("bag_one: {:?}", e.category));
@@ -711,7 +699,7 @@ fn guarded_template() -> Arc<pietto_exec::_project::project_execution_template::
     )
     .unwrap_or_else(|e| panic!("build_compiled: {e:?}"));
     pietto_exec::_project::project_execution_template::prepare_compiled_template(
-        &built.root,
+        &built,
         &supported(),
     )
     .unwrap_or_else(|e| panic!("prepare_compiled_template: {e:?}"))

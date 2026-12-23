@@ -413,7 +413,6 @@ pub fn merge_retained_components<E: ExecArtifactPort>(
         .collect();
     let result = Description {
         compatibility: primary.compatibility.clone(),
-        producer: primary.producer.clone(),
         query: selected.address.clone(),
         members,
     };

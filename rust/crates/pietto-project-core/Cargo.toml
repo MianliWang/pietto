@@ -36,8 +36,9 @@ pyvalue = { path = "../pyvalue" }
 sha2 = { version = "=0.11.3", default-features = false }
 
 [dev-dependencies]
-# Forge ports drive races through this crate's re-checks (`path_trust::seam`).
-pietto-project-base = { path = "../pietto-project-base", features = ["forge-hooks"] }
+# Forge ports drive races through this crate's re-checks (`path_trust::seam`); fixtures hold recorded
+# payloads (`forge-records`).
+pietto-project-base = { path = "../pietto-project-base", features = ["forge-hooks", "forge-records"] }
 ruzstd = { version = "=0.9.1", default-features = false, features = ["std"] }
 # Forge ports (L5, INDEX §3): build structures from project source text through a dev edge only.
 # Enable the counters through this dev edge even when testing this crate alone.

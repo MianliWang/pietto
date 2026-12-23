@@ -610,6 +610,8 @@ fn test_a_forged_template_or_another_code_identity_is_refused() {
         _slots: query._slots.clone(),
         _parameters: query._parameters.clone(),
         _package_root: query._package_root,
+        _inputs: None,
+        _bundled: Default::default(),
     };
     let x = Path::new("x.db");
     assert!(Call::good(&query, x).run().is_ok(), "the genuine template");

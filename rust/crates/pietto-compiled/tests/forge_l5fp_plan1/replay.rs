@@ -4,17 +4,19 @@
 //!
 //! For direct and let-expanded arithmetic extrema the source-law forgeries now use
 //! a remainder. A renamed product or sum is a valid expression on its own, but still
-//! fails export against the original statement and loading under the original pin.
+//! fails export against the original statement.
 //!
 //! Each recorded case runs again in Rust, call by call:
 //! - `build_compiled(artifact)`: the artifact is emitted again from the recorded project (the owner
 //!   whose SQL is the oracle's), built, and its description, given the oracle's producer and
-//!   compatibility, must encode to the oracle's pin (the same records, byte for byte); a build the
-//!   test made under a monkeypatch (the stub route: Rust has no bypass) is the recorded payload.
+//!   compatibility, must have the oracle's pin in 0.2.3's text (the same records, byte for byte); a
+//!   build the test made under a monkeypatch (the stub route: Rust has no bypass) is the recorded
+//!   description.
 //! - `load_compiled(forged)`: the forgery is the records it changed in its base build's
-//!   description; they are applied to the Rust build's description, encoded, pinned and loaded.
-//!   A payload that does not decode is loaded as recorded.
-//! - `emit_compiled(root, ())` and `load_bundle(...)` (the public half, where the binary has it).
+//!   description; they are applied to the Rust build's description, which is verified as a root.
+//! - `load_bundle(...)`: the same root and its SQL, for no bundle holds a description any more. The
+//!   four calls under another content pin have no such call.
+//! - `emit_compiled(root, ())`.
 //! - `derive_compiled_semantics(root, values)` and `verify_compiled_semantics(derived)` (iteration
 //!   3); a verified value that no recorded derivation made is the last emitted candidate's (its root
 //!   and values derived again).
@@ -30,7 +32,6 @@
 use std::sync::{Arc, OnceLock};
 
 use pietto_compiled::_project::project_compiled_build::build_compiled;
-use pietto_compiled::_project::project_compiled_loading::load_compiled;
 use pietto_compiled::_project::project_compiled_lowering::emit_compiled;
 use pietto_compiled::_project::project_compiled_verification::{verify_description, verify_export};
 use pietto_compiled::ports::DescriptionCheckImpl;
@@ -44,8 +45,9 @@ use pietto_plan::_project::project_sql_plan::build_project_sql_plan;
 use pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralPolicy;
 use pietto_plan::_project::project_sql_plan_verification::verify_project_sql_plan;
 use pietto_project_base::_project::project_compiled_schema::{
-    self as schema, Description, SchemaError, Value as CompiledValue,
+    self as schema, Description, ScalarValue, SchemaError, Value as CompiledValue,
 };
+use pietto_project_base::_project::recorded_payload::{decode, encode};
 use pietto_project_core::_project::model::CompiledProjectInput;
 use pietto_project_core::_project::module_catalog::occ_def_name;
 use pietto_project_core::_project::project_completed_semantics::with_project_single_match_requests;
@@ -68,10 +70,6 @@ use pyvalue::{PyInt, PyStr};
 
 use crate::common::Exec;
 use crate::forge_l5fp_plan1::lane::{Case, get, int, list, project, supported, text};
-
-/// `load_bundle(payload, pin, producer, compatibility, supported)`: `Ok` or `(code, detail)`.
-pub type Bundle<'a> =
-    &'a dyn Fn(&[u8], &str, &str, &str, &[CompiledValue]) -> Result<(), (String, String)>;
 
 fn fixture() -> &'static Json {
     static FIXTURE: OnceLock<Json> = OnceLock::new();
@@ -259,10 +257,29 @@ fn py_values(json: &Json) -> Vec<PyValue> {
         .collect()
 }
 
-/// A build's description and what loads of it accept.
-struct Base {
-    description: Description,
-    supported: Vec<CompiledValue>,
+/// The root of a description, whatever wrote it.
+fn rooted(description: Description) -> Result<Arc<CompiledProjectInput>, SchemaError> {
+    CompiledProjectInput::new(Arc::new(description), Arc::new(DescriptionCheckImpl(Exec)))
+}
+
+/// Each slot's literal value, as the template of a compiled query first binds them.
+fn literal_values(root: &CompiledProjectInput) -> Vec<PyValue> {
+    let scalar = |slot: &schema::Record| {
+        let literal = slot.get("literal").expect("literal").address();
+        match root.records[literal.expect("an address")].get("value") {
+            Ok(CompiledValue::Scalar(scalar)) => match &scalar.value {
+                ScalarValue::Bool(b) => PyValue::Bool(*b),
+                ScalarValue::Int(i) => PyValue::Int(PyInt::from(*i)),
+                ScalarValue::Float(f) => PyValue::Float(*f),
+                ScalarValue::Str(s) => PyValue::Str(PyStr::from(s.as_str())),
+            },
+            other => panic!("slot literal {other:?}"),
+        }
+    };
+    (root.description.records())
+        .filter(|record| record.address.kind == "slot")
+        .map(scalar)
+        .collect()
 }
 
 fn record(change: &Json) -> (schema::Address, Vec<CompiledValue>) {
@@ -333,7 +350,7 @@ fn grouped_decimal_sum(mut case: Case) -> Description {
         Arc::new(DescriptionCheckImpl(Exec)),
     )
     .expect("compile max(amount)");
-    let mut description = schema::decode(&built.payload).expect("decode max(amount)");
+    let mut description = (*built.description).clone();
     let mut aggregates = description
         .members
         .iter_mut()
@@ -354,8 +371,6 @@ pub struct Replayed {
     pub calls: usize,
     /// Calls the test made under a monkeypatch (not replayed).
     pub patched: usize,
-    /// `load_bundle` calls (not replayed without `bundle`).
-    pub bundles: usize,
     /// `verify_description` calls of a value with no wire form or no base build.
     pub unreplayable: usize,
     /// Calls replayed under the caller's replacements.
@@ -374,11 +389,10 @@ impl std::fmt::Debug for Replayed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "cases {} calls {} patched {} bundles {} unreplayable {} hooked {} semantic {:?} emitted {}",
+            "cases {} calls {} patched {} unreplayable {} hooked {} semantic {:?} emitted {}",
             self.cases,
             self.calls,
             self.patched,
-            self.bundles,
             self.unreplayable,
             self.hooked,
             self.semantic,
@@ -393,16 +407,12 @@ impl std::fmt::Debug for Replayed {
 pub type Install<'a> = &'a dyn Fn(&Json, &[String]) -> Option<Vec<Box<dyn std::any::Any>>>;
 
 /// Replays every recorded case of `function`; panics at the first call that ends otherwise.
-pub fn replay_with(function: &str, bundle: Option<Bundle<'_>>) -> Replayed {
-    replay_hooked(function, bundle, None)
+pub fn replay_with(function: &str) -> Replayed {
+    replay_hooked(function, None)
 }
 
 /// `replay_with`, a call made under monkeypatches replayed under `install`'s replacements.
-pub fn replay_hooked(
-    function: &str,
-    bundle: Option<Bundle<'_>>,
-    install: Option<Install<'_>>,
-) -> Replayed {
+pub fn replay_hooked(function: &str, install: Option<Install<'_>>) -> Replayed {
     let files: Vec<(String, String)> = (list(get(fixture(), "files")).iter())
         .map(|pair| (text(&list(pair)[0]), text(&list(pair)[1])))
         .collect();
@@ -429,7 +439,7 @@ pub fn replay_hooked(
                 text(get(get(case, "params"), "name")).as_str(),
                 "'reader_where_chain'" | "'reader_let_membership'"
             );
-        let mut bases: Vec<Option<Base>> = Vec::new();
+        let mut bases: Vec<Option<Description>> = Vec::new();
         let mut roots: Vec<Option<Arc<CompiledProjectInput>>> = Vec::new();
         let mut derived: Vec<Option<Arc<CompiledCompletedSemanticResult>>> = Vec::new();
         let mut artifacts: Vec<Option<Arc<EmissionOutcome>>> = Vec::new();
@@ -502,118 +512,62 @@ pub fn replay_hooked(
                         );
                     } else {
                         let built = built.unwrap_or_else(|e| panic!("{at}: build {e:?}"));
-                        let description = schema::decode(&built.payload).expect("decode");
-                        let mut probe = description.clone();
-                        probe.producer = text(get(event, "producer"));
+                        let mut probe = (*built.description).clone();
                         probe.compatibility = compatibility(get(event, "compatibility"));
-                        let bytes = schema::encode(&probe).expect("encode");
+                        let producer = text(get(event, "producer"));
+                        let bytes = encode(&probe, &producer).expect("encode");
                         if let Ok(path) = std::env::var("L5FP_PLAN1_DUMP") {
                             std::fs::write(format!("{path}-{c}-{i}.json"), &bytes).expect("dump");
                         }
-                        let pin = schema::content_pin(&bytes);
                         assert_eq!(
-                            pin.expect("pin"),
+                            schema::content_pin(&bytes),
                             text(get(event, "pin")),
                             "{at}: the Rust build's records are not the oracle's"
                         );
-                        root = Some(built.root.clone());
-                        base = Some(Base {
-                            description: if grouped_sum {
-                                grouped_decimal_sum(case)
-                            } else {
-                                description
-                            },
-                            supported: supported(),
+                        base = Some(if grouped_sum {
+                            grouped_decimal_sum(case)
+                        } else {
+                            (*built.description).clone()
                         });
+                        root = Some(built);
                         made = Some(outcome.clone());
                     }
                 }
                 "build" => {
-                    let raw = blob(get(event, "payload"));
-                    let description = schema::decode(&raw).expect("decode");
-                    let accepted = description.compatibility.clone();
-                    let loaded = load_compiled(
-                        &raw,
-                        &text(get(event, "pin")),
-                        &description.producer,
-                        &accepted,
-                        &accepted,
-                        check(),
-                        &Exec,
-                    );
+                    let (description, _) = decode(&blob(get(event, "payload"))).expect("decode");
+                    base = Some(description.clone());
+                    let loaded = rooted(description);
                     root = Some(loaded.unwrap_or_else(|e| panic!("{at}: stub build {e:?}")));
-                    base = Some(Base {
-                        description,
-                        supported: accepted,
-                    });
                 }
+                "load" | "load_bundle" if !flag(get(event, "pin_ok")) => counts.calls -= 1,
                 "load" | "load_bundle" => {
-                    let (raw, producer, accepted, supported_) = if has(event, "base") {
-                        let from = bases[int(get(event, "base"))].as_ref().expect("base");
-                        let forged = if grouped_sum {
-                            from.description.clone()
-                        } else {
-                            applied(&from.description, get(event, "diff"))
-                        };
-                        let raw = schema::encode(&forged).expect("encode");
-                        (
-                            raw,
-                            forged.producer.clone(),
-                            forged.compatibility.clone(),
-                            from.supported.clone(),
-                        )
+                    let from = bases[int(get(event, "base"))].as_ref().expect("base");
+                    let forged = if grouped_sum {
+                        from.clone()
                     } else {
-                        let accepted = get(event, "accepted");
-                        let accepted = match accepted {
-                            Json::Array(_) => compatibility(accepted),
-                            other => vec![CompiledValue::str(&text(other))],
-                        };
-                        let producer = text(get(event, "producer"));
-                        (
-                            blob(get(event, "payload")),
-                            producer,
-                            accepted.clone(),
-                            accepted,
-                        )
+                        applied(from, get(event, "diff"))
                     };
-                    let pin = if flag(get(event, "pin_ok")) {
-                        schema::content_pin(&raw).expect("pin")
-                    } else {
-                        text(get(&events[int(get(event, "base"))], "pin"))
-                    };
+                    let loaded = rooted(forged);
+                    let outcome = get(event, "outcome");
                     if call == "load" {
-                        let loaded = load_compiled(
-                            &raw,
-                            &pin,
-                            &producer,
-                            &accepted,
-                            &supported_,
-                            check(),
-                            &Exec,
-                        );
-                        let found = raised(&loaded);
-                        let wanted = expected(get(event, "outcome"));
+                        let (found, wanted) = (raised(&loaded), expected(outcome));
                         assert!(
                             same(&found, &wanted),
                             "{at}: load: rust {found:?} oracle {wanted:?}"
                         );
                         root = loaded.ok();
-                    } else if let Some(bundle) = bundle {
-                        let digest = match accepted.last() {
-                            Some(CompiledValue::Str(s)) => s.to_string(),
-                            other => panic!("{at}: compatibility {other:?}"),
-                        };
-                        let found = bundle(&raw, &pin, &producer, &digest, &supported_);
-                        let outcome = get(event, "outcome");
+                    } else {
+                        let prepared = loaded.and_then(|root| {
+                            emit_compiled(&root, &literal_values(&root), None, &Exec)
+                        });
+                        let found = raised(&prepared).map(|(_, category)| category);
                         let wanted = match outcome {
-                            _ if independent_reader => Ok(()),
-                            Json::Str(_) => Ok(()),
-                            _ => Err((text(get(outcome, "code")), text(get(outcome, "detail")))),
+                            Json::Object(_) if !independent_reader => {
+                                Some(text(get(outcome, "detail")))
+                            }
+                            _ => None,
                         };
                         assert_eq!(found, wanted, "{at}: load_bundle");
-                    } else {
-                        counts.calls -= 1;
-                        counts.bundles += 1;
                     }
                 }
                 "verify_description" if has(event, "unreplayable") => {
@@ -622,7 +576,7 @@ pub fn replay_hooked(
                 }
                 "verify_description" => {
                     let from = bases[int(get(event, "base"))].as_ref().expect("base");
-                    let forged = applied(&from.description, get(event, "diff"));
+                    let forged = applied(from, get(event, "diff"));
                     let verified = verify_description(&forged, &Exec);
                     let found = raised(&verified);
                     let wanted = expected(get(event, "outcome"));
@@ -633,7 +587,7 @@ pub fn replay_hooked(
                 }
                 "verify_export" => {
                     let from = bases[int(get(event, "base"))].as_ref().expect("base");
-                    let forged = applied(&from.description, get(event, "diff"));
+                    let forged = applied(from, get(event, "diff"));
                     let outcome = artifacts[int(get(event, "artifact"))].as_ref();
                     let artifact = (outcome.expect("artifact").artifact.as_ref())
                         .and_then(|a| a.base())
@@ -736,14 +690,14 @@ pub fn replay_hooked(
     counts
 }
 
-/// `replay_with(function, bundle)`, every recorded call replayed (none made under a monkeypatch,
-/// no `load_bundle` left for another binary, no value without a wire form).
-pub fn replayed(function: &str, bundle: Option<Bundle<'_>>) -> Replayed {
-    let counts = replay_with(function, bundle);
+/// `replay_with(function)`, every recorded call replayed (none made under a monkeypatch, no value
+/// without a wire form).
+pub fn replayed(function: &str) -> Replayed {
+    let counts = replay_with(function);
     assert!(counts.calls > 0, "{function}: nothing replayed");
     assert_eq!(
-        (counts.patched, counts.bundles, counts.unreplayable),
-        (0, 0, 0),
+        (counts.patched, counts.unreplayable),
+        (0, 0),
         "{function}: {counts:?}"
     );
     counts

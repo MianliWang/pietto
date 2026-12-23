@@ -8,9 +8,7 @@ use std::cell::Cell;
 use std::sync::Arc;
 
 use pietto_ast::ast_nodes::Ast;
-use pietto_compiled::_project::project_compiled_loading::load_compiled;
 use pietto_compiled::_project::project_compiled_lowering::emit_compiled;
-use pietto_compiled::ports::DescriptionCheckImpl;
 use pietto_emit::_project::forge_hooks::{original, patch};
 use pietto_emit::_project::project_sql_emission::{
     EmissionArtifact, EmissionArtifactBase, EmissionOutcome,
@@ -39,7 +37,7 @@ use pietto_project_core::_project::module_catalog::occ_def_name;
 use pietto_results::_project::project_result_output::prepare_output;
 
 use super::common::{build, document, get, policy, s};
-use crate::forge::{artifact, emission, project, supported};
+use crate::forge::{artifact, emission, project};
 
 /// `FAMILIES[family]` of the four ranks and buckets: (family, call, spelling).
 const RANKS: [(&str, &str, &str); 4] = [
@@ -143,16 +141,7 @@ fn test_each_reader_refuses_a_rank_cast_for_the_other_target() {
                 "{case}: {sql}"
             );
             let built = build(&artifact(&outcome));
-            let replayed = load_compiled(
-                &built.payload,
-                &built.pin,
-                &built.producer,
-                &built.compatibility,
-                &supported(),
-                Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl)),
-                &ExecArtifactPortImpl,
-            )
-            .and_then(|loaded| emit_compiled(&loaded, &[], None, &ExecArtifactPortImpl));
+            let replayed = emit_compiled(&built, &[], None, &ExecArtifactPortImpl);
             match replayed {
                 Err(SchemaError::Compiled(error)) => {
                     assert_eq!(error.0, "COMPILED_WINDOW_AGGREGATE_CASTS", "{case}");

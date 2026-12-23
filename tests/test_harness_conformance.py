@@ -183,29 +183,84 @@ def test_the_comparator_sees_each_damage_kind(cells) -> None:
 
 
 def _masked_cell(cells, register) -> str:
-    """A cell of the masked row: only the build identity differs from its anchor."""
+    """A cell of the masked row: only the bundle differs from its anchor."""
     (row,) = [r for r in register["row"] if r["id"] == "RG-0001"]
     return next(i for i in cells.ids if i in row["cells"])
 
 
-def test_the_identity_mask_hides_only_well_formed_identities(
+def _printed(frames: dict[bytes, bytes]) -> bytes:
+    return b"".join(compare.frame(k.decode(), v) for k, v in frames.items())
+
+
+def _rebuilt(frames: dict[bytes, bytes], payload: bytes) -> dict[bytes, bytes]:
+    """``frames`` with ``payload`` and the pin and producer that it gives."""
+
+    size = len(payload).to_bytes(8, "big")
+    pin = compare.sha(compare.CONTENT_DOMAIN + size + payload)
+    producer = compare.sha(compare.BUILD_DOMAIN + payload)
+    return {
+        **frames,
+        b"bundle.payload": payload,
+        b"bundle.pin": pin.encode(),
+        b"bundle.producer": producer.encode(),
+    }
+
+
+def test_the_bundle_masks_hide_only_a_well_formed_bundle(
     cells, register, tmp_path
 ) -> None:
+    """The reference release's bundle has another format, so a bundle cell differs from its
+    stored outcome in the four ``bundle.*`` frames; what it prints of the live and of the loaded
+    query is compared with the reference's digest, and so are its exit code and stderr."""
     ident = _masked_cell(cells, register)
     current, blobs = run.run_cell(cells, sys.executable, ident, tmp_path / "w")
     stdout = blobs[current["stdout"]["sha256"]]
     masked, values = compare.identity_mask(stdout) or (b"", {})
-    assert set(values) == set(compare.IDENTITY_FRAMES)
-    assert compare.masked_digest(stdout) == cells.masks[ident]["masked_sha256"]
-    # A payload byte changed: the pin no longer pins the payload, so nothing is masked.
-    payload = stdout.index(b"bundle.payload ")
-    damaged = (
-        stdout[: payload + 40]
-        + bytes([stdout[payload + 40] ^ 1])
-        + stdout[payload + 41 :]
-    )
-    assert compare.identity_mask(damaged) is None
-    assert masked.count(b"#") > 0
+    assert set(values) == set(compare.IDENTITY_FRAMES) and masked.count(b"#") > 0
+    frames = dict(compare.api_frames(stdout) or [])
+    assert _printed(frames) == stdout and len(frames) == 8
+    # Another build's bundle of the same inputs differs only in its identities.
+    code = values["bundle.compatibility"].encode()
+    other = {**frames, b"bundle.compatibility": b"0" * 64}
+    payload = frames[b"bundle.payload"].replace(code, b"0" * 64)
+    other = _printed(_rebuilt(other, payload))
+    assert other != stdout
+    assert compare.masked_digest(other) == compare.masked_digest(stdout)
+
+    def fields(changed: bytes, **record) -> list[list[str] | None]:
+        """What the comparison with the stored outcome masks, None for a plain difference."""
+        digest = {"bytes": len(changed), "sha256": compare.sha(changed)}
+        found = compare.diff(
+            cells.index[ident],
+            {**current, "stdout": digest, **record},
+            NOTHING,
+            {digest["sha256"]: changed}.get,
+            {ident: cells.masks[ident]["masked_sha256"]},
+        )
+        return [f.get("fields") for f in found]
+
+    whole = [list(compare.BUNDLE_FRAMES)]
+    assert fields(stdout) == fields(other) == whole
+    # A changed query in the live or the loaded query's frames, or a lost one, is no bundle's.
+    for name in frames.keys() - {f.encode() for f in compare.BUNDLE_FRAMES}:
+        assert fields(_printed({**frames, name: frames[name] + b" "})) == [None], name
+        rest = {k: v for k, v in frames.items() if k != name}
+        assert fields(_printed(rest)) == [None], name
+    # Neither is a bundle whose identities its bytes do not give, or of another format.
+    damaged = frames[b"bundle.payload"].replace(b'"modules"', b'"module5"')
+    older = frames[b"bundle.payload"].replace(b"execution.v3", b"execution.v2")
+    for wrong in (
+        {**frames, b"bundle.payload": damaged},
+        {**frames, b"bundle.pin": b"0" * 64},
+        {**frames, b"bundle.producer": b"0" * 64},
+        {**frames, b"bundle.compatibility": b"0" * 64},
+        _rebuilt(frames, older),
+    ):
+        assert _printed(wrong) != stdout
+        assert compare.identity_mask(_printed(wrong)) is None
+        assert fields(_printed(wrong)) == [None]
+    assert fields(stdout, exit=101) == [None, *whole]
+    assert fields(stdout, stderr={"bytes": 0, "sha256": "0" * 64}) == [*whole, None]
 
 
 def _one_finding(cells, register, all_ids, ident: str) -> dict:
@@ -226,7 +281,7 @@ def test_an_injected_difference_fails(cells, register, all_ids, route) -> None:
 
 def test_an_unregistered_difference_fails(cells, register, all_ids) -> None:
     ident = _masked_cell(cells, register)
-    # The masked row covers this cell's identity only, not a stdout that differs otherwise.
+    # The masked row covers this cell's bundle only, not a stdout that differs otherwise.
     verdict = _one_finding(cells, register, all_ids, ident)
     assert verdict["counts"]["unregistered"] == 1
     assert any(f.startswith(f"unregistered {ident}") for f in verdict["failures"])
@@ -411,7 +466,7 @@ def test_off_linux_the_install_is_compared_with_the_reference_release_there(
     Linux outcomes, which reports and never fails; then the install is compared with its
     records, and its exec cells with the Linux outcomes. A difference in a cell that an
     ``anchor~current`` row names is held by that row, but not by a row that masks only the
-    identity frames, which the comparison masks anyway; any other difference fails."""
+    bundle frames, which the comparison masks anyway; any other difference fails."""
     plain = [i for i in cells.ids if not corpus.is_exec(i)]
     execs = [i for i in cells.ids if corpus.is_exec(i)]
     bundle = next(i for i in plain if i.startswith("project.emit.bundle::"))

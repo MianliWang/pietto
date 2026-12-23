@@ -192,7 +192,7 @@ def test_a_record_row_or_an_unlistable_directory_changes_the_native_identity(
     digest only while every RECORD row holds its file's current bytes
     (R-W9-52), so case 1 gives the installed code's digest, and it lists every
     directory, so case 2 refuses it with PIE-R1005 COMPILED_CODE_ORIGIN. The
-    earlier bundle is refused with PIE-R1005 PUBLIC_BUNDLE_CODE_IDENTITY in
+    earlier bundle is refused with PIE-R1005 accepted_compatibility_mismatch in
     case 1, and in case 2 with COMPILED_CODE_ORIGIN, since the extension
     checks the installed code before it compares the bundle's identity."""
     import _pietto_execution_api as api
@@ -233,7 +233,7 @@ def test_a_record_row_or_an_unlistable_directory_changes_the_native_identity(
         finally:
             hidden.chmod(0o700)
     if change == "record":
-        assert seen[1] == "PIE-R1005 PUBLIC_BUNDLE_CODE_IDENTITY"
+        assert seen[1] == "PIE-R1005 accepted_compatibility_mismatch"
         assert seen[0] != before and len(seen[0]) == 64
     else:
         assert seen == ["PIE-R1005 COMPILED_CODE_ORIGIN"] * 2

@@ -18,8 +18,9 @@ use pietto_exec::_project::project_execution_binding_verification::{
 };
 use pietto_exec::_project::project_execution_template::{
     ExecutionBinding, ExecutionParameter, ExecutionTemplate, bind_values,
-    describe_compiled_binding, named_values, prepare_compiled_template,
+    describe_compiled_binding, named_values,
 };
+use pietto_exec::_project::project_public_execution::load_template;
 use pietto_exec::py::{ArtifactFields, EmissionArtifactOrCompiledEmissionArtifact as Artifact};
 use pietto_plan::_project::project_sql_emission_parameters::{
     PARAMETER_VALUE_TYPES, PyValue, parameter_text, parameter_value, value_valid,
@@ -1366,20 +1367,25 @@ pub fn _slots(root: &CompiledProjectInput) -> JobResult<String> {
     utf8(&_json(&schema::_wire(&schema::Value::Tuple(slots))?)?)
 }
 
+/// Q17: the bundle whose bytes the job holds, which the root was compiled from.
+pub fn _bundle(root: &CompiledProjectInput) -> JobResult<&Arc<schema::QueryBundle>> {
+    (root.bundle.get()).ok_or_else(|| JobError::store("JOB_BUNDLE"))
+}
+
 /// py: `_project/project_job_store.py:382`
 /// Canonical caller-owned request for the first durable job step.
 pub fn register_job_request(template: &ExecutionTemplate) -> JobResult<Json> {
     let root = _template_root(template)?;
-    let raw = schema::encode(&root.description)?;
-    if raw.len() > schema::MAX_BYTES || schema::content_pin(&raw)? != root.expected_pin {
-        return Err(JobError::store("JOB_BUNDLE"));
-    }
-    let compatibility = schema::_wire(&schema::Value::Tuple(root.accepted_compatibility.clone()))?;
+    let bundle = _bundle(&root)?;
+    let compatibility = root.description.compatibility.clone();
     Ok(object(vec![
-        ("bytes", int(raw.len() as i64)),
-        ("compatibility", compatibility),
-        ("pin", text(&root.expected_pin)),
-        ("producer", text(&root.accepted_producer)),
+        ("bytes", int(bundle.payload.len() as i64)),
+        (
+            "compatibility",
+            schema::_wire(&schema::Value::Tuple(compatibility))?,
+        ),
+        ("pin", text(&bundle.pin)),
+        ("producer", text(&bundle.producer)),
     ]))
 }
 
@@ -1565,7 +1571,7 @@ pub fn register_binding_request(job: &str, binding: &ExecutionBinding) -> JobRes
     let root = _binding_root(binding)?;
     Ok(object(vec![
         ("job", text(job)),
-        ("pin", text(&root.expected_pin)),
+        ("pin", text(&_bundle(&root)?.pin)),
         ("slots", text(&_slots(&root)?)),
         ("vector", text(&_vector(binding)?)),
     ]))
@@ -1574,9 +1580,12 @@ pub fn register_binding_request(job: &str, binding: &ExecutionBinding) -> JobRes
 /// py: `_project/project_job_store.py:509`
 pub fn _description(binding: &Arc<ExecutionBinding>, route: &str) -> JobResult<String> {
     let value = describe_compiled_binding(binding, route)?;
-    let wired = value
-        .fields()
+    let root = _binding_root(binding)?;
+    let bundle = _bundle(&root)?;
+    let wired = [("content_pin", &bundle.pin), ("producer", &bundle.producer)]
+        .map(|(name, record)| (name, schema::Value::str(record)))
         .into_iter()
+        .chain(value.fields())
         .filter(|(name, _)| {
             *name != "binding_reference" && (*name != "parameters" || !value.parameters.is_empty())
         })
@@ -1601,14 +1610,14 @@ pub fn register_job(
 ) -> JobResult<OperationResult> {
     let request = register_job_request(template)?;
     let root = _template_root(template)?;
-    let raw = schema::encode(&root.description)?;
+    let bundle = _bundle(&root)?;
     let compatibility = utf8(&_json(item(&request, "compatibility")?)?)?;
     let effect = |connection: &Connection| {
         _limit(connection, "job")?;
         let job = new_identity("job");
         connection.execute(
             "INSERT INTO job(identity, bundle, pin, producer, compatibility, state, publisher_epoch, publisher_instance, revision) VALUES (?, ?, ?, ?, ?, 'ACTIVE', 0, NULL, 1)",
-            params![job, raw, root.expected_pin, root.accepted_producer, compatibility],
+            params![job, bundle.payload, bundle.pin, bundle.producer, compatibility],
         )?;
         let result = object(vec![("job", text(&job)), ("revision", int(1))]);
         Ok((job, result))
@@ -1619,7 +1628,7 @@ pub fn register_job(
         "register_job",
         &request,
         effect,
-        raw.len() as i64,
+        bundle.payload.len() as i64,
         false,
     )
 }
@@ -1633,7 +1642,7 @@ pub fn register_binding(
 ) -> JobResult<OperationResult> {
     let workspace = publisher.r#use()?;
     let root = _binding_root(binding)?;
-    if _job_row(workspace, &publisher.job)?.0 != root.expected_pin {
+    if _job_row(workspace, &publisher.job)?.0 != _bundle(&root)?.pin {
         return Err(JobError::store("BINDING_ROOT"));
     }
     let caller_request = register_binding_request(&publisher.job, binding)?;
@@ -1694,7 +1703,7 @@ pub fn _same_binding(
 ) -> JobResult<()> {
     let root = _binding_root(binding)?;
     let (slots, vector) = _binding_row(workspace, job, record)?;
-    if _job_row(workspace, job)?.0 != root.expected_pin
+    if _job_row(workspace, job)?.0 != _bundle(&root)?.pin
         || _slots(&root)? != slots
         || _vector(binding)? != vector
     {
@@ -1971,9 +1980,9 @@ pub fn record_not_executed(
 }
 
 /// py: `_project/project_job_store.py:1161`
-/// Fresh template from stored bytes and FRESH caller trust inputs only. `supported` is
-/// `project_compiled_loading.supported_compatibility()`, the composition root's code identity
-/// (crate-dag 4.2: a context value).
+/// Fresh template from stored bytes and FRESH caller trust inputs only: the bytes are accepted as
+/// `load_bundle` accepts them, and compiled. `supported` is `supported_compatibility()`, the
+/// composition root's code identity (crate-dag 4.2: a context value).
 pub fn load_job(
     workspace: &Workspace,
     job: &str,
@@ -1982,9 +1991,6 @@ pub fn load_job(
     accepted_compatibility: &[schema::Value],
     supported: &[schema::Value],
 ) -> JobResult<Arc<ExecutionTemplate>> {
-    use pietto_compiled::_project::project_compiled_loading::load_compiled;
-    use pietto_compiled::ports::DescriptionCheckImpl;
-
     if !valid_identity(job, "job") {
         return Err(JobError::store("JOB_UNKNOWN"));
     }
@@ -2008,20 +2014,20 @@ pub fn load_job(
     {
         return Err(JobError::store("JOB_TRUST_INPUT"));
     }
-    let check = Arc::new(DescriptionCheckImpl(
-        pietto_exec::ports::ExecArtifactPortImpl,
-    ));
-    let root = load_compiled(
-        &bundle,
-        expected_pin,
-        accepted_producer,
-        accepted_compatibility,
-        supported,
-        check,
-        &pietto_exec::ports::ExecArtifactPortImpl,
-    )
-    .map_err(schema_error)?;
-    Ok(prepare_compiled_template(&root, supported)?)
+    let Some(schema::Value::Str(compatibility)) = supported.last() else {
+        return Err(JobError::store("JOB_COMPATIBILITY"));
+    };
+    let bundle = Arc::new(schema::QueryBundle {
+        payload: bundle,
+        pin,
+        producer,
+        compatibility: compatibility.clone(),
+    });
+    #[cfg(feature = "forge-seam")]
+    if let Some(template) = super::forge_seam::recorded_job(&bundle) {
+        return Ok(template);
+    }
+    Ok(load_template(bundle, supported)??)
 }
 
 /// py: `_project/project_job_store.py:1206`
@@ -2034,7 +2040,7 @@ pub fn bind_record(
 ) -> JobResult<Arc<ExecutionBinding>> {
     let root = _template_root(template)?;
     let (slots, vector) = _binding_row(workspace, job, record)?;
-    if _job_row(workspace, job)?.0 != root.expected_pin || _slots(&root)? != slots {
+    if _job_row(workspace, job)?.0 != _bundle(&root)?.pin || _slots(&root)? != slots {
         return Err(JobError::store("BINDING_ROOT"));
     }
     let header = &template.parameters;

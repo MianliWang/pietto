@@ -366,7 +366,6 @@ fn test_recovery_acceptance_refuses_invalid_caller_declaration_before_source() {
 fn test_recover_judges_restated_parameters_by_the_saved_binding() {
     use super::jobs::_project::{project_job_store as store, project_job_workspace as w};
     use pietto_exec::_project::project_execution_template::{bind_values, named_values};
-    use pietto_execution::execution::_query::Template;
     use pietto_plan::_project::project_sql_emission_parameters::PyValue;
     let directory = super::forge::scratch("recover-restated-parameters");
     if !super::forge::qualified(&directory) {
@@ -376,9 +375,7 @@ fn test_recover_judges_restated_parameters_by_the_saved_binding() {
     let Value::Object(Instance::CompiledQuery(compiled)) = &since else {
         unreachable!()
     };
-    let Template::Live(template) = &compiled._template else {
-        panic!("a live template")
-    };
+    let template = compiled.bundled().expect("a bundle");
     let opened = super::forge::create_workspace(
         &directory.join("workspace"),
         w::DEFAULT_BUDGET,
@@ -538,10 +535,7 @@ fn live_template(query: &Value) -> (&CompiledQuery, &Arc<ExecutionTemplate>) {
     let Value::Object(Instance::CompiledQuery(compiled)) = query else {
         panic!("a compiled query")
     };
-    let Template::Live(template) = &compiled._template else {
-        panic!("a live template")
-    };
-    (compiled, template)
+    (compiled, compiled.bundled().expect("a bundle"))
 }
 
 /// `proposal.prepare_live_refinement(query, binding, inputs)`.
@@ -812,11 +806,12 @@ fn test_public_recovery_replays_before_current_predecessor_acceptance() {
         unreachable!()
     };
     let trust = export_bundle(&since).expect("export_bundle");
-    let (pin, producer, compatibility) = _recovery_trust(
-        compiled,
+    let bound = _recovery_trust(
+        compiled.bundled().expect("a bundle"),
         &s(&trust.pin),
         &s(&trust.producer),
         &s(&trust.compatibility),
+        supported(),
     )
     .expect("_recovery_trust");
     let operation = super::forge::op();
@@ -841,9 +836,9 @@ fn test_public_recovery_replays_before_current_predecessor_acceptance() {
         None,
         &pyvalue::PyStr::from("recovery"),
         &[],
-        &pin,
-        &producer,
-        &compatibility,
+        &bound.pin,
+        &bound.producer,
+        &bound.compatibility,
         60,
         Some(&live.inputs),
         Some(Arc::clone(&prepared)),

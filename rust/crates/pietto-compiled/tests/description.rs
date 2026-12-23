@@ -17,6 +17,7 @@ use pietto_compiled::_project::project_compiled_verification::{
 use pietto_project_base::_project::project_compiled_schema::{
     self as wire, Address, Description, Records, ScalarValue, SchemaError, Value,
 };
+use pietto_project_base::_project::recorded_payload::decode;
 use pyvalue::json::{DumpsOptions, Key, Value as Json};
 use pyvalue::{PyInt, PyStr};
 
@@ -315,9 +316,7 @@ fn patched(base: &Description, patch: &Json) -> Description {
     if matches!(patch, Json::Null) {
         return description;
     }
-    if let Some(producer) = get(patch, "producer") {
-        description.producer = as_text(producer).to_owned();
-    } else if let Some(compatibility) = get(patch, "compatibility") {
+    if let Some(compatibility) = get(patch, "compatibility") {
         let Value::Tuple(items) = read(compatibility) else {
             panic!("compatibility patch");
         };
@@ -370,7 +369,7 @@ fn verify_description_matches_the_oracle() {
         )
         .expect("line");
         if let Some(raw) = get(&line, "raw") {
-            payloads.push(wire::decode(as_text(raw).as_bytes()).expect("payload decodes"));
+            payloads.push(decode(as_text(raw).as_bytes()).expect("payload decodes").0);
             continue;
         }
         let base = &payloads[as_int(get(&line, "cell").expect("cell")) as usize];

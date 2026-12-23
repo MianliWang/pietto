@@ -1,14 +1,13 @@
 //! `tests/test_execution_nested_relations.py` (base `c32efdd`): the compiled form of a Collect
 //! read and the reserved Unnest. Real compiled builds of the test's own programs (recorded as
 //! `build_case` inputs in `fixtures/forge_l5fp_exec3.json`: `nested/*`, `unnest/*`, `opened/*`,
-//! `s16/*`, `real/*`, `listop/*`) are changed record by record and pinned again.
+//! `s16/*`, `real/*`, `listop/*`) are changed record by record.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use pietto_compiled::_project::project_compiled_build::{CompiledBuild, build_compiled};
-use pietto_compiled::_project::project_compiled_loading::load_compiled;
+use pietto_compiled::_project::project_compiled_build::build_compiled;
 use pietto_compiled::_project::project_compiled_lowering::{Emitted, emit_compiled};
 use pietto_compiled::_project::project_compiled_verification::{RELATIONS, verify_description};
 use pietto_compiled::ports::DescriptionCheckImpl;
@@ -19,7 +18,7 @@ use pietto_exec::py::ArtifactFields;
 use pietto_plan::_project::project_sql_plan_verification::verify_compiled_sql_plan;
 use pietto_project_base::_project::project_compiled_schema::{
     Address, COLLECT_OPERATOR, Description, Record, Records, SchemaError, Value, collection_source,
-    content_pin, decode, encode, fields_of, selected_relations,
+    fields_of, selected_relations,
 };
 use pietto_project_core::_project::model::CompiledProjectInput;
 use pietto_results::_project::project_result_contract::{
@@ -27,7 +26,7 @@ use pietto_results::_project::project_result_contract::{
 };
 
 use super::common::built_at;
-use crate::forge::{artifact, supported};
+use crate::forge::{artifact, rooted, supported};
 
 fn s(text: &str) -> Value {
     Value::str(text)
@@ -178,34 +177,6 @@ fn check() -> Arc<DescriptionCheckImpl<ExecArtifactPortImpl>> {
     Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl))
 }
 
-/// `_load(build, raw)`: `raw` loaded under its own pin and the build's other records.
-fn load(build: &CompiledBuild, raw: &[u8]) -> Result<Arc<CompiledProjectInput>, SchemaError> {
-    let pin = content_pin(raw)?;
-    load_compiled(
-        raw,
-        &pin,
-        &build.producer,
-        &build.compatibility,
-        &supported(),
-        check(),
-        &ExecArtifactPortImpl,
-    )
-}
-
-/// `_loaded(build)`.
-fn loaded(build: &CompiledBuild) -> Arc<CompiledProjectInput> {
-    load_compiled(
-        &build.payload,
-        &build.pin,
-        &build.producer,
-        &build.compatibility,
-        &supported(),
-        check(),
-        &ExecArtifactPortImpl,
-    )
-    .unwrap_or_else(|e| panic!("load_compiled: {e:?}"))
-}
-
 fn lower(root: &Arc<CompiledProjectInput>) -> Result<Emitted, SchemaError> {
     emit_compiled(root, &[], None, &ExecArtifactPortImpl)
 }
@@ -214,12 +185,12 @@ fn lower(root: &Arc<CompiledProjectInput>) -> Result<Emitted, SchemaError> {
 struct Built {
     directory: PathBuf,
     outcome: Arc<EmissionOutcome>,
-    build: CompiledBuild,
+    build: Arc<CompiledProjectInput>,
 }
 
 impl Built {
     fn description(&self) -> &Description {
-        &self.build.root.description
+        &self.build.description
     }
 
     fn sql(&self) -> &[u8] {
@@ -364,8 +335,7 @@ fn with(description: &Description, member: &str, added: &[Record], first: bool) 
 
 /// tests/test_execution_nested_relations.py::test_an_unbound_unnest_record_decodes_and_is_refused
 ///
-/// The `execution.load_bundle` half (`PIE-R1008` with the category as detail) is
-/// `pietto-execution`'s mapping of the same `load_compiled` error.
+/// No bundle holds a record any more, so the forged description is refused as a root.
 #[test]
 fn test_an_unbound_unnest_record_decodes_and_is_refused() {
     let built = compiled("nested/postgres");
@@ -384,8 +354,6 @@ fn test_an_unbound_unnest_record_decodes_and_is_refused() {
         for count in [1, 2] {
             let added: Vec<Record> = (0..count).map(|i| unnest(&records, i)).collect();
             let forged = with(description, member, &added, first);
-            let raw = encode(&forged).expect("encodes");
-            assert_eq!(decode(&raw).expect("decodes"), forged);
             let reserved = self::records(&forged);
             let relations = selected_relations(&reserved, &reserved[&forged.query]).expect("ok");
             assert!(
@@ -400,26 +368,12 @@ fn test_an_unbound_unnest_record_decodes_and_is_refused() {
             };
             let refusal = refused(&forged);
             assert!(refusal.starts_with(category), "{member} {count}: {refusal}");
-            let Err(error) = load(&built.build, &raw) else {
+            let Err(error) = rooted(forged) else {
                 panic!("loaded")
             };
             assert!(self::category(&error).starts_with(category));
         }
     }
-}
-
-/// tests/test_execution_nested_relations.py::test_an_unnest_record_of_another_width_is_no_record
-#[test]
-fn test_an_unnest_record_of_another_width_is_no_record() {
-    let built = compiled("nested/postgres");
-    let records = records(built.description());
-    let mut narrow = unnest(&records, 0);
-    narrow.values.truncate(5);
-    let raw = encode(&with(built.description(), "structure", &[narrow], false)).expect("encodes");
-    let Err(error) = decode(&raw) else {
-        panic!("decoded")
-    };
-    assert_eq!(error.0, "COMPILED_FIELDS");
 }
 
 /// tests/test_execution_nested_relations.py::test_the_described_collects_verify_as_structure
@@ -716,7 +670,7 @@ fn test_only_a_collect_and_its_carriers_have_a_collection_logical() {
         }
     }
     // A scalar JOIN input cannot acquire a collection logical.
-    let flat = compiled("nested/join").build.root.description.clone();
+    let flat = compiled("nested/join").build.description.clone();
     for joined in [(*flat).clone(), collected(&flat)] {
         let value = self::records(&joined)[&Address::new("join_value", 0)].clone();
         assert_eq!(
@@ -832,8 +786,7 @@ fn test_damaged_literal_unnest_bundle_is_refused_before_lowering() {
         "wrong_join",
         "coordinated_children",
     ] {
-        let raw = encode(&unnest_damage(built.description(), change)).expect("encodes");
-        match load(&built.build, &raw) {
+        match rooted(unnest_damage(built.description(), change)) {
             Err(SchemaError::Compiled(_)) => {}
             other => panic!("{change}: {:?}", other.map(|_| ())),
         }
@@ -845,8 +798,7 @@ fn test_damaged_literal_unnest_bundle_is_refused_before_lowering() {
 fn test_s16_compiled_foreign_or_missing_unnest_anchor_is_refused() {
     let built = compiled("s16/sibling");
     for change in ["source", "wrong_left"] {
-        let raw = encode(&unnest_damage(built.description(), change)).expect("encodes");
-        match load(&built.build, &raw) {
+        match rooted(unnest_damage(built.description(), change)) {
             Err(SchemaError::Compiled(_)) => {}
             other => panic!("{change}: {:?}", other.map(|_| ())),
         }
@@ -858,7 +810,7 @@ fn test_s16_compiled_foreign_or_missing_unnest_anchor_is_refused() {
 fn test_opened_unnest_leaves_build_load_lower_and_reject_tampering() {
     for leaves in ["Int-Float-Decimal", "Int-Date-Timestamp-UUID"] {
         let built = compiled(&format!("opened/{leaves}"));
-        let lowered = lower(&loaded(&built.build)).unwrap_or_else(|e| panic!("{e:?}"));
+        let lowered = lower(&built.build).unwrap_or_else(|e| panic!("{e:?}"));
         assert_eq!(lowered.0.rendered.sql, built.sql());
         assert_eq!(shape(&lowered_contract(&lowered)), shape(&built.contract()));
         let records = records(built.description());
@@ -887,9 +839,8 @@ fn test_opened_unnest_leaves_build_load_lower_and_reject_tampering() {
             temporal
         };
         for damaged in damages {
-            let raw = encode(&changed(built.description(), &[damaged])).expect("encodes");
             assert!(matches!(
-                load(&built.build, &raw),
+                rooted(changed(built.description(), &[damaged])),
                 Err(SchemaError::Compiled(_))
             ));
         }
@@ -916,7 +867,7 @@ fn test_literal_unnest_bundle_lowers_source_free() {
     ] {
         let built = compiled(&format!("unnest/{name}"));
         without_sources(&built);
-        let lowered = lower(&loaded(&built.build)).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let lowered = lower(&built.build).unwrap_or_else(|e| panic!("{name}: {e:?}"));
         assert_eq!(lowered.0.rendered.sql, built.sql(), "{name}");
         assert!(!nested_in(&lowered_contract(&lowered)));
         let plan = &lowered.0.request.verification.plan;
@@ -932,7 +883,7 @@ fn test_s16_compiled_retained_unnest_lowers_source_free() {
     for retained in ["sibling", "nested"] {
         let built = compiled(&format!("s16/{retained}"));
         without_sources(&built);
-        let lowered = lower(&loaded(&built.build)).unwrap_or_else(|e| panic!("{e:?}"));
+        let lowered = lower(&built.build).unwrap_or_else(|e| panic!("{e:?}"));
         let plan = &lowered.0.request.verification.plan;
         let [unnest] = &plan.unnests[..] else {
             panic!("one unnest")
@@ -1040,8 +991,8 @@ fn test_a_damaged_real_collect_bundle_is_refused_before_any_connection() {
         ("top_k", "children", "COMPILED_COLLECT_CHILDREN_DRIFT"),
     ] {
         let built = (builds.entry(shape)).or_insert_with(|| compiled(&format!("real/{shape}")));
-        let raw = encode(&damaged(built.description(), change)).expect("encodes");
-        let result = load(&built.build, &raw).and_then(|root| lower(&root).map(|_| ()));
+        let result =
+            rooted(damaged(built.description(), change)).and_then(|root| lower(&root).map(|_| ()));
         let Err(error) = result else {
             panic!("{shape} {change}: lowered")
         };
@@ -1054,7 +1005,7 @@ fn test_a_damaged_real_collect_bundle_is_refused_before_any_connection() {
 fn test_a_nested_bundle_lowers_without_any_source_entry() {
     let built = compiled("real/top_k");
     without_sources(&built);
-    let lowered = lower(&loaded(&built.build)).unwrap_or_else(|e| panic!("{e:?}"));
+    let lowered = lower(&built.build).unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(lowered.0.rendered.sql, built.sql());
     assert_eq!(shape(&lowered_contract(&lowered)), shape(&built.contract()));
 }
@@ -1090,9 +1041,7 @@ fn test_a_list_operation_bundle_lowers_to_the_live_statement() {
                 built.sql(),
                 "{label} {policy}"
             );
-            let root = loaded(&built.build);
-            assert!(!Arc::ptr_eq(&root, &built.build.root));
-            let records = records(&root.description);
+            let records = records(built.description());
             let mut lists: Vec<String> = (of_kind(&records, "operation"))
                 .filter(|r| operator(r)[0] == s("list"))
                 .map(|r| format!("{:?}", operator(r)[1]))
@@ -1232,7 +1181,7 @@ fn test_compiled_facts_ir_and_plan_carry_the_collect_explicitly() {
     use pietto_plan::_project::project_sql_plan::build_compiled_sql_plan;
     use pietto_results::_project::project_result_contract::{Raise, scalar_fields};
 
-    let root = loaded(&compiled("real/parallel").build);
+    let root = compiled("real/parallel").build;
     let lowered = lower(&root).unwrap_or_else(|e| panic!("{e:?}"));
     let plan = &lowered.0.request.verification.plan;
     let collect = pair(COLLECT_OPERATOR.0, COLLECT_OPERATOR.1);
@@ -1279,7 +1228,7 @@ fn test_compiled_facts_ir_and_plan_carry_the_collect_explicitly() {
     let [first, second] = &plan.collects[..] else {
         panic!("two collects")
     };
-    let closed = lower(&loaded(&compiled("real/closed").build)).unwrap_or_else(|e| panic!("{e:?}"));
+    let closed = lower(&compiled("real/closed").build).unwrap_or_else(|e| panic!("{e:?}"));
     let other = &closed.0.request.verification.plan.collects[0];
     let port = pietto_emit::ports::CompletionPortImpl;
     for damaged in [

@@ -7,7 +7,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use pietto_compiled::_project::project_compiled_build::build_compiled;
-use pietto_compiled::_project::project_compiled_loading::load_compiled;
 use pietto_compiled::_project::project_compiled_lowering::emit_compiled;
 use pietto_compiled::ports::DescriptionCheckImpl;
 use pietto_emit::_project::project_sql_emission::EmissionArtifactBase;
@@ -164,31 +163,20 @@ pub fn supported() -> Vec<CompiledValue> {
         .collect()
 }
 
-/// `build_compiled(artifact)`, `load_compiled(...)`, `emit_compiled(loaded, fixed values)`.
+/// `build_compiled(artifact)`, then `emit_compiled(root, fixed values)`.
 pub fn replay(
     artifact: &EmissionArtifactBase,
 ) -> Arc<pietto_emit::_project::project_sql_emission::CompiledEmissionArtifactBase> {
-    let check = || Arc::new(DescriptionCheckImpl(Exec));
-    let built = build_compiled(
+    let root = build_compiled(
         &artifact.arena,
         artifact,
         None,
         None,
         &Exec,
         supported(),
-        check(),
+        Arc::new(DescriptionCheckImpl(Exec)),
     )
     .unwrap_or_else(|_| panic!("build_compiled"));
-    let root = load_compiled(
-        &built.payload,
-        &built.pin,
-        &built.producer,
-        &built.compatibility,
-        &supported(),
-        check(),
-        &Exec,
-    )
-    .unwrap_or_else(|_| panic!("load_compiled"));
     let values: Vec<PyValue> = (artifact.fixed_values.iter())
         .map(|f| (&f.value).into())
         .collect();

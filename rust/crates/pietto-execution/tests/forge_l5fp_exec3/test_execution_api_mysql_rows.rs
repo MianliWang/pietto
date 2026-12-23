@@ -76,6 +76,8 @@ pub(super) fn as_mysql(postgres: &pietto_execution::execution::_query::CompiledQ
         _slots: p._slots.clone(),
         _parameters: p._parameters.clone(),
         _package_root: p._package_root,
+        _inputs: None,
+        _bundled: Default::default(),
     };
     object(Instance::CompiledQuery(Arc::new(mysql)))
 }

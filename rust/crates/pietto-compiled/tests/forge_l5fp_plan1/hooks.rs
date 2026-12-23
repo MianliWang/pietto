@@ -124,24 +124,20 @@ pub fn target(params: &Json) -> String {
 /// Replays `function` with the test's own replacements (`specific`, by patch name and the case's
 /// parameters) before the shared ones; every recorded call is replayed, at least one of them under
 /// replacements.
-pub fn hooked(
-    function: &str,
-    bundle: Option<crate::forge_l5fp_plan1::replay::Bundle<'_>>,
-    specific: &dyn Fn(&Json, &str) -> Option<Guard>,
-) -> Replayed {
+pub fn hooked(function: &str, specific: &dyn Fn(&Json, &str) -> Option<Guard>) -> Replayed {
     let install = |params: &Json, names: &[String]| -> Option<Vec<Guard>> {
         (names.iter())
             .map(|name| specific(params, name).or_else(|| shared(name)))
             .collect()
     };
-    let counts = replay_hooked(function, bundle, Some(&install as Install<'_>));
+    let counts = replay_hooked(function, Some(&install as Install<'_>));
     assert!(
         counts.hooked > 0,
         "{function}: no call replayed under its replacements"
     );
     assert_eq!(
-        (counts.patched, counts.bundles, counts.unreplayable),
-        (0, 0, 0),
+        (counts.patched, counts.unreplayable),
+        (0, 0),
         "{function}: {counts:?}"
     );
     counts

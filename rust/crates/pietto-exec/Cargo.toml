@@ -29,6 +29,7 @@ pietto-project-base = { path = "../pietto-project-base" }
 pietto-ast = { path = "../pietto-ast" }
 pietto-diag = { path = "../pietto-diag" }
 pietto-semantic = { path = "../pietto-semantic" }
+pietto-syntax = { path = "../pietto-syntax" }
 pietto-project-core = { path = "../pietto-project-core" }
 pietto-qbir = { path = "../pietto-qbir" }
 # The PostgreSQL routes (postgres_rows: psycopg, postgres_adbc: the ADBC driver) of this crate.
@@ -53,8 +54,9 @@ pietto-emit = { path = "../pietto-emit", features = ["forge-hooks"] }
 # dependency of pietto-emit, so no new crate and no cycle.
 pietto-project = { path = "../pietto-project" }
 pietto-exec = { path = ".", features = ["forge-hooks"] }
-# The call-scope audit of the l5fp-plan2 forge ports (`project_verification_scope::audit`).
-pietto-project-base = { path = "../pietto-project-base", features = ["forge-counters"] }
+# The call-scope audit of the l5fp-plan2 forge ports (`project_verification_scope::audit`); the
+# recorded compiled descriptions of the fixtures (`recorded_payload`).
+pietto-project-base = { path = "../pietto-project-base", features = ["forge-counters", "forge-records"] }
 
 [[test]]
 name = "integration"

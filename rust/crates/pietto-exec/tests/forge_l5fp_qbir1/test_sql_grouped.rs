@@ -9,8 +9,7 @@
 use std::sync::Arc;
 
 use pietto_ast::ast_nodes::Ast;
-use pietto_compiled::_project::project_compiled_build::{CompiledBuild, build_compiled};
-use pietto_compiled::_project::project_compiled_loading::load_compiled;
+use pietto_compiled::_project::project_compiled_build::build_compiled;
 use pietto_compiled::_project::project_compiled_lowering::emit_compiled;
 use pietto_compiled::ports::DescriptionCheckImpl;
 use pietto_emit::_project::forge_hooks::patch;
@@ -28,6 +27,7 @@ use pietto_exec::ports::ExecArtifactPortImpl;
 use pietto_exec::py::ArtifactFields;
 use pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralPolicy;
 use pietto_project_base::_project::project_compiled_schema::SchemaError;
+use pietto_project_core::_project::model::CompiledProjectInput;
 use pyvalue::PyStr;
 use pyvalue::json::Value;
 use pyvalue::json_read::{Hooks, loads};
@@ -118,7 +118,7 @@ fn verified(outcome: &Arc<EmissionOutcome>) -> (Arc<dyn EmissionArtifact>, Vec<S
 }
 
 /// `build_compiled(artifact)`.
-fn built(outcome: &EmissionOutcome) -> CompiledBuild {
+fn built(outcome: &EmissionOutcome) -> Arc<CompiledProjectInput> {
     let live = artifact(outcome);
     let ArtifactFields::Project(base) = live.fields() else {
         panic!("a live artifact")
@@ -135,25 +135,9 @@ fn built(outcome: &EmissionOutcome) -> CompiledBuild {
     .unwrap_or_else(|e| panic!("build_compiled: {e:?}"))
 }
 
-/// `load_compiled(built.payload, expected_pin=built.pin, ...)`.
-fn loaded(
-    build: &CompiledBuild,
-) -> Arc<pietto_project_core::_project::model::CompiledProjectInput> {
-    load_compiled(
-        &build.payload,
-        &build.pin,
-        &build.producer,
-        &build.compatibility,
-        &supported(),
-        Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl)),
-        &ExecArtifactPortImpl,
-    )
-    .unwrap_or_else(|e| panic!("load_compiled: {e:?}"))
-}
-
 /// `pytest.raises(wire.CompiledError, match="^COMPILED_AGGREGATE_ARGUMENT$"): emit_compiled(loaded, ())`.
-fn assert_compiled_argument_refused(build: &CompiledBuild, id: &str) {
-    match emit_compiled(&loaded(build), &[], None, &ExecArtifactPortImpl) {
+fn assert_compiled_argument_refused(build: &Arc<CompiledProjectInput>, id: &str) {
+    match emit_compiled(build, &[], None, &ExecArtifactPortImpl) {
         Err(SchemaError::Compiled(error)) => {
             assert_eq!(error.0, "COMPILED_AGGREGATE_ARGUMENT", "{id}");
         }
@@ -173,7 +157,7 @@ fn readers_accept(outcome: &Arc<EmissionOutcome>, id: &str) {
     let live = artifact(outcome);
     let sql = live.fields().rendered().sql.clone();
     assert_eq!(live.fields().fixed_values_len(), 0, "{id}");
-    let root = loaded(&built(outcome));
+    let root = built(outcome);
     let (lowered, _) = emit_compiled(&root, &[], None, &ExecArtifactPortImpl)
         .unwrap_or_else(|e| panic!("{id}: emit_compiled: {e:?}"));
     assert_eq!(lowered.rendered.sql, sql, "{id}");

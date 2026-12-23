@@ -25,9 +25,8 @@ use pietto_emit::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome;
 use pietto_plan::_project::project_sql_plan::build_project_sql_plan;
 use pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralPolicy;
 use pietto_plan::_project::project_sql_plan_verification::verify_project_sql_plan;
-use pietto_project_base::_project::project_compiled_schema::{
-    Description, SchemaError, Value, encode,
-};
+use pietto_project_base::_project::project_compiled_schema::{Description, SchemaError, Value};
+use pietto_project_base::_project::recorded_payload::{decode, encode};
 use pyvalue::PyStr;
 use pyvalue::json::{Key, Value as Json};
 use pyvalue::json_read::{Hooks, loads};
@@ -196,7 +195,13 @@ fn owners(line: &Json) -> Option<Vec<(usize, Plan)>> {
                     )
                     .and_then(|mut exporter| {
                         let child = exporter.run()?;
-                        let raw = encode(&child).map_err(SchemaError::from)?;
+                        // The recorded child names the producer that the oracle gave it.
+                        let producer = (want.iter())
+                            .find(|o| get(o, "owner").map(int) == Some(position))
+                            .and_then(|o| get(o, "child"))
+                            .and_then(|child| decode(text(child).as_bytes()).ok())
+                            .map_or_else(String::new, |(_, producer)| producer);
+                        let raw = encode(&child, &producer).map_err(SchemaError::from)?;
                         let verdict = |description: &Description| {
                             verify_logical_export(
                                 description,

@@ -5183,11 +5183,13 @@ pub fn _project_unknown_direct_field_diagnostic(
 pub struct CompiledProjectInput {
     pub description:
         std::sync::Arc<pietto_project_base::_project::project_compiled_schema::Description>,
-    pub expected_pin: String,
-    pub accepted_producer: String,
-    pub accepted_compatibility: Vec<pietto_project_base::_project::project_compiled_schema::Value>,
+    /// The query bundle whose bytes this root was compiled from; unset for a root compiled from a
+    /// project's files.
+    pub bundle: std::sync::OnceLock<
+        std::sync::Arc<pietto_project_base::_project::project_compiled_schema::QueryBundle>,
+    >,
     /// Port `DescriptionCheck` (crate-dag 4.2): `verify_description` of `pietto-compiled`, held
-    /// by the root its loader builds so every `verify()` caller needs no context.
+    /// by the root its builder makes so every `verify()` caller needs no context.
     pub check: std::sync::Arc<dyn crate::ports::DescriptionCheck>,
     pub records: indexmap::IndexMap<
         std::sync::Arc<pietto_project_base::_project::project_compiled_schema::Address>,
@@ -5195,13 +5197,11 @@ pub struct CompiledProjectInput {
     >,
 }
 impl std::fmt::Debug for CompiledProjectInput {
-    /// Python's repr: `description`, `scope` and `records` are `repr=False`.
+    /// Without the records, which are long.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("CompiledProjectInput")
-            .field("expected_pin", &self.expected_pin)
-            .field("accepted_producer", &self.accepted_producer)
-            .field("accepted_compatibility", &self.accepted_compatibility)
+            .field("compatibility", &self.description.compatibility)
             .finish_non_exhaustive()
     }
 }
@@ -5222,29 +5222,17 @@ impl CompiledProjectInput {
     /// `COMPILED_INPUT` refusal has no Rust image (`description` is typed).
     ///
     /// # Errors
-    /// `verify_description`'s error, or `COMPILED_HANDOFF`.
+    /// `verify_description`'s error.
     pub fn new(
         description: std::sync::Arc<
             pietto_project_base::_project::project_compiled_schema::Description,
         >,
-        expected_pin: String,
-        accepted_producer: String,
-        accepted_compatibility: Vec<pietto_project_base::_project::project_compiled_schema::Value>,
         check: std::sync::Arc<dyn crate::ports::DescriptionCheck>,
     ) -> Result<
         std::sync::Arc<Self>,
         pietto_project_base::_project::project_compiled_schema::SchemaError,
     > {
-        use pietto_project_base::_project::project_compiled_schema::{
-            CompiledError, content_pin, encode,
-        };
         check.verify_description(&description)?;
-        if description.compatibility != accepted_compatibility
-            || description.producer != accepted_producer
-            || content_pin(&encode(&description)?)? != expected_pin
-        {
-            return Err(CompiledError::new("COMPILED_HANDOFF").into());
-        }
         let records = description
             .records()
             .map(|record| {
@@ -5256,16 +5244,13 @@ impl CompiledProjectInput {
             .collect();
         Ok(std::sync::Arc::new(Self {
             description,
-            expected_pin,
-            accepted_producer,
-            accepted_compatibility,
+            bundle: std::sync::OnceLock::new(),
             check,
             records,
         }))
     }
-    /// py: line 4261: run the complete description check, then the handoff pin and
-    /// record-identity checks; a repeated check of this exact root inside one top-level call
-    /// relies on the completed one.
+    /// py: line 4261: run the complete description check, then the record-identity check; a
+    /// repeated check of this exact root inside one top-level call relies on the completed one.
     ///
     /// # Errors
     /// As `_verify_compiled_input`.
@@ -5289,17 +5274,12 @@ impl CompiledProjectInput {
 pub fn _verify_compiled_input(
     root: &std::sync::Arc<crate::_project::model::CompiledProjectInput>,
 ) -> Result<(), pietto_project_base::_project::project_compiled_schema::SchemaError> {
-    use pietto_project_base::_project::project_compiled_schema::{
-        CompiledError, content_pin, encode,
-    };
+    use pietto_project_base::_project::project_compiled_schema::CompiledError;
     let description = &root.description;
     root.check.verify_description(description)?;
     // shortcut: `root.records.get(r.address) is not r` compares by value (the records are
     // immutable copies made at construction); identity only differs for a hand-built root.
-    if description.compatibility != root.accepted_compatibility
-        || description.producer != root.accepted_producer
-        || content_pin(&encode(description)?)? != root.expected_pin
-        || root.records.len() != description.records().count()
+    if root.records.len() != description.records().count()
         || description.records().any(|record| {
             root.records
                 .get(&record.address)

@@ -1,0 +1,127 @@
+//! Q17: a query bundle's bytes are one canonical JSON text of its compile inputs. The text and its
+//! two digests below were written by Python's `json` and `hashlib`.
+
+use pietto_project_base::_project::project_compiled_schema::{
+    CompileInputs, MAX_BYTES, QueryBundle,
+};
+use pyvalue::PyStr;
+
+const COMPATIBILITY: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+const TEXT: &str = concat!(
+    r#"{"compatibility":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","#,
+    r#""contract":{"format":"pietto.emission-contract.v1","n":1},"dialect":"postgres","#,
+    r#""format":"pietto.compiled-execution.v3","literal_policy":"preserve","#,
+    r#""modules":[{"path":"a.pietto","source":"x\n"},{"path":"b.pietto","source":"é \"q\"\n"}],"#,
+    r#""query":{"kind":"query","module":"b.pietto","name":"totals"}}"#,
+);
+
+fn inputs() -> CompileInputs {
+    CompileInputs {
+        modules: vec![
+            (PyStr::from("a.pietto"), "x\n".to_owned()),
+            (PyStr::from("b.pietto"), "é \"q\"\n".to_owned()),
+        ],
+        contract: br#"{"format":"pietto.emission-contract.v1","n":1}"#.to_vec(),
+        module: PyStr::from("b.pietto"),
+        kind: "query".to_owned(),
+        name: PyStr::from("totals"),
+        dialect: "postgres".to_owned(),
+        literal_policy: "preserve".to_owned(),
+    }
+}
+
+#[test]
+fn a_bundle_is_the_canonical_text_of_its_inputs_and_two_digests_of_it() {
+    let bundle = QueryBundle::new(&inputs(), COMPATIBILITY).expect("encodes");
+    assert_eq!(std::str::from_utf8(&bundle.payload), Ok(TEXT));
+    assert_eq!(
+        bundle.pin,
+        "67ee9c51059e3d95af5350ca132e129070fe0fe5d47a83bf81c8371c4eaa7842"
+    );
+    assert_eq!(
+        bundle.producer,
+        "07a378cab7a374425c85c516794978b0eaf0dcccbfd518d62f3fe7464407c5ca"
+    );
+    assert_eq!(bundle.compatibility, COMPATIBILITY);
+    assert_eq!(
+        CompileInputs::decode(&bundle.payload),
+        Ok((inputs(), COMPATIBILITY.to_owned()))
+    );
+}
+
+#[test]
+fn only_the_one_text_of_the_inputs_decodes() {
+    let edits: &[(&str, &str)] = &[
+        // Another marker, also the two earlier formats'.
+        ("execution.v3", "execution.v1"),
+        ("execution.v3", "execution.v2"),
+        ("execution.v3", "execution.v4"),
+        // A closed value.
+        (r#""kind":"query""#, r#""kind":"source""#),
+        (r#""dialect":"postgres""#, r#""dialect":"oracle""#),
+        (r#""preserve""#, r#""inline""#),
+        // A member missing, renamed, added, repeated or of another type.
+        (r#""dialect":"postgres","#, ""),
+        (r#""name":"totals""#, r#""names":"totals""#),
+        (r#""name":"totals""#, r#""name":"totals","selector":"x""#),
+        (r#"{"compatibility""#, r#"{"a":1,"compatibility""#),
+        (r#""name":"totals""#, r#""name":"totals","name":"totals""#),
+        (r#""name":"totals""#, r#""name":null"#),
+        (r#""source":"x\n""#, r#""source":1"#),
+        (
+            r#"{"path":"a.pietto","source":"x\n"}"#,
+            r#"["a.pietto","x\n"]"#,
+        ),
+        (r#"{"format":"pietto.emission-contract.v1","n":1}"#, "[]"),
+        (r#""n":1"#, r#""n":1.5"#),
+        // Modules out of path order or twice.
+        (r#""path":"a.pietto""#, r#""path":"c.pietto""#),
+        (r#""path":"a.pietto""#, r#""path":"b.pietto""#),
+        // The same JSON value in another text.
+        ("é", r"\u00e9"),
+        (r#""n":1"#, r#""n": 1"#),
+        (r#""x\n""#, r#""\u0078\n""#),
+        (
+            r#"{"kind":"query","module":"b.pietto""#,
+            r#"{"module":"b.pietto","kind":"query""#,
+        ),
+        ("}}", "}}\n"),
+        ("}}", "}"),
+        (r#""x\n""#, r#""\ud800""#),
+    ];
+    for (from, to) in edits {
+        let edited = TEXT.replacen(from, to, 1);
+        assert_ne!(edited, TEXT, "{from}");
+        let error = CompileInputs::decode(edited.as_bytes()).expect_err(to);
+        assert_eq!(error.0, "bundle_format_mismatch", "{from} -> {to}");
+    }
+    let deep = format!("{}{}", "[".repeat(40), "]".repeat(40));
+    for raw in [&b""[..], b"\xff", b"null", deep.as_bytes()] {
+        assert!(CompileInputs::decode(raw).is_err());
+    }
+}
+
+#[test]
+fn inputs_that_no_text_holds_are_refused_at_the_export() {
+    let refused = |edit: fn(&mut CompileInputs)| {
+        let mut inputs = inputs();
+        edit(&mut inputs);
+        let error = inputs.encode(COMPATIBILITY).expect_err("refused");
+        assert_eq!(error.0, "bundle_inputs_unrepresentable");
+    };
+    refused(|inputs| inputs.modules.reverse());
+    refused(|inputs| inputs.contract = b"[]".to_vec());
+    refused(|inputs| inputs.contract = br#"{"n":1.5}"#.to_vec());
+    refused(|inputs| inputs.contract = br#"{"n": 1}"#.to_vec());
+    refused(|inputs| inputs.kind = "source".to_owned());
+    // One text longer than 1 MiB, and all of them longer than the bundle's limit.
+    refused(|inputs| inputs.modules[0].1 = "x".repeat((1 << 20) + 1));
+    refused(|inputs| {
+        inputs.modules = (0..33)
+            .map(|n| (PyStr::from(format!("{n:02}")), "x".repeat(1 << 20)))
+            .collect();
+    });
+    let mut largest = inputs();
+    largest.modules[0].1 = "x".repeat(1 << 20);
+    assert!(largest.encode(COMPATIBILITY).expect("encodes").len() < MAX_BYTES);
+}

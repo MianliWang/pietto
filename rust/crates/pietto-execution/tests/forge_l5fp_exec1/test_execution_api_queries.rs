@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use pietto_exec::_project::project_public_execution::{
-    bundle_template, prepare_attempt, prepare_mysql_attempt,
+    bundled_template, prepare_attempt, prepare_mysql_attempt,
 };
 use pietto_execution::execution::_access::{
     ExecutionLimits, MySQLAccess, MySQLDeploymentPremise, PostgresAccess, PostgresDeploymentPremise,
@@ -31,8 +31,9 @@ use pietto_execution::execution::_query::{
 use pietto_execution::py::{Instance, Value};
 use pietto_plan::_project::project_sql_emission_parameters::PyValue;
 use pietto_project_base::_project::project_compiled_schema::{
-    VERSIONS, Value as CompiledValue, content_pin, decode, encode, fields_of,
+    CompileInputs, VERSIONS, Value as CompiledValue, content_pin, fields_of, producer,
 };
+use pietto_project_core::_project::model::CompiledProjectInput;
 use pyvalue::{PyInt, PyStr};
 
 use super::test_execution_api_postgres_adbc::{example, supported};
@@ -350,23 +351,56 @@ fn facts(query: &CompiledQuery) -> (String, String, String, String, String, Stri
     )
 }
 
-/// `rewritten(payload, kind, field, value)`: the bundle with `field` of every `kind` record
-/// replaced, encoded again (a sender who pins changed bytes himself).
-fn rewritten(payload: &[u8], kind: &str, field: &str, value: &CompiledValue) -> Vec<u8> {
-    let mut description = decode(payload).expect("decode");
-    let at = (fields_of(kind).expect("a kind").iter())
-        .position(|f| *f == field)
-        .expect("a field");
-    for (_, records) in &mut description.members {
-        for record in records.iter_mut().filter(|r| r.address.kind == kind) {
-            record.values[at] = value.clone();
-        }
-    }
-    encode(&description).expect("encode")
+/// The bundle's bytes with `from` replaced by `to` in its text, as a sender edits the source.
+fn edited(bundle: &QueryBundle, from: &str, to: &str) -> Vec<u8> {
+    let text = std::str::from_utf8(&bundle.payload).expect("UTF-8");
+    assert_eq!(text.matches(from).count(), 1, "{from}");
+    text.replace(from, to).into_bytes()
+}
+
+/// The compiled description of the query that `bundle` gives.
+fn described(bundle: &QueryBundle) -> Description {
+    let template = live(&load(bundle));
+    let pietto_exec::py::ArtifactFields::Compiled(artifact) = template.artifact.fields() else {
+        panic!("a compiled artifact")
+    };
+    (*artifact.request.verification.completed.root.description).clone()
+}
+
+/// A forged description as a template, with the public code and detail of its refusal: no bundle
+/// holds a description, so only a wrong `build_compiled` could give one.
+fn rooted(
+    forged: &Description,
+) -> Result<
+    Arc<pietto_exec::_project::project_execution_template::ExecutionTemplate>,
+    (String, Option<String>),
+> {
+    use pietto_compiled::ports::DescriptionCheckImpl;
+    use pietto_exec::_project::project_execution_template::prepare_compiled_template;
+    let check = Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl));
+    let shown = |failure: pietto_execution::execution::_errors::Failure| {
+        (failure.code.clone(), failure.detail.clone())
+    };
+    let root = CompiledProjectInput::new(Arc::new(forged.clone()), check).map_err(|e| {
+        let SchemaError::Compiled(error) = &e else {
+            panic!("{e:?}")
+        };
+        let module = "pietto._project.project_compiled_schema";
+        shown(bundle_failure(&Raised::new(
+            (module, "CompiledError"),
+            &error.0,
+        )))
+    })?;
+    prepare_compiled_template(&root, &supported())
+        .map_err(|e| shown(request_failure(&Raised::from(&e), true)))
+}
+
+fn refused_root(forged: &Description) -> (String, Option<String>) {
+    rooted(forged).expect_err("refused")
 }
 
 fn pin(payload: &[u8]) -> String {
-    content_pin(payload).expect("content_pin")
+    content_pin(payload)
 }
 
 fn example_query() -> (PathBuf, Arc<CompiledQuery>, Arc<QueryBundle>) {
@@ -379,9 +413,6 @@ fn example_query() -> (PathBuf, Arc<CompiledQuery>, Arc<QueryBundle>) {
 /// tests/test_execution_api_queries.py::test_a_loaded_bundle_is_the_live_query_template
 #[test]
 fn test_a_loaded_bundle_is_the_live_query_template() {
-    use pietto_exec::_project::project_execution_template::{
-        bind_values, compatible_compiled_values,
-    };
     let quiet = Quiet::new();
     let (_, live_query, bundle) = example_query();
     let loaded = load(&bundle);
@@ -423,27 +454,10 @@ fn test_a_loaded_bundle_is_the_live_query_template() {
             quiet.bound(&loaded, values)
         );
     }
-    let (live_template, loaded_template) = (live(&live_query), live(&loaded));
-    let left = bind_values(
-        &live_template,
-        &[(live_template.slots[0].clone(), py(3))],
-        None,
-    )
-    .expect("bind");
-    let same = bind_values(
-        &loaded_template,
-        &[(loaded_template.slots[0].clone(), py(3))],
-        None,
-    )
-    .expect("bind");
-    let different = bind_values(
-        &loaded_template,
-        &[(loaded_template.slots[0].clone(), py(4))],
-        None,
-    )
-    .expect("bind");
-    assert!(compatible_compiled_values(&left, &same, "postgres_rows").expect("compare"));
-    assert!(!compatible_compiled_values(&left, &different, "postgres_rows").expect("compare"));
+    assert_eq!(
+        live(&live_query).artifact.fields().rendered().sql,
+        live(&loaded).artifact.fields().rendered().sql
+    );
 }
 
 /// tests/test_execution_api_queries.py::test_the_accepted_compatibility_must_name_the_installed_code_first
@@ -453,14 +467,10 @@ fn test_a_loaded_bundle_is_the_live_query_template() {
 #[test]
 fn test_the_accepted_compatibility_must_name_the_installed_code_first() {
     let (_, _, bundle) = example_query();
-    let tampered = String::from_utf8(bundle.payload.clone())
-        .expect("UTF-8")
-        .replacen("\"1\"]", "\"7\"]", 1)
-        .into_bytes();
-    assert_ne!(tampered, bundle.payload);
+    let tampered = edited(&bundle, "id > 1", "id > 7");
     assert_eq!(
         refused(load_with(&bundle, Some(&tampered), &[], &supported())),
-        pair("PIE-R1007", "COMPILED_CONTENT_PIN")
+        pair("PIE-R1007", "bundle_pin_mismatch")
     );
     let foreign = "c".repeat(64);
     for payload in [&tampered[..], b"", b"SELECT 1"] {
@@ -471,12 +481,12 @@ fn test_the_accepted_compatibility_must_name_the_installed_code_first() {
                 &[("accepted_compatibility", &foreign)],
                 &supported()
             )),
-            pair("PIE-R1005", "PUBLIC_BUNDLE_CODE_IDENTITY")
+            pair("PIE-R1005", "accepted_compatibility_mismatch")
         );
     }
     assert_eq!(
         refused(load_with(&bundle, None, &[], &changed())),
-        pair("PIE-R1005", "PUBLIC_BUNDLE_CODE_IDENTITY")
+        pair("PIE-R1005", "accepted_compatibility_mismatch")
     );
     assert_eq!(load(&bundle).origin(), "bundle");
 }
@@ -491,10 +501,7 @@ fn test_bundle_bytes_must_be_exactly_the_pinned_bytes() {
         .expect("the name");
     let mut flipped = payload.clone();
     flipped[at] = b'b';
-    let seven = String::from_utf8(payload.clone())
-        .expect("UTF-8")
-        .replacen("\"1\"]", "\"7\"]", 1)
-        .into_bytes();
+    let seven = edited(&bundle, "id > 1", "id > 7");
     let spaced = [&payload[..], b" "].concat();
     for changed in [
         flipped,
@@ -506,18 +513,33 @@ fn test_bundle_bytes_must_be_exactly_the_pinned_bytes() {
         assert_ne!(&changed, payload);
         assert_eq!(
             refused(load_with(&bundle, Some(&changed), &[], &supported())),
-            pair("PIE-R1007", "COMPILED_CONTENT_PIN")
+            pair("PIE-R1007", "bundle_pin_mismatch")
         );
     }
-    let unbalanced = [&payload[..], b"]"].concat();
-    assert_eq!(
-        refused(load_with(&bundle, Some(&unbalanced), &[], &supported())),
-        pair("PIE-R1008", "COMPILED_JSON")
-    );
+    // Bytes pinned by their sender are still only the canonical text of compile inputs.
+    let format = "\"format\":\"pietto.compiled-execution.v";
+    for changed in [
+        [&payload[..], b"]"].concat(),
+        [b" ", &payload[..]].concat(),
+        payload[..payload.len() - 1].to_vec(),
+        edited(&bundle, &format!("{format}3\""), &format!("{format}2\"")),
+        edited(&bundle, "\"kind\":\"table\"", "\"kind\":\"tabel\""),
+        edited(&bundle, "\"dialect\"", "\"dialects\""),
+    ] {
+        assert_eq!(
+            refused(load_with(
+                &bundle,
+                Some(&changed),
+                &[("expected_pin", &pin(&changed))],
+                &supported()
+            )),
+            pair("PIE-R1008", "bundle_format_mismatch")
+        );
+    }
     for size in [Vec::new(), vec![b' '; 32 * 1024 * 1024 + 1]] {
         assert_eq!(
             refused(load_with(&bundle, Some(&size), &[], &supported())),
-            pair("PIE-R1002", "PUBLIC_BUNDLE_SIZE")
+            pair("PIE-R1002", "bundle_size_out_of_range")
         );
     }
     for wrong in [
@@ -534,19 +556,6 @@ fn test_bundle_bytes_must_be_exactly_the_pinned_bytes() {
                 &supported()
             )),
             pair("PIE-R1002", "PUBLIC_PAYLOAD_TYPE")
-        );
-    }
-    for (kind, field) in [("target", "contract"), ("premise", "value")] {
-        let crafted = rewritten(payload, kind, field, &CompiledValue::Str(String::new()));
-        assert!(!crafted.is_empty() && crafted.len() < payload.len());
-        assert_eq!(
-            refused(load_with(
-                &bundle,
-                Some(&crafted),
-                &[("expected_pin", &pin(&crafted))],
-                &supported()
-            )),
-            pair("PIE-R1008", "COMPILED_BYTE_LIMIT")
         );
     }
     assert_eq!(load(&bundle).origin(), "bundle");
@@ -571,7 +580,7 @@ fn test_a_bundle_never_vouches_for_itself() {
             &[("accepted_producer", &other.producer)],
             &supported()
         )),
-        pair("PIE-R1008", "COMPILED_COMPATIBILITY")
+        pair("PIE-R1008", "bundle_producer_mismatch")
     );
     assert_eq!(
         refused(load_with(
@@ -580,11 +589,11 @@ fn test_a_bundle_never_vouches_for_itself() {
             &[("expected_pin", &other.pin)],
             &supported()
         )),
-        pair("PIE-R1007", "COMPILED_CONTENT_PIN")
+        pair("PIE-R1007", "bundle_pin_mismatch")
     );
     assert_eq!(
         refused(load_with(&bundle, Some(&other.payload), &[], &supported())),
-        pair("PIE-R1007", "COMPILED_CONTENT_PIN")
+        pair("PIE-R1007", "bundle_pin_mismatch")
     );
     let sql = b"SELECT * FROM fixture.items";
     assert_eq!(
@@ -594,48 +603,162 @@ fn test_a_bundle_never_vouches_for_itself() {
             &[("expected_pin", &pin(sql))],
             &supported()
         )),
-        pair("PIE-R1008", "COMPILED_JSON")
+        pair("PIE-R1008", "bundle_format_mismatch")
     );
-    let tampered = String::from_utf8(bundle.payload.clone())
-        .expect("UTF-8")
-        .replacen("\"1\"]", "\"7\"]", 1)
-        .into_bytes();
-    let forged = load_with(
-        &bundle,
-        Some(&tampered),
-        &[("expected_pin", &pin(&tampered))],
-        &supported(),
-    )
-    .expect("accepted under its own pin");
+    // Another query never loads under the genuine producer; nothing is compiled to see it, as
+    // text that no compile accepts is refused for its producer too.
+    let tampered = edited(&bundle, "id > 1", "id > 7");
+    let broken = edited(&bundle, "id > 1", "id >");
+    for changed in [&tampered, &broken] {
+        assert_eq!(
+            refused(load_with(
+                &bundle,
+                Some(changed),
+                &[("expected_pin", &pin(changed))],
+                &supported()
+            )),
+            pair("PIE-R1008", "bundle_producer_mismatch")
+        );
+    }
+    let own = |payload: &[u8]| {
+        load_with(
+            &bundle,
+            Some(payload),
+            &[
+                ("expected_pin", &pin(payload)),
+                ("accepted_producer", &producer(payload)),
+            ],
+            &supported(),
+        )
+    };
+    assert_eq!(
+        refused(own(&broken)),
+        pair("PIE-R1008", "bundle_inputs_failed")
+    );
+    // The caller who accepts the forged producer accepts that query.
+    let forged = own(&tampered).expect("accepted under its own records");
     assert_eq!(quiet.bound(&forged, Value::None).1, args(&[py(7)]));
+}
+
+/// Q17: an export compares what its bytes give with the query. Another query is refused, also when
+/// only the value of a slot differs, which the SQL does not show.
+#[test]
+fn test_an_export_whose_bytes_give_another_query_is_refused() {
+    let (_, query, _) = example_query();
+    let template = live(&query);
+    let refusal = |inputs: &CompileInputs| {
+        let error = bundled_template(&template, inputs).expect_err("refused");
+        let failure = request_failure(&Raised::from(&error), false);
+        (failure.code.clone(), failure.detail.clone())
+    };
+    let own = query._inputs.clone().expect("a live query's inputs");
+    let slot = compiled(
+        &variant("another-slot", "id > 2", "", "table"),
+        "bind-safe",
+        "table",
+    );
+    let edited = |from: &str, to: &str| {
+        let mut inputs = own.clone();
+        inputs.modules[0].1 = inputs.modules[0].1.replace(from, to);
+        assert_ne!(inputs, own);
+        inputs
+    };
+    let another = pair("PIE-R1004", "internal_bundle_mismatch");
+    assert_eq!(refusal(slot._inputs.as_ref().expect("inputs")), another);
+    assert_eq!(refusal(&edited("id > 1", "id < 1")), another);
+    assert_eq!(refusal(&edited("active_items", "other_items")), another);
+    // A module without a canonical form, and one longer than a bundle holds.
+    let unrepresentable = pair("PIE-R1004", "bundle_inputs_unrepresentable");
+    assert_eq!(refusal(&edited("id > 1", "id >")), unrepresentable);
+    let long = format!("id > 1 and label != \"{}\"", "x".repeat(1 << 20));
+    assert_eq!(refusal(&edited("id > 1", &long)), unrepresentable);
+}
+
+/// The compiled description of a query with one piece of its recorded text changed: what
+/// `build_compiled` would have to get wrong for the root's own check to be the last one.
+/// tests/test_execution_compiled_families.py had these as edits of a v1 bundle.
+#[test]
+fn test_a_root_rechecks_the_law_that_the_source_was_checked_by() {
+    use pietto_project_base::_project::recorded_payload::{decode, encode};
+    let refusal = |name: &str, body: &str, policy: &str, change: (&str, &str)| {
+        let (root, _) = project_with(name, &format!("query active_items:\n{body}"));
+        let description = described(&export(&compiled(&root, policy, "query")));
+        assert!(rooted(&description).is_ok(), "{name}");
+        let raw = String::from_utf8(encode(&description, "producer").expect("encodes"));
+        let raw = raw.expect("UTF-8");
+        assert_eq!(raw.matches(change.0).count(), 1, "{name}: {raw}");
+        let forged = decode(raw.replace(change.0, change.1).as_bytes()).expect("decodes");
+        refused_root(&forged.0).1.unwrap_or_default()
+    };
+    let ordered = |select: &str, key: &str| {
+        format!("    from items\n    select {select}\n    order by {key}\n")
+    };
+    for (name, body, change) in [
+        ("negated", ordered("id", "-id"), ("\"negate\"", "\"abs\"")),
+        ("added", ordered("id", "id + 1"), ("\"+\",1]", "\"+\",-1]")),
+        (
+            "aliased",
+            ordered("fee = id + 1", "fee"),
+            (",\"asc\"]]", ",\"asc\",\"negate\"]]"),
+        ),
+    ] {
+        assert_eq!(
+            refusal(name, &body, "preserve", change),
+            "COMPILED_RESULT_ORDER",
+            "{name}"
+        );
+    }
+    let windowed = "    from items\n    select:\n        id\n        w = first_value(id) \
+                    window(order by id rows between 1 following and 2 following exclude group)\n";
+    assert_eq!(
+        refusal("framed", windowed, "preserve", ("\"group\"", "\"ties\"")),
+        "COMPILED_WINDOW_FRAME_POLICY"
+    );
+    assert_eq!(
+        refusal(
+            "negated-slot",
+            "    from items\n    where not (id > 1)\n    select id\n",
+            "bind-safe",
+            (
+                "[\"unary\",0],[\"comparison\",1]",
+                "[\"null_test\",0],[\"comparison\",1]"
+            )
+        ),
+        "COMPILED_SLOT_ANCESTRY"
+    );
+}
+
+/// A port that another unit owns is a typed refusal of the query-block kernel, not a panic.
+#[test]
+fn test_a_port_of_another_unit_is_refused() {
+    let (root, _) = project_with(
+        "moved-port",
+        "query active_items(low: Int):\n    from items\n    where id >= low and id != 7\n    \
+         select distinct first = id, copy = id\n    order by id\n",
+    );
+    let description = described(&export(&compiled(&root, "preserve", "query")));
+    let (records, rows) = (by_address(&description), of_kind(&description, "row"));
+    let outputs = tuple_items(get(&rows[0], "outputs"));
+    let port = deref(&records, outputs.last().expect("a port"))
+        .address
+        .clone();
+    let forged = changed_records(
+        &description,
+        |record| record.address == port,
+        |record| record.values[0] = address_value(&rows[1].address),
+    );
+    assert_eq!(
+        refused_root(&forged).1.as_deref(),
+        Some("COMPILED_VALUE_CLASS")
+    );
 }
 
 /// tests/test_execution_api_queries.py::test_a_loaded_bundle_that_cannot_become_a_template_has_the_query_codes
 ///
-/// Python replaced `composition.bundle_template`; here the template stage runs on the accepted
-/// root under the changed code, and the two failure mappers `load_bundle` uses (acceptance:
-/// `bundle_failure`, template: `request_failure(preparing=True)`) are called on the injected
-/// refusal.
+/// The two failure mappers `load_bundle` uses (acceptance: `bundle_failure`, template:
+/// `request_failure(preparing=True)`) are called on the injected refusal.
 #[test]
 fn test_a_loaded_bundle_that_cannot_become_a_template_has_the_query_codes() {
-    use pietto_exec::_project::project_public_execution::accept_bundle;
-    let (_, _, bundle) = example_query();
-    let root = accept_bundle(
-        &bundle.payload,
-        &bundle.pin,
-        &bundle.producer,
-        &bundle.compatibility,
-        &supported(),
-    )
-    .unwrap_or_else(|_| panic!("accepted"));
-    let Err(error) = bundle_template(&root, &changed()) else {
-        panic!("the code changed in between")
-    };
-    let mapped = request_failure(&Raised::from(&error), true);
-    assert_eq!(
-        (mapped.code.as_str(), mapped.detail.as_deref()),
-        ("PIE-R1005", Some("COMPILED_COMPATIBILITY"))
-    );
     let word = Raised::new(
         ("pietto._project.project_compiled_schema", "CompiledError"),
         "COMPILED_INPUT_CHANGED",
@@ -646,18 +769,6 @@ fn test_a_loaded_bundle_that_cannot_become_a_template_has_the_query_codes() {
         ("PIE-R1004", Some("COMPILED_INPUT_CHANGED"))
     );
     assert_eq!(bundle_failure(&word).code, "PIE-R1008");
-    // The acceptance refusal of a guarded or refined bundle (pietto-exec's
-    // `test_bundles_with_a_guard_program_or_refinement_are_not_executable_here`).
-    let unsupported = Raised::new(
-        ("pietto._project.project_compiled_schema", "CompiledError"),
-        "PUBLIC_BUNDLE_UNSUPPORTED",
-    );
-    let mapped = bundle_failure(&unsupported);
-    assert_eq!(
-        (mapped.code.as_str(), mapped.detail.as_deref()),
-        ("PIE-R1004", Some("PUBLIC_BUNDLE_UNSUPPORTED"))
-    );
-    assert_eq!(load(&bundle).origin(), "bundle");
 }
 
 /// tests/test_execution_api_queries.py::test_a_query_too_deep_to_become_a_template_is_not_executable
@@ -723,7 +834,7 @@ fn test_a_code_change_invalidates_compiled_and_loaded_queries() {
     }
     assert_eq!(
         refused(load_with(&bundle, None, &[], &changed())),
-        pair("PIE-R1005", "PUBLIC_BUNDLE_CODE_IDENTITY")
+        pair("PIE-R1005", "accepted_compatibility_mismatch")
     );
     let relabeled = "c".repeat(64);
     assert_eq!(
@@ -733,7 +844,7 @@ fn test_a_code_change_invalidates_compiled_and_loaded_queries() {
             &[("accepted_compatibility", &relabeled)],
             &changed()
         )),
-        pair("PIE-R1008", "COMPILED_COMPATIBILITY")
+        pair("PIE-R1008", "bundle_compatibility_mismatch")
     );
     let renewed_query = try_compiled(&root, "bind-safe", "table", &changed()).expect("compiled");
     let renewed = export(&renewed_query);
@@ -751,7 +862,7 @@ fn test_a_code_change_invalidates_compiled_and_loaded_queries() {
     assert_eq!(load(&bundle).origin(), "bundle");
     assert_eq!(
         refused(load_with(&renewed, None, &[], &supported())),
-        pair("PIE-R1005", "PUBLIC_BUNDLE_CODE_IDENTITY")
+        pair("PIE-R1005", "accepted_compatibility_mismatch")
     );
 }
 
@@ -1532,7 +1643,7 @@ fn test_a_compiled_query_carries_each_let_as_its_own_block() {
     let project = let_example("lets", LET_TAGS);
     let query = compiled_as(&project, "table", "tagged_items", "postgres", "preserve");
     let bundle = export(&query);
-    let description = decode(&bundle.payload).expect("decode");
+    let description = described(&bundle);
     let mut declarations: Vec<String> = (description.records())
         .filter(|r| r.address.kind == "declaration")
         .map(|r| format!("{:?}", r.values))
@@ -1542,7 +1653,7 @@ fn test_a_compiled_query_carries_each_let_as_its_own_block() {
         format!(
             "{:?}",
             vec![
-                text("main.pietto"),
+                CompiledValue::Path("main.pietto".into()),
                 CompiledValue::Int(0),
                 CompiledValue::Int(position),
                 text("relation"),
@@ -1664,7 +1775,7 @@ fn test_a_compiled_values_query_carries_its_typed_rows_inline() {
         "preserve",
     );
     let bundle = export(&query);
-    let description = decode(&bundle.payload).expect("decode");
+    let description = described(&bundle);
     let records: std::collections::HashMap<Address, Record> = (description.records())
         .map(|r| (r.address.clone(), r.clone()))
         .collect();
@@ -1939,10 +2050,10 @@ fn test_values_beside_a_physical_source_compiles_loads_and_prepares() {
             let project = write_join_witness(&format!("beside-{target}"), target, body);
             let query = compiled_as(&project, "query", "result", target, "preserve");
             let bundle = export(&query);
-            let described: std::collections::HashMap<Address, Record> =
-                (decode(&bundle.payload).expect("decode").records())
-                    .map(|r| (r.address.clone(), r.clone()))
-                    .collect();
+            let described: std::collections::HashMap<Address, Record> = (described(&bundle)
+                .records())
+            .map(|r| (r.address.clone(), r.clone()))
+            .collect();
             let values: Vec<&Record> = described
                 .values()
                 .filter(|r| r.address.kind == "values")
@@ -2081,7 +2192,7 @@ fn with_values(
 }
 
 /// `emit_project(project, "main.pietto", kind, name, dialect, "contract.json", policy)`'s live
-/// artifact, and `decode(build_compiled(artifact).payload)`.
+/// artifact, and the description of `build_compiled(artifact)`.
 fn emitted(
     root: &Path,
     kind: &str,
@@ -2094,7 +2205,7 @@ fn emitted(
     Description,
 ) {
     let (artifact, built) = emit_build(root, kind, name, dialect, policy, read_sources_only);
-    (artifact, decode(&built.payload).expect("decode"))
+    (artifact, (*built.description).clone())
 }
 
 /// `emit_project(...)`'s live artifact and `build_compiled(artifact)`.
@@ -2107,7 +2218,7 @@ fn emit_build(
     read_sources_only: bool,
 ) -> (
     pietto_exec::py::EmissionArtifactOrCompiledEmissionArtifact,
-    pietto_compiled::_project::project_compiled_build::CompiledBuild,
+    Arc<CompiledProjectInput>,
 ) {
     use pietto_compiled::_project::project_compiled_build::build_compiled;
     use pietto_compiled::ports::DescriptionCheckImpl;
@@ -2219,7 +2330,7 @@ fn test_a_compiled_existence_read_carries_its_block_use_and_inner_source() {
         "preserve",
     );
     let bundle = export(&query);
-    let description = decode(&bundle.payload).expect("decode");
+    let description = described(&bundle);
     let records = by_address(&description);
     assert_eq!(
         description.compatibility[..4],
@@ -2366,7 +2477,7 @@ fn test_a_compiled_scalar_read_carries_its_column_and_inner_source() {
         "preserve",
     );
     let bundle = export(&query);
-    let description = decode(&bundle.payload).expect("decode");
+    let description = described(&bundle);
     let records = by_address(&description);
     let reads = of_kind(&description, "expression_block_use");
     let summary: Vec<_> = (reads.iter())
@@ -2433,14 +2544,8 @@ fn test_a_compiled_scalar_read_carries_its_column_and_inner_source() {
         },
     );
     assert!(description_check(&existence).is_err());
-    let crafted = encode(&forged(CompiledValue::Int(0))).expect("encode");
     assert_eq!(
-        refused(load_with(
-            &bundle,
-            Some(&crafted),
-            &[("expected_pin", &pin(&crafted))],
-            &supported()
-        )),
+        refused_root(&forged(CompiledValue::Int(0))),
         pair("PIE-R1004", "COMPILED_OPERATOR_TYPE")
     );
 }
@@ -2468,7 +2573,7 @@ fn test_a_source_read_only_through_scalar_reads_compiles_and_loads() {
         "preserve",
     );
     let bundle = export(&query);
-    let description = decode(&bundle.payload).expect("decode");
+    let description = described(&bundle);
     let records = by_address(&description);
     let tags: Vec<Address> = (description.records())
         .filter(|r| r.address.kind == "source" && *get(r, "name") == text("tags"))
@@ -2586,7 +2691,7 @@ fn test_a_compiled_membership_read_carries_its_operand_column_and_inner_source()
     let project = let_example("members", MEMBERSHIP_TAGS);
     let query = members(&project, "preserve");
     let bundle = export(&query);
-    let description = decode(&bundle.payload).expect("decode");
+    let description = described(&bundle);
     let records = by_address(&description);
     let reads: Vec<Record> = (description.records())
         .filter(|r| r.address.kind == "expression_block_use")
@@ -2731,7 +2836,7 @@ fn test_a_null_left_value_takes_the_read_column_type_through_compile_and_load() 
             "{sql}"
         );
         let bundle = export(&query);
-        let description = decode(&bundle.payload).expect("decode");
+        let description = described(&bundle);
         let records = by_address(&description);
         let read = &records[&Address::new("expression_block_use", 2)];
         let operands = addresses(get(deref(&records, get(read, "operation")), "operands"));
@@ -2776,14 +2881,13 @@ table flagged_items:
 /// tests/test_execution_api_queries.py::test_a_loaded_membership_read_rederives_its_operand_and_column_pair
 #[test]
 fn test_a_loaded_membership_read_rederives_its_operand_and_column_pair() {
-    use pietto_compiled::_project::project_compiled_loading::load_compiled;
     use pietto_compiled::ports::DescriptionCheckImpl;
     use pietto_emit::ports::CompletionPortImpl;
     use pietto_project_core::_project::project_completed_semantics::{
         CompiledCompletedSemanticResult, derive_compiled_semantics, verify_compiled_semantics,
     };
     let bundle = export(&members(&let_example("paired", PAIRED_TAGS), "preserve"));
-    let description = decode(&bundle.payload).expect("decode");
+    let description = described(&bundle);
     let records = by_address(&description);
     let reads: std::collections::HashMap<String, Record> = (description.records())
         .filter(|r| r.address.kind == "expression_block_use")
@@ -2859,33 +2963,19 @@ fn test_a_loaded_membership_read_rederives_its_operand_and_column_pair() {
             pair("PIE-R1008", "COMPILED_EXPRESSION_BLOCK_USE"),
         ),
     ] {
-        let payload = encode(&changed).expect("encode");
-        assert_eq!(
-            refused(load_with(
-                &bundle,
-                Some(&payload),
-                &[("expected_pin", &pin(&payload))],
-                &supported()
-            )),
-            expected
-        );
+        assert_eq!(refused_root(&changed), expected);
     }
-    let loaded = |payload: &[u8]| {
-        load_compiled(
-            payload,
-            &pin(payload),
-            &description.producer,
-            &description.compatibility,
-            &supported(),
-            Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl)),
-            &ExecArtifactPortImpl,
-        )
-        .unwrap_or_else(|e| panic!("load_compiled: {e:?}"))
+    let root = |description: Description| {
+        let check = Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl));
+        CompiledProjectInput::new(Arc::new(description), check)
+            .unwrap_or_else(|e| panic!("a root: {e:?}"))
     };
-    let root = loaded(&encode(&swapped(&reads["tag_labels"])).expect("encode"));
-    let genuine =
-        derive_compiled_semantics(&CompletionPortImpl, &loaded(&bundle.payload), &[], None)
-            .unwrap_or_else(|_| panic!("derive"));
+    let (root, genuine) = (
+        root(swapped(&reads["tag_labels"])),
+        root(description.clone()),
+    );
+    let genuine = derive_compiled_semantics(&CompletionPortImpl, &genuine, &[], None)
+        .unwrap_or_else(|_| panic!("derive"));
     verify_compiled_semantics(&CompletionPortImpl, &genuine).expect("genuine");
     use pietto_project_core::_project::module_attribution::CompiledDeclarationOccurrence;
     use pietto_project_core::_project::project_completed_semantics::CompiledScalarFact;
@@ -3001,7 +3091,7 @@ fn test_read_kinds_combine_through_compile_bundle_and_load() {
                 policy,
             );
             let bundle = export(&query);
-            let description = decode(&bundle.payload).expect("decode");
+            let description = described(&bundle);
             let records = by_address(&description);
             let found: Vec<_> = (of_kind(&description, "expression_block_use").iter())
                 .map(|r| {
@@ -3065,25 +3155,18 @@ fn physical(record: &mut Record, change: impl Fn(&mut pyvalue::json::Value)) {
     set(record, "physical", CompiledValue::Str(text));
 }
 
-/// `_forged(payload, change)` for the record at `address`, re-encoded with its own pin, refused
-/// by `load_bundle` with this code and detail.
+/// `_forged(payload, change)` for the record at `address`: the code and detail that refuse the
+/// description.
 fn refused_forgery(
     bundle: &QueryBundle,
     address: &Address,
     change: impl Fn(&mut Record),
 ) -> (String, Option<String>) {
-    let description = decode(&bundle.payload).expect("decode");
-    let forged = encode(&changed_records(
+    let description = described(bundle);
+    refused_root(&changed_records(
         &description,
         |r| r.address == *address,
         change,
-    ))
-    .expect("encode");
-    refused(load_with(
-        bundle,
-        Some(&forged),
-        &[("expected_pin", &pin(&forged))],
-        &supported(),
     ))
 }
 
@@ -3099,7 +3182,7 @@ fn test_load_rederives_each_values_column_from_its_own_cells() {
         "preserve",
     );
     let bundle = export(&query);
-    let description = decode(&bundle.payload).expect("decode");
+    let description = described(&bundle);
     let values = of_kind(&description, "values").remove(0);
     let fields = addresses(get(&values, "fields"));
     let (number, label) = (fields[0].clone(), fields[1].clone());
@@ -3219,7 +3302,7 @@ fn test_a_premise_context_naming_a_values_column_is_a_compiled_refusal() {
         "preserve",
     );
     let bundle = export(&query);
-    let description = decode(&bundle.payload).expect("decode");
+    let description = described(&bundle);
     let values = of_kind(&description, "values").remove(0);
     let premises: Vec<Record> = of_kind(&description, "premise")
         .into_iter()
@@ -3267,16 +3350,7 @@ fn test_a_premise_context_naming_a_values_column_is_a_compiled_refusal() {
                 records.push(added.clone());
             }
         }
-        let payload = encode(&forged).expect("encode");
-        assert_eq!(
-            refused(load_with(
-                &bundle,
-                Some(&payload),
-                &[("expected_pin", &pin(&payload))],
-                &supported()
-            )),
-            pair("PIE-R1008", expected)
-        );
+        assert_eq!(refused_root(&forged), pair("PIE-R1008", expected));
     }
 }
 
@@ -3295,15 +3369,13 @@ fn test_export_returns_the_live_query_own_bundle_and_its_records() {
         pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralPolicy::BindSafeLiterals,
         true,
     );
-    assert_eq!(
-        (&bundle.payload, &bundle.pin, &bundle.producer),
-        (&built.payload, &built.pin, &built.producer)
-    );
+    assert_eq!(described(&bundle), *built.description);
+    assert_eq!(producer(&bundle.payload), bundle.producer);
     let mut compatibility: Vec<CompiledValue> =
         VERSIONS.iter().map(|v| CompiledValue::Int(*v)).collect();
     compatibility.push(text(&bundle.compatibility));
-    assert_eq!(compatibility, built.compatibility);
-    assert_eq!(built.compatibility, supported());
+    assert_eq!(compatibility, built.description.compatibility);
+    assert_eq!(compatibility, supported());
     assert_eq!(pin(&bundle.payload), bundle.pin);
     for record in [&bundle.pin, &bundle.producer, &bundle.compatibility] {
         assert!(
@@ -3402,7 +3474,7 @@ fn address_value(address: &Address) -> CompiledValue {
 fn test_a_compiled_capture_names_the_outer_ports_of_its_read() {
     let query = matched("capture", "postgres");
     let bundle = export(&query);
-    let description = decode(&bundle.payload).expect("decode");
+    let description = described(&bundle);
     let records = by_address(&description);
     assert_eq!(
         description.compatibility[..4],
@@ -3565,14 +3637,8 @@ fn test_a_compiled_capture_names_the_outer_ports_of_its_read() {
     ] {
         let forged = records_changed(&description, &[(target, Some(values))]);
         assert!(category(description_check(&forged)).contains(word));
-        let raw = encode(&forged).expect("encode");
         assert_eq!(
-            refused(load_with(
-                &bundle,
-                Some(&raw),
-                &[("expected_pin", &pin(&raw))],
-                &supported()
-            )),
+            refused_root(&forged),
             pair("PIE-R1008", &format!("COMPILED_{word}"))
         );
     }
@@ -3632,7 +3698,7 @@ fn test_a_compiled_capture_names_the_outer_ports_of_its_read() {
 #[test]
 fn test_a_capturing_let_read_by_another_operator_is_that_read_on_load() {
     let bundle = export(&matched("capture-operator", "postgres"));
-    let description = decode(&bundle.payload).expect("decode");
+    let description = described(&bundle);
     let records = by_address(&description);
     let capture = of_kind(&description, "capture_use").remove(0);
     let block = deref(&records, get(&capture, "read")).clone();
@@ -3680,19 +3746,17 @@ fn test_a_capturing_let_read_by_another_operator_is_that_read_on_load() {
             ],
         );
         description_check(&forged).expect("a consistent description");
-        let raw = encode(&forged).expect("encode");
-        let result = load_with(
-            &bundle,
-            Some(&raw),
-            &[("expected_pin", &pin(&raw))],
-            &supported(),
-        );
         if scalar {
-            assert_eq!(refused(result), pair("PIE-R1004", "COMPILED_OPERATOR_TYPE"));
+            assert_eq!(
+                refused_root(&forged),
+                pair("PIE-R1004", "COMPILED_OPERATOR_TYPE")
+            );
             continue;
         }
         let keyword = if second == "in" { "IN" } else { "NOT IN" };
-        let sql = rendered(&result.expect("loaded"));
+        let template = rooted(&forged).expect("a template");
+        let sql =
+            String::from_utf8(template.artifact.fields().rendered().sql.clone()).expect("UTF-8");
         assert!(
             sql.contains(&format!(
                 "\"s1\".\"item_id\" {keyword} (SELECT \"e0\".\"c0\" FROM (SELECT "
@@ -3727,7 +3791,7 @@ fn test_compiled_captures_of_a_joined_row_are_whole_bindings() {
     let root = witness("joined-captures", JOINED_CAPTURES, "postgres", "preserve");
     let query = compiled_as(&root, "query", "result", "postgres", "preserve");
     let bundle = export(&query);
-    let description = decode(&bundle.payload).expect("decode");
+    let description = described(&bundle);
     let records = by_address(&description);
     let captures = of_kind(&description, "capture_use");
     let [first, second] = &captures[..] else {
@@ -3789,14 +3853,8 @@ fn test_compiled_captures_of_a_joined_row_are_whole_bindings() {
     ] {
         let forged = records_changed(&description, &targets);
         assert!(category(description_check(&forged)).contains(word));
-        let raw = encode(&forged).expect("encode");
         assert_eq!(
-            refused(load_with(
-                &bundle,
-                Some(&raw),
-                &[("expected_pin", &pin(&raw))],
-                &supported()
-            )),
+            refused_root(&forged),
             pair("PIE-R1008", &format!("COMPILED_{word}"))
         );
     }
@@ -3859,26 +3917,6 @@ fn witness_round_trip(
     (query, bundle)
 }
 
-fn refused_raw(bundle: &QueryBundle, forged: &Description) -> (String, Option<String>) {
-    let raw = encode(forged).expect("encode");
-    refused(load_with(
-        bundle,
-        Some(&raw),
-        &[("expected_pin", &pin(&raw))],
-        &supported(),
-    ))
-}
-
-/// An alias that no other name shadows passes the alias law, but emission generates another
-/// (PL.70).
-fn refused_ungenerated(bundle: &QueryBundle, forged: &Description) {
-    assert!(description_check(forged).is_ok());
-    assert_eq!(
-        refused_raw(bundle, forged),
-        pair("PIE-R1004", "COMPILED_GENERATED_NAME")
-    );
-}
-
 const MATCHED: &str = "query result:\n    let matched:\n        capture lhs\n        from rhs\n        where rhs.id == lhs.id\n        select:\n            id\n";
 const MATCHED_JOIN: &str = "query result:\n    let matched:\n        capture r\n        capture lhs\n        from rhs\n        where rhs.key == r.key and rhs.id == lhs.id\n        select:\n            id\n    from lhs\n    let r = rhs\n    left join r on lhs.id == r.id\n";
 
@@ -3910,7 +3948,7 @@ fn test_a_capture_read_after_row_stages_compiles_and_loads() {
                 last = Some(witness_round_trip(&project, dialect, policy).1);
             }
             let bundle = last.expect("a bundle");
-            let description = decode(&bundle.payload).expect("decode");
+            let description = described(&bundle);
             let records = by_address(&description);
             let captures = of_kind(&description, "capture_use");
             let consumer = get(deref(&records, get(&captures[0], "read")), "consumer").clone();
@@ -3942,7 +3980,7 @@ fn test_a_capture_read_after_row_stages_compiles_and_loads() {
                     );
                     assert!(category(description_check(&forged)).contains("CAPTURE_PORTS"));
                     assert_eq!(
-                        refused_raw(&bundle, &forged),
+                        refused_root(&forged),
                         pair("PIE-R1008", "COMPILED_CAPTURE_PORTS")
                     );
                 }
@@ -3974,7 +4012,7 @@ fn test_a_captured_field_an_on_condition_narrows_stays_nullable_through_load() {
                 last = Some(witness_round_trip(&project, dialect, policy).1);
             }
             let bundle = last.expect("a bundle");
-            let description = decode(&bundle.payload).expect("decode");
+            let description = described(&bundle);
             let records = by_address(&description);
             let captured: Vec<Address> = (description.records())
                 .filter(|r| r.address.kind == "read" && *get(r, "role") == text("capture"))
@@ -4007,7 +4045,7 @@ fn test_a_captured_field_an_on_condition_narrows_stays_nullable_through_load() {
                 )],
             );
             assert_eq!(
-                refused_raw(&bundle, &forged),
+                refused_root(&forged),
                 pair("PIE-R1004", "COMPILED_PORT_TYPE")
             );
         }
@@ -4101,7 +4139,7 @@ fn test_bind_safe_literals_of_a_capturing_let_bind_in_rendered_order() {
                     assert_eq!(args(&bound.arguments), args(&[py(202), py(101)]));
                 }
             }
-            let description = decode(&bundle.payload).expect("decode");
+            let description = described(&bundle);
             let natives = of_kind(&description, "native_use");
             let (first, second) = (&natives[0], &natives[1]);
             let forged = records_changed(
@@ -4118,7 +4156,7 @@ fn test_bind_safe_literals_of_a_capturing_let_bind_in_rendered_order() {
                 ],
             );
             assert_eq!(
-                refused_raw(&bundle, &forged),
+                refused_root(&forged),
                 pair("PIE-R1004", "COMPILED_EMISSION_PARAMETER_INVENTORY")
             );
         }
@@ -4158,7 +4196,7 @@ fn units(description: &Description) -> Vec<Record> {
 #[test]
 fn test_a_loaded_inline_let_alias_names_no_relation_of_its_reader() {
     let bundle = export(&matched("alias-exists", "postgres"));
-    let description = decode(&bundle.payload).expect("decode");
+    let description = described(&bundle);
     let all = units(&description);
     let last = |r: &Record| {
         tuple_items(get(r, "layout"))
@@ -4190,7 +4228,7 @@ fn test_a_loaded_inline_let_alias_names_no_relation_of_its_reader() {
         "postgres",
         "preserve",
     ));
-    let joined_description = decode(&joined.payload).expect("decode");
+    let joined_description = described(&joined);
     let join = of_kind(&joined_description, "join").remove(0);
     let inline = (units(&joined_description).iter())
         .find(|r| last(r).is_none())
@@ -4206,51 +4244,30 @@ fn test_a_loaded_inline_let_alias_names_no_relation_of_its_reader() {
         "layout",
     ))[2]
         .clone();
-    for (source, described, targets) in [
-        (&bundle, &description, aliased(&scan, text("s1"))),
-        (&bundle, &description, aliased(&reader, text("s0"))),
-        (&bundle, &description, aliased(&scan, text("e0"))),
+    for (described, targets) in [
+        (&description, aliased(&scan, text("s1"))),
+        (&description, aliased(&reader, text("s0"))),
+        (&description, aliased(&scan, text("e0"))),
         (
-            &bundle,
             &description,
             aliased(&reader, CompiledValue::Tuple(vec![text("s1")])),
         ),
         (
-            &joined,
             &joined_description,
             aliased(&projection, joined_reader.clone()),
         ),
+        (&joined_description, aliased(&projection, inline)),
+        (&joined_description, aliased(&join, m("m0", "m0"))),
+        (&joined_description, aliased(&join, text("m0"))),
         (
-            &joined,
-            &joined_description,
-            aliased(&projection, inline.clone()),
-        ),
-        (&joined, &joined_description, aliased(&join, m("m0", "m0"))),
-        (&joined, &joined_description, aliased(&join, text("m0"))),
-        (
-            &joined,
             &joined_description,
             aliased(&join, CompiledValue::Tuple(vec![text("m0")])),
         ),
     ] {
         let forged = records_changed(described, &targets);
         assert!(category(description_check(&forged)).contains("ALIASES"));
-        assert_eq!(
-            refused_raw(source, &forged),
-            pair("PIE-R1008", "COMPILED_ALIASES")
-        );
+        assert_eq!(refused_root(&forged), pair("PIE-R1008", "COMPILED_ALIASES"));
     }
-    refused_ungenerated(
-        &bundle,
-        &records_changed(&description, &aliased(&scan, text("zz"))),
-    );
-    refused_ungenerated(
-        &joined,
-        &records_changed(
-            &joined_description,
-            &aliased(&join, CompiledValue::Tuple(vec![text("m0"), inline])),
-        ),
-    );
 }
 
 /// tests/test_execution_api_queries.py::test_an_ordered_read_of_a_join_reader_compiles_and_loads
@@ -4274,7 +4291,7 @@ fn test_an_ordered_read_of_a_join_reader_compiles_and_loads() {
             );
         }
         let bundle = last.expect("a bundle");
-        let description = decode(&bundle.payload).expect("decode");
+        let description = described(&bundle);
         let records = by_address(&description);
         let block = of_kind(&description, "expression_block_use").remove(0);
         let reader =
@@ -4301,15 +4318,8 @@ fn test_an_ordered_read_of_a_join_reader_compiles_and_loads() {
         for unit in &inner {
             let forged = records_changed(&description, &aliased(unit, reader.clone()));
             assert_eq!(category(description_check(&forged)), "COMPILED_ALIASES");
-            assert_eq!(
-                refused_raw(&bundle, &forged),
-                pair("PIE-R1008", "COMPILED_ALIASES")
-            );
+            assert_eq!(refused_root(&forged), pair("PIE-R1008", "COMPILED_ALIASES"));
         }
-        refused_ungenerated(
-            &bundle,
-            &records_changed(&description, &aliased(&wrapper, text("zz"))),
-        );
     }
 }
 
@@ -4533,7 +4543,7 @@ fn test_a_compiled_lateral_capture_names_the_join_left_ports() {
         "preserve",
     );
     let bundle = export(&query);
-    let description = decode(&bundle.payload).expect("decode");
+    let description = described(&bundle);
     let records = by_address(&description);
     let capture = of_kind(&description, "capture_use").remove(0);
     let right = deref(&records, get(&capture, "read")).clone();
@@ -4838,7 +4848,7 @@ fn test_a_compiled_left_lateral_join_round_trips() {
             )
     );
     let bundle = export(&query);
-    let description = decode(&bundle.payload).expect("decode");
+    let description = described(&bundle);
     let join = of_kind(&description, "join").remove(0);
     assert_eq!(get(&join, "kind"), &text("left"));
     let capture = of_kind(&description, "capture_use").remove(0);
@@ -4918,7 +4928,7 @@ fn test_compiled_correlated_scalar_and_in_reads_round_trip() {
         };
         assert_eq!(rendered(&query), expected);
         let bundle = export(&query);
-        let description = decode(&bundle.payload).expect("decode");
+        let description = described(&bundle);
         let records = by_address(&description);
         let reads: Vec<Record> = (of_kind(&description, "capture_use").iter())
             .map(|c| deref(&records, get(c, "read")).clone())
@@ -5074,7 +5084,7 @@ fn test_correlated_order_and_limit_reads_compile_and_prepare_on_postgres() {
         };
         assert_eq!(rendered(&query), expected);
         let bundle = export(&query);
-        let description = decode(&bundle.payload).expect("decode");
+        let description = described(&bundle);
         let records = by_address(&description);
         let results: Vec<Record> = (of_kind(&description, "capture_use").iter())
             .map(|c| deref(&records, get(deref(&records, get(c, "read")), "producer")).clone())
@@ -5256,7 +5266,7 @@ fn test_header_reads_inside_capturing_lets_bind_on_every_route() {
             &String::from_utf8(bundle.payload.clone()).expect("UTF-8"),
             &["format"]
         ),
-        "pietto.compiled-execution.v2"
+        "pietto.compiled-execution.v3"
     );
     let loaded = load(&bundle);
     assert_eq!(export(&loaded).payload, bundle.payload);
@@ -5607,15 +5617,7 @@ fn test_export_and_compiled_emission_check_values_records_against_their_unit() {
         ),
     ];
     for (word, address, change) in cases {
-        let changed = decode(
-            &encode(&changed_records(
-                &description,
-                |r| r.address == address,
-                change,
-            ))
-            .expect("encode"),
-        )
-        .expect("decode");
+        let changed = changed_records(&description, |r| r.address == address, change);
         assert_eq!(
             category(export_check(&changed, &artifact)),
             format!("COMPILED_{word}")
@@ -5658,7 +5660,7 @@ fn test_export_and_compiled_emission_check_values_records_against_their_unit() {
 fn test_load_refuses_a_series_record_compile_query_never_writes() {
     let (_, query) = compiled_series("series-forged", "");
     let bundle = export(&query);
-    let description = decode(&bundle.payload).expect("decode");
+    let description = described(&bundle);
     let series = of_kind(&description, "table_function").remove(0);
     let field = addresses(get(&series, "fields"))[0].clone();
     let port = addresses(get(&series, "outputs"))[0].clone();
@@ -5806,15 +5808,7 @@ fn test_export_and_compiled_emission_check_series_records_against_their_unit() {
             Box::new(|r: &mut Record| set(r, "label", text("m"))),
         ),
     ] {
-        let changed = decode(
-            &encode(&changed_records(
-                &description,
-                |r| r.address == address,
-                change,
-            ))
-            .expect("encode"),
-        )
-        .expect("decode");
+        let changed = changed_records(&description, |r| r.address == address, change);
         assert_eq!(
             category(export_check(&changed, &artifact)),
             format!("COMPILED_{word}")
@@ -5876,7 +5870,7 @@ fn test_a_zero_source_series_prepares_on_postgres_with_pg_catalog() {
 fn test_a_series_bundle_retargeted_to_mysql_is_refused_at_load() {
     let (_, query) = compiled_series("series-mysql", "");
     let bundle = export(&query);
-    let description = decode(&bundle.payload).expect("decode");
+    let description = described(&bundle);
     let target = of_kind(&description, "target").remove(0);
     let CompiledValue::Str(contract) = get(&target, "contract") else {
         panic!("a contract")
@@ -5982,7 +5976,6 @@ fn test_each_series_record_keeps_its_own_occurrence() {
         },
     );
     for forged in [one_sided, swapped] {
-        let forged = decode(&encode(&forged).expect("encode")).expect("decode");
         assert_eq!(category(description_check(&forged)), "COMPILED_DECLARATION");
     }
 }

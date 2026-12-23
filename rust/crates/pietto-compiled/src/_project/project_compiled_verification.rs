@@ -48,13 +48,11 @@ pub use pietto_project_base::moved::_project::project_compiled_verification::{RE
 mod emission;
 mod export;
 mod logical;
-mod source;
 mod units;
 
 pub use emission::{_verify_compiled_emission, EmissionContext, Guard, verify_compiled_emission};
 pub use export::{verify_any_export, verify_export, verify_predicate_export};
 pub use logical::verify_logical_export;
-pub use source::verify_source_query;
 pub use units::{
     parameters_same, verify_compiled_function_unit, verify_compiled_join_unit,
     verify_compiled_result_unit, verify_compiled_set_unit, verify_compiled_values_unit,
@@ -1511,7 +1509,6 @@ pub fn verify_description_with(value: &Description, laws: &dyn DescriptionLaws) 
         text(&compatibility[4]).is_some_and(|t| t.chars().count() == 64),
         "COMPATIBILITY",
     )?;
-    need(!value.producer.is_empty(), "PRODUCER")?;
     need(value.members.len() == MEMBERS.len(), "MEMBERS")?;
     let mut records: Records = IndexMap::new();
     let mut counts: HashMap<String, i64> = HashMap::new();

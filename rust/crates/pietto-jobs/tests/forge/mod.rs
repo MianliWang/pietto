@@ -19,23 +19,26 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use indexmap::IndexMap;
-use pietto_compiled::_project::project_compiled_build::{CompiledBuild, build_compiled};
+use pietto_compiled::_project::project_compiled_build::build_compiled;
 use pietto_compiled::ports::DescriptionCheckImpl;
-use pietto_emit::_project::project_sql_emission_cli::{_emit_owner, _prepare_emission_context};
 use pietto_emit::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome;
 use pietto_exec::_project::project_execution as ex;
 use pietto_exec::_project::project_execution_postgres::PostgresExecution;
 use pietto_exec::_project::project_execution_template::{
     ExecutionBinding, ExecutionTemplate, bind_values,
 };
-use pietto_exec::_project::project_public_execution::{accept_bundle, bundle_template};
+use pietto_exec::_project::project_public_execution::{
+    bundle_of, bundled_template, emit_live, live_template, load_template,
+};
 use pietto_exec::ports::ExecArtifactPortImpl;
 use pietto_exec::py::{ArtifactFields, EmissionArtifactOrCompiledEmissionArtifact as Artifact};
 use pietto_plan::_project::project_sql_emission_parameters::{
     Date, Datetime, DecimalValue, PyValue,
 };
-use pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralPolicy;
-use pietto_project_base::_project::project_compiled_schema::Value as CompiledValue;
+use pietto_project_base::_project::project_compiled_schema::{
+    QueryBundle, Value as CompiledValue, content_pin, producer,
+};
+use pietto_project_base::_project::recorded_payload;
 use pyvalue::json::Value as Json;
 
 use super::jobs::_project::project_job_capture as c;
@@ -145,30 +148,142 @@ pub fn field<'a>(value: &'a Json, name: &str) -> Option<&'a Json> {
     })
 }
 
-/// A compiled template and its build (`compiled_template(..., entry="bundle")`'s pair), and
-/// the live artifact they came from.
+/// The three records a caller accepts a template's bundle by.
+pub struct Trust {
+    pub pin: String,
+    pub producer: String,
+    pub compatibility: Vec<CompiledValue>,
+}
+
+/// A compiled template, the records of its bundle (`compiled_template(..., entry="bundle")`'s
+/// pair), and the live artifact they came from.
 pub struct Built {
     pub template: Arc<ExecutionTemplate>,
-    pub built: CompiledBuild,
+    pub built: Trust,
     pub artifact: Artifact,
 }
 
 impl Built {
-    /// `compiled_template(directory)`'s default (`entry="live"`): `prepare_live_template`.
+    /// `compiled_template(directory)`'s default (`entry="live"`): `prepare_live_template`, with
+    /// the bundle that a job of it holds.
     pub fn live(&self) -> Arc<ExecutionTemplate> {
-        pietto_exec::_project::project_execution_template::prepare_live_template(
+        let live = pietto_exec::_project::project_execution_template::prepare_live_template(
             &self.artifact,
             None,
             None,
             supported(),
         )
-        .expect("prepare_live_template")
+        .expect("prepare_live_template");
+        share_bundle(&self.template, &live);
+        live
     }
 }
 
-/// `compiled_template(directory, entry="bundle")` of `source` (the S10 pipeline from source
-/// text: project check, emission under bind-safe literals, `build_compiled`, `load_compiled`
-/// of the payload, `prepare_compiled_template`).
+/// Gives `live`, of the query that `template` holds, the bundle of `template`.
+pub fn share_bundle(template: &ExecutionTemplate, live: &ExecutionTemplate) {
+    let bundle = bundle_of(template).expect("a bundle").clone();
+    root_of(live).bundle.get_or_init(|| bundle);
+}
+
+/// The compiled root of a template.
+fn root_of(
+    template: &ExecutionTemplate,
+) -> &Arc<pietto_project_core::_project::model::CompiledProjectInput> {
+    let ArtifactFields::Compiled(artifact) = template.artifact.fields() else {
+        panic!("a compiled artifact")
+    };
+    &artifact.request.verification.completed.root
+}
+
+/// The records of a template's bundle.
+pub fn trust(template: &ExecutionTemplate) -> Trust {
+    let bundle = bundle_of(template).expect("a bundle");
+    Trust {
+        pin: bundle.pin.clone(),
+        producer: bundle.producer.clone(),
+        compatibility: root_of(template).description.compatibility.clone(),
+    }
+}
+
+/// The refined compiled template of `artifact` (`refinement=` of `build_compiled`). No query
+/// bundle holds a refinement, so its jobs hold the recorded text of its description, which the
+/// store's test seam takes back ([`super::jobs::_project::forge_seam::recorded_job`]).
+pub fn refined_template_of(
+    artifact: &Artifact,
+    guarded: Option<&Arc<pietto_exec::_project::project_guard_preparation::GuardedPreparation>>,
+    refinement: &Arc<pietto_exec::_project::project_refinement::RefinedQuery>,
+) -> Arc<ExecutionTemplate> {
+    let ArtifactFields::Project(base) = artifact.fields() else {
+        panic!("a live artifact")
+    };
+    pietto_project_base::_project::project_verification_scope::entry(|| {
+        let built = build_compiled(
+            &base.arena,
+            base,
+            guarded,
+            Some(refinement),
+            &ExecArtifactPortImpl,
+            supported().clone(),
+            Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl)),
+        )
+        .expect("build_compiled");
+        let payload = recorded_payload::encode(&built.description, "").expect("the text");
+        Ok::<_, pietto_plan::_project::project_sql_plan::Raised>(refined_root(&payload))
+    })
+    .expect("template")
+}
+
+/// The compiled description that a job's bytes give, or None when they give none.
+fn described(
+    payload: &[u8],
+) -> Option<pietto_project_base::_project::project_compiled_schema::Description> {
+    if let Ok((description, _)) = recorded_payload::decode(payload) {
+        return Some(description);
+    }
+    let supported = supported();
+    let Some(CompiledValue::Str(code)) = supported.last() else {
+        panic!("a code identity")
+    };
+    let bundle = Arc::new(QueryBundle {
+        payload: payload.to_vec(),
+        pin: content_pin(payload),
+        producer: producer(payload),
+        compatibility: code.clone(),
+    });
+    let template = load_template(bundle, supported).ok()?.ok()?;
+    Some((*root_of(&template).description).clone())
+}
+
+/// The template of a job's refined description, or None for the bytes of a query bundle.
+fn recorded_job(bundle: &QueryBundle) -> Option<Arc<ExecutionTemplate>> {
+    recorded_payload::decode(&bundle.payload).ok()?;
+    Some(refined_root(&bundle.payload))
+}
+
+fn refined_root(payload: &[u8]) -> Arc<ExecutionTemplate> {
+    let (description, _) = recorded_payload::decode(payload).expect("the recorded text");
+    let root = pietto_project_core::_project::model::CompiledProjectInput::new(
+        Arc::new(description),
+        Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl)),
+    )
+    .expect("a root");
+    let Some(CompiledValue::Str(code)) = supported().last() else {
+        panic!("a code identity")
+    };
+    root.bundle.get_or_init(|| {
+        Arc::new(QueryBundle {
+            payload: payload.to_vec(),
+            pin: content_pin(payload),
+            producer: producer(payload),
+            compatibility: code.clone(),
+        })
+    });
+    pietto_exec::_project::project_execution_template::prepare_compiled_template(&root, supported())
+        .expect("prepare_compiled_template")
+}
+
+/// `compiled_template(directory, entry="bundle")` of `source`: the query's emission from source
+/// text under bind-safe literals, and the template that its bundle gives.
 pub fn compiled_template(source: &str) -> Built {
     compiled_template_of(source, &small_contract(), false)
 }
@@ -278,32 +393,32 @@ pub fn compiled_template_of(source: &str, contract: &str, refined: bool) -> Buil
     .expect("pietto.toml");
     std::fs::write(root.join("main.pietto"), source).expect("main.pietto");
     std::fs::write(root.join("contract.json"), contract).expect("contract.json");
-    let Ok(context) = _prepare_emission_context(&root, &"contract.json".into()) else {
-        panic!("no emission context")
+    let kind = if source.contains("table result") {
+        "table"
+    } else {
+        "query"
     };
-    // The one owner, `result` (`rows` is a source).
-    let [owner] = context.owners.as_slice() else {
-        panic!("probe selection is not unique")
+    let dialect = if source.contains("mysql.table") {
+        "mysql"
+    } else {
+        "postgres"
     };
-    let Outcome::EmissionOutcome(outcome) = _emit_owner(
-        &context,
-        owner,
-        "postgres",
-        ProjectSQLLiteralPolicy::BindSafeLiterals,
-        false,
-    ) else {
+    let (outcome, _, _, inputs) = emit_live(
+        &root.to_str().expect("UTF-8").into(),
+        &"main.pietto".into(),
+        kind,
+        &"result".into(),
+        dialect,
+        &"contract.json".into(),
+        "bind-safe",
+    )
+    .expect("emit_live");
+    let Outcome::EmissionOutcome(emitted) = &outcome else {
         panic!("not an emission outcome")
     };
-    assert_eq!(outcome.status, "VERIFIED", "the fixture emits");
-    let artifact = Artifact::EmissionArtifact(outcome.artifact.clone().expect("artifact"));
-    let ArtifactFields::Project(base) = artifact.fields() else {
-        panic!("a live artifact")
-    };
+    assert_eq!(emitted.status, "VERIFIED", "the fixture emits");
+    let artifact = Artifact::EmissionArtifact(emitted.artifact.clone().expect("artifact"));
     let supported = supported();
-    let identity = match supported.last() {
-        Some(CompiledValue::Str(text)) => text.clone(),
-        other => panic!("{other:?}"),
-    };
     pietto_project_base::_project::project_verification_scope::entry(|| {
         let refinement = refined.then(|| {
             use pietto_exec::_project::project_execution_source::RetainedSourceRequirement;
@@ -330,51 +445,16 @@ pub fn compiled_template_of(source: &str, contract: &str, refined: bool) -> Buil
             prepare_refinement(&artifact, &requirements, &policy, None, None)
                 .expect("prepare_refinement")
         });
-        let built = build_compiled(
-            &base.arena,
-            base,
-            None,
-            refinement.as_ref(),
-            &ExecArtifactPortImpl,
-            supported.clone(),
-            Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl)),
-        )
-        .expect("build_compiled");
-        if refined {
-            // `load_compiled` + `prepare_compiled_template` (the public bundle refuses R2).
-            let root = pietto_compiled::_project::project_compiled_loading::load_compiled(
-                &built.payload,
-                &built.pin,
-                &built.producer,
-                &built.compatibility,
-                supported,
-                Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl)),
-                &ExecArtifactPortImpl,
-            )
-            .expect("load_compiled");
-            let template =
-                pietto_exec::_project::project_execution_template::prepare_compiled_template(
-                    &root, supported,
-                )
-                .expect("prepare_compiled_template");
-            return Ok(Built {
-                template,
-                built,
-                artifact: artifact.clone(),
-            });
-        }
-        let root = accept_bundle(
-            &built.payload,
-            &built.pin,
-            &built.producer,
-            &identity,
-            supported,
-        )
-        .expect("load_compiled");
-        let template = bundle_template(&root, supported).expect("prepare_compiled_template");
+        let template = match &refinement {
+            Some(refinement) => refined_template_of(&artifact, None, refinement),
+            None => {
+                let live = live_template(&outcome, supported)?.expect("a live template");
+                bundled_template(&live, &inputs.expect("the compile inputs"))?
+            }
+        };
         Ok::<_, pietto_plan::_project::project_sql_plan::Raised>(Built {
+            built: trust(&template),
             template,
-            built,
             artifact: artifact.clone(),
         })
     })
@@ -482,10 +562,12 @@ fn waived(refusal: &w::JobStoreError) -> bool {
 }
 
 /// A dev build's bundled SQLite differs from the qualified one only in `COMPILER=` (the release
-/// toolchain's): the profile checks of this process waive that entry.
+/// toolchain's): the profile checks of this process waive that entry. The store takes a refined
+/// job back in every process that opens a workspace.
 fn dev_build() {
-    (super::jobs::_project::forge_seam::DEV_COMPILER)
-        .store(true, std::sync::atomic::Ordering::Relaxed);
+    use super::jobs::_project::forge_seam;
+    forge_seam::DEV_COMPILER.store(true, std::sync::atomic::Ordering::Relaxed);
+    forge_seam::RECORDED_JOB.get_or_init(|| recorded_job);
 }
 
 /// `create_workspace(root, budget_bytes=budget, format=format)` with the default 5 s busy.

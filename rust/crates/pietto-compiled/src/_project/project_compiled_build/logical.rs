@@ -1684,7 +1684,6 @@ impl<'a, E: ExecArtifactPort> _LogicalExport<'a, E> {
             .collect();
         Ok(Description {
             compatibility: self.base.compatibility.clone(),
-            producer: self.base.producer_identity.clone(),
             query,
             members,
         })

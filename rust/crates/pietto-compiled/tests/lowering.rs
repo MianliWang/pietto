@@ -20,8 +20,9 @@ use pietto_emit::_project::project_sql_emission_inspection::{
 use pietto_emit::_project::project_sql_emission_joins::JoinOutput;
 use pietto_emit::py::{ResultColumnOrResultGroupColumn as RC, SQLColumnOrSQLLiteralColumn as C};
 use pietto_project_base::_project::project_compiled_schema::{
-    Address, Description, ScalarValue, SchemaError, Value, content_pin, decode, encode,
+    Address, Description, ScalarValue, SchemaError, Value,
 };
+use pietto_project_base::_project::recorded_payload::decode;
 use pietto_project_core::_project::model::CompiledProjectInput;
 use pietto_project_core::ports::{DescriptionCheck, PyValue};
 use pyvalue::PyStr;
@@ -104,23 +105,9 @@ enum Cell {
 
 fn cell(line: &Json) -> Cell {
     let raw = text(get(line, "payload").expect("payload"));
-    let description = decode(raw.as_bytes()).expect("golden payload decodes");
-    let pin = content_pin(&encode(&description).expect("encode")).expect("pin");
+    let (description, _) = decode(raw.as_bytes()).expect("golden payload decodes");
     let values = slot_values(&description);
-    let (producer, compatibility) = (
-        description.producer.clone(),
-        description.compatibility.clone(),
-    );
-    let root = Arc::new(
-        CompiledProjectInput::new(
-            Arc::new(description),
-            pin,
-            producer,
-            compatibility,
-            Arc::new(Accepted),
-        )
-        .expect("root"),
-    );
+    let root = CompiledProjectInput::new(Arc::new(description), Arc::new(Accepted)).expect("root");
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         emit_compiled(&root, &values, None, &pietto_compiled::ports::NoExec)
             .map(|(artifact, _)| artifact)
@@ -344,21 +331,9 @@ fn a_compiled_inspection_refuses_a_project_plan_scope() {
         .find(|line| text(get(line, "outcome").expect("outcome")) == "ok")
         .expect("an accepted payload");
     let raw = text(get(&line, "payload").expect("payload"));
-    let description = decode(raw.as_bytes()).expect("golden payload decodes");
-    let pin = content_pin(&encode(&description).expect("encode")).expect("pin");
+    let (description, _) = decode(raw.as_bytes()).expect("golden payload decodes");
     let values = slot_values(&description);
-    let (producer, compatibility) = (
-        description.producer.clone(),
-        description.compatibility.clone(),
-    );
-    let input = CompiledProjectInput::new(
-        Arc::new(description),
-        pin,
-        producer,
-        compatibility,
-        Arc::new(Accepted),
-    );
-    let root = Arc::new(input.expect("root"));
+    let root = CompiledProjectInput::new(Arc::new(description), Arc::new(Accepted)).expect("root");
     let (artifact, _) = emit_compiled(&root, &values, None, &pietto_compiled::ports::NoExec)
         .unwrap_or_else(|error| panic!("{}", rendered(&error)));
     let view = inspect_project_sql_emission(

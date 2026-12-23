@@ -103,6 +103,9 @@ inputs at the original semantic/IR/plan owners. Source and compiled adapters
 share original derivation laws; source parsing/name/type/connector elaboration
 stays in the source branch. The compiled graph is not a serialized AST, SQL
 parser, driver callback, plugin registry or second semantic engine.
+Externally pinned loading accepts canonical compile inputs only and compiles
+them through the original source owners; the compiled graph is built in process
+and never serialized.
 Build/export, externally pinned loading, value rederivation and native execution
 are distinct accepting boundaries. Actual Psycopg and ADBC catalog acquisition
 share PG qualification laws through their own native reply/context types; MySQL

@@ -68,7 +68,7 @@ pub const CODES: &[(&str, &[&str])] = &[
         "PIE-R1008",
         &[
             "BUNDLE_NOT_ACCEPTED",
-            "the bundle bytes are malformed, fail verification, or name a producer or compatibility other than the accepted ones",
+            "the bundle bytes are not what export_bundle() writes, name other code than the accepted compatibility, hold other inputs than the accepted producer names, or hold inputs that do not compile",
         ],
     ),
     (
@@ -279,11 +279,16 @@ pub const _REQUEST: &[(&str, &str)] = &[
 
 /// py: `execution/_errors.py:248`
 pub const _BUNDLE: &[(&str, &str)] = &[
-    ("PUBLIC_BUNDLE_CODE_IDENTITY", "PIE-R1005"),
     ("COMPILED_CODE_ORIGIN", "PIE-R1005"),
-    ("PUBLIC_BUNDLE_SIZE", "PIE-R1002"),
-    ("COMPILED_CONTENT_PIN", "PIE-R1007"),
-    ("PUBLIC_BUNDLE_UNSUPPORTED", "PIE-R1004"),
+    ("accepted_compatibility_mismatch", "PIE-R1005"),
+    ("bundle_size_out_of_range", "PIE-R1002"),
+    ("bundle_pin_mismatch", "PIE-R1007"),
+    ("bundle_format_mismatch", "PIE-R1008"),
+    ("bundle_compatibility_mismatch", "PIE-R1008"),
+    ("bundle_producer_mismatch", "PIE-R1008"),
+    ("bundle_inputs_failed", "PIE-R1008"),
+    ("bundle_inputs_unrepresentable", "PIE-R1004"),
+    ("internal_bundle_mismatch", "PIE-R1004"),
 ];
 
 /// py: `execution/_errors.py:255`
@@ -416,8 +421,12 @@ fn _duckdb_guard(name: &str, args: &[Option<String>]) -> Option<&'static str> {
     }
 }
 
-/// `_WORD.fullmatch(text)` (py 212): `[A-Z][A-Z0-9_]*(?::[0-9]+:[A-Za-z]+)?`, ASCII classes.
+/// `_WORD.fullmatch(text)` (py 212): `[A-Z][A-Z0-9_]*(?::[0-9]+:[A-Za-z]+)?`, ASCII classes; or a
+/// word of [`_BUNDLE`].
 fn _word(text: &str) -> bool {
+    if lookup(_BUNDLE, text).is_some() {
+        return true;
+    }
     let Some(rest) = text.strip_prefix(|c: char| c.is_ascii_uppercase()) else {
         return false;
     };

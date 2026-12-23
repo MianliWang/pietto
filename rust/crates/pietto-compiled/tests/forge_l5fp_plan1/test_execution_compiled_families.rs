@@ -9,15 +9,16 @@
 //! emission refuses, are dropped by hand.
 //!
 //! The `replayed` rows (iteration 2, `stage2/prep/l5fp-plan1/record_replay.py`): every
-//! `build_compiled`, `load_compiled`, `emit_compiled` and `verify_description` call the test made
-//! runs again on the Rust build of the same source with the same forged records
+//! `build_compiled`, `load_compiled`, `load_bundle`, `emit_compiled` and `verify_description` call the
+//! test made runs again on the Rust build of the same source with the same forged records
 //! (`tests/fixtures/forge_l5fp_plan1/replay.json.gz`, `replay.rs`) and ends as the oracle's did.
-//! The rows that also call the public `load_bundle` live in pietto-execution's
+//! The rows that also read pietto-exec's templates live in pietto-execution's
 //! `tests/forge_l5fp_plan1.rs`.
 //! The fixtures' MySQL texts carry the statement's optimizer hint, added by hand.
 
-use crate::forge_l5fp_plan1::lane::compare;
-use crate::forge_l5fp_plan1::replay::replayed;
+use crate::forge_l5fp_plan1::hooks::{hooked, none};
+use crate::forge_l5fp_plan1::lane::{compare, get, text};
+use crate::forge_l5fp_plan1::replay::{replayed, stub_statuses};
 
 /// tests/test_execution_compiled_families.py::test_a_compiled_let_read_inside_a_mysql_avg_argument_replays
 #[test]
@@ -304,118 +305,85 @@ fn test_wide_and_nested_groups_replay_the_keys_main_gave() {
 /// tests/test_execution_compiled_families.py::test_a_compiled_aggregate_that_reads_no_row_stays_refused
 #[test]
 fn test_a_compiled_aggregate_that_reads_no_row_stays_refused() {
-    replayed(
-        "test_a_compiled_aggregate_that_reads_no_row_stays_refused",
-        None,
-    );
+    replayed("test_a_compiled_aggregate_that_reads_no_row_stays_refused");
 }
 
 /// tests/test_execution_compiled_families.py::test_a_compiled_conditional_aggregate_keeps_its_signature
 #[test]
 fn test_a_compiled_conditional_aggregate_keeps_its_signature() {
-    replayed(
-        "test_a_compiled_conditional_aggregate_keeps_its_signature",
-        None,
-    );
+    replayed("test_a_compiled_conditional_aggregate_keeps_its_signature");
 }
 
 /// tests/test_execution_compiled_families.py::test_a_compiled_group_test_keeps_its_signature
 #[test]
 fn test_a_compiled_group_test_keeps_its_signature() {
-    replayed("test_a_compiled_group_test_keeps_its_signature", None);
+    replayed("test_a_compiled_group_test_keeps_its_signature");
 }
 
 /// tests/test_execution_compiled_families.py::test_a_compiled_lateral_join_keeps_a_kind_that_extends_each_left_row
 #[test]
 fn test_a_compiled_lateral_join_keeps_a_kind_that_extends_each_left_row() {
-    replayed(
-        "test_a_compiled_lateral_join_keeps_a_kind_that_extends_each_left_row",
-        None,
-    );
+    replayed("test_a_compiled_lateral_join_keeps_a_kind_that_extends_each_left_row");
 }
 
 /// tests/test_execution_compiled_families.py::test_a_compiled_mysql_statistic_is_judged_by_its_records
 #[test]
 fn test_a_compiled_mysql_statistic_is_judged_by_its_records() {
-    replayed(
-        "test_a_compiled_mysql_statistic_is_judged_by_its_records",
-        None,
-    );
+    replayed("test_a_compiled_mysql_statistic_is_judged_by_its_records");
 }
 
 /// tests/test_execution_compiled_families.py::test_a_lateral_lets_inline_units_name_no_input_of_its_join
 #[test]
 fn test_a_lateral_lets_inline_units_name_no_input_of_its_join() {
-    replayed(
-        "test_a_lateral_lets_inline_units_name_no_input_of_its_join",
-        None,
-    );
+    replayed("test_a_lateral_lets_inline_units_name_no_input_of_its_join");
 }
 
 /// tests/test_execution_compiled_families.py::test_aggregate_composition_keeps_legal_repeated_where_parameters
 #[test]
 fn test_aggregate_composition_keeps_legal_repeated_where_parameters() {
-    replayed(
-        "test_aggregate_composition_keeps_legal_repeated_where_parameters",
-        None,
-    );
+    replayed("test_aggregate_composition_keeps_legal_repeated_where_parameters");
 }
 
 /// tests/test_execution_compiled_families.py::test_compiled_aggregate_composition_keeps_two_query_expression_boundaries
 #[test]
 fn test_compiled_aggregate_composition_keeps_two_query_expression_boundaries() {
-    replayed(
-        "test_compiled_aggregate_composition_keeps_two_query_expression_boundaries",
-        None,
-    );
+    replayed("test_compiled_aggregate_composition_keeps_two_query_expression_boundaries");
 }
 
 /// tests/test_execution_compiled_families.py::test_compiled_global_aggregate_rejects_zero_leaf_projection
 #[test]
 fn test_compiled_global_aggregate_rejects_zero_leaf_projection() {
-    replayed(
-        "test_compiled_global_aggregate_rejects_zero_leaf_projection",
-        None,
-    );
+    replayed("test_compiled_global_aggregate_rejects_zero_leaf_projection");
 }
 
 /// tests/test_execution_compiled_families.py::test_compiled_premises_preserve_original_admission
 #[test]
 fn test_compiled_premises_preserve_original_admission() {
-    replayed("test_compiled_premises_preserve_original_admission", None);
+    replayed("test_compiled_premises_preserve_original_admission");
 }
 
 /// tests/test_execution_compiled_families.py::test_composition_having_keeps_one_authored_literal_value
 #[test]
 fn test_composition_having_keeps_one_authored_literal_value() {
-    replayed(
-        "test_composition_having_keeps_one_authored_literal_value",
-        None,
-    );
+    replayed("test_composition_having_keeps_one_authored_literal_value");
 }
 
 /// tests/test_execution_compiled_families.py::test_embedded_json_depth_is_checked_before_decoder_recursion
 #[test]
 fn test_embedded_json_depth_is_checked_before_decoder_recursion() {
-    replayed(
-        "test_embedded_json_depth_is_checked_before_decoder_recursion",
-        None,
-    );
+    replayed("test_embedded_json_depth_is_checked_before_decoder_recursion");
 }
 
 /// tests/test_execution_compiled_families.py::test_mysql_compiled_aggregate_scalar_keeps_two_query_boundary
 #[test]
 fn test_mysql_compiled_aggregate_scalar_keeps_two_query_boundary() {
-    replayed(
-        "test_mysql_compiled_aggregate_scalar_keeps_two_query_boundary",
-        None,
-    );
+    replayed("test_mysql_compiled_aggregate_scalar_keeps_two_query_boundary");
 }
 
 /// tests/test_execution_compiled_families.py::test_repinned_slot_and_requirement_damage_refuses
 #[test]
 fn test_repinned_slot_and_requirement_damage_refuses() {
-    replayed("test_repinned_slot_and_requirement_damage_refuses", None);
+    replayed("test_repinned_slot_and_requirement_damage_refuses");
 }
 
 /// tests/test_execution_compiled_families.py::test_a_lateral_top_k_replays_from_compiled_input
@@ -424,15 +392,171 @@ fn test_repinned_slot_and_requirement_damage_refuses() {
 /// LIMIT 3 forgery passes it and `verify_export` refuses it against the live statement.
 #[test]
 fn test_a_lateral_top_k_replays_from_compiled_input() {
-    replayed("test_a_lateral_top_k_replays_from_compiled_input", None);
+    replayed("test_a_lateral_top_k_replays_from_compiled_input");
 }
 
 /// tests/test_execution_compiled_families.py::test_ordered_scalar_and_in_reads_replay_from_compiled_input
 #[test]
 fn test_ordered_scalar_and_in_reads_replay_from_compiled_input() {
-    replayed(
-        "test_ordered_scalar_and_in_reads_replay_from_compiled_input",
-        None,
+    replayed("test_ordered_scalar_and_in_reads_replay_from_compiled_input");
+}
+
+/// tests/test_execution_compiled_families.py::test_a_compiled_aggregate_argument_keeps_the_source_law
+#[test]
+fn test_a_compiled_aggregate_argument_keeps_the_source_law() {
+    replayed("test_a_compiled_aggregate_argument_keeps_the_source_law");
+}
+
+/// tests/test_execution_compiled_families.py::test_a_compiled_count_of_none_under_and_or_or_is_refused
+#[test]
+fn test_a_compiled_count_of_none_under_and_or_or_is_refused() {
+    replayed("test_a_compiled_count_of_none_under_and_or_or_is_refused");
+}
+
+/// tests/test_execution_compiled_families.py::test_a_compiled_let_name_is_a_field_only_for_min_and_max
+#[test]
+fn test_a_compiled_let_name_is_a_field_only_for_min_and_max() {
+    replayed("test_a_compiled_let_name_is_a_field_only_for_min_and_max");
+}
+
+/// tests/test_execution_compiled_families.py::test_a_compiled_read_of_a_computed_let_port_inside_an_argument_loads
+#[test]
+fn test_a_compiled_read_of_a_computed_let_port_inside_an_argument_loads() {
+    replayed("test_a_compiled_read_of_a_computed_let_port_inside_an_argument_loads");
+}
+
+/// tests/test_execution_compiled_families.py::test_a_compiled_read_of_an_alias_let_port_loads
+#[test]
+fn test_a_compiled_read_of_an_alias_let_port_loads() {
+    replayed("test_a_compiled_read_of_an_alias_let_port_loads");
+}
+
+/// tests/test_execution_compiled_families.py::test_a_compiled_source_without_fields_is_refused
+#[test]
+fn test_a_compiled_source_without_fields_is_refused() {
+    replayed("test_a_compiled_source_without_fields_is_refused");
+}
+
+/// tests/test_execution_compiled_families.py::test_a_compiled_joined_site_keeps_its_limits
+///
+/// The stub route (INDEX §4): each description was built while emission's law was bypassed
+/// (`sited_admitted` or the null-safe cell); the recorded description is that value. Without the
+/// bypass, the joined sites' own source is blocked (`main.status == "BLOCKED"`).
+#[test]
+fn test_a_compiled_joined_site_keeps_its_limits() {
+    const JOINED_SITES: [&str; 7] = [
+        "where_chain",
+        "where_conditional",
+        "where_call",
+        "where_cast",
+        "on_membership",
+        "joined_qualify",
+        "reader_qualify",
+    ];
+    replayed("test_a_compiled_joined_site_keeps_its_limits");
+    let mut blocked = 0;
+    for (params, statuses) in stub_statuses("test_a_compiled_joined_site_keeps_its_limits") {
+        let name = text(get(&params, "name"));
+        if JOINED_SITES.iter().any(|site| name == format!("'{site}'")) {
+            assert_eq!(statuses, ["BLOCKED"], "{name}");
+            blocked += 1;
+        } else if matches!(
+            name.as_str(),
+            "'reader_where_chain'" | "'reader_let_membership'"
+        ) {
+            assert_eq!(statuses, ["VERIFIED"], "{name}");
+        }
+    }
+    assert!(blocked > 0, "no joined site case");
+}
+
+// Iteration 3: rows that also replace a compiled-semantics helper for one derivation and assert
+// that the independent semantic verifier still refuses (`hooks.rs`).
+
+/// tests/test_execution_compiled_families.py::test_a_compiled_aggregate_argument_of_the_source_law_replays
+#[test]
+fn test_a_compiled_aggregate_argument_of_the_source_law_replays() {
+    replayed("test_a_compiled_aggregate_argument_of_the_source_law_replays");
+}
+
+/// tests/test_execution_compiled_families.py::test_a_compiled_aggregate_argument_never_reads_a_query_parameter
+#[test]
+fn test_a_compiled_aggregate_argument_never_reads_a_query_parameter() {
+    hooked(
+        "test_a_compiled_aggregate_argument_never_reads_a_query_parameter",
+        &none,
+    );
+}
+
+/// tests/test_execution_compiled_families.py::test_a_compiled_let_value_keeps_the_aggregate_argument_law
+#[test]
+fn test_a_compiled_let_value_keeps_the_aggregate_argument_law() {
+    hooked(
+        "test_a_compiled_let_value_keeps_the_aggregate_argument_law",
+        &none,
+    );
+}
+
+/// tests/test_execution_compiled_families.py::test_a_compiled_read_of_a_computed_let_port_is_refused
+#[test]
+fn test_a_compiled_read_of_a_computed_let_port_is_refused() {
+    hooked(
+        "test_a_compiled_read_of_a_computed_let_port_is_refused",
+        &none,
+    );
+}
+
+/// tests/test_execution_compiled_families.py::test_a_compiled_let_value_inside_an_aggregate_argument_keeps_its_law
+#[test]
+fn test_a_compiled_let_value_inside_an_aggregate_argument_keeps_its_law() {
+    hooked(
+        "test_a_compiled_let_value_inside_an_aggregate_argument_keeps_its_law",
+        &none,
+    );
+}
+
+/// tests/test_execution_compiled_families.py::test_a_compiled_let_read_inside_an_argument_keeps_the_other_laws
+#[test]
+fn test_a_compiled_let_read_inside_an_argument_keeps_the_other_laws() {
+    hooked(
+        "test_a_compiled_let_read_inside_an_argument_keeps_the_other_laws",
+        &none,
+    );
+}
+
+/// tests/test_execution_compiled_families.py::test_a_compiled_let_read_inside_an_argument_never_reads_a_query_parameter
+#[test]
+fn test_a_compiled_let_read_inside_an_argument_never_reads_a_query_parameter() {
+    hooked(
+        "test_a_compiled_let_read_inside_an_argument_never_reads_a_query_parameter",
+        &none,
+    );
+}
+
+/// tests/test_execution_compiled_families.py::test_a_compiled_string_agg_delimiter_never_reads_a_query_parameter
+#[test]
+fn test_a_compiled_string_agg_delimiter_never_reads_a_query_parameter() {
+    hooked(
+        "test_a_compiled_string_agg_delimiter_never_reads_a_query_parameter",
+        &none,
+    );
+}
+
+/// tests/test_execution_compiled_families.py::test_a_compiled_window_value_never_reads_a_let_value
+#[test]
+fn test_a_compiled_window_value_never_reads_a_let_value() {
+    hooked(
+        "test_a_compiled_window_value_never_reads_a_let_value",
+        &none,
+    );
+}
+
+/// tests/test_execution_compiled_families.py::test_a_compiled_let_of_a_query_parameter_keeps_its_aggregates
+#[test]
+fn test_a_compiled_let_of_a_query_parameter_keeps_its_aggregates() {
+    hooked(
+        "test_a_compiled_let_of_a_query_parameter_keeps_its_aggregates",
+        &none,
     );
 }
 
@@ -504,7 +628,7 @@ mod evidence {
     /// each emitted candidate that has joined aggregate evidence. The R2 refinement half of
     /// `_compare` (its refined build is replayed from the oracle's payload) is pietto-exec's.
     fn compared(function: &str) -> Replayed {
-        let counts = replayed(function, None);
+        let counts = replayed(function);
         for (i, candidate) in counts.emitted.iter().enumerate() {
             let plan = candidate.request.plan();
             if !plan.aggregate_evidence.is_empty() {
@@ -759,10 +883,8 @@ mod grain {
     /// forged key over a non-key value class.
     #[test]
     fn test_a_replayed_join_onto_a_grouped_input_refuses_facts_beyond_its_law() {
-        let counts = replayed(
-            "test_a_replayed_join_onto_a_grouped_input_refuses_facts_beyond_its_law",
-            None,
-        );
+        let counts =
+            replayed("test_a_replayed_join_onto_a_grouped_input_refuses_facts_beyond_its_law");
         assert_eq!(counts.emitted.len(), 2, "{counts:?}");
         for candidate in &counts.emitted {
             let ir = &candidate.request.plan().ir;
@@ -853,10 +975,7 @@ mod grain {
     fn test_compiled_predicate_keys_preserve_complete_grain_dependencies() {
         use pietto_qbir::_project::project_query_block_ir::build_compiled_query_block_ir;
 
-        let counts = replayed(
-            "test_compiled_predicate_keys_preserve_complete_grain_dependencies",
-            None,
-        );
+        let counts = replayed("test_compiled_predicate_keys_preserve_complete_grain_dependencies");
         assert_eq!(counts.emitted.len(), counts.cases, "{counts:?}");
         for (candidate, params) in counts.emitted.iter().zip(&counts.emitted_params) {
             let ir = &candidate.request.plan().ir;
@@ -1005,10 +1124,7 @@ mod grain {
             ProjectGrainFactorIdentity as Identity, ProjectGrainFactorKind,
         };
 
-        let counts = replayed(
-            "test_compiled_local_key_grain_does_not_bound_accumulated_left",
-            None,
-        );
+        let counts = replayed("test_compiled_local_key_grain_does_not_bound_accumulated_left");
         assert_eq!(counts.cases, 15, "{counts:?}");
         assert_eq!(
             (counts.emitted.len(), counts.sources.len()),
@@ -1313,7 +1429,6 @@ mod left_join_pin {
     fn test_a_replayed_left_join_pins_an_earlier_key_only_where_it_keeps_distinctions() {
         let counts = replayed(
             "test_a_replayed_left_join_pins_an_earlier_key_only_where_it_keeps_distinctions",
-            None,
         );
         assert_eq!(
             (counts.cases, counts.emitted.len(), counts.sources.len()),
@@ -1437,9 +1552,7 @@ mod left_join_pin {
                 completed: Arc::new(CompiledCompletedSemanticResult {
                     root: Arc::new(CompiledProjectInput {
                         description: root.description.clone(),
-                        expected_pin: root.expected_pin.clone(),
-                        accepted_producer: root.accepted_producer.clone(),
-                        accepted_compatibility: root.accepted_compatibility.clone(),
+                        bundle: root.bundle.clone(),
                         check: root.check.clone(),
                         records,
                     }),
@@ -1526,10 +1639,7 @@ fn test_compiled_requirement_correspondence_rejects_coordinated_damage() {
 
     use crate::common::Exec;
 
-    let counts = replayed(
-        "test_compiled_requirement_correspondence_rejects_coordinated_damage",
-        None,
-    );
+    let counts = replayed("test_compiled_requirement_correspondence_rejects_coordinated_damage");
     let [artifact] = &counts.emitted[..] else {
         panic!("one replayed artifact")
     };
@@ -1631,10 +1741,7 @@ fn test_compiled_requirement_correspondence_rejects_coordinated_damage() {
 /// in Rust from the recorded project with a request for every JOIN condition).
 #[test]
 fn test_a_retained_lateral_join_of_a_capturing_let_is_refused() {
-    replayed(
-        "test_a_retained_lateral_join_of_a_capturing_let_is_refused",
-        None,
-    );
+    replayed("test_a_retained_lateral_join_of_a_capturing_let_is_refused");
 }
 
 /// tests/test_execution_compiled_families.py::test_a_retained_collect_read_is_refused
@@ -1643,7 +1750,7 @@ fn test_a_retained_lateral_join_of_a_capturing_let_is_refused() {
 /// in Rust from the recorded project with a request for every JOIN condition).
 #[test]
 fn test_a_retained_collect_read_is_refused() {
-    replayed("test_a_retained_collect_read_is_refused", None);
+    replayed("test_a_retained_collect_read_is_refused");
 }
 
 /// tests/test_execution_compiled_families.py::test_a_retained_order_with_a_hidden_key_is_refused
@@ -1652,7 +1759,7 @@ fn test_a_retained_collect_read_is_refused() {
 /// in Rust from the recorded project with a request for every JOIN condition).
 #[test]
 fn test_a_retained_order_with_a_hidden_key_is_refused() {
-    replayed("test_a_retained_order_with_a_hidden_key_is_refused", None);
+    replayed("test_a_retained_order_with_a_hidden_key_is_refused");
 }
 
 // Iteration 3: the rows whose test replaces a compiled-semantics helper (or an emission law) for
@@ -1735,7 +1842,6 @@ mod semantic_verifier {
             fn(&dyn CompletionPort, &_CompiledRecords, &Record, &str) -> _Compiled<Option<Address>>;
         hooked(
             "test_each_compiled_reader_refuses_a_renamed_statistic_on_its_own",
-            None,
             &|_, name| match name {
                 "project_completed_semantics._spread_cell" => {
                     Some(semantics("semantics._spread_cell", spread_cell as Spread))
@@ -1754,7 +1860,6 @@ mod semantic_verifier {
     fn test_the_compiled_semantic_verifier_keeps_the_argument_law_on_its_own() {
         hooked(
             "test_the_compiled_semantic_verifier_keeps_the_argument_law_on_its_own",
-            None,
             &none,
         );
     }
@@ -1764,7 +1869,6 @@ mod semantic_verifier {
     fn test_a_compiled_float_equality_of_two_row_reads_is_refused_on_mysql() {
         hooked(
             "test_a_compiled_float_equality_of_two_row_reads_is_refused_on_mysql",
-            None,
             &|_, name| {
                 (name == "project_sql_emission_rows.resolved_comparison_realization").then(|| {
                     emission(
@@ -1789,7 +1893,6 @@ mod semantic_verifier {
         let same_row: Cells = |_, _, _| cell(&["same_row", "select", "=="]);
         hooked(
             "test_a_compiled_mysql_float_comparison_outside_its_cell_is_refused",
-            None,
             &float_cell(same_row),
         );
     }
@@ -1800,7 +1903,6 @@ mod semantic_verifier {
         let negated: Cells = |_, _, _| cell(&["same_row", "select", "not !="]);
         hooked(
             "test_a_tampered_compiled_mysql_float_cell_is_refused",
-            None,
             &float_cell(negated),
         );
     }
@@ -1811,7 +1913,6 @@ mod semantic_verifier {
         let anti: Cells = |_, _, _| cell(&["anti", "none", "=="]);
         hooked(
             "test_a_compiled_mysql_anti_comparison_outside_its_cell_is_refused",
-            None,
             &float_cell(anti),
         );
     }
@@ -1828,7 +1929,6 @@ mod semantic_verifier {
         };
         let counts = hooked(
             "test_a_compiled_mysql_float_key_outside_its_cell_is_refused",
-            None,
             &|_, name| {
                 (name == "project_completed_semantics._compiled_float_key_cell")
                     .then(|| semantics("semantics._compiled_float_key_cell", key))
@@ -1864,7 +1964,6 @@ mod semantic_verifier {
     fn test_a_compiled_null_safe_join_outside_its_cell_is_refused() {
         hooked(
             "test_a_compiled_null_safe_join_outside_its_cell_is_refused",
-            None,
             &nullsafe,
         );
     }
@@ -1874,7 +1973,6 @@ mod semantic_verifier {
     fn test_a_tampered_compiled_null_safe_join_is_refused() {
         hooked(
             "test_a_tampered_compiled_null_safe_join_is_refused",
-            None,
             &nullsafe,
         );
     }
@@ -1884,7 +1982,6 @@ mod semantic_verifier {
     fn test_a_compiled_float_membership_of_two_row_reads_is_refused_on_mysql() {
         hooked(
             "test_a_compiled_float_membership_of_two_row_reads_is_refused_on_mysql",
-            None,
             &none,
         );
     }
@@ -1894,7 +1991,6 @@ mod semantic_verifier {
     fn test_a_compiled_correlated_float_membership_is_refused_on_mysql() {
         hooked(
             "test_a_compiled_correlated_float_membership_is_refused_on_mysql",
-            None,
             &none,
         );
     }
@@ -1959,7 +2055,6 @@ mod semantic_verifier {
         );
         let counts = hooked(
             "test_repinned_cross_family_comparison_refuses_derivation_and_verification",
-            None,
             &|_: &Json, name: &str| match name {
                 "expressions.resolved_comparison_value_type" => Some(semantics(
                     "expressions.resolved_comparison_value_type",
@@ -2010,7 +2105,7 @@ fn test_two_lateral_lets_capturing_one_source_replay_by_their_reads() {
     use crate::forge::{Forge, Rewrite, copy_captured};
 
     let function = "test_two_lateral_lets_capturing_one_source_replay_by_their_reads";
-    let counts = replayed(function, None);
+    let counts = replayed(function);
     assert_eq!(counts.cases, 2, "{counts:?}");
     let position = |r: &SQLCapturedReference| match &r.capture {
         OrCompiled::Compiled(subject) => subject.r#ref.position,
@@ -2532,13 +2627,10 @@ mod argument_law {
         let root = Arc::new(CompiledProjectInput {
             description: Arc::new(Description {
                 compatibility: Vec::new(),
-                producer: String::new(),
                 query: Address::new("query", 0),
                 members: Vec::new(),
             }),
-            expected_pin: String::new(),
-            accepted_producer: String::new(),
-            accepted_compatibility: Vec::new(),
+            bundle: Default::default(),
             check: Arc::new(Unchecked),
             records: IndexMap::new(),
         });
@@ -2617,7 +2709,6 @@ mod ordered_block_read {
 
     use pietto_ast::ast_nodes::Ast;
     use pietto_compiled::_project::project_compiled_build::_Export;
-    use pietto_compiled::_project::project_compiled_loading::load_compiled;
     use pietto_compiled::_project::project_compiled_verification::verify_description;
     use pietto_compiled::ports::DescriptionCheckImpl;
     use pietto_emit::_project::forge_hooks::patch;
@@ -2629,7 +2720,8 @@ mod ordered_block_read {
     use pietto_emit::ports::GuardPort;
     use pietto_emit::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery as Query;
     use pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralPolicy;
-    use pietto_project_base::_project::project_compiled_schema::{self as schema, SchemaError};
+    use pietto_project_base::_project::project_compiled_schema::SchemaError;
+    use pietto_project_core::_project::model::CompiledProjectInput;
     use pyvalue::PyStr;
     use pyvalue::json::Value as Json;
     use pyvalue::json_read::{Hooks, loads};
@@ -2712,18 +2804,9 @@ mod ordered_block_read {
         let wanted = oracle(&json, "verify_description");
         assert_eq!(wanted.as_deref(), Some("COMPILED_MYSQL_CORRELATED_ORDER"));
         assert_eq!(category(verify_description(&description, &Exec)), wanted);
-        // `_load(encode(description), built)`: a content pin, the description's own producer and
-        // compatibility.
-        let raw = schema::encode(&description).expect("encode");
-        let loaded = load_compiled(
-            &raw,
-            &schema::content_pin(&raw).expect("pin"),
-            &description.producer,
-            &description.compatibility,
-            &supported(),
-            Arc::new(DescriptionCheckImpl(Exec)),
-            &Exec,
-        );
+        // `_load(encode(description), built)`: the description as a root.
+        let loaded =
+            CompiledProjectInput::new(Arc::new(description), Arc::new(DescriptionCheckImpl(Exec)));
         assert_eq!(category(loaded), oracle(&json, "load"));
     }
 

@@ -36,7 +36,6 @@ use pyvalue::json_read::{Hooks, loads_bytes};
 use pyvalue::{PyInt, PyStr};
 
 use pietto_compiled::_project::project_compiled_build::{build_compiled, view_labels};
-use pietto_compiled::_project::project_compiled_loading::load_compiled;
 use pietto_compiled::_project::project_compiled_lowering::emit_compiled;
 use pietto_compiled::ports::{DescriptionCheckImpl, ExecArtifactPort, Refinement};
 use pietto_emit::_project::project_sql_emission::EmissionArtifactBase;
@@ -47,7 +46,7 @@ use pietto_emit::_project::project_sql_emission_results::{ResultGroupColumn, Row
 use pietto_emit::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome;
 use pietto_plan::_project::project_sql_plan::Raised;
 use pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralPolicy;
-use pietto_project_base::_project::project_compiled_schema::Value as Wire;
+use pietto_project_base::_project::project_compiled_schema::{QueryBundle, Value as Wire};
 use pyvalue::json::DumpsOptions;
 
 use crate::forge::{
@@ -1099,7 +1098,15 @@ fn compiled_contract(name: &str) -> (Verification, Arc<PiettoResultContract>) {
     let check = Arc::new(DescriptionCheckImpl(Exec));
     let built =
         build_compiled(&base.arena, base, None, None, &Exec, compatibility, check).expect("built");
-    let (artifact, _) = emit_compiled(&built.root, &[], None, &Exec).expect("emitted");
+    let (artifact, _) = emit_compiled(&built, &[], None, &Exec).expect("emitted");
+    built.bundle.get_or_init(|| {
+        Arc::new(QueryBundle {
+            payload: Vec::new(),
+            pin: "0".repeat(64),
+            producer: String::new(),
+            compatibility: String::new(),
+        })
+    });
     let verification =
         Verification::CompiledSQLPlanVerification(artifact.request.verification.clone());
     let contract = build_result_contract(&Ast::default(), &verification, None).expect("contract");
@@ -1140,7 +1147,7 @@ fn test_compiled_digest_names_a_collection_by_the_v2_document() {
     let ast = Ast::default();
     let expected = format!(
         r#"{{"fields": [[0, "renamed", "builtin", "Int", "non_null", null], [1, "other", "builtin", "Int", "nullable", null]], "format": "pietto.compiled-result-contract.v1", "multiplicity": ["bag"], "pin": "{}", "query": {{"ref": ["entry", 0]}}}}"#,
-        checked.completed.root.expected_pin
+        checked.completed.root.bundle.get().expect("a bundle").pin
     );
     let document = loads_bytes(expected.as_bytes(), &mut Hooks::default()).expect("json");
     let options = DumpsOptions {
@@ -1219,7 +1226,7 @@ fn c7_artifact(leaves: &str) -> Arc<dyn EmissionArtifact> {
 /// tests/test_results_nested_relations.py::test_parent_order_limit_rebases_only_the_count_carrier
 ///
 /// Both leaf sets: the project artifact and its compiled twin (`build_compiled`, then
-/// `load_compiled` of the payload and `emit_compiled`, with pietto-compiled's `Exec` stand-in)
+/// `emit_compiled`, with pietto-compiled's `Exec` stand-in)
 /// render the same SQL and prepare the same descriptor; a compiled result body whose count
 /// carrier names the group's export again (the formerly accepted projection subject) is
 /// refused. `bind_stored_output` is pietto-exec's (above this crate).
@@ -1242,21 +1249,11 @@ fn test_parent_order_limit_rebases_only_the_count_carrier() {
             None,
             None,
             &Exec,
-            compatibility.clone(),
-            check.clone(),
+            compatibility,
+            check,
         )
         .expect("built");
-        let loaded = load_compiled(
-            &built.payload,
-            &built.pin,
-            &built.producer,
-            &built.compatibility,
-            &compatibility,
-            check,
-            &Exec,
-        )
-        .expect("loaded");
-        let (compiled, _) = emit_compiled(&loaded, &[], None, &Exec).expect("emitted");
+        let (compiled, _) = emit_compiled(&built, &[], None, &Exec).expect("emitted");
         assert_eq!(compiled.rendered.sql, artifact.rendered.sql);
         for current in [
             InspectionArtifact::Project(project.clone()),

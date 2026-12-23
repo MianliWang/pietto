@@ -3,10 +3,10 @@
 //! its own `mod` declarations resolve as they did at a crate root.
 #![forbid(clippy::disallowed_types, clippy::disallowed_methods)]
 
+#[path = "compile_inputs.rs"]
+mod compile_inputs;
 #[path = "compiled_oracle.rs"]
 mod compiled_oracle;
-#[path = "forge_l5fp_plan2.rs"]
-mod forge_l5fp_plan2;
 #[path = "key_distinctions.rs"]
 mod key_distinctions;
 #[path = "path_trust_oracle.rs"]

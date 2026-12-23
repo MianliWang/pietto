@@ -633,7 +633,7 @@ fn test_public_save_runs_the_real_runtime_capture_path() {
     );
     let template = super::forge::small().live();
     let query = Value::Object(Instance::CompiledQuery(
-        _query(Template::Live(template), "live", None, None, false).expect("_query"),
+        _query(Template::Live(template), "live", None, None, false, None).expect("_query"),
     ));
     let created = create_workspace(
         &s(directory.join("public-workspace").to_str().expect("UTF-8")),
@@ -922,7 +922,7 @@ fn test_adbc_save_cleanup_is_retained_until_explicit_retry() {
     });
     let template = super::forge::small().live();
     let query = Value::Object(Instance::CompiledQuery(
-        _query(Template::Live(template), "live", None, None, false).expect("_query"),
+        _query(Template::Live(template), "live", None, None, false, None).expect("_query"),
     ));
     let created = create_workspace(
         &s(directory.join("workspace").to_str().expect("UTF-8")),
@@ -1069,6 +1069,7 @@ fn a_package_root_query_reaches_no_saved_route() {
                 twin._emission.clone(),
                 twin._main_emits,
                 true,
+                twin._inputs.clone(),
             )
             .expect("_query"),
         ))

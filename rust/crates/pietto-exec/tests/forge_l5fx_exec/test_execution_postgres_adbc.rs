@@ -78,8 +78,7 @@ fn test_compiled_adbc_uses_its_fresh_route_bound_premise() {
         supported(),
         Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl)),
     )
-    .unwrap_or_else(|_| panic!("build_compiled"))
-    .root;
+    .unwrap_or_else(|_| panic!("build_compiled"));
     let template = prepare_compiled_template(&root, &supported()).expect("template");
     // The preserve-literals bag has no literal slot, so its values are the empty tuple.
     assert!(template.slots.is_empty());

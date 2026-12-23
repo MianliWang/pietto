@@ -222,14 +222,17 @@ def export_bundle(query: CompiledQuery) -> QueryBundle:
     """Return the query bundle of ``query`` and the three records that name it.
 
     It works for a compiled and a loaded query alike, reads no file and makes
-    no connection. The same query of the same project files, contract and
-    literal policy, compiled by the same installed code, gives the same
-    bundle wherever the project directory is. A query that declares
-    parameters exports its unbound template as a
-    ``pietto.compiled-execution.v2`` bundle; every load binds it afresh.
-    Raises RequestRejected for a query that is None (PIE-R1001) or not a
-    CompiledQuery (PIE-R1002), and for a ``duckdb`` or ``sqlite`` query,
-    which has no bundle (PIE-R1004), before anything is built.
+    no connection. The bundle (``pietto.compiled-execution.v3``) holds what
+    the compiler read: the canonical text of the query's module and of every
+    module it imports, without comments, the part of the emission contract
+    that the query reads, the query's name, the dialect and the literal
+    policy. The same inputs, compiled by the same installed code, give the
+    same bundle wherever the project directory is. An export compiles the
+    bundle again and compares it with the query. Raises RequestRejected for
+    a query that is None (PIE-R1001) or not a CompiledQuery (PIE-R1002), for
+    a ``duckdb`` or ``sqlite`` query, which has no bundle (PIE-R1004), and
+    for inputs over the limits of the bundle, or of the emission document in
+    the bundle's layout (PIE-R1004).
     """
     if query is None:
         raise RequestRejected(failure("PIE-R1001", "PUBLIC_QUERY_REQUIRED"))
@@ -256,13 +259,12 @@ def load_bundle(
     then 64 lowercase hexadecimal characters); the installed code is the
     code ``accepted_compatibility`` names (PIE-R1005); the bytes are at most
     32 MiB and not empty (PIE-R1002); they are the bytes ``expected_pin``
-    names (PIE-R1007), except that bytes whose bracket nesting is refused
-    before they are hashed are malformed (PIE-R1008) whatever the pin; they
-    decode, verify and name the accepted producer and compatibility
-    (PIE-R1008); the query is one that compile_query() can produce
-    (PIE-R1004); it becomes an execution template (PIE-R1004, or PIE-R1005
-    when the installed code changed meanwhile). Loading reads no project
-    file, makes no connection and imports no driver.
+    names (PIE-R1007); they are a bundle document for the accepted
+    compatibility and hold the inputs that ``accepted_producer`` names
+    (PIE-R1008). Only then are the inputs compiled: they must compile and be
+    exactly what export_bundle() writes for their query (PIE-R1008), which
+    becomes an execution template (PIE-R1004). Loading takes about as long as
+    compiling, reads no project file, makes no connection and imports no driver.
     """
     return _native_query(
         _extension.load_bundle(

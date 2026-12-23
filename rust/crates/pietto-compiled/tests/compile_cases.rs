@@ -20,6 +20,7 @@ use pietto_emit::_project::project_sql_emission_cli::{POLICIES, emit_project_as_
 use pietto_emit::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome;
 use pietto_plan::_project::project_sql_emission_parameters::PyValue;
 use pietto_project_base::_project::project_compiled_schema::{ScalarValue, SchemaError, Value};
+use pietto_project_base::_project::recorded_payload::encode;
 use pyvalue::PyStr;
 use pyvalue::json::{Key, Value as Json};
 use pyvalue::json_read::{Hooks, loads};
@@ -99,7 +100,7 @@ fn compile(dir: &std::path::Path, bundle: &Json) -> Result<(Vec<u8>, Vec<u8>), S
     )
     .map_err(rendered)?;
     // `prepare_compiled_template`'s slot values: each slot's literal value.
-    let root = &built.root;
+    let root = &built;
     let values: Vec<PyValue> = (root.description.records())
         .filter(|record| record.address.kind == "slot")
         .map(|slot| {
@@ -120,7 +121,9 @@ fn compile(dir: &std::path::Path, bundle: &Json) -> Result<(Vec<u8>, Vec<u8>), S
         })
         .collect();
     let (artifact, _) = emit_compiled(root, &values, None, &common::Exec).map_err(rendered)?;
-    Ok((built.payload, artifact.rendered.sql.clone()))
+    let producer = text(get(bundle, "producer").expect("producer"));
+    let payload = encode(&built.description, &producer).map_err(|error| rendered(error.into()))?;
+    Ok((payload, artifact.rendered.sql.clone()))
 }
 
 #[test]

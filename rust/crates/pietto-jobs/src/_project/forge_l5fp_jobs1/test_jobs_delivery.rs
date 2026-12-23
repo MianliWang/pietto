@@ -2372,7 +2372,7 @@ fn test_sink_busy_full_budget_and_close_failures_keep_state() {
 
 /// The relay's fixed window arguments (`trust` of the relay tests).
 fn relay_window<'a>(
-    built: &'a pietto_compiled::_project::project_compiled_build::CompiledBuild,
+    built: &'a forge::Trust,
     purpose: &'a pyvalue::PyStr,
     values: &'a [PyValue],
 ) -> d::Window<'a> {

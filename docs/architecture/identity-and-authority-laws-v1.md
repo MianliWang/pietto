@@ -91,7 +91,7 @@ trusted producer, supported code/semantic/occurrence/profile compatibility, fres
 compiled-root identity, exact typed binding values, binding instance and native
 attempt authority. Equality at one layer does not mint another layer's identity.
 Stable declaration/use/port/field/output/slot addresses describe relationships;
-a loader independently checks the complete graph and constructs fresh roots.
+a loader compiles the accepted inputs again and constructs fresh roots.
 A serialized source/guard/refinement obligation is a requirement, never a live
 receipt, provider retention guarantee, deployment acceptance or durable progress.
 Later job/generation/publisher/checkpoint/sink identities remain separately owned.
@@ -205,7 +205,7 @@ version is not an origin: an installation is identified by the exact wheel bytes
 it was resolved from and the bytes of the modules it actually loaded, and an
 archived runtime by its archived wheel's bytes. The compiled-code compatibility
 identity covers every pietto and ANTLR `.py` byte, so changed code makes earlier
-bundles (`COMPILED_COMPATIBILITY`) and stored jobs (`JOB_COMPATIBILITY`) refuse
+bundles (`accepted_compatibility_mismatch`) and stored jobs (`JOB_COMPATIBILITY`) refuse
 while their workspaces stay recognizable data. An installed extra, an install
 receipt, an importable driver or a metadata check is never authority: it does
 not select a route, grant execution, open a source, qualify storage or replace

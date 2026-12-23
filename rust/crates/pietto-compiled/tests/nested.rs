@@ -25,6 +25,7 @@ use pietto_compiled::ports::DescriptionCheckImpl;
 use pietto_emit::_project::project_sql_emission_cli::{POLICIES, emit_project};
 use pietto_emit::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome;
 use pietto_project_base::_project::project_compiled_schema::{SchemaError, Value};
+use pietto_project_base::_project::recorded_payload::{decode, encode};
 use pyvalue::PyStr;
 use pyvalue::json::{Key, Value as Json};
 use pyvalue::json_read::{Hooks, loads};
@@ -78,6 +79,7 @@ fn payload(
     policy: &str,
     dialect: &str,
     compatibility: Vec<Value>,
+    producer: &str,
 ) -> Result<String, String> {
     let policy = POLICIES
         .iter()
@@ -109,7 +111,8 @@ fn payload(
         compatibility,
         Arc::new(DescriptionCheckImpl(common::Exec)),
     )
-    .map(|built| String::from_utf8(built.payload).expect("utf-8"))
+    .and_then(|built| Ok(encode(&built.description, producer)?))
+    .map(|raw| String::from_utf8(raw).expect("utf-8"))
     .map_err(|error| rendered(&error))
 }
 
@@ -139,7 +142,10 @@ fn builds_match_the_oracle(fixture: &str) {
         let dialect = get(&line, "dialect").map_or_else(|| "postgres".to_owned(), text);
         let compatibility =
             get(&line, "compatibility").map_or_else(|| compatibility.clone(), compatibility_of);
-        match std::panic::catch_unwind(|| payload(&directory, &policy, &dialect, compatibility)) {
+        let (_, producer) = decode(expected.as_bytes()).expect("the oracle's payload");
+        match std::panic::catch_unwind(|| {
+            payload(&directory, &policy, &dialect, compatibility, &producer)
+        }) {
             Err(error) => {
                 let message = (error.downcast_ref::<String>().cloned())
                     .or_else(|| error.downcast_ref::<&str>().map(|s| (*s).to_owned()))

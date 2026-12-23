@@ -202,7 +202,7 @@ fn template(dir: &Path) -> Arc<ExecutionTemplate> {
 fn template_on(family: &str, dir: &Path) -> Arc<ExecutionTemplate> {
     let _ = PIN_CHECK.set(|_, _, _| Ok(()));
     let s = |v: &str| PyStr::from(v);
-    let (outcome, _, _) = emit_live(
+    let (outcome, ..) = emit_live(
         &s(&dir.display().to_string()),
         &s("main.pietto"),
         "query",

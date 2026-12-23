@@ -12,16 +12,6 @@ pub(super) struct Budget {
 
 type Vertex = Option<i64>;
 
-/// The most internal relations that recursive lets expand to in one file.
-pub const WALK_LAYERS: usize = 64;
-
-/// The name of the `layer`th internal relation of a file, 1 to [`WALK_LAYERS`]. '$' cannot occur
-/// in an authored name, so another declaration or import cannot capture it.
-#[must_use]
-pub fn walk_layer(layer: usize) -> String {
-    format!("$walk${layer}")
-}
-
 #[derive(Clone, Copy)]
 struct Row {
     vertex: Vertex,
@@ -238,14 +228,16 @@ impl B<'_, '_> {
     }
 
     fn graph_layer(&mut self, body: u32, at: u32, relation: J, out: &mut Vec<J>) -> BR<String> {
-        if self.recursive_budget.layers >= WALK_LAYERS {
+        if self.recursive_budget.layers >= 64 {
             return Err(self.graph_error(
                 body,
                 "Recursive expansion exceeds 64 internal relations per file.",
             ));
         }
         self.recursive_budget.layers += 1;
-        let name = walk_layer(self.recursive_budget.layers);
+        // '$' cannot occur in an authored name. A distinct local symbol for
+        // each layer prevents capture by another declaration or import.
+        let name = format!("$walk${}", self.recursive_budget.layers);
         out.push(Self::graph_let(self.graph_span(at), name.clone(), relation));
         Ok(name)
     }

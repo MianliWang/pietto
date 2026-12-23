@@ -149,11 +149,9 @@ def test_mysql_join_frame_and_statistics_replay(tmp_path, variant, policy):
     _assert_replays(tmp_path, "query", "result", policy)
 
 
-def test_mysql_statistics_recheck_the_input_type_on_bundle_load(tmp_path):
+def test_mysql_average_of_an_integer_replays(tmp_path):
     import _pietto_sql_emission as probe
 
-    # Both aggregates would expose a nullable Float. Only AVG accepts this
-    # integer input, even with an otherwise consistent description and pin.
     source = (
         probe.AGGREGATE_HEADER.format(target="mysql")
         + """query result:
@@ -165,24 +163,23 @@ def test_mysql_statistics_recheck_the_input_type_on_bundle_load(tmp_path):
     contract = probe.aggregate_fixture("mysql", "X_aggregate_grouped", "hidden")
     probe.write_case(tmp_path, source)
     (tmp_path / "contract.json").write_text(contract["contract"], encoding="utf-8")
-    _, bundle = _assert_replays(tmp_path, "query", "result", "preserve")
-    _reject_change(bundle, b'"avg"', b'"stddev"', "COMPILED_AGGREGATE_ARGUMENT")
+    _assert_replays(tmp_path, "query", "result", "preserve")
 
 
 @pytest.mark.parametrize("target", ("postgres", "mysql"))
 @pytest.mark.parametrize("policy", ("preserve", "bind-safe"))
 @pytest.mark.parametrize(
-    "projection,key,change",
+    "projection,key",
     [
-        ("id", "-id", (b'"negate"', b'"abs"')),
-        ("id", "id + 1", (b'"+",1]', b'"+",-1]')),
-        ("id", "id * 0", (b'"*",0]', b'"/",0]')),
-        ("fee = id", "fee", None),
-        ("fee = id + 1", "fee", None),
+        ("id", "-id"),
+        ("id", "id + 1"),
+        ("id", "id * 0"),
+        ("fee = id", "fee"),
+        ("fee = id + 1", "fee"),
     ],
 )
 def test_integer_order_survives_bundle_replay(
-    tmp_path, target, policy, projection, key, change
+    tmp_path, target, policy, projection, key
 ):
     import _pietto_sql_emission as probe
 
@@ -197,23 +194,12 @@ def test_integer_order_survives_bundle_replay(
     assert query.slots == slots
     assert query.emission is not None
     assert len(json.loads(query.emission)["fixed_values"]) == len(slots)
-    if change:
-        # Dropping the operation would turn the key back into a bare read.
-        # The loader must also reject an invalid operation under a matching pin.
-        old, new = change
-        _reject_change(bundle, old, new, "COMPILED_RESULT_ORDER")
-    elif projection == "fee = id + 1":
-        # A selected calculation is a valid alias, never a direct field
-        # on which a second arithmetic order key can be replayed.
-        _reject_change(
-            bundle, b',"asc"]]', b',"asc","negate"]]', "COMPILED_RESULT_ORDER"
-        )
-    if target == "mysql" or change:
+    if target == "mysql" or projection == "id":
         source = json.loads(item["contract"])["sources"][0]
         _assert_order_unqualified(tmp_path, query, bundle, source)
 
 
-def test_integer_order_replay_checks_upstream_distinct(tmp_path):
+def test_integer_order_replays_over_an_upstream_distinct(tmp_path):
     import _pietto_sql_emission as probe
 
     body = """table deduped:
@@ -227,13 +213,10 @@ query result:
     item = probe.parameterized_fixture("postgres", body)
     probe.write_case(tmp_path, item["source"])
     (tmp_path / "contract.json").write_text(item["contract"], encoding="utf-8")
-    _, bundle = _assert_replays(tmp_path, "query", "result", "preserve", "postgres")
-    _reject_change(bundle, b',"asc"]]', b',"asc","negate"]]', "COMPILED_RESULT_ORDER")
+    _assert_replays(tmp_path, "query", "result", "preserve", "postgres")
 
 
-def test_postgres_rechecks_an_excluded_frame_on_bundle_load(tmp_path):
-    """The compiler refuses first_value over a frame with EXCLUDE TIES that PostgreSQL
-    misreads, so a bundle that holds one otherwise consistently does not load."""
+def test_postgres_excluded_frame_replays(tmp_path):
     import _pietto_sql_emission as probe
 
     body = """query result:
@@ -245,170 +228,7 @@ def test_postgres_rechecks_an_excluded_frame_on_bundle_load(tmp_path):
     item = probe.parameterized_fixture("postgres", body)
     probe.write_case(tmp_path, item["source"])
     (tmp_path / "contract.json").write_text(item["contract"], encoding="utf-8")
-    _, bundle = _assert_replays(tmp_path, "query", "result", "preserve", "postgres")
-    _reject_change(bundle, b'"group"', b'"ties"', "COMPILED_WINDOW_FRAME_POLICY")
-
-
-def _record(records, value):
-    return records[tuple(value["ref"])]
-
-
-def _records(document):
-    """The records of a bundle document by (kind, position): the document's lists."""
-    return {
-        (kind, position): values
-        for _, group in document["members"]
-        for kind, position, values in group
-    }
-
-
-def _of_records(change):
-    """``change`` of the records as a change of the document."""
-    return lambda document: change(_records(document))
-
-
-def _declare(field, value):
-    """The selected definition's declaration with one other field."""
-
-    @_of_records
-    def change(records):
-        _record(records, records["entry", 0][0])[field] = value
-
-    return change
-
-
-def _labelled(records, label):
-    """The declaration of ``label``, as a reference."""
-    return next(
-        {"ref": list(address)}
-        for address, values in records.items()
-        if address[0] == "declaration" and values[5] == label
-    )
-
-
-@_of_records
-def _name_the_function_in_64_letters(records):
-    function = records["table_function", 0]
-    declaration, field = (_record(records, v) for v in (function[0], function[3][0]))
-    declaration[5] = field[2] = function[5][2] = "n" * 64
-
-
-@_of_records
-def _name_the_let_after_the_source(records):
-    _record(records, _labelled(records, "kept"))[5] = "rows"
-
-
-@_of_records
-def _move_the_source_out_of_the_relations(records):
-    _record(records, _labelled(records, "rows"))[3] = "type"
-
-
-@_of_records
-def _move_the_query_to_another_module(records):
-    _record(records, records["entry", 0][0])[0] = "other.pietto"
-
-
-@_of_records
-def _repeat_a_result_name(records):
-    output = records["output", 1]
-    output[1] = _record(records, output[2])[2] = records["output", 0][1]
-
-
-@_of_records
-def _order_by_the_second_copy(records):
-    result = records["result", 0]
-    read = _record(records, result[4][0][0])
-    read[0] = _record(records, result[1])[6][1]
-
-
-@_of_records
-def _order_by_the_third_column(records):
-    result = records["result", 0]
-    _record(records, result[4][0][0])[0] = _record(records, result[1])[6][2]
-
-
-@_of_records
-def _order_by_the_selected_column(records):
-    result = records["result", 0]
-    _record(records, result[4][0][0])[0] = _record(records, result[2][0])[0]
-
-
-@_of_records
-def _drop_the_order(records):
-    records["result", 0][4] = []
-
-
-def _layout(field, value):
-    """The first CTE with one other generated name."""
-
-    @_of_records
-    def change(records):
-        records["row", 0][7][field] = value
-
-    return change
-
-
-@_of_records
-def _keep_the_literal_in_the_text(records):
-    records["policy", 0][0] = "bind_safe_literals"
-    for (kind, _), values in records.items():
-        if kind == "site":
-            values[5] = "specialized_or_structural_context"
-
-
-@_of_records
-def _read_the_select_literal_in_having(records):
-    """HAVING compares ``n`` with the literal that the SELECT keeps for it."""
-    having = next(
-        v for (k, _), v in records.items() if k == "row" and v[3] == "satisfying"
-    )
-    comparison = _record(records, having[5])
-    comparison[1] = [having[4][1], _record(records, comparison[1][0])[1][1]]
-
-
-def _header_on_values(document):
-    """A header parameter on a VALUES query."""
-    entry = _records(document)["entry", 0][0]
-    document["format"] = "pietto.compiled-execution.v2"
-    parameters = next(
-        group for name, group in document["members"] if name == "parameters"
-    )
-    parameters.append(["parameter", 0, [entry, 0, "low", "Int", False, None]])
-
-
-def _swap_owners(records, role, first, second):
-    """Swap the owners of two declarations' requirement origins of ``role``."""
-    owners = {str(first): second, str(second): first}
-    for (kind, _), values in records.items():
-        if (
-            kind == "requirement_origin"
-            and values[1] == role
-            and str(values[3]) in owners
-        ):
-            values[3] = owners[str(values[3])]
-
-
-def _alias(records, owner, letter):
-    """The layout of ``owner``'s first unit whose generated alias starts with ``letter``."""
-    return next(
-        values[7]
-        for (kind, _), values in records.items()
-        if kind == "row" and values[0] == owner and values[7][2].startswith(letter)
-    )
-
-
-@_of_records
-def _define_a_let_after_its_block(records):
-    """The block defined before a let that it reads, with the aliases of that order."""
-    smaller, block = _labelled(records, "smaller"), _labelled(records, "result")
-    _swap_owners(records, "definition", smaller, block)
-    first, second = _alias(records, smaller, "t"), _alias(records, block, "t")
-    first[2], second[2] = second[2], first[2]
-
-
-@_of_records
-def _move_a_port_to_the_next_unit(records):
-    _record(records, records["row", 0][6][-1])[0] = {"ref": ["row", 1]}
+    _assert_replays(tmp_path, "query", "result", "preserve", "postgres")
 
 
 _COPIES = """query result(low: Int):
@@ -444,89 +264,126 @@ def _correlated(target):
     return probe.exists_fixture(target, "correlated")
 
 
-_NO_SOURCE = (
-    (_COPIES, "bind-safe", _declare(5, "from"), "DECLARATION_NAME"),
-    (_COPIES, "bind-safe", _declare(5, "drop table x"), "DECLARATION_NAME"),
-    (_COPIES, "bind-safe", _declare(5, "rows"), "DECLARATION_NAME"),
-    (_COPIES, "bind-safe", _declare(5, "$walk$1"), "DECLARATION_NAME"),
-    (_KEPT, "preserve", _name_the_let_after_the_source, "DECLARATION_NAME"),
-    (_KEPT, "preserve", _move_the_source_out_of_the_relations, "DECLARATION_NAME"),
-    (_COPIES, "bind-safe", _declare(0, "../main.pietto"), "MODULE_PATH"),
-    (_COPIES, "bind-safe", _move_the_query_to_another_module, "MODULE_PATH"),
-    (_COPIES, "bind-safe", _declare(4, "table"), "PARAMETER_HEADER"),
-    (_VALUES, "preserve", _header_on_values, "PARAMETER_HEADER"),
-    (_COPIES, "bind-safe", _repeat_a_result_name, "OUTPUT_NAME"),
-    (_ORDERED, "preserve", _order_by_the_selected_column, "ORDER_KEY"),
-    (_LIMITED, "preserve", _drop_the_order, "ORDER_KEY"),
-    (_COPIES, "bind-safe", _order_by_the_second_copy, "DISTINCT_ORDER"),
-    (_CONSTANT, "preserve", _order_by_the_second_copy, "DISTINCT_ORDER"),
-    (
-        _ORDERED,
-        "preserve",
-        _of_records(lambda records: records["result", 0].__setitem__(3, True)),
-        "DISTINCT_ORDER",
-    ),
-    (_COPIES, "bind-safe", _layout(0, "p1"), "GENERATED_NAME"),
-    (_COPIES, "bind-safe", _layout(1, ["c0"] * 5), "GENERATED_NAME"),
-    (_COPIES, "bind-safe", _layout(2, "p0"), "GENERATED_NAME"),
-    (_correlated, "preserve", _define_a_let_after_its_block, "GENERATED_NAME"),
-    (
-        _COPIES,
-        "bind-safe",
-        _of_records(
-            lambda records: records["policy", 0].__setitem__(0, "preserve_literals")
-        ),
-        "LITERAL_SLOTS",
-    ),
-    (_COPIES, "preserve", _keep_the_literal_in_the_text, "LITERAL_SLOTS"),
-    (_COPIES, "preserve", _move_a_port_to_the_next_unit, "VALUE_CLASS"),
+_SELECTED = (
+    "query result(low: Int):\n    from rows\n    select:\n        id\n"
+    "        x = id + 1\n        p = low\n    order by x\n"
 )
 
 
+@pytest.mark.parametrize("policy", ("preserve", "bind-safe"))
 @pytest.mark.parametrize(
-    "target,body,policy,change,detail",
-    [(target, *case) for target in ("postgres", "mysql") for case in _NO_SOURCE]
-    # PostgreSQL alone has table functions, no name over 63 bytes, and a grouped
-    # DISTINCT with now() and a HAVING over a SELECT calculation.
-    + [
-        (
-            "postgres",
-            _SERIES,
-            "preserve",
-            _name_the_function_in_64_letters,
-            "DECLARATION_NAME",
-        ),
-        (
-            "postgres",
-            _STAMPED,
-            "preserve",
-            _order_by_the_third_column,
-            "DISTINCT_ORDER",
-        ),
-        (
-            "postgres",
-            _RESTATED,
-            "bind-safe",
-            _read_the_select_literal_in_having,
-            "LITERAL_SLOTS",
-        ),
-    ],
+    "target,body",
+    [
+        (target, body)
+        for target in ("postgres", "mysql")
+        for body in (_COPIES, _ORDERED, _LIMITED, _CONSTANT, _KEPT, _VALUES)
+        + (_correlated, _SELECTED)
+    ]
+    # PostgreSQL alone has table functions, and a grouped DISTINCT with now() and
+    # a HAVING over a SELECT calculation.
+    + [("postgres", body) for body in (_SERIES, _STAMPED, _RESTATED)],
 )
-def test_a_bundle_that_no_source_gives_is_refused(
-    tmp_path, target, body, policy, change, detail
-):
-    """The genuine bundle loads. The same records with one name, kind, order or
-    policy that compile_query never writes do not, under their own pin too."""
+def test_a_genuine_shape_replays(tmp_path, target, body, policy):
+    _replayed(tmp_path, target, body, policy)
+
+
+def _replayed(directory, target, body, policy):
     import _pietto_sql_emission as probe
 
     item = body(target) if callable(body) else probe.parameterized_fixture(target, body)
-    probe.write_case(tmp_path, item["source"])  # pyright: ignore[reportIndexIssue]
-    (tmp_path / "contract.json").write_text(item["contract"], encoding="utf-8")  # pyright: ignore[reportIndexIssue]
-    _, bundle = _assert_replays(tmp_path, "query", "result", policy, target)
+    probe.write_case(directory, item["source"])  # pyright: ignore[reportIndexIssue]
+    (directory / "contract.json").write_text(item["contract"], encoding="utf-8")  # pyright: ignore[reportIndexIssue]
+    return _assert_replays(directory, "query", "result", policy, target)
+
+
+def _source(old, new):
+    """The module's text with ``new`` in the place of ``old``."""
+
+    def change(document):
+        module = document["modules"][0]
+        module["source"] = _swap(module["source"], old, new)
+
+    return change
+
+
+def _lets_in_the_other_order(document):
+    """The definitions of two lets that do not read each other, swapped."""
+    module = document["modules"][0]
+    head, lets = module["source"].split("    let same:\n")
+    same, rest = lets.split("    let smaller:\n")
+    smaller, tail = rest.split("    from second\n    where exists")
+    module["source"] = (
+        f"{head}    let smaller:\n{smaller}    let same:\n{same}"
+        f"    from second\n    where exists{tail}"
+    )
+
+
+def _relation(document):
+    document["contract"]["sources"][0]["relation"]["name"] = "other"
+
+
+def _bound(document):
+    domain = document["contract"]["sources"][0]["fields"][0]["representation"]["domain"]
+    domain["max"] = "7"
+
+
+def _policy(document):
+    document["literal_policy"] = "bind-safe"
+
+
+def _path(document):
+    document["modules"][0]["path"] = "other.pietto"
+    document["query"]["module"] = "other.pietto"
+
+
+def _another_module(document):
+    document["modules"].append({"path": "other.pietto", "source": ""})
+
+
+def _named(name):
+    return lambda document: document["query"].__setitem__("name", name)
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+@pytest.mark.parametrize(
+    "body,change",
+    (
+        (_COPIES, _source("id != 7", "id != 70")),
+        (_COPIES, _source("order by id", "order by copy")),
+        (_COPIES, _source("copy = id", "first = id")),
+        (_COPIES, _source("(low: Int)", "(low: Text)")),
+        (_COPIES, _source("select distinct", "select distinct distinct")),
+        (_LIMITED, _source("    order by id\n", "")),
+        (_KEPT, _source("kept", "rows")),
+        (_SELECTED, _source("order by x", "order by p")),
+        (_correlated, _lets_in_the_other_order),
+        (_correlated, _named("first")),
+        (_COPIES, _named("absent")),
+        (_COPIES, _relation),
+        (_COPIES, _bound),
+        (_COPIES, _policy),
+        (_COPIES, _path),
+        (_COPIES, _another_module),
+    ),
+)
+def test_a_changed_bundle_has_another_producer(tmp_path, target, body, change):
+    """A bundle holds what the compiler read, so bytes that no compilation of the
+    accepted inputs gives name another producer, under their own pin too, whether
+    their source compiles or not."""
+    _, bundle = _replayed(tmp_path, target, body, "preserve")
     document = json.loads(bundle.payload)
+    assert _encoded(document) == bundle.payload
     change(document)
-    payload = json.dumps(document, ensure_ascii=False, separators=(",", ":")).encode()
-    assert _refusal(bundle, payload) == ("PIE-R1004", "COMPILED_" + detail)
+    assert _refusal(bundle, _encoded(document)) == (
+        "PIE-R1008",
+        "bundle_producer_mismatch",
+    )
+
+
+def _encoded(document):
+    return json.dumps(
+        document, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+    ).encode()
 
 
 @pytest.mark.parametrize("target", ("postgres", "mysql"))
@@ -663,15 +520,8 @@ def test_a_slot_below_not_replays(tmp_path, target, clauses, slots):
     )
     probe.write_case(tmp_path, item["source"])
     (tmp_path / "contract.json").write_text(item["contract"], encoding="utf-8")
-    query, bundle = _assert_replays(tmp_path, "query", "result", "bind-safe", target)
+    query, _ = _assert_replays(tmp_path, "query", "result", "bind-safe", target)
     assert query.slots == slots
-    if len(slots) == 1 and "any" not in clauses:
-        _reject_change(
-            bundle,
-            b'["unary",0],["comparison",1]',
-            b'["null_test",0],["comparison",1]',
-            "COMPILED_SLOT_ANCESTRY",
-        )
 
 
 @pytest.mark.parametrize("policy", ("preserve", "bind-safe"))
@@ -781,11 +631,6 @@ def _refusal(bundle, payload):
             accepted_compatibility=bundle.compatibility,
         )
     return error.value.code, error.value.detail
-
-
-def _reject_change(bundle, old, new, detail):
-    assert bundle.payload.count(old) == 1
-    assert _refusal(bundle, bundle.payload.replace(old, new))[1] == detail
 
 
 def _assert_replays(directory, kind, name, policy, target="mysql"):

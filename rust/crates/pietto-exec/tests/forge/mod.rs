@@ -26,7 +26,10 @@ use pietto_exec::py::{
 use pietto_plan::_project::project_sql_emission_parameters::PyValue;
 use pietto_plan::_project::project_sql_plan::Raised;
 use pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralPolicy;
-use pietto_project_base::_project::project_compiled_schema::{VERSIONS, Value as CompiledValue};
+use pietto_project_base::_project::project_compiled_schema::{
+    Description, SchemaError, VERSIONS, Value as CompiledValue,
+};
+use pietto_project_core::_project::model::CompiledProjectInput;
 use pietto_project_core::_project::module_catalog::occ_def_name;
 use pietto_results::_project::project_result_contract::Raise;
 
@@ -573,38 +576,35 @@ pub fn live_template(original: &ExecutionTemplate) -> Arc<ExecutionTemplate> {
     .expect("live template")
 }
 
-/// `build_compiled(original.artifact)`, `load_compiled(built.payload, expected_pin=built.pin,
-/// accepted_producer=built.producer, accepted_compatibility=built.compatibility)`, then
-/// `prepare_compiled_template(root)`.
+/// The root of a description, whatever made its records.
+///
+/// # Errors
+/// `verify_description`'s.
+pub fn rooted(description: Description) -> Result<Arc<CompiledProjectInput>, SchemaError> {
+    use pietto_compiled::ports::DescriptionCheckImpl;
+    use pietto_exec::ports::ExecArtifactPortImpl;
+    let check = Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl));
+    CompiledProjectInput::new(Arc::new(description), check)
+}
+
+/// `build_compiled(original.artifact)`, then `prepare_compiled_template(root)`.
 pub fn loaded_template(original: &ExecutionTemplate) -> Arc<ExecutionTemplate> {
     use pietto_compiled::_project::project_compiled_build::build_compiled;
-    use pietto_compiled::_project::project_compiled_loading::load_compiled;
     use pietto_compiled::ports::DescriptionCheckImpl;
     use pietto_exec::ports::ExecArtifactPortImpl;
     let pietto_exec::py::ArtifactFields::Project(base) = original.artifact.fields() else {
         panic!("a live artifact")
     };
-    let check = || Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl));
-    let built = build_compiled(
+    let root = build_compiled(
         &base.arena,
         base,
         None,
         None,
         &ExecArtifactPortImpl,
         supported(),
-        check(),
+        Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl)),
     )
     .unwrap_or_else(|_| panic!("build_compiled"));
-    let root = load_compiled(
-        &built.payload,
-        &built.pin,
-        &built.producer,
-        &built.compatibility,
-        &supported(),
-        check(),
-        &ExecArtifactPortImpl,
-    )
-    .unwrap_or_else(|_| panic!("load_compiled"));
     pietto_exec::_project::project_execution_template::prepare_compiled_template(
         &root,
         &supported(),

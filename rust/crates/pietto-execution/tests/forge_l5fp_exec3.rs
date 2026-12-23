@@ -22,8 +22,6 @@ mod test_execution_api_mysql_rows;
 mod test_execution_api_postgres_rows;
 #[path = "forge_l5fp_exec3/test_execution_api_results.rs"]
 mod test_execution_api_results;
-#[path = "forge_l5fp_exec3/test_execution_nested_relations.rs"]
-mod test_execution_nested_relations;
 
 /// A Python `str`.
 fn s(text: &str) -> Value {

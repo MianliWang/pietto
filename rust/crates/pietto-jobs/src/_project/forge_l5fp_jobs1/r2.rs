@@ -17,17 +17,12 @@ use std::sync::{Arc, OnceLock};
 
 use arrow_array::RecordBatch;
 use indexmap::IndexMap;
-use pietto_compiled::_project::project_compiled_build::{CompiledBuild, build_compiled};
-use pietto_compiled::_project::project_compiled_loading::load_compiled;
-use pietto_compiled::ports::DescriptionCheckImpl;
 use pietto_emit::_project::project_sql_emission_cli::{_emit_owner, _prepare_emission_context};
 use pietto_emit::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome;
 use pietto_exec::_project::project_execution_source::RetainedSourceRequirement;
-use pietto_exec::_project::project_execution_template::prepare_compiled_template;
 use pietto_exec::_project::project_execution_template::{ExecutionBinding, ExecutionTemplate};
 use pietto_exec::_project::project_refinement::{TieRefinement, prepare_refinement};
-use pietto_exec::ports::ExecArtifactPortImpl;
-use pietto_exec::py::{ArtifactFields, EmissionArtifactOrCompiledEmissionArtifact as Artifact};
+use pietto_exec::py::EmissionArtifactOrCompiledEmissionArtifact as Artifact;
 use pietto_plan::_project::project_sql_emission_parameters::PyValue;
 use pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralPolicy;
 use pietto_results::_project::project_arrow_interop::ManagedBatch;
@@ -85,11 +80,11 @@ const NOW: &str = "table result:
         seen = now()
 ";
 
-/// `probe.refined_template(directory)`'s triple: the compiled template, its build and the
-/// artifact's fixed values.
+/// `probe.refined_template(directory)`'s triple: the compiled template, its bundle's
+/// records and the artifact's fixed values.
 pub(super) struct Refined {
     pub template: Arc<ExecutionTemplate>,
-    pub built: CompiledBuild,
+    pub built: forge::Trust,
     pub values: Vec<PyValue>,
 }
 
@@ -120,8 +115,7 @@ pub(super) fn now_refined() -> &'static Refined {
 
 /// `probe.refined_template(directory, artifact=...)` of `source` under `contract`: emission,
 /// the fixture's retained source requirements (`key0`), `prepare_refinement(...,
-/// TieRefinement())`, `build_compiled(refinement=...)`, `load_compiled`,
-/// `prepare_compiled_template`.
+/// TieRefinement())`, `build_compiled(refinement=...)`, `prepare_compiled_template`.
 pub(super) fn refined_template(
     source: &str,
     contract: &str,
@@ -181,41 +175,12 @@ pub(super) fn refined_template(
         None,
     )
     .expect("prepare_refinement");
-    let ArtifactFields::Project(base) = artifact.fields() else {
-        panic!("a live artifact")
-    };
-    let supported = forge::supported();
-    pietto_project_base::_project::project_verification_scope::entry(|| {
-        let built = build_compiled(
-            &base.arena,
-            base,
-            None,
-            Some(&refinement),
-            &ExecArtifactPortImpl,
-            supported.clone(),
-            Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl)),
-        )
-        .expect("build_compiled");
-        // The internal loader: the public `accept_bundle` refuses a refined root.
-        let root = load_compiled(
-            &built.payload,
-            &built.pin,
-            &built.producer,
-            &built.compatibility,
-            supported,
-            Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl)),
-            &ExecArtifactPortImpl,
-        )
-        .expect("load_compiled");
-        let template =
-            prepare_compiled_template(&root, supported).expect("prepare_compiled_template");
-        Ok::<_, pietto_plan::_project::project_sql_plan::Raised>(Refined {
-            template,
-            built,
-            values,
-        })
-    })
-    .expect("template")
+    let template = forge::refined_template_of(&artifact, None, &refinement);
+    Refined {
+        built: forge::trust(&template),
+        template,
+        values,
+    }
 }
 
 thread_local! {

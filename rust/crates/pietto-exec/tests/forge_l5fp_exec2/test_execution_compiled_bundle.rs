@@ -1,22 +1,21 @@
 //! `tests/test_execution_compiled_bundle.py` (base `c32efdd`): compiled records forged inside a
-//! built description, refused by `verify_description`, `verify_any_export` or `load_compiled`.
+//! built description, refused by `verify_description`, `verify_any_export` or the root's template.
+
+use std::sync::Arc;
 
 use pietto_ast::ast_nodes::{Ast, AuthoredJoinKind};
-use pietto_compiled::_project::project_compiled_build::CompiledBuild;
-use pietto_compiled::_project::project_compiled_loading::load_compiled;
 use pietto_compiled::_project::project_compiled_verification::{
     verify_any_export, verify_description,
 };
-use pietto_compiled::ports::DescriptionCheckImpl;
 use pietto_exec::ports::ExecArtifactPortImpl;
 use pietto_project_base::_project::project_compiled_schema::{
-    Address, Description, Record, Records, SchemaError, VERSIONS, Value, content_pin, encode,
-    fields_of,
+    Address, Description, Record, Records, SchemaError, VERSIONS, Value, fields_of,
 };
+use pietto_project_core::_project::model::CompiledProjectInput;
 use pietto_project_core::_project::project_join_conditions::ProjectJoinCondition;
 
 use super::common::{build, join_contract, planned};
-use crate::forge::{artifact, emission, supported};
+use crate::forge::{artifact, emission, rooted, supported};
 
 const TARGETS: [&str; 2] = ["postgres", "mysql"];
 
@@ -24,7 +23,7 @@ const TARGETS: [&str; 2] = ["postgres", "mysql"];
 fn modern(
     target: &str,
 ) -> (
-    CompiledBuild,
+    Arc<CompiledProjectInput>,
     pietto_exec::py::EmissionArtifactOrCompiledEmissionArtifact,
 ) {
     let source = format!(
@@ -52,7 +51,7 @@ fn retained_any(
     target: &str,
     body: &str,
 ) -> (
-    CompiledBuild,
+    Arc<CompiledProjectInput>,
     pietto_exec::py::EmissionArtifactOrCompiledEmissionArtifact,
 ) {
     let header = format!(
@@ -109,7 +108,7 @@ const ANY_VALUE_BODY: &str = "    from lhs
         null_flag = any(None for local_row in ranked)
 ";
 
-/// The description's records by address (`built.root.records`).
+/// The description's records by address (`built.records`).
 fn records(description: &Description) -> Records {
     (description.records())
         .map(|r| (r.address.clone(), r.clone()))
@@ -195,7 +194,7 @@ fn assert_category(result: Result<impl std::fmt::Debug, SchemaError>, category: 
 fn test_compiled_modern_call_forgery_is_refused() {
     for target in TARGETS {
         let (built, _) = modern(target);
-        let description = &built.root.description;
+        let description = &built.description;
         let records = records(description);
         let calls = of_kind(&records, "predicate_call");
         for mutation in [
@@ -244,7 +243,7 @@ fn test_compiled_modern_call_forgery_is_refused() {
 fn test_a_description_of_an_earlier_version_is_refused() {
     for target in TARGETS {
         let (built, _) = modern(target);
-        let description = &built.root.description;
+        let description = &built.description;
         let current: Vec<_> = VERSIONS.iter().map(|v| Value::Int(*v)).collect();
         assert_eq!(description.compatibility[..4], current[..]);
         let [schema, semantic, occurrence, profile] = VERSIONS;
@@ -273,7 +272,7 @@ fn test_a_description_of_an_earlier_version_is_refused() {
 fn test_an_output_record_repeats_its_port_exactly() {
     for target in TARGETS {
         let (built, _) = modern(target);
-        let description = &built.root.description;
+        let description = &built.description;
         let records = records(description);
         let first = &records[&Address::new("output", 0)];
         assert_eq!(
@@ -292,20 +291,8 @@ fn test_an_output_record_repeats_its_port_exactly() {
             ),
             ("meaning", text("UUID")),
         ] {
-            let raw = encode(&replaced(description, &set(first, name, value)))
-                .unwrap_or_else(|e| panic!("encode: {}", e.0));
-            let pin = content_pin(&raw).unwrap_or_else(|e| panic!("pin: {}", e.0));
             assert_category(
-                load_compiled(
-                    &raw,
-                    &pin,
-                    &built.producer,
-                    &built.compatibility,
-                    &supported(),
-                    std::sync::Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl)),
-                    &ExecArtifactPortImpl,
-                )
-                .map(|_| ()),
+                rooted(replaced(description, &set(first, name, value))),
                 "OUTPUT_PORT",
             );
         }
@@ -317,7 +304,7 @@ fn test_an_output_record_repeats_its_port_exactly() {
 fn test_compiled_any_mapping_forgery_is_refused() {
     for target in TARGETS {
         let (built, _) = retained_any(target, ANY_BODY);
-        let description = &built.root.description;
+        let description = &built.description;
         let records = records(description);
         let filters = of_kind(&records, "any_filter");
         let original = filters[0];
@@ -361,7 +348,7 @@ fn test_compiled_any_mapping_forgery_is_refused() {
 fn test_compiled_any_export_refuses_omitted_authored_inventory() {
     for target in TARGETS {
         let (built, original) = retained_any(target, ANY_BODY);
-        let omitted: Records = (records(&built.root.description).into_iter())
+        let omitted: Records = (records(&built.description).into_iter())
             .filter(|(address, _)| address.kind != "any_filter")
             .collect();
         let pietto_exec::py::ArtifactFields::Project(base) = original.fields() else {
@@ -384,7 +371,7 @@ fn test_compiled_any_export_refuses_omitted_authored_inventory() {
 fn test_compiled_any_value_scope_forgery_is_refused() {
     for target in ANY_VALUE_TARGETS {
         let (built, _) = retained_any(target, ANY_VALUE_BODY);
-        let description = &built.root.description;
+        let description = &built.description;
         let records = records(description);
         for mutation in ["sibling_input", "missing_values", "lost_predicate"] {
             let forged_description = match mutation {
@@ -460,10 +447,10 @@ fn label(records: &Records, declaration: &Value) -> String {
     }
 }
 
-/// The loaded template of `built.root`: its compiled SQL and its plan's single-match counts.
-fn loaded(built: &CompiledBuild) -> (Vec<u8>, usize, usize) {
+/// The loaded template of `built`: its compiled SQL and its plan's single-match counts.
+fn loaded(built: &Arc<CompiledProjectInput>) -> (Vec<u8>, usize, usize) {
     let template = pietto_exec::_project::project_execution_template::prepare_compiled_template(
-        &built.root,
+        built,
         &supported(),
     )
     .expect("compiled template");
@@ -483,7 +470,7 @@ fn loaded(built: &CompiledBuild) -> (Vec<u8>, usize, usize) {
 fn test_compiled_any_retains_siblings_calls_and_hidden_binding_gaps() {
     for target in TARGETS {
         let (built, original) = retained_any(target, ANY_BODY);
-        let description = &built.root.description;
+        let description = &built.description;
         let records = records(description);
         let entry = &records[&description.query];
         assert_eq!(items(field(entry, "retained")).len(), 2);
@@ -633,7 +620,7 @@ fn test_compiled_any_values_preserve_selected_and_retained_lexical_occurrences()
     use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression;
     for target in ANY_VALUE_TARGETS {
         let (built, original) = retained_any(target, ANY_VALUE_BODY);
-        let records = records(&built.root.description);
+        let records = records(&built.description);
         let mut per_owner: Vec<(String, Vec<&Record>)> = Vec::new();
         for value in of_kind(&records, "any_value") {
             let read = at(&records, field(value, "read"));
@@ -725,59 +712,10 @@ fn test_compiled_any_values_preserve_selected_and_retained_lexical_occurrences()
     }
 }
 
-/// `_relabelled(payload, marker)`: the same canonical payload under another format marker.
-fn relabelled(payload: &[u8], marker: &str) -> Vec<u8> {
-    use pyvalue::PyStr;
-    use pyvalue::json::{DumpsOptions, Key, Value as Json};
-    let text = std::str::from_utf8(payload).expect("UTF-8");
-    let mut document =
-        pyvalue::json_read::loads(&PyStr::from(text), &mut Default::default()).expect("JSON");
-    let Json::Object(pairs) = &mut document else {
-        panic!("an object")
-    };
-    let format = (pairs.iter_mut())
-        .find(|(k, _)| *k == Key::Str(PyStr::from("format")))
-        .expect("format");
-    format.1 = Json::Str(PyStr::from(marker));
-    let options = DumpsOptions {
-        ensure_ascii: false,
-        sort_keys: false,
-        allow_nan: true,
-        compact: true,
-    };
-    let dumped = pyvalue::json::dumps(&document, &options).expect("dumps");
-    dumped.as_str().expect("UTF-8").as_bytes().to_vec()
-}
-
-fn format_of(payload: &[u8]) -> String {
-    let text = std::str::from_utf8(payload).expect("UTF-8");
-    let start = text.find(r#""format":""#).expect("format") + 10;
-    text[start..start + text[start..].find('"').expect("end")].to_owned()
-}
-
-fn compiled_error<T>(
-    result: Result<T, pietto_project_base::_project::project_compiled_schema::CompiledError>,
-) -> String {
-    match result {
-        Ok(_) => panic!("no CompiledError"),
-        Err(error) => error.0,
-    }
-}
-
-/// `prepare_compiled_template(load_compiled(raw, expected_pin=, accepted_producer=,
-/// accepted_compatibility=))`'s refusal as Python's `str(CompiledError)` (any other class is a
-/// failure).
-fn loaded_refusal(raw: &[u8], pin: &str, producer: &str, compatibility: &[Value]) -> String {
-    let root = load_compiled(
-        raw,
-        pin,
-        producer,
-        compatibility,
-        &supported(),
-        std::sync::Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl)),
-        &ExecArtifactPortImpl,
-    );
-    let root = match root {
+/// The refusal of a description by its root or its template, as Python's `str(CompiledError)`
+/// (any other class is a failure).
+fn loaded_refusal(description: Description) -> String {
+    let root = match rooted(description) {
         Ok(root) => root,
         Err(SchemaError::Compiled(error)) => return error.0,
         Err(other) => panic!("not a CompiledError: {other:?}"),
@@ -795,37 +733,16 @@ fn loaded_refusal(raw: &[u8], pin: &str, producer: &str, compatibility: &[Value]
 }
 
 /// tests/test_execution_compiled_bundle.py::test_a_parameterized_root_travels_as_a_v2_payload
+///
+/// The header's records; the payload's format markers went with the payload.
 #[test]
-fn test_a_parameterized_root_travels_as_a_v2_payload() {
-    use pietto_project_base::_project::project_compiled_schema::{
-        FORMAT, PARAMETERIZED_FORMAT, decode,
-    };
+fn test_a_parameterized_root_keeps_its_header() {
     for target in TARGETS {
         let built = build(&artifact(&super::common::parameterized_outcome(
             target, "bind",
         )));
-        assert_eq!(format_of(&built.payload), PARAMETERIZED_FORMAT);
-        assert_ne!(PARAMETERIZED_FORMAT, FORMAT);
-        let current: Vec<_> = VERSIONS.iter().map(|v| Value::Int(*v)).collect();
-        assert_eq!(built.compatibility[..VERSIONS.len()], current[..]);
-        // The unbound template decodes byte for byte and loads under its records.
-        let decoded = decode(&built.payload).unwrap_or_else(|e| panic!("decode: {}", e.0));
-        assert_eq!(
-            encode(&decoded).unwrap_or_else(|e| panic!("{}", e.0)),
-            built.payload
-        );
-        let root = load_compiled(
-            &built.payload,
-            &built.pin,
-            &built.producer,
-            &built.compatibility,
-            &supported(),
-            std::sync::Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl)),
-            &ExecArtifactPortImpl,
-        )
-        .expect("loaded");
         let loaded = pietto_exec::_project::project_execution_template::prepare_compiled_template(
-            &root,
+            &built,
             &supported(),
         )
         .expect("template");
@@ -833,24 +750,7 @@ fn test_a_parameterized_root_travels_as_a_v2_payload() {
             .map(|p| (p.name.as_str(), p.tag.as_str(), p.nullable))
             .collect();
         assert_eq!(header, [("low", "Int", false), ("label", "Text", true)]);
-        // The marker names the records: a v1 marker on it, a v2 marker on a root without
-        // parameters and an unknown marker are all refused.
-        let plain = build(&artifact(&crate::forge::fixture_outcome(&format!(
-            "bag/{target}"
-        ))));
-        assert_eq!(format_of(&plain.payload), FORMAT);
-        for (payload, marker, word) in [
-            (&built.payload, FORMAT, "COMPILED_CANONICAL"),
-            (&plain.payload, PARAMETERIZED_FORMAT, "COMPILED_CANONICAL"),
-            (
-                &built.payload,
-                "pietto.compiled-execution.v3",
-                "COMPILED_FORMAT",
-            ),
-        ] {
-            assert_eq!(compiled_error(decode(&relabelled(payload, marker))), word);
-        }
-        let description = &built.root.description;
+        let description = &built.description;
         let header: Vec<_> = description
             .records()
             .filter(|r| r.address.kind == "parameter")
@@ -906,16 +806,7 @@ fn test_a_parameterized_root_travels_as_a_v2_payload() {
             "PARAMETER",
         );
         let retyped = replaced(description, &set(&header[0], "tag", text("Text")));
-        let pin = content_pin(&encode(&retyped).unwrap_or_else(|e| panic!("{}", e.0)))
-            .unwrap_or_else(|e| panic!("{}", e.0));
-        let root = pietto_project_core::_project::model::CompiledProjectInput::new(
-            std::sync::Arc::new(retyped.clone()),
-            pin,
-            retyped.producer.clone(),
-            retyped.compatibility.clone(),
-            std::sync::Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl)),
-        )
-        .expect("a root");
+        let root = rooted(retyped).expect("a root");
         let refused = pietto_exec::_project::project_execution_template::prepare_compiled_template(
             &root,
             &supported(),
@@ -932,13 +823,12 @@ fn test_a_parameterized_root_travels_as_a_v2_payload() {
 
 /// tests/test_execution_compiled_bundle.py::test_a_repinned_v2_payload_with_valid_looking_swaps_never_loads
 #[test]
-fn test_a_repinned_v2_payload_with_valid_looking_swaps_never_loads() {
-    use pietto_project_base::_project::project_compiled_schema::PARAMETERIZED_FORMAT;
+fn test_a_parameterized_root_with_valid_looking_swaps_never_loads() {
     for target in TARGETS {
         let built = build(&artifact(&super::common::parameterized_outcome(
             target, "bind",
         )));
-        let description = &built.root.description;
+        let description = &built.description;
         let of = |kind: &str| -> Vec<Record> {
             description
                 .records()
@@ -1005,21 +895,7 @@ fn test_a_repinned_v2_payload_with_valid_looking_swaps_never_loads() {
                         .clone(),
                 )
             });
-            let raw = encode(&forged).unwrap_or_else(|e| panic!("{}", e.0));
-            assert_eq!(format_of(&raw), PARAMETERIZED_FORMAT);
-            let pin = content_pin(&raw).unwrap_or_else(|e| panic!("{}", e.0));
-            assert_eq!(
-                (
-                    name,
-                    loaded_refusal(&raw, &pin, &forged.producer, &forged.compatibility).as_str()
-                ),
-                (name, word)
-            );
-            // The caller's own pin names the original bytes only.
-            assert_eq!(
-                loaded_refusal(&raw, &built.pin, &built.producer, &built.compatibility),
-                "COMPILED_CONTENT_PIN"
-            );
+            assert_eq!((name, loaded_refusal(forged).as_str()), (name, word));
         }
     }
 }
@@ -1027,8 +903,8 @@ fn test_a_repinned_v2_payload_with_valid_looking_swaps_never_loads() {
 /// tests/test_execution_compiled_bundle.py::test_a_forged_mysql_qualify_relabelled_where_fails_every_reader
 ///
 /// The loading half (the only test of the compiled row stage law, `ROW_SHAPE`), on an honest QUALIFY
-/// body of both targets: its qualify row relabelled `where`, re-pinned, never loads, as only a
-/// window feeds a qualify. The forged-cell half is the `cells` rows' class.
+/// body of both targets: its qualify row relabelled `where` never loads, as only a window feeds a
+/// qualify. The forged-cell half is the `cells` rows' class.
 #[test]
 fn test_a_forged_mysql_qualify_relabelled_where_fails_every_reader() {
     for target in TARGETS {
@@ -1041,7 +917,7 @@ fn test_a_forged_mysql_qualify_relabelled_where_fails_every_reader() {
              \x20   qualify row_number() window(order by lhs.id) <= 2\n"
         );
         let built = built_from(&source, &contract, policy);
-        let description = &built.root.description;
+        let description = &built.description;
         let is_qualify =
             |r: &Record| r.address.kind == "row" && *field(r, "stage") == text("qualify");
         assert_eq!(
@@ -1060,20 +936,9 @@ fn test_a_forged_mysql_qualify_relabelled_where_fails_every_reader() {
     }
 }
 
-/// `load_compiled(raw, expected_pin=content_pin(raw), accepted_producer=, accepted_compatibility=)`
-/// of `forged`'s bytes: its `CompiledError` text (any other outcome is a failure).
+/// The `CompiledError` text that refuses the root of `forged` (any other outcome is a failure).
 fn load_refusal(forged: &Description) -> String {
-    let raw = encode(forged).unwrap_or_else(|e| panic!("{}", e.0));
-    let pin = content_pin(&raw).unwrap_or_else(|e| panic!("{}", e.0));
-    match load_compiled(
-        &raw,
-        &pin,
-        &forged.producer,
-        &forged.compatibility,
-        &supported(),
-        std::sync::Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl)),
-        &ExecArtifactPortImpl,
-    ) {
+    match rooted(forged.clone()) {
         Ok(_) => panic!("loaded"),
         Err(SchemaError::Compiled(error)) => error.0,
         Err(other) => panic!("not a CompiledError: {other:?}"),
@@ -1103,7 +968,7 @@ fn built_from(
     source: &str,
     contract: &str,
     policy: pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralPolicy,
-) -> CompiledBuild {
+) -> Arc<CompiledProjectInput> {
     let outcome = emission(source, contract, policy);
     assert_eq!(outcome.status, "VERIFIED", "{:?}", outcome.diagnostics);
     build(&artifact(&outcome))
@@ -1118,21 +983,11 @@ fn test_only_the_entry_query_and_its_lets_read_the_header() {
         bind_values, prepare_compiled_template,
     };
     for target in TARGETS {
-        // A let's read travels in the v2 root and binds.
+        // A let's read is in the root and binds.
         let built = build(&artifact(&super::common::parameterized_outcome(
             target, "let_bind",
         )));
-        let root = load_compiled(
-            &built.payload,
-            &built.pin,
-            &built.producer,
-            &built.compatibility,
-            &supported(),
-            std::sync::Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl)),
-            &ExecArtifactPortImpl,
-        )
-        .expect("loaded");
-        let template = prepare_compiled_template(&root, &supported()).expect("template");
+        let template = prepare_compiled_template(&built, &supported()).expect("template");
         let header = named(&template, &[int(4), py_text("x")]);
         let bound = bind_values(&template, &literals(&template), Some(&header)).expect("bound");
         assert_eq!(
@@ -1146,7 +1001,7 @@ fn test_only_the_entry_query_and_its_lets_read_the_header() {
         };
         assert_eq!(format!("{:?}", bound.arguments), format!("{expected:?}"));
 
-        // A re-pinned root that moves a read into another declaration: `t` now reads `low`,
+        // A root that moves a read into another declaration: `t` now reads `low`,
         // the entry reads the literal.
         let (source, contract, policy) = preserve_item(target);
         let two = source
@@ -1155,7 +1010,7 @@ fn test_only_the_entry_query_and_its_lets_read_the_header() {
                 "table t:\n    from rows\n    where plain > 5\n    select:\n        id\n        plain\nquery result(",
             )
             .replace("    from rows\n    where id > low", "    from t\n    where id > low");
-        let description = built_from(&two, &contract, policy).root.description.clone();
+        let description = built_from(&two, &contract, policy).description.clone();
         let all = records(&description);
         let gt = Value::Tuple(vec![text("comparison"), text(">")]);
         let reads_parameter = |r: &Record| {
@@ -1218,10 +1073,7 @@ fn test_only_the_entry_query_and_its_lets_read_the_header() {
         let grouped = format!(
             "{prefix}table t:\n    from rows\n    group by plain\n    select:\n        plain\n        n = max(id)\nquery result(low: Int):\n    from t\n    where n > low + 1\n    select:\n        plain\n"
         );
-        let ordered = built_from(&grouped, &contract, policy)
-            .root
-            .description
-            .clone();
+        let ordered = built_from(&grouped, &contract, policy).description.clone();
         let all = records(&ordered);
         let shared: Vec<_> = of_kind(&all, "operation")
             .into_iter()
@@ -1279,7 +1131,6 @@ fn test_header_reads_inside_capturing_lets_round_trip_and_bind_in_order() {
     };
     use pietto_plan::_project::project_sql_emission_parameters::PyValue;
     use pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralPolicy;
-    use pietto_project_base::_project::project_compiled_schema::{PARAMETERIZED_FORMAT, decode};
     let doc = document();
     for target in TARGETS {
         let item = get(&doc, &format!("captures/{target}"));
@@ -1292,23 +1143,7 @@ fn test_header_reads_inside_capturing_lets_round_trip_and_bind_in_order() {
         assert_eq!(outcome.status, "VERIFIED", "{:?}", outcome.blockers);
         let live = artifact(&outcome);
         let built = build(&live);
-        assert_eq!(format_of(&built.payload), PARAMETERIZED_FORMAT);
-        let decoded = decode(&built.payload).unwrap_or_else(|e| panic!("decode: {}", e.0));
-        assert_eq!(
-            encode(&decoded).unwrap_or_else(|e| panic!("{}", e.0)),
-            built.payload
-        );
-        let root = load_compiled(
-            &built.payload,
-            &built.pin,
-            &built.producer,
-            &built.compatibility,
-            &supported(),
-            std::sync::Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl)),
-            &ExecArtifactPortImpl,
-        )
-        .expect("loaded");
-        let template = prepare_compiled_template(&root, &supported()).expect("template");
+        let template = prepare_compiled_template(&built, &supported()).expect("template");
         assert_eq!(
             template.artifact.fields().rendered().sql,
             live.fields().rendered().sql
@@ -1346,8 +1181,8 @@ fn test_header_reads_inside_capturing_lets_round_trip_and_bind_in_order() {
             );
             assert_eq!(format!("{:?}", bound.arguments), format!("{arguments:?}"));
         }
-        // A re-pinned root whose first two native uses trade slots is refused.
-        let description = &built.root.description;
+        // A root whose first two native uses trade slots is refused.
+        let description = &built.description;
         let uses: Vec<Record> = (description.records())
             .filter(|r| r.address.kind == "native_use")
             .take(2)
@@ -1365,10 +1200,8 @@ fn test_header_reads_inside_capturing_lets_round_trip_and_bind_in_order() {
                 r.clone()
             })
         });
-        let raw = encode(&forged).unwrap_or_else(|e| panic!("{}", e.0));
-        let pin = content_pin(&raw).unwrap_or_else(|e| panic!("{}", e.0));
         // `pytest.raises(wire.CompiledError)` around load and template: either refuses.
-        loaded_refusal(&raw, &pin, &forged.producer, &forged.compatibility);
+        loaded_refusal(forged);
     }
 }
 
@@ -1412,7 +1245,7 @@ fn test_a_parameter_read_fact_keeps_its_proven_int_range() {
     let built = build(&artifact(&super::common::parameterized_outcome(
         "postgres", "preserve",
     )));
-    let root = &built.root;
+    let root = &built;
     let derive =
         |low: i64| derive_compiled_semantics(&Port, root, &[], Some(&[int(low), py_text("x")]));
     let derived = derive(1).expect("derived");
@@ -1494,7 +1327,7 @@ fn test_a_window_parameter_argument_is_tied_to_its_own_read() {
         panic!("a live artifact")
     };
     let built = build(&live);
-    let description = &built.root.description;
+    let description = &built.description;
     let all = records(description);
     let values = of_kind(&all, "window_value");
     let (first, second) = (values[0].clone(), values[1].clone());
@@ -1551,7 +1384,7 @@ fn test_a_window_parameter_argument_is_tied_to_its_own_read() {
         verify_description(&nullable, &ExecArtifactPortImpl),
         "WINDOW_PARAMETER",
     );
-    let root = &built.root;
+    let root = &built;
     use pietto_plan::_project::project_sql_emission_parameters::PyValue;
     let derive = |bound: Option<&[PyValue]>| derive_compiled_semantics(&Port, root, &[], bound);
     let derived = derive(Some(&[int(1), int(1)])).expect("derived");
@@ -1590,7 +1423,7 @@ fn test_compiled_literal_ancestry_retains_new_expression_parent_kinds() {
         let outcome = emission(&source, &contract, policy);
         assert_eq!(outcome.status, "VERIFIED", "{:?}", outcome.blockers);
         let built = build(&artifact(&outcome));
-        let records = records(&built.root.description);
+        let records = records(&built.description);
         let mut sites = of_kind(&records, "site");
         sites.sort_by_key(|r| r.address.position);
         let ancestry: Vec<_> = sites.iter().map(|r| field(r, "ancestry").clone()).collect();
@@ -1618,9 +1451,7 @@ mod cells {
     use std::sync::Arc;
 
     use pietto_ast::ast_nodes::Ast;
-    use pietto_compiled::_project::project_compiled_loading::load_compiled;
     use pietto_compiled::_project::project_compiled_lowering::emit_compiled;
-    use pietto_compiled::ports::DescriptionCheckImpl;
     use pietto_emit::_project::forge_hooks::{Patch, patch};
     use pietto_emit::_project::project_sql_emission::EmissionOutcome;
     use pietto_emit::_project::project_sql_emission_rows::{
@@ -1634,9 +1465,7 @@ mod cells {
     use pietto_plan::_project::project_sql_plan::Raised;
     use pietto_plan::_project::project_sql_plan::{ProjectSQLPlan, ProjectSQLPlanRef};
     use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression as X;
-    use pietto_project_base::_project::project_compiled_schema::{
-        SchemaError, content_pin, decode,
-    };
+    use pietto_project_base::_project::project_compiled_schema::SchemaError;
     use pietto_project_core::_project::model::CompiledProjectInput;
     use pietto_project_core::_project::project_completed_semantics::_CompiledRecords;
 
@@ -1698,17 +1527,7 @@ mod cells {
 
     /// `_numeric_loaded(artifact)`.
     fn loaded(outcome: &EmissionOutcome) -> Arc<CompiledProjectInput> {
-        let built = build(&artifact(outcome));
-        load_compiled(
-            &built.payload,
-            &content_pin(&built.payload).expect("pin"),
-            &built.producer,
-            &built.compatibility,
-            &supported(),
-            Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl)),
-            &ExecArtifactPortImpl,
-        )
-        .unwrap_or_else(|e| panic!("load_compiled: {e:?}"))
+        build(&artifact(outcome))
     }
 
     /// `emit_compiled(loaded, ())`'s refusal as (class, message).
@@ -1912,7 +1731,7 @@ mod cells {
                 continue;
             }
             assert!(world(&key).artifact.is_none(), "{shape}");
-            let (outcome, root, payload) = {
+            let (outcome, root) = {
                 let _opened = patch("rows.mysql_remainder_cells", remainders as Cells);
                 let outcome = world(&key);
                 assert!(
@@ -1921,7 +1740,7 @@ mod cells {
                     outcome.blockers
                 );
                 let root = loaded(&outcome);
-                (outcome.clone(), root, build(&artifact(&outcome)).payload)
+                (outcome.clone(), root)
             };
             let live = outcome.artifact.clone().expect("an artifact");
             let base = live.base().expect("a base");
@@ -1935,7 +1754,7 @@ mod cells {
                 ("BindingError".to_owned(), "BINDING_ARTIFACT".to_owned()),
                 "{shape}"
             );
-            let description = decode(&payload).expect("decode");
+            let description = &root.description;
             let records: _CompiledRecords = (description.records())
                 .map(|record| (Arc::new(record.address.clone()), Arc::new(record.clone())))
                 .collect();

@@ -18,7 +18,7 @@ use crate::execution::_access::private_text;
 use crate::execution::_errors::{
     Raised, RequestRejected, failure, request_failure, workspace_failure,
 };
-use crate::execution::_query::Template;
+use crate::execution::_query::{CompiledQuery, Template};
 use crate::execution::_workspace::{_reply, WorkspaceRef};
 use crate::py::{Instance, Value};
 use pietto_exec::_project::project_execution as ex;
@@ -30,8 +30,9 @@ use pietto_exec::_project::project_execution_nested::collection_operations;
 use pietto_exec::_project::project_execution_template::{
     ExecutionBinding, ExecutionTemplate, bind_values, named_values,
 };
+use pietto_exec::_project::project_public_execution::bundle_of;
 use pietto_exec::py::{ArtifactFields, PostgresAccessOrMySQLAccess as Access};
-use pietto_jobs::_project::project_job_runtime::UnitState;
+use pietto_jobs::_project::project_job_runtime::{Trust, UnitState};
 use pietto_jobs::_project::project_job_store as store;
 use pietto_jobs::_project::project_job_workspace::{self as private_workspace, JobResult, Number};
 use pietto_jobs::_project::project_public_jobs::{self as jobs, PendingClose};
@@ -298,16 +299,12 @@ pub fn _checked_request(
                 "'ProjectCompletedSemanticResult' object has no attribute 'root'",
             ));
         };
-        if artifact
-            .request
-            .verification
-            .completed
-            .root
-            .accepted_compatibility
-            != supported
-        {
+        let root = &artifact.request.verification.completed.root;
+        if root.description.compatibility != supported {
             return Err(ex::ExecutionError::new("COMPILED_COMPATIBILITY").into());
         }
+        // Q17: a job holds the query's bundle, so the request binds the template it gives.
+        let template = query.bundled()?;
         let named_map = _named(named.as_deref());
         let binding = match _bind(template, &supplied, named_map.as_ref()) {
             Ok(binding) => Some(binding),
@@ -538,8 +535,29 @@ pub fn _ran(
     }))
 }
 
-/// The checked request's workspace, live template and job: `_checked_request` accepted a
-/// `WorkspaceRef`, a `CompiledQuery` with a live template, and a `str` or `None` job.
+/// The template of the bundle that a checked request's job holds.
+pub fn _bundled(query: &CompiledQuery) -> &Arc<ExecutionTemplate> {
+    let Ok(template) = query.bundled() else {
+        unreachable!("_checked_request compiled the query's bundle")
+    };
+    template
+}
+
+/// The query's records as a job run's trust.
+pub fn _trust(template: &ExecutionTemplate, supported: &[CompiledValue]) -> Trust {
+    let Some(bundle) = bundle_of(template) else {
+        unreachable!("a bundled template holds its bundle")
+    };
+    Trust {
+        pin: bundle.pin.clone(),
+        producer: bundle.producer.clone(),
+        compatibility: supported.to_vec(),
+        supported: supported.to_vec(),
+    }
+}
+
+/// The checked request's workspace, bundled template and job: `_checked_request` accepted a
+/// `WorkspaceRef`, a `CompiledQuery` that gave its bundle, and a `str` or `None` job.
 /// A job with a lone surrogate names no job (`""`, as the store reads it).
 pub fn _request_parts<'a>(
     workspace: &'a Value,
@@ -557,9 +575,7 @@ pub fn _request_parts<'a>(
     else {
         unreachable!("_checked_request accepted a WorkspaceRef and a CompiledQuery")
     };
-    let Template::Live(template) = &query._template else {
-        unreachable!("_checked_request accepted a live template")
-    };
+    let template = _bundled(query);
     let job = match job {
         Value::Str(job) => Some(job.as_str().unwrap_or_default()),
         _ => None,
@@ -616,16 +632,13 @@ pub fn _registered(
             let (template, binding) = match job {
                 None => (template.clone(), binding.clone()),
                 Some(job) => {
-                    let ArtifactFields::Compiled(artifact) = template.artifact.fields() else {
-                        unreachable!("_checked_request accepted a compiled root")
-                    };
-                    let root = &artifact.request.verification.completed.root;
+                    let trust = _trust(template, supported);
                     let loaded = store::load_job(
                         &opened,
                         job,
-                        &root.expected_pin,
-                        &root.accepted_producer,
-                        &root.accepted_compatibility,
+                        &trust.pin,
+                        &trust.producer,
+                        &trust.compatibility,
                         supported,
                     )?;
                     let binding = _bind(&loaded, supplied, named).map_err(raised)?;

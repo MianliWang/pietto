@@ -33,10 +33,13 @@ from _pietto_harness_conformance_corpus import (
 )
 
 IDENTITY_FRAMES = ("bundle.compatibility", "bundle.producer", "bundle.pin")
+BUNDLE_FRAMES = (*IDENTITY_FRAMES, "bundle.payload")
 VERSION = (
     "producer.version"  # R-L5-7: the version the build prints, masked like an identity
 )
 CONTENT_DOMAIN = b"pietto.compiled-execution.content.v1\0"  # the content pin's domain
+BUILD_DOMAIN = b"pietto.compiled-build.v2\0"  # the producer's domain
+BUNDLE_FORMAT = b'"format":"pietto.compiled-execution.v3"'
 API_FRAME = re.compile(rb"([a-z.]+) (0|[1-9][0-9]*)\n")
 LSP_HEADER = re.compile(rb"Content-Length: ([0-9]+)\r\n\r\n")
 CLI_VERSION = re.compile(rb"pietto ([0-9][0-9A-Za-z.+!-]*)\n")
@@ -107,7 +110,7 @@ def outcome(
     return sha(b"".join(parts))
 
 
-# The identity mask (R-W9-26): a bundle's producer-identity values -----------------
+# The bundle masks: a bundle's identity values (R-W9-26), and the bundle whole (Q17) ----
 
 
 def api_frames(
@@ -130,9 +133,9 @@ def api_frames(
 
 
 def identity_mask(data: bytes) -> tuple[bytes, dict[str, str]] | None:
-    """``data`` with its producer-identity values masked, and those values; None unless each identity
-    frame occurs once with 64 lowercase hex digits and the pin is the printed payload's content pin.
-    A mask keeps its value's length, so frame lengths still compare."""
+    """``data`` with its producer-identity values masked, and those values; None unless it holds one
+    v3 bundle: each frame once, and the identities the ones that the printed payload gives. A mask
+    keeps its value's length, so frame lengths still compare."""
 
     frames = api_frames(data)
     if frames is None:
@@ -143,11 +146,15 @@ def identity_mask(data: bytes) -> tuple[bytes, dict[str, str]] | None:
     if (
         len(named) != len(frames)
         or payload is None
+        or BUNDLE_FORMAT not in payload
         or not all(HEX64.fullmatch(v) for v in values.values())
+        or b'"compatibility":"%b"' % values["bundle.compatibility"] not in payload
     ):
         return None
-    if values["bundle.pin"].decode() != sha(
-        CONTENT_DOMAIN + len(payload).to_bytes(8, "big") + payload
+    pin = sha(CONTENT_DOMAIN + len(payload).to_bytes(8, "big") + payload)
+    if (values["bundle.pin"].decode(), values["bundle.producer"].decode()) != (
+        pin,
+        sha(BUILD_DOMAIN + payload),
     ):
         return None
     for name, value in values.items():
@@ -158,6 +165,21 @@ def identity_mask(data: bytes) -> tuple[bytes, dict[str, str]] | None:
 def masked_digest(data: bytes | None) -> str | None:
     mask = identity_mask(data) if data is not None else None
     return None if mask is None else sha(mask[0])
+
+
+def bundle_digest(data: bytes | None) -> str | None:
+    """The digest of ``data`` with its bundle frames empty, or None when it prints no bundle: what a
+    bundle of another format leaves to compare, the live and the loaded query's frames."""
+
+    frames = api_frames(data) if data is not None else None
+    if not frames or b"bundle.payload" not in dict(frames):
+        return None
+    return sha(
+        b"".join(
+            frame(name.decode(), b"" if name.decode() in BUNDLE_FRAMES else body)
+            for name, body in frames
+        )
+    )
 
 
 def version_mask(data: bytes, version: str) -> bytes | None:
@@ -249,11 +271,12 @@ def diff(
     stored_masks: dict | None = None,
     version: str | None = None,
 ) -> list[dict]:
-    """Every part in which two records of a cell differ, the reference side first. A stdout that is
-    equal under the identity mask (the reference side's masked digest from ``stored_masks`` when its
-    bytes are not at hand), or once the current side's producer version is written as ``version``
-    (the reference release's), is a ``masked`` finding; only a MASKED row naming its fields can
-    cover it."""
+    """Every part in which two records of a cell differ, the reference side first. A stdout is a
+    ``masked`` finding when it is equal under the identity mask, when it holds a well-formed bundle
+    and is equal with its bundle frames empty (for both, the reference side's digest comes from
+    ``stored_masks`` when its bytes are not at hand), or when it is equal once the current side's
+    producer version is written as ``version`` (the reference release's). Only a MASKED row naming
+    the finding's fields can cover it."""
 
     found = []
     if reference["exit"] != current["exit"]:
@@ -272,20 +295,27 @@ def diff(
             fetch_current(current[name]["sha256"]),
         )
         if name == "stdout":
-            mask = (
-                masked_digest(left)
-                if left is not None
-                else (stored_masks or {}).get(reference["id"])
+            stored = (stored_masks or {}).get(reference["id"])
+            masks = (
+                (IDENTITY_FRAMES, masked_digest, "identity"),
+                (BUNDLE_FRAMES, bundle_digest, "bundle"),
             )
-            if mask is not None and mask == masked_digest(right):
-                found.append(
+            equal = next(
+                (
                     {
                         "part": "stdout",
                         "class": "masked",
-                        "fields": list(IDENTITY_FRAMES),
-                        "summary": "stdout equal with the identity masked",
+                        "fields": list(fields),
+                        "summary": f"stdout equal with the {what} masked",
                     }
-                )
+                    for fields, digest, what in masks
+                    if masked_digest(right) is not None
+                    and (stored if left is None else digest(left)) == digest(right)
+                ),
+                None,
+            )
+            if equal is not None:
+                found.append(equal)
                 continue
             normal = version_mask(right, version) if version and right else None
             if normal not in (None, right) and sha(normal) == reference[name]["sha256"]:
@@ -500,9 +530,9 @@ def load_register(path: Path) -> dict:
             _require(
                 isinstance(row["masked"], list)
                 and row["masked"]
-                and set(row["masked"]) <= {*IDENTITY_FRAMES, VERSION},
+                and set(row["masked"]) <= {*BUNDLE_FRAMES, VERSION},
                 name,
-                "masked names identity frames",
+                "masked names bundle frames",
             )
         if "opened" in extra:
             _require(isinstance(row["opened"], date), name, "opened is a date")

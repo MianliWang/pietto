@@ -2,6 +2,7 @@
 //! (`tools/pbase/dump_compiled.py`). `PIETTO_COMPILED_VECTORS=<file>` runs a fuller dump.
 
 use pietto_project_base::_project::project_compiled_schema as wire;
+use pietto_project_base::_project::recorded_payload::decode;
 use pyvalue::PyStr;
 use pyvalue::json::{DumpsOptions, Key, Value as Json};
 use wire::{Address, Record, Records, SchemaError, Value};
@@ -59,10 +60,6 @@ fn outcome<T>(result: Result<T, SchemaError>, render: impl FnOnce(T) -> Json) ->
     }
 }
 
-fn compiled<T>(result: Result<T, wire::CompiledError>, render: impl FnOnce(T) -> Json) -> Json {
-    outcome(result.map_err(SchemaError::Compiled), render)
-}
-
 fn addrs(items: &[Address]) -> Json {
     Json::Array(items.iter().map(addr).collect())
 }
@@ -104,10 +101,9 @@ fn byte_cases(raw: &[u8], line: &Json, failures: &mut Vec<String>) {
             ));
         }
     };
-    check("decode", compiled(wire::decode(raw), |_| Json::Bool(true)));
-    check("pin", compiled(wire::content_pin(raw), |p| text(&p)));
-    check("bounded", compiled(wire::_bounded(raw), |()| Json::Null));
-    check("shallow", Json::Bool(wire::_shallow(raw)));
+    if get(line, "pin").is_some() {
+        check("pin", text(&wire::content_pin(raw)));
+    }
     check(
         "nests",
         Json::Array(
@@ -120,7 +116,7 @@ fn byte_cases(raw: &[u8], line: &Json, failures: &mut Vec<String>) {
 }
 
 fn graph_cases(raw: &[u8], graph: &Json, failures: &mut Vec<String>) {
-    let description = wire::decode(raw).expect("graph payloads decode");
+    let (description, _) = decode(raw).expect("graph payloads decode");
     let records: Records = description
         .records()
         .map(|r| (r.address.clone(), r.clone()))

@@ -174,7 +174,7 @@ struct PubAccept {
     seconds: Option<i64>,
     parameters: Option<indexmap::IndexMap<String, PyValue>>,
     /// `built`: the trusted build (the small template's when `None`).
-    trust: Option<&'static pietto_compiled::_project::project_compiled_build::CompiledBuild>,
+    trust: Option<&'static forge::Trust>,
 }
 
 /// `probe.accept(workspace, job, generation, built, closing, **overrides)`.

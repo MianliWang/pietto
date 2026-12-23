@@ -50,8 +50,9 @@ use pietto_emit::py::{
 use pietto_plan::_project::project_sql_emission_parameters::{Date, Datetime, DecimalValue};
 use pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralPolicy;
 use pietto_project_base::_project::project_compiled_schema::{
-    Address, Description, ScalarValue, SchemaError, Value as Wire, content_pin, decode, encode,
+    Address, Description, QueryBundle, ScalarValue, SchemaError, Value as Wire, content_pin,
 };
+use pietto_project_base::_project::recorded_payload::decode;
 use pietto_project_core::_project::model::CompiledProjectInput;
 use pietto_project_core::ports::{DescriptionCheck, PyValue};
 use pietto_results::_project::project_arrow_interop::{
@@ -642,23 +643,20 @@ fn compiled_outputs_match_the_oracle() {
             continue;
         }
         let raw = text(field(&line, "payload"));
-        let description = decode(raw.as_bytes()).expect("an oracle payload decodes");
-        let pin = content_pin(&encode(&description).expect("encode")).expect("pin");
+        let (description, producer) = decode(raw.as_bytes()).expect("an oracle payload decodes");
         let values = slot_values(&description);
-        let (producer, compatibility) = (
-            description.producer.clone(),
-            description.compatibility.clone(),
-        );
-        let root = Arc::new(
-            CompiledProjectInput::new(
-                Arc::new(description),
+        let root =
+            CompiledProjectInput::new(Arc::new(description), Arc::new(Accepted)).expect("root");
+        // The oracle's contract digests name the recorded payload.
+        let pin = content_pin(raw.as_bytes());
+        root.bundle.get_or_init(|| {
+            Arc::new(QueryBundle {
+                payload: raw.into_bytes(),
                 pin,
                 producer,
-                compatibility,
-                Arc::new(Accepted),
-            )
-            .expect("root"),
-        );
+                compatibility: String::new(),
+            })
+        });
         let name = format!("payload {number}");
         let run = catch_unwind(AssertUnwindSafe(|| {
             let (artifact, _) =

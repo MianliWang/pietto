@@ -1,7 +1,6 @@
 //! Forged-input ports of lane l5fp-plan1 (`stage2/lanes/L5-FORGE-INDEX.md` §4) whose Python test
-//! also refuses the forged bundle through the public `load_bundle` (`_load_refusal`): pietto-
-//! compiled's replay (`tests/forge_l5fp_plan1/replay.rs` there, its recorded fixture) with
-//! `load_bundle`'s calls replayed here as well.
+//! also reads pietto-exec's templates or the public query, over pietto-compiled's replay
+//! (`tests/forge_l5fp_plan1/replay.rs` there, its recorded fixture).
 
 #[allow(dead_code)]
 #[path = "../../pietto-compiled/tests/forge_l5fp_plan1/common.rs"]

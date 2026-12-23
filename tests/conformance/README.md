@@ -1,7 +1,7 @@
 # Conformance data
 
 `tests/test_harness_conformance.py` and `tests/_pietto_harness_conformance_ab.py`
-read the two files here.
+read the files here.
 
 - `corpus.tar.xz`: the database-free corpus of the reference release, Pietto
   `0.2.3` (commit `6e2883f3`, tree `fa4d1882`), captured from the PyPI wheel
@@ -26,6 +26,12 @@ read the two files here.
   `execute-duckdb` extra. The version the install prints (`pietto
   --version`, the LSP `serverInfo`) is compared as `0.2.3`'s, a masked
   difference that only a `MASKED` row naming `producer.version` passes.
+- `masks.jsonl`: for each of the 580 cells that print a query bundle, the digest
+  of the reference release's stdout with its four `bundle.*` frames empty. The
+  release's bundles have another format, so no install prints the same frames;
+  the exit code, the stderr and the live and the loaded query's frames are still
+  compared. Taken from runs of the same `0.2.3` wheel whose outcomes were the
+  stored ones. It replaces the pack's own `golden/masks.jsonl`.
 - `register.toml`: the differences that may pass, written and approved by
   the lead alone; the harness never writes it. Each row pins the match set of
   its selectors, so a row whose match set moves, or that matches a cell that

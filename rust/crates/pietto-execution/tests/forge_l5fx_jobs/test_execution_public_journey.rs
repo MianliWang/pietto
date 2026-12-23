@@ -257,7 +257,7 @@ fn test_public_journey_refuses_route_bundle_identity_and_premise_before_source()
             &s(&bundle.compatibility),
             supported(),
         ),
-        Some("COMPILED_CONTENT_PIN"),
+        Some("bundle_pin_mismatch"),
     );
     refused(
         open_workspace(&s(&created.root), &s(&format!("ws-{}", "0".repeat(32)))),

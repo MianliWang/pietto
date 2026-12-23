@@ -1,7 +1,7 @@
-//! `tests/test_execution_compiled_bundle.py` (base `c32efdd`), the native MySQL bundles forged on
-//! the wire: records rewritten and canonically encoded again under their own pin (Python's
-//! `_numeric_rewritten`/`_reencoded`), refused by compiled replay (`emit_compiled`), its template
-//! (`prepare_compiled_template`) and the public `load_bundle`. Each body's inputs are what
+//! `tests/test_execution_compiled_bundle.py` (base `c32efdd`), the native MySQL descriptions
+//! forged by record (Python's `_numeric_rewritten`/`_reencoded`), refused by compiled replay
+//! (`emit_compiled`) and its template (`prepare_compiled_template`). No bundle holds a record any
+//! more, so the public `load_bundle` takes only the genuine one. Each body's inputs are what
 //! `_pietto_sql_emission.build_case` received (`stage2/prep/l5fp-exec2/dump_wire.py` under the
 //! 0.2.3 oracle -> `tests/fixtures/forge_l5fp_exec2.json`), compiled here through `compile_query`.
 //! The tests' observation halves read `_pietto_sql_emission_pure_boundary`, a Python test-side
@@ -10,7 +10,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use pietto_compiled::_project::project_compiled_loading::load_compiled;
 use pietto_compiled::_project::project_compiled_lowering::emit_compiled;
 use pietto_compiled::ports::DescriptionCheckImpl;
 use pietto_emit::_project::project_sql_emission::EmissionArtifact;
@@ -18,14 +17,15 @@ use pietto_emit::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome;
 use pietto_exec::_project::project_execution_template::prepare_compiled_template;
 use pietto_exec::_project::project_public_execution::emit_live;
 use pietto_exec::ports::ExecArtifactPortImpl;
+use pietto_exec::py::ArtifactFields;
 use pietto_execution::execution::_query::{
     CompileQueryError, CompiledQuery, Template, compile_query, export_bundle, load_bundle,
 };
 use pietto_execution::py::{Instance, Value};
 use pietto_project_base::_project::project_compiled_schema::{
-    Address, Record, Scalar, ScalarValue, SchemaError, VERSIONS, Value as W, content_pin, decode,
-    encode, fields_of,
+    Address, Description, Record, Scalar, ScalarValue, SchemaError, VERSIONS, Value as W, fields_of,
 };
+use pietto_project_core::_project::model::CompiledProjectInput;
 use pyvalue::PyStr;
 use pyvalue::json::{Key, Value as Json};
 
@@ -74,12 +74,9 @@ pub fn supported() -> Vec<W> {
         .collect()
 }
 
-/// One built native bundle: `build_compiled(artifact)`'s payload, producer and compatibility,
-/// and the live artifact's SQL.
+/// The compiled description that one native bundle loads to, and the live artifact's SQL.
 pub struct Built {
-    pub payload: Vec<u8>,
-    pub producer: String,
-    pub compatibility: Vec<W>,
+    pub description: Description,
     pub sql: Vec<u8>,
 }
 
@@ -157,7 +154,8 @@ fn project(key: &str, main: impl Fn(&str) -> String) -> (PathBuf, String, &'stat
     (root, s(get(&case, "kind")), policy)
 }
 
-/// The dumped case `key` compiled through `compile_query` and exported (`export_bundle`).
+/// The dumped case `key` compiled through `compile_query`, exported (`export_bundle`) and loaded
+/// again (`load_bundle`).
 pub fn built(key: &str) -> Built {
     built_with(key, str::to_owned)
 }
@@ -170,22 +168,35 @@ fn built_with(key: &str, main: impl Fn(&str) -> String) -> Built {
     let sql = template.artifact.fields().rendered().sql.clone();
     let bundle = export_bundle(&Value::Object(Instance::CompiledQuery(query.clone())))
         .unwrap_or_else(|_| panic!("export_bundle {key}"));
-    let compatibility = decode(&bundle.payload).expect("decode").compatibility;
+    let loaded = load_bundle(
+        &Value::Bytes(bundle.payload.clone()),
+        &text(&bundle.pin),
+        &text(&bundle.producer),
+        &text(&bundle.compatibility),
+        &supported(),
+    )
+    .unwrap_or_else(|e| panic!("load_bundle {key}: {e:?}"));
+    let Template::Live(template) = &loaded._template else {
+        panic!("a live template")
+    };
+    let ArtifactFields::Compiled(artifact) = template.artifact.fields() else {
+        panic!("a compiled artifact")
+    };
+    assert_eq!(artifact.rendered.sql, sql, "{key}");
+    let root = &artifact.request.verification.completed.root;
     Built {
-        payload: bundle.payload.clone(),
-        producer: bundle.producer.clone(),
-        compatibility,
+        description: (*root.description).clone(),
         sql,
     }
 }
 
-/// `_reencoded(payload, change)`: `change` applied to every record, encoded again canonically.
-fn reencoded(payload: &[u8], change: impl Fn(&Record) -> Record) -> Vec<u8> {
-    let mut description = decode(payload).expect("decode");
+/// `_reencoded(payload, change)`: `change` applied to every record.
+fn rewritten(description: &Description, change: impl Fn(&Record) -> Record) -> Description {
+    let mut description = description.clone();
     for (_, records) in &mut description.members {
         *records = records.iter().map(&change).collect();
     }
-    encode(&description).expect("encode")
+    description
 }
 
 /// `_with_field(record, name, value)`.
@@ -223,27 +234,16 @@ fn int(value: i64) -> W {
     })
 }
 
-/// `load_compiled(payload, expected_pin=content_pin(payload), accepted_producer=,
-/// accepted_compatibility=)` (`_numeric_loaded(artifact, rewrite)`).
-pub fn loaded(
-    built: &Built,
-    payload: &[u8],
-) -> Result<Arc<pietto_project_core::_project::model::CompiledProjectInput>, SchemaError> {
-    load_compiled(
-        payload,
-        &content_pin(payload).expect("pin"),
-        &built.producer,
-        &built.compatibility,
-        &supported(),
-        Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl)),
-        &ExecArtifactPortImpl,
-    )
+/// The root of a description (`_numeric_loaded(artifact, rewrite)`).
+pub fn loaded(description: &Description) -> Result<Arc<CompiledProjectInput>, SchemaError> {
+    let check = Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl));
+    CompiledProjectInput::new(Arc::new(description.clone()), check)
 }
 
-/// Compiled replay and its template over `payload` (loaded under its own pin): each one's
-/// `CompiledError` text, or `None` when it accepts; replay's SQL when it accepts.
-fn replays(built: &Built, payload: &[u8]) -> [Result<Vec<u8>, String>; 2] {
-    let root = loaded(built, payload).unwrap_or_else(|e| panic!("load_compiled: {e:?}"));
+/// Compiled replay and its template over `description`: each one's `CompiledError` text, or
+/// `None` when it accepts; replay's SQL when it accepts.
+fn replays(description: &Description) -> [Result<Vec<u8>, String>; 2] {
+    let root = loaded(description).unwrap_or_else(|e| panic!("a root: {e:?}"));
     let emitted = match emit_compiled(&root, &[], None, &ExecArtifactPortImpl) {
         Ok((artifact, _)) => Ok(artifact.rendered.sql.clone()),
         Err(SchemaError::Compiled(error)) => Err(error.0),
@@ -259,42 +259,19 @@ fn replays(built: &Built, payload: &[u8]) -> [Result<Vec<u8>, String>; 2] {
     [emitted, template]
 }
 
-/// `load_bundle(payload, expected_pin=, accepted_producer=, accepted_compatibility=[-1])`:
-/// `None`, or the refusal's (code, detail).
-fn public(built: &Built, payload: &[u8]) -> Option<(String, Option<String>)> {
-    let compatibility = match built.compatibility.last() {
-        Some(W::Str(text)) => text.clone(),
-        other => panic!("a compatibility record: {other:?}"),
-    };
-    load_bundle(
-        &Value::Bytes(payload.to_vec()),
-        &text(&content_pin(payload).expect("pin")),
-        &text(&built.producer),
-        &text(&compatibility),
-        &supported(),
-    )
-    .err()
-    .map(|e| (e.failure.code.clone(), e.failure.detail.clone()))
-}
-
-/// The untouched bundle: replay renders the live artifact's SQL, and every reader accepts it.
+/// The untouched description: replay renders the live artifact's SQL, and its template takes it.
 pub fn untouched(built: &Built) {
-    let [emitted, template] = replays(built, &built.payload);
+    let [emitted, template] = replays(&built.description);
     assert_eq!(emitted.expect("replay"), built.sql);
     template.expect("template");
-    assert_eq!(public(built, &built.payload), None);
 }
 
 /// `_assert_bundle_loads_or_refused(built, payload, True)` with `detail` in place of
-/// `COMPILED_PHYSICAL_DOMAIN`: replay and its template refuse it, `load_bundle` as PIE-R1004.
-fn refused(built: &Built, payload: &[u8], detail: &str) {
-    for replay in replays(built, payload) {
+/// `COMPILED_PHYSICAL_DOMAIN`: replay and its template refuse it.
+fn refused(forged: &Description, detail: &str) {
+    for replay in replays(forged) {
         assert_eq!(replay.err().as_deref(), Some(detail));
     }
-    assert_eq!(
-        public(built, payload),
-        Some(("PIE-R1004".to_owned(), Some(detail.to_owned())))
-    );
 }
 
 /// tests/test_execution_compiled_bundle.py::test_tampered_mysql_sum_cell_argument_fails_compiled_replay
@@ -305,7 +282,7 @@ fn test_tampered_mysql_sum_cell_argument_fails_compiled_replay() {
     let aggregate = |record: &Record, name: &str| {
         record.address.kind == "aggregate_value" && record.values[0] == W::Str(name.to_owned())
     };
-    let description = decode(&built.payload).expect("decode");
+    let description = &built.description;
     let smallint: Vec<_> = (description.records())
         .filter(|r| aggregate(r, "min"))
         .map(|r| field(r, "arguments").clone())
@@ -313,14 +290,14 @@ fn test_tampered_mysql_sum_cell_argument_fails_compiled_replay() {
     let [smallint] = &smallint[..] else {
         panic!("one min")
     };
-    let payload = reencoded(&built.payload, |record| {
+    let forged = rewritten(&built.description, |record| {
         if aggregate(record, "sum") {
             with_field(record, "arguments", smallint.clone())
         } else {
             record.clone()
         }
     });
-    for replay in replays(&built, &payload) {
+    for replay in replays(&forged) {
         assert_eq!(replay.err().as_deref(), Some("COMPILED_AGGREGATE_ARGUMENT"));
     }
 }
@@ -330,15 +307,15 @@ fn test_tampered_mysql_sum_cell_argument_fails_compiled_replay() {
 fn test_a_negative_mysql_lpad_width_literal_fails_compiled_and_pure_readers() {
     let built = built("lpad/negative");
     untouched(&built);
-    let payload = reencoded(&built.payload, |record| {
+    let forged = rewritten(&built.description, |record| {
         if record.address.kind == "literal" && *field(record, "value") == int(256) {
             with_field(record, "value", int(-1))
         } else {
             record.clone()
         }
     });
-    assert_ne!(payload, built.payload);
-    refused(&built, &payload, "COMPILED_PHYSICAL_DOMAIN");
+    assert_ne!(forged, built.description);
+    refused(&forged, "COMPILED_PHYSICAL_DOMAIN");
 }
 
 /// tests/test_execution_compiled_bundle.py::test_tampered_mysql_checked_int_cells_fail_compiled_and_pure_readers
@@ -359,7 +336,7 @@ fn test_tampered_mysql_checked_int_cells_fail_compiled_and_pure_readers() {
     ] {
         let built = built(&format!("numeric/{shape}"));
         untouched(&built);
-        let payload = reencoded(&built.payload, |record| {
+        let forged = rewritten(&built.description, |record| {
             if W::Address(record.address.clone()) != reader {
                 return record.clone();
             }
@@ -372,21 +349,13 @@ fn test_tampered_mysql_checked_int_cells_fail_compiled_and_pure_readers() {
                 W::Tuple(vec![operand.clone(), operands[1].clone()]),
             )
         });
-        for replay in replays(&built, &payload) {
+        for replay in replays(&forged) {
             assert_eq!(
                 replay.err().as_deref(),
                 Some("COMPILED_PHYSICAL_DOMAIN"),
                 "{shape}"
             );
         }
-        assert_eq!(
-            public(&built, &payload),
-            Some((
-                "PIE-R1004".to_owned(),
-                Some("COMPILED_PHYSICAL_DOMAIN".to_owned())
-            )),
-            "{shape}"
-        );
     }
 
     // The same source column may occur in different places, even when
@@ -406,7 +375,7 @@ fn test_tampered_mysql_checked_int_cells_fail_compiled_and_pure_readers() {
     }
     let repeated = with_body("    select s = n + n, n, same = n");
     untouched(&repeated);
-    let payload = reencoded(&repeated.payload, |record| {
+    let forged = rewritten(&repeated.description, |record| {
         if record.address.kind == "operation" {
             let W::Tuple(inputs) = field(record, "operands") else {
                 panic!("operands")
@@ -417,8 +386,8 @@ fn test_tampered_mysql_checked_int_cells_fail_compiled_and_pure_readers() {
             record.clone()
         }
     });
-    assert_ne!(payload, repeated.payload);
-    refused(&repeated, &payload, "COMPILED_PHYSICAL_DOMAIN");
+    assert_ne!(forged, repeated.description);
+    refused(&forged, "COMPILED_PHYSICAL_DOMAIN");
 }
 
 /// tests/test_execution_compiled_bundle.py::test_mysql_cell_operations_reused_in_their_row_fail_compiled_and_pure_readers
@@ -475,7 +444,7 @@ fn test_mysql_cell_operations_reused_in_their_row_fail_compiled_and_pure_readers
     for (shape, victim, shared) in reused {
         let merged = victim == shared;
         let built = built(&format!("reused/{shape}"));
-        let description = decode(&built.payload).expect("decode");
+        let description = &built.description;
         let operations: Vec<_> = (description.records())
             .filter(|r| r.address.kind == "operation")
             .collect();
@@ -527,8 +496,7 @@ fn test_mysql_cell_operations_reused_in_their_row_fail_compiled_and_pure_readers
         };
         untouched(&built);
         refused(
-            &built,
-            &reencoded(&built.payload, reuse),
+            &rewritten(&built.description, reuse),
             "COMPILED_PHYSICAL_DOMAIN",
         );
     }
@@ -565,19 +533,16 @@ fn test_a_tampered_mysql_typed_bundle_fails_replay_and_load_bundle() {
         }
     };
     refused(
-        &built,
-        &reencoded(&built.payload, swapped),
+        &rewritten(&built.description, swapped),
         "COMPILED_PHYSICAL_DOMAIN",
     );
     refused(
-        &built,
-        &reencoded(&built.payload, claimed("parameter", "tag", "Timestamp")),
+        &rewritten(&built.description, claimed("parameter", "tag", "Timestamp")),
         "COMPILED_PHYSICAL_DOMAIN",
     );
     refused(
-        &built,
-        &reencoded(
-            &built.payload,
+        &rewritten(
+            &built.description,
             claimed("native_use", "physical", "my_datetime"),
         ),
         "COMPILED_PLAN_USES",
@@ -690,9 +655,9 @@ fn test_tampered_mysql_s03_forms_fail_compiled_and_pure_readers() {
     ];
     for (tamper, form, kind, name, change) in tampers {
         let built = built(&format!("s03/{form}"));
-        let [emitted, _] = replays(&built, &built.payload);
+        let [emitted, _] = replays(&built.description);
         assert_eq!(emitted.expect("replay"), built.sql, "{tamper}");
-        let payload = reencoded(&built.payload, |record| {
+        let forged = rewritten(&built.description, |record| {
             if record.address.kind != kind {
                 return record.clone();
             }
@@ -701,9 +666,9 @@ fn test_tampered_mysql_s03_forms_fail_compiled_and_pure_readers() {
                 None => record.clone(),
             }
         });
-        assert_ne!(payload, built.payload, "{tamper}");
-        let replay = loaded(&built, &payload)
-            .and_then(|root| emit_compiled(&root, &[], None, &ExecArtifactPortImpl));
+        assert_ne!(forged, built.description, "{tamper}");
+        let replay =
+            loaded(&forged).and_then(|root| emit_compiled(&root, &[], None, &ExecArtifactPortImpl));
         assert!(
             matches!(replay, Err(SchemaError::Compiled(_))),
             "{tamper}: {:?}",

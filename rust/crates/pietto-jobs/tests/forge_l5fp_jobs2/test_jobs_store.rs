@@ -160,12 +160,9 @@ fn test_fresh_trust_inputs_and_separate_compatibility_dimensions() {
         "SELECT bundle FROM job WHERE identity = ?",
         &[job.as_str()],
     );
-    let at = (raw.windows(producer.len()))
-        .position(|window| window == producer.as_bytes())
-        .expect("the producer in the bundle");
-    let mut rewritten = raw[..at + producer.len()].to_vec();
-    rewritten.push(b'x');
-    rewritten.extend_from_slice(&raw[at + producer.len()..]);
+    let edited = String::from_utf8(raw.clone()).unwrap();
+    assert_eq!(edited.matches("id > 1").count(), 1);
+    let edited = edited.replace("id > 1", "id > 2").into_bytes();
     let store = |bundle: &[u8], pin: &str| {
         w::write(&ws, |c| {
             c.execute(
@@ -184,29 +181,29 @@ fn test_fresh_trust_inputs_and_separate_compatibility_dimensions() {
         compatibility,
         supported,
     ) {
-        Err(w::JobError::Compiled(e)) if e.0.contains(word) => {}
-        // The template's own check raises the execution layer's CompiledError.
-        Err(w::JobError::Raised(e)) if e.class == "CompiledError" && e.message.contains(word) => {}
+        Err(w::JobError::Raised(e)) if e.class == "CompiledError" && e.message == word => {}
         other => panic!("expected CompiledError {word}, got {:?}", other.map(drop)),
     };
-    // Rewriting bytes alone: the S10 loader rejects the caller's pin.
-    store(&rewritten, pin);
-    refused(pin, "COMPILED_CONTENT_PIN");
-    // A name that emission does not generate, under a pin that the caller takes too (PL.70).
-    let renamed = String::from_utf8(raw.clone()).unwrap();
-    let renamed = renamed.replace("\"p0\"", "\"p9\"").into_bytes();
-    let renamed_pin = content_pin(&renamed).unwrap();
-    store(&renamed, &renamed_pin);
-    refused(&renamed_pin, "COMPILED_GENERATED_NAME");
+    // Rewriting bytes alone: the caller's pin names other bytes.
+    store(&edited, pin);
+    refused(pin, "bundle_pin_mismatch");
+    // Another query under a pin that the caller takes too: its producer is the genuine one's.
+    let edited_pin = content_pin(&edited);
+    store(&edited, &edited_pin);
+    refused(&edited_pin, "bundle_producer_mismatch");
+    let cut = &raw[..raw.len() - 1];
+    store(cut, &content_pin(cut));
+    refused(&content_pin(cut), "bundle_format_mismatch");
     // Rewriting the colocated pin too: the stored copy is not a trust anchor.
-    store(&rewritten, &content_pin(&rewritten).unwrap());
+    store(&edited, &edited_pin);
     raises_store(
         s::load_job(&ws, &job, pin, producer, compatibility, supported).map(drop),
         "JOB_TRUST_INPUT",
     );
     store(&raw, pin);
     let fresh = s::load_job(&ws, &job, pin, producer, compatibility, supported).unwrap();
-    assert_eq!(s::_template_root(&fresh).unwrap().expected_pin, pin);
+    let root = s::_template_root(&fresh).unwrap();
+    assert_eq!(s::_bundle(&root).unwrap().pin, pin);
 }
 
 /// tests/test_jobs_store.py::test_stale_epoch_is_rejected_at_the_write_boundary

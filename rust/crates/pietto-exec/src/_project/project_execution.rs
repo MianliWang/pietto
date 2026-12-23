@@ -1175,7 +1175,7 @@ pub fn compiled_output(
             return Err(ExecutionError::new("COMPILED_EXECUTION_ROOT").into());
         };
         let root = &artifact.request.verification.completed.root;
-        if root.accepted_compatibility != supported {
+        if root.description.compatibility != supported {
             return Err(ExecutionError::new("COMPILED_COMPATIBILITY").into());
         }
         let policy = (root.records.get(&Address::new("policy", 0)))

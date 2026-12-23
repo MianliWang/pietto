@@ -2870,6 +2870,9 @@ fn stopped(_stop: Raised) -> JobError {
     })
 }
 
+/// A worker's stack, `pietto_cli_core::cli::COMMAND_STACK_BYTES`: loading a job compiles its query.
+pub const WORKER_STACK_BYTES: usize = 512 << 20;
+
 /// `threading.Thread(target=..., name=...).start()`: a thread that cannot start raises CPython's
 /// `RuntimeError("can't start new thread")`.
 fn _start(
@@ -2877,7 +2880,9 @@ fn _start(
     _root: &str,
     target: impl FnOnce() + Send + 'static,
 ) -> JobResult<JoinHandle<()>> {
-    let builder = std::thread::Builder::new().name(name);
+    let builder = std::thread::Builder::new()
+        .name(name)
+        .stack_size(WORKER_STACK_BYTES);
     // Test seam (ruling Q2(b)): Python's runtime tests make `Thread.start` fail.
     #[cfg(test)]
     let started = match crate::_project::project_job_workspace::fault::at("spawn", _root, None) {

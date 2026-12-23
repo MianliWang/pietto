@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use pietto_ast::ast_nodes::Ast;
 use pietto_compiled::_project::project_compiled_build::build_compiled;
-use pietto_compiled::_project::project_compiled_loading::load_compiled;
 use pietto_compiled::_project::project_compiled_lowering::emit_compiled;
 use pietto_compiled::ports::DescriptionCheckImpl;
 use pietto_emit::_project::forge_hooks::patch;
@@ -78,7 +77,7 @@ fn test_a_float_literal_product_that_rounds_to_zero_is_refused() {
             )],
             "{id}"
         );
-        let (forged, built) = {
+        let (forged, loaded) = {
             let _rows = patch::<fn()>("rows.resolved_binary_realization", || {});
             let _verification = patch::<fn()>("verification.resolved_row_realization", || {});
             let forged = emit(&calls[1]);
@@ -86,7 +85,7 @@ fn test_a_float_literal_product_that_rounds_to_zero_is_refused() {
             let base = (forged.artifact.as_ref())
                 .and_then(|artifact| artifact.base())
                 .expect("an exact artifact");
-            let built = build_compiled(
+            let loaded = build_compiled(
                 &base.arena,
                 base,
                 None,
@@ -96,7 +95,7 @@ fn test_a_float_literal_product_that_rounds_to_zero_is_refused() {
                 check(),
             )
             .unwrap_or_else(|_| panic!("{id}: build_compiled"));
-            (forged, built)
+            (forged, loaded)
         };
         let live: Arc<dyn EmissionArtifact> = forged.artifact.clone().expect("an artifact");
         let base = (forged.artifact.as_ref())
@@ -110,16 +109,6 @@ fn test_a_float_literal_product_that_rounds_to_zero_is_refused() {
                 "{id}"
             );
         }
-        let loaded = load_compiled(
-            &built.payload,
-            &built.pin,
-            &built.producer,
-            &built.compatibility,
-            &supported(),
-            check(),
-            &ExecArtifactPortImpl,
-        )
-        .unwrap_or_else(|_| panic!("{id}: load_compiled"));
         let fixed: Vec<PyValue> = (base.fixed_values.iter())
             .map(|item| (&item.value).into())
             .collect();

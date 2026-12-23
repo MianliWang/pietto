@@ -742,15 +742,8 @@ fn test_r1_consumers_keep_their_checkpoint_and_read_the_recovered_result() {
 /// producer-identity field (R-W9-26), so only its form is compared.
 #[test]
 fn test_every_admitted_r2_family_reconstructs_its_specification() {
-    use pietto_compiled::_project::project_compiled_build::build_compiled;
-    use pietto_compiled::_project::project_compiled_loading::load_compiled;
-    use pietto_compiled::ports::DescriptionCheckImpl;
     use pietto_exec::_project::project_execution::compiled_output;
-    use pietto_exec::_project::project_execution_template::{
-        bind_values, prepare_compiled_template, prepare_live_template,
-    };
-    use pietto_exec::ports::ExecArtifactPortImpl;
-    use pietto_exec::py::ArtifactFields;
+    use pietto_exec::_project::project_execution_template::{bind_values, prepare_live_template};
 
     let cells = super::families::cells();
     let count = |target: &str| cells.iter().filter(|c| c.target == target).count();
@@ -785,33 +778,7 @@ fn test_every_admitted_r2_family_reconstructs_its_specification() {
         }
         let reference = super::families::fixture_reference(cell);
         let (artifact, query) = (&reference.artifact, &reference.query);
-        let ArtifactFields::Project(base) = artifact.fields() else {
-            panic!("a live artifact")
-        };
-        let loaded = pietto_project_base::_project::project_verification_scope::entry(|| {
-            let built = build_compiled(
-                &base.arena,
-                base,
-                reference.preparation.as_ref(),
-                Some(query),
-                &ExecArtifactPortImpl,
-                supported.clone(),
-                Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl)),
-            )
-            .unwrap_or_else(|e| panic!("{label}: build_compiled {e:?}"));
-            let root = load_compiled(
-                &built.payload,
-                &built.pin,
-                &built.producer,
-                &built.compatibility,
-                supported,
-                Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl)),
-                &ExecArtifactPortImpl,
-            )
-            .unwrap_or_else(|e| panic!("{label}: load_compiled {e:?}"));
-            prepare_compiled_template(&root, supported)
-        })
-        .unwrap_or_else(|e| panic!("{label}: prepare_compiled_template {e:?}"));
+        let loaded = forge::refined_template_of(artifact, reference.preparation.as_ref(), query);
         let live = prepare_live_template(
             artifact,
             reference.preparation.as_ref(),
@@ -819,6 +786,7 @@ fn test_every_admitted_r2_family_reconstructs_its_specification() {
             supported,
         )
         .unwrap_or_else(|e| panic!("{label}: prepare_live_template {e:?}"));
+        forge::share_bundle(&loaded, &live);
         let values = super::families::fixed_values(artifact);
         assert_eq!(values.len(), cell.values, "{label}");
         let route = if cell.target == "mysql" {

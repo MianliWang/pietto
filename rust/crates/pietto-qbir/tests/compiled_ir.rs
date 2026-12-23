@@ -15,9 +15,9 @@
 use std::sync::Arc;
 
 use pietto_project_base::_project::project_compiled_schema::{
-    Address, Description, ScalarValue, SchemaError, Value as RecordValue, content_pin, decode,
-    encode, unit_position,
+    Address, Description, ScalarValue, SchemaError, Value as RecordValue, unit_position,
 };
+use pietto_project_base::_project::recorded_payload::decode;
 use pietto_project_core::_project::model::CompiledProjectInput;
 use pietto_project_core::_project::module_attribution::CompiledDeclarationOccurrence;
 use pietto_project_core::_project::project_completed_semantics::{
@@ -279,7 +279,7 @@ fn nullability(text: &str) -> EffectiveNullability {
 /// The completed semantics the oracle derived, rebuilt over a freshly loaded root.
 fn completed(record: &Value) -> Arc<CompiledCompletedSemanticResult> {
     let raw = text(get(record, "payload").expect("payload"));
-    let description = decode(raw.as_bytes()).expect("golden payload decodes");
+    let (description, _) = decode(raw.as_bytes()).expect("golden payload decodes");
     // The unbound template's fact of a literal holds the literal's own value.
     let literals: std::collections::HashMap<Address, PyValue> = description
         .records()
@@ -297,19 +297,7 @@ fn completed(record: &Value) -> Arc<CompiledCompletedSemanticResult> {
             _ => None,
         })
         .collect();
-    let pin = content_pin(&encode(&description).expect("encode")).expect("pin");
-    let (producer, compatibility) = (
-        description.producer.clone(),
-        description.compatibility.clone(),
-    );
-    let root = CompiledProjectInput::new(
-        Arc::new(description),
-        pin,
-        producer,
-        compatibility,
-        Arc::new(Accepted),
-    )
-    .expect("root");
+    let root = CompiledProjectInput::new(Arc::new(description), Arc::new(Accepted)).expect("root");
     let declarations = array(get(record, "declarations").expect("declarations"))
         .iter()
         .map(|item| {

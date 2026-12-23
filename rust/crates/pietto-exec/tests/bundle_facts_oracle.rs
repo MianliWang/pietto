@@ -1,10 +1,11 @@
 //! The public execution composition's compile and bundle functions
-//! (`project_public_execution`: `emit_live`, `live_template`, `query_facts`, `export_facts`,
-//! `accept_bundle`, `bundle_template`) against the oracle, as `tools/exec2/dump_bundle_facts.py`
+//! (`project_public_execution`: `emit_live`, `live_template`, `query_facts`, `bundled_template`,
+//! `load_template`) against the oracle, as `tools/exec2/dump_bundle_facts.py`
 //! (191f0eed) recorded them over the inputs of the `project.emit.bundle::compile-query-export`
-//! cells: the emission status and `main_emits`, the live template's query facts, the export
-//! facts (pin, producer, compatibility, payload length; the pin is the payload's content pin),
-//! the accepted bundle's template facts, and five refusals of the caller's records.
+//! cells: the emission status and `main_emits`, the live template's query facts, the compiled
+//! description (its recorded text's length and pin), and the facts of the template that the
+//! query's bundle gives. The bundle itself holds the compile inputs since Q17, so its refusals of
+//! the caller's records are this version's.
 //! `PIETTO_BUNDLE_FACTS=<file>` runs the full dump; the fixture is every fifth input.
 //! The MySQL statements of eight input projects that read a relation that MySQL stores twice, which
 //! round 4 of lane marker refused, are dropped from the fixtures by hand; five of them now read a
@@ -12,12 +13,17 @@
 #![recursion_limit = "1024"]
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use pietto_exec::_project::project_public_execution::{
-    accept_bundle, bundle_template, emit_live, export_facts, live_template, query_facts,
+    bundle_of, bundled_template, emit_live, live_template, load_template, query_facts,
 };
+use pietto_exec::py::ArtifactFields;
 use pietto_plan::_project::project_sql_plan::Raised;
-use pietto_project_base::_project::project_compiled_schema::{Value as CompiledValue, content_pin};
+use pietto_project_base::_project::project_compiled_schema::{
+    QueryBundle, Value as CompiledValue, content_pin,
+};
+use pietto_project_base::_project::recorded_payload::encode;
 use pyvalue::json::{Key, Value};
 use pyvalue::json_read::{Hooks, loads};
 use pyvalue::{PyInt, PyStr};
@@ -88,8 +94,7 @@ fn compatibility_of(line: &Value) -> Vec<CompiledValue> {
         .collect()
 }
 
-/// These recorded refusals now export under the dump's compatibility
-/// identity. Keep each exact payload and all five independent refusal checks.
+/// These recorded refusals now compile. Keep the exact text of each description.
 fn admitted_mysql(id: &str) -> Option<Value> {
     let (kind, length, pin, producer) = match id {
         "project/V_row_blocked/bool_comparison/mysql" => (
@@ -139,14 +144,7 @@ fn admitted_mysql(id: &str) -> Option<Value> {
                 {length}, "{pin}", "{producer}",
                 "7b87e7b41085301c44f1a06afa3bdec26c3060837f2e24fabfbc208aa9c7eeae"
             ]}},
-            "load": {{"value": ["main.pietto","{kind}","result","mysql","8.4.12","preserve",[],[]]}},
-            "refusals": {{
-                "identity": {{"error": ["CompiledError","PUBLIC_BUNDLE_CODE_IDENTITY"]}},
-                "empty": {{"error": ["CompiledError","PUBLIC_BUNDLE_SIZE"]}},
-                "pin": {{"error": ["CompiledError","COMPILED_CONTENT_PIN"]}},
-                "producer": {{"error": ["CompiledError","COMPILED_COMPATIBILITY"]}},
-                "truncated": {{"error": ["CompiledError","COMPILED_JSON"]}}
-            }}
+            "load": {{"value": ["main.pietto","{kind}","result","mysql","8.4.12","preserve",[],[]]}}
         }}"#
     );
     Some(loads(&PyStr::from(json.as_str()), &mut Hooks::default()).expect("MySQL bundle facts"))
@@ -160,7 +158,7 @@ fn stages(line: &Value) -> Vec<(&'static str, Value, Value)> {
     let want = |key: &str| get(expected, key).cloned().unwrap_or(Value::Null);
     let supported = compatibility_of(line);
     let mut out = Vec::new();
-    let (outcome, main_emits, _) = emit_live(
+    let (outcome, main_emits, _, inputs) = emit_live(
         &pyvalue::PyStr::from(&field("id")),
         &pyvalue::PyStr::from(&field("module")),
         &field("kind"),
@@ -194,61 +192,62 @@ fn stages(line: &Value) -> Vec<(&'static str, Value, Value)> {
         }
     };
     out.push(("live", attempt(query_facts(&template), facts), want("live")));
-    let (payload, pin, producer, compatibility) = match export_facts(&template) {
-        Ok(exported) => exported,
+    let ArtifactFields::Compiled(artifact) = template.artifact.fields() else {
+        panic!("a compiled artifact")
+    };
+    let Some(Value::Array(exported)) = get(expected, "export").and_then(|v| get(v, "value")) else {
+        panic!("{}: no recorded export", field("id"))
+    };
+    let root = &artifact.request.verification.completed.root;
+    let recorded = encode(&root.description, &s(&exported[2])).expect("the recorded text");
+    let length = i64::try_from(recorded.len()).expect("length");
+    out.push((
+        "description",
+        list([
+            Value::Int(PyInt::from(length)),
+            text(&content_pin(&recorded)),
+        ]),
+        list(exported[..2].iter().cloned()),
+    ));
+    let bundled = match bundled_template(&template, &inputs.expect("the compile inputs")) {
+        Ok(bundled) => bundled,
         Err(raised) => {
-            out.push((
-                "export",
-                attempt::<()>(Err(raised), |_| Value::Null),
-                want("export"),
-            ));
+            out.push(("bundle", error(&raised), Value::Null));
             return out;
         }
     };
-    let length = Value::Int(PyInt::from(i64::try_from(payload.len()).expect("length")));
-    out.push((
-        "export",
-        attempt::<()>(Ok(()), |()| {
-            list([length, text(&pin), text(&producer), text(&compatibility)])
-        }),
-        want("export"),
-    ));
-    out.push((
-        "content_pin",
-        text(&content_pin(&payload).expect("pin")),
-        text(&pin),
-    ));
-    let loaded = |payload: &[u8], pin: &str, producer: &str, compatibility: &str| {
-        let result = accept_bundle(payload, pin, producer, compatibility, &supported)
-            .and_then(|root| bundle_template(&root, &supported))
-            .and_then(|template| query_facts(&template));
+    let bundle = bundle_of(&bundled).expect("a bundle");
+    let loaded = |change: &dyn Fn(&mut QueryBundle)| {
+        let mut bundle = (**bundle).clone();
+        change(&mut bundle);
+        let result = load_template(Arc::new(bundle), &supported)
+            .and_then(|template| query_facts(&*template?));
         attempt(result, facts)
     };
-    out.push((
-        "load",
-        loaded(&payload, &pin, &producer, &compatibility),
-        want("load"),
-    ));
+    out.push(("load", loaded(&|_| ()), want("load")));
     let other = "0".repeat(64);
-    let truncated = &payload[..payload.len() - 1];
-    let refusals = get(expected, "refusals")
-        .unwrap_or_else(|| panic!("{}: missing bundle refusals", field("id")));
-    for (name, got) in [
-        ("identity", loaded(&payload, &pin, &producer, &other)),
-        ("empty", loaded(b"", &pin, &producer, &compatibility)),
-        ("pin", loaded(&payload, &other, &producer, &compatibility)),
-        ("producer", loaded(&payload, &pin, &other, &compatibility)),
-        (
-            "truncated",
-            loaded(
-                truncated,
-                &content_pin(truncated).expect("pin"),
-                &producer,
-                &compatibility,
-            ),
-        ),
-    ] {
-        out.push((name, got, get(refusals, name).expect(name).clone()));
+    type Change<'a> = &'a dyn Fn(&mut QueryBundle);
+    let refusals: [(_, _, Change); 5] = [
+        ("identity", "accepted_compatibility_mismatch", &|b| {
+            b.compatibility = other.clone();
+        }),
+        ("empty", "bundle_size_out_of_range", &|b| b.payload.clear()),
+        ("pin", "bundle_pin_mismatch", &|b| b.pin = other.clone()),
+        ("producer", "bundle_producer_mismatch", &|b| {
+            b.producer = other.clone();
+        }),
+        ("truncated", "bundle_format_mismatch", &|b| {
+            b.payload.pop();
+            b.pin = content_pin(&b.payload);
+        }),
+    ];
+    for (name, word, change) in refusals {
+        let want = Raised::new("CompiledError", word);
+        out.push((
+            name,
+            loaded(change),
+            attempt::<()>(Err(want), |()| Value::Null),
+        ));
     }
     out
 }

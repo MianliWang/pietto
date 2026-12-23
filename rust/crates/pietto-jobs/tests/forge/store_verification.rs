@@ -694,17 +694,17 @@ pub fn verify_store(workspace: &Workspace) -> JobResult<BTreeMap<&'static str, i
         }
         let bundle = &data.bundles[job];
         let compatibility = canonical_free(&row[4]);
-        let (Ok(description), Ok(compatibility)) =
-            (schema::decode(bundle), schema::_read(&compatibility))
+        let (Some(description), Ok(compatibility)) =
+            (super::described(bundle), schema::_read(&compatibility))
         else {
             return fail("JOB_BUNDLE");
         };
-        let pin = schema::content_pin(bundle).expect("CompiledError");
+        let pin = schema::content_pin(bundle);
         let schema::Value::Tuple(compatibility) = compatibility else {
             return fail("JOB_BUNDLE");
         };
         if !eq(&s(&pin), &row[2])
-            || !eq(&s(&description.producer), &row[3])
+            || !eq(&s(&schema::producer(bundle)), &row[3])
             || description.compatibility != compatibility
         {
             return fail("JOB_BUNDLE");

@@ -7,7 +7,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use pietto_compiled::_project::project_compiled_build::build_compiled;
-use pietto_compiled::_project::project_compiled_loading::load_compiled;
 use pietto_compiled::ports::DescriptionCheckImpl;
 use pietto_emit::_project::project_sql_emission::{
     EmissionOutcome, serialize_project_sql_emission,
@@ -164,31 +163,19 @@ pub fn sql_of(artifact: &Artifact) -> Vec<u8> {
     }
 }
 
-/// `build_compiled(artifact)` then `load_compiled(built.payload, expected_pin=built.pin,
-/// accepted_producer=built.producer, accepted_compatibility=built.compatibility)`.
-pub fn round_trip(artifact: &Artifact) -> Arc<CompiledProjectInput> {
+/// `build_compiled(artifact)`.
+pub fn compiled_input(artifact: &Artifact) -> Arc<CompiledProjectInput> {
     let ArtifactFields::Project(base) = artifact.fields() else {
         panic!("a live artifact")
     };
-    let check = || Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl));
-    let built = build_compiled(
+    build_compiled(
         &base.arena,
         base,
         None,
         None,
         &ExecArtifactPortImpl,
         supported(),
-        check(),
+        Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl)),
     )
-    .unwrap_or_else(|_| panic!("build_compiled"));
-    load_compiled(
-        &built.payload,
-        &built.pin,
-        &built.producer,
-        &built.compatibility,
-        &supported(),
-        check(),
-        &ExecArtifactPortImpl,
-    )
-    .unwrap_or_else(|_| panic!("load_compiled"))
+    .unwrap_or_else(|_| panic!("build_compiled"))
 }

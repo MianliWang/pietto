@@ -16,14 +16,10 @@ mod forge;
 mod compile_cases;
 #[path = "description.rs"]
 mod description;
-#[path = "forge_l5fp_exec2.rs"]
-mod forge_l5fp_exec2;
 #[path = "forge_l5fp_pkg1.rs"]
 mod forge_l5fp_pkg1;
 #[path = "forge_l5fp_plan1.rs"]
 mod forge_l5fp_plan1;
-#[path = "loading.rs"]
-mod loading;
 #[path = "lowering.rs"]
 mod lowering;
 #[path = "nested.rs"]

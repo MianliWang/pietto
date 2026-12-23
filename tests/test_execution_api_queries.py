@@ -10,6 +10,7 @@ witnesses are tests/_pietto_execution_api_probe.py.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 from typing import Any
@@ -305,6 +306,199 @@ def test_compiling_the_same_project_gives_the_same_bundle_anywhere(
     shutil.copytree(example, moved)
     there = execution.export_bundle(compiled(moved))
     assert again == bundle == there and again is not bundle
+
+
+def imported_example(directory):
+    """The documented project with its shape in a module of its own, and a module
+    that no import reaches."""
+    project = api.write_example(directory)
+    main = project / "main.pietto"
+    shape, rest = main.read_text(encoding="utf-8").split("\nsource items", 1)
+    main.write_text(
+        'from "types.pietto" import shape Item\n\nsource items' + rest,
+        encoding="utf-8",
+    )
+    (project / "types.pietto").write_text(
+        "export shape Item\n\n" + shape, encoding="utf-8"
+    )
+    (project / "apart.pietto").write_text(
+        "shape Unread:\n    id: Int\n", encoding="utf-8"
+    )
+    return project
+
+
+def test_a_bundle_holds_the_modules_that_its_query_imports_and_no_other(tmp_path):
+    project = imported_example(tmp_path)
+    main = project / "main.pietto"
+    main.write_text(
+        "# written for a reader\n" + main.read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    query = compiled(project)
+    exported = execution.export_bundle(query)
+
+    document = json.loads(exported.payload)
+    assert sorted(document) == [
+        "compatibility",
+        "contract",
+        "dialect",
+        "format",
+        "literal_policy",
+        "modules",
+        "query",
+    ]
+    assert [module["path"] for module in document["modules"]] == [
+        "main.pietto",
+        "types.pietto",
+    ]
+    assert document["query"] == {
+        "kind": "table",
+        "module": "main.pietto",
+        "name": "active_items",
+    }
+    text = exported.payload.decode()
+    assert "label: Text" in text
+    assert "Unread" not in text and "written for a reader" not in text
+    assert facts(load(exported)) == facts(query)
+
+
+def test_what_a_bundle_does_not_hold_leaves_its_records(tmp_path):
+    """Comments, formatting, the contract's layout and a module that no import
+    reaches change neither the bytes nor the records. Text that the bundle holds
+    does, also where the query does not read it."""
+    project = imported_example(tmp_path)
+    before = execution.export_bundle(compiled(project))
+    main, types = project / "main.pietto", project / "types.pietto"
+    source = main.read_text(encoding="utf-8")
+
+    main.write_text(
+        "# one\n\n" + source.replace("id > 1", "id  >  1  # two"), encoding="utf-8"
+    )
+    types.write_text("# three\n" + types.read_text(encoding="utf-8"), encoding="utf-8")
+    contract = project / "contract.json"
+    contract.write_text(
+        json.dumps(json.loads(contract.read_text(encoding="utf-8")), indent=7),
+        encoding="utf-8",
+    )
+    (project / "apart.pietto").write_text(
+        "shape Unread:\n    id: Text\n", encoding="utf-8"
+    )
+    (project / "also.pietto").write_text(
+        "shape Later:\n    id: Int\n", encoding="utf-8"
+    )
+    assert execution.export_bundle(compiled(project)) == before
+
+    main.write_text(source + "\nshape Beside:\n    id: Int\n", encoding="utf-8")
+    query = compiled(project)
+    after = execution.export_bundle(query)
+    assert after.payload != before.payload
+    assert after.pin != before.pin and after.producer != before.producer
+    assert facts(load(after)) == facts(query) == facts(load(before))
+
+
+def test_a_load_takes_only_what_an_export_writes(tmp_path):
+    """One query has one bundle. Bytes that say the same in another way are not a
+    bundle, also under the records that they give: a module's text in another
+    layout, a module that no import reaches, a source that the query does not read."""
+    project = imported_example(tmp_path)
+    with (project / "main.pietto").open("a", encoding="utf-8") as main:
+        main.write('\nsource others: Item = postgres.table("fixture.others")\n')
+    path = project / "contract.json"
+    contract = json.loads(path.read_text(encoding="utf-8"))
+    others = json.loads(json.dumps(contract["sources"][0]))
+    others["selector"]["name"] = others["relation"]["name"] = "others"
+    contract["sources"].append(others)
+    path.write_text(json.dumps(contract), encoding="utf-8")
+    exported = execution.export_bundle(compiled(project))
+    document = json.loads(exported.payload)
+    assert [s["selector"]["name"] for s in document["contract"]["sources"]] == ["items"]
+
+    def own(change):
+        """load_bundle of the changed document under its own records."""
+        changed = json.loads(exported.payload)
+        change(changed)
+        payload = json.dumps(
+            changed, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+        ).encode()
+        size = len(payload).to_bytes(8, "big")
+        return load(
+            exported,
+            payload,
+            expected_pin=hashlib.sha256(
+                b"pietto.compiled-execution.content.v1\0" + size + payload
+            ).hexdigest(),
+            accepted_producer=hashlib.sha256(
+                b"pietto.compiled-build.v2\0" + payload
+            ).hexdigest(),
+        )
+
+    def text(edit):
+        def change(document):
+            main = document["modules"][0]
+            assert edit(main["source"]) != main["source"]
+            main["source"] = edit(main["source"])
+
+        return change
+
+    unread = {"path": "apart.pietto", "source": "shape Unread:\n    id: Int\n"}
+    for change in (
+        text(lambda source: "# a comment\n" + source),
+        text(lambda source: "\n" + source),
+        text(lambda source: source.replace("\n", "\r\n")),
+        text(lambda source: "\ufeff" + source),
+        text(lambda source: source.replace("    ", "  ")),
+        text(lambda source: source.rstrip("\n")),
+        lambda document: document["modules"].insert(0, unread),
+        lambda document: document["contract"]["sources"].append(others),
+    ):
+        assert refused(own, change) == ("PIE-R1008", "bundle_format_mismatch")
+    # The text of another query is a bundle: the one that its producer names.
+    assert own(text(lambda source: source.replace("id > 1", "id > 7"))).slots == (
+        "Int",
+    )
+    assert facts(own(lambda document: None)) == facts(load(exported))
+
+
+def test_an_export_over_the_document_limit_is_not_called_a_defect(tmp_path):
+    """The emission document holds source positions, so its size follows the
+    layout: a query can fit artifact_bytes as written and not as a bundle writes it."""
+    numbers = ",\n        ".join(str(100000 + n) for n in range(40))
+    project = variant(tmp_path, f"id in (\n        {numbers}\n    )")
+    path = project / "contract.json"
+    contract = json.loads(path.read_text(encoding="utf-8"))
+    environment = contract["environment"]
+
+    def limited(size):
+        limit = {"artifact_bytes": size}
+        premise = {"key": "resource_limits", "scope": "statement", "value": limit}
+        contract["environment"] = [*environment, premise]
+        path.write_text(json.dumps(contract), encoding="utf-8")
+        return compiled(project, policy="preserve")
+
+    emission = limited(999999).emission
+    assert emission is not None and 100000 <= len(emission) <= 999999
+    # The document names the limit, so another of as many digits leaves its size.
+    assert refused(execution.export_bundle, limited(len(emission))) == (
+        "PIE-R1004",
+        "bundle_inputs_unrepresentable",
+    )
+    with pytest.raises(execution.CompileRejected, match="PIE-B1007"):
+        limited(len(emission) - 1)
+    fits = limited(999999)
+    assert facts(load(execution.export_bundle(fits))) == facts(fits)
+
+
+def test_a_module_with_a_check_block_travels(tmp_path):
+    project = variant(
+        tmp_path,
+        "id > 1",
+        '\ncheck labels_are_written:\n    from items\n    ensure label != ""\n',
+    )
+    query = compiled(project)
+    exported = execution.export_bundle(query)
+    assert "check labels_are_written" in exported.payload.decode()
+    loaded = load(exported)
+    assert facts(loaded) == facts(query)
+    assert execution.export_bundle(loaded) == exported
 
 
 def test_compile_query_blocks_a_condition_nested_past_the_recursion_limit(tmp_path):

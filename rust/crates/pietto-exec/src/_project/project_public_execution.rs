@@ -18,12 +18,16 @@ use pyvalue::PyStr;
 use std::sync::Arc;
 
 use pietto_emit::_project::project_duckdb_emission::TemplateFacts;
-use pietto_emit::_project::project_sql_emission_cli::{POLICIES, emit_project_as_main};
+use pietto_emit::_project::project_sql_emission_cli::{
+    POLICIES, emit_inputs_as_main, emit_project_with_inputs,
+};
 use pietto_emit::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome;
 use pietto_plan::_project::project_sql_plan::Raised;
 use pietto_project_base::_project::project_compiled_schema::{
-    Address, MAX_BYTES, VERSIONS, Value as CompiledValue, encode,
+    Address, CompileInputs, MAX_BYTES, QueryBundle, VERSIONS, Value as CompiledValue, content_pin,
+    producer,
 };
+use pietto_project_base::_project::project_verification_scope::entry;
 use pietto_project_core::_project::model::CompiledProjectInput;
 
 use crate::_project::project_execution::{
@@ -31,15 +35,16 @@ use crate::_project::project_execution::{
     MySQLDeploymentPremise, PostgresADBCDeploymentPremise, PostgresAccess,
     PostgresDeploymentPremise, pinned, prepare_compiled_execution, refuse_ambient, results_raised,
 };
-use crate::_project::project_execution_binding_verification::{binding_error, verify_template};
+use crate::_project::project_execution_binding_verification::{
+    atoms_eq, binding_error, verify_template,
+};
 use crate::_project::project_execution_mysql::MySQLExecution;
 use crate::_project::project_execution_mysql_native::MySQLError;
 use crate::_project::project_execution_postgres::{OwnerError, PostgresExecution};
 use crate::_project::project_execution_postgres_adbc::PostgresADBCExecution;
 use crate::_project::project_execution_reader::bind_stored_output;
 use crate::_project::project_execution_template::{
-    ExecutionTemplate, bind_values, named_values, prepare_compiled_template, prepare_live_template,
-    schema_raised,
+    ExecutionTemplate, bind_values, named_values, prepare_live_template, schema_raised,
 };
 use crate::py::{
     ArtifactFields, EmissionArtifactOrCompiledEmissionArtifact as Artifact,
@@ -49,6 +54,7 @@ use arrow_schema::SchemaRef;
 use pietto_plan::_project::project_sql_emission_parameters::{PyValue, Slot};
 use pietto_results::_project::project_arrow_interop::ManagedBatch;
 use pietto_results::_project::project_arrow_result::bind_arrow;
+use pietto_syntax::source_format::{canonical_source, is_canonical_source};
 
 fn compiled_error(word: &str) -> Raised {
     Raised::new("CompiledError", word)
@@ -69,6 +75,12 @@ fn text(value: &CompiledValue) -> Result<String, Raised> {
         CompiledValue::Str(text) => Ok(text.clone()),
         _ => Err(Raised::new("TypeError", "not a str")),
     }
+}
+
+/// The query bundle that `template` was compiled from, or None.
+#[must_use]
+pub fn bundle_of(template: &ExecutionTemplate) -> Option<&Arc<QueryBundle>> {
+    compiled_root(template).ok()?.0.bundle.get()
 }
 
 /// `template.artifact.request.verification.completed.root` and the request's family and
@@ -94,7 +106,7 @@ fn compiled_root(
 /// The shared emission outcome, over the contract's sources the query reads, and whether
 /// `main` emits it too (None unless the statement is a VERIFIED MySQL one), which R2 reads; native
 /// only (PC6), whether the project is a package root, whose queries the routes that export or
-/// save a record refuse (PC2.02).
+/// save a record refuse (PC2.02), and (Q17) the inputs of a VERIFIED statement of another project.
 ///
 /// # Errors
 /// `KeyError` for a literal policy that is not a `POLICIES` name.
@@ -106,11 +118,11 @@ pub fn emit_live(
     dialect: &str,
     contract: &PyStr,
     policy: &str,
-) -> Result<(Outcome, Option<bool>, bool), Raised> {
+) -> Result<(Outcome, Option<bool>, bool, Option<CompileInputs>), Raised> {
     let policy = (POLICIES.iter().find(|(key, _)| *key == policy))
         .ok_or_else(|| Raised::new("KeyError", &format!("'{policy}'")))?
         .1;
-    Ok(emit_project_as_main(
+    Ok(emit_project_with_inputs(
         project, module, kind, name, dialect, contract, policy,
     ))
 }
@@ -146,63 +158,147 @@ pub fn live_template(
     prepare_live_template(&artifact, None, None, supported).map(Some)
 }
 
-/// py: `_project/project_public_execution.py:45`
-/// The original loader under the caller's three records. The installed code identity is
-/// compared with the accepted one and the payload's size is checked before the bytes are read;
-/// only the shapes compile_query produces are accepted.
-///
-/// # Errors
-/// `PUBLIC_BUNDLE_CODE_IDENTITY`, `PUBLIC_BUNDLE_SIZE`, `load_compiled`'s errors or
-/// `PUBLIC_BUNDLE_UNSUPPORTED` (as `CompiledError`).
-pub fn accept_bundle(
-    payload: &[u8],
-    pin: &str,
-    producer: &str,
-    compatibility: &str,
+/// Q17: the template of a query bundle that the caller's three records accept. The compile and the
+/// preparation share one verification scope, as `compile_query`'s do. The outer error refuses the
+/// bundle ([`accept_bundle`]'s, or `bundle_inputs_failed`), the inner one its template
+/// (`prepare_live_template`'s).
+pub fn load_template(
+    bundle: Arc<QueryBundle>,
     supported: &[CompiledValue],
-) -> Result<Arc<CompiledProjectInput>, Raised> {
-    use pietto_compiled::_project::project_compiled_loading::load_compiled;
-    use pietto_compiled::ports::DescriptionCheckImpl;
-
-    let mut accepted: Vec<CompiledValue> =
-        VERSIONS.iter().map(|v| CompiledValue::Int(*v)).collect();
-    accepted.push(CompiledValue::Str(compatibility.to_owned()));
-    if accepted != supported {
-        return Err(compiled_error("PUBLIC_BUNDLE_CODE_IDENTITY"));
-    }
-    if payload.is_empty() || payload.len() > MAX_BYTES {
-        return Err(compiled_error("PUBLIC_BUNDLE_SIZE"));
-    }
-    let check = Arc::new(DescriptionCheckImpl(crate::ports::ExecArtifactPortImpl));
-    let exec = &crate::ports::ExecArtifactPortImpl;
-    let root = load_compiled(payload, pin, producer, &accepted, supported, check, exec)
-        .map_err(schema_raised)?;
-    let policy = record(&root, &Address::new("policy", 0))?;
-    let guarded = match policy.get("guarded").map_err(schema_raised)? {
-        CompiledValue::None => false,
-        CompiledValue::Bool(b) => *b,
-        CompiledValue::Int(i) => *i != 0,
-        CompiledValue::Str(s) => !s.is_empty(),
-        CompiledValue::Path(p) => !p.is_empty(),
-        CompiledValue::Tuple(t) => !t.is_empty(),
-        CompiledValue::Address(_) | CompiledValue::Scalar(_) => true,
-    };
-    if guarded || *policy.get("refinement").map_err(schema_raised)? != CompiledValue::None {
-        return Err(compiled_error("PUBLIC_BUNDLE_UNSUPPORTED"));
-    }
-    Ok(root)
+) -> Result<Result<Arc<ExecutionTemplate>, Raised>, Raised> {
+    entry(|| {
+        let outcome = accept_bundle(&bundle, supported)?;
+        (bundle_template(bundle, &outcome, supported).transpose())
+            .ok_or_else(|| compiled_error("bundle_inputs_failed"))
+    })
 }
 
-/// py: `_project/project_public_execution.py:78`
-/// The compiled template of an accepted root (its own failure stage).
+/// The emission outcome of a bundle's compile inputs, accepted under the caller's three records.
+/// The producer is recomputed from the bytes before anything is compiled, so what compiles is what
+/// the accepted producer names.
 ///
 /// # Errors
-/// `prepare_compiled_template`'s.
-pub fn bundle_template(
-    root: &Arc<CompiledProjectInput>,
+/// As `CompiledError`: `accepted_compatibility_mismatch`, `bundle_size_out_of_range`, `bundle_pin_mismatch`,
+/// `bundle_format_mismatch`, `bundle_compatibility_mismatch` or `bundle_producer_mismatch`, in that
+/// order; then `bundle_format_mismatch` when the inputs compile but are not what an export of the
+/// query writes.
+fn accept_bundle(bundle: &QueryBundle, supported: &[CompiledValue]) -> Result<Outcome, Raised> {
+    if code_identity(supported) != Some(&bundle.compatibility) {
+        return Err(compiled_error("accepted_compatibility_mismatch"));
+    }
+    let payload = &bundle.payload;
+    if payload.is_empty() || payload.len() > MAX_BYTES {
+        return Err(compiled_error("bundle_size_out_of_range"));
+    }
+    if content_pin(payload) != bundle.pin {
+        return Err(compiled_error("bundle_pin_mismatch"));
+    }
+    let (inputs, compatibility) =
+        CompileInputs::decode(payload).map_err(|error| compiled_error(&error.0))?;
+    if compatibility != bundle.compatibility {
+        return Err(compiled_error("bundle_compatibility_mismatch"));
+    }
+    if producer(payload) != bundle.producer {
+        return Err(compiled_error("bundle_producer_mismatch"));
+    }
+    let (outcome, _, read) = emit_inputs_as_main(&inputs);
+    // One query has one bundle: the canonical texts of the imported modules and the trimmed contract.
+    let canonical = || (inputs.modules.iter()).all(|(_, source)| is_canonical_source(source));
+    if read.is_some_and(|read| read != inputs || !canonical()) {
+        return Err(compiled_error("bundle_format_mismatch"));
+    }
+    Ok(outcome)
+}
+
+/// Whether the statement was refused for a size limit (TARGET_RESOURCE).
+fn over_a_limit(outcome: &Outcome) -> bool {
+    matches!(outcome, Outcome::EmissionOutcome(outcome)
+        if outcome.blockers.iter().any(|blocker| blocker.code == "PIE-B1007"))
+}
+
+/// The installed code identity: the text at the end of `supported_compatibility()`.
+fn code_identity(supported: &[CompiledValue]) -> Option<&String> {
+    match supported {
+        [versions @ .., CompiledValue::Str(code)]
+            if versions == VERSIONS.map(CompiledValue::Int) =>
+        {
+            Some(code)
+        }
+        _ => None,
+    }
+}
+
+/// The template of an accepted bundle, from its [`accept_bundle`] outcome; None for an outcome that
+/// is not VERIFIED.
+///
+/// # Errors
+/// `prepare_live_template`'s.
+fn bundle_template(
+    bundle: Arc<QueryBundle>,
+    outcome: &Outcome,
     supported: &[CompiledValue],
+) -> Result<Option<Arc<ExecutionTemplate>>, Raised> {
+    let template = live_template(outcome, supported)?;
+    if let Some(template) = &template {
+        compiled_root(template)?.0.bundle.get_or_init(|| bundle);
+    }
+    Ok(template)
+}
+
+/// Q17: the template that the bundle of a live query's `inputs` gives, which is what an export,
+/// a saved job and its replay all hold: the inputs in canonical form, compiled again from the
+/// bundle's own bytes in one verification scope and compared with the query's `template`.
+///
+/// # Errors
+/// As `CompiledError`: `bundle_inputs_unrepresentable` when a module or the whole has no
+/// canonical form within its limits, or when that form's emission document is over its limit (the
+/// source positions in it follow the layout); `internal_bundle_mismatch` when the bytes give
+/// another query.
+pub fn bundled_template(
+    template: &ExecutionTemplate,
+    inputs: &CompileInputs,
 ) -> Result<Arc<ExecutionTemplate>, Raised> {
-    prepare_compiled_template(root, supported)
+    entry(|| {
+        let unrepresentable = || compiled_error("bundle_inputs_unrepresentable");
+        let another = || compiled_error("internal_bundle_mismatch");
+        let modules = (inputs.modules.iter())
+            .map(|(path, source)| Some((path.clone(), canonical_source(source).ok()?)))
+            .collect::<Option<_>>();
+        let inputs = CompileInputs {
+            modules: modules.ok_or_else(unrepresentable)?,
+            ..inputs.clone()
+        };
+        // The code that compiled the query compiles its bundle.
+        let supported = &compiled_root(template)?.0.description.compatibility;
+        let code = code_identity(supported)
+            .ok_or_else(|| Raised::new("BindingError", "COMPILED_COMPATIBILITY"))?;
+        let bundle =
+            Arc::new(QueryBundle::new(&inputs, code).map_err(|error| compiled_error(&error.0))?);
+        let outcome = accept_bundle(&bundle, supported).map_err(|_| another())?;
+        if over_a_limit(&outcome) {
+            return Err(unrepresentable());
+        }
+        let statement = |template: &ExecutionTemplate| {
+            Ok::<_, Raised>((
+                query_facts(template)?,
+                literal_values(template)?,
+                template.artifact.fields().rendered().sql.clone(),
+            ))
+        };
+        let (facts, literals, sql) = statement(template)?;
+        let again = bundle_template(bundle, &outcome, supported)
+            .and_then(|again| again.ok_or_else(another));
+        match again.and_then(|again| Ok((statement(&again)?, again))) {
+            Ok(((again_facts, again_literals, again_sql), again))
+                if facts == again_facts
+                    && atoms_eq(&literals, &again_literals)
+                    && sql == again_sql =>
+            {
+                Ok(again)
+            }
+            _ => Err(another()),
+        }
+    })
 }
 
 /// py: `_project/project_public_execution.py:85`
@@ -245,28 +341,6 @@ pub fn query_facts(template: &ExecutionTemplate) -> Result<TemplateFacts, Raised
     ))
 }
 
-/// py: `_project/project_public_execution.py:108`
-/// The verified compiled root's exact bytes and its own pin, producer and code identity; no I/O.
-///
-/// # Errors
-/// `root.verify()`'s and `encode`'s.
-pub fn export_facts(
-    template: &ExecutionTemplate,
-) -> Result<(Vec<u8>, String, String, String), Raised> {
-    let (root, _, _) = compiled_root(template)?;
-    root.verify().map_err(schema_raised)?;
-    let payload = encode(&root.description).map_err(|error| compiled_error(&error.0))?;
-    let compatibility = (root.accepted_compatibility.last())
-        .ok_or_else(|| Raised::new("IndexError", "tuple index out of range"))
-        .and_then(text)?;
-    Ok((
-        payload,
-        root.expected_pin.clone(),
-        root.accepted_producer.clone(),
-        compatibility,
-    ))
-}
-
 /// `tuple(slot.original.site.position.literal.value for slot in template.slots)`.
 fn literal_values(template: &ExecutionTemplate) -> Result<Vec<PyValue>, Raised> {
     (template.slots.iter())
@@ -303,7 +377,7 @@ pub fn prepare_attempt(
     parameters: Option<&indexmap::IndexMap<String, PyValue>>,
     supported: &[CompiledValue],
 ) -> Result<PostgresExecution, OwnerError> {
-    pietto_project_base::_project::project_verification_scope::entry(|| {
+    entry(|| {
         let values = match values {
             Some(values) => values,
             None => literal_values(template)?,
@@ -360,7 +434,7 @@ pub fn prepare_mysql_attempt(
     parameters: Option<&indexmap::IndexMap<String, PyValue>>,
     supported: &[CompiledValue],
 ) -> Result<MySQLExecution, MySQLError> {
-    pietto_project_base::_project::project_verification_scope::entry(|| {
+    entry(|| {
         refuse_ambient(&[])?;
         let values = match values {
             Some(values) => values,
@@ -417,7 +491,7 @@ pub fn prepare_postgres_adbc_attempt(
     supported: &[CompiledValue],
 ) -> Result<PostgresADBCExecution, OwnerError> {
     refuse_ambient(&["PG"])?;
-    pietto_project_base::_project::project_verification_scope::entry(|| {
+    entry(|| {
         let values = match values {
             Some(values) => values,
             None => literal_values(template)?,

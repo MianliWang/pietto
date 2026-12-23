@@ -2,8 +2,7 @@
 //! postgres rows probe template, `build_compiled`, `_load`).
 use std::sync::Arc;
 
-use pietto_compiled::_project::project_compiled_build::{CompiledBuild as Built, build_compiled};
-use pietto_compiled::_project::project_compiled_loading::load_compiled;
+use pietto_compiled::_project::project_compiled_build::build_compiled;
 use pietto_compiled::_project::project_compiled_lowering::emit_compiled;
 use pietto_compiled::ports::DescriptionCheckImpl;
 use pietto_exec::ports::ExecArtifactPortImpl;
@@ -17,6 +16,8 @@ use pietto_project_base::_project::project_compiled_schema::{
 };
 use pietto_project_core::_project::model::CompiledProjectInput;
 use pyvalue::PyStr;
+
+type Built = Arc<CompiledProjectInput>;
 
 /// `ordinary`: `build_compiled(template(tmp).artifact)`.
 fn ordinary() -> Built {
@@ -44,18 +45,13 @@ fn compiled(
     .unwrap_or_else(|_| panic!("build_compiled"))
 }
 
-/// `_load(built)`.
+/// `_load(built)`: another root of the same description.
 fn load(built: &Built) -> Arc<CompiledProjectInput> {
-    load_compiled(
-        &built.payload,
-        &built.pin,
-        &built.producer,
-        &built.compatibility,
-        &crate::forge::supported(),
+    CompiledProjectInput::new(
+        built.description.clone(),
         Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl)),
-        &ExecArtifactPortImpl,
     )
-    .unwrap_or_else(|_| panic!("load_compiled"))
+    .unwrap_or_else(|_| panic!("a root"))
 }
 
 /// `tuple(v.value for v in original.artifact.fixed_values)`: each slot's literal value.
@@ -320,14 +316,11 @@ fn test_change_between_calls_reports_the_exact_first_failure() {
         description: Arc::new(
             pietto_project_base::_project::project_compiled_schema::Description {
                 compatibility: description.compatibility.clone(),
-                producer: description.producer.clone(),
                 query: description.query.clone(),
                 members,
             },
         ),
-        expected_pin: root.expected_pin.clone(),
-        accepted_producer: root.accepted_producer.clone(),
-        accepted_compatibility: root.accepted_compatibility.clone(),
+        bundle: root.bundle.clone(),
         check: root.check.clone(),
         records: root.records.clone(),
     });
@@ -524,14 +517,13 @@ const GUARDED_ROUTES: [&str; 7] = [
     "native_guard",
 ];
 
-const ROUTES: [&str; 20] = [
+const ROUTES: [&str; 19] = [
     "prepare",
     "bind",
     "lower",
     "inspect",
     "execution",
     "describe",
-    "compatible",
     "live",
     "public_attempt",
     "public_mysql_attempt",
@@ -617,8 +609,7 @@ fn route(name: &'static str, worlds: &Worlds) -> Call {
         ExecutionLimits, MySQLAccess, prepare_compiled_execution,
     };
     use pietto_exec::_project::project_execution_template::{
-        bind_values, compatible_compiled_values, describe_compiled_binding,
-        prepare_compiled_template, prepare_live_template,
+        bind_values, describe_compiled_binding, prepare_compiled_template, prepare_live_template,
     };
     use pietto_exec::_project::project_public_execution::{
         prepare_attempt, prepare_mysql_attempt, prepare_postgres_adbc_attempt,
@@ -707,16 +698,11 @@ fn route(name: &'static str, worlds: &Worlds) -> Call {
                 Vec::new()
             })
         }
-        "describe" | "compatible" => {
-            let (left, right) = (twos(&loaded), twos(&loaded));
+        "describe" => {
+            let binding = twos(&loaded);
             Box::new(move || {
-                if name == "describe" {
-                    describe_compiled_binding(&left, "postgres_rows")
-                        .unwrap_or_else(|_| panic!("describe"));
-                } else {
-                    compatible_compiled_values(&left, &right, "postgres_rows")
-                        .unwrap_or_else(|_| panic!("compatible"));
-                }
+                describe_compiled_binding(&binding, "postgres_rows")
+                    .unwrap_or_else(|_| panic!("describe"));
                 Vec::new()
             })
         }
@@ -943,14 +929,13 @@ fn test_memo_hits_never_hide_a_failure() {
 
 /// `DECORATED`'s `entry` rows outside `OWNER_ONLY` (`result_schema`, `verify_native`): module and
 /// function.
-const ENTRIES: [(&str, &str); 30] = [
+const ENTRIES: [(&str, &str); 29] = [
     ("project_compiled_lowering", "emit_compiled"),
     ("project_execution", "compiled_output"),
     ("project_execution", "prepare_compiled_execution"),
     ("project_execution_binding_verification", "verify_binding"),
     ("project_execution_binding_verification", "verify_template"),
     ("project_execution_template", "bind_values"),
-    ("project_execution_template", "compatible_compiled_values"),
     ("project_execution_template", "describe_compiled_binding"),
     ("project_execution_template", "prepare_compiled_template"),
     ("project_execution_template", "prepare_live_template"),

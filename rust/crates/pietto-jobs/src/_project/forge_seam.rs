@@ -6,16 +6,18 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 use pietto_exec::_project::project_execution::{CompiledOwner, ExecutionOutcome, ExecutionRequest};
 use pietto_exec::_project::project_execution_binding_verification::State;
 use pietto_exec::_project::project_execution_postgres::{OwnerError, PostgresExecution};
 use pietto_exec::_project::project_execution_reader::{ExecutionPayloads, bind_stored_output};
 use pietto_exec::_project::project_execution_source::SourceAdmissions;
+use pietto_exec::_project::project_execution_template::ExecutionTemplate;
 use pietto_exec::_project::project_guard_runtime::GuardedExecutionRequest;
 use pietto_exec::_project::project_refinement_enumeration::{Enumeration, RefinedExecutionRequest};
 use pietto_exec::py::PostgresAccessOrMySQLAccess as Access;
+use pietto_project_base::_project::project_compiled_schema::QueryBundle;
 use pietto_results::_project::project_arrow_interop::ManagedBatch;
 use pietto_results::_project::project_arrow_result::{ArrowResultBinding, Value};
 
@@ -42,6 +44,18 @@ thread_local! {
     /// `arrow_free_members`), the synthetic `CaptureSession._encode` frame and
     /// ARROW_FREE_PAGE_STEP (`ContinuationSession._compare` is skipped).
     pub static SYNTHETIC: std::cell::Cell<Option<Frame>> = const { std::cell::Cell::new(None) };
+}
+
+/// The template of a job whose bytes are the recorded text of a compiled description, or None for
+/// a query bundle. The oracle's workspaces hold such jobs, and so do the tests of a refined
+/// template, because no query bundle holds a refinement. Each test binary sets its own reader.
+pub static RECORDED_JOB: OnceLock<JobReader> = OnceLock::new();
+
+/// Reads the template of a job from the bytes that the store holds.
+pub type JobReader = fn(&QueryBundle) -> Option<Arc<ExecutionTemplate>>;
+
+pub(crate) fn recorded_job(bundle: &QueryBundle) -> Option<Arc<ExecutionTemplate>> {
+    RECORDED_JOB.get().and_then(|job| job(bundle))
 }
 
 /// A synthetic frame builder: `(rows, session.contract)` -> frame bytes.

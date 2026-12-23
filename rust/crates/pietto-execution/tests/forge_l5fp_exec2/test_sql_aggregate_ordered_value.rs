@@ -1,12 +1,12 @@
 //! `tests/test_sql_aggregate_ordered_value.py` (base `c32efdd`): a native MySQL first/last
-//! bundle forged on the wire under its own pin, refused by its compiled template. The fixture is
+//! description forged by record, refused by its compiled template. The fixture is
 //! `_ranked(directory, "mysql", body)`'s inputs (`dump_wire.py`'s `ranked/tampered`). The
 //! observation half reads `_pietto_sql_emission_pure_boundary`, a Python test-side reader with
 //! no product counterpart: not ported. The WHERE law's port compiles the test's own body over the
 //! same fixture's header and contract.
 use pietto_exec::_project::project_execution_template::prepare_compiled_template;
 use pietto_project_base::_project::project_compiled_schema::{
-    Address, Description, Record, SchemaError, Value as W, decode, encode,
+    Address, Description, Record, SchemaError, Value as W,
 };
 
 use pietto_emit::_project::project_sql_emission_aggregation as grouping;
@@ -23,7 +23,6 @@ use std::sync::Arc;
 use crate::forge_l5fp_exec2::test_execution_compiled_bundle as bundle;
 use pietto_ast::ast_nodes::Ast;
 use pietto_compiled::_project::project_compiled_build::build_compiled;
-use pietto_compiled::_project::project_compiled_loading::load_compiled;
 use pietto_compiled::ports::DescriptionCheckImpl;
 use pietto_emit::_project::forge_hooks::{Patch, original, patch};
 use pietto_emit::_project::project_sql_emission::EmissionArtifact;
@@ -406,7 +405,6 @@ fn test_each_reader_refuses_first_or_last_forged_past_the_class() {
         ),
     ];
     for (name, laws, body) in &forgeries {
-        let check = || Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl));
         let (artifact, built) = {
             let _patches: Vec<Patch> = laws.iter().map(|law| install(*law)).collect();
             let artifact = emitted(body).unwrap_or_else(|| panic!("{name}: not VERIFIED"));
@@ -418,7 +416,7 @@ fn test_each_reader_refuses_first_or_last_forged_past_the_class() {
                 None,
                 &ExecArtifactPortImpl,
                 supported(),
-                check(),
+                Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl)),
             )
             .unwrap_or_else(|_| panic!("{name}: build_compiled"));
             (artifact, built)
@@ -429,17 +427,7 @@ fn test_each_reader_refuses_first_or_last_forged_past_the_class() {
             ["plan_ast_correspondence"],
             "{name}"
         );
-        let root = load_compiled(
-            &built.payload,
-            &built.pin,
-            &built.producer,
-            &built.compatibility,
-            &supported(),
-            check(),
-            &ExecArtifactPortImpl,
-        )
-        .unwrap_or_else(|e| panic!("{name}: load_compiled: {e:?}"));
-        let raised = prepare_compiled_template(&root, &supported())
+        let raised = prepare_compiled_template(&built, &supported())
             .err()
             .unwrap_or_else(|| panic!("{name}: the compiled template accepted"));
         assert_eq!(
@@ -462,7 +450,7 @@ fn test_each_reader_refuses_first_or_last_forged_past_the_class() {
 fn test_a_tampered_ranked_bundle_or_observation_is_refused() {
     let built = built("ranked/tampered");
     untouched(&built);
-    let description = decode(&built.payload).expect("decode");
+    let description = &built.description;
     let sources: Vec<_> = (description.records())
         .filter(|r| r.address.kind == "source")
         .collect();
@@ -536,8 +524,7 @@ fn test_a_tampered_ranked_bundle_or_observation_is_refused() {
                 .collect(),
             ..description.clone()
         };
-        let raw = encode(&forged).expect("encode");
-        let refusal = match loaded(&built, &raw) {
+        let refusal = match loaded(&forged) {
             Err(SchemaError::Compiled(error)) => error.0,
             Err(other) => panic!("not a CompiledError: {other:?}"),
             Ok(root) => match prepare_compiled_template(&root, &supported()) {

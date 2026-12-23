@@ -1,11 +1,11 @@
-//! `model.CompiledProjectInput` (py `_project/model.py:4227-4289`): the handoff checks, the
+//! `model.CompiledProjectInput` (py `_project/model.py:4227-4289`): the description's check, the
 //! `COMPILED_INPUT_CHANGED` re-check and the call-scoped `once` memo of `verify()`.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use pietto_project_base::_project::project_compiled_schema::{
-    Address, CompiledError, Description, Record, SchemaError, Value, content_pin, encode,
+    Address, CompiledError, Description, Record, SchemaError, Value,
 };
 use pietto_project_base::_project::project_verification_scope::entry;
 use pietto_project_core::_project::model::CompiledProjectInput;
@@ -36,7 +36,6 @@ fn check(refuse: bool) -> Arc<Check> {
 fn description() -> Arc<Description> {
     Arc::new(Description {
         compatibility: vec![Value::Str("v1".to_owned())],
-        producer: "producer".to_owned(),
         query: Address::new("query", 0),
         members: vec![(
             "queries".to_owned(),
@@ -48,24 +47,6 @@ fn description() -> Arc<Description> {
     })
 }
 
-fn pin(description: &Description) -> String {
-    content_pin(&encode(description).expect("encodes")).expect("pins")
-}
-
-fn load(
-    producer: &str,
-    expected_pin: String,
-    check: Arc<Check>,
-) -> Result<Arc<CompiledProjectInput>, SchemaError> {
-    CompiledProjectInput::new(
-        description(),
-        expected_pin,
-        producer.to_owned(),
-        vec![Value::Str("v1".to_owned())],
-        check,
-    )
-}
-
 fn category(result: Result<impl std::fmt::Debug, SchemaError>) -> String {
     match result {
         Err(SchemaError::Compiled(CompiledError(category))) => category,
@@ -74,9 +55,9 @@ fn category(result: Result<impl std::fmt::Debug, SchemaError>) -> String {
 }
 
 #[test]
-fn handoff_and_memo() {
+fn a_root_repeats_its_check_once_in_a_scope_and_notices_changed_records() {
     let counting = check(false);
-    let root = load("producer", pin(&description()), counting.clone()).expect("accepted");
+    let root = CompiledProjectInput::new(description(), counting.clone()).expect("accepted");
     assert_eq!(root.records.len(), 1);
     assert_eq!(counting.calls.load(Ordering::SeqCst), 1);
     // Outside a scope every `verify()` runs the complete check; inside one, once per root.
@@ -90,23 +71,13 @@ fn handoff_and_memo() {
     assert_eq!(counting.calls.load(Ordering::SeqCst), 4);
 
     assert_eq!(
-        category(load("other", pin(&description()), check(false))),
-        "COMPILED_HANDOFF"
-    );
-    assert_eq!(
-        category(load("producer", "0".repeat(64), check(false))),
-        "COMPILED_HANDOFF"
-    );
-    assert_eq!(
-        category(load("producer", pin(&description()), check(true))),
+        category(CompiledProjectInput::new(description(), check(true))),
         "COMPILED_QUERY"
     );
 
     let changed = Arc::new(CompiledProjectInput {
         description: root.description.clone(),
-        expected_pin: root.expected_pin.clone(),
-        accepted_producer: root.accepted_producer.clone(),
-        accepted_compatibility: root.accepted_compatibility.clone(),
+        bundle: root.bundle.clone(),
         check: counting.clone(),
         records: Default::default(),
     });

@@ -4,15 +4,15 @@
 //! the binding's artifact, `prepare_live_r2_refinement` (`_live_root`, `_live_shape`,
 //! `_prepare_refinement`, `_readable_first_page`, the witness) and `verify_live_r2_witness` on the
 //! request itself, a copied witness, another binding, output and refinement; on the first variant
-//! a second template with and without `reanchor`. The policy part loads the oracle's
-//! `build_compiled(artifact, refinement=...)` payload, prepares and binds its template, then
+//! a second template with and without `reanchor`. The policy part takes the description of the
+//! oracle's `build_compiled(artifact, refinement=...)` payload, prepares and binds its template, then
 //! `prepare_compiled_refinement`, `prepare_live_r2_refinement` over `compiled_source_requirements`
 //! (no witness) and `check_live_r2_refinement` with no requirement. The proposal part runs
 //! `project_public_r2_proposal`'s `prepare_live_refinement`, `check_live_refinement` and
 //! `prepare_refinement_for_binding` (no, copied and issued authority; with and without
 //! `reanchor`) over the dump's duck-typed live query.
 //! The policy part also builds that refinement here: `build_compiled(artifact, refinement=...)`'s
-//! payload, pin and producer byte for byte, and `prepare_live_template`'s refined branch.
+//! description, byte for byte in the payload's text, and `prepare_live_template`'s refined branch.
 //! `PIETTO_LIVE_R2=<file>` runs the full dump; the fixture is every twentieth input. A second test
 //! checks the compiled owner facts (`compiled_attempt_outcome`, `compiled_closing_facts`,
 //! `verify_compiled_owner`) of a fake route owner over the fixture's first binding. A third
@@ -27,8 +27,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use pietto_compiled::_project::project_compiled_build::{CompiledBuild, build_compiled};
-use pietto_compiled::_project::project_compiled_loading::load_compiled;
+use pietto_compiled::_project::project_compiled_build::build_compiled;
 use pietto_compiled::ports::DescriptionCheckImpl;
 use pietto_emit::_project::project_sql_emission_cli::{POLICIES, emit_project_as_main};
 use pietto_emit::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome;
@@ -64,7 +63,11 @@ use pietto_plan::_project::project_sql_emission_parameters::{
     Date, Datetime, DecimalValue, PyValue,
 };
 use pietto_plan::_project::project_sql_plan::Raised;
-use pietto_project_base::_project::project_compiled_schema::{SchemaError, Value as CompiledValue};
+use pietto_project_base::_project::project_compiled_schema::{
+    QueryBundle, SchemaError, Value as CompiledValue, content_pin,
+};
+use pietto_project_base::_project::recorded_payload::{self, encode};
+use pietto_project_core::_project::model::CompiledProjectInput;
 use pietto_results::_project::project_result_output::{GeneralOutput, Upward, prepare_output};
 use pyvalue::json::{Key, Value};
 use pyvalue::json_read::{Hooks, loads};
@@ -499,14 +502,11 @@ fn policy(line: &Value, want: &Value) -> Value {
         return object(vec![("error", error.clone())]);
     }
     let compatibility = compatibility(get(want, "compatibility").expect("compatibility"));
-    let root = load_compiled(
-        &unhex(&s(get(want, "raw").expect("raw"))),
-        &s(get(want, "pin").expect("pin")),
-        &s(get(want, "producer").expect("producer")),
-        &compatibility,
-        &compatibility,
+    let (description, _) =
+        recorded_payload::decode(&unhex(&s(get(want, "raw").expect("raw")))).expect("recorded");
+    let root = CompiledProjectInput::new(
+        Arc::new(description),
         Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl)),
-        &ExecArtifactPortImpl,
     );
     let root = match root {
         Ok(root) => root,
@@ -579,7 +579,34 @@ fn live_artifact(line: &Value) -> Artifact {
 }
 
 fn live_template(line: &Value, compatibility: &[CompiledValue]) -> Arc<ExecutionTemplate> {
-    prepare_live_template(&live_artifact(line), None, None, compatibility).expect("template")
+    template_of(&live_artifact(line), compatibility)
+}
+
+fn template_of(artifact: &Artifact, compatibility: &[CompiledValue]) -> Arc<ExecutionTemplate> {
+    let template = prepare_live_template(artifact, None, None, compatibility).expect("template");
+    // A stored attempt is matched by its query's bundle, which the recorded text stands for.
+    let payload = encode(&root_of(&template).description, "").expect("the recorded text");
+    keep_bundle(&template, &payload);
+    template
+}
+
+fn root_of(template: &ExecutionTemplate) -> &CompiledProjectInput {
+    let ArtifactFields::Compiled(artifact) = template.artifact.fields() else {
+        panic!("a compiled artifact")
+    };
+    &artifact.request.verification.completed.root
+}
+
+/// Gives the template's root the bundle of `payload`, unless it has one already.
+fn keep_bundle(template: &ExecutionTemplate, payload: &[u8]) {
+    root_of(template).bundle.get_or_init(|| {
+        Arc::new(QueryBundle {
+            pin: content_pin(payload),
+            payload: payload.to_vec(),
+            producer: String::new(),
+            compatibility: String::new(),
+        })
+    });
 }
 
 /// `prepare_refinement(artifact, retained_requirements(artifact, inputs), policy=TieRefinement())`
@@ -600,7 +627,7 @@ fn build_refined(
     artifact: &Artifact,
     refinement: &Arc<RefinedQuery>,
     compatibility: &[CompiledValue],
-) -> Result<CompiledBuild, SchemaError> {
+) -> Result<Arc<CompiledProjectInput>, SchemaError> {
     let ArtifactFields::Project(base) = artifact.fields() else {
         panic!("a live artifact")
     };
@@ -631,7 +658,7 @@ fn refused(error: &SchemaError, want: &Value, exact: bool) -> bool {
         && (message.is_some() || !exact)
 }
 
-/// The policy refinement's `build_compiled` payload, pin and producer against the dump's, and
+/// The policy refinement's `build_compiled` description against the dump's payload, and
 /// `prepare_live_template`'s refined branch against the oracle's template stage.
 fn refined_build(
     artifact: &Artifact,
@@ -646,12 +673,10 @@ fn refined_build(
         Ok(built) => built,
         Err(error) => return Some(format!("build {error:?}")),
     };
-    let raw: String = built.payload.iter().map(|b| format!("{b:02x}")).collect();
-    if raw != s(get(want, "raw").expect("raw"))
-        || built.pin != s(get(want, "pin").expect("pin"))
-        || built.producer != s(get(want, "producer").expect("producer"))
-    {
-        return Some(format!("payload {}", built.pin));
+    let producer = s(get(want, "producer").expect("producer"));
+    let raw = encode(&built.description, &producer).expect("the recorded text");
+    if raw != unhex(&s(get(want, "raw").expect("raw"))) {
+        return Some(format!("payload {}", content_pin(&raw)));
     }
     let expected =
         get(want, "error").filter(|e| matches!(e, Value::Array(a) if s(&a[0]) == "template"));
@@ -695,8 +720,7 @@ fn live_r2_refinements_match_the_oracle() {
         let id = s(get(&line, "id").expect("id"));
         let compatibility = compatibility(get(&line, "compatibility").expect("compatibility"));
         let artifact = live_artifact(&line);
-        let template =
-            prepare_live_template(&artifact, None, None, &compatibility).expect("template");
+        let template = template_of(&artifact, &compatibility);
         let binding = bind(&line, &template).expect("binding");
         let Some(Value::Array(want)) = get(&line, "r2") else {
             panic!("r2")
@@ -761,6 +785,50 @@ fn live_r2_refinements_match_the_oracle() {
     );
     assert!(facts >= 40, "{facts} facts");
     assert_eq!(pending, 0, "pending (a panic is no witness)");
+}
+
+/// A stored attempt takes a current query of its own bundle, and no other: not one of equal
+/// facts and another bundle, and none when either has no bundle.
+#[test]
+fn a_stored_attempt_takes_only_its_own_bundle() {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let data =
+        std::fs::read_to_string(manifest.join("tests/fixtures/live_r2.jsonl")).expect("data");
+    std::env::set_current_dir(manifest.join("tests/fixtures/corpus")).expect("inputs");
+    let mut checked = 0;
+    for raw in data.lines() {
+        let line = loads(&PyStr::from(raw), &mut Hooks::default()).expect("line");
+        let compatibility = compatibility(get(&line, "compatibility").expect("compatibility"));
+        let unbundled = || {
+            prepare_live_template(&live_artifact(&line), None, None, &compatibility)
+                .expect("template")
+        };
+        let reanchored = |stored: &Arc<ExecutionTemplate>, current: &Arc<ExecutionTemplate>| {
+            let binding = bind(&line, stored).expect("binding");
+            let held = retained_requirements(
+                &binding.artifact,
+                &declarations(&binding.artifact, TOKENS[0]),
+            )
+            .ok()?;
+            Some(verdict(prepare_live_r2_refinement(
+                current, &binding, &held, true,
+            )))
+        };
+        let stored = live_template(&line, &compatibility);
+        if reanchored(&stored, &live_template(&line, &compatibility)) != Some(Value::Null) {
+            continue;
+        }
+        checked += 1;
+        let refusal = Some(verdict::<()>(Err(Raised::value_error(
+            "PUBLIC_R2_RECOVERY_ROOT",
+        ))));
+        let other = unbundled();
+        keep_bundle(&other, b"another bundle");
+        assert_eq!(reanchored(&stored, &other), refusal);
+        assert_eq!(reanchored(&stored, &unbundled()), refusal);
+        assert_eq!(reanchored(&unbundled(), &unbundled()), refusal);
+    }
+    assert!(checked > 0, "no input that refines");
 }
 
 /// A route owner with fixed attributes (Python duck-types its three owner classes).
@@ -1004,18 +1072,28 @@ fn refined_builds_refuse_as_the_oracle() {
             let got = prepare_live_template(artifact, None, Some(value), &compatibility);
             verdict(got.map(|_| ()))
         };
-        let refusal = |want: &Value, got: Result<CompiledBuild, SchemaError>, exact: bool| match got
-        {
-            Ok(built) => (false, format!("built {}", built.pin)),
+        let refusal = |want: &Value,
+                       got: Result<Arc<CompiledProjectInput>, SchemaError>,
+                       exact: bool| match got {
+            Ok(_) => (false, "built".to_owned()),
             Err(error) => (refused(&error, want, exact), format!("{error:?}")),
         };
         let own = get(&line, "own").expect("own");
         let got = build_refined(&a1, &refined, &compatibility);
-        let ok = matches!(&got, Ok(built) if format!("{:?}", list([text("ok"), object(vec![
-            ("pin", text(&built.pin)),
-            ("producer", text(&built.producer)),
-        ])])) == format!("{own:?}"));
-        check("own", ok, format!("{:?}", got.map(|b| b.pin)));
+        // The recorded pin names the payload's text, which holds the recorded producer.
+        let pin = got.map(|root| {
+            let Value::Array(own) = own else {
+                panic!("own")
+            };
+            let producer = s(get(&own[1], "producer").expect("producer"));
+            let raw = encode(&root.description, &producer).expect("the recorded text");
+            (content_pin(&raw), s(get(&own[1], "pin").expect("pin")))
+        });
+        check(
+            "own",
+            matches!(&pin, Ok((got, want)) if got == want),
+            format!("{pin:?}"),
+        );
         let got = template(&a1, &refined);
         let want = get(&line, "own_template").expect("own_template");
         let want_ok = matches!(want, Value::Array(a) if s(&a[0]) == "ok");

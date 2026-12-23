@@ -2,8 +2,6 @@
 //! pietto-exec: one submodule per Python test file of the base tree `c32efdd`; each test's first
 //! doc line names its Python function.
 
-#[path = "forge_l5fp_exec1/test_execution_api_queries.rs"]
-mod test_execution_api_queries;
 #[path = "forge_l5fp_exec1/test_execution_guard_programs.rs"]
 mod test_execution_guard_programs;
 #[path = "forge_l5fp_exec1/test_execution_mysql_source.rs"]

@@ -235,8 +235,10 @@ fn profile() -> w::StorageProfile {
 /// The store's open, past a refused profile with the profile injected (as
 /// a_file_another_descriptor_holds_is_refused): the dumps below test what sits past the profile,
 /// which the_store_follows_the_linked_sqlite witnesses on every build, and a runner's SQLite is not
-/// the qualified build. A profile refusal means every check before it passed.
+/// the qualified build. A profile refusal means every check before it passed. The oracle's jobs
+/// hold the recorded text of their descriptions, which the store then takes back.
 fn open_profiled(root: &str, identity: &str, busy: w::Number) -> w::JobResult<w::Workspace> {
+    pietto_jobs::_project::forge_seam::RECORDED_JOB.get_or_init(|| recorded_job);
     match w::open_workspace(root, identity, busy) {
         Err(w::JobError::Store(e)) if e.0 == "WORKSPACE_PROFILE_SQLITE" => {
             let (root, _, _) = w::_canonical_root(root)?;
@@ -4923,13 +4925,36 @@ fn any_binding() -> Arc<ExecutionBinding> {
     panic!("no bindable owner: {why:?}")
 }
 
+use pietto_compiled::ports::DescriptionCheckImpl;
+use pietto_exec::_project::project_execution_template::prepare_compiled_template;
 use pietto_exec::_project::project_execution_template::{
     ExecutionBinding, ExecutionTemplate, bind_values,
 };
-use pietto_exec::_project::project_public_execution::{accept_bundle, bundle_template};
+use pietto_exec::ports::ExecArtifactPortImpl;
 use pietto_plan::_project::project_sql_emission_parameters::{
     PARAMETER_VALUE_TYPES, PyValue, parameter_text,
 };
+use pietto_project_base::_project::recorded_payload::decode;
+use pietto_project_core::_project::model::CompiledProjectInput;
+
+/// The template of a job as the oracle's workspaces hold it, with the recorded text of the
+/// compiled description as its bundle; None for other bytes.
+fn recorded_template(
+    bundle: &schema::QueryBundle,
+    supported: &[schema::Value],
+) -> Option<Result<Arc<ExecutionTemplate>, pietto_plan::_project::project_sql_plan::Raised>> {
+    let (description, _) = decode(&bundle.payload).ok()?;
+    let check = Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl));
+    let root = CompiledProjectInput::new(Arc::new(description), check).ok()?;
+    root.bundle.get_or_init(|| Arc::new(bundle.clone()));
+    Some(prepare_compiled_template(&root, supported))
+}
+
+/// The store's test seam for the oracle's jobs.
+fn recorded_job(bundle: &schema::QueryBundle) -> Option<Arc<ExecutionTemplate>> {
+    let (description, _) = decode(&bundle.payload).ok()?;
+    recorded_template(bundle, &description.compatibility)?.ok()
+}
 
 fn ok_of(v: &Value) -> Option<&Value> {
     let Value::Object(items) = v else { return None };
@@ -5398,17 +5423,14 @@ fn template_matches_the_oracle() {
                 .collect(),
             _ => panic!(),
         };
-        let payload = hex(&s(get(&line, "payload")));
-        // A bundle another lane's todo!() or refusal keeps from loading is pending: a failure.
+        let bundle = schema::QueryBundle {
+            payload: hex(&s(get(&line, "payload"))),
+            pin: s(get(&line, "pin")),
+            producer: s(get(&line, "producer")),
+            compatibility: s(get(&line, "compatibility")),
+        };
         let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let root = accept_bundle(
-                &payload,
-                &s(get(&line, "pin")),
-                &s(get(&line, "producer")),
-                &s(get(&line, "compatibility")),
-                &supported,
-            )?;
-            bundle_template(&root, &supported)
+            recorded_template(&bundle, &supported).expect("the recorded text")
         }));
         let template = match loaded {
             Ok(Ok(template)) => template,

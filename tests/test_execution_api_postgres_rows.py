@@ -261,8 +261,8 @@ def test_invalid_numeric_extrema_still_fail_before_execution(tmp_path, selection
 
 def test_a_parameterized_query_compiles_and_names_its_parameters(since):
     """The command emits the unbound v2 template; compiling it keeps the same
-    bytes and names each declared parameter, and its bundle carries the same
-    unbound template under the v2 bundle marker."""
+    bytes and names each declared parameter, and its bundle gives the same
+    unbound template."""
     query = compiled(since, kind="query", name="since", literal_policy="bind-safe")
     assert query.parameters == (("low", "Int", False), ("note", "Text", True))
     assert query.slots == ("Int",)
@@ -272,7 +272,7 @@ def test_a_parameterized_query_compiles_and_names_its_parameters(since):
     assert [p["name"] for p in document["parameters"]] == ["low", "note"]
     assert compiled(since).parameters == ()
     bundle = execution.export_bundle(query)
-    assert json.loads(bundle.payload)["format"] == "pietto.compiled-execution.v2"
+    assert json.loads(bundle.payload)["format"] == "pietto.compiled-execution.v3"
     assert execution.export_bundle(query) == bundle
     loaded = execution.load_bundle(
         bundle.payload,

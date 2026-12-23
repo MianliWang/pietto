@@ -30,6 +30,12 @@ forge-hooks = []
 # Test seam (L5 ruling Q2 (b) extended, 2026-12-07): `project_verification_scope::audit`, the
 # call-scope audit of the dependents' forge ports. Dev-dependencies only; no release build sets it.
 forge-counters = []
+# Test seam (Q17): `recorded_payload`, the text of the compiled descriptions that the test fixtures
+# hold. Dev-dependencies only; no release build sets it.
+forge-records = []
+
+[dev-dependencies]
+pietto-project-base = { path = ".", features = ["forge-records"] }
 
 [[test]]
 name = "integration"

@@ -17,8 +17,9 @@ use pietto_plan::_project::project_sql_plan_expressions::CompiledPlanValue;
 use pietto_plan::_project::project_sql_plan_requirements::build_compiled_requirement_report;
 use pietto_plan::_project::project_sql_plan_verification::verify_compiled_sql_plan;
 use pietto_project_base::_project::project_compiled_schema::{
-    Description, SchemaError, Value as RecordValue, content_pin, decode, encode,
+    Description, SchemaError, Value as RecordValue,
 };
+use pietto_project_base::_project::recorded_payload::decode;
 use pietto_project_core::_project::model::CompiledProjectInput;
 use pietto_project_core::_project::project_completed_semantics::derive_compiled_semantics;
 use pietto_project_core::_project::project_joined_aggregation::CompiledAggregateRisk;
@@ -370,22 +371,8 @@ fn lines(plan: &CompiledSQLPlan) -> Vec<String> {
 fn cell(record: &Value) -> Vec<String> {
     let port = CompletionPortImpl;
     let raw = text(get(record, "payload").expect("payload"));
-    let description = decode(raw.as_bytes()).expect("golden payload decodes");
-    let pin = content_pin(&encode(&description).expect("encode")).expect("pin");
-    let (producer, compatibility) = (
-        description.producer.clone(),
-        description.compatibility.clone(),
-    );
-    let root = Arc::new(
-        CompiledProjectInput::new(
-            Arc::new(description),
-            pin,
-            producer,
-            compatibility,
-            Arc::new(Accepted),
-        )
-        .expect("root"),
-    );
+    let (description, _) = decode(raw.as_bytes()).expect("golden payload decodes");
+    let root = CompiledProjectInput::new(Arc::new(description), Arc::new(Accepted)).expect("root");
     let completed = match derive_compiled_semantics(&port, &root, &[], None) {
         Ok(completed) => completed,
         Err(error) => return vec![format!("derive {}", failure(&error))],

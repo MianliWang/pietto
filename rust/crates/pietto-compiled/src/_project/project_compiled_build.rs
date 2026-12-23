@@ -6,7 +6,6 @@
 // The emission nodes hold plan objects with interior mutability, as pietto-emit's own `Arc`s do.
 #![allow(clippy::arc_with_non_send_sync)]
 
-use pyvalue::PyStr;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -37,13 +36,12 @@ use pietto_plan::_project::project_sql_plan::ProjectSQLPlan;
 use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression;
 use pietto_project_base::_project::project_compiled_schema::{
     Address, COLLECT_OPERATOR, CompiledError, Description, MEMBERS, Record, Scalar, ScalarValue,
-    SchemaError, Value, content_pin, declaration_values, encode, fields_of,
+    SchemaError, Value, declaration_values, fields_of,
 };
 use pietto_project_core::_project::model::CompiledProjectInput;
 use pietto_project_core::_project::module_catalog::ProjectDeclarationOccurrence;
 use pietto_project_core::ports::Realization;
 use pietto_project_core::py::BoolOrStr;
-use sha2::{Digest, Sha256};
 
 use crate::_project::project_compiled_verification::{
     MEMBER_KINDS, bool_or_str_json, canonical, dict_json,
@@ -191,49 +189,12 @@ pub(crate) fn physical(realization: &Realization) -> R<String> {
     String::from_utf8(canonical(&document)?).map_err(|_| SchemaError::Python("UnicodeDecodeError"))
 }
 
-/// `json.dumps(text)` (ASCII-only).
-fn json_text(text: &PyStr) -> String {
-    let mut out = String::from("\"");
-    for point in text.code_points() {
-        match char::from_u32(point) {
-            Some('"') => out.push_str("\\\""),
-            Some('\\') => out.push_str("\\\\"),
-            Some('\n') => out.push_str("\\n"),
-            Some('\r') => out.push_str("\\r"),
-            Some('\t') => out.push_str("\\t"),
-            Some('\u{8}') => out.push_str("\\b"),
-            Some('\u{c}') => out.push_str("\\f"),
-            Some(c) if (0x20..=0x7e).contains(&point) => out.push(c),
-            Some(c) => {
-                let mut units = [0u16; 2];
-                for unit in c.encode_utf16(&mut units) {
-                    out.push_str(&format!("\\u{unit:04x}"));
-                }
-            }
-            // A lone surrogate is one `\uXXXX`, as `ensure_ascii` writes it.
-            None => out.push_str(&format!("\\u{point:04x}")),
-        }
-    }
-    out.push('"');
-    out
-}
-
 /// py: line 58
 pub fn _logical(value: &pietto_semantic::semantic::model::ValueType) -> Value {
     tuple(vec![
         s(&value.resolved_type.name),
         s(value.nullability.value()),
     ])
-}
-
-/// py: `_project/project_compiled_build.py:50`
-#[derive(Debug)]
-pub struct CompiledBuild {
-    pub root: Arc<CompiledProjectInput>,
-    pub payload: Vec<u8>,
-    pub pin: String,
-    pub producer: String,
-    pub compatibility: Vec<Value>,
 }
 
 /// What a body reads (`_Export.producer`): a bound source, a generated unit or a CTE body of
@@ -553,12 +514,11 @@ pub struct _Export<'a, E: ExecArtifactPort> {
     any_uses: HashMap<usize, Address>,
     requirement_anchors: IndexMap<usize, Vec<Address>>,
     pub compatibility: Vec<Value>,
-    pub producer_identity: String,
 }
 
 impl<'a, E: ExecArtifactPort> _Export<'a, E> {
     /// py: line 63. `compatibility` is `supported_compatibility()`, the composition root's
-    /// context value (crate-dag 4.2), as for `load_compiled`. `build_compiled` sets `guarded`
+    /// context value (crate-dag 4.2). `build_compiled` sets `guarded`
     /// (Python's `guarded is not None`) and `refinement` (the verified refinement's facts).
     pub fn new(
         ast: &'a Ast,
@@ -583,43 +543,10 @@ impl<'a, E: ExecArtifactPort> _Export<'a, E> {
             .ok_or(SchemaError::Python("AttributeError"))?
             ._authority
             .parse_result;
-        let origins = pietto_project_core::_project::trusted_source::require_trusted_sources(
+        pietto_project_core::_project::trusted_source::require_trusted_sources(
             &parsed.trusted_source_snapshots,
         )
         .map_err(|_| SchemaError::Python("TypeError"))?;
-        // json.dumps((compatibility, origins), separators=(",", ":"))
-        let mut identity = String::from("[[");
-        for (i, item) in compatibility.iter().enumerate() {
-            if i > 0 {
-                identity.push(',');
-            }
-            match item {
-                Value::Int(n) => identity.push_str(&n.to_string()),
-                Value::Str(t) => identity.push_str(&json_text(&PyStr::from(t))),
-                Value::Path(t) => identity.push_str(&json_text(t)),
-                _ => return Err(SchemaError::Python("TypeError")),
-            }
-        }
-        identity.push_str("],[");
-        for (i, source) in origins.iter().enumerate() {
-            if i > 0 {
-                identity.push(',');
-            }
-            identity.push_str(&format!(
-                "[{},{},{}]",
-                source.position(),
-                json_text(&source.path()),
-                json_text(&PyStr::from(&source.sha256))
-            ));
-        }
-        identity.push_str("]]");
-        let mut hasher = Sha256::new();
-        hasher.update(b"pietto.compiled-build.v1\0");
-        hasher.update(identity.as_bytes());
-        hasher.update(&request.accepted_bytes);
-        let producer_identity = (hasher.finalize().iter())
-            .map(|b| format!("{b:02x}"))
-            .collect();
         Ok(Self {
             ast,
             artifact,
@@ -654,7 +581,6 @@ impl<'a, E: ExecArtifactPort> _Export<'a, E> {
             any_uses: HashMap::new(),
             requirement_anchors: IndexMap::new(),
             compatibility,
-            producer_identity,
         })
     }
 
@@ -3013,7 +2939,7 @@ pub fn build_compiled<E: ExecArtifactPort>(
     exec: &E,
     compatibility: Vec<Value>,
     check: Arc<dyn pietto_project_core::ports::DescriptionCheck>,
-) -> R<CompiledBuild> {
+) -> R<Arc<CompiledProjectInput>> {
     // `_Export.__init__`'s `self.view = inspect(artifact, guarded)`; `verify_export` reads its own.
     (exec.inspect(artifact, guarded)).map_err(|_| SchemaError::Python("BindingError"))?;
     let refined = match refinement {
@@ -3112,22 +3038,7 @@ pub fn build_compiled<E: ExecArtifactPort>(
             .description
     };
     crate::_project::project_compiled_verification::verify_description(&description, exec)?;
-    let raw = encode(&description)?;
-    let pin = content_pin(&raw)?;
-    let root = CompiledProjectInput::new(
-        Arc::new(description.clone()),
-        pin.clone(),
-        description.producer.clone(),
-        description.compatibility.clone(),
-        check,
-    )?;
-    Ok(CompiledBuild {
-        root,
-        payload: raw,
-        pin,
-        producer: description.producer.clone(),
-        compatibility: description.compatibility,
-    })
+    CompiledProjectInput::new(Arc::new(description), check)
 }
 
 impl<E: ExecArtifactPort> _Export<'_, E> {
@@ -3795,7 +3706,6 @@ impl<E: ExecArtifactPort> _Export<'_, E> {
             .collect();
         Ok(Description {
             compatibility: self.compatibility.clone(),
-            producer: self.producer_identity.clone(),
             query,
             members,
         })

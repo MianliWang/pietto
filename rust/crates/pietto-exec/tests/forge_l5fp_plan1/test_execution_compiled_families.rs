@@ -9,7 +9,6 @@
 use std::sync::Arc;
 
 use pietto_compiled::_project::project_compiled_build::build_compiled;
-use pietto_compiled::_project::project_compiled_loading::load_compiled;
 use pietto_compiled::_project::project_compiled_lowering::emit_compiled;
 use pietto_compiled::ports::DescriptionCheckImpl;
 use pietto_emit::_project::project_scalar_meaning::acquire_scalar_meaning;
@@ -289,7 +288,7 @@ fn test_original_guard_preparation_closure() {
         let values: Vec<PyValue> = (base.fixed_values.iter())
             .map(|f| (&f.value).into())
             .collect();
-        let built = build_compiled(
+        let root = build_compiled(
             &base.arena,
             base,
             Some(&original),
@@ -299,16 +298,6 @@ fn test_original_guard_preparation_closure() {
             check(),
         )
         .unwrap_or_else(|e| panic!("{at}: build_compiled {e:?}"));
-        let root = load_compiled(
-            &built.payload,
-            &built.pin,
-            &built.producer,
-            &built.compatibility,
-            &supported(),
-            check(),
-            &ExecArtifactPortImpl,
-        )
-        .unwrap_or_else(|e| panic!("{at}: load_compiled {e:?}"));
         let (lowered, scope) = emit_compiled(&root, &values, None, &ExecArtifactPortImpl)
             .unwrap_or_else(|e| panic!("{at}: emit_compiled {e:?}"));
         let (obligations_, enforcement) = scope.unwrap_or_else(|| panic!("{at}: a guarded root"));
@@ -438,6 +427,7 @@ fn test_a_join_onto_a_materialized_input_replays_its_single_match_as_live() {
             (items.iter())
                 .map(|item| match item {
                     Compiled::Str(s) => str_(s),
+                    Compiled::Path(path) => Value::Str(path.clone()),
                     Compiled::Int(n) => int(*n),
                     other => panic!("a location part {other:?}"),
                 })
@@ -468,7 +458,7 @@ fn test_a_join_onto_a_materialized_input_replays_its_single_match_as_live() {
             crate::s(field("sql")).as_bytes(),
             "{at}: the oracle's SQL"
         );
-        let built = build_compiled(
+        let root = build_compiled(
             &base.arena,
             base,
             Some(&guarded),
@@ -478,16 +468,6 @@ fn test_a_join_onto_a_materialized_input_replays_its_single_match_as_live() {
             check(),
         )
         .unwrap_or_else(|e| panic!("{at}: build_compiled {e:?}"));
-        let root = load_compiled(
-            &built.payload,
-            &built.pin,
-            &built.producer,
-            &built.compatibility,
-            &supported(),
-            check(),
-            &ExecArtifactPortImpl,
-        )
-        .unwrap_or_else(|e| panic!("{at}: load_compiled {e:?}"));
         let (candidate, _) = emit_compiled(&root, &[], None, &ExecArtifactPortImpl)
             .unwrap_or_else(|e| panic!("{at}: emit_compiled {e:?}"));
         assert_eq!(candidate.rendered.sql, base.rendered.sql, "{at}: replay");

@@ -9,16 +9,13 @@ use std::hash::{Hash, Hasher};
 use std::sync::LazyLock;
 
 use indexmap::IndexMap;
-use pyvalue::json::{DumpsOptions, Key, Value as Json};
+use pyvalue::json::{Key, Value as Json, dumps_canonical};
 use pyvalue::json_read::{HookCost, Hooks};
 use pyvalue::{PyInt, PyStr};
 use sha2::{Digest, Sha256};
 
-/// py: `_project/project_compiled_schema.py:15`
-pub const FORMAT: &str = "pietto.compiled-execution.v1";
-
-/// py: `_project/project_compiled_schema.py:19`
-pub const PARAMETERIZED_FORMAT: &str = "pietto.compiled-execution.v2";
+/// The marker of a query bundle's bytes.
+pub const FORMAT: &str = "pietto.compiled-execution.v3";
 
 /// py: `_project/project_compiled_schema.py:29`
 pub const VERSIONS: [i64; 4] = [8, 1, 8, 1];
@@ -50,6 +47,8 @@ pub const MAX_FIELDS: usize = 512;
 pub const MAX_TEXT_BYTES: usize = 1024 * 1024;
 /// py: `_project/project_compiled_schema.py:39`
 pub const CONTENT_DOMAIN: &[u8] = b"pietto.compiled-execution.content.v1\0";
+/// The hash domain of a producer record.
+pub const BUILD_DOMAIN: &[u8] = b"pietto.compiled-build.v2\0";
 
 pub const FIELDS: &[(&str, &[&str])] = &[
     (
@@ -628,7 +627,6 @@ impl Record {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Description {
     pub compatibility: Vec<Value>,
-    pub producer: String,
     pub query: Address,
     pub members: Vec<(String, Vec<Record>)>,
 }
@@ -818,68 +816,6 @@ pub fn _read(value: &Json) -> Result<Value, CompiledError> {
     })
 }
 
-/// py: `_project/project_compiled_schema.py:373`
-pub fn encode(description: &Description) -> Result<Vec<u8>, CompiledError> {
-    let parameterized = description.records().any(|r| r.address.kind == "parameter");
-    let text = |s: &str| Json::Str(PyStr::from(s));
-    let mut members = Vec::with_capacity(description.members.len());
-    for (name, records) in &description.members {
-        let mut wired = Vec::with_capacity(records.len());
-        for r in records {
-            wired.push(Json::Array(vec![
-                text(&r.address.kind),
-                json_int(r.address.position),
-                Json::Array(r.values.iter().map(_wire).collect::<Result<_, _>>()?),
-            ]));
-        }
-        members.push(Json::Array(vec![text(name), Json::Array(wired)]));
-    }
-    let document = Json::Object(vec![
-        (
-            Key::Str(PyStr::from("format")),
-            text(if parameterized {
-                PARAMETERIZED_FORMAT
-            } else {
-                FORMAT
-            }),
-        ),
-        (
-            Key::Str(PyStr::from("compatibility")),
-            Json::Array(
-                description
-                    .compatibility
-                    .iter()
-                    .map(_wire)
-                    .collect::<Result<_, _>>()?,
-            ),
-        ),
-        (
-            Key::Str(PyStr::from("producer")),
-            text(&description.producer),
-        ),
-        (
-            Key::Str(PyStr::from("query")),
-            Json::Array(vec![
-                text(&description.query.kind),
-                json_int(description.query.position),
-            ]),
-        ),
-        (Key::Str(PyStr::from("members")), Json::Array(members)),
-    ]);
-    let options = DumpsOptions {
-        ensure_ascii: false,
-        sort_keys: false,
-        allow_nan: false,
-        compact: true,
-    };
-    let dumped = pyvalue::json::dumps(&document, &options)
-        .map_err(|_| CompiledError::new("COMPILED_ENCODING"))?;
-    dumped
-        .as_str()
-        .map(|s| s.as_bytes().to_vec())
-        .ok_or_else(|| CompiledError::new("COMPILED_ENCODING"))
-}
-
 /// Remove the quoted spans exactly as `_QUOTED.sub(b"", raw)` does: a backslash escapes any next
 /// byte and an unterminated tail stays quoted.
 fn unquoted(raw: &[u8]) -> Vec<u8> {
@@ -902,9 +838,6 @@ fn unquoted(raw: &[u8]) -> Vec<u8> {
     out
 }
 
-/// py: `_project/project_compiled_schema.py:431`
-pub const _FAST_BYTES: usize = 1 << 20;
-
 /// py: `_project/project_compiled_schema.py:434`: whether no array or object of JSON bytes nests
 /// deeper than `bound`, counting brackets outside quoted spans without recursion.
 #[must_use]
@@ -926,90 +859,15 @@ pub fn nests_within(raw: &[u8], bound: i64) -> bool {
     deepest.unwrap_or(0) <= bound
 }
 
-/// py: `_project/project_compiled_schema.py:448`: accept-only: unquoted brackets balanced and at
-/// most `MAX_DEPTH` deep.
-#[must_use]
-pub fn _shallow(raw: &[u8]) -> bool {
-    let mut nest: Vec<u8> = unquoted(raw)
-        .into_iter()
-        .filter_map(|b| match b {
-            b'[' | b'{' => Some(b'['),
-            b']' | b'}' => Some(b']'),
-            _ => None,
-        })
-        .collect();
-    for _ in 0..MAX_DEPTH {
-        if nest.is_empty() {
-            return true;
-        }
-        // `bytes.replace(b"[]", b"")`: one left-to-right pass of non-overlapping matches.
-        let mut next = Vec::with_capacity(nest.len());
-        let mut i = 0;
-        while i < nest.len() {
-            if nest[i] == b'[' && nest.get(i + 1) == Some(&b']') {
-                i += 2;
-            } else {
-                next.push(nest[i]);
-                i += 1;
-            }
-        }
-        nest = next;
-    }
-    nest.is_empty()
-}
-
-/// py: `_project/project_compiled_schema.py:458`
-pub fn _bounded(raw: &[u8]) -> Result<(), CompiledError> {
+/// py: `_project/project_compiled_schema.py:490`: the same finite JSON boundary for a query bundle
+/// and embedded contracts.
+pub fn json_value(raw: &[u8]) -> Result<Json, CompiledError> {
     if raw.is_empty() || raw.len() > MAX_BYTES {
         return compiled("COMPILED_BYTE_LIMIT");
     }
-    if raw.len() <= _FAST_BYTES && _shallow(raw) {
-        return Ok(());
+    if !nests_within(raw, MAX_DEPTH as i64) {
+        return compiled("COMPILED_DEPTH_LIMIT");
     }
-    _bounded_scan(raw)
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Calls of [`_bounded_scan`] on this thread (test-only, L5-FORGE-INDEX Q2 (b)).
-    pub(crate) static BOUNDED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// py: `_project/project_compiled_schema.py:466`
-pub fn _bounded_scan(raw: &[u8]) -> Result<(), CompiledError> {
-    #[cfg(test)]
-    BOUNDED_SCANS.with(|n| n.set(n.get() + 1));
-    let (mut depth, mut quoted, mut escaped) = (0usize, false, false);
-    for &byte in raw {
-        if quoted {
-            if escaped {
-                escaped = false;
-            } else if byte == 92 {
-                escaped = true;
-            } else if byte == 34 {
-                quoted = false;
-            }
-        } else if byte == 34 {
-            quoted = true;
-        } else if byte == 91 || byte == 123 {
-            depth += 1;
-            if depth > MAX_DEPTH {
-                return compiled("COMPILED_DEPTH_LIMIT");
-            }
-        } else if byte == 93 || byte == 125 {
-            if depth == 0 {
-                return compiled("COMPILED_JSON");
-            }
-            depth -= 1;
-        }
-    }
-    Ok(())
-}
-
-/// py: `_project/project_compiled_schema.py:490`: the same finite JSON boundary for the envelope
-/// and embedded contracts.
-pub fn json_value(raw: &[u8]) -> Result<Json, CompiledError> {
-    _bounded(raw)?;
     let text = std::str::from_utf8(raw).map_err(|_| CompiledError::new("COMPILED_JSON"))?;
     // A hook's CompiledError passes through `json.loads` unchanged.
     let raised: std::cell::Cell<Option<&'static str>> = std::cell::Cell::new(None);
@@ -1092,99 +950,201 @@ fn int_of(value: &PyInt) -> Option<i64> {
     value.decimal_unlimited().parse().ok()
 }
 
-/// py: `_project/project_compiled_schema.py:521`
-pub fn decode(raw: &[u8]) -> Result<Description, CompiledError> {
-    let value = json_value(raw)?;
-    let header = ["format", "compatibility", "producer", "query", "members"];
-    let Json::Object(pairs) = &value else {
-        return compiled("COMPILED_HEADER");
+/// The values of an object with exactly the members `names`, in their order.
+fn members_of<'a, const N: usize>(value: &'a Json, names: &[&str; N]) -> Option<[&'a Json; N]> {
+    let Json::Object(pairs) = value else {
+        return None;
     };
-    if pairs.len() != header.len()
-        || !pairs
-            .iter()
-            .zip(header)
-            .all(|((k, _), h)| matches!(k, Key::Str(s) if s.as_str() == Some(h)))
-    {
-        return compiled("COMPILED_HEADER");
-    }
-    let field = |i: usize| &pairs[i].1;
-    if !matches!(json_str(field(0)), Some(FORMAT | PARAMETERIZED_FORMAT)) {
-        return compiled("COMPILED_FORMAT");
-    }
-    let producer = match json_str(field(2)) {
-        Some(p) if !p.is_empty() => p.to_owned(),
-        _ => return compiled("COMPILED_PRODUCER"),
-    };
-    let Json::Array(members) = field(4) else {
-        return compiled("COMPILED_MEMBERS");
-    };
-    if members.len() != MEMBERS.len() {
-        return compiled("COMPILED_MEMBERS");
-    }
-    let (mut decoded, mut records) = (Vec::with_capacity(MEMBERS.len()), 0usize);
-    for (expected, member) in MEMBERS.iter().zip(members) {
-        let Json::Array(member) = member else {
-            return compiled("COMPILED_MEMBERS");
+    let named = pairs.len() == N
+        && (pairs.iter().zip(names))
+            .all(|((key, _), name)| matches!(key, Key::Str(key) if key.as_str() == Some(name)));
+    let values: Vec<&Json> = pairs.iter().filter(|_| named).map(|(_, v)| v).collect();
+    values.try_into().ok()
+}
+
+/// Q17: all that a compiled query is a function of, with the installed code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompileInputs {
+    /// The path and source text of each module in the query's import closure, in path order.
+    pub modules: Vec<(PyStr, String)>,
+    /// The emission contract trimmed to what the query reads, as canonical JSON.
+    pub contract: Vec<u8>,
+    pub module: PyStr,
+    pub kind: String,
+    pub name: PyStr,
+    pub dialect: String,
+    pub literal_policy: String,
+}
+
+impl CompileInputs {
+    /// The canonical JSON of the inputs, with the code identity that compiles them.
+    ///
+    /// # Errors
+    /// `bundle_inputs_unrepresentable` for inputs that [`Self::decode`] would refuse.
+    pub fn encode(&self, compatibility: &str) -> Result<Vec<u8>, CompiledError> {
+        let unrepresentable = || CompiledError::new("bundle_inputs_unrepresentable");
+        let text = |text: &str| Json::Str(PyStr::from(text));
+        let object = |members: Vec<(&str, Json)>| {
+            Json::Object(
+                (members.into_iter())
+                    .map(|(key, value)| (Key::Str(PyStr::from(key)), value))
+                    .collect(),
+            )
         };
-        let [name, Json::Array(items)] = member.as_slice() else {
-            return compiled("COMPILED_MEMBERS");
+        let modules = (self.modules.iter())
+            .map(|(path, source)| {
+                object(vec![
+                    ("path", Json::Str(path.clone())),
+                    ("source", text(source)),
+                ])
+            })
+            .collect();
+        let document = object(vec![
+            ("compatibility", text(compatibility)),
+            (
+                "contract",
+                json_value(&self.contract).map_err(|_| unrepresentable())?,
+            ),
+            ("dialect", text(&self.dialect)),
+            ("format", text(FORMAT)),
+            ("literal_policy", text(&self.literal_policy)),
+            ("modules", Json::Array(modules)),
+            (
+                "query",
+                object(vec![
+                    ("kind", text(&self.kind)),
+                    ("module", Json::Str(self.module.clone())),
+                    ("name", Json::Str(self.name.clone())),
+                ]),
+            ),
+        ]);
+        let raw = dumps_canonical(&document).map_err(|_| unrepresentable())?;
+        match Self::decode(&raw) {
+            Ok((inputs, _)) if inputs == *self => Ok(raw),
+            _ => Err(unrepresentable()),
+        }
+    }
+
+    /// The inputs that a query bundle's bytes hold and the code identity they name.
+    ///
+    /// # Errors
+    /// `bundle_format_mismatch` for any bytes that [`Self::encode`] does not write.
+    pub fn decode(raw: &[u8]) -> Result<(Self, String), CompiledError> {
+        Self::read(raw).ok_or_else(|| CompiledError::new("bundle_format_mismatch"))
+    }
+
+    fn read(raw: &[u8]) -> Option<(Self, String)> {
+        let value = json_value(raw).ok()?;
+        let owned = |value: &Json| json_str(value).map(str::to_owned);
+        let path = |value: &Json| owned(value).map(PyStr::from);
+        let [
+            compatibility,
+            contract @ Json::Object(_),
+            dialect,
+            format,
+            literal_policy,
+            Json::Array(modules),
+            query,
+        ] = members_of(
+            &value,
+            &[
+                "compatibility",
+                "contract",
+                "dialect",
+                "format",
+                "literal_policy",
+                "modules",
+                "query",
+            ],
+        )?
+        else {
+            return None;
         };
-        if json_str(name) != Some(*expected) {
-            return compiled("COMPILED_MEMBERS");
-        }
-        let mut group = Vec::with_capacity(items.len());
-        for record in items {
-            records += 1;
-            if records > MAX_RECORDS {
-                return compiled("COMPILED_RECORD_LIMIT");
-            }
-            let Json::Array(parts) = record else {
-                return compiled("COMPILED_RECORD");
-            };
-            if parts.len() != 3 {
-                return compiled("COMPILED_RECORD");
-            }
-            let address = address_read(&parts[..2])?;
-            let fields = _read(&parts[2])?;
-            let expected_len = fields_of(&address.kind).map_or(0, <[_]>::len);
-            let values = match fields {
-                Value::Tuple(values) if values.len() == expected_len => values,
-                _ => return compiled("COMPILED_FIELDS"),
-            };
-            group.push(Record { address, values });
-        }
-        decoded.push(((*expected).to_owned(), group));
+        let modules = (modules.iter())
+            .map(|module| {
+                let [at, source] = members_of(module, &["path", "source"])?;
+                Some((path(at)?, owned(source)?))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let [kind, module, name] = members_of(query, &["kind", "module", "name"])?;
+        let inputs = Self {
+            modules,
+            contract: dumps_canonical(contract).ok()?,
+            module: path(module)?,
+            kind: owned(kind)?,
+            name: path(name)?,
+            dialect: owned(dialect)?,
+            literal_policy: owned(literal_policy)?,
+        };
+        // One text for one set of inputs, so the producer names exactly one.
+        (json_str(format) == Some(FORMAT)
+            && matches!(inputs.kind.as_str(), "table" | "query")
+            && matches!(inputs.dialect.as_str(), "postgres" | "mysql")
+            && matches!(inputs.literal_policy.as_str(), "preserve" | "bind-safe")
+            && inputs.modules.windows(2).all(|pair| pair[0].0 < pair[1].0)
+            && dumps_canonical(&value).ok()? == raw)
+            .then_some((inputs, owned(compatibility)?))
     }
-    let Value::Tuple(compatibility) = _read(field(1))? else {
-        return compiled("COMPILED_COMPATIBILITY");
-    };
-    let Json::Array(query) = field(3) else {
-        return compiled("COMPILED_ADDRESS");
-    };
-    let result = Description {
-        compatibility,
-        producer,
-        query: address_read(query)?,
-        members: decoded,
-    };
-    if encode(&result)? != raw {
-        return compiled("COMPILED_CANONICAL");
+}
+
+/// A query bundle: the bytes and the three records a caller accepts them by.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct QueryBundle {
+    pub payload: Vec<u8>,
+    pub pin: String,
+    pub producer: String,
+    pub compatibility: String,
+}
+
+impl QueryBundle {
+    /// The bundle of `inputs`, compiled by the code that `compatibility` names.
+    ///
+    /// # Errors
+    /// [`CompileInputs::encode`]'s.
+    pub fn new(inputs: &CompileInputs, compatibility: &str) -> Result<Self, CompiledError> {
+        let payload = inputs.encode(compatibility)?;
+        Ok(Self {
+            pin: content_pin(&payload),
+            producer: producer(&payload),
+            compatibility: compatibility.to_owned(),
+            payload,
+        })
     }
-    Ok(result)
+
+    /// py: `execution/_query.py:167`
+    #[must_use]
+    pub fn __repr__(&self) -> String {
+        let r = |s: &str| pyvalue::repr::repr_str(&PyStr::from(s));
+        format!(
+            "QueryBundle(payload=<{} bytes>, pin={}, producer={}, compatibility={})",
+            self.payload.len(),
+            r(&self.pin),
+            r(&self.producer),
+            r(&self.compatibility)
+        )
+    }
+}
+
+fn digest(parts: &[&[u8]]) -> String {
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update(part);
+    }
+    (hasher.finalize().iter())
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// py: `_project/project_compiled_schema.py:581`
-pub fn content_pin(raw: &[u8]) -> Result<String, CompiledError> {
-    _bounded(raw)?;
-    let mut hasher = Sha256::new();
-    hasher.update(CONTENT_DOMAIN);
-    hasher.update((raw.len() as u64).to_be_bytes());
-    hasher.update(raw);
-    Ok(hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect())
+#[must_use]
+pub fn content_pin(raw: &[u8]) -> String {
+    digest(&[CONTENT_DOMAIN, &(raw.len() as u64).to_be_bytes(), raw])
+}
+
+/// The producer record of a query bundle's bytes: the inputs and the code they were compiled from.
+#[must_use]
+pub fn producer(raw: &[u8]) -> String {
+    digest(&[BUILD_DOMAIN, raw])
 }
 
 /// py: `_project/project_compiled_schema.py:588`: the exact `declaration` record values of one

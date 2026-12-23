@@ -2,16 +2,21 @@
 //! exec baseline input that compiles a query: `tools/execution/dump_compile.py` wrote
 //! `tests/fixtures/compile.vectors` (or `PIETTO_COMPILE_VECTORS`); the inputs are read from the
 //! exec baseline (`tests/fixtures/projects`). A compiled query is also exported, and its bundle
-//! loaded under its own records, a wrong pin, a wrong compatibility and less its last byte.
+//! loaded under its own records, a wrong pin, a wrong compatibility and less its last byte. A
+//! recorded export holds the compiled description, so the text of the live one is compared with it.
 //! The fixtures' MySQL facts hold the statement's optimizer hint, added by hand.
 
 #[path = "common/projects.rs"]
 mod projects;
 
+use pietto_exec::py::ArtifactFields;
 use pietto_execution::execution::_errors::{Failure, failure};
 use pietto_execution::execution::{_query, _sqlite};
 use pietto_execution::py::{Instance, Value};
-use pietto_project_base::_project::project_compiled_schema::{VERSIONS, Value as CompiledValue};
+use pietto_project_base::_project::project_compiled_schema::{
+    VERSIONS, Value as CompiledValue, content_pin,
+};
+use pietto_project_base::_project::recorded_payload;
 use pyvalue::json::{Key, Value as Json};
 use pyvalue::{PyInt, PyStr};
 use sha2::{Digest, Sha256};
@@ -332,6 +337,26 @@ fn compile_query_matches_the_oracle() {
             },
         )];
         if let Ok(q) = compiled {
+            let (recorded, producer) = match (&line, &q._template) {
+                (Json::Object(items), _query::Template::Live(template)) => {
+                    let export = (items.iter())
+                        .find(|(k, _)| matches!(k, Key::Str(s) if s.as_str() == Some("export")));
+                    let producer = match export {
+                        Some((_, Json::Array(export))) if export.len() == 6 => match &export[4] {
+                            Json::Str(producer) => producer.as_str().unwrap().to_owned(),
+                            _ => panic!("producer"),
+                        },
+                        _ => String::new(),
+                    };
+                    let ArtifactFields::Compiled(artifact) = template.artifact.fields() else {
+                        panic!("a compiled artifact")
+                    };
+                    let root = &artifact.request.verification.completed.root;
+                    let text = recorded_payload::encode(&root.description, &producer).unwrap();
+                    (text, producer)
+                }
+                _ => Default::default(),
+            };
             let object = Value::Object(Instance::CompiledQuery(q));
             match _query::export_bundle(&object) {
                 Err(e) => got.push(("export", rejected(&e.failure))),
@@ -340,10 +365,10 @@ fn compile_query_matches_the_oracle() {
                         "export",
                         Json::Array(vec![
                             s("bundle"),
-                            sha(&bundle.payload),
-                            int(i64::try_from(bundle.payload.len()).unwrap()),
-                            s(&bundle.pin),
-                            s(&bundle.producer),
+                            sha(&recorded),
+                            int(i64::try_from(recorded.len()).unwrap()),
+                            s(&content_pin(&recorded)),
+                            s(&producer),
                             s(&bundle.compatibility),
                         ]),
                     ));
@@ -389,6 +414,21 @@ fn compile_query_matches_the_oracle() {
             })
             .collect();
         duckdb_expectations(input.as_str().unwrap(), &mut want);
+        if let Some(("load", Json::Array(loads))) = want.last_mut() {
+            for load in loads {
+                let Json::Array(load) = load else {
+                    panic!("load")
+                };
+                for word in load {
+                    // Q17 gave a bundle's refusals new words.
+                    if *word == s("COMPILED_CONTENT_PIN") {
+                        *word = s("bundle_pin_mismatch");
+                    } else if *word == s("PUBLIC_BUNDLE_CODE_IDENTITY") {
+                        *word = s("accepted_compatibility_mismatch");
+                    }
+                }
+            }
+        }
         if got == want {
             equal += 1;
         } else {
@@ -432,8 +472,16 @@ fn compile_query_matches_the_oracle() {
 
 #[test]
 fn live_plan_verification_is_reused_only_within_the_compilation() {
-    use pietto_project_base::_project::project_verification_scope::audit::audited;
+    use pietto_project_base::_project::project_verification_scope::audit::{Audit, audited};
 
+    // How often each complete check ran.
+    let misses = |audit: &Audit| {
+        let mut ran = std::collections::BTreeMap::new();
+        for (check, _) in audit.calls.iter().filter(|(_, hit)| !hit) {
+            *ran.entry(*check).or_insert(0) += 1;
+        }
+        ran
+    };
     let root = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/postgres-project"
@@ -457,7 +505,7 @@ fn live_plan_verification_is_reused_only_within_the_compilation() {
                 &supported,
             )
         });
-        compiled.unwrap();
+        let compiled = compiled.unwrap();
         assert!(audit.divergences.is_empty(), "{:?}", audit.divergences);
         // This project has one plan. Each new call must check it before reusing any mark.
         let mut checks = audit.calls.iter().filter_map(|&(name, hit)| {
@@ -466,6 +514,25 @@ fn live_plan_verification_is_reused_only_within_the_compilation() {
         assert_eq!(checks.next(), Some(false));
         assert_eq!(checks.next(), Some(true));
         assert!(checks.all(|hit| hit));
+        // An export and a load compile once more, and check each subject once, as this compile did.
+        let compiling = misses(&audit);
+        let query = Value::Object(Instance::CompiledQuery(compiled));
+        let (bundle, exporting) = audited(|| _query::export_bundle(&query));
+        let bundle = bundle.unwrap();
+        let (loaded, loading) = audited(|| {
+            _query::load_bundle(
+                &Value::Bytes(bundle.payload.clone()),
+                &text(&bundle.pin),
+                &text(&bundle.producer),
+                &text(&bundle.compatibility),
+                &supported,
+            )
+        });
+        loaded.unwrap();
+        for audit in [exporting, loading] {
+            assert!(audit.divergences.is_empty(), "{:?}", audit.divergences);
+            assert_eq!(misses(&audit), compiling);
+        }
     }
 }
 
@@ -566,10 +633,10 @@ fn a_raised_code_identity_refuses_where_the_build_reads_it() {
 }
 
 /// D-L3N2-1 (R-W9-54's remainder, PL.139 (1)): the same stray on `load_bundle`. Python's
-/// `accept_bundle` computes `supported_compatibility()` first, past only the argument checks, so
+/// `load_template` reads `supported_compatibility()` first, past only the argument checks, so
 /// every call with well-typed records is refused with what it raised (the pure failure above),
 /// whatever the bytes and the pin. With no values the load refuses each such call
-/// `PUBLIC_BUNDLE_CODE_IDENTITY` and nothing later, which the shell replays as what it raised;
+/// `accepted_compatibility_mismatch` and nothing later, which the shell replays as what it raised;
 /// only the argument checks' refusals come first, and the shell passes those through
 /// (`stage2/prep/l3strayfix/repro_fields.py`).
 #[test]
@@ -612,7 +679,7 @@ fn a_raised_code_identity_refuses_every_bundle_past_the_argument_checks() {
         duplicate_key: None,
         code: "PIE-R1005".into(),
         category: "CODE_IDENTITY".into(),
-        detail: Some("PUBLIC_BUNDLE_CODE_IDENTITY".into()),
+        detail: Some("accepted_compatibility_mismatch".into()),
         phase: None,
         sqlstate: None,
         cause: Some("CompiledError".into()),

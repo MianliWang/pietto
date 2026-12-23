@@ -5,10 +5,10 @@ reference release (``tests/conformance/README.md``), its ``exec`` cells the
 in-process execution sessions: ``corpus/manifest.json``,
 ``corpus/inputs.jsonl``, ``corpus/cells/*.jsonl``, ``golden/index/*.jsonl``
 (one row per cell: exit code, part digests and the
-``pietto-conformance-outcome-1`` digest), ``golden/masks.jsonl`` (the masked
-stdout digest of each cell whose stdout carries a well-formed producer
-identity), ``layout.jsonl`` (each tree input's files and links) and ``blobs/<sha256>``
-(every distinct input file once). It is binary, so Git's ``* text=auto
+``pietto-conformance-outcome-1`` digest), ``layout.jsonl`` (each tree input's files
+and links) and ``blobs/<sha256>`` (every distinct input file once); its
+``golden/masks.jsonl`` gives way to ``tests/conformance/masks.jsonl``, the digest of each
+stdout that prints a query bundle, its bundle frames empty. The pack is binary, so Git's ``* text=auto
 eol=lf`` never rewrites an input's line endings. ``materialize`` writes the
 selected cells' baseline and inputs out; ``Corpus`` loads it and cross-checks
 it, and checks every input against its digest before any cell runs. A cell
@@ -31,6 +31,7 @@ from typing import Callable
 
 CONFORMANCE = Path(__file__).resolve().parent / "conformance"
 PACK = CONFORMANCE / "corpus.tar.xz"
+MASKS = CONFORMANCE / "masks.jsonl"
 REGISTER = CONFORMANCE / "register.toml"
 SCHEMAS = ("conformance-manifest-1", "conformance-manifest-1-draft")
 KINDS = ("cli", "api", "lsp", "exec")
@@ -128,6 +129,7 @@ def pack_members(pack: Path = PACK) -> dict[str, bytes]:
             extracted = tar.extractfile(member)
             assert extracted is not None
             members[member.name] = extracted.read()
+    members["golden/masks.jsonl"] = MASKS.read_bytes()
     return members
 
 

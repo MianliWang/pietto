@@ -357,7 +357,7 @@ pub fn join_contract(target: &str) -> (String, ProjectSQLLiteralPolicy) {
 /// `build_compiled(artifact)` of a live artifact.
 pub fn build(
     artifact: &pietto_exec::py::EmissionArtifactOrCompiledEmissionArtifact,
-) -> pietto_compiled::_project::project_compiled_build::CompiledBuild {
+) -> Arc<pietto_project_core::_project::model::CompiledProjectInput> {
     use pietto_compiled::_project::project_compiled_build::build_compiled;
     use pietto_compiled::ports::DescriptionCheckImpl;
     use pietto_exec::ports::ExecArtifactPortImpl;

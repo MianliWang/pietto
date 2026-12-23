@@ -26,6 +26,7 @@ use pietto_exec::_project::project_execution_binding_verification::State;
 use pietto_exec::_project::project_execution_postgres::{OwnerError, PostgresExecution};
 use pietto_exec::_project::project_execution_reader::{ExecutionPayloads, bind_stored_output};
 use pietto_exec::_project::project_execution_source::SourceAdmissions;
+use pietto_exec::_project::project_execution_template::ExecutionTemplate;
 use pietto_exec::_project::project_guard_runtime::GuardedExecutionRequest;
 use pietto_exec::_project::project_refinement_enumeration::{Enumeration, RefinedExecutionRequest};
 use pietto_exec::py::PostgresAccessOrMySQLAccess as Access;
@@ -419,6 +420,10 @@ pub(super) fn setup(tag: &str) -> Option<X> {
 }
 
 fn setup_with(tag: &str, budget: i64) -> Option<X> {
+    setup_over(tag, budget, &forge::small().template)
+}
+
+fn setup_over(tag: &str, budget: i64, template: &Arc<ExecutionTemplate>) -> Option<X> {
     let root = forge::scratch(tag);
     if !forge::qualified(&root) {
         return None;
@@ -427,7 +432,6 @@ fn setup_with(tag: &str, budget: i64) -> Option<X> {
     let _ = ex::PIN_CHECK.set(|_, _, _| Ok(()));
     let workspace =
         forge::create_workspace(&root.join("workspace"), budget, w::FORMAT_V7).expect("create");
-    let template = &forge::small().template;
     let job = forge::text(
         &s::register_job(&workspace, template, &forge::op()).expect("job"),
         "job",
@@ -728,6 +732,40 @@ fn test_policy_and_unit_bounds_refuse_explicitly() {
     assert_eq!(
         terminal(&opened, &first).terminal.as_deref(),
         Some("COMPLETED")
+    );
+}
+
+/// Q17: a worker loads its job by compiling the job's query, so it has the stack that a command
+/// compiles a query on.
+#[test]
+fn a_worker_loads_a_job_of_a_deep_query() {
+    let run = || {
+        let deep = "where id > 1".to_owned() + &" and other is None".repeat(200);
+        let built = forge::compiled_template(&forge::SMALL_SOURCE.replace("where id > 1", &deep));
+        let Some(x) = setup_over("rt-deep", w::DEFAULT_BUDGET, &built.template) else {
+            return;
+        };
+        plan(&x.store.generation, vec![rows(1)]);
+        let unit = rt::Unit {
+            trust: Some(rt::Trust {
+                pin: built.built.pin.clone(),
+                producer: built.built.producer.clone(),
+                ..trust("")
+            }),
+            ..unit_of(&x, "CAPTURE", None)
+        };
+        let opened = runtime(&x, policy());
+        let handle = opened.submit(Arc::new(unit)).expect("submit");
+        assert_eq!(terminal_of(&terminal(&opened, &handle)), "COMPLETED");
+    };
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new().stack_size(rt::WORKER_STACK_BYTES);
+        let thread = thread.spawn_scoped(scope, run).expect("a thread");
+        assert!(thread.join().is_ok());
+    });
+    assert_eq!(
+        rt::WORKER_STACK_BYTES,
+        pietto_cli_core::cli::COMMAND_STACK_BYTES
     );
 }
 

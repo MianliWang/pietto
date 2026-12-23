@@ -6,9 +6,10 @@
 use std::path::{Path, PathBuf};
 
 use pietto_emit::_project::project_sql_emission_cli::{
-    CompileInputs, POLICIES, emit_inputs_as_main, emit_project_with_inputs, serialize_emission,
+    POLICIES, emit_inputs_as_main, emit_project_with_inputs, serialize_emission,
 };
 use pietto_emit::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome;
+use pietto_project_base::_project::project_compiled_schema::CompileInputs;
 use pietto_syntax::source_format::canonical_source;
 use pyvalue::PyStr;
 use pyvalue::hashlib::sha256_hexdigest;
@@ -112,7 +113,9 @@ pub(crate) fn emissions(
         policy,
     );
     let inputs = canonical(&inputs?);
-    let (memory, memory_main_emits) = emit_inputs_as_main(&inputs);
+    let (memory, memory_main_emits, read) = emit_inputs_as_main(&inputs);
+    // The project that is a closure under its trimmed contract reads all of it.
+    assert_eq!(read, Some(inputs.clone()));
     Some((
         inputs,
         (document(&disk), main_emits),
@@ -497,7 +500,7 @@ fn inputs_that_no_project_gives_are_refused() {
     let status = |change: &dyn Fn(&mut CompileInputs)| {
         let mut inputs = whole.clone();
         change(&mut inputs);
-        let (Outcome::EmissionOutcome(outcome), None) = emit_inputs_as_main(&inputs) else {
+        let (Outcome::EmissionOutcome(outcome), None, _) = emit_inputs_as_main(&inputs) else {
             panic!("a PostgreSQL outcome")
         };
         (outcome.status.clone(), outcome.artifact.is_some())

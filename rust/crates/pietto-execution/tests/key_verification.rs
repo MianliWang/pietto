@@ -153,7 +153,7 @@ fn emit(
     dialect: &str,
 ) -> pietto_emit::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission {
     let s = |v: &str| PyStr::from(v);
-    let (outcome, _, _) = emit_live(
+    let (outcome, _, _, _) = emit_live(
         &s(&dir.display().to_string()),
         &s("main.pietto"),
         "query",

@@ -520,7 +520,7 @@ elif case == "dropped":
 elif case == "bundles":
     import hashlib
     def content_pin(raw):
-        # The documented content pin of a compiled execution's records.
+        # The documented content pin of a query bundle's bytes.
         return hashlib.sha256(b"pietto.compiled-execution.content.v1\0"
             + len(raw).to_bytes(8, "big") + raw).hexdigest()
     first, second = pe.export_bundle(query), pe.export_bundle(query)
@@ -531,7 +531,7 @@ elif case == "bundles":
     other = pe.export_bundle(pe.compile_query(config["other"], module="main.pietto",
         kind="table", name="active_items", dialect="postgres",
         emission_contract="contract.json", literal_policy="bind-safe"))
-    tampered = first.payload.replace(b'"1"]', b'"7"]', 1)
+    tampered = first.payload.replace(b"id > 1", b"id > 7", 1)
     sql = b"SELECT * FROM fixture.items"
     def loading(payload, **changes):
         return lambda: pe.load_bundle(payload, **{**records(first), **changes})

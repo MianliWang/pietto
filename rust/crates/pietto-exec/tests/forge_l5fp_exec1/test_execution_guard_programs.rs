@@ -549,7 +549,7 @@ fn test_guarded_query_parameters_keep_one_native_owner_each() {
             Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl)),
         )
         .unwrap_or_else(|e| panic!("build_compiled: {e:?}"));
-        let template = prepare_compiled_template(&built.root, &crate::forge::supported())
+        let template = prepare_compiled_template(&built, &crate::forge::supported())
             .unwrap_or_else(|e| panic!("prepare_compiled_template: {e:?}"));
         let named: Vec<_> = (template.parameters.iter().cloned())
             .zip([int(3), int(4)])

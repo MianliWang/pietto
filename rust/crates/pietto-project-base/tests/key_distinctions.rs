@@ -5,12 +5,13 @@
 //! `grouped_unique` program (`tools/rrepair4/derived_blobs.py`, oracle `venv-3f7b3235`).
 
 use pietto_project_base::_project::project_compiled_schema::{
-    Records, Value, at, decode, predicate_equalities,
+    Records, Value, at, predicate_equalities,
 };
+use pietto_project_base::_project::recorded_payload::decode;
 
 #[test]
 fn an_on_equality_matches_a_key_only_where_it_keeps_distinctions() {
-    let description =
+    let (description, _) =
         decode(include_bytes!("fixtures/grouped_unique.payload")).expect("payload decodes");
     let records: Records = description
         .records()

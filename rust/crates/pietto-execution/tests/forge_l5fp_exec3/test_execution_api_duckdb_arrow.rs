@@ -362,6 +362,8 @@ fn test_check_seven_refuses_a_forged_template_and_another_code_identity() {
         _slots: p._slots.clone(),
         _parameters: p._parameters.clone(),
         _package_root: p._package_root,
+        _inputs: None,
+        _bundled: Default::default(),
     };
     let (code, detail, _) = refusal(run(&Arc::new(copy), &access, &arguments, &supported()));
     assert_eq!(

@@ -3,7 +3,7 @@
 
 use pietto_syntax::cst::Ch;
 use pietto_syntax::parser_api::{_parse_contained, ParseTree, Reading};
-use pietto_syntax::source_format::{canonical_source, format_source};
+use pietto_syntax::source_format::{canonical_source, format_source, is_canonical_source};
 use pietto_syntax::source_migration::migrate_source;
 use pietto_syntax::tokens::{
     COMMA, LPAREN, NEWLINE, RPAREN, RULE_exportStatement, RULE_importStatement,
@@ -177,6 +177,7 @@ fn canonical_text_is_a_function_of_the_tokens() {
             Ok(canonical),
             "{source:?}"
         );
+        assert_eq!(is_canonical_source(&source), source == canonical);
     }
     for (from, to) in [
         ("a  # b", "a # b"),
@@ -198,6 +199,7 @@ fn canonical_text_is_a_function_of_the_tokens() {
         "shape A:\n    id: Int \u{1}\n",
     ] {
         assert!(canonical_source(refused).is_err(), "{refused:?}");
+        assert!(!is_canonical_source(refused), "{refused:?}");
     }
 }
 
@@ -261,10 +263,14 @@ fn canonical_text_parses_to_the_same_tree() {
             let Ok(Some(formatted)) = format_source(&source, None).map(|result| result.source)
             else {
                 assert!(canonical_source(&source).is_err(), "{}", path.display());
+                assert!(!is_canonical_source(&source), "{}", path.display());
                 continue;
             };
             let canonical = canonical_source(&source)
                 .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            assert!(is_canonical_source(&canonical), "{}", path.display());
+            let same = canonical == source;
+            assert_eq!(is_canonical_source(&source), same, "{}", path.display());
             let parsed = tree(&canonical);
             assert!(parsed.is_some(), "{}", path.display());
             assert_eq!(parsed, tree(&formatted), "{}", path.display());

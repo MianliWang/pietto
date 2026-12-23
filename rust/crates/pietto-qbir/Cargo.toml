@@ -26,6 +26,8 @@ pietto-observe = { path = "../pietto-observe" }
 pyvalue = { path = "../pyvalue" }
 
 [dev-dependencies]
+# The recorded compiled descriptions of the fixtures (`recorded_payload`).
+pietto-project-base = { path = "../pietto-project-base", features = ["forge-records"] }
 pietto-project = { path = "../pietto-project" }
 regex = "=1.13.2"
 

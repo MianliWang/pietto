@@ -331,16 +331,11 @@ pub fn _live_root(
     else {
         return Err(Raised::value_error("PUBLIC_R2_COMPILED_ROOT"));
     };
-    let pins = |r: &CompiledPreparedEmission| {
-        let root = &r.verification.completed.root;
-        (
-            root.expected_pin.clone(),
-            root.accepted_producer.clone(),
-            root.accepted_compatibility.clone(),
-        )
-    };
     if reanchor {
-        if pins(&current) != pins(&stored) {
+        let bundle =
+            |r: &CompiledPreparedEmission| r.verification.completed.root.bundle.get().cloned();
+        let stored = bundle(&stored);
+        if stored.is_none() || bundle(&current) != stored {
             return Err(Raised::value_error("PUBLIC_R2_RECOVERY_ROOT"));
         }
     } else if !same {

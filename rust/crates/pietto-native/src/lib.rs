@@ -993,7 +993,7 @@ mod _native {
         });
         match (result, unsupported) {
             // Python computes it first thing accepting the bundle, past only the argument checks
-            // (the PUBLIC_BUNDLE_* checks come after it): a bundle_failure.
+            // (the bundle_* checks come after it): a bundle_failure.
             (Err(refusal), Some(_))
                 if matches!(
                     refusal.failure.detail.as_deref(),

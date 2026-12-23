@@ -1098,9 +1098,7 @@ dependencies = [
  "pietto-project-core",
  "pietto-qbir",
  "pietto-semantic",
- "pietto-syntax",
  "pyvalue",
- "sha2",
 ]
 
 [[package]]
@@ -1191,6 +1189,7 @@ dependencies = [
  "pietto-qbir",
  "pietto-results",
  "pietto-semantic",
+ "pietto-syntax",
  "pyvalue",
  "regex",
  "rustls",
@@ -1413,6 +1412,7 @@ version = "0.0.0"
 dependencies = [
  "indexmap",
  "pietto-ast",
+ "pietto-project-base",
  "pietto-winfs",
  "pyvalue",
  "rustix",

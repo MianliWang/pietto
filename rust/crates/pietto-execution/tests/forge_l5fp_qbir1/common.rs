@@ -15,8 +15,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use pietto_exec::_project::project_execution_template::bind_values;
+use pietto_exec::_project::project_public_execution::bundle_of;
 use pietto_exec::_project::project_public_r2_proposal::{R2SourceInput, prepare_live_refinement};
-use pietto_exec::py::ArtifactFields;
 use pietto_execution::execution::_access::{
     ExecutionLimits, MySQLAccess, MySQLDeploymentPremise, PostgresAccess, PostgresDeploymentPremise,
 };
@@ -375,9 +375,9 @@ impl Replay {
             Some(query) => query.clone(),
             None => self.value(get(args, "query")),
         };
-        // The trust records are the compiled root's own (the test reads them from the query), and
-        // this build's producer identity is not 0.2.3's (R-W9-26): a recorded record is replaced
-        // by the replayed root's, unless the test passed its own all-zero one.
+        // The trust records are the query's own bundle's (the test reads them from the query), and
+        // this build's are not 0.2.3's (R-W9-26, Q17): a recorded record is replaced by the
+        // replayed query's, unless the test passed its own all-zero one.
         let root = |name: &str| -> Option<Value> {
             let recorded = self.value(get(args, name));
             if matches!(&recorded, Value::Str(text) if text.as_str().is_some_and(|t| t.chars().all(|c| c == '0')))
@@ -387,21 +387,12 @@ impl Replay {
             let Value::Object(Instance::CompiledQuery(query)) = &query_value else {
                 return None;
             };
-            let Template::Live(template) = &query._template else {
-                return None;
-            };
-            let ArtifactFields::Compiled(artifact) = template.artifact.fields() else {
-                return None;
-            };
-            let root = &artifact.request.verification.completed.root;
-            Some(match name {
-                "expected_pin" => s(&root.expected_pin),
-                "accepted_producer" => s(&root.accepted_producer),
-                _ => match root.accepted_compatibility.last() {
-                    Some(CompiledValue::Str(text)) => s(text),
-                    _ => return None,
-                },
-            })
+            let bundle = bundle_of(query.bundled().ok()?)?;
+            Some(s(match name {
+                "expected_pin" => &bundle.pin,
+                "accepted_producer" => &bundle.producer,
+                _ => &bundle.compatibility,
+            }))
         };
         let a = |name: &str| match name {
             "operation" => operation.clone(),

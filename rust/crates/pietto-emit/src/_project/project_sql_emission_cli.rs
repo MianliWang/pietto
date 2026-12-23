@@ -37,6 +37,7 @@ use pietto_project::_project::check::{
     CheckInputs, ProjectAdmission, SignedInputs, parse_for_sql, read_memory_project,
 };
 use pietto_project::_project_explain::lineage::AuthoredLineage;
+use pietto_project_base::_project::project_compiled_schema::CompileInputs;
 use pietto_project_base::_project::project_verification_scope::{entry, item};
 use pietto_project_core::_project::model::{
     ProjectParseCheckResult, build_empty_project_semantic_result_at,
@@ -662,20 +663,6 @@ pub fn emit_project_as_main(
     (outcome, main_emits, package_root)
 }
 
-/// Native only (Q17): all that a compiled query is a function of, with the installed code.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CompileInputs {
-    /// The path and source text of each module in the query's import closure, in path order.
-    pub modules: Vec<(PyStr, String)>,
-    /// The emission contract trimmed to what the query reads, as canonical JSON.
-    pub contract: Vec<u8>,
-    pub module: PyStr,
-    pub kind: String,
-    pub name: PyStr,
-    pub dialect: String,
-    pub policy: ProjectSQLLiteralPolicy,
-}
-
 /// [`emit_project_as_main`], with the inputs of a VERIFIED statement, their texts as read; None
 /// for any other outcome and for a package root, whose closure would need package identities.
 pub fn emit_project_with_inputs(
@@ -695,20 +682,34 @@ pub fn emit_project_with_inputs(
     let (outcome, _, main_emits, package_root) = emit_from_context(
         &context, module, kind, name, dialect, policy, "off", true, true, at,
     );
-    let inputs = accepted_contract(&outcome)
-        .filter(|_| !package_root)
-        .and_then(|contract| {
-            Some(CompileInputs {
-                modules: closure_sources(&context, module)?,
-                contract,
-                module: module.clone(),
-                kind: kind.to_owned(),
-                name: name.clone(),
-                dialect: dialect.to_owned(),
-                policy,
-            })
-        });
+    let inputs = verified_inputs(&context, &outcome, module, kind, name, dialect, policy)
+        .filter(|_| !package_root);
     (outcome, main_emits, package_root, inputs)
+}
+
+/// The inputs of a VERIFIED `outcome` of this selection in `context`, their texts as read; None for
+/// any other outcome.
+fn verified_inputs(
+    context: &_EmissionContext,
+    outcome: &Outcome,
+    module: &PyStr,
+    kind: &str,
+    name: &PyStr,
+    dialect: &str,
+    policy: ProjectSQLLiteralPolicy,
+) -> Option<CompileInputs> {
+    Some(CompileInputs {
+        contract: accepted_contract(outcome)?,
+        modules: closure_sources(context, module)?,
+        module: module.clone(),
+        kind: kind.to_owned(),
+        name: name.clone(),
+        dialect: dialect.to_owned(),
+        literal_policy: (POLICIES.iter())
+            .find(|(_, value)| *value == policy)?
+            .0
+            .to_owned(),
+    })
 }
 
 /// The trimmed contract a VERIFIED outcome was emitted under, as canonical JSON.
@@ -742,9 +743,18 @@ fn closure_sources(context: &_EmissionContext, module: &PyStr) -> Option<Vec<(Py
         .collect()
 }
 
-/// Native only (Q17): [`emit_project_as_main`] of the project that is exactly `inputs`, with no
-/// root, configuration or file.
-pub fn emit_inputs_as_main(inputs: &CompileInputs) -> (Outcome, Option<bool>) {
+/// Native only (Q17): [`emit_project_with_inputs`] of the project that is exactly `inputs`, with no
+/// root, configuration or file. The inputs it returns hold no module and no part of the contract
+/// that the query does not read.
+pub fn emit_inputs_as_main(
+    inputs: &CompileInputs,
+) -> (Outcome, Option<bool>, Option<CompileInputs>) {
+    let Some((_, policy)) = (POLICIES.iter()).find(|(name, _)| *name == inputs.literal_policy)
+    else {
+        let error = input_error("literal_policy", "Unknown literal policy.");
+        let failure = _emission_failure("INPUT_REJECTED", &[], &[error]);
+        return (Outcome::EmissionOutcome(failure), None, None);
+    };
     let (at, frames) = selection_depth(true);
     let mut ast = Ast::new();
     let anchor_ints = matches!(inputs.dialect.as_str(), "postgres" | "mysql");
@@ -768,7 +778,7 @@ pub fn emit_inputs_as_main(inputs: &CompileInputs) -> (Outcome, Option<bool>) {
         });
     let context = match context {
         Ok(context) => context,
-        Err(common) => return (Outcome::EmissionOutcome(common), None),
+        Err(common) => return (Outcome::EmissionOutcome(common), None, None),
     };
     let (outcome, _, main_emits, _) = emit_from_context(
         &context,
@@ -776,13 +786,22 @@ pub fn emit_inputs_as_main(inputs: &CompileInputs) -> (Outcome, Option<bool>) {
         &inputs.kind,
         &inputs.name,
         &inputs.dialect,
-        inputs.policy,
+        *policy,
         "off",
         true,
         true,
         at,
     );
-    (outcome, main_emits)
+    let read = verified_inputs(
+        &context,
+        &outcome,
+        &inputs.module,
+        &inputs.kind,
+        &inputs.name,
+        &inputs.dialect,
+        *policy,
+    );
+    (outcome, main_emits, read)
 }
 
 /// `modules[owner.module_position].path`.

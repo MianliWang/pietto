@@ -623,6 +623,8 @@ fn test_mysql_r2_refuses_a_query_whose_main_derivation_fails() {
                 _slots: query._slots.clone(),
                 _parameters: query._parameters.clone(),
                 _package_root: query._package_root,
+                _inputs: query._inputs.clone(),
+                _bundled: Default::default(),
             })))
         };
         let r2_calls: Vec<&pyvalue::json::Value> = (records.iter())

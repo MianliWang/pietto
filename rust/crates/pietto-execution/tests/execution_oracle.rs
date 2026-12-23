@@ -14,7 +14,12 @@
 #[path = "../../pietto-exec/tests/forge/clean.rs"]
 mod clean;
 
+use pietto_compiled::ports::DescriptionCheckImpl;
 use pietto_emit::_project::project_duckdb_emission::DuckDBExecutionFacts;
+use pietto_exec::_project::project_execution_template::{
+    ExecutionTemplate, prepare_compiled_template,
+};
+use pietto_exec::ports::ExecArtifactPortImpl;
 use pietto_execution::execution::_access::{
     DuckDBArrowInput, ExecutionLimits, MySQLAccess, MySQLDeploymentPremise, PostgresAccess,
     PostgresDeploymentPremise, SQLiteFileInput,
@@ -26,7 +31,10 @@ use pietto_execution::execution::_sqlite::SQLiteExecutionFacts;
 use pietto_execution::execution::_workspace::WorkspaceRef;
 use pietto_execution::execution::{_duckdb, _sqlite};
 use pietto_execution::py::{Instance, Scalar, Value};
+use pietto_project_base::_project::project_compiled_schema::QueryBundle;
 use pietto_project_base::_project::project_compiled_schema::Value as CompiledValue;
+use pietto_project_base::_project::recorded_payload;
+use pietto_project_core::_project::model::CompiledProjectInput;
 use pietto_project_core::ports::{Date, Datetime, DecimalValue, PyValue};
 use pyvalue::PyStr;
 use pyvalue::json::{Key, Value as Json};
@@ -426,6 +434,8 @@ fn query(dialect: &str, kind: &str) -> CompiledQuery {
         _slots: vec![],
         _parameters: vec![],
         _package_root: false,
+        _inputs: None,
+        _bundled: Default::default(),
     }
 }
 
@@ -549,7 +559,7 @@ fn call(name: &str, a: &[Value]) -> Call {
                 _ => panic!("passed"),
             }
         }
-        // Past the argument checks the dump's patched accept_bundle/export_facts raised `Passed`.
+        // Past the argument checks the dump's patched load and export raised `Passed`.
         "load_bundle" => match _query::load_bundle(&a[0], &a[1], &a[2], &a[3], &[]) {
             Err(e)
                 if matches!(
@@ -923,7 +933,17 @@ fn execution_matches_the_oracle() {
                 ];
                 assert_eq!(fields, expected(get(&line, "fields")), "{at}");
                 let text = f.__str__().unwrap();
-                assert_eq!(text, string(get(&line, "str")), "{at}");
+                // Q17: a bundle holds the inputs of a compile and names no producer.
+                let recorded = |text: &Json| {
+                    string(text).replace(
+                        "the bundle bytes are malformed, fail verification, or name a producer or \
+                         compatibility other than the accepted ones",
+                        "the bundle bytes are not what export_bundle() writes, name other code \
+                         than the accepted compatibility, hold other inputs than the accepted \
+                         producer names, or hold inputs that do not compile",
+                    )
+                };
+                assert_eq!(text, recorded(get(&line, "str")), "{at}");
                 let rejected = errors::ExecutionError::RequestRejected(std::sync::Arc::new(
                     errors::RequestRejected::new(f.clone()),
                 ));
@@ -932,7 +952,7 @@ fn execution_matches_the_oracle() {
                     let error = if k == 1 { &rejected } else { &base };
                     assert_eq!(
                         error.__str__().as_deref(),
-                        Some(string(exc).as_str()),
+                        Some(recorded(exc).as_str()),
                         "{at}"
                     );
                 }
@@ -973,7 +993,24 @@ fn execution_matches_the_oracle() {
                     ("batch", errors::batch_failure(&error)),
                     ("schema", errors::schema_failure(&error)),
                 ] {
-                    assert_eq!(short(&got), expected(get(&line, name)), "{at} {name}");
+                    let mut want = expected(get(&line, name));
+                    // Q17 gave a bundle's refusals new words, so the recorded ones hold no code.
+                    if name == "bundle"
+                        && matches!(
+                            want[1].as_deref(),
+                            Some(
+                                "PUBLIC_BUNDLE_CODE_IDENTITY"
+                                    | "PUBLIC_BUNDLE_SIZE"
+                                    | "PUBLIC_BUNDLE_UNSUPPORTED"
+                                    | "COMPILED_CONTENT_PIN"
+                            )
+                        )
+                    {
+                        let compiled = error.name == "CompiledError";
+                        let code = if compiled { "PIE-R1008" } else { "PIE-R1999" };
+                        want[0] = Some(code.to_owned());
+                    }
+                    assert_eq!(short(&got), want, "{at} {name}");
                 }
                 for (k, want) in items(get(&line, "attempt")).iter().enumerate() {
                     let phase = if k % 2 == 0 { None } else { Some("read") };
@@ -1162,6 +1199,18 @@ fn execution_matches_the_oracle() {
                 let args: Vec<Value> = items(get(&line, "args")).iter().map(value).collect();
                 let got = call(&call_name, &args).map(|r| r.map_err(|f| fields(&f)));
                 let want = match get(&line, "out") {
+                    // Q17: the stand-in query passes the argument checks and has no inputs.
+                    Json::Str(s)
+                        if s.as_str() == Some("passed") && call_name == "export_bundle" =>
+                    {
+                        Ok(Err(fields(&errors::failure(
+                            "PIE-R1004",
+                            Some("internal_bundle_mismatch"),
+                            None,
+                            None,
+                            Some("CompiledError"),
+                        ))))
+                    }
                     Json::Str(s) if s.as_str() == Some("passed") => Err(()),
                     want if string(&items(want)[0]) == "returned" => {
                         Ok(Ok(Some(value(&items(want)[1]))))
@@ -2346,11 +2395,23 @@ fn stored_request(managed: &pietto_execution::execution::_handle::Managed) {
     }
 }
 
+/// The store's test seam for the oracle's jobs, whose bytes are the recorded text of their
+/// compiled descriptions; None for a query bundle.
+fn recorded_job(bundle: &QueryBundle) -> Option<Arc<ExecutionTemplate>> {
+    let (description, _) = recorded_payload::decode(&bundle.payload).ok()?;
+    let supported = description.compatibility.clone();
+    let check = Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl));
+    let root = CompiledProjectInput::new(Arc::new(description), check).ok()?;
+    root.bundle.get_or_init(|| Arc::new(bundle.clone()));
+    prepare_compiled_template(&root, &supported).ok()
+}
+
 /// `tools/execution/dump_saved_read.py`: saved reads, verified exports and local publication
 /// through the public calls, over its copies of the reader workspaces (each run copies them
 /// afresh: the steps write). Identities minted at run time are numbered in order of appearance.
 #[test]
 fn saved_reads_match_the_oracle() {
+    pietto_jobs::_project::forge_seam::RECORDED_JOB.get_or_init(|| recorded_job);
     // The oracle venv had every pinned extra installed: the shell's answer is "met".
     let _ = pietto_exec::_project::project_execution::PIN_CHECK.set(|_, _, _| Ok(()));
     let dump = stored_dump("PIETTO_SAVED_READ_VECTORS", "saved");
@@ -2813,6 +2874,7 @@ fn r2_requests_match_the_oracle() {
                 .status()
                 .unwrap();
             assert!(copied.success());
+            run.store_bundle(&root);
             total += 1;
             let Some(actual) = run.step(&root, &string(&step[1]), &step[2]) else {
                 pending += 1;
@@ -2878,8 +2940,12 @@ mod r2 {
         PostgresDeploymentPremise, PyStr, Value, WorkspaceRef, get, items, string, value,
     };
     use pietto_exec::_project::project_public_r2_proposal::R2SourceInput;
+    use pietto_exec::py::ArtifactFields;
     use pietto_execution::execution::_access::ExecutionLimits;
+    use pietto_execution::execution::_query::Template;
     use pietto_execution::execution::{_query, _r2};
+    use pietto_project_base::_project::project_compiled_schema::content_pin;
+    use pietto_project_base::_project::recorded_payload::encode;
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -2888,6 +2954,9 @@ mod r2 {
         pub loaded: Value,
         pub identity: String,
         pub job: Value,
+        /// The query's bundle and the pin of the oracle's one.
+        pub bundle: Arc<_query::QueryBundle>,
+        pub recorded: String,
         pub supported: Vec<CompiledValue>,
         pub base: HashMap<&'static str, Value>,
     }
@@ -2941,16 +3010,20 @@ mod r2 {
                 _ => None,
             };
             assert_eq!(compiled._main_emits, main_emits);
+            // The oracle's bundle held the text of the description, which the live compile gives.
+            let Template::Live(template) = &compiled._template else {
+                panic!("a live template")
+            };
+            let ArtifactFields::Compiled(artifact) = template.artifact.fields() else {
+                panic!("a compiled artifact")
+            };
+            let root = &artifact.request.verification.completed.root;
+            let recorded = encode(&root.description, &string(get(line, "producer"))).unwrap();
+            let recorded = content_pin(&recorded);
+            assert_eq!(recorded, string(get(line, "pin")));
             let live = Value::Object(Instance::CompiledQuery(compiled));
             let bundle = _query::export_bundle(&live).unwrap();
-            let records = [
-                (&bundle.pin, "pin"),
-                (&bundle.producer, "producer"),
-                (&bundle.compatibility, "compatibility"),
-            ];
-            for (got, key) in records {
-                assert_eq!(*got, string(get(line, key)), "the bundle's {key}");
-            }
+            assert_eq!(bundle.compatibility, string(get(line, "compatibility")));
             let loaded = _query::load_bundle(
                 &Value::Bytes(bundle.payload.clone()),
                 &text(&bundle.pin),
@@ -3033,8 +3106,8 @@ mod r2 {
                 ("query", live.clone()),
                 ("generation", t("generation")),
                 ("checkpoint", checkpoint),
-                ("expected_pin", t("pin")),
-                ("accepted_producer", t("producer")),
+                ("expected_pin", text(&bundle.pin)),
+                ("accepted_producer", text(&bundle.producer)),
                 ("accepted_compatibility", t("compatibility")),
                 ("purpose", text("dump recovery")),
                 ("seconds", int(120)),
@@ -3044,9 +3117,22 @@ mod r2 {
                 loaded: Value::Object(Instance::CompiledQuery(loaded)),
                 identity: string(get(line, "identity")),
                 job: t("job"),
+                bundle,
+                recorded,
                 supported,
                 base,
             }
+        }
+
+        /// The oracle's job held the recorded text; the copy holds the query's bundle.
+        pub fn store_bundle(&self, root: &str) {
+            let store = rusqlite::Connection::open(format!("{root}/store.sqlite")).unwrap();
+            let (new, old) = (&self.bundle, &self.recorded);
+            let changed = store.execute(
+                "UPDATE job SET bundle = ?, pin = ?, producer = ? WHERE pin = ?",
+                rusqlite::params![new.payload, new.pin, new.producer, old],
+            );
+            assert_eq!(changed.unwrap(), 1);
         }
 
         fn decoded(&self, v: &Json, root: &str) -> Value {

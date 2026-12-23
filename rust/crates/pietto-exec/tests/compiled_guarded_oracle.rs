@@ -1,16 +1,13 @@
 //! Guarded compiled roots against the oracle (`tools/compiled/dump_guarded.py`, 91e531ed): each
 //! case of Pietto's guard manifest that `prepare_guarded` prepares, exported by the oracle's
-//! `build_compiled(artifact, guarded=preparation)`. The payload is loaded here
-//! (`load_compiled`) and prepared again with `prepare_compiled_template`: `emit_compiled`'s guarded
+//! `build_compiled(artifact, guarded=preparation)`. The recorded description becomes a root here
+//! and is prepared again with `prepare_compiled_template`: `emit_compiled`'s guarded
 //! branch, the scope check of `verify_compiled_emission`, `prepare_compiled_guarded` and
 //! `prepare_guarded_template`. A cell compares the template artifact's class, repr, SQL bytes,
 //! requirement/fixed/use counts, the scope's obligation and enforcement counts and the slot count.
 //! `PIETTO_COMPILED_GUARDED=<file>` runs a fuller dump.
 //! The fixtures' MySQL texts carry the statement's optimizer hint, added by hand.
 
-use std::sync::Arc;
-
-use pietto_compiled::_project::project_compiled_loading::load_compiled;
 use pietto_compiled::ports::DescriptionCheckImpl;
 use pietto_emit::_project::project_sql_emission::CompiledEmissionArtifact;
 use pietto_exec::_project::project_execution_template::prepare_compiled_template;
@@ -19,10 +16,13 @@ use pietto_exec::py::{
     ArtifactFields, EmissionArtifactOrCompiledEmissionArtifact as Artifact,
     PendingGuardScopeOrCompiledPendingGuardScope as Scope,
 };
-use pietto_project_base::_project::project_compiled_schema::Value as CompiledValue;
+use pietto_project_base::_project::project_compiled_schema::{SchemaError, Value as CompiledValue};
+use pietto_project_base::_project::recorded_payload::decode;
+use pietto_project_core::_project::model::CompiledProjectInput;
 use pyvalue::PyStr;
 use pyvalue::json::{Key, Value};
 use pyvalue::json_read::{Hooks, loads};
+use std::sync::Arc;
 
 fn get<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
     let Value::Object(pairs) = value else {
@@ -91,16 +91,12 @@ fn got(line: &Value) -> String {
             _ => CompiledValue::Str(s(item)),
         })
         .collect();
-    let check = Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl));
-    let root = match load_compiled(
-        &raw,
-        &s(get(line, "pin").expect("pin")),
-        &s(get(line, "producer").expect("producer")),
-        &compatibility,
-        &compatibility,
-        check,
-        &ExecArtifactPortImpl,
-    ) {
+    let root = match decode(&raw)
+        .map_err(SchemaError::from)
+        .and_then(|(description, _)| {
+            let check = Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl));
+            CompiledProjectInput::new(Arc::new(description), check)
+        }) {
         Ok(root) => root,
         Err(error) => return format!("load {error:?}"),
     };

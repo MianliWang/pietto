@@ -110,17 +110,22 @@ BUNDLE_LOADED = {
 }
 # [code, detail, password shown, chained] of each refused bundle input.
 BUNDLE_REFUSALS = {
-    "tampered": ["PIE-R1007", "COMPILED_CONTENT_PIN", False, False],
-    "truncated": ["PIE-R1007", "COMPILED_CONTENT_PIN", False, False],
-    "sql_self_pinned": ["PIE-R1008", "COMPILED_JSON", False, False],
-    "mixed_records": ["PIE-R1008", "COMPILED_COMPATIBILITY", False, False],
-    "foreign_compatibility": ["PIE-R1005", "PUBLIC_BUNDLE_CODE_IDENTITY", False, False],
+    "tampered": ["PIE-R1007", "bundle_pin_mismatch", False, False],
+    "truncated": ["PIE-R1007", "bundle_pin_mismatch", False, False],
+    "sql_self_pinned": ["PIE-R1008", "bundle_format_mismatch", False, False],
+    "mixed_records": ["PIE-R1008", "bundle_producer_mismatch", False, False],
+    "foreign_compatibility": [
+        "PIE-R1005",
+        "accepted_compatibility_mismatch",
+        False,
+        False,
+    ],
     "pin_none": ["PIE-R1001", "PUBLIC_TRUST_INPUT_REQUIRED", False, False],
     "bundle_as_pin": ["PIE-R1002", "PUBLIC_TRUST_INPUT_TYPE", False, False],
     "upper_pin": ["PIE-R1002", "PUBLIC_TRUST_INPUT_TYPE", False, False],
     "payload_text": ["PIE-R1002", "PUBLIC_PAYLOAD_TYPE", False, False],
     "payload_bytearray": ["PIE-R1002", "PUBLIC_PAYLOAD_TYPE", False, False],
-    "payload_empty": ["PIE-R1002", "PUBLIC_BUNDLE_SIZE", False, False],
+    "payload_empty": ["PIE-R1002", "bundle_size_out_of_range", False, False],
     "export_bytes": ["PIE-R1002", "PUBLIC_QUERY_TYPE", False, False],
     "value_bool": ["PIE-R1006", "BINDING_VALUE:0:Int", False, False],
     "value_count": ["PIE-R1006", "BINDING_SLOTS", False, False],
@@ -128,11 +133,16 @@ BUNDLE_REFUSALS = {
 }
 # Worker 2 of the code change, on its copied and then changed package.
 CODE_CHANGE = {
-    "old_records": ["PIE-R1005", "PUBLIC_BUNDLE_CODE_IDENTITY", False, False],
-    "relabeled": ["PIE-R1008", "COMPILED_COMPATIBILITY", False, False],
+    "old_records": ["PIE-R1005", "accepted_compatibility_mismatch", False, False],
+    "relabeled": ["PIE-R1008", "bundle_compatibility_mismatch", False, False],
     "execute_live": ["PIE-R1005", "COMPILED_COMPATIBILITY", False, False],
     "execute_loaded": ["PIE-R1005", "COMPILED_COMPATIBILITY", False, False],
-    "records_after_change": ["PIE-R1005", "PUBLIC_BUNDLE_CODE_IDENTITY", False, False],
+    "records_after_change": [
+        "PIE-R1005",
+        "accepted_compatibility_mismatch",
+        False,
+        False,
+    ],
 }
 RECORD_NAMES = ["accepted_compatibility", "accepted_producer", "expected_pin"]
 STEPS = ("first", "other_role", "revoked", "granted", "refused_value", "again")

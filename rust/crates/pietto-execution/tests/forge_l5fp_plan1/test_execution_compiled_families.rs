@@ -1,231 +1,12 @@
-//! `tests/test_execution_compiled_families.py` rows whose forged bundle is refused by the replay
-//! and by the public `load_bundle` (`PIE-R1004`/`PIE-R1008` with the replay's detail).
+//! `tests/test_execution_compiled_families.py`: the rows that observe pietto-exec's templates or
+//! the public query of pietto-execution over a compiled replay.
 
-use pietto_execution::execution::_query::load_bundle;
-use pietto_execution::py::Value;
 use pietto_project_base::_project::project_compiled_schema::Value as CompiledValue;
 use pyvalue::PyStr;
 
-use crate::forge_l5fp_plan1::hooks::{Guard, hooked, none};
+use crate::forge_l5fp_plan1::hooks::{Guard, hooked};
 use crate::forge_l5fp_plan1::lane::text;
-use crate::forge_l5fp_plan1::replay::{replayed, stub_statuses};
-
-/// `load_bundle(payload, expected_pin=..., accepted_producer=..., accepted_compatibility=...)`.
-fn bundle(
-    raw: &[u8],
-    pin: &str,
-    producer: &str,
-    compatibility: &str,
-    supported: &[CompiledValue],
-) -> Result<(), (String, String)> {
-    let text = |s: &str| Value::Str(PyStr::from(s));
-    load_bundle(
-        &Value::Bytes(raw.to_vec()),
-        &text(pin),
-        &text(producer),
-        &text(compatibility),
-        supported,
-    )
-    .map(|_| ())
-    .map_err(|e| {
-        (
-            e.failure.code.clone(),
-            e.failure.detail.clone().unwrap_or_default(),
-        )
-    })
-}
-
-/// tests/test_execution_compiled_families.py::test_a_compiled_aggregate_argument_keeps_the_source_law
-#[test]
-fn test_a_compiled_aggregate_argument_keeps_the_source_law() {
-    replayed(
-        "test_a_compiled_aggregate_argument_keeps_the_source_law",
-        Some(&bundle),
-    );
-}
-
-/// tests/test_execution_compiled_families.py::test_a_compiled_count_of_none_under_and_or_or_is_refused
-#[test]
-fn test_a_compiled_count_of_none_under_and_or_or_is_refused() {
-    replayed(
-        "test_a_compiled_count_of_none_under_and_or_or_is_refused",
-        Some(&bundle),
-    );
-}
-
-/// tests/test_execution_compiled_families.py::test_a_compiled_let_name_is_a_field_only_for_min_and_max
-#[test]
-fn test_a_compiled_let_name_is_a_field_only_for_min_and_max() {
-    replayed(
-        "test_a_compiled_let_name_is_a_field_only_for_min_and_max",
-        Some(&bundle),
-    );
-}
-
-/// tests/test_execution_compiled_families.py::test_a_compiled_read_of_a_computed_let_port_inside_an_argument_loads
-#[test]
-fn test_a_compiled_read_of_a_computed_let_port_inside_an_argument_loads() {
-    replayed(
-        "test_a_compiled_read_of_a_computed_let_port_inside_an_argument_loads",
-        Some(&bundle),
-    );
-}
-
-/// tests/test_execution_compiled_families.py::test_a_compiled_read_of_an_alias_let_port_loads
-#[test]
-fn test_a_compiled_read_of_an_alias_let_port_loads() {
-    replayed(
-        "test_a_compiled_read_of_an_alias_let_port_loads",
-        Some(&bundle),
-    );
-}
-
-/// tests/test_execution_compiled_families.py::test_a_compiled_source_without_fields_is_refused
-#[test]
-fn test_a_compiled_source_without_fields_is_refused() {
-    replayed(
-        "test_a_compiled_source_without_fields_is_refused",
-        Some(&bundle),
-    );
-}
-
-/// tests/test_execution_compiled_families.py::test_a_compiled_joined_site_keeps_its_limits
-///
-/// The stub route (INDEX §4): each bundle was built while emission's law was bypassed
-/// (`sited_admitted` or the null-safe cell); the recorded bundle is that value. Without the
-/// bypass, the joined sites' own source is blocked (`main.status == "BLOCKED"`).
-#[test]
-fn test_a_compiled_joined_site_keeps_its_limits() {
-    const JOINED_SITES: [&str; 7] = [
-        "where_chain",
-        "where_conditional",
-        "where_call",
-        "where_cast",
-        "on_membership",
-        "joined_qualify",
-        "reader_qualify",
-    ];
-    replayed(
-        "test_a_compiled_joined_site_keeps_its_limits",
-        Some(&bundle),
-    );
-    let mut blocked = 0;
-    for (params, statuses) in stub_statuses("test_a_compiled_joined_site_keeps_its_limits") {
-        let name = text(crate::forge_l5fp_plan1::lane::get(&params, "name"));
-        if JOINED_SITES.iter().any(|site| name == format!("'{site}'")) {
-            assert_eq!(statuses, ["BLOCKED"], "{name}");
-            blocked += 1;
-        } else if matches!(
-            name.as_str(),
-            "'reader_where_chain'" | "'reader_let_membership'"
-        ) {
-            assert_eq!(statuses, ["VERIFIED"], "{name}");
-        }
-    }
-    assert!(blocked > 0, "no joined site case");
-}
-
-// Iteration 3: rows that also replace a compiled-semantics helper for one derivation and assert
-// that the independent semantic verifier still refuses (pietto-compiled's `hooks.rs`).
-
-/// tests/test_execution_compiled_families.py::test_a_compiled_aggregate_argument_of_the_source_law_replays
-#[test]
-fn test_a_compiled_aggregate_argument_of_the_source_law_replays() {
-    replayed(
-        "test_a_compiled_aggregate_argument_of_the_source_law_replays",
-        Some(&bundle),
-    );
-}
-
-/// tests/test_execution_compiled_families.py::test_a_compiled_aggregate_argument_never_reads_a_query_parameter
-#[test]
-fn test_a_compiled_aggregate_argument_never_reads_a_query_parameter() {
-    hooked(
-        "test_a_compiled_aggregate_argument_never_reads_a_query_parameter",
-        Some(&bundle),
-        &none,
-    );
-}
-
-/// tests/test_execution_compiled_families.py::test_a_compiled_let_value_keeps_the_aggregate_argument_law
-#[test]
-fn test_a_compiled_let_value_keeps_the_aggregate_argument_law() {
-    hooked(
-        "test_a_compiled_let_value_keeps_the_aggregate_argument_law",
-        Some(&bundle),
-        &none,
-    );
-}
-
-/// tests/test_execution_compiled_families.py::test_a_compiled_read_of_a_computed_let_port_is_refused
-#[test]
-fn test_a_compiled_read_of_a_computed_let_port_is_refused() {
-    hooked(
-        "test_a_compiled_read_of_a_computed_let_port_is_refused",
-        Some(&bundle),
-        &none,
-    );
-}
-
-/// tests/test_execution_compiled_families.py::test_a_compiled_let_value_inside_an_aggregate_argument_keeps_its_law
-#[test]
-fn test_a_compiled_let_value_inside_an_aggregate_argument_keeps_its_law() {
-    hooked(
-        "test_a_compiled_let_value_inside_an_aggregate_argument_keeps_its_law",
-        Some(&bundle),
-        &none,
-    );
-}
-
-/// tests/test_execution_compiled_families.py::test_a_compiled_let_read_inside_an_argument_keeps_the_other_laws
-#[test]
-fn test_a_compiled_let_read_inside_an_argument_keeps_the_other_laws() {
-    hooked(
-        "test_a_compiled_let_read_inside_an_argument_keeps_the_other_laws",
-        Some(&bundle),
-        &none,
-    );
-}
-
-/// tests/test_execution_compiled_families.py::test_a_compiled_let_read_inside_an_argument_never_reads_a_query_parameter
-#[test]
-fn test_a_compiled_let_read_inside_an_argument_never_reads_a_query_parameter() {
-    hooked(
-        "test_a_compiled_let_read_inside_an_argument_never_reads_a_query_parameter",
-        Some(&bundle),
-        &none,
-    );
-}
-
-/// tests/test_execution_compiled_families.py::test_a_compiled_string_agg_delimiter_never_reads_a_query_parameter
-#[test]
-fn test_a_compiled_string_agg_delimiter_never_reads_a_query_parameter() {
-    hooked(
-        "test_a_compiled_string_agg_delimiter_never_reads_a_query_parameter",
-        Some(&bundle),
-        &none,
-    );
-}
-
-/// tests/test_execution_compiled_families.py::test_a_compiled_window_value_never_reads_a_let_value
-#[test]
-fn test_a_compiled_window_value_never_reads_a_let_value() {
-    hooked(
-        "test_a_compiled_window_value_never_reads_a_let_value",
-        Some(&bundle),
-        &none,
-    );
-}
-
-/// tests/test_execution_compiled_families.py::test_a_compiled_let_of_a_query_parameter_keeps_its_aggregates
-#[test]
-fn test_a_compiled_let_of_a_query_parameter_keeps_its_aggregates() {
-    hooked(
-        "test_a_compiled_let_of_a_query_parameter_keeps_its_aggregates",
-        Some(&bundle),
-        &none,
-    );
-}
+use crate::forge_l5fp_plan1::replay::replayed;
 
 /// tests/test_execution_compiled_families.py::test_retained_unselected_requests_rederive_without_execution_or_source
 ///
@@ -293,7 +74,6 @@ fn test_retained_unselected_requests_rederive_without_execution_or_source() {
     };
     let counts = hooked(
         "test_retained_unselected_requests_rederive_without_execution_or_source",
-        None,
         &specialize,
     );
     // `retained` True, "let" and "capture": one build each; its first candidate is
@@ -347,14 +127,18 @@ fn test_retained_unselected_requests_rederive_without_execution_or_source() {
 // checks as other statements, independently of their source text.
 mod paired {
     use std::path::PathBuf;
-    use std::sync::OnceLock;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, OnceLock};
 
-    use pietto_execution::execution::_query::{
-        CompileQueryError, QueryBundle, compile_query, export_bundle,
-    };
-    use pietto_execution::py::{Instance, Value};
-    use pietto_project_base::_project::project_compiled_schema::content_pin;
+    use pietto_compiled::ports::DescriptionCheckImpl;
+    use pietto_exec::_project::project_execution_template::prepare_compiled_template;
+    use pietto_exec::ports::ExecArtifactPortImpl;
+    use pietto_exec::py::ArtifactFields;
+    use pietto_execution::execution::_query::{CompileQueryError, Template, compile_query};
+    use pietto_execution::py::Value;
+    use pietto_project_base::_project::project_compiled_schema::SchemaError;
+    use pietto_project_base::_project::recorded_payload::{decode, encode};
+    use pietto_project_core::_project::model::CompiledProjectInput;
     use pyvalue::PyStr;
     use pyvalue::json::Value as Json;
     use pyvalue::json_read::{Hooks, loads};
@@ -455,42 +239,34 @@ mod paired {
             .collect()
     }
 
-    /// `export_bundle(_paired_query(directory, kind=, policy=))`.
-    pub fn bundle(root: &std::path::Path, kind: &str, policy: &str) -> QueryBundle {
+    /// The description of `_paired_query(directory, kind=, policy=)` with `old` replaced by `new`
+    /// in 0.2.3's text: the category that its root or its template is refused with.
+    pub fn refusal(
+        root: &std::path::Path,
+        kind: &str,
+        policy: &str,
+        (old, new): (&str, &str),
+    ) -> String {
         let compiled = query(root, kind, policy).unwrap_or_else(|_| panic!("not compiled"));
-        let bundle = export_bundle(&Value::Object(Instance::CompiledQuery(compiled)));
-        (*bundle.unwrap_or_else(|e| panic!("{:?}", e.failure.code))).clone()
-    }
-
-    /// `_load_refusal(bundle, payload)`: the `RequestRejected` code and detail.
-    pub fn load_refusal(bundle: &QueryBundle, payload: &[u8]) -> (String, Option<String>) {
-        let pin = content_pin(payload).expect("pin");
-        let s = |t: &str| Value::Str(PyStr::from(t));
-        match pietto_execution::execution::_query::load_bundle(
-            &Value::Bytes(payload.to_vec()),
-            &s(&pin),
-            &s(&bundle.producer),
-            &s(&bundle.compatibility),
-            &supported(),
-        ) {
-            Ok(_) => panic!("loaded"),
-            Err(e) => (e.failure.code.clone(), e.failure.detail.clone()),
-        }
-    }
-
-    /// `bundle.payload.replace(old.encode(), new.encode())`, which must change it.
-    pub fn replaced(payload: &[u8], old: &str, new: &str) -> Vec<u8> {
-        let (old, new) = (old.as_bytes(), new.as_bytes());
-        let mut out = Vec::new();
-        let mut rest = payload;
-        while let Some(at) = rest.windows(old.len()).position(|w| w == old) {
-            out.extend_from_slice(&rest[..at]);
-            out.extend_from_slice(new);
-            rest = &rest[at + old.len()..];
-        }
-        out.extend_from_slice(rest);
-        assert_ne!(out, payload);
-        out
+        let Template::Live(template) = &compiled._template else {
+            panic!("a MySQL template")
+        };
+        let ArtifactFields::Compiled(artifact) = template.artifact.fields() else {
+            panic!("a compiled template")
+        };
+        let description = &artifact.request.verification.completed.root.description;
+        let recorded = String::from_utf8(encode(description, "").expect("encode")).expect("UTF-8");
+        assert!(recorded.contains(old), "{old}");
+        let (edited, _) = decode(recorded.replace(old, new).as_bytes()).expect("decode");
+        let check = Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl));
+        let refused = match CompiledProjectInput::new(Arc::new(edited), check) {
+            Ok(root) => prepare_compiled_template(&root, &supported())
+                .err()
+                .map(|e| e.message),
+            Err(SchemaError::Compiled(e)) => Some(e.0),
+            Err(other) => panic!("{other:?}"),
+        };
+        refused.expect("refused")
     }
 }
 #[test]
@@ -529,36 +305,18 @@ fn test_mysql_live_verifier_rejection_never_returns_sql() {
     }
 }
 
-/// Correct outer pins do not make an ill-typed operation, an impossible
-/// integer literal or a stale window result a valid compiled bundle.
+/// A description with an ill-typed operation or a stale window result has no root or no template.
 #[test]
-fn test_mysql_replay_checks_operations_independently_of_content_pins() {
-    for (form, old, new) in [
-        (7, "\"min\"", "\"count\""),
-        (30, "\"lower\"", "\"abs\""),
-        (40, "[\"Int\",\"2\"]", "[\"Int\",\"9223372036854775808\"]"),
-        (41, "\"-\"", "\"not\""),
+fn test_mysql_replay_checks_operations_of_a_changed_description() {
+    for (form, old, new, wanted) in [
+        (7, "\"min\"", "\"count\"", "COMPILED_"),
+        (30, "\"lower\"", "\"abs\"", "COMPILED_"),
+        (41, "\"-\"", "\"not\"", "COMPILED_OPERATOR"),
     ] {
         let root = paired::project(form, None);
-        let bundle = paired::bundle(&root, &paired::kind(form), &paired::policy(form));
-        let payload = paired::replaced(&bundle.payload, old, new);
-        let (code, detail) = paired::load_refusal(&bundle, &payload);
-        if form == 40 || form == 41 {
-            assert_eq!(code, "PIE-R1008");
-            let expected = if form == 40 {
-                "COMPILED_SCALAR"
-            } else {
-                "COMPILED_OPERATOR"
-            };
-            assert_eq!(detail.as_deref(), Some(expected));
-        } else {
-            assert_eq!(code, "PIE-R1004", "{form}: {detail:?}");
-        }
-        assert!(
-            detail
-                .as_deref()
-                .is_some_and(|d| d.starts_with("COMPILED_"))
-        );
+        let (kind, policy) = (paired::kind(form), paired::policy(form));
+        let category = paired::refusal(&root, &kind, &policy, (old, new));
+        assert!(category.starts_with(wanted), "{form}: {category}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }
@@ -716,10 +474,7 @@ fn test_retained_unselected_request_does_not_require_execution_mapping() {
     UNMAPPED.with(|seen| seen.borrow_mut().clear());
     let counts = {
         let _spy = patch("verification.verify_logical_export", unmapped_spy as Spy);
-        replayed(
-            "test_retained_unselected_request_does_not_require_execution_mapping",
-            Some(&bundle),
-        )
+        replayed("test_retained_unselected_request_does_not_require_execution_mapping")
     };
     assert_eq!((counts.cases, counts.sources.len()), (14, 14), "{counts:?}");
     let mut candidates = Vec::new();
@@ -939,10 +694,7 @@ fn test_retained_unselected_relation_reads_export_and_verify() {
     UNMAPPED.with(|seen| seen.borrow_mut().clear());
     let counts = {
         let _spy = patch("verification.verify_logical_export", relation_spy as Spy);
-        replayed(
-            "test_retained_unselected_relation_reads_export_and_verify",
-            Some(&bundle),
-        )
+        replayed("test_retained_unselected_relation_reads_export_and_verify")
     };
     assert_eq!((counts.cases, counts.sources.len()), (2, 2), "{counts:?}");
     let s = |t: &str| CompiledValue::Str(t.to_owned());
@@ -1045,10 +797,7 @@ fn test_aggregate_composition_preserves_leaf_ports_and_closes_readers() {
 
     use crate::forge_l5fp_plan1::lane::{get, list};
 
-    let counts = replayed(
-        "test_aggregate_composition_preserves_leaf_ports_and_closes_readers",
-        None,
-    );
+    let counts = replayed("test_aggregate_composition_preserves_leaf_ports_and_closes_readers");
     assert_eq!(
         (counts.cases, counts.sources.len(), counts.emitted.len()),
         (24, 24, 24),
@@ -1219,10 +968,7 @@ fn test_reordered_composite_reverse_match_replays_with_authored_order() {
     REORDERED.with(|seen| seen.borrow_mut().clear());
     let counts = {
         let _spy = patch("verification.verify_logical_export", reordered_spy as Spy);
-        replayed(
-            "test_reordered_composite_reverse_match_replays_with_authored_order",
-            None,
-        )
+        replayed("test_reordered_composite_reverse_match_replays_with_authored_order")
     };
     // Selected cases emit `_compare`'s candidate, then `_compare_refinement`'s; retained ones one.
     assert_eq!(
