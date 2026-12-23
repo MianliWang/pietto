@@ -25,6 +25,8 @@ mod capability_composition;
 mod capability_tables;
 #[path = "capability_windows.rs"]
 mod capability_windows;
+#[path = "data_rules.rs"]
+mod data_rules;
 #[path = "existence.rs"]
 mod existence;
 #[path = "expressions.rs"]

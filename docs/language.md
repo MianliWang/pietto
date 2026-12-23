@@ -1436,6 +1436,125 @@ second condition beside an `Int` or `Text` key or a `not` over one, a WHERE
 beside a `Float`-keyed JOIN, a `let`, a header parameter, a RIGHT JOIN and
 any clause above.
 
+## Data rules
+
+A `check` block declares a rule about the rows of a relation. Its body is the
+clauses of a query body, `from`, JOINs, `let`, `where`, `group by`, `select` and
+`having`, and its last line is `ensure CONDITION`. Every row of the body must
+make the condition true: a row where it is false or None violates the check, so
+a condition over a field that may be None says so, as in `x is None or x > 0`.
+
+```pietto
+shape Order:
+    o_orderkey: Int
+    o_totalprice: Float
+
+shape Line:
+    l_orderkey: Int
+    l_extendedprice: Float
+    l_discount: Float
+    l_returnflag: Text
+
+source orders: Order = postgres.table("orders")
+
+source lineitem: Line = postgres.table("lineitem")
+
+relationship LineOrder(l: Line, o: Order):
+    l.l_orderkey == o.o_orderkey
+
+check lines_have_orders:
+    from lineitem
+    ensure any(LineOrder(lineitem, o) for o in orders)
+
+check one_row_per_order:
+    from orders
+    group by o_orderkey
+    ensure count() == 1
+
+check positive_net:
+    from lineitem
+    let net = l_extendedprice * (1 - l_discount)
+    where l_returnflag != "R"
+    ensure net > 0
+
+check net_output_is_positive:
+    from lineitem
+    select net = l_extendedprice * (1 - l_discount)
+    ensure net > 0
+```
+
+A check groups when it has `group by`, or an aggregate such as `count()` in
+its `select` or condition, which makes the whole body one group; a window, such
+as `sum(x) window(partition by k)`, does not group. Without grouping, the rows
+of a check are the rows after its last `where`, and the condition reads what
+that `where` reads, the `let` names included, and the outputs of the check's
+`select`: each output as the value it selects, as `net_output_is_positive`
+reads `net`, and a window output as its value after the window, as in
+`ensure rn == 1` after `rn = row_number() window(...)`. An output named like an
+input field is ambiguous there, PIE-S2102 as in an ORDER BY, unless it selects
+that very field. A condition that reads a window output is tested after the
+window, as a `qualify` is, where `any(...)`, `now()`, the `exists`, `scalar` and
+`in` relation reads and a nested relation field, in the condition or in an
+output it reads, are PIE-S2808: select the window in a query, and check that
+query's rows. With grouping, the rows are the groups after `having`, and
+the condition reads their group keys, the outputs of the `select`, and
+aggregates and group tests such as `count() == 1` and
+`any(o.x > 0 for o in group)`; reading anything else of the rows is
+PIE-S2808, whose message lists the keys and outputs a group has.
+
+A check body has no `order by`, `limit`, `qualify`, set operation, `values` or
+relation `let`, which the parser refuses where they stand, and no
+`select distinct`, which it refuses at `distinct`. A check is not valid,
+PIE-S2808, when its condition is not `Bool`, when a grouped condition reads
+outside its groups, when a condition after a window holds one of those, or
+when its `select` holds a `collect` output or selects a nested relation field:
+the rows of a check are relation rows. Any other
+error of its body or condition is the error the same clauses have in a query,
+such as PIE-S2102 for a name the condition cannot read. A check may be as large
+as the same query; where it is not, as for a condition deeper than a single
+file's WHERE may be (PIE-S2006 in a query), the analysis of the checks fails as
+a whole, and every check of the file is PIE-S2808. A check reports no SQL
+emission warning, since no command emits a check yet, and no WHERE warning
+PIE-S2383 at its condition or at an output it reads, which drops no row: a row
+that a LEFT JOIN did not match is a row of the check, and violates it where the
+condition is None.
+
+A check is checked with its file or project: `pietto check` and
+`pietto check --project` report its errors where they stand, and every other
+command that checks a file or project, `emit-sql`, `explain`, `capabilities`,
+`export-dbt`, `emit-change`, the compile APIs and the editor server, refuses a
+file or project with an invalid check as `check` does. `pietto fmt` formats a
+check as a query body. Checks have a namespace of their own, so no `from`, JOIN
+or `any` reads a check and no module imports or exports one. A check may not
+take the name of another check or of a table or query of its module, or of any
+module of a `schema_version = 1` project, whose modules share one namespace,
+PIE-S2001 (``Duplicate symbol name in check namespace: NAME``), so a name
+selects one rule. Checks in a package's module travel with the package. This
+release checks checks and lists them as editor symbols; no command emits or
+runs one, and no query's SQL or result depends on one.
+
+A check of the form `from S` and `ensure any(R(S, p) for p in P)`, with `R` a
+relationship whose body equates fields of its first parameter with fields of
+its second, states that every row of `S` has a match in `P`: its form is
+`references`. The condition may first allow None in the child fields of that
+correspondence, as in
+`ensure lineitem.l_orderkey is None or any(LineOrder(lineitem, o) for o in orders)`.
+The form is recognized from the check as written, never searched for; any
+other check has the form `query`. No compiled statement relies on a check.
+
+Besides the checks a module declares, its declarations imply rules, each
+named by its declaration. For each source with a shape, in source order:
+for each field in field order, `SOURCE.FIELD.not_null` where the field's type
+admits no None, `SOURCE.FIELD.type.ALIAS` for each type alias in the field's
+alias chain that declares an `ensure`, from the field's own alias down, and
+`SOURCE.FIELD.enum.ENUM` for a field of an enum type; then each `unique(...)`
+key as `SOURCE.KEY` and each `check(...)` item as `SOURCE.ITEM`, in item order.
+The checks the module declares follow, in source order. A rule's name has a
+dot, which no declared name has, so the two never collide. A type alias's
+`ensure` constrains values, so its rule holds where the field is None; a shape
+`check(...)` is taken as written and holds where its condition is true, as a
+check's does, so a field that may be None needs `x is None or` in it.
+
 ## Sources and relations
 
 A source optionally names a shape and retains a connector expression without

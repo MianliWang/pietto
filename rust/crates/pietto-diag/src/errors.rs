@@ -371,6 +371,8 @@ const MODULE_ITEM_CONTEXTS: [usize; 5] = [
 ];
 const CLAUSE_ORDER: &str = "a relation body lists from, joins, let, where, group by, select, having, \
 qualify, order by and limit in that order.";
+const CHECK_CLAUSE_ORDER: &str = "a check body lists from, joins, let, where, group by, select, \
+having and ensure in that order.";
 const OVER_HINT: &str = "Write a window function as `rank() window(order by ...)` or `rank() window name`, not OVER (...).";
 const CASE_HINT: &str = "Write `a if condition else b` instead of CASE.";
 const WITH_HINT: &str = "Write a relation let `let x:` at the start of the body instead of \
@@ -841,6 +843,15 @@ impl<'a> SyntaxErrorReporter<'a> {
         self.append(token, out_of_order(clause));
     }
 
+    /// [`Self::report_out_of_order`] in a check body, whose clauses end with `ensure`.
+    pub fn report_out_of_check_order(&mut self, token: &Token) {
+        let clause = clause_word(token.token_type).expect("KeyError: not a clause word");
+        self.append(
+            token,
+            format!("Clause `{clause}` is out of order or repeated; {CHECK_CLAUSE_ORDER}"),
+        );
+    }
+
     fn token(&self, index: i64) -> Option<&'a Token> {
         usize::try_from(index)
             .ok()
@@ -1123,6 +1134,7 @@ impl<'a> SyntaxErrorReporter<'a> {
         {
             "Expected an indented block after ':'.".to_owned()
         } else if expected_types.contains(&p::SELECT)
+            && !expected_types.contains(&p::ENSURE)
             && matches!(token.token_type, p::DEDENT | p::EOF)
         {
             format!("Missing `select:` clause; {CLAUSE_ORDER}")

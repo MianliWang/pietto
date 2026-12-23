@@ -1468,6 +1468,17 @@ nodes! {
             /// `parameters` (default `()`).
             parameters: Vec<Id<QueryParameter>>,
         }
+        /// A data rule `check NAME:`: each row of its body must make `ensure` true.
+        ///
+        /// `body` holds the clauses before `ensure`; its `select_items` may be empty.
+        CheckRuleDef {
+            /// `name`.
+            name: String,
+            /// `body`.
+            body: Id<SelectBody>,
+            /// `ensure`.
+            ensure: Expr,
+        }
         /// One authored named operand occurrence; no relation resolution.
         SetOperand {
             /// `relation_name`.
@@ -1726,6 +1737,7 @@ category! {
         SetRelationDef,
         BlockRelationDef,
         FunctionDef,
+        CheckRuleDef,
     }
 }
 

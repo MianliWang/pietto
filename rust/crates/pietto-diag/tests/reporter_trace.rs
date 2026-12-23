@@ -10,6 +10,7 @@
 mod vectors;
 
 use pietto_diag::errors::{Recognizer, StrOrPath, SyntaxErrorReporter, Token, TokenSet};
+use pietto_diag::generated::pietto_parser as p;
 use pyvalue::PyStr;
 use pyvalue::json::Value;
 use pyvalue::json_read::{Hooks, loads};
@@ -77,6 +78,26 @@ fn token(value: &Value) -> Token {
     }
 }
 
+/// A recorded expected set under the grammar since check blocks (T01): the oracle's parser had
+/// none, and a state that expects every other declaration start expects `check` too.
+fn with_check_blocks(mut expected: TokenSet) -> TokenSet {
+    let starts = [
+        p::TYPE,
+        p::ENUM,
+        p::CONSTRAINT,
+        p::DERIVE,
+        p::SHAPE,
+        p::SOURCE,
+        p::TABLE,
+        p::QUERY,
+        p::DEF,
+    ];
+    if starts.iter().all(|token| expected.contains(token)) {
+        expected.insert(p::CHECK);
+    }
+    expected
+}
+
 /// Replays one trace line; returns (calls, mismatches as text).
 fn replay(line: &str) -> (usize, Vec<String>) {
     let document = loads(&PyStr::from(line), &mut Hooks::default()).expect("json");
@@ -100,12 +121,12 @@ fn replay(line: &str) -> (usize, Vec<String>) {
         let offending = token(&call[4]);
         let expected: Option<TokenSet> = match &call[6] {
             Value::Null => None,
-            set => Some(
+            set => Some(with_check_blocks(
                 items(set)
                     .iter()
                     .map(|item| int(item).expect("token type") as i32)
                     .collect(),
-            ),
+            )),
         };
         let recognizer = Recorded {
             rule: int(&call[1]).unwrap_or(0) as usize,

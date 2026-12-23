@@ -9,7 +9,10 @@ use pietto_cli_text::cli_json::{
 };
 use pietto_diag::errors::StrOrPath;
 use pietto_project::_project::{
-    check::{check_project_parse_only, check_project_semantics},
+    check::{
+        ProjectAdmission, check_project_parse_with_checks, check_project_semantics,
+        with_check_diagnostics,
+    },
     json_v2::{_cli_error_to_json_dict, _diagnostics_to_json_list},
 };
 use pietto_project_core::_project::trusted_source::require_trusted_sources;
@@ -64,9 +67,12 @@ impl Report {
         })?;
         let root = pietto_project::py::StrOrPath::Path(path);
         let mut ast = Ast::new();
-        let project = check_project_parse_only(&mut ast, &root, None, &Default::default());
+        let (project, checks) =
+            check_project_parse_with_checks(&mut ast, &root, ProjectAdmission::Default);
         let (semantic, ok, related) = if project.ok() {
-            check_project_semantics(&mut ast, &project)
+            let (semantic, ok, related) = check_project_semantics(&mut ast, &project);
+            let (semantic, ok) = with_check_diagnostics(&mut ast, checks, semantic, ok);
+            (semantic, ok, related)
         } else {
             Default::default()
         };

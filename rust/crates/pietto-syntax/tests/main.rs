@@ -8,6 +8,8 @@ mod forge;
 
 #[path = "api.rs"]
 mod api;
+#[path = "check_rules.rs"]
+mod check_rules;
 #[path = "depth.rs"]
 mod depth;
 #[path = "fmtmig.rs"]

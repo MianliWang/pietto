@@ -670,8 +670,15 @@ impl<'a> P<'a> {
         let token = |ch: &Ch, ty: u16| matches!(ch, Ch::T(k) if self.t[*k as usize].ty == ty);
         let after_newline = top.kids.last().is_some_and(|ch| token(ch, NEWLINE));
         let looped = match rule {
-            // Every NEWLINE of tableBody is a `NEWLINE*` loop's.
+            // Every NEWLINE of tableBody is a `NEWLINE*` loop's; in checkBody, all but the
+            // one that ends the `ensure` line.
             RULE_tableBody => after_newline,
+            RULE_checkBody => {
+                let n = top.kids.len();
+                after_newline
+                    && !(n >= 2
+                        && matches!(top.kids[n - 2], Ch::N(e) if self.nodes[e as usize].rule == RULE_expression))
+            }
             // After the block opens, a NEWLINE is `(captureClause NEWLINE*)*`'s.
             RULE_letRelationDefinition => {
                 after_newline && top.kids.iter().any(|ch| token(ch, INDENT))
@@ -1309,9 +1316,8 @@ impl<'a> P<'a> {
                 break;
             }
             match t {
-                TYPE | ENUM | CONSTRAINT | DERIVE | SHAPE | SOURCE | TABLE | QUERY | DEF => {
-                    self.declaration(|p| p.definition())?
-                }
+                TYPE | ENUM | CONSTRAINT | DERIVE | SHAPE | SOURCE | TABLE | QUERY | DEF
+                | CHECK => self.declaration(|p| p.definition())?,
                 RELATIONSHIP => self.declaration(|p| {
                     p.choose(2, |p, k| {
                         if k == 0 {
@@ -1397,6 +1403,7 @@ impl<'a> P<'a> {
             SHAPE => self.shape_definition()?,
             SOURCE => self.source_definition()?,
             TABLE | QUERY => self.relation_definition()?,
+            CHECK => self.check_rule_definition()?,
             _ => self.function_definition()?,
         }
         self.exit()?;
@@ -2482,10 +2489,37 @@ impl<'a> P<'a> {
     }
 
     fn table_body(&mut self) -> R {
-        self.rule(move |p: &mut P<'a>| p.table_body_hb())
+        self.rule(move |p: &mut P<'a>| p.table_body_hb(false))
     }
-    fn table_body_hb(&mut self) -> R {
-        self.enter(RULE_tableBody);
+    // checkRuleDefinition
+    fn check_rule_definition(&mut self) -> R {
+        self.rule(move |p: &mut P<'a>| p.check_rule_definition_hb())
+    }
+    fn check_rule_definition_hb(&mut self) -> R {
+        self.enter(RULE_checkRuleDefinition);
+        self.tok();
+        self.identifier()?;
+        self.expect(COLON)?;
+        self.block_open()?;
+        self.rule(move |p: &mut P<'a>| p.table_body_hb(true))?;
+        self.expect(DEDENT)?;
+        self.exit()?;
+        Ok(())
+    }
+    /// tableBody, or with `check` checkBody, which shares its lets, FROM and relation steps.
+    fn table_body_hb(&mut self, check: bool) -> R {
+        self.enter(if check {
+            RULE_checkBody
+        } else {
+            RULE_tableBody
+        });
+        let rest = move |p: &mut P<'a>| {
+            if check {
+                p.check_body_rest()
+            } else {
+                p.table_body_rest()
+            }
+        };
         // `(queryLetDeclaration NEWLINE*)* fromClause`; `true`: a declaration.
         let lets = |p: &mut P<'a>| {
             if p.is(LET) {
@@ -2507,20 +2541,14 @@ impl<'a> P<'a> {
             p.note(TS::of(&[LET, WINDOW, WHERE, ASOF]).union(JOIN_KINDS));
             if a == LET {
                 // (relationStep NEWLINE*)* or the `let:` clause after the steps.
-                let k = p.choose(2, |p, k| {
-                    if k == 0 {
-                        p.relation_step()
-                    } else {
-                        p.table_body_rest()
-                    }
-                })?;
+                let k = p.choose(2, |p, k| if k == 0 { p.relation_step() } else { rest(p) })?;
                 return Ok(k == 0);
             }
             if matches!(a, WINDOW | WHERE | ASOF) || JOIN_KINDS.has(a) {
                 p.relation_step()?;
                 return Ok(true);
             }
-            p.table_body_rest().map(|()| false)
+            rest(p).map(|()| false)
         })? {}
         self.exit()?;
         Ok(())
@@ -2582,6 +2610,50 @@ impl<'a> P<'a> {
             self.expect(NEWLINE)?;
             self.exit()?;
             return Ok(Some(9));
+        }
+        Ok(None)
+    }
+    /// checkBody after its relation steps: `(letClause ...)? ... (selectClause ...)?
+    /// (satisfyingClause ...)? ENSURE expression NEWLINE NEWLINE*`.
+    fn check_body_rest(&mut self) -> R {
+        self.rule(move |p: &mut P<'a>| p.check_body_rest_hb())
+    }
+    fn check_body_rest_hb(&mut self) -> R {
+        let mut at = self.check_body_clause(0)?;
+        while let Some(stage) = at {
+            at = self.newlines_then(|p| p.check_body_clause(stage))?;
+        }
+        Ok(())
+    }
+    /// The check body's first clause at or after `stage` (0 let, 1 where after the let, 2
+    /// group by, 3 select, 4 satisfying, 5 ensure) and the stage after it; `None`: the
+    /// `ensure` line has ended the body.
+    fn check_body_clause(&mut self, stage: u8) -> Result<Option<u8>, ()> {
+        if stage == 0 && self.is(LET) {
+            self.let_clause()?;
+            return Ok(Some(1));
+        }
+        if stage == 1 && self.is(WHERE) {
+            self.where_clause()?;
+            return Ok(Some(2));
+        }
+        if stage <= 2 && self.is(GROUP) {
+            self.group_by_clause()?;
+            return Ok(Some(3));
+        }
+        if stage <= 3 && self.is(SELECT) {
+            self.select_clause()?;
+            return Ok(Some(4));
+        }
+        if stage <= 4 && self.is_in(TS::of(&[SATISFYING, HAVING])) {
+            self.satisfying_clause()?;
+            return Ok(Some(5));
+        }
+        if stage <= 5 {
+            self.expect(ENSURE)?;
+            self.expression()?;
+            self.expect(NEWLINE)?;
+            return Ok(Some(6));
         }
         Ok(None)
     }

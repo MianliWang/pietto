@@ -653,7 +653,9 @@
       "recursiveBody",
       "recursiveAnchor",
       "recursiveStep",
-      "recursiveValue"
+      "recursiveValue",
+      "checkRuleDefinition",
+      "checkBody"
     ]
   },
   "builtins": {

@@ -1622,6 +1622,7 @@ fn definition_name(ast: &Ast, definition: Definition) -> &str {
         Definition::SetRelationDef(id) => &ast.get(id).name,
         Definition::BlockRelationDef(id) => &ast.get(id).name,
         Definition::FunctionDef(id) => &ast.get(id).name,
+        Definition::CheckRuleDef(id) => &ast.get(id).name,
     }
 }
 

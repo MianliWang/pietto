@@ -603,16 +603,23 @@ pub fn _parse_source(
 }
 
 // ---- misplaced steps (parser_api._misplaced_steps) --------------------------
-fn _misplaced_steps(c: &Cst, root: u32) -> Vec<u32> {
+/// The first token of each step out of its body's order, and whether that body is a check's.
+fn _misplaced_steps(c: &Cst, root: u32) -> Vec<(u32, bool)> {
     let mut out = Vec::new();
     let mut pending = vec![root];
     'walk: while let Some(n) = pending.pop() {
         let r = c.rule_of(n);
-        if r == RULE_tableBody {
-            if c.rule(n, RULE_letClause).is_none()
-                && c.rule(n, RULE_groupByClause).is_none()
-                && c.rule(n, RULE_selectClause).is_none()
-            {
+        if r == RULE_tableBody || r == RULE_checkBody {
+            let check = r == RULE_checkBody;
+            // Only a body whose steps ended where its later clauses begin.
+            let ended = if r == RULE_tableBody {
+                c.rule(n, RULE_letClause).is_some()
+                    || c.rule(n, RULE_groupByClause).is_some()
+                    || c.rule(n, RULE_selectClause).is_some()
+            } else {
+                c.tok(n, ENSURE).is_some()
+            };
+            if !ended {
                 continue;
             }
             let mut steps: Vec<u32> = Vec::new();
@@ -628,7 +635,7 @@ fn _misplaced_steps(c: &Cst, root: u32) -> Vec<u32> {
                 // steps after the final JOIN participate in the WHERE check.
                 if c.rule(s, RULE_joinClause).is_some() {
                     if window {
-                        out.push(start);
+                        out.push((start, check));
                         continue 'walk;
                     }
                     from = steps.len();
@@ -638,13 +645,13 @@ fn _misplaced_steps(c: &Cst, root: u32) -> Vec<u32> {
             let mut where_ = false;
             for &s in &steps[from..] {
                 if where_ {
-                    out.push(c.n(s).start);
+                    out.push((c.n(s).start, check));
                     continue 'walk;
                 }
                 where_ = c.rule(s, RULE_whereClause).is_some();
             }
             if where_ && let Some(l) = c.rule(n, RULE_letClause) {
-                out.push(c.n(l).start);
+                out.push((c.n(l).start, check));
             }
         } else if matches!(
             r,
@@ -653,6 +660,7 @@ fn _misplaced_steps(c: &Cst, root: u32) -> Vec<u32> {
                 | RULE_tableDefinition
                 | RULE_queryDefinition
                 | RULE_letRelationDefinition
+                | RULE_checkRuleDefinition
         ) {
             for k in c.n(n).kids.iter().rev() {
                 if let Ch::N(x) = k {
@@ -999,8 +1007,12 @@ pub fn finish(
     let reported = diag_tokens(tokens, src);
     let mut reporter = SyntaxErrorReporter::new(None, &reported);
     let steps_of = |c: &Cst, root: u32, reporter: &mut SyntaxErrorReporter| {
-        for k in _misplaced_steps(c, root) {
-            reporter.report_out_of_order(&reported[k as usize]);
+        for (k, check) in _misplaced_steps(c, root) {
+            if check {
+                reporter.report_out_of_check_order(&reported[k as usize]);
+            } else {
+                reporter.report_out_of_order(&reported[k as usize]);
+            }
         }
     };
     if ok {

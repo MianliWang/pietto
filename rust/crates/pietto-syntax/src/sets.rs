@@ -151,6 +151,7 @@ pub const DECLARATION: TS = TS::of(&[
     TABLE,
     QUERY,
     DEF,
+    CHECK,
     RELATIONSHIP,
     IMPORT,
     FROM,

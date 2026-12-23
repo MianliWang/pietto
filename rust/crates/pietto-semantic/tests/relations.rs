@@ -36,6 +36,7 @@ fn definition_name(ast: &Ast, d: Definition) -> Option<String> {
             Definition::SetRelationDef(id) => ast.get(id).name.clone(),
             Definition::BlockRelationDef(id) => ast.get(id).name.clone(),
             Definition::FunctionDef(id) => ast.get(id).name.clone(),
+            Definition::CheckRuleDef(id) => ast.get(id).name.clone(),
         })
 }
 

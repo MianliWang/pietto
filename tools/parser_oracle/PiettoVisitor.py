@@ -794,5 +794,15 @@ class PiettoVisitor(ParseTreeVisitor):
         return self.visitChildren(ctx)
 
 
+    # Visit a parse tree produced by PiettoParser#checkRuleDefinition.
+    def visitCheckRuleDefinition(self, ctx:PiettoParser.CheckRuleDefinitionContext):
+        return self.visitChildren(ctx)
+
+
+    # Visit a parse tree produced by PiettoParser#checkBody.
+    def visitCheckBody(self, ctx:PiettoParser.CheckBodyContext):
+        return self.visitChildren(ctx)
+
+
 
 del PiettoParser

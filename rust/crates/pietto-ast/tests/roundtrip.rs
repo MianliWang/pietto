@@ -42,7 +42,7 @@ fn fixtures() -> Vec<std::path::PathBuf> {
 #[test]
 fn fixtures_round_trip() {
     let paths = fixtures();
-    assert_eq!(paths.len(), 12);
+    assert_eq!(paths.len(), 13);
     let failures: Vec<String> = paths
         .iter()
         .filter_map(|path| {
@@ -61,8 +61,9 @@ fn fixtures_use_every_class() {
             decode_document(&std::fs::read_to_string(&path).expect("read")).expect("decode");
         seen.extend(ast.ids().map(|raw| ast.kind(raw)));
     }
-    // ast_nodes.py at 10d55d6c has 90 dataclasses besides Span, Node and Expression.
-    assert_eq!(NodeKind::ALL.len(), 90);
+    // ast_nodes.py at 10d55d6c has 90 dataclasses besides Span, Node and Expression; the
+    // check block (Q16a) adds CheckRuleDef.
+    assert_eq!(NodeKind::ALL.len(), 91);
     let missing: Vec<_> = NodeKind::ALL
         .iter()
         .filter(|kind| !seen.contains(*kind))

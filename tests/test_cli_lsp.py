@@ -653,6 +653,116 @@ query result:
     }
 
 
+CHECKED = """shape Order:
+    o_orderkey: Int
+
+source orders: Order = postgres.table("orders")
+
+check positive:
+    from orders
+    ensure o_orderkey > 0
+"""
+
+
+@pytest.mark.parametrize("project", [False, True])
+def test_check_blocks_are_document_symbols(tmp_path: Path, project: bool) -> None:
+    roots = [tmp_path] if project else []
+    if project:
+        (tmp_path / "pietto.toml").write_text(
+            'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n', encoding="utf-8"
+        )
+    path = tmp_path / "main.pietto"
+    path.write_text(CHECKED, encoding="utf-8")
+    uri = path.as_uri()
+    client = ProcessClient()
+    client.send(
+        init(*roots, hierarchical_symbols=True),
+        notify("initialized"),
+        opened(uri, CHECKED),
+    )
+    while not publishes(client.received, uri):
+        assert client.receive() is not None
+    client.send(
+        notify("textDocument/documentSymbol", textDocument={"uri": uri}) | {"id": 1}
+    )
+    assert client.finish() == 0
+    assert publishes(client.received, uri)[-1]["diagnostics"] == []
+    symbols = response(client.received, 1)["result"]
+    assert [(item["name"], item["kind"], item["detail"]) for item in symbols] == [
+        ("Order", 5, "shape Order"),
+        ("orders", 13, "source orders"),
+        ("positive", 5, "check positive"),
+    ]
+    assert symbols[-1]["range"] == {
+        "start": {"line": 5, "character": 0},
+        "end": {"line": 7, "character": 25},
+    }
+
+
+@pytest.mark.parametrize("project", [False, True])
+def test_an_invalid_check_block_is_published(tmp_path: Path, project: bool) -> None:
+    roots = [tmp_path] if project else []
+    if project:
+        (tmp_path / "pietto.toml").write_text(
+            'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n', encoding="utf-8"
+        )
+    text = CHECKED.replace("ensure o_orderkey > 0", "ensure o_orderkey + 1")
+    path = tmp_path / "main.pietto"
+    path.write_text(text, encoding="utf-8")
+    uri = path.as_uri()
+    client = ProcessClient()
+    client.send(init(*roots), notify("initialized"), opened(uri, text))
+    while not publishes(client.received, uri):
+        assert client.receive() is not None
+    assert client.finish() == 0
+    (diagnostic,) = publishes(client.received, uri)[-1]["diagnostics"]
+    assert diagnostic["code"] == "PIE-S2808"
+    assert diagnostic["range"]["start"] == {"line": 7, "character": 11}
+
+
+def _large_check(case: str) -> str:
+    """A check as large as the same query may be, before a check that is not Bool."""
+    if case == "wide449":
+        fields = "".join(f"    f{i}: Int\n" for i in range(449))
+        selected = "".join(f"        f{i}\n" for i in range(449))
+        return (
+            f'shape Wide:\n{fields}\nsource wide: Wide = postgres.table("wide")\n'
+            f"\ncheck c:\n    from wide\n    select:\n{selected}    ensure f0 > 0\n"
+            "\ncheck not_bool:\n    from wide\n    ensure f1 + 1\n"
+        )
+    chain = " + ".join(["o_orderkey"] * 449)
+    return (
+        CHECKED
+        + f"\ncheck c:\n    from orders\n    ensure {chain} > 0\n"
+        + "\ncheck not_bool:\n    from orders\n    ensure o_orderkey + 1\n"
+    )
+
+
+@pytest.mark.parametrize("project", [False, True])
+@pytest.mark.parametrize("case", ["deep449", "wide449"])
+def test_a_large_check_leaves_every_check_checked(
+    tmp_path: Path, case: str, project: bool
+) -> None:
+    roots = [tmp_path] if project else []
+    if project:
+        (tmp_path / "pietto.toml").write_text(
+            'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n', encoding="utf-8"
+        )
+    text = _large_check(case)
+    path = tmp_path / "main.pietto"
+    path.write_text(text, encoding="utf-8")
+    uri = path.as_uri()
+    client = ProcessClient()
+    client.send(init(*roots), notify("initialized"), opened(uri, text))
+    while not publishes(client.received, uri):
+        assert client.receive() is not None
+    assert client.finish() == 0
+    (diagnostic,) = publishes(client.received, uri)[-1]["diagnostics"]
+    assert diagnostic["code"] == "PIE-S2808"
+    last = len(text.splitlines()) - 1
+    assert diagnostic["range"]["start"] == {"line": last, "character": 11}
+
+
 @pytest.mark.parametrize("physical", [False, True])
 def test_recursive_let_hover_only_names_the_authored_binding(
     tmp_path: Path, physical: bool

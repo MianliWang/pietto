@@ -4767,7 +4767,7 @@ pub fn _iter_project_type_expressions(
     let mut result = Vec::new();
     let r = &mut result;
     match definition {
-        D::FunctionDef(_) | D::BlockRelationDef(_) => {
+        D::FunctionDef(_) | D::BlockRelationDef(_) | D::CheckRuleDef(_) => {
             return Err(unsupported("definition", definition.kind()));
         }
         D::TypeDef(id) => {
@@ -5058,9 +5058,15 @@ pub fn _classify_project_definition(
         D::Definition(Definition::DeriveDef(_)) => (N::Callable, K::Derive),
         D::Definition(Definition::FunctionDef(_)) => (N::Callable, K::Def),
         D::RelationshipTemplate(_) => (N::Callable, K::Relationship),
-        // `raise AssertionError(f"Unsupported project definition: ...")`
-        D::Definition(Definition::BlockRelationDef(_)) => {
-            panic!("Unsupported project definition: BlockRelationDef")
+        // `raise AssertionError(f"Unsupported project definition: ...")`; a check block never
+        // reaches a project's semantics (`check::admit_input` reads it apart).
+        D::Definition(
+            definition @ (Definition::BlockRelationDef(_) | Definition::CheckRuleDef(_)),
+        ) => {
+            panic!(
+                "Unsupported project definition: {}",
+                definition.kind().name()
+            )
         }
     }
 }

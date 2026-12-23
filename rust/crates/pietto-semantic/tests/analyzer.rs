@@ -77,6 +77,7 @@ fn name(ast: &Ast, definition: Definition) -> String {
         Definition::SetRelationDef(id) => ast.get(id).name.clone(),
         Definition::BlockRelationDef(id) => ast.get(id).name.clone(),
         Definition::FunctionDef(id) => ast.get(id).name.clone(),
+        Definition::CheckRuleDef(id) => ast.get(id).name.clone(),
     }
 }
 

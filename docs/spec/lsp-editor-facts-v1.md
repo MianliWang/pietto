@@ -132,6 +132,10 @@ full authored block range. The statements inside it, physical table and
 column names, and literal values contribute no symbols or navigation targets.
 These facts neither describe a live database nor authorize execution.
 
+A checked `check` block appears in the same order, in a single file and in a
+project module alike. Its symbol has kind 5, detail `check NAME` in
+hierarchical results and the full authored block range.
+
 ## Workspace symbols and document links
 
 `workspace/symbol` answers from every current snapshot once no analysis is

@@ -396,7 +396,7 @@ pub const LITERAL: [&str; 113] = [
     "'{'",
     "'}'",
 ];
-pub const RULES: [&str; 157] = [
+pub const RULES: [&str; 159] = [
     "script",
     "definition",
     "constantDefinition",
@@ -554,6 +554,8 @@ pub const RULES: [&str; 157] = [
     "recursiveAnchor",
     "recursiveStep",
     "recursiveValue",
+    "checkRuleDefinition",
+    "checkBody",
 ];
 pub fn keyword(s: &str) -> Option<u16> {
     match s {
@@ -809,3 +811,5 @@ pub const RULE_recursiveBody: u16 = 153;
 pub const RULE_recursiveAnchor: u16 = 154;
 pub const RULE_recursiveStep: u16 = 155;
 pub const RULE_recursiveValue: u16 = 156;
+pub const RULE_checkRuleDefinition: u16 = 157;
+pub const RULE_checkBody: u16 = 158;

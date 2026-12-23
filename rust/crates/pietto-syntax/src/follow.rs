@@ -13,6 +13,7 @@ pub fn call_follow(parent: u16, child: u16) -> TS {
             CONSTRAINT,
             DERIVE,
             SHAPE,
+            CHECK,
             SOURCE,
             TABLE,
             FROM,
@@ -32,6 +33,7 @@ pub fn call_follow(parent: u16, child: u16) -> TS {
             CONSTRAINT,
             DERIVE,
             SHAPE,
+            CHECK,
             SOURCE,
             TABLE,
             FROM,
@@ -51,6 +53,7 @@ pub fn call_follow(parent: u16, child: u16) -> TS {
             CONSTRAINT,
             DERIVE,
             SHAPE,
+            CHECK,
             SOURCE,
             TABLE,
             FROM,
@@ -70,6 +73,7 @@ pub fn call_follow(parent: u16, child: u16) -> TS {
             CONSTRAINT,
             DERIVE,
             SHAPE,
+            CHECK,
             SOURCE,
             TABLE,
             FROM,
@@ -89,6 +93,7 @@ pub fn call_follow(parent: u16, child: u16) -> TS {
             CONSTRAINT,
             DERIVE,
             SHAPE,
+            CHECK,
             SOURCE,
             TABLE,
             FROM,
@@ -108,6 +113,7 @@ pub fn call_follow(parent: u16, child: u16) -> TS {
             CONSTRAINT,
             DERIVE,
             SHAPE,
+            CHECK,
             SOURCE,
             TABLE,
             FROM,
@@ -129,6 +135,7 @@ pub fn call_follow(parent: u16, child: u16) -> TS {
         (RULE_definition, RULE_sourceDefinition) => TS::of(&[]),
         (RULE_definition, RULE_tableDefinition) => TS::of(&[]),
         (RULE_definition, RULE_queryDefinition) => TS::of(&[]),
+        (RULE_definition, RULE_checkRuleDefinition) => TS::of(&[]),
         (RULE_constantDefinition, RULE_typeExpression) => TS::of(&[ASSIGN]),
         (RULE_constantDefinition, RULE_expression) => TS::of(&[NEWLINE]),
         (RULE_relationshipDefinition, RULE_relationshipBody) => TS::of(&[DEDENT]),
@@ -2021,6 +2028,29 @@ pub fn call_follow(parent: u16, child: u16) -> TS {
         (RULE_recursiveStep, RULE_recursiveValue) => TS::of(&[COMMA, NEWLINE]),
         (RULE_recursiveValue, RULE_fieldName) => TS::of(&[]),
         (RULE_recursiveValue, RULE_identifier) => TS::of(&[DOT]),
+        (RULE_checkRuleDefinition, RULE_identifier) => TS::of(&[COLON]),
+        (RULE_checkRuleDefinition, RULE_checkBody) => TS::of(&[DEDENT]),
+        (RULE_checkBody, RULE_relationStep) => TS::of(&[
+            LET, WHERE, GROUP, SELECT, SATISFYING, HAVING, INNER, LEFT, CROSS, RIGHT, FULL, SEMI,
+            ANTI, ASOF, WINDOW, ENSURE, NEWLINE,
+        ]),
+        (RULE_checkBody, RULE_queryLetDeclaration) => TS::of(&[FROM, LET, NEWLINE]),
+        (RULE_checkBody, RULE_fromClause) => TS::of(&[
+            LET, WHERE, GROUP, SELECT, SATISFYING, HAVING, INNER, LEFT, CROSS, RIGHT, FULL, SEMI,
+            ANTI, ASOF, WINDOW, ENSURE, NEWLINE,
+        ]),
+        (RULE_checkBody, RULE_letClause) => {
+            TS::of(&[WHERE, GROUP, SELECT, SATISFYING, HAVING, ENSURE, NEWLINE])
+        }
+        (RULE_checkBody, RULE_whereClause) => {
+            TS::of(&[GROUP, SELECT, SATISFYING, HAVING, ENSURE, NEWLINE])
+        }
+        (RULE_checkBody, RULE_groupByClause) => {
+            TS::of(&[SELECT, SATISFYING, HAVING, ENSURE, NEWLINE])
+        }
+        (RULE_checkBody, RULE_selectClause) => TS::of(&[SATISFYING, HAVING, ENSURE, NEWLINE]),
+        (RULE_checkBody, RULE_satisfyingClause) => TS::of(&[ENSURE, NEWLINE]),
+        (RULE_checkBody, RULE_expression) => TS::of(&[NEWLINE]),
         _ => TS::EMPTY,
     }
 }

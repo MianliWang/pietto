@@ -1,0 +1,1737 @@
+//! Data rules (Q16a): the `check NAME:` blocks a module declares, and the rules that its
+//! declarations imply, by kind, name and order (the rule catalog).
+//!
+//! A check is analysed as the queries that hold it ([`hidden_queries`]), in a copy of its script:
+//! - `check NAME`, its body. Where the body does not group, the condition filters these rows as a
+//!   further WHERE, or as a QUALIFY where it reads a window output, each other output it reads
+//!   replaced by a copy of the value the output selects.
+//! - `check NAME ensure`, where the body groups (a `group by`, or an aggregate in its select or
+//!   condition): the groups of `check NAME`, which also selects each aggregate, group test and
+//!   group key the condition reads, filtered by the condition, which reads those by name.
+//! - `check NAME probe`, the body's input with the tests the analysis adds, where it adds one: where
+//!   the condition reads an output that is not a field read, an `INPUT.NAME is None` for each input
+//!   shows whether that input has a field NAME, which makes the read ambiguous; an `is None` of each
+//!   field the select reads refuses a nested relation field; and the body's own WHERE is tested
+//!   alone beside them. The probe adds no name, so it cannot collide with a name of the body.
+//!
+//! The condition stands alone where it is tested, or as `WHERE and CONDITION` beside the body's own
+//! WHERE, at a span that no authored node has, and the added tests are joined as a balanced tree,
+//! so a check exceeds the analysis's expression-level limit only where the same query would. The
+//! names of these queries and of the outputs they add hold a space, so no declaration reads them.
+//! The module's own analysis never sees a check; the diagnostics of these queries that fall inside
+//! a check are the check's ([`check_diagnostics`]), and an error that the analysis cannot place
+//! refuses the check.
+#![cfg_attr(
+    not(test),
+    deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)
+)]
+
+use std::collections::{BTreeSet, HashSet};
+use std::sync::Arc;
+
+use indexmap::IndexSet;
+use pietto_ast::ast_nodes::{
+    Ast, AstNode, BinaryExpr, BlockRelationDef, CallExpr, CheckRuleDef, Definition, DottedNameExpr,
+    Expr, FromClause, Id, IsNullExpr, LiteralExpr, LiteralValue, ModuleDeclarationKind,
+    ModuleStatement, NameExpr, NameOrDotted, NodeId, Nullability, QualifyClause, QueryDef,
+    RelationBody, Script, SelectBody, SelectFrom, SelectItem, ShapeItem, Span, WhereClause,
+};
+use pietto_diag::errors::{Diagnostic, Severity, SourceLocation};
+
+use crate::semantic::aggregates::{
+    child_expressions, contains_semantic_aggregate, is_semantic_aggregate_call,
+};
+use crate::semantic::expressions::{
+    Diags, order_output_ambiguity_diagnostic, without_near_name_hint,
+};
+use crate::semantic::generators::GROUP_SOURCE;
+use crate::semantic::inline_functions::{_children, _rebuild, _tree_nodes};
+use crate::semantic::model::{EffectiveNullability, SemanticModel, TypeKind};
+use crate::semantic::null_warnings::not_in_message;
+
+/// PIE-S2808: a check that is not valid as a check (its condition is not Bool or reads a name
+/// outside its groups, or its select holds a nested relation).
+pub const CHECK_INVALID: &str = "PIE-S2808";
+
+/// The hidden output that keeps a query with an empty select valid, and the prefix of each
+/// aggregate a grouped condition reads (`ensure value N`).
+const VALUE: &str = "ensure value";
+/// The prefix of each group key a grouped condition reads (`ensure key N`).
+const KEY: &str = "ensure key";
+/// The field the probe query reads of its FROM input, which no input has.
+const NO_FIELD: &str = "ensure probe";
+/// `Invalid operands for operator and: expected Bool operands`, at a test the analysis adds.
+const AND_OPERANDS: &str = "PIE-S2105";
+/// `Expected Bool expression in where clause` (or `qualify clause`), at the expression.
+const NOT_BOOL: &str = "PIE-S2202";
+/// `Unknown field: ...`, among others.
+const UNKNOWN_FIELD: &str = "PIE-S2102";
+/// A SQL emission warning: no command emits a check yet.
+const EMISSION_WARNING: &str = "PIE-S2385";
+/// The WHERE warning that a test drops the rows a LEFT JOIN did not match: a check's condition
+/// drops no row, and a row where it is None violates the check.
+const LEFT_JOIN_WHERE: &str = "PIE-S2383";
+/// The `not in` warning, which names the reads that may be None.
+const NOT_IN_NONE: &str = "PIE-S2384";
+/// What a QUALIFY refuses that a WHERE admits, by the code and the words of its QUALIFY refusal
+/// (other refusals of the same code stay as they are), and what the refusal names; a nested
+/// relation field is [`after_the_window`]'s own case.
+const AFTER_THE_WINDOW: [(&str, &str, &str); 5] = [
+    (
+        "PIE-S2334",
+        "ANY is not supported in this context",
+        "`any(...)`",
+    ),
+    (
+        "PIE-S2387",
+        "`now()` is available only in a SELECT item or a WHERE comparison",
+        "`now()`",
+    ),
+    ("PIE-S2348", ", not in QUALIFY.", "a `scalar` relation read"),
+    (
+        "PIE-S2349",
+        ", not in QUALIFY.",
+        "an `exists` relation read",
+    ),
+    ("PIE-S2350", ", not in QUALIFY.", "an `in` relation read"),
+];
+
+/// The query that holds check `name`'s body; its other queries add ` ensure` and ` probe`.
+fn body_query(name: &str) -> String {
+    format!("check {name}")
+}
+
+/// A check whose queries are analysed, and where those queries test it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckSite {
+    pub name: String,
+    pub span: Span,
+    pub ensure: Span,
+    /// Where a condition that is not Bool is refused: the condition itself, which a WHERE,
+    /// QUALIFY or the filter of the groups holds alone (PIE-S2202 there), or beside the body's
+    /// WHERE the span of `WHERE and CONDITION`, which no authored node has (PIE-S2105 there).
+    test: Span,
+    /// The span of the probe query's `WHERE and TESTS`, which no authored node has, where a
+    /// body's WHERE that is not Bool is refused alone, and the body's WHERE.
+    filter: Option<(Span, Span)>,
+    /// Each select item that reads a field: the span of its `is None` test in the probe query,
+    /// which a nested relation field refuses (PIE-S2805), the item's span and the field as written.
+    carried: Vec<(Span, Span, String)>,
+    /// The span of the probe query's read of a field no input has, which its analysis refuses:
+    /// the evidence that the probe's tests were analysed.
+    analysed: Option<Span>,
+    /// The outputs the condition reads that an input field may also name.
+    probes: Vec<Probe>,
+    /// The window output a condition reads first: such a condition is a QUALIFY.
+    window: Option<String>,
+    /// The outputs an ungrouped condition reads, which its WHERE or QUALIFY holds as copies of
+    /// their values, at the outputs' spans.
+    copied: Vec<Span>,
+    /// What a grouped condition reads.
+    groups: Option<Groups>,
+}
+
+/// An output the condition reads, and whether an input field also has its name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Probe {
+    /// For each FROM and JOIN input in order: the span of its `INPUT.NAME is None`, which an input
+    /// without the field refuses (PIE-S2102), and the reads' ambiguity as that input's field
+    /// (none where the output selects that very field).
+    inputs: Vec<(Span, Vec<Arc<Diagnostic>>)>,
+}
+
+/// An output the condition reads that an input field may also name: its name, the condition's
+/// reads of it, and the field it selects where it selects `INPUT.NAME`.
+type Probed = (String, Vec<Id<NameExpr>>, Option<String>);
+
+/// What a grouped condition reads: the group keys, the select's outputs and aggregates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Groups {
+    keys: Vec<String>,
+    outputs: Vec<String>,
+    /// The aggregates of the condition, which read the rows of a group.
+    aggregates: Vec<Span>,
+}
+
+/// A script whose checks stand as the queries that hold them.
+#[derive(Debug, Clone)]
+pub struct HiddenChecks {
+    /// The script, each check replaced by its queries (a check with a duplicate name by none).
+    pub script: Id<Script>,
+    /// The checks whose queries the script holds, in source order.
+    pub sites: Vec<CheckSite>,
+    /// What the checks' names and selects refuse before any analysis.
+    pub diagnostics: Diags,
+}
+
+/// The script's check blocks, in source order.
+#[must_use]
+pub fn checks(ast: &Ast, script: Id<Script>) -> Vec<Id<CheckRuleDef>> {
+    ast.get(script)
+        .definitions
+        .iter()
+        .filter_map(|definition| match *definition {
+            Definition::CheckRuleDef(id) => Some(id),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `script` without its check blocks: the one every other analysis reads.
+pub fn without_checks(ast: &mut Ast, script: Id<Script>) -> Id<Script> {
+    if checks(ast, script).is_empty() {
+        return script;
+    }
+    let mut copy = ast.get(script).clone();
+    copy.definitions
+        .retain(|definition| !matches!(definition, Definition::CheckRuleDef(_)));
+    ast.push(copy)
+}
+
+/// `script` with each check block standing as the queries that hold it; `None` when it has none.
+/// `taken` holds the names a check may not take: the relations of its module and the checks
+/// before it (a schema-1 project's modules share one namespace, and so one `taken`).
+pub fn hidden_queries(
+    ast: &mut Ast,
+    script: Id<Script>,
+    taken: &mut HashSet<String>,
+) -> Option<HiddenChecks> {
+    let checks = checks(ast, script);
+    if checks.is_empty() {
+        return None;
+    }
+    let mut diagnostics = Vec::new();
+    let mut hidden: Vec<(Id<CheckRuleDef>, Vec<Definition>)> = Vec::new();
+    let mut sites = Vec::new();
+    for check in checks {
+        let node = ast.get(check).clone();
+        if !taken.insert(node.name.clone()) {
+            diagnostics.push(Arc::new(crate::py::diagnostic(
+                &node.span,
+                "PIE-S2001",
+                Severity::Error,
+                format!("Duplicate symbol name in check namespace: {}", node.name),
+                None,
+            )));
+            continue;
+        }
+        for &item in &ast.get(node.body).select_items {
+            let item = ast.get(item);
+            if matches!(item.expression, Expr::CollectRelationExpr(_)) {
+                diagnostics.push(Arc::new(crate::py::diagnostic(
+                    &item.span,
+                    CHECK_INVALID,
+                    Severity::Error,
+                    format!(
+                        "Check {} selects a collect output; the rows of a check are relation \
+                         rows, so select values, not nested relations",
+                        node.name
+                    ),
+                    None,
+                )));
+            }
+        }
+        let (queries, site) = check_queries(ast, &node, &mut diagnostics);
+        sites.push(site);
+        hidden.push((check, queries));
+    }
+    let mut copy = ast.get(script).clone();
+    copy.definitions = copy
+        .definitions
+        .iter()
+        .flat_map(|definition| match definition {
+            Definition::CheckRuleDef(id) => hidden
+                .iter()
+                .find(|(check, _)| check == id)
+                .map(|(_, queries)| queries.clone())
+                .unwrap_or_default(),
+            other => vec![*other],
+        })
+        .collect();
+    Some(HiddenChecks {
+        script: ast.push(copy),
+        sites,
+        diagnostics,
+    })
+}
+
+/// The tables and queries of the script and the tables and queries it imports: a check may not
+/// take one of their names (R-2).
+#[must_use]
+pub fn relation_names(ast: &Ast, script: Id<Script>) -> HashSet<String> {
+    let node = ast.get(script);
+    let mut names: HashSet<String> = node
+        .definitions
+        .iter()
+        .filter_map(|definition| match *definition {
+            Definition::TableDef(id) => Some(ast.get(id).name.clone()),
+            Definition::QueryDef(id) => Some(ast.get(id).name.clone()),
+            Definition::SetRelationDef(id) => Some(ast.get(id).name.clone()),
+            Definition::BlockRelationDef(id) => Some(ast.get(id).name.clone()),
+            _ => None,
+        })
+        .collect();
+    for statement in &node.module_statements {
+        if let ModuleStatement::ImportStatement(id) = *statement {
+            for &item in &ast.get(id).items {
+                let item = ast.get(item);
+                if matches!(
+                    item.declaration_kind,
+                    ModuleDeclarationKind::Table | ModuleDeclarationKind::Query
+                ) {
+                    names.insert(
+                        item.local_name
+                            .clone()
+                            .unwrap_or_else(|| item.exported_name.clone()),
+                    );
+                }
+            }
+        }
+    }
+    names
+}
+
+/// The queries that hold `check`, and where they test it.
+fn check_queries(
+    ast: &mut Ast,
+    check: &CheckRuleDef,
+    diagnostics: &mut Diags,
+) -> (Vec<Definition>, CheckSite) {
+    let mut body = ast.get(check.body).clone();
+    let ensure = crate::py::span(ast, check.ensure.raw()).clone();
+    let mut site = CheckSite {
+        name: check.name.clone(),
+        span: check.span.clone(),
+        ensure: ensure.clone(),
+        test: point(&ensure, 0),
+        filter: None,
+        carried: Vec::new(),
+        analysed: None,
+        probes: Vec::new(),
+        window: None,
+        copied: Vec::new(),
+        groups: None,
+    };
+    // Each other node the analysis adds has a span of its own after the condition, so it
+    // stands after every step of the body (a `let` before the FROM names a relation).
+    let after = point(
+        &Span {
+            line: ensure.end_line,
+            column: ensure.end_column,
+            ..ensure.clone()
+        },
+        0,
+    );
+    let mut offset = 0;
+    let mut next = || {
+        offset += 1;
+        point(&after, offset)
+    };
+    let mut copies = 0;
+    let bound = bound_names(ast, check.ensure);
+    let grouped = body.group_by_clause.is_some()
+        || body
+            .select_items
+            .iter()
+            .any(|&item| contains_semantic_aggregate(ast, ast.get(item).expression))
+        || !group_reads(ast, check.ensure).is_empty();
+    let mut queries = Vec::new();
+    if grouped {
+        let condition = grouped_condition(
+            ast,
+            check,
+            &mut body,
+            &bound,
+            &mut next,
+            &mut copies,
+            &mut site,
+            diagnostics,
+        );
+        site.test = crate::py::span(ast, condition.raw()).clone();
+        queries.push(filter_query(ast, check, condition, next()));
+    } else {
+        queries.extend(ungrouped_condition(
+            ast,
+            check,
+            &mut body,
+            &bound,
+            &mut next,
+            &mut copies,
+            &mut site,
+        ));
+    }
+    if body.select_items.is_empty() {
+        let at = next();
+        body.select_items.push(marker(ast, at));
+    }
+    queries.insert(0, relation(ast, &check.span, body_query(&check.name), body));
+    (queries, site)
+}
+
+/// Where the body does not group, its WHERE (its QUALIFY where the condition reads a window
+/// output) also filters by the condition, each other output the condition reads replaced by a
+/// copy of its value; and the probe query, where the analysis adds a test ([`probe_query`]).
+fn ungrouped_condition(
+    ast: &mut Ast,
+    check: &CheckRuleDef,
+    body: &mut SelectBody,
+    bound: &BTreeSet<String>,
+    next: &mut dyn FnMut() -> Span,
+    copies: &mut u32,
+    site: &mut CheckSite,
+) -> Option<Definition> {
+    // The outputs the condition may read, but a field read under its own name (`itself`): that
+    // reads the field.
+    let (mut outputs, mut itself): (Vec<(String, Expr)>, Vec<String>) = (Vec::new(), Vec::new());
+    for &item in &body.select_items {
+        let item = ast.get(item);
+        let Some(name) = output_name(ast, item).filter(|name| !bound.contains(name)) else {
+            continue;
+        };
+        if matches!(item.expression, Expr::NameExpr(id) if ast.get(id).name == name) {
+            itself.push(name);
+        } else {
+            outputs.push((name, item.expression));
+        }
+    }
+    let reads = name_reads(ast, check.ensure, bound);
+    site.window = outputs.iter().find_map(|(name, expression)| {
+        (matches!(expression, Expr::WindowExpr(_))
+            && reads.iter().any(|&read| ast.get(read).name == *name))
+        .then(|| name.clone())
+    });
+    let windowed = site.window.is_some();
+    let mut probed: Vec<Probed> = Vec::new();
+    for (name, expression) in &outputs {
+        let reads: Vec<Id<NameExpr>> = reads
+            .iter()
+            .copied()
+            .filter(|&read| ast.get(read).name == *name)
+            .collect();
+        if matches!(expression, Expr::WindowExpr(_))
+            || reads.is_empty()
+            || probed.iter().any(|(probed, ..)| probed == name)
+        {
+            continue;
+        }
+        // `select b.NAME` selects the field `b.NAME` itself.
+        let field = match *expression {
+            Expr::DottedNameExpr(id) => match ast.get(id).parts.as_slice() {
+                [_, last] if last == name => Some(ast.get(id).parts.join(".")),
+                _ => None,
+            },
+            _ => None,
+        };
+        probed.push((name.clone(), reads, field));
+    }
+    // A QUALIFY refuses a name that is both an input field and an output, even an output that
+    // selects that very field: such a read of the FROM input's field is written as one. A let's
+    // name is no input field, and a QUALIFY reads it.
+    let input = (windowed && body.join_clauses.is_empty()).then(|| from_binding(ast, body));
+    let mut lets: Vec<String> = body
+        .naming_declarations
+        .iter()
+        .map(|&declaration| ast.get(declaration).name.clone())
+        .collect();
+    if let Some(clause) = body.let_clause {
+        lets.extend(
+            ast.get(clause)
+                .bindings
+                .iter()
+                .map(|&binding| ast.get(binding).name.clone()),
+        );
+    }
+    let mut copied = Vec::new();
+    let condition = replace(ast, check.ensure, &mut |ast, node| {
+        let read = ast.get(ast.cast::<NameExpr>(node)?).clone();
+        if let Some(input) = &input
+            && itself.contains(&read.name)
+            && !lets.contains(&read.name)
+        {
+            return Some(
+                ast.push(DottedNameExpr {
+                    span: read.span,
+                    parts: vec![input.clone(), read.name],
+                })
+                .raw(),
+            );
+        }
+        let (_, expression) = outputs.iter().find(|(output, expression)| {
+            *output == read.name && !matches!(expression, Expr::WindowExpr(_))
+        })?;
+        copied.push(crate::py::span(ast, expression.raw()).clone());
+        Some(copy(ast, *expression, copies).raw())
+    });
+    site.copied = copied;
+    site.test = crate::py::span(ast, condition.raw()).clone();
+    // A select item that reads a nested relation field gives a check no relation row: its
+    // `is None` test refuses such a field (beside a window the body itself refuses it).
+    let mut carried: Vec<Expr> = Vec::new();
+    if !windowed {
+        for &item in &body.select_items {
+            let item = ast.get(item).clone();
+            let parts = match item.expression {
+                Expr::NameExpr(id) => vec![ast.get(id).name.clone()],
+                Expr::DottedNameExpr(id) => ast.get(id).parts.clone(),
+                _ => continue,
+            };
+            let at = next();
+            let field = parts.join(".");
+            let read = if let [name] = parts.as_slice() {
+                Expr::NameExpr(ast.push(NameExpr {
+                    span: at.clone(),
+                    name: name.clone(),
+                }))
+            } else {
+                Expr::DottedNameExpr(ast.push(DottedNameExpr {
+                    span: at.clone(),
+                    parts,
+                }))
+            };
+            carried.push(Expr::IsNullExpr(ast.push(IsNullExpr {
+                span: at.clone(),
+                value: read,
+                negated: false,
+            })));
+            site.carried.push((at, item.span, field));
+        }
+    }
+    // The condition stands alone, or beside the body's own WHERE, which the probe query then
+    // tests alone: `WHERE and CONDITION` is refused for either one.
+    let mut own_where = None;
+    if windowed {
+        body.qualify_clause = Some(ast.push(QualifyClause {
+            span: site.ensure.clone(),
+            expression: condition,
+        }));
+    } else if let Some(clause) = body.where_clause {
+        let clause = ast.get(clause).clone();
+        let span = crate::py::span(ast, clause.expression.raw()).clone();
+        // At the condition, so that its refusal holds none of the WHERE's warnings.
+        site.test = point(&site.ensure, 0);
+        let expression = and(ast, clause.expression, condition, &site.test);
+        own_where = Some((clause.expression, span));
+        body.where_clause = Some(ast.push(WhereClause {
+            span: clause.span,
+            expression,
+        }));
+    } else {
+        body.where_clause = Some(ast.push(WhereClause {
+            span: site.ensure.clone(),
+            expression: condition,
+        }));
+    }
+    if probed.is_empty() && carried.is_empty() && own_where.is_none() {
+        return None;
+    }
+    Some(probe_query(
+        ast, check, body, &probed, carried, own_where, next, copies, site,
+    ))
+}
+
+/// The body's input (its FROM, JOINs, filters and lets, copied) filtered by a balanced `or` of an
+/// `INPUT.NAME is None` for each input and each output in `probed`, which an input without the
+/// field refuses, the `carried` tests, and a read of a field no input has, which shows that these
+/// tests were analysed; beside a copy of the body's own WHERE, as `WHERE and TESTS`.
+#[allow(clippy::too_many_arguments)] // the parts of one check's queries
+fn probe_query(
+    ast: &mut Ast,
+    check: &CheckRuleDef,
+    body: &SelectBody,
+    probed: &[Probed],
+    carried: Vec<Expr>,
+    own_where: Option<(Expr, Span)>,
+    next: &mut dyn FnMut() -> Span,
+    copies: &mut u32,
+    site: &mut CheckSite,
+) -> Definition {
+    let from = from_binding(ast, body);
+    let mut inputs = vec![from.clone()];
+    inputs.extend(
+        body.join_clauses
+            .iter()
+            .map(|&join| ast.get(join).target_binding_name.clone()),
+    );
+    let mut probe = body.clone();
+    probe.from_clause = match body.from_clause {
+        SelectFrom::FromClause(id) => SelectFrom::FromClause(copy_id(ast, id, copies)),
+        SelectFrom::TableFunctionFromClause(id) => {
+            SelectFrom::TableFunctionFromClause(copy_id(ast, id, copies))
+        }
+    };
+    probe.join_clauses = body
+        .join_clauses
+        .iter()
+        .map(|&join| copy_id(ast, join, copies))
+        .collect();
+    probe.join_filters = body
+        .join_filters
+        .iter()
+        .map(|&filter| copy_id(ast, filter, copies))
+        .collect();
+    probe.naming_declarations = body
+        .naming_declarations
+        .iter()
+        .map(|&declaration| copy_id(ast, declaration, copies))
+        .collect();
+    probe.let_clause = body.let_clause.map(|clause| copy_id(ast, clause, copies));
+    let mut is_none = |ast: &mut Ast, input: &str, field: &str| {
+        let at = next();
+        let read = ast.push(DottedNameExpr {
+            span: at.clone(),
+            parts: vec![input.to_owned(), field.to_owned()],
+        });
+        let test = Expr::IsNullExpr(ast.push(IsNullExpr {
+            span: at.clone(),
+            value: Expr::DottedNameExpr(read),
+            negated: false,
+        }));
+        (at, test)
+    };
+    let (analysed, first) = is_none(ast, &from, NO_FIELD);
+    let span = analysed.clone();
+    site.analysed = Some(analysed);
+    let mut tests = vec![first];
+    for (name, reads, field) in probed {
+        let mut found = Vec::new();
+        for input in &inputs {
+            let (at, test) = is_none(ast, input, name);
+            tests.push(test);
+            let qualified = format!("{input}.{name}");
+            let ambiguous = if field.as_ref() == Some(&qualified) {
+                Vec::new()
+            } else {
+                reads
+                    .iter()
+                    .map(|&read| order_output_ambiguity_diagnostic(ast, read, &qualified, true))
+                    .collect()
+            };
+            found.push((at, ambiguous));
+        }
+        site.probes.push(Probe { inputs: found });
+    }
+    tests.extend(carried);
+    let mut expression = balanced_or(ast, &tests).unwrap_or(first);
+    if let Some((own, own_span)) = own_where {
+        let own = copy(ast, own, copies);
+        // At the WHERE, whose warnings its refusal holds, as a query's refusal of it does.
+        let at = point(&own_span, 0);
+        expression = and(ast, own, expression, &at);
+        site.filter = Some((at, own_span));
+    }
+    probe.where_clause = Some(ast.push(WhereClause { span, expression }));
+    probe.group_by_clause = None;
+    probe.satisfying_clause = None;
+    probe.qualify_clause = None;
+    probe.order_by_clause = None;
+    probe.limit_clause = None;
+    probe.distinct_clause = None;
+    probe.named_windows = Vec::new();
+    let at = next();
+    probe.select_items = vec![marker(ast, at)];
+    relation(
+        ast,
+        &check.span,
+        format!("{} probe", body_query(&check.name)),
+        probe,
+    )
+}
+
+/// Where the body groups, the condition over its groups: each aggregate and group test it reads,
+/// and each group key it reads, becomes an output of the body's query, which it reads by name.
+#[allow(clippy::too_many_arguments)] // the parts of one check's queries
+fn grouped_condition(
+    ast: &mut Ast,
+    check: &CheckRuleDef,
+    body: &mut SelectBody,
+    bound: &BTreeSet<String>,
+    next: &mut dyn FnMut() -> Span,
+    copies: &mut u32,
+    site: &mut CheckSite,
+    diagnostics: &mut Diags,
+) -> Expr {
+    let keys: Vec<NameOrDotted> = body
+        .group_by_clause
+        .map(|clause| {
+            ast.get(clause)
+                .items
+                .iter()
+                .map(|&item| ast.get(item).key)
+                .collect()
+        })
+        .unwrap_or_default();
+    let key_parts: Vec<Vec<String>> = keys
+        .iter()
+        .map(|&key| match key {
+            NameOrDotted::NameExpr(id) => vec![ast.get(id).name.clone()],
+            NameOrDotted::DottedNameExpr(id) => ast.get(id).parts.clone(),
+        })
+        .collect();
+    let input = from_binding(ast, body);
+    let outputs: Vec<(String, Expr)> = body
+        .select_items
+        .iter()
+        .filter_map(|&item| {
+            let item = ast.get(item);
+            Some((output_name(ast, item)?, item.expression))
+        })
+        .collect();
+    let mut aggregates: Vec<(NodeId, String, Span)> = Vec::new();
+    for (position, aggregate) in group_reads(ast, check.ensure).into_iter().enumerate() {
+        let name = format!("{VALUE} {}", position + 1);
+        let span = crate::py::span(ast, aggregate.raw()).clone();
+        body.select_items.push(ast.push(SelectItem {
+            span: span.clone(),
+            alias: Some(name.clone()),
+            expression: aggregate,
+        }));
+        aggregates.push((aggregate.raw(), name, span));
+    }
+    let condition = replace(ast, check.ensure, &mut |ast, node| {
+        let (_, name, span) = aggregates.iter().find(|(raw, _, _)| *raw == node)?;
+        Some(
+            ast.push(NameExpr {
+                span: span.clone(),
+                name: name.clone(),
+            })
+            .raw(),
+        )
+    });
+    // The reads of a group key, as a name or `INPUT.KEY`; a name that another output also has
+    // is ambiguous, as in an ORDER BY.
+    let reads_key = |key: &[String], read: &[String]| match read {
+        [name] => key.last() == Some(name),
+        [owner, name] => read == key || (key.len() == 1 && *owner == input && key[0] == *name),
+        _ => false,
+    };
+    let mut key_reads: Vec<(NodeId, usize)> = Vec::new();
+    for node in _tree_nodes(ast, condition.raw()) {
+        let (read, name) = match Expr::of(ast, node) {
+            Some(Expr::NameExpr(id)) if !bound.contains(&ast.get(id).name) => {
+                (vec![ast.get(id).name.clone()], Some(id))
+            }
+            Some(Expr::DottedNameExpr(id)) => (ast.get(id).parts.clone(), None),
+            _ => continue,
+        };
+        let Some(index) = key_parts.iter().position(|key| reads_key(key, &read)) else {
+            continue;
+        };
+        if let Some(name) = name {
+            let other = outputs.iter().find(|(output, expression)| {
+                *output == read[0]
+                    && !match *expression {
+                        Expr::NameExpr(id) => ast.get(id).name == read[0],
+                        Expr::DottedNameExpr(id) => {
+                            reads_key(&key_parts[index], &ast.get(id).parts)
+                        }
+                        _ => false,
+                    }
+            });
+            if other.is_some() {
+                let qualified = match key_parts[index].as_slice() {
+                    [field] => format!("{input}.{field}"),
+                    parts => parts.join("."),
+                };
+                diagnostics.push(order_output_ambiguity_diagnostic(
+                    ast, name, &qualified, true,
+                ));
+                continue;
+            }
+        }
+        key_reads.push((node, index));
+    }
+    let mut selected: Vec<usize> = Vec::new();
+    for &(_, index) in &key_reads {
+        if selected.contains(&index) {
+            continue;
+        }
+        selected.push(index);
+        let key = match keys[index] {
+            NameOrDotted::NameExpr(id) => Expr::NameExpr(id),
+            NameOrDotted::DottedNameExpr(id) => Expr::DottedNameExpr(id),
+        };
+        let span = crate::py::span(ast, key.raw()).clone();
+        let expression = copy(ast, key, copies);
+        body.select_items.push(ast.push(SelectItem {
+            span,
+            alias: Some(format!("{KEY} {}", index + 1)),
+            expression,
+        }));
+    }
+    let condition = replace(ast, condition, &mut |ast, node| {
+        let (_, index) = key_reads.iter().find(|(raw, _)| *raw == node)?;
+        let span = crate::py::span(ast, node).clone();
+        Some(
+            ast.push(NameExpr {
+                span,
+                name: format!("{KEY} {}", index + 1),
+            })
+            .raw(),
+        )
+    });
+    // A grouped query outputs an aggregate: one that counts the rows where nothing else does.
+    if !body
+        .select_items
+        .iter()
+        .any(|&item| contains_semantic_aggregate(ast, ast.get(item).expression))
+    {
+        let at = next();
+        let callee = ast.push(NameExpr {
+            span: at.clone(),
+            name: "count".to_owned(),
+        });
+        let count = ast.push(CallExpr {
+            span: at.clone(),
+            callee: NameOrDotted::NameExpr(callee),
+            arguments: Vec::new(),
+            aggregate_order_by: Vec::new(),
+        });
+        body.select_items.push(ast.push(SelectItem {
+            span: at,
+            alias: Some(VALUE.to_owned()),
+            expression: Expr::CallExpr(count),
+        }));
+    }
+    site.groups = Some(Groups {
+        keys: key_parts.iter().map(|parts| parts.join(".")).collect(),
+        outputs: outputs.into_iter().map(|(name, _)| name).collect(),
+        aggregates: aggregates.into_iter().map(|(_, _, span)| span).collect(),
+    });
+    condition
+}
+
+/// The query that filters the groups of check `check`'s body by `test`.
+fn filter_query(ast: &mut Ast, check: &CheckRuleDef, test: Expr, at: Span) -> Definition {
+    let ensure = crate::py::span(ast, check.ensure.raw()).clone();
+    let from_clause = ast.push(FromClause {
+        span: ensure.clone(),
+        source_name: body_query(&check.name),
+        binding_name: None,
+    });
+    let where_clause = ast.push(WhereClause {
+        span: ensure,
+        expression: test,
+    });
+    let select = marker(ast, at);
+    Definition::QueryDef(ast.push(QueryDef {
+        span: check.span.clone(),
+        name: format!("{} ensure", body_query(&check.name)),
+        from_clause,
+        where_clause: Some(where_clause),
+        group_by_clause: None,
+        select_items: vec![select],
+        order_by_clause: None,
+        limit_clause: None,
+        satisfying_clause: None,
+        qualify_clause: None,
+        let_clause: None,
+        named_windows: Vec::new(),
+        join_clauses: Vec::new(),
+        distinct_clause: None,
+        naming_declarations: Vec::new(),
+        join_filters: Vec::new(),
+        parameters: Vec::new(),
+    }))
+}
+
+/// A query of `body`, as the parser writes one: a block relation where its FROM input is a
+/// table function.
+fn relation(ast: &mut Ast, span: &Span, name: String, body: SelectBody) -> Definition {
+    match body.from_clause {
+        SelectFrom::FromClause(from_clause) => Definition::QueryDef(ast.push(QueryDef {
+            span: span.clone(),
+            name,
+            from_clause,
+            where_clause: body.where_clause,
+            group_by_clause: body.group_by_clause,
+            select_items: body.select_items,
+            order_by_clause: body.order_by_clause,
+            limit_clause: body.limit_clause,
+            satisfying_clause: body.satisfying_clause,
+            qualify_clause: body.qualify_clause,
+            let_clause: body.let_clause,
+            named_windows: body.named_windows,
+            join_clauses: body.join_clauses,
+            distinct_clause: body.distinct_clause,
+            naming_declarations: body.naming_declarations,
+            join_filters: body.join_filters,
+            parameters: Vec::new(),
+        })),
+        SelectFrom::TableFunctionFromClause(_) => {
+            let body = ast.push(body);
+            Definition::BlockRelationDef(ast.push(BlockRelationDef {
+                span: span.clone(),
+                name,
+                kind: ModuleDeclarationKind::Query,
+                parameters: Vec::new(),
+                let_relations: Vec::new(),
+                body: RelationBody::SelectBody(body),
+            }))
+        }
+    }
+}
+
+/// The span of no authored node: zero width, `offset` columns after `span`'s start.
+fn point(span: &Span, offset: u32) -> Span {
+    Span {
+        path: span.path.clone(),
+        line: span.line,
+        column: span.column.saturating_add(offset),
+        end_line: span.line,
+        end_column: span.column.saturating_add(offset),
+        occurrence: 0,
+    }
+}
+
+fn literal_true(ast: &mut Ast, span: &Span) -> Expr {
+    Expr::LiteralExpr(ast.push(LiteralExpr {
+        span: span.clone(),
+        value: LiteralValue::Bool(true),
+    }))
+}
+
+fn and(ast: &mut Ast, left: Expr, right: Expr, span: &Span) -> Expr {
+    Expr::BinaryExpr(ast.push(BinaryExpr {
+        span: span.clone(),
+        left,
+        operator: "and".to_owned(),
+        right,
+    }))
+}
+
+/// `tests` joined by `or` as a balanced tree, each node at its first test's span: n tests add
+/// O(log n) expression levels, where a chain would add n; `None` for no test.
+fn balanced_or(ast: &mut Ast, tests: &[Expr]) -> Option<Expr> {
+    let (left, right) = tests.split_at(tests.len() / 2);
+    if left.is_empty() {
+        return right.first().copied();
+    }
+    let left = balanced_or(ast, left)?;
+    let right = balanced_or(ast, right)?;
+    let span = crate::py::span(ast, left.raw()).clone();
+    Some(Expr::BinaryExpr(ast.push(BinaryExpr {
+        span,
+        left,
+        operator: "or".to_owned(),
+        right,
+    })))
+}
+
+/// The output that keeps a query of no other output valid.
+fn marker(ast: &mut Ast, span: Span) -> Id<SelectItem> {
+    let value = literal_true(ast, &span);
+    ast.push(SelectItem {
+        span,
+        alias: Some(VALUE.to_owned()),
+        expression: value,
+    })
+}
+
+/// `expression` with each node that `with` maps replaced, bottom up.
+fn replace(
+    ast: &mut Ast,
+    expression: Expr,
+    with: &mut dyn FnMut(&mut Ast, NodeId) -> Option<NodeId>,
+) -> Expr {
+    let rebuilt = _rebuild(
+        ast,
+        expression.raw(),
+        &mut |ast, original, rebuilt| {
+            if original == rebuilt {
+                with(ast, rebuilt).unwrap_or(rebuilt)
+            } else {
+                rebuilt
+            }
+        },
+        None,
+    );
+    Expr::of(ast, rebuilt).unwrap_or(expression)
+}
+
+/// A copy of the tree at `raw` in new nodes, each span a later occurrence of its range, as an
+/// inlined argument read twice is: a node the analysis reads twice is copied once more.
+fn copy_raw(ast: &mut Ast, raw: NodeId, copies: &mut u32) -> NodeId {
+    *copies += 1;
+    let occurrence = *copies;
+    _rebuild(
+        ast,
+        raw,
+        &mut |ast, _, rebuilt| {
+            let Some(mut span) = ast.node(rebuilt).span().cloned() else {
+                return rebuilt;
+            };
+            span.occurrence += occurrence;
+            ast.replace_span(rebuilt, span).unwrap_or(rebuilt)
+        },
+        None,
+    )
+}
+
+fn copy(ast: &mut Ast, expression: Expr, copies: &mut u32) -> Expr {
+    let copied = copy_raw(ast, expression.raw(), copies);
+    Expr::of(ast, copied).unwrap_or(expression)
+}
+
+fn copy_id<T: AstNode>(ast: &mut Ast, id: Id<T>, copies: &mut u32) -> Id<T> {
+    let copied = copy_raw(ast, id.raw(), copies);
+    ast.cast::<T>(copied).unwrap_or(id)
+}
+
+/// The outermost aggregates and group tests (`any(... for o in group)`) below `expression`, in
+/// source order: a window or another `any(...)` holds none, since a window does not group and
+/// an `any(...)` tests a row.
+fn group_reads(ast: &Ast, expression: Expr) -> Vec<Expr> {
+    let mut found = Vec::new();
+    let mut pending = vec![expression];
+    while let Some(expression) = pending.pop() {
+        let test =
+            matches!(expression, Expr::AnyExpr(id) if ast.get(id).relation_name == GROUP_SOURCE);
+        if test || is_semantic_aggregate_call(ast, expression) {
+            found.push(expression);
+            continue;
+        }
+        pending.extend(child_expressions(ast, expression).into_iter().rev());
+    }
+    found
+}
+
+/// The names that an `any(...)` or a generator below `expression` binds.
+fn bound_names(ast: &Ast, expression: Expr) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let mut pending = vec![expression.raw()];
+    while let Some(node) = pending.pop() {
+        match ast.node(node) {
+            pietto_ast::ast_nodes::Node::AnyExpr(any) => {
+                names.insert(any.binding_name.clone());
+            }
+            pietto_ast::ast_nodes::Node::GeneratorExpr(generator) => {
+                names.insert(generator.binding_name.clone());
+            }
+            _ => {}
+        }
+        pending.extend(_children(ast, node));
+    }
+    names
+}
+
+/// The reads of a bare name below `expression`, in source order, but of those a generator binds.
+fn name_reads(ast: &Ast, expression: Expr, bound: &BTreeSet<String>) -> Vec<Id<NameExpr>> {
+    _tree_nodes(ast, expression.raw())
+        .into_iter()
+        .filter_map(|node| ast.cast::<NameExpr>(node))
+        .filter(|&name| !bound.contains(&ast.get(name).name))
+        .collect()
+}
+
+/// The name a body's rows have its FROM input's fields under.
+fn from_binding(ast: &Ast, body: &SelectBody) -> String {
+    match body.from_clause {
+        SelectFrom::FromClause(id) => {
+            let from = ast.get(id);
+            from.binding_name
+                .clone()
+                .unwrap_or_else(|| from.source_name.clone())
+        }
+        SelectFrom::TableFunctionFromClause(id) => ast.get(id).binding_name.clone(),
+    }
+}
+
+/// The output name of a select item: its alias, else the last part of the field it reads.
+fn output_name(ast: &Ast, item: &SelectItem) -> Option<String> {
+    if let Some(alias) = &item.alias {
+        return Some(alias.clone());
+    }
+    match item.expression {
+        Expr::NameExpr(id) => Some(ast.get(id).name.clone()),
+        Expr::DottedNameExpr(id) => ast.get(id).parts.last().cloned(),
+        _ => None,
+    }
+}
+
+/// The diagnostics of the checks at `sites` among `found`, those the analysis of their queries
+/// reported inside them, deduplicated: a refusal of what the analysis tests is the refusal of
+/// what it tests (the condition, PIE-S2808; the body's WHERE, PIE-S2202 as a query's; a nested
+/// relation field, PIE-S2808), and the probe query's tests tell whether an output read is
+/// ambiguous, PIE-S2102 as an ORDER BY reports it. A read that a grouped condition cannot make is
+/// PIE-S2808, and so is what a condition after a window reads that its QUALIFY refuses. A SQL
+/// emission warning is dropped, and so is the WHERE warning PIE-S2383 at the condition or at an
+/// output it reads. Any other error at a node the analysis added, or of the probe query, refuses
+/// its check (PIE-S2808) when nothing else does; so does an error that the analysis reports
+/// outside every check and `own`, the analysis of the module or project without its checks, does
+/// not report, such as the expression-level limit's PIE-S2006, for every check. So no error of the
+/// analysis is dropped.
+#[must_use]
+pub fn check_diagnostics(
+    sites: &[CheckSite],
+    found: &[Arc<Diagnostic>],
+    own: &[Arc<Diagnostic>],
+) -> Diags {
+    let own: HashSet<&Diagnostic> = own.iter().map(|diagnostic| &**diagnostic).collect();
+    let outside = found.iter().find(|diagnostic| {
+        diagnostic.severity == Severity::Error
+            && !sites.iter().any(|site| {
+                inside(&site.span, &diagnostic.location) || added(site, &diagnostic.location)
+            })
+            && !own.contains(&***diagnostic)
+    });
+    let mut out: IndexSet<Arc<Diagnostic>> = IndexSet::new();
+    for site in sites {
+        let here: Vec<&Arc<Diagnostic>> = found
+            .iter()
+            .filter(|diagnostic| {
+                inside(&site.span, &diagnostic.location) || added(site, &diagnostic.location)
+            })
+            .collect();
+        let at_point = |span: &Span| {
+            here.iter()
+                .filter(|diagnostic| at(span, &diagnostic.location))
+                .collect::<Vec<_>>()
+        };
+        let unknown = |span: &Span| {
+            at_point(span)
+                .iter()
+                .any(|diagnostic| diagnostic.code == UNKNOWN_FIELD)
+        };
+        // The probe query refuses a body's WHERE that is not Bool where it tests it alone.
+        let own_where_refused = site.filter.as_ref().is_some_and(|(test, _)| {
+            at_point(test)
+                .iter()
+                .any(|diagnostic| diagnostic.code == AND_OPERANDS)
+        });
+        let mut kept: Vec<Arc<Diagnostic>> = Vec::new();
+        // An error of the analysis that no rule below places in the check.
+        let mut unplaced: Option<&Arc<Diagnostic>> = None;
+        // The first input whose `INPUT.NAME is None` the analysis does not refuse has the field.
+        if site.analysed.as_ref().is_some_and(unknown) {
+            for probe in &site.probes {
+                if let Some((_, ambiguous)) = probe.inputs.iter().find(|(test, _)| !unknown(test)) {
+                    kept.extend(ambiguous.iter().cloned());
+                }
+            }
+        }
+        let answers: Vec<&Span> = site
+            .analysed
+            .iter()
+            .chain(
+                site.probes
+                    .iter()
+                    .flat_map(|probe| probe.inputs.iter().map(|(test, _)| test)),
+            )
+            .collect();
+        // The probe query says what its tests refuse; an error it reports of itself is unplaced.
+        let probe = format!("{} probe", body_query(&site.name));
+        for &diagnostic in &here {
+            let location = &diagnostic.location;
+            let error = diagnostic.severity == Severity::Error;
+            if diagnostic.code == EMISSION_WARNING
+                || (diagnostic.code == LEFT_JOIN_WHERE
+                    && std::iter::once(&site.ensure)
+                        .chain(&site.copied)
+                        .any(|span| inside(span, location)))
+            {
+                continue;
+            }
+            if diagnostic
+                .message
+                .as_str()
+                .is_some_and(|message| message.contains(&probe))
+            {
+                if error {
+                    unplaced.get_or_insert(diagnostic);
+                }
+                continue;
+            }
+            // The condition where it is tested: alone (a WHERE or QUALIFY that is not Bool), or
+            // beside the body's WHERE, unless the probe query refuses that WHERE alone.
+            let tested = if zero_width(location) {
+                AND_OPERANDS
+            } else {
+                NOT_BOOL
+            };
+            if diagnostic.code == tested && at(&site.test, location) {
+                if !(zero_width(location) && own_where_refused) {
+                    kept.push(Arc::new(crate::py::diagnostic(
+                        &site.ensure,
+                        CHECK_INVALID,
+                        Severity::Error,
+                        format!(
+                            "The ensure condition of check {} must be Bool; a row violates the \
+                             check where it is false or None",
+                            site.name
+                        ),
+                        None,
+                    )));
+                }
+                continue;
+            }
+            if zero_width(location) {
+                let refused = diagnostic.code == AND_OPERANDS;
+                if let Some((_, clause)) = site
+                    .filter
+                    .as_ref()
+                    .filter(|(test, _)| refused && at(test, location))
+                {
+                    // The text a query's WHERE that is not Bool has (`predicate_checks.rs`).
+                    kept.push(Arc::new(crate::py::diagnostic(
+                        clause,
+                        NOT_BOOL,
+                        Severity::Error,
+                        "Expected Bool expression in where clause",
+                        None,
+                    )));
+                } else if let Some((_, item, field)) = site
+                    .carried
+                    .iter()
+                    .find(|(test, _, _)| diagnostic.code == "PIE-S2805" && at(test, location))
+                {
+                    kept.push(Arc::new(crate::py::diagnostic(
+                        item,
+                        CHECK_INVALID,
+                        Severity::Error,
+                        format!(
+                            "Check {} selects nested relation field {field}; the rows of a check \
+                             are relation rows, so select values, not nested relations",
+                            site.name
+                        ),
+                        None,
+                    )));
+                } else if error
+                    // A probe test refused as an unknown or a nested field answers it.
+                    && !(matches!(diagnostic.code.as_str(), UNKNOWN_FIELD | "PIE-S2805")
+                        && answers.iter().any(|span| at(span, location)))
+                {
+                    unplaced.get_or_insert(diagnostic);
+                }
+                continue;
+            }
+            // Read in the condition or in an output it reads.
+            if let Some(window) = &site.window
+                && std::iter::once(&site.ensure)
+                    .chain(&site.copied)
+                    .any(|span| inside(span, location))
+                && let Some(what) = after_the_window(diagnostic)
+            {
+                kept.push(Arc::new(Diagnostic {
+                    code: CHECK_INVALID.to_owned(),
+                    message: format!(
+                        "The ensure condition of check {} reads window output {window}, so it is \
+                         tested after the window, where {what} is not available; select the \
+                         window in a query and check that query's rows",
+                        site.name
+                    )
+                    .into(),
+                    suggestion: None,
+                    ..(**diagnostic).clone()
+                }));
+                continue;
+            }
+            if let Some(groups) = &site.groups
+                && diagnostic.code == UNKNOWN_FIELD
+                && inside(&site.ensure, location)
+                && !groups.aggregates.iter().any(|span| inside(span, location))
+                && let Some(read) = diagnostic
+                    .message
+                    .as_str()
+                    .and_then(|message| message.strip_prefix("Unknown field: "))
+            {
+                let read = read.split(';').next().unwrap_or(read).trim();
+                let listed = |names: &[String]| {
+                    if names.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        names.join(", ")
+                    }
+                };
+                kept.push(Arc::new(Diagnostic {
+                    code: CHECK_INVALID.to_owned(),
+                    message: format!(
+                        "The ensure condition of check {} reads {read} outside its groups: with \
+                         group by or an aggregate it reads only the group keys ({}), the \
+                         select's outputs ({}) and aggregates",
+                        site.name,
+                        listed(&groups.keys),
+                        listed(&groups.outputs)
+                    )
+                    .into(),
+                    suggestion: None,
+                    ..(**diagnostic).clone()
+                }));
+                continue;
+            }
+            kept.extend(renamed(site, diagnostic));
+        }
+        if let Some(diagnostic) = unplaced.or(outside)
+            && !kept.iter().any(|kept| kept.severity == Severity::Error)
+        {
+            // Its queries named as the check.
+            let check = body_query(&site.name);
+            let message = diagnostic
+                .message
+                .as_str()
+                .unwrap_or_default()
+                .replace(&probe, &check)
+                .replace(&format!("{check} ensure"), &check);
+            kept.push(Arc::new(crate::py::diagnostic(
+                &site.ensure,
+                CHECK_INVALID,
+                Severity::Error,
+                format!(
+                    "Check {} could not be analysed as a check: {} {message}",
+                    site.name, diagnostic.code
+                ),
+                None,
+            )));
+        }
+        // An output's read is checked at its item and in the WHERE's copy, which alone names a near
+        // field: the error with the name stands for both.
+        let bare: HashSet<Diagnostic> = kept
+            .iter()
+            .filter_map(|diagnostic| {
+                Some(Diagnostic {
+                    message: without_near_name_hint(diagnostic)?,
+                    suggestion: None,
+                    ..(**diagnostic).clone()
+                })
+            })
+            .collect();
+        kept.retain(|diagnostic| !bare.contains(&**diagnostic));
+        out.extend(kept);
+    }
+    out.into_iter().collect()
+}
+
+/// What a condition after a window holds that `diagnostic` refuses as its QUALIFY refuses it.
+fn after_the_window(diagnostic: &Diagnostic) -> Option<String> {
+    let message = diagnostic.message.as_str()?;
+    if diagnostic.code == "PIE-S2805" {
+        let (field, _) = message
+            .strip_prefix("Nested relation field ")?
+            .split_once(" cannot be read in QUALIFY:")?;
+        return Some(format!("nested relation field {field}"));
+    }
+    AFTER_THE_WINDOW
+        .iter()
+        .find(|(code, text, _)| diagnostic.code == *code && message.contains(text))
+        .map(|(_, _, what)| (*what).to_owned())
+}
+
+/// `diagnostic` in the names `site`'s check was written with: the query that filters its groups
+/// named as the check, and each group key that query reads as written in `group by`. A `not in`
+/// warning names the reads it lists as the condition has them, where an aggregate or group test
+/// is a call, not a read, so one that lists only those is dropped (`None`).
+fn renamed(site: &CheckSite, diagnostic: &Arc<Diagnostic>) -> Option<Arc<Diagnostic>> {
+    let check = body_query(&site.name);
+    let Some(message) = diagnostic.message.as_str() else {
+        return Some(Arc::clone(diagnostic));
+    };
+    let mut renamed = message.replace(&format!("{check} ensure"), &check);
+    if let Some(groups) = &site.groups {
+        let key = |name: &str| {
+            let index: usize = name.strip_prefix(KEY)?.trim_start().parse().ok()?;
+            groups.keys.get(index.checked_sub(1)?)
+        };
+        let listed = (diagnostic.code == NOT_IN_NONE)
+            .then(|| {
+                renamed
+                    .strip_prefix("`not in` is never True when ")?
+                    .split_once(" is None: ")
+            })
+            .flatten();
+        if let Some((names, _)) = listed {
+            let mut kept: Vec<String> = Vec::new();
+            for name in names.split(" or ").map(|name| name.trim_matches('`')) {
+                let name = match key(name) {
+                    Some(key) => key.as_str(),
+                    None if name.starts_with(VALUE) => continue,
+                    None => name,
+                };
+                if !kept.iter().any(|kept| kept == name) {
+                    kept.push(name.to_owned());
+                }
+            }
+            if kept.is_empty() {
+                return None;
+            }
+            renamed = not_in_message(&kept);
+        } else {
+            // The highest index first: `ensure key 1` is a prefix of `ensure key 10`.
+            for (index, key) in groups.keys.iter().enumerate().rev() {
+                renamed = renamed.replace(&format!("{KEY} {}", index + 1), key);
+            }
+        }
+    }
+    if renamed == message {
+        return Some(Arc::clone(diagnostic));
+    }
+    Some(Arc::new(Diagnostic {
+        message: renamed.into(),
+        ..(**diagnostic).clone()
+    }))
+}
+
+fn same_path(span: &Span, location: &SourceLocation) -> bool {
+    span.path.as_deref() == location.path.as_ref()
+}
+
+/// Whether `location` starts inside `span`.
+fn inside(span: &Span, location: &SourceLocation) -> bool {
+    let start = (i64::from(span.line), i64::from(span.column));
+    let end = (i64::from(span.end_line), i64::from(span.end_column));
+    same_path(span, location)
+        && start <= (location.line, location.column)
+        && (location.line, location.column) < end
+}
+
+/// Whether `location` is `span`.
+fn at(span: &Span, location: &SourceLocation) -> bool {
+    same_path(span, location)
+        && (location.line, location.column) == (i64::from(span.line), i64::from(span.column))
+        && location.end_line == Some(i64::from(span.end_line))
+        && location.end_column == Some(i64::from(span.end_column))
+}
+
+/// Whether `location` has no width: no authored node has such a span.
+fn zero_width(location: &SourceLocation) -> bool {
+    location.end_line == Some(location.line) && location.end_column == Some(location.column)
+}
+
+/// Whether `location` is a node that the analysis of `site` added after its condition.
+fn added(site: &CheckSite, location: &SourceLocation) -> bool {
+    same_path(&site.ensure, location)
+        && zero_width(location)
+        && location.line == i64::from(site.ensure.end_line)
+        && location.column > i64::from(site.ensure.end_column)
+}
+
+/// The kinds of rule (`docs/spec/diagnostics.md`, data rules).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RuleKind {
+    /// A declared `check` block.
+    Check,
+    /// A field whose type admits no None.
+    NotNull,
+    /// A shape's `unique(...)` key.
+    Unique,
+    /// A shape's `check(...)` item.
+    ShapeCheck,
+    /// A type alias's `ensure` on a field of that alias.
+    TypeEnsure,
+    /// A field of an enum type.
+    Enum,
+}
+
+impl RuleKind {
+    #[must_use]
+    pub fn value(self) -> &'static str {
+        match self {
+            Self::Check => "check",
+            Self::NotNull => "not_null",
+            Self::Unique => "unique",
+            Self::ShapeCheck => "shape_check",
+            Self::TypeEnsure => "type_ensure",
+            Self::Enum => "enum",
+        }
+    }
+}
+
+/// The form of a declared check: the canonical coverage of a relationship, or any other query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CheckForm {
+    References,
+    Query,
+}
+
+impl CheckForm {
+    #[must_use]
+    pub fn value(self) -> &'static str {
+        match self {
+            Self::References => "references",
+            Self::Query => "query",
+        }
+    }
+}
+
+/// One rule of the catalog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataRule {
+    pub kind: RuleKind,
+    /// The rule's name: a declared check's, else `SOURCE.ITEM` or `SOURCE.FIELD.WORD[.NAME]`.
+    pub name: String,
+    /// The relation whose rows the rule constrains: a source, or a check's FROM input.
+    pub subject: String,
+    /// The fields the rule reads where it names them: a key's, a field's, the child fields of a
+    /// coverage.
+    pub fields: Vec<String>,
+    /// A declared check's form; `None` for a derived rule.
+    pub form: Option<CheckForm>,
+    /// The declaration the rule comes from.
+    pub declaration: NodeId,
+}
+
+/// The rule catalog of an analysed file: for each source in declaration order, its fields' rules
+/// in field order (not None, each alias's ensure from the field's own alias down, the enum), then
+/// its shape's keys and checks in item order; then the declared checks of `parsed` in source
+/// order. `script` and `model` are the analysis's; `parsed` is the script as parsed.
+#[must_use]
+pub fn data_rules(
+    ast: &Ast,
+    script: Id<Script>,
+    model: &SemanticModel,
+    parsed: Id<Script>,
+) -> Vec<DataRule> {
+    let mut rules = Vec::new();
+    for definition in &ast.get(script).definitions {
+        let Definition::SourceDef(source) = *definition else {
+            continue;
+        };
+        let source_node = ast.get(source);
+        let shape = source_node
+            .shape_name
+            .as_ref()
+            .and_then(|name| model.type_symbols.get(name));
+        let Some(Definition::ShapeDef(shape)) = shape.copied() else {
+            continue;
+        };
+        let subject = source_node.name.clone();
+        let rule = |kind, name: String, fields: Vec<String>, declaration| DataRule {
+            kind,
+            name,
+            subject: subject.clone(),
+            fields,
+            form: None,
+            declaration,
+        };
+        for field in ast.get(shape).fields() {
+            let field_node = ast.get(field);
+            let name = &field_node.name;
+            let type_expr = field_node.type_expr;
+            if ast.get(type_expr).nullability != Nullability::Nullable
+                && model.type_nullability.get(&type_expr) == Some(&EffectiveNullability::NonNull)
+            {
+                rules.push(rule(
+                    RuleKind::NotNull,
+                    format!("{subject}.{name}.not_null"),
+                    vec![name.clone()],
+                    field.raw(),
+                ));
+            }
+            let mut seen = HashSet::new();
+            let mut at = model.type_resolutions.get(&type_expr);
+            while let Some(resolved) = at {
+                let Some(definition) = resolved.definition else {
+                    break;
+                };
+                if !seen.insert(definition) {
+                    break;
+                }
+                match resolved.kind {
+                    TypeKind::TypeAlias => {
+                        let Some(alias) = ast.cast::<pietto_ast::ast_nodes::TypeDef>(definition)
+                        else {
+                            break;
+                        };
+                        let alias = ast.get(alias);
+                        if !alias.ensures.is_empty() {
+                            rules.push(rule(
+                                RuleKind::TypeEnsure,
+                                format!("{subject}.{name}.type.{}", alias.name),
+                                vec![name.clone()],
+                                definition,
+                            ));
+                        }
+                        at = model.type_resolutions.get(&alias.base);
+                    }
+                    TypeKind::Enum => {
+                        rules.push(rule(
+                            RuleKind::Enum,
+                            format!("{subject}.{name}.enum.{}", resolved.name),
+                            vec![name.clone()],
+                            definition,
+                        ));
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        for item in &ast.get(shape).items {
+            match *item {
+                ShapeItem::UniqueDef(key) => {
+                    let key_node = ast.get(key);
+                    rules.push(rule(
+                        RuleKind::Unique,
+                        format!("{subject}.{}", key_node.name),
+                        key_node.field_names.clone(),
+                        key.raw(),
+                    ));
+                }
+                ShapeItem::CheckDef(check) => rules.push(rule(
+                    RuleKind::ShapeCheck,
+                    format!("{subject}.{}", ast.get(check).name),
+                    Vec::new(),
+                    check.raw(),
+                )),
+                ShapeItem::FieldDef(_) | ShapeItem::IndexDef(_) => {}
+            }
+        }
+    }
+    for check in checks(ast, parsed) {
+        let (form, fields) = check_form(ast, parsed, check);
+        let node = ast.get(check);
+        let subject = match ast.get(node.body).from_clause {
+            SelectFrom::FromClause(id) => ast.get(id).source_name.clone(),
+            SelectFrom::TableFunctionFromClause(id) => ast.get(id).binding_name.clone(),
+        };
+        rules.push(DataRule {
+            kind: RuleKind::Check,
+            name: node.name.clone(),
+            subject,
+            fields,
+            form: Some(form),
+            declaration: check.raw(),
+        });
+    }
+    rules
+}
+
+/// A check's form, and for the coverage form the child fields of its relationship: a body that
+/// is `from S` alone, and a condition `any(R(S, p) for p in P)`, or that `any` after
+/// `S.f is None or ...` over child fields of R, with R a relationship of `script` whose body
+/// equates fields of its first parameter, the child, with fields of its second (Q16a (6)).
+#[must_use]
+pub fn check_form(
+    ast: &Ast,
+    script: Id<Script>,
+    check: Id<CheckRuleDef>,
+) -> (CheckForm, Vec<String>) {
+    coverage(ast, script, check).map_or((CheckForm::Query, Vec::new()), |fields| {
+        (CheckForm::References, fields)
+    })
+}
+
+fn coverage(ast: &Ast, script: Id<Script>, check: Id<CheckRuleDef>) -> Option<Vec<String>> {
+    let node = ast.get(check);
+    let body = ast.get(node.body);
+    let SelectFrom::FromClause(from) = body.from_clause else {
+        return None;
+    };
+    let alone = body.where_clause.is_none()
+        && body.group_by_clause.is_none()
+        && body.select_items.is_empty()
+        && body.satisfying_clause.is_none()
+        && body.let_clause.is_none()
+        && body.named_windows.is_empty()
+        && body.join_clauses.is_empty()
+        && body.naming_declarations.is_empty()
+        && body.join_filters.is_empty();
+    if !alone {
+        return None;
+    }
+    let from = ast.get(from);
+    let subject = from.binding_name.as_deref().unwrap_or(&from.source_name);
+    // `a or b or c` is ((a or b) or c): the terms in order.
+    let mut terms = Vec::new();
+    let mut at = node.ensure;
+    while let Expr::BinaryExpr(id) = at {
+        let or = ast.get(id);
+        if or.operator != "or" {
+            break;
+        }
+        terms.push(or.right);
+        at = or.left;
+    }
+    terms.push(at);
+    terms.reverse();
+    let (&last, guards) = terms.split_last()?;
+    let Expr::AnyExpr(any) = last else {
+        return None;
+    };
+    let any = ast.get(any);
+    let Expr::CallExpr(call) = any.predicate else {
+        return None;
+    };
+    let call = ast.get(call);
+    let NameOrDotted::NameExpr(callee) = call.callee else {
+        return None;
+    };
+    let reads = |expression: &Expr, name: &str| matches!(expression, Expr::NameExpr(id) if ast.get(*id).name == name);
+    let [child, parent] = call.arguments.as_slice() else {
+        return None;
+    };
+    if !call.aggregate_order_by.is_empty()
+        || !reads(child, subject)
+        || !reads(parent, &any.binding_name)
+    {
+        return None;
+    }
+    let template = ast
+        .get(script)
+        .relationship_templates
+        .iter()
+        .map(|&template| ast.get(template))
+        .find(|template| template.name == ast.get(callee).name)?;
+    let [child_parameter, parent_parameter] = template.parameters.as_slice() else {
+        return None;
+    };
+    let (child_parameter, parent_parameter) = (
+        &ast.get(*child_parameter).name,
+        &ast.get(*parent_parameter).name,
+    );
+    let fields = correspondence(ast, template.body, child_parameter, parent_parameter)?;
+    let mut guarded = BTreeSet::new();
+    for guard in guards {
+        let Expr::IsNullExpr(test) = *guard else {
+            return None;
+        };
+        let test = ast.get(test);
+        let field = match test.value {
+            Expr::DottedNameExpr(id) => match ast.get(id).parts.as_slice() {
+                [owner, field] if owner == subject => field.clone(),
+                _ => return None,
+            },
+            Expr::NameExpr(id) => ast.get(id).name.clone(),
+            _ => return None,
+        };
+        if test.negated || !fields.contains(&field) || !guarded.insert(field) {
+            return None;
+        }
+    }
+    Some(fields)
+}
+
+/// The child fields of a relationship body that is a conjunction of equalities, each between a
+/// field of `child` and a field of `parent`, in order; `None` for any other body.
+fn correspondence(ast: &Ast, body: Expr, child: &str, parent: &str) -> Option<Vec<String>> {
+    let mut pending = vec![body];
+    let mut fields = Vec::new();
+    while let Some(expression) = pending.pop() {
+        match expression {
+            Expr::BinaryExpr(id) if ast.get(id).operator == "and" => {
+                let and = ast.get(id);
+                pending.push(and.right);
+                pending.push(and.left);
+            }
+            Expr::ComparisonExpr(id) if ast.get(id).operator == "==" => {
+                let equal = ast.get(id);
+                let field_of = |side: Expr| match side {
+                    Expr::DottedNameExpr(id) => match ast.get(id).parts.as_slice() {
+                        [owner, field] => Some((owner.clone(), field.clone())),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let (left, right) = (field_of(equal.left)?, field_of(equal.right)?);
+                let field = if left.0 == child && right.0 == parent {
+                    left.1
+                } else if right.0 == child && left.0 == parent {
+                    right.1
+                } else {
+                    return None;
+                };
+                fields.push(field);
+            }
+            _ => return None,
+        }
+    }
+    Some(fields)
+}

@@ -111,6 +111,7 @@ const TRAILING_COMMA: &str =
     "A trailing comma does not continue a list on the next line; remove the comma.";
 const WINDOW_ITEM_LINE: &str = "A window item must be on its own line in a `select:` block.";
 const COMPOUND_SAME_LINE: &str = "A compound clause cannot follow ':' on the same line; put the window clauses in an indented block.";
+const CHECK_DISTINCT: &str = "A check reads every row of its body; remove `distinct`, or group by the fields whose values must not repeat.";
 const PREDICATE_LINE_OPERATOR: &str = "A condition line cannot start with `and` or `or`; the lines of a condition block are joined with `and`, and parentheses continue one condition across lines.";
 
 fn obj(ty: &'static str, mut fields: Vec<(&'static str, J)>) -> J {
@@ -429,8 +430,31 @@ impl<'c, 'a> B<'c, 'a> {
                 self.relation_definition(k, "table", id, Vec::new())
             }
             RULE_functionDefinition => self.function_definition(k),
+            RULE_checkRuleDefinition => self.check_rule_definition(k),
             _ => self.query_definition(k),
         }
+    }
+    /// `check NAME:`: its body before `ensure` as a `SelectBody`, whose select may be empty.
+    fn check_rule_definition(&mut self, n: u32) -> BR<J> {
+        let name = self.text(self.required(n, RULE_identifier)?);
+        let body = self.required(n, RULE_checkBody)?;
+        if let Some(k) = self
+            .r(body, RULE_selectClause)
+            .and_then(|s| self.t(s, DISTINCT))
+        {
+            return Err(self.err(CHECK_DISTINCT, k));
+        }
+        let select_body = self.select_body(body)?;
+        let ensure = self.visit(self.required(body, RULE_expression)?)?;
+        Ok(obj(
+            "CheckRuleDef",
+            vec![
+                ("span", self.span(n)),
+                ("name", J::s(name)),
+                ("body", select_body),
+                ("ensure", ensure),
+            ],
+        ))
     }
     fn type_definition(&mut self, n: u32) -> BR<J> {
         let base = self.type_expression(self.required(n, RULE_typeExpression)?)?;
@@ -1059,11 +1083,18 @@ impl<'c, 'a> B<'c, 'a> {
         if let Some(v) = self.r(n, RULE_valuesBody) {
             return self.values_body(v);
         }
-        let body = self.required(n, RULE_tableBody)?;
+        self.select_body(self.required(n, RULE_tableBody)?)
+    }
+    /// The `SelectBody` of a tableBody or checkBody node.
+    fn select_body(&mut self, body: u32) -> BR<J> {
         let parts = self.relation_body(body)?;
         let from = self.required(body, RULE_fromClause)?;
         let span = self.span_between(from, body)?;
-        let distinct = self.distinct_clause(body)?;
+        let distinct = if self.c.rule_of(body) == RULE_checkBody {
+            J::Null
+        } else {
+            self.distinct_clause(body)?
+        };
         let mut lets = Vec::new();
         let mut let_nodes = self.rs(body, RULE_queryLetDeclaration);
         for step in self.rs(body, RULE_relationStep) {
@@ -2003,7 +2034,11 @@ impl<'c, 'a> B<'c, 'a> {
             Some(g) => self.group_by_clause(g)?,
             None => J::Null,
         };
-        let select = self.select_items(self.required(n, RULE_selectClause)?)?;
+        let select = match self.r(n, RULE_selectClause) {
+            Some(select) => self.select_items(select)?,
+            None if self.c.rule_of(n) == RULE_checkBody => J::Arr(Vec::new()),
+            None => return Err(self.incomplete(n)),
+        };
         let mut windows = Vec::new();
         let mut wnodes: Vec<u32> = steps
             .iter()

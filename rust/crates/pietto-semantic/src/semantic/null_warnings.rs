@@ -493,21 +493,27 @@ pub fn _not_in_warning(
             names.push(text);
         }
     }
+    Arc::new(Diagnostic::new(
+        "PIE-S2384",
+        Severity::Warning,
+        not_in_message(&names),
+        _location(crate::py::span(ast, node.raw())),
+        None,
+    ))
+}
+
+/// The PIE-S2384 message for a `not in` whose value is None where one of `names` is.
+#[must_use]
+pub fn not_in_message(names: &[String]) -> String {
     let join = |format: &dyn Fn(&String) -> String, separator: &str| {
         names.iter().map(format).collect::<Vec<_>>().join(separator)
     };
     let which = join(&|name| format!("`{name}`"), " or ");
     let keep = join(&|name| format!("{name} is None"), " or ");
     let drop = join(&|name| format!("{name} is not None"), " and ");
-    Arc::new(Diagnostic::new(
-        "PIE-S2384",
-        Severity::Warning,
-        format!(
-            "`not in` is never True when {which} is None: SQL compares None as unknown, unlike \
-             Python, where `None not in (...)` is True; write `... or {keep}` to accept None, or \
-             `{drop} and ...` to reject it"
-        ),
-        _location(crate::py::span(ast, node.raw())),
-        None,
-    ))
+    format!(
+        "`not in` is never True when {which} is None: SQL compares None as unknown, unlike \
+         Python, where `None not in (...)` is True; write `... or {keep}` to accept None, or \
+         `{drop} and ...` to reject it"
+    )
 }

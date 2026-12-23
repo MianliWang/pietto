@@ -84,6 +84,18 @@ impl EditorFacts {
         facts
     }
 
+    /// The check blocks of `script`, each a declaration `check NAME`: the project reads them apart
+    /// from the script its other facts come from.
+    pub fn checks(ast: &Ast, script: Id<Script>, path: Option<&pyvalue::PyStr>) -> Self {
+        Self {
+            declarations: pietto_semantic::semantic::data_rules::checks(ast, script)
+                .into_iter()
+                .filter_map(|check| _declaration(ast, check.raw(), path))
+                .collect(),
+            ..Self::default()
+        }
+    }
+
     /// Merge only into a module that the editor check already retained.
     pub fn add_changes(facts: &mut Arc<Self>, changes: Self) {
         if changes.declarations.is_empty() {
@@ -347,6 +359,7 @@ pub fn _kind(ast: &Ast, definition: NodeId) -> String {
         NodeKind::ConstantDef => "constant".to_owned(),
         NodeKind::FunctionDef => "def".to_owned(),
         NodeKind::RelationshipTemplate => "relationship".to_owned(),
+        NodeKind::CheckRuleDef => "check".to_owned(),
         kind => {
             let name = kind.name();
             name.strip_suffix("Def").unwrap_or(name).to_lowercase()

@@ -24,6 +24,7 @@ definition
     | tableDefinition
     | queryDefinition
     | functionDefinition
+    | checkRuleDefinition
     ;
 
 // A single-file top-level constant, `cutoff: Date = "2024-01-31"`; semantic
@@ -888,6 +889,18 @@ recursiveStep
 
 recursiveValue
     : MINUS? NUMBER | NONE | identifier DOT fieldName
+    ;
+
+// A data rule: a query body whose every row must make the `ensure` condition
+// true; a false or unknown condition is a violation.  The body has no order,
+// limit, qualify, set operation, VALUES or relation let; the builder refuses
+// `select distinct`.  `check` starts no other top-level declaration.
+checkRuleDefinition
+    : CHECK identifier COLON NEWLINE NEWLINE* INDENT checkBody DEDENT
+    ;
+
+checkBody
+    : (queryLetDeclaration NEWLINE*)* fromClause NEWLINE* (relationStep NEWLINE*)* (letClause NEWLINE* (whereClause NEWLINE*)?)? (groupByClause NEWLINE*)? (selectClause NEWLINE*)? (satisfyingClause NEWLINE*)? ENSURE expression NEWLINE NEWLINE*
     ;
 
 TYPE: 'type';

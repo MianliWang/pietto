@@ -79,6 +79,9 @@ use pietto_semantic::semantic::analyzer::name_uncallable_calls;
 use pietto_semantic::semantic::analyzer::{
     analyze_project_namespace, module_statement_diagnostics, recursion_limit_diagnostic,
 };
+use pietto_semantic::semantic::data_rules::{
+    CheckSite, check_diagnostics, hidden_queries, relation_names, without_checks,
+};
 use pietto_semantic::semantic::existence_generators::without_any;
 use pietto_semantic::semantic::existence_generators::{
     AnyUseInfo, AnyValueTrace, collect_any_values, normalize_existence_generators,
@@ -366,6 +369,7 @@ pub fn _check_pass(
     #[cfg(feature = "forge-counters")]
     crate::forge_counters::PASSES.with_borrow_mut(|passes| passes.push(excluded.clone()));
     let mut changes = Vec::new();
+    let mut checks = None;
     let parse = read_project(
         &mut ast,
         root,
@@ -375,6 +379,7 @@ pub fn _check_pass(
         ProjectAdmission::PackageRoot,
         Some(&mut changes),
         None,
+        Some(&mut checks),
     );
     let parse = with_import_hints(&ast, parse);
     let mut related = module_related_locations(
@@ -394,11 +399,13 @@ pub fn _check_pass(
             }
         }
         related.extend(semantic_related);
+        let checked = checks.map(|checks| checks.diagnostics(&mut ast, &diagnostics));
         let diagnostics = parse
             .diagnostics
             .iter()
             .cloned()
             .chain(diagnostics)
+            .chain(checked.into_iter().flatten())
             .collect();
         return _Pass {
             ast,
@@ -1109,20 +1116,59 @@ pub fn _check_project_parse_only(
     frames: u32,
     admission: ProjectAdmission,
 ) -> Arc<ProjectParseCheckResult> {
-    read_project(ast, root, overlays, exclude, frames, admission, None, None)
+    read_project(
+        ast, root, overlays, exclude, frames, admission, None, None, None,
+    )
+}
+
+/// [`check_project_parse_only_admitted`] of `root`'s files on disk and, when a module declares a
+/// check block, the same opened sources with each check read as the queries that hold it.
+pub fn check_project_parse_with_checks(
+    ast: &mut Ast,
+    root: &crate::py::StrOrPath,
+    admission: ProjectAdmission,
+) -> (Arc<ProjectParseCheckResult>, Option<CheckInputs>) {
+    parse_with_checks(ast, root, _CHECK_FRAMES, admission)
+}
+
+/// [`check_project_parse_with_checks`] with `frames` at `load_project_config` (`_parse_only`).
+pub fn parse_with_checks(
+    ast: &mut Ast,
+    root: &crate::py::StrOrPath,
+    frames: u32,
+    admission: ProjectAdmission,
+) -> (Arc<ProjectParseCheckResult>, Option<CheckInputs>) {
+    let mut checks = None;
+    let result = read_project(
+        ast,
+        root,
+        &IndexMap::new(),
+        &BTreeSet::new(),
+        frames,
+        admission,
+        None,
+        None,
+        Some(&mut checks),
+    );
+    (with_import_hints(ast, result), checks)
 }
 
 /// A target that casts literals before applying unary signs needs the
 /// minimum as one signed Int. Keep the ordinary project for the first
-/// check, including syntax and semantics of all unselected owners.
+/// check, including syntax and semantics of all unselected owners; and the
+/// project's check blocks, which every command that checks it checks too.
 pub fn parse_for_sql(
     ast: &mut Ast,
     root: &crate::py::StrOrPath,
     frames: u32,
     admission: ProjectAdmission,
     anchor_ints: bool,
-) -> (Arc<ProjectParseCheckResult>, Option<SignedInputs>) {
-    let mut signed = None;
+) -> (
+    Arc<ProjectParseCheckResult>,
+    Option<SignedInputs>,
+    Option<CheckInputs>,
+) {
+    let (mut signed, mut checks) = (None, None);
     let parsed = read_project(
         ast,
         root,
@@ -1132,12 +1178,14 @@ pub fn parse_for_sql(
         admission,
         None,
         anchor_ints.then_some(&mut signed),
+        Some(&mut checks),
     );
-    (with_import_hints(ast, parsed), signed)
+    (with_import_hints(ast, parsed), signed, checks)
 }
 
 /// The same opened sources, with direct signs lowered before inlining.
 /// A minus outside a call cannot rescue an out-of-range argument.
+/// Also the sources whose check blocks stand as their queries ([`CheckInputs`]).
 pub struct SignedInputs {
     selection: Arc<ProjectDiscoveryResult>,
     package: Option<Arc<ProjectPackageCompilation>>,
@@ -1150,6 +1198,122 @@ impl SignedInputs {
         let result = finish_project(ast, &self.selection, self.package, self.frames, self.read);
         with_import_hints(ast, result)
     }
+}
+
+/// The same opened sources with each check block read as the queries that hold it
+/// (`data_rules::hidden_queries`), the checks so read, and what their names and selects refuse.
+pub struct CheckInputs {
+    inputs: SignedInputs,
+    sites: Vec<CheckSite>,
+    diagnostics: Vec<Arc<Diagnostic>>,
+    /// What parsing the sources reported, which the project reports itself.
+    parsed: IndexSet<Arc<Diagnostic>>,
+}
+
+impl CheckInputs {
+    /// The diagnostics of the checks: their names and selects, and what checking the project
+    /// with their queries reports inside them, but what parsing the sources reported, in source
+    /// order. `own` is what checking the project without its checks reported.
+    pub fn diagnostics(self, ast: &mut Ast, own: &[Arc<Diagnostic>]) -> Vec<Arc<Diagnostic>> {
+        // shortcut: a project that declares a check is checked twice, about doubling
+        // `check --project`'s time; check the checks' queries in the one pass if that cost shows.
+        let project = self.inputs.finish(ast);
+        let mut found: Vec<Arc<Diagnostic>> = project
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| !self.parsed.contains(*diagnostic))
+            .cloned()
+            .collect();
+        if project.ok() {
+            found.extend(check_project_semantics(ast, &project).0);
+        }
+        let mut diagnostics = self.diagnostics;
+        diagnostics.extend(check_diagnostics(&self.sites, &found, own));
+        diagnostics.sort_by(|left, right| source_order(left).cmp(&source_order(right)));
+        diagnostics
+    }
+}
+
+/// A project's semantic `diagnostics` and whether they are `ok`, with the diagnostics of its
+/// check blocks (`checks`) after them.
+pub fn with_check_diagnostics(
+    ast: &mut Ast,
+    checks: Option<CheckInputs>,
+    mut diagnostics: Vec<Arc<Diagnostic>>,
+    ok: bool,
+) -> (Vec<Arc<Diagnostic>>, bool) {
+    let found = checks.map_or_else(Vec::new, |checks| checks.diagnostics(ast, &diagnostics));
+    let ok = ok && !_has_errors(&found);
+    diagnostics.extend(found);
+    (diagnostics, ok)
+}
+
+/// The read inputs with each check block read as the queries that hold it, the checks so read,
+/// what their names and selects refuse, and what parsing the inputs reported.
+type CheckInputParts = (
+    Vec<_Read>,
+    Vec<CheckSite>,
+    Vec<Arc<Diagnostic>>,
+    IndexSet<Arc<Diagnostic>>,
+);
+
+/// The read inputs again with each check block read as the queries that hold it, when a module
+/// declares one and every input was read.
+fn check_inputs(
+    ast: &mut Ast,
+    inputs: &[_Read],
+    explicit_modules: bool,
+) -> Option<CheckInputParts> {
+    if !inputs
+        .iter()
+        .any(|input| matches!(input, _Read::Input(item) if !pietto_semantic::semantic::data_rules::checks(ast, item.ast).is_empty()))
+    {
+        return None;
+    }
+    let mut read = Vec::with_capacity(inputs.len());
+    let (mut sites, mut diagnostics, mut parsed) = (Vec::new(), Vec::new(), IndexSet::new());
+    // A schema-1 project's modules share one namespace, so a check's name is taken by any
+    // module's table, query or earlier check.
+    let mut shared: HashSet<String> = inputs
+        .iter()
+        .filter(|_| !explicit_modules)
+        .filter_map(|input| match input {
+            _Read::Input(item) => Some(relation_names(ast, item.ast)),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    for input in inputs {
+        let _Read::Input(item) = input else {
+            return None;
+        };
+        let mut own: HashSet<String>;
+        let taken = if explicit_modules {
+            own = relation_names(ast, item.ast);
+            &mut own
+        } else {
+            &mut shared
+        };
+        let script = match hidden_queries(ast, item.ast, taken) {
+            Some(hidden) => {
+                sites.extend(hidden.sites);
+                diagnostics.extend(hidden.diagnostics);
+                hidden.script
+            }
+            None => item.ast,
+        };
+        parsed.extend(item.diagnostics.iter().cloned());
+        read.push(admit_input(
+            ast,
+            &item.entry,
+            item.trusted_source.clone(),
+            item.diagnostics.clone(),
+            item.ast,
+            script,
+            explicit_modules,
+        ));
+    }
+    Some((read, sites, diagnostics, parsed))
 }
 
 fn signed_inputs(ast: &mut Ast, inputs: &[_Read]) -> Option<Vec<_Read>> {
@@ -1217,6 +1381,7 @@ fn read_project(
     admission: ProjectAdmission,
     mut changes: Option<&mut EditorChanges>,
     signed: Option<&mut Option<SignedInputs>>,
+    checks: Option<&mut Option<CheckInputs>>,
 ) -> Arc<ProjectParseCheckResult> {
     let config_result = load_project_config(&package_root(root), frames);
     // The front half reads and verifies the disk bytes before any overlay is looked at, so an
@@ -1307,6 +1472,22 @@ fn read_project(
             package: package_compilation.clone(),
             frames,
             read: alternate,
+        });
+    }
+    if let Some(slot) = checks
+        && let Some((alternate, sites, diagnostics, parsed)) =
+            check_inputs(ast, &read, explicit_modules)
+    {
+        *slot = Some(CheckInputs {
+            inputs: SignedInputs {
+                selection: selection.clone(),
+                package: package_compilation.clone(),
+                frames,
+                read: alternate,
+            },
+            sites,
+            diagnostics,
+            parsed,
         });
     }
     finish_project(ast, &selection, package_compilation, frames, read)
@@ -2529,13 +2710,14 @@ fn read_input(
             diagnostics,
         ));
     };
-    if let Some(changes) = changes
-        && !parse_result.changes.is_empty()
-    {
-        changes.push((
-            path.clone(),
-            EditorFacts::changes(&parse_result.changes, Some(path)),
-        ));
+    if let Some(changes) = changes {
+        let mut found = EditorFacts::changes(&parse_result.changes, Some(path));
+        found
+            .declarations
+            .extend(EditorFacts::checks(&parse_result.nodes, parsed, Some(path)).declarations);
+        if !found.declarations.is_empty() {
+            changes.push((path.clone(), found));
+        }
     }
     let parsed = parsed.rebased(ast.append(parse_result.nodes));
     admit_input(
@@ -2558,6 +2740,8 @@ fn admit_input(
     script: Id<Script>,
     explicit_modules: bool,
 ) -> _Read {
+    // A check block is read apart, as the queries that hold it ([`CheckInputs`]).
+    let script = without_checks(ast, script);
     // A SELECT item's `any(... for o in group)` is the test of a group.
     let mut script = group_any_calls(ast, script);
     let (mut existence_generators, mut existence_diagnostics, mut any_trace) =

@@ -1521,23 +1521,21 @@ fn _run_check_command(namespace: &Namespace) -> Out<i64> {
 /// py: `cli.py:772` — run project check in text or project JSON v2 mode.
 pub fn _run_project_check(root: &PyStr, output_format: &str) -> Out<i64> {
     use pietto_project::_project::check::{
-        ProjectAdmission, check_project_parse_only_admitted, check_project_semantics,
+        ProjectAdmission, check_project_parse_with_checks, check_project_semantics,
+        with_check_diagnostics,
     };
     let mut ast = Ast::new();
     let root = pietto_project::py::StrOrPath::Path(os_path(root)?);
     // Native only: a schema-4 root is checked as its package tree (package compilation).
-    let parse_result = check_project_parse_only_admitted(
-        &mut ast,
-        &root,
-        None,
-        &Default::default(),
-        ProjectAdmission::PackageRoot,
-    );
+    let (parse_result, checks) =
+        check_project_parse_with_checks(&mut ast, &root, ProjectAdmission::PackageRoot);
     if output_format == _FORMAT_JSON {
         if parse_result.ok() {
             reached("project-semantic");
             let (semantic_diagnostics, semantic_ok, related) =
                 check_project_semantics(&mut ast, &parse_result);
+            let (semantic_diagnostics, semantic_ok) =
+                with_check_diagnostics(&mut ast, checks, semantic_diagnostics, semantic_ok);
             _print_project_check_json(&parse_result, &semantic_diagnostics, &related)?;
             return Ok(if semantic_ok {
                 0
@@ -1568,6 +1566,8 @@ pub fn _run_project_check(root: &PyStr, output_format: &str) -> Out<i64> {
     }
     reached("project-semantic");
     let (semantic_diagnostics, semantic_ok, _) = check_project_semantics(&mut ast, &parse_result);
+    let (semantic_diagnostics, semantic_ok) =
+        with_check_diagnostics(&mut ast, checks, semantic_diagnostics, semantic_ok);
     _render_diagnostics(&semantic_diagnostics, &PyStr::from("."));
     if !semantic_ok {
         return Ok(_EXIT_DIAGNOSTIC_ERROR);

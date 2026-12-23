@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use indexmap::{IndexMap, IndexSet};
+use indexmap::IndexSet;
 use pietto_ast::ast_nodes::Ast;
 use pietto_cli_text::cli_json::{json_opt_str, json_str};
 use pietto_diag::errors::{Diagnostic, SourceLocation};
@@ -35,7 +35,7 @@ use pyvalue::json::{DumpsOptions, Key, Value, dumps};
 use pyvalue::{PyErrorKind, PyStr, catch_type_or_value_error};
 
 use crate::_project::check::{
-    _parse_only_admitted, ProjectAdmission, project_recursion_limit_diagnostic,
+    _has_errors, ProjectAdmission, parse_with_checks, project_recursion_limit_diagnostic,
 };
 use crate::_project::json_v2::{
     _cli_error_to_json_dict, _diagnostic_to_json_dict, RelatedLocations, module_related_locations,
@@ -153,11 +153,9 @@ pub fn checked_project(root: &Path) -> Result<CheckedProject, Arc<ProjectRelatio
     // depth threshold: the console script, `main`, `_main`, `_run_explain_command`,
     // `_run_project_explain`, `_run_project_relation_columns`, this, `check_project_parse_only`
     // and `_check_project_parse_only`.
-    let parsed = _parse_only_admitted(
+    let (parsed, checks) = parse_with_checks(
         &mut ast,
         &crate::py::StrOrPath::Path(root.to_path_buf()),
-        &IndexMap::new(),
-        &BTreeSet::new(),
         1000 - 9,
         ProjectAdmission::RelationColumns,
     );
@@ -249,6 +247,9 @@ pub fn checked_project(root: &Path) -> Result<CheckedProject, Arc<ProjectRelatio
             completed,
         )) => (None, completed.ok, completed.diagnostics.clone()),
     };
+    // A project's check blocks are checked with it, as check --project checks them.
+    let checked = checks.map_or_else(Vec::new, |checks| checks.diagnostics(&mut ast, &found));
+    let ok = ok && !_has_errors(&checked);
     // As check --project reports them: a diagnostic equal to an earlier one once, at its first
     // position.
     let diagnostics: Vec<Arc<Diagnostic>> = parsed
@@ -256,6 +257,7 @@ pub fn checked_project(root: &Path) -> Result<CheckedProject, Arc<ProjectRelatio
         .iter()
         .cloned()
         .chain(found)
+        .chain(checked)
         .collect::<IndexSet<_>>()
         .into_iter()
         .collect();

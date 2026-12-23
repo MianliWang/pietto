@@ -92,6 +92,12 @@ even for a VERIFIED result. The report does not connect to the database.
   can affect before using the SQL. No Pietto command applies a change.
   A checked file containing only changes has no query SQL to emit.
   `emit-sql` can exit 0 with empty text or an empty JSON `artifacts` list.
+- A [check block](language.md#data-rules) declares a data rule in a single
+  file or a project module. `check` and `check --project` check it in both
+  modes, for every target, and every other command that checks the file or
+  project refuses an invalid one as `check` does; no command emits its SQL or
+  runs it, and a file whose only declarations are checks has no query SQL to
+  emit.
 - For a [literal graph](../examples/queries/reachable.pietto),
   `recursive union distinct` emits each reachable vertex once.
   `recursive union all limit N` preserves repeated paths and their depth.

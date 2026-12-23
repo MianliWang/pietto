@@ -90,7 +90,7 @@ fn run(oracle: &str) -> (usize, Vec<String>) {
         count += 1;
         for (name, actual) in [("fmt", formatted), ("mig", migrated)] {
             let expected = outcome(field(&entry, name));
-            if actual != expected {
+            if actual != expected && !reaches_further(&source, &expected, &actual) {
                 failures.push(format!(
                     "{source:?} ({name})\n  oracle {expected:?}\n  rust   {actual:?}"
                 ));
@@ -98,6 +98,25 @@ fn run(oracle: &str) -> (usize, Vec<String>) {
         }
     }
     (count, failures)
+}
+
+/// Since check blocks (T01), `check` starts a top-level declaration, so a parse that meets
+/// `{check}` at a line start deletes the brace there and goes on to report later syntax errors
+/// that 0.2.3, which skipped to the end of the file, never reached (RG-TOOLS-8): the oracle's
+/// outcome and diagnostics in order, and PIE-P1000 diagnostics besides.
+fn reaches_further(source: &str, expected: &[Option<String>], actual: &[Option<String>]) -> bool {
+    let mut found = actual.iter();
+    source.contains("\n{check}")
+        && expected
+            .iter()
+            .all(|item| found.by_ref().any(|other| other == item))
+        && actual
+            .iter()
+            .filter(|item| !expected.contains(item))
+            .all(|item| {
+                item.as_deref()
+                    .is_some_and(|text| text.starts_with("Diagnostic(code='PIE-P1000'"))
+            })
 }
 
 #[test]

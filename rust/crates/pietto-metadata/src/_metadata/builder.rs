@@ -161,7 +161,9 @@ pub fn _definition_kind(
         Definition::ConstraintDef(id) => (&ast.get(id).name, "constraint"),
         Definition::DeriveDef(id) => (&ast.get(id).name, "derive"),
         Definition::SetRelationDef(id) => (&ast.get(id).name, "unknown"),
-        Definition::BlockRelationDef(_) | Definition::FunctionDef(_) => {
+        Definition::BlockRelationDef(_)
+        | Definition::FunctionDef(_)
+        | Definition::CheckRuleDef(_) => {
             return Err(value_error(format!(
                 "Unsupported definition: {}",
                 definition.kind().name()

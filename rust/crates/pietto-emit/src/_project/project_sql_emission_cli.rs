@@ -30,7 +30,7 @@ use pyvalue::path::PurePath;
 use pyvalue::{PyStr, pycat};
 
 use pietto_ast::ast_nodes::{Ast, Id, Script};
-use pietto_diag::errors::Diagnostic;
+use pietto_diag::errors::{Diagnostic, Severity};
 use pietto_plan::_project::project_sql_plan::build_project_sql_plan;
 use pietto_plan::_project::project_sql_plan_verification::verify_project_sql_plan;
 use pietto_project::_project::check::{ProjectAdmission, parse_for_sql};
@@ -1148,7 +1148,7 @@ fn prepare_context(
     let mut ast = Ast::new();
     // shortcut: check_project_parse_only does not raise (Python's OSError and ValueError, which
     // this maps to project_root "Project root could not be pinned."): no Rust path fails there.
-    let (parsed, signed) = parse_for_sql(
+    let (parsed, signed, checks) = parse_for_sql(
         &mut ast,
         &pietto_project::py::StrOrPath::Path(project.to_path_buf()),
         frames,
@@ -1278,7 +1278,18 @@ fn prepare_context(
     let mut completed = analyze(&mut ast, &parsed, checked)?;
     // The first check owns public diagnostics. Rebuild the lowered plan's
     // semantic identities using the same opened inputs, without further I/O.
-    let diagnostics = completed.diagnostics.clone();
+    let mut diagnostics = completed.diagnostics.clone();
+    // A project's check blocks are checked with it: one that is not valid blocks every owner, as
+    // `check --project` refuses it, and their warnings join the project's.
+    if let Some(checks) = checks {
+        let found = checks.diagnostics(&mut ast, &diagnostics);
+        let refused = found.iter().any(|item| item.severity == Severity::Error);
+        diagnostics.extend(found);
+        if refused {
+            *checked = Some(false);
+            return Err(_normalized_failure("BLOCKED", &diagnostics, &[], &[], None));
+        }
+    }
     let mut mysql_original = None;
     if let Some(signed) = signed {
         mysql_original = retain_mysql_original.then_some(completed);

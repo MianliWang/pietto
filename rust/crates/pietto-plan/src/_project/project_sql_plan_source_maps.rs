@@ -2992,6 +2992,7 @@ mod tests {
 
     #[test]
     fn known_nodes_are_every_node_class_but_constant_def() {
+        // No check block reaches a plan: a project's module scripts leave checks out.
         let expected: Vec<NodeKind> = NodeKind::ALL
             .iter()
             .copied()
@@ -2999,6 +3000,7 @@ mod tests {
                 !matches!(
                     kind,
                     NodeKind::ConstantDef
+                        | NodeKind::CheckRuleDef
                         | NodeKind::AuthoredWindowFrame
                         | NodeKind::WindowFrameBound
                 )

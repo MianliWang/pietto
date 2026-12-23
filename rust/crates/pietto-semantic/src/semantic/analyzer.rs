@@ -51,6 +51,7 @@ use crate::semantic::constants::{
     constant_diagnostics, int_literal_diagnostics, minimum_magnitude, negation_diagnostics,
     substitute_constants,
 };
+use crate::semantic::data_rules;
 use crate::semantic::emission_warnings::emission_warnings;
 use crate::semantic::existence_generators::{
     AnyUseInfo, AnyValueInfo, AnyValueTrace, any_binders, collect_any_values,
@@ -240,15 +241,51 @@ pub fn analyze(
     let shadows = builtin_shadows(ast, &[], [], &[script]);
     let open = shadows.enter();
     let result = _analyze_script(ast, &shadows, script, mode_override, true);
+    let checks = check_rule_diagnostics(
+        ast,
+        &shadows,
+        script,
+        mode_override,
+        true,
+        &result.diagnostics,
+    );
     drop(open);
     let statements = module_statement_diagnostics(ast, script, false);
-    if statements.is_empty() {
+    if statements.is_empty() && checks.is_empty() {
         return result;
     }
     Arc::new(SemanticResult {
-        diagnostics: merge(&result.diagnostics, &statements),
+        diagnostics: merge(&merge(&result.diagnostics, &checks), &statements),
         ..(*result).clone()
     })
+}
+
+/// The diagnostics of `script`'s check blocks (Q16a): their names and selects, and what the
+/// analysis of the queries that hold them reports inside them (`data_rules`), in source order.
+/// `own` is what the analysis of `script` without its checks reports.
+pub fn check_rule_diagnostics(
+    ast: &mut Ast,
+    shadows: &ShadowScope,
+    script: Id<Script>,
+    mode_override: Option<CheckMode>,
+    single_file: bool,
+    own: &[Arc<Diagnostic>],
+) -> Diags {
+    let mut taken = data_rules::relation_names(ast, script);
+    let Some(hidden) = data_rules::hidden_queries(ast, script, &mut taken) else {
+        return Vec::new();
+    };
+    // shortcut: a file that declares a check is analysed twice, about doubling `check`'s time;
+    // analyse the checks' queries in the file's one pass if that cost shows.
+    let analysed = _analyze_script(ast, shadows, hidden.script, mode_override, single_file);
+    let mut found = hidden.diagnostics;
+    found.extend(data_rules::check_diagnostics(
+        &hidden.sites,
+        &analysed.diagnostics,
+        own,
+    ));
+    found.sort_by_cached_key(_diagnostic_order);
+    found
 }
 
 /// py: `semantic/analyzer.py:203`
@@ -304,6 +341,8 @@ pub fn _analyze_script(
     single_file: bool,
 ) -> Arc<SemanticResult> {
     let mode = mode_override.unwrap_or(CheckMode::Checked);
+    // A check block is analysed apart, as the queries that hold it (`check_rule_diagnostics`).
+    let script = data_rules::without_checks(ast, script);
     // A SELECT item's `any(... for o in group)` is the test of a group.
     let script = group_any_calls(ast, script);
     let parsed = script;
