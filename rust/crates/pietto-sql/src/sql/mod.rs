@@ -8,6 +8,7 @@ pub mod mysql;
 pub mod mysql_ctes;
 pub mod mysql_expressions;
 pub mod mysql_paired;
+pub mod mysql_pairs;
 pub mod mysql_relations;
 pub mod mysql_render;
 pub mod postgres;

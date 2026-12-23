@@ -21,11 +21,13 @@ PIE-B1003.
   a literal tested against a relation (`"2024-03-01" in days`) names the
   `where any(...)` that emits.
 - A `Date` compares with a `Timestamp` as the midnight that begins it.
-- MySQL SQL of a project and of a single file now writes a `Date` beside a
-  `Timestamp` as `CAST(... AS DATETIME(6))`. Single files wrote the two bare, and
-  where the `Date` column had an index MySQL could return wrong rows: it rounded
-  a `Timestamp` from 23:59:59.5 on to the next day and dropped the test. Such a
-  test no longer uses an index on the `Date` column.
+- MySQL SQL of a project writes a `Date` beside a `Timestamp` as
+  `CAST(... AS DATETIME(6))`: from an index on the `Date`, also one that MySQL
+  makes itself on a stored table of a query, it would round a `Timestamp` from
+  23:59:59.5 on to the next day and drop the test. Such a test uses no index on
+  the `Date` column. Single files, whose SQL had this fault, now write a second
+  test: see
+  [comparisons of two types on MySQL](../language.md#mysql-comparisons-of-two-types).
 - Under the bind-safe literal policy the slot of such a literal stays `Text`. A
   bound value that does not spell a date or a timestamp is refused with PIE-R1004
   `slot_value_out_of_range` before the statement runs.

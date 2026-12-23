@@ -283,6 +283,10 @@ fn compare(
                 let read = "JOIN `k` AS `kk`";
                 assert_eq!(old.matches(read).count(), 2);
                 let copy = format!("JOIN (\n{body}\nLIMIT 18446744073709551615\n) AS `kk`");
+                // A Float beside an Int, which MySQL compares as two DOUBLE.
+                let test = "END > `__pietto_qualify_0`";
+                assert_eq!(old.matches(test).count(), 1);
+                let old = old.replace(test, "END > CAST(`__pietto_qualify_0` AS DOUBLE)");
                 float_windows("inline/f080ba69eff5fc41.pietto", old.replace(read, &copy))
             }
             None if label.starts_with("mysql")

@@ -25,6 +25,7 @@ use pietto_ir::ir::model::{
     WindowFrameBoundKindIR, WindowFrameExclusionIR, WindowFrameIR, WindowFrameUnitIR,
     WindowFunctionRoleIR, WindowOrderItemIR, aggregate_call_contract,
 };
+use pietto_semantic::semantic::model::DeclaredDigits;
 
 use crate::sql::expressions::{
     _approved_round_scale, _builtin_type_name, _has_builtin_type, _same_value_type,
@@ -36,6 +37,7 @@ use crate::sql::failures::{
     MYSQL_INT_DIVISION_BY_ZERO, MYSQL_LPAD_RESULT_LIMIT, mysql_raise,
 };
 use crate::sql::joins::{ConditionOf, compared_existence};
+use crate::sql::mysql_pairs::{Operand, PairTest, again, bounded, pair_test};
 use crate::sql::mysql_render::{mysql_error, quote, quote_qualified_identifier, render_literal};
 use crate::sql::relations::{Relations, source_order};
 use crate::sql::render::{EXPRESSION_OVER_LIMIT, SqlResultOf, write_expression, write_items};
@@ -209,22 +211,83 @@ fn is_builtin(expression: &ExpressionIR, name: &str) -> bool {
 /// that writes one.
 pub type Constants = HashMap<Arc<SymbolId>, HashSet<String>>;
 
-thread_local! {
-    /// Those of the file being emitted: an expression names an output and does not hold its
-    /// value.
-    static CONSTANTS: RefCell<Constants> = RefCell::default();
+/// What an expression that names a field or an output does not hold, for the file being emitted.
+#[derive(Default)]
+pub struct Facts {
+    constants: Constants,
+    /// What MySQL compares the Decimal and Float columns as, by the relation that owns them: a
+    /// Decimal field has its declared digits, and a Float that an output computes from exact
+    /// numbers is a DECIMAL.
+    numbers: HashMap<(String, String), Operand>,
+    /// The relation being written, whose outputs its own clauses read by name alone.
+    reader: String,
 }
 
-/// `render` with `constants` at hand.
-pub fn with_constants<T>(constants: &mut Constants, render: impl FnOnce() -> T) -> T {
-    let mut swap = || CONSTANTS.with_borrow_mut(|held| std::mem::swap(held, constants));
+thread_local! {
+    static FACTS: RefCell<Facts> = RefCell::default();
+    /// Whether MySQL may answer a test that stands here from a key or a hash (`reads_keys`).
+    static READS_KEYS: Cell<bool> = const { Cell::new(true) };
+}
+
+/// `render` with `facts` at hand.
+pub fn with_facts<T>(facts: &mut Facts, render: impl FnOnce() -> T) -> T {
+    let mut swap = || FACTS.with_borrow_mut(|held| std::mem::swap(held, facts));
     swap();
     let rendered = render();
     swap();
     rendered
 }
 
-pub fn constant_outputs(relations: &Relations) -> Constants {
+/// `render` with the outputs of `relation` at hand by name alone.
+pub fn with_reader<T>(relation: &str, render: impl FnOnce() -> T) -> T {
+    let swap = |name| FACTS.with_borrow_mut(|facts| std::mem::replace(&mut facts.reader, name));
+    let before = swap(relation.to_owned());
+    let rendered = render();
+    swap(before);
+    rendered
+}
+
+/// Holds what MySQL compares the columns of `owner` as, each of them the value of an expression;
+/// whether that is new.
+pub fn hold_numbers<'a>(
+    owner: &str,
+    columns: impl IntoIterator<Item = (&'a str, &'a ExpressionIR)>,
+) -> bool {
+    let found: Vec<_> = (columns.into_iter())
+        .filter(|(_, value)| matches!(_builtin_type_name(value), Some("Decimal" | "Float")))
+        .map(|(name, value)| ((owner.to_owned(), name.to_owned()), number(value)))
+        .collect();
+    FACTS.with_borrow_mut(|facts| {
+        (found.into_iter()).fold(false, |new, (column, operand)| {
+            facts.numbers.insert(column, operand) != Some(operand) || new
+        })
+    })
+}
+
+/// `declared` are the digits of the source fields, where the caller has them.
+pub fn file_facts(relations: &Relations, declared: Option<&DeclaredDigits>) -> Facts {
+    let mut facts = Facts {
+        constants: constant_outputs(relations),
+        numbers: (declared.into_iter().flatten())
+            .map(|(field, held)| {
+                let digits = Some((held.precision, held.scale));
+                (field.clone(), Operand::Decimal(digits))
+            })
+            .collect(),
+        reader: String::new(),
+    };
+    with_facts(&mut facts, || {
+        // A relation may read one that the file writes after it.
+        while relations.values().fold(false, |new, relation| {
+            let outputs = (relation.projections.iter())
+                .filter_map(|output| Some((output.name.as_deref()?, &output.expression)));
+            hold_numbers(&relation.name, outputs) || new
+        }) {}
+    });
+    facts
+}
+
+fn constant_outputs(relations: &Relations) -> Constants {
     let mut found = Constants::new();
     let mut count = 0;
     loop {
@@ -276,7 +339,7 @@ fn may_be_constant(expression: &ExpressionIR, constants: &Constants) -> bool {
 fn negates_constant(operand: &ExpressionIR) -> bool {
     is_builtin(operand, "Int")
         && int_value(operand).is_none_or(|value| value < 0)
-        && CONSTANTS.with_borrow(|constants| may_be_constant(operand, constants))
+        && FACTS.with_borrow(|facts| may_be_constant(operand, &facts.constants))
 }
 
 /// py: `sql/mysql_expressions.py:158`: one supported Semantic IR expression as MySQL SQL.
@@ -286,10 +349,31 @@ pub fn render_mysql_expression(expression: &ExpressionIR) -> SqlResultOf<String>
 
 /// py: `sql/mysql_expressions.py:164`
 pub fn _render_mysql_expression(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String> {
-    write_expression(
+    let before = READS_KEYS.get();
+    READS_KEYS.set(reads_keys(expression, before));
+    let sql = write_expression(
         || expression_sql(expression, nested),
         || mysql_error(EXPRESSION_OVER_LIMIT),
-    )
+    );
+    READS_KEYS.set(before);
+    sql
+}
+
+/// Whether MySQL may answer a test in `expression`, or `expression` itself, from a key or a hash,
+/// where it may do so in the place of `expression`. It looks into AND, OR and NOT only: a test in a
+/// CASE, in an argument or beside another operator is computed as it stands.
+fn reads_keys(expression: &ExpressionIR, before: bool) -> bool {
+    match expression {
+        ExpressionIR::ExistsIR(_) => true,
+        ExpressionIR::BinaryIR(binary) => before && matches!(&*binary.operator, "and" | "or"),
+        ExpressionIR::UnaryIR(unary) => before && unary.operator == "not",
+        ExpressionIR::CallIR(call) => before && call.callee == "same_value",
+        // `tested` clears it for the operands.
+        ExpressionIR::ComparisonIR(_)
+        | ExpressionIR::MembershipIR(_)
+        | ExpressionIR::BetweenIR(_) => before,
+        _ => false,
+    }
 }
 
 fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String> {
@@ -391,18 +475,24 @@ fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String
             )
         }
         ExpressionIR::MembershipIR(membership) => {
-            let value_sql = _render_mysql_expression(&membership.value, true)?;
             if membership.options.is_empty() {
+                _render_mysql_expression(&membership.value, true)?;
                 return Ok(if membership.negated { "TRUE" } else { "FALSE" }.to_owned());
             }
             let operator = if membership.negated { "NOT IN" } else { "IN" };
-            let options = membership
-                .options
-                .iter()
-                .map(|option| _render_mysql_expression(option, true))
-                .collect::<SqlResultOf<Vec<_>>>()?
-                .join(", ");
-            format!("{value_sql} {operator} ({options})")
+            let operands: Vec<_> = std::iter::once(&membership.value)
+                .chain(&membership.options)
+                .collect();
+            // MySQL reads IN of one option as `=`. A longer list has one type but for a Decimal
+            // beside an Int, and MySQL compares each option exactly.
+            let test = match (membership.options.len(), membership.negated) {
+                (1, false) => "==",
+                (1, true) => "!=",
+                _ => "in",
+            };
+            tested(test, &operands, |sql| {
+                format!("{} {operator} ({})", sql[0], sql[1..].join(", "))
+            })?
         }
         ExpressionIR::CastIR(cast) => {
             let from_int = is_builtin(&cast.value, "Int");
@@ -429,8 +519,11 @@ fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String
         ExpressionIR::ComparisonIR(comparison) => {
             let operator =
                 _supported_operator(_COMPARISON_OPERATORS, &comparison.operator, "comparison")?;
-            let [left, right] = tested([&comparison.left, &comparison.right])?;
-            let mut sql = format!("{left} {operator} {right}");
+            let mut sql = tested(
+                &comparison.operator,
+                &[&comparison.left, &comparison.right],
+                |sql| format!("{} {operator} {}", sql[0], sql[1]),
+            )?;
             if matches!(comparison.operator.as_str(), "like" | "not like") {
                 sql.push_str(" ESCAPE '!'");
             }
@@ -448,8 +541,21 @@ fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String
             )
         }
         ExpressionIR::BetweenIR(between) => {
-            let [value, lower, upper] = tested([&between.value, &between.lower, &between.upper])?;
-            format!("{value} BETWEEN {lower} AND {upper}")
+            let (value, lower, upper) = (&between.value, &between.lower, &between.upper);
+            let double = |operand| compared(operand) == Some(Operand::Double);
+            if !double(value) && double(lower) != double(upper) {
+                // MySQL compares the three as DOUBLE; here each pair has its own type.
+                let one = |test: &str, bound: &ExpressionIR| {
+                    tested(test, &[value, bound], |sql| {
+                        format!("{} {test} {}", sql[0], sql[1])
+                    })
+                };
+                format!("{} AND {}", one(">=", lower)?, one("<=", upper)?)
+            } else {
+                tested("between", &[value, lower, upper], |sql| {
+                    format!("{} BETWEEN {} AND {}", sql[0], sql[1], sql[2])
+                })?
+            }
         }
         ExpressionIR::UnaryIR(unary) => {
             let mut operator = _supported_operator(_UNARY_OPERATORS, &unary.operator, "unary")?;
@@ -526,21 +632,227 @@ fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String
     Ok(if nested { format!("({sql})") } else { sql })
 }
 
-/// The operands of one test. A `Date` beside a `Timestamp` is compared as a DATETIME(6): MySQL
-/// looks an index on a DATE up by a DATETIME that it rounds to a day, and drops the test, so
-/// that 23:59:59.5 finds the next day.
-fn tested<const N: usize>(operands: [&ExpressionIR; N]) -> SqlResultOf<[String; N]> {
-    let civil = operands
-        .iter()
-        .any(|operand| is_builtin(operand, "Timestamp"));
-    let mut rendered = [const { String::new() }; N];
-    for (sql, operand) in rendered.iter_mut().zip(operands) {
-        *sql = _render_mysql_expression(operand, true)?;
-        if civil && is_builtin(operand, "Date") {
-            *sql = format!("CAST({sql} AS DATETIME(6))");
+/// The test `test` of the first two `operands`, which `write` places in it, in the form that their
+/// two MySQL types need.
+fn tested(
+    test: &str,
+    operands: &[&ExpressionIR],
+    write: impl Fn(&[String]) -> String,
+) -> SqlResultOf<String> {
+    let reads_keys = READS_KEYS.replace(false);
+    let sql = (operands.iter())
+        .map(|operand| _render_mysql_expression(operand, true))
+        .collect::<SqlResultOf<Vec<_>>>();
+    READS_KEYS.set(reads_keys);
+    let mut sql = sql?;
+    let test = match test {
+        // MySQL reads two equal bounds as `=`.
+        "between" if sql[1] == sql[2] => "==",
+        test => test,
+    };
+    for (at, operand) in operands.iter().enumerate() {
+        if sql[at].contains('e')
+            && let Some(digits) = number_literal(operand).and_then(exact_digits)
+            && (operands.iter()).any(|other| {
+                use Operand::{Any, Decimal, Int};
+                !is_literal(other) && matches!(compared(other), Some(Any | Int | Decimal(_)))
+            })
+        {
+            sql[at] = if digits.starts_with('-') {
+                format!("({digits})")
+            } else {
+                digits
+            };
         }
     }
-    Ok(rendered)
+    let cast = |target: &str, needed: &dyn Fn(&ExpressionIR) -> bool| {
+        let operands: Vec<_> = (operands.iter().zip(&sql))
+            .map(|(operand, sql)| {
+                if !is_literal(operand) && needed(operand) {
+                    format!("CAST({sql} AS {target})")
+                } else {
+                    sql.clone()
+                }
+            })
+            .collect();
+        write(&operands)
+    };
+    let form = (operands[1..].iter())
+        .map(|beside| pair(test, operands[0], beside))
+        .find(|form| *form != PairTest::Plain);
+    Ok(match form {
+        // MySQL also puts a constant that a Float equals into a test that reads no key.
+        Some(form) if !reads_keys && form != PairTest::Double => write(&sql),
+        None | Some(PairTest::Plain) => write(&sql),
+        Some(PairTest::Bounds) => bounded(test, &write(&sql), &sql[0], &sql[1]),
+        Some(PairTest::Again) => again(test, &write(&sql)),
+        Some(PairTest::Stamps) => {
+            let day = |operand: &ExpressionIR| is_builtin(operand, "Date");
+            let days = operands.iter().any(|operand| day(operand));
+            let second = cast("DATETIME(6)", &|operand| day(operand) || !days);
+            if test == "!=" {
+                second
+            } else {
+                format!("{} AND {second}", write(&sql))
+            }
+        }
+        Some(PairTest::Double) => cast("DOUBLE", &|operand| {
+            compared(operand) != Some(Operand::Double)
+        }),
+    })
+}
+
+/// How the test `test` of two expressions is written.
+fn pair(test: &str, left: &ExpressionIR, right: &ExpressionIR) -> PairTest {
+    let (operand, beside) = if is_literal(left) {
+        (right, left)
+    } else {
+        (left, right)
+    };
+    let one_column = column(operand).is_some() && column(operand) == column(beside);
+    // Two Floats are one DOUBLE test, but where MySQL may read a key of a DECIMAL output.
+    let keyed = |side| column(side).is_some() && compared(side) != Some(Operand::Double);
+    let floats = [operand, beside]
+        .iter()
+        .all(|side| is_builtin(side, "Float"));
+    let unkeyed = floats && (test == "in" || !keyed(operand) && !keyed(beside));
+    if one_column || is_literal(operand) || holds(operand, beside) {
+        return PairTest::Plain;
+    }
+    match (compared(operand), compared(beside)) {
+        (Some(operand), Some(beside)) => match pair_test(test, operand, beside) {
+            PairTest::Double if unkeyed => PairTest::Plain,
+            form => form,
+        },
+        _ => PairTest::Plain,
+    }
+}
+
+/// Whether the type of `operand` has the value of a literal, or MySQL compares both exactly.
+fn holds(operand: &ExpressionIR, literal: &ExpressionIR) -> bool {
+    let any = is_builtin(operand, "Any");
+    if let Some(value) = number_literal(literal) {
+        return exact_digits(value).is_some()
+            && (value.fract() == 0.0 || !any && !is_builtin(operand, "Int"));
+    }
+    match literal_value(literal) {
+        // A number or a time in a text, such as `1.5` or `2024-01-31 10:00:00`: more than the
+        // digits of an Int or a Date.
+        Some(StaticValue::Str(text)) if any => {
+            let digits = |c: char| c.is_ascii_digit() || c == '-';
+            !text.starts_with(|c| digits(c) || matches!(c, ' ' | '+' | '.'))
+                || text.chars().all(digits)
+        }
+        // A Date and a Timestamp of any digits have it.
+        Some(StaticValue::Str(text)) => !text.contains('.'),
+        Some(StaticValue::DateTime(at)) => {
+            at.microsecond == 0
+                && (is_builtin(operand, "Timestamp")
+                    || (at.hour, at.minute, at.second) == (0, 0, 0))
+        }
+        value => value.is_some(),
+    }
+}
+
+/// What MySQL compares an expression as, where it may go wrong.
+fn compared(expression: &ExpressionIR) -> Option<Operand> {
+    if let Some(value) = number_literal(expression) {
+        // One beside an exact number, in digits or as a DOUBLE.
+        return Some(exact_digits(value).map_or(Operand::Double, |_| Operand::Decimal(None)));
+    }
+    if literal_value(expression).is_some() {
+        return Some(Operand::Timestamp);
+    }
+    Some(match _builtin_type_name(expression)? {
+        "Any" => Operand::Any,
+        "Int" => Operand::Int,
+        "Decimal" | "Float" => number(expression),
+        "Date" => Operand::Date,
+        "Timestamp" => Operand::Timestamp,
+        _ => return None,
+    })
+}
+
+/// What MySQL computes a Decimal or a Float as.
+fn number(expression: &ExpressionIR) -> Operand {
+    if _is_mysql_double(expression, false, &mut HashMap::new()) {
+        Operand::Double
+    } else {
+        held_number(expression).unwrap_or(Operand::Decimal(None))
+    }
+}
+
+/// Whether MySQL has to read this argument of a `nullif` as a DOUBLE: PostgreSQL compares a
+/// `numeric` with a DOUBLE as two of the latter, and gives the first one as that. A constant stays
+/// as it is written: MySQL keeps no key of it.
+fn compares_as_double(arguments: &[ExpressionIR], argument: &ExpressionIR) -> bool {
+    let [first, second] = arguments else {
+        return false;
+    };
+    let is_first = node_id(argument) == node_id(first);
+    !is_literal(argument)
+        && !is_computed_once(argument)
+        && compared(argument) != Some(Operand::Double)
+        && is_mysql_double(if is_first { second } else { first })
+        && (is_first || pair("==", first, second) == PairTest::Double)
+}
+
+/// What MySQL compares a Decimal or Float column as, where its type alone does not say it.
+fn held_number(expression: &ExpressionIR) -> Option<Operand> {
+    let (owner, name) = column(expression)?;
+    FACTS.with_borrow(|facts| {
+        let owner = owner.map_or(&facts.reader, |owner| &owner.name);
+        (facts.numbers.get(&(owner.clone(), name.to_owned()))).copied()
+    })
+}
+
+/// The name of a column and the relation that owns it, None for the one being written.
+fn column(expression: &ExpressionIR) -> Option<(Option<&SymbolId>, &str)> {
+    match expression {
+        ExpressionIR::FieldRefIR(read) => Some(match &read.field {
+            Some(field) => (Some(field.owner.as_deref()?), &field.name),
+            None => (None, &read.name),
+        }),
+        ExpressionIR::AnyFieldIR(read) => Some((Some(&read.relation), &read.name)),
+        _ => None,
+    }
+}
+
+fn is_literal(expression: &ExpressionIR) -> bool {
+    literal_value(expression).is_some() || number_literal(expression).is_some()
+}
+
+/// The value of a literal, of an Int without its sign.
+fn literal_value(expression: &ExpressionIR) -> Option<&StaticValue> {
+    match expression {
+        ExpressionIR::LiteralIR(literal) => Some(&literal.value),
+        ExpressionIR::UnaryIR(unary) if is_builtin(&unary.operand, "Int") => {
+            literal_value(&unary.operand)
+        }
+        _ => None,
+    }
+}
+
+/// The value of a number written with a dot or an exponent, with its sign.
+fn number_literal(expression: &ExpressionIR) -> Option<f64> {
+    match expression {
+        ExpressionIR::LiteralIR(literal) => match &literal.value {
+            StaticValue::Float(value) => Some(*value),
+            StaticValue::Decimal(value) => Some(value.to_f64()),
+            _ => None,
+        },
+        ExpressionIR::UnaryIR(unary) if unary.operator == "-" => {
+            number_literal(&unary.operand).map(|value| -value)
+        }
+        _ => None,
+    }
+}
+
+/// The digits of a number that a DECIMAL holds, without the exponent that makes a DOUBLE of it.
+fn exact_digits(value: f64) -> Option<String> {
+    let text = value.to_string();
+    let (whole, fraction) = text.split_once('.').unwrap_or((&text, ""));
+    (whole.len() + fraction.len() <= 65 && fraction.len() <= 30).then_some(text)
 }
 
 /// Whether an Int `/` or `%` needs a guard: MySQL gives NULL for a zero divisor. A literal divisor
@@ -1515,8 +1827,11 @@ pub fn _render_call(expression: &Arc<CallIR>) -> SqlResultOf<String> {
                     "MySQL function same_value expects 2 argument(s)",
                 ));
             }
-            let [left, right] = tested([&expression.arguments[0], &expression.arguments[1]])?;
-            return Ok(format!("({left} <=> {right})"));
+            let operands = [&expression.arguments[0], &expression.arguments[1]];
+            let sql = tested(callee, &operands, |sql| {
+                format!("{} <=> {}", sql[0], sql[1])
+            })?;
+            return Ok(format!("({sql})"));
         }
         "now" => {
             if !expression.arguments.is_empty() {
@@ -1541,7 +1856,12 @@ pub fn _render_call(expression: &Arc<CallIR>) -> SqlResultOf<String> {
         .map(|argument| {
             let sql = _render_mysql_expression(argument, true)?;
             Ok(if callee == "nullif" {
-                _number_operand(&whole, argument, sql)
+                let sql = _number_operand(&whole, argument, sql);
+                if compares_as_double(&expression.arguments, argument) {
+                    format!("CAST({sql} AS DOUBLE)")
+                } else {
+                    sql
+                }
             } else {
                 sql
             })
@@ -1730,6 +2050,14 @@ fn whole_case_sql(function: &str, text: &str) -> String {
 pub fn is_choice(expression: &ExpressionIR) -> bool {
     match expression {
         ExpressionIR::ConditionalIR(_) => true,
+        // `again` puts the test in a COALESCE, for all but a `==` that a condition holds by itself.
+        ExpressionIR::ComparisonIR(node) => {
+            pair(&node.operator, &node.left, &node.right) == PairTest::Again
+        }
+        ExpressionIR::MembershipIR(node) => {
+            matches!(&*node.options, [option] if pair("==", &node.value, option) == PairTest::Again)
+        }
+        ExpressionIR::BetweenIR(node) => pair("==", &node.value, &node.lower) == PairTest::Again,
         // A quotient, remainder or product that a CASE guards.
         ExpressionIR::BinaryIR(node) => {
             divides_guarded(expression)
@@ -1864,27 +2192,32 @@ pub fn has_inexact_float_arithmetic(expression: &ExpressionIR) -> bool {
             return false;
         };
         is_builtin(node, "Float")
-            && !(_is_mysql_double(&binary.left, &mut decided)
-                || _is_mysql_double(&binary.right, &mut decided))
+            && !(_is_mysql_double(&binary.left, true, &mut decided)
+                || _is_mysql_double(&binary.right, true, &mut decided))
     })
 }
 
 /// py: `sql/mysql_expressions.py:1209`: whether PostgreSQL and MySQL both hold a Float value as
 /// a DOUBLE.
 pub fn is_mysql_double(expression: &ExpressionIR) -> bool {
-    _is_mysql_double(expression, &mut HashMap::new())
+    _is_mysql_double(expression, true, &mut HashMap::new())
 }
 
 /// py: `sql/mysql_expressions.py:1220`: `is_mysql_double`, recording each node it decides in
-/// `decided` by identity, on an explicit stack.
-pub fn _is_mysql_double(expression: &ExpressionIR, decided: &mut HashMap<usize, bool>) -> bool {
+/// `decided` by identity, on an explicit stack. Without `both`, whether the comparison of MySQL SQL
+/// has to read it as a DOUBLE.
+fn _is_mysql_double(
+    expression: &ExpressionIR,
+    both: bool,
+    decided: &mut HashMap<usize, bool>,
+) -> bool {
     let mut pending = vec![expression.clone()];
     while let Some(node) = pending.last().cloned() {
         if decided.contains_key(&node_id(&node)) {
             pending.pop();
             continue;
         }
-        let parts = match _mysql_double_parts(&node) {
+        let parts = match _mysql_double_parts(&node, both) {
             Ok(value) => {
                 decided.insert(node_id(&node), value);
                 pending.pop();
@@ -1910,14 +2243,31 @@ pub fn _is_mysql_double(expression: &ExpressionIR, decided: &mut HashMap<usize, 
 
 /// py: `sql/mysql_expressions.py:1248`: whether a node is a DOUBLE (`Ok`), or the parts of
 /// which any one makes it one (`Err`).
-pub fn _mysql_double_parts(expression: &ExpressionIR) -> Result<bool, Vec<ExpressionIR>> {
+fn _mysql_double_parts(expression: &ExpressionIR, both: bool) -> Result<bool, Vec<ExpressionIR>> {
     if !is_builtin(expression, "Float") {
         return Ok(false);
     }
     match expression {
-        ExpressionIR::FieldRefIR(_) | ExpressionIR::AnyFieldIR(_) | ExpressionIR::CastIR(_) => {
+        // Numeric in PostgreSQL only: MySQL adds up DOUBLEs and reads an exponent as one.
+        ExpressionIR::AggregateCallIR(call)
+            if !both && totals_float(&call.function, &call.arguments) =>
+        {
             Ok(true)
         }
+        ExpressionIR::AggregateWindowCallIR(call)
+            if !both && totals_float(&call.function, &call.arguments) =>
+        {
+            Ok(true)
+        }
+        ExpressionIR::LiteralIR(literal) if !both => {
+            Ok(render_literal(&literal.value).is_ok_and(|sql| sql.contains('e')))
+        }
+        // An output that a relation computes from exact numbers is a DECIMAL.
+        ExpressionIR::FieldRefIR(_) | ExpressionIR::AnyFieldIR(_) => Ok(!matches!(
+            held_number(expression),
+            Some(Operand::Decimal(_))
+        )),
+        ExpressionIR::CastIR(_) => Ok(true),
         ExpressionIR::UnaryIR(unary) => Err(vec![unary.operand.clone()]),
         ExpressionIR::BinaryIR(binary) => Err(vec![binary.left.clone(), binary.right.clone()]),
         ExpressionIR::ConditionalIR(conditional) => Err(vec![
@@ -1930,7 +2280,12 @@ pub fn _mysql_double_parts(expression: &ExpressionIR) -> Result<bool, Vec<Expres
             Err(call.arguments.clone())
         }
         ExpressionIR::CallIR(call) if call.callee == "nullif" => {
-            Err(call.arguments.iter().take(1).cloned().collect())
+            // Beside a number that is a DOUBLE on MySQL only, the first one keeps its type.
+            if both || call.arguments.get(1).is_some_and(is_mysql_double) {
+                Err(call.arguments.clone())
+            } else {
+                Err(call.arguments.iter().take(1).cloned().collect())
+            }
         }
         ExpressionIR::AggregateCallIR(_) | ExpressionIR::AggregateWindowCallIR(_) => {
             let arguments = match expression {

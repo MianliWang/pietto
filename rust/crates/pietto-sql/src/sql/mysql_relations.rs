@@ -24,9 +24,9 @@ use crate::sql::joins::{
 };
 use crate::sql::mysql_ctes::{Ctes, map_fields};
 use crate::sql::mysql_expressions::{
-    _is_integer_division, has_inexact_float_arithmetic, is_mysql_double, mysql_float_fields,
-    mysql_rounded_float_fields, render_mysql_aggregate_window_call, render_mysql_expression,
-    render_mysql_window_call, render_mysql_window_components,
+    _is_integer_division, has_inexact_float_arithmetic, hold_numbers, is_mysql_double,
+    mysql_float_fields, mysql_rounded_float_fields, render_mysql_aggregate_window_call,
+    render_mysql_expression, render_mysql_window_call, render_mysql_window_components, with_reader,
 };
 use crate::sql::mysql_render::{
     MYSQL_ALIAS_MAX_CHARACTERS, MYSQL_IDENTIFIER_MAX_CHARACTERS, mysql_error, quote,
@@ -340,6 +340,26 @@ fn widest(values: impl IntoIterator<Item = Counted>) -> Counted {
 /// CTEs. `_derived` is the SQL of the derived table that a FULL JOIN emulation reads in place
 /// of the relation's first input.
 pub fn render_mysql_relation(
+    relation: &Arc<RelationIR>,
+    sources: &Sources,
+    relations: &Relations,
+    emission: &mut MySqlEmission,
+    _include_dependencies: bool,
+    _derived: Option<&str>,
+) -> SqlResultOf<String> {
+    with_reader(&relation.name, || {
+        relation_sql(
+            relation,
+            sources,
+            relations,
+            emission,
+            _include_dependencies,
+            _derived,
+        )
+    })
+}
+
+fn relation_sql(
     relation: &Arc<RelationIR>,
     sources: &Sources,
     relations: &Relations,
@@ -1066,6 +1086,9 @@ pub fn _render_mysql_qualify_relation(
         return Err(mysql_error("MySQL QUALIFY requires named selected outputs"));
     }
     let (table, hidden, predicate, order_by) = _qualify_outer_stage(relation).map_err(as_mysql)?;
+    let columns =
+        (hidden.iter()).filter_map(|port| Some((port.name.as_deref()?, &port.expression)));
+    hold_numbers(&relation.name, columns);
     let mut projections = relation.projections.clone();
     projections.extend(hidden);
     let inner = RelationIR {
@@ -1290,6 +1313,7 @@ pub fn _render_mysql_full_relation(
     {
         full_sql.push_str(_EVERY_ROW);
     }
+    hold_ports(&name, ports);
     render_mysql_relation(
         &Arc::new(outer),
         sources,
@@ -1356,6 +1380,14 @@ fn select_ports(ports: &IndexMap<String, Arc<FieldRefIR>>) -> SqlResultOf<String
     Ok(format!("SELECT\n{}", ports.join(",\n")))
 }
 
+/// Holds what MySQL compares the ports of the derived table `name` as.
+fn hold_ports(name: &str, ports: IndexMap<String, Arc<FieldRefIR>>) {
+    let fields: Vec<_> = (ports.into_iter())
+        .map(|(port, field)| (port, ExpressionIR::FieldRefIR(field)))
+        .collect();
+    hold_numbers(name, fields.iter().map(|(port, field)| (&**port, field)));
+}
+
 /// native: the inputs before the RIGHT or FULL JOIN at `position` as one derived table that ends
 /// in a LIMIT, which the rest of the relation reads. MySQL would run them once per row of the
 /// joined input, with wrong rows (`Ctes::chains`).
@@ -1387,6 +1419,7 @@ fn render_mysql_chain(
     if !tests.is_empty() {
         parts.push(format!("WHERE {}", render_conjunction_sql(&tests)));
     }
+    hold_ports(&name, ports);
     render_mysql_relation(
         &Arc::new(outer),
         sources,

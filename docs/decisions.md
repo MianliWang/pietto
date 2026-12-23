@@ -3354,9 +3354,10 @@ files already emit.
   other text stays refused, where a single file leaves its reading to the
   server.
 - A `Date` compares with a `Timestamp` as the midnight that begins it, by the
-  target's own operator. MySQL SQL, also of a single file, casts the `Date` to
-  `DATETIME(6)`: with an index on it, MySQL 8.4.12 rounded the `Timestamp` to a
-  day and returned wrong rows.
+  target's own operator. MySQL SQL casts the `Date` to `DATETIME(6)`: with a key
+  on it, its own on a stored relation included, MySQL 8.4.12 rounded the
+  `Timestamp` to a day and returned wrong rows. A single file keeps the bare test
+  beside the cast (MySQL comparisons of two types, 2026-12-22).
 - `in` and `not in` take a `Date` value over a list and over a relation.
 - D73.08 stands: `check` starts no new test of `Text` compared with these types.
 
@@ -3449,3 +3450,87 @@ This replaces MC.04's "Not taken: C" and item (2) of PL.75, and with them the
 wait of PL.68 for Float arithmetic in a JOIN `on` on MySQL. It lifts PL.76's
 refusal of a `*` beside a header parameter only through the `let`. R2
 keeps refusing every one of these forms on MySQL.
+
+## MySQL comparisons of two types, 2026-12-22
+
+A defect repair, `IMPLEMENTATION_FREEDOM`: no spelling, code or new kind of
+refusal. A second test reads its operands again, so a program whose MySQL SQL
+was already near the limit of 100,000 expression nodes in one SELECT can pass
+it and is then refused with the PIE-B1000 of that limit.
+
+- **The fault.** MySQL 8.4.12 answers `a = b` from a key of one side by
+  rounding the other side to the type of the key, and then drops the test: a
+  `BIGINT` key finds 2 for 1.5, a `DATE` key the next day for 23:59:59.5. It
+  reads `IN` of one option, `NOT (a <> b)` and `BETWEEN` of two equal bounds as
+  `=`, and it builds such keys itself on relations that it stores, so a table
+  without an index is not safe. A hash JOIN compares two exact numbers in
+  `DECIMAL(larger p, larger s)` and clamps a value that has more digits:
+  25000000000 of `DECIMAL(12, 0)` equals 9999999999.99 of `DECIMAL(12, 2)`.
+  Beside a `DOUBLE` a key, a range and a folded constant also miss rows, with
+  every operator, where two exact numbers are one `DOUBLE`. All of it comes
+  without an error, at default settings, in single files. Projects refuse every
+  such pair but a `Date` beside a `Timestamp`, which they compare with the `Date`
+  in `DATETIME(6)` alone; that is right and uses no index on the `Date`.
+- **The rule**, one function (`pair_test` in `pietto-sql`'s `mysql_pairs`) for
+  every operator and place. Two exact numbers that one hash key may not hold:
+  the test and two bounds, `a = b AND a <= b AND a >= b`, and `a < b OR a > b`
+  for `!=`. A `Date` or a `Timestamp` beside a `Timestamp`: the test and itself
+  in `DATETIME(6)`, and only the latter for `!=`. An `Any` beside anything but a
+  `Float`: `a = b AND COALESCE(a = b)`, and `COALESCE(a <> b)` for `!=`. A number
+  or an `Any` beside a `Float`: the test in `DOUBLE`. Every other test keeps its
+  bytes. MySQL rounds no bound and no computed side, so it keeps the second test,
+  and the first still finds the key.
+- **An `Any` takes the one form that is right for every pair of types.** The
+  bounds are wrong for two `DATETIME` of different digits, the cast to
+  `DATETIME(6)` for a number. `COALESCE` of the test names no type, and MySQL
+  neither looks it up nor puts the constant of another test into a key for it.
+- **A `Float` is what MySQL computes, not its name.** `cents * 0.01` is a
+  DECIMAL and `ratio * 2` a DOUBLE. The renderer decides it per output and holds
+  the answer through tables, `let`, grouped, limited and stored relations,
+  `qualify` and FULL JOIN until no answer changes. Reading every `Float` as a
+  DOUBLE casts only the other side, so a DECIMAL meets a DOUBLE and rows are
+  lost. A `nullif` of a DECIMAL and a DOUBLE is a DOUBLE in PostgreSQL and was a
+  DECIMAL here, so its DECIMAL argument is now cast.
+- **The second test stands only where MySQL may use a key**, in a WHERE, `on` or
+  HAVING, alone or under `and`, `or` and `not`. A condition of a conditional, an
+  argument and a compared comparison were right with one test in every pair and
+  setting. The cast to `DOUBLE` stays there too: MySQL puts a constant that
+  another test pins into a CASE condition as well, and beside a DOUBLE that was
+  wrong at 2^53 and at 17 digits, without any index. This also bounds growth: a
+  chain of conditionals over two types grows by the step and not by powers of
+  three. One form still reads a value twice at each step: a chain whose value and
+  one bound are exact and whose other bound is a DOUBLE is two tests, as each
+  bound needs its own.
+- **Two `Timestamp` fields take the second test in a single file.** A source
+  states no digits, and `DATETIME(0)` beside `DATETIME(6)` goes wrong like
+  `Date` beside `Timestamp`. A project reads `DATETIME(6)` only and needs none.
+  Two `TIMESTAMP` columns also compare as local times of the session; where its
+  zone repeats an hour no form of the test helps, and the page asks for
+  `time_zone = '+00:00'`.
+- **Not repaired.** An `Any` that stores a DOUBLE beside an exact number: the
+  emitted SQL cannot see it, and the page says to declare `Float`. A `sum` or
+  `avg` of an exact `Float` is a DOUBLE on MySQL by an earlier decision and
+  `numeric` on PostgreSQL, so past 2^53 the two totals themselves differ.
+- **Evidence.** 106,397 programs: pairs of two declared types, `Any` beside each
+  type, and `Float` outputs read through merged, stored and grouped tables, under
+  every test and in every place of a query, on tables with no, single, unique and
+  composite indexes and four storages of a `Timestamp`. At MySQL's default
+  settings the earlier compiler gave wrong or missing rows in 34,637 of 676,268
+  results, in 8,960 programs; this one in none of 4,057,608, at the default and
+  five forced optimizer settings. PostgreSQL 18.6 was the reference. The two
+  pairs under "Not repaired" are counted apart. DuckDB 2.0.1 and SQLite 3.53.1
+  gave one answer with and without an index for 8,310 queries, so they keep one
+  test.
+- **Cost**, on 100,000 rows with an index: a lookup of one value 0.2 to 0.4 ms
+  in the old and every new form, a LEFT JOIN of all rows 179 to 241 ms before and
+  188 to 260 ms now, `any` and `not any` 115 to 141 ms before and 165 to 237 ms
+  now. Without an index, 86 to 136 ms before and 90 to 160 ms now for the JOIN.
+  `COALESCE` costs what the bounds cost.
+- **Alternatives.** Only the cast (`CAST(a AS ...) = b`) is right, but it loses
+  the index: 22 to 61 ms for a lookup of one value. The cast as the second test
+  of two numbers needs a type that holds both, which a computed `Decimal` does
+  not state and 65 digits may not reach, and without an index it is dearer
+  than the bounds (196 ms against 144 ms). Bounds for two times are wrong,
+  since MySQL puts a constant that one side equals into both. `<=>` for `=` is
+  wrong in the same hash JOIN. A refusal would take away valid queries, and a
+  warning would leave the wrong rows.

@@ -461,7 +461,7 @@ def without_copies(sql: str) -> str:
             MARKED,
             "    from marked\n    where nullif(half, score) is None\n    select:\n        age\n",
             ["marked"],
-            "WHERE NULLIF(`half`, `score`) IS NULL",
+            "WHERE NULLIF(CAST(`half` AS DOUBLE), `score`) IS NULL",
             id="a computed Float constant in a nullif",
         ),
         # MySQL takes no hash index for a sorted one.
@@ -621,6 +621,34 @@ def test_mysql_joins_as_inner_only_by_a_condition_without_a_choice(
         + "query result:\n"
         + MARKS
         + f"{third}    {place} ({condition})\n"
+        + "    select:\n        old = any(u.age == m.one for u in users)\n"
+    )
+    run = cli_public.emit_sql(tmp_path, source, "mysql", "--format", "json")
+
+    assert run.code == 0, run.json
+    assert (EVERY_ROW in run.json["artifacts"][-1]["sql"]) == limited
+
+
+@pytest.mark.parametrize("place", ("where", "inner join t on t.age == users.age and"))
+@pytest.mark.parametrize(
+    ("condition", "limited"),
+    [
+        ("m.code == users.age", False),
+        ("m.code < users.age", False),
+        ("m.code != 3", False),
+        ("m.code != users.age", True),
+        ("not (m.code == users.age)", True),
+    ],
+)
+def test_mysql_joins_as_inner_by_a_test_of_an_any_field_outside_a_coalesce(
+    tmp_path: Path, place: str, condition: str, limited: bool
+) -> None:
+    """The second test of an `Any` field stands in a COALESCE, which hides from MySQL that
+    it is NULL without the row: only the first test of a `==` shows that."""
+    third = "" if place == "where" else "    let t = users\n"
+    source = (
+        SOURCE.replace("    age: Int\n", "    age: Int\n    code: Any | None\n")
+        + f"{MARKED}        code\nquery result:\n{MARKS}{third}    {place} ({condition})\n"
         + "    select:\n        old = any(u.age == m.one for u in users)\n"
     )
     run = cli_public.emit_sql(tmp_path, source, "mysql", "--format", "json")
@@ -1113,6 +1141,29 @@ def test_mysql_computes_once_the_inputs_before_a_right_or_full_join(
     name = "__pietto_chain2" if chains == 1 else "__pietto_chain"
     assert sql.count(f"\nLIMIT 18446744073709551615\n) AS `{name}`\n") == chains
     assert sql.count(") AS `__pietto_full`") == joins.startswith("full")
+
+
+def test_a_float_keeps_its_type_through_the_table_of_the_inputs_before_a_join(
+    tmp_path: Path,
+) -> None:
+    """`age * 0.01` is a DECIMAL, also once the derived table before the RIGHT JOIN holds it."""
+    source = (
+        f"{SOURCE}table f:\n    from users\n    select:\n        age\n        amount = age * 0.01\n"
+        "query result:\n    from f\n    let x = users\n    left join x on f.age == 3\n"
+        "    let r = users\n    inner join r on f.age == r.age\n    let p = users\n"
+        "    right join p on f.age == p.age\n    where f.amount == p.age\n"
+        "    select:\n        a = x.age\n"
+    )
+    run = cli_public.emit_sql(tmp_path, source, "mysql", "--format", "json")
+
+    assert run.code == 0, run.json
+    sql = run.json["artifacts"][-1]["sql"]
+    amount = re.search(r"`f`\.`amount` AS (`__pietto_chain_\d+`)", sql)
+    assert amount, sql
+    port = f"`__pietto_chain`.{amount[1]}"
+    assert sql.endswith(
+        f"\nWHERE {port} = `p`.`age` AND {port} <= `p`.`age` AND {port} >= `p`.`age`"
+    )
 
 
 @pytest.mark.parametrize(

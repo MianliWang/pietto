@@ -679,7 +679,15 @@ impl Reader<'_> {
                 for (table, (field, below)) in tables {
                     let input = input_ordinal(field);
                     let chained = input.is_some_and(|input| self.in_chain(input, joins));
-                    if chained || !self.rejects(tested, table, 0) {
+                    let rejects = |part| self.rejects(part, table, 0);
+                    let rejected_here = match tested {
+                        // The first test of a pair stands by itself (`mysql_pairs::again`).
+                        ExpressionIR::ComparisonIR(node) if node.operator == "==" => {
+                            rejects(&node.left) || rejects(&node.right)
+                        }
+                        _ => rejects(tested),
+                    };
+                    if chained || !rejected_here {
                         continue;
                     }
                     found.extend(input.map(|input| (input, position)));

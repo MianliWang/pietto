@@ -8,7 +8,7 @@ use pietto_ir::ir::model::{DefinitionIR, ScriptIR};
 use pietto_semantic::semantic::model::DeclaredDigits;
 
 use crate::sql::model::{SqlArtifact, SqlArtifactKind, SqlResult};
-use crate::sql::mysql_expressions::{constant_outputs, with_constants};
+use crate::sql::mysql_expressions::{file_facts, with_facts};
 use crate::sql::mysql_relations::{
     MySqlEmission, adds_window_doubles, refuse_clamped_sums, render_mysql_relation,
 };
@@ -41,8 +41,8 @@ pub fn emit_mysql_sql_within(
 }
 
 /// `emit_mysql_sql` of a file whose fields hold `digits` (`SemanticModel::declared_digits`),
-/// which the IR does not carry: after every other refusal, a sum that MySQL may clamp is
-/// refused.
+/// which the IR does not carry: two Decimals that one hash key holds are compared once, and after
+/// every other refusal a sum that MySQL may clamp is refused.
 pub fn emit_mysql_file(script_ir: &ScriptIR, digits: &DeclaredDigits) -> SqlResultOf<SqlResult> {
     emit(script_ir, false, Some(digits), OUTPUT_LIMIT_BYTES)
 }
@@ -66,7 +66,7 @@ fn emit(
             _ => {}
         }
     }
-    let mut constants = constant_outputs(&relations);
+    let mut facts = file_facts(&relations, digits);
     let mut emission = MySqlEmission::new(asof_beside_full);
     let mut artifacts = Vec::new();
     let mut diagnostics = Vec::new();
@@ -75,7 +75,7 @@ fn emit(
         let DefinitionIR::RelationIR(relation) = definition else {
             continue;
         };
-        let rendered = with_constants(&mut constants, || {
+        let rendered = with_facts(&mut facts, || {
             render_mysql_relation(relation, &sources, &relations, &mut emission, true, None)
         });
         match rendered.and_then(|sql| hinted(sql, adds_window_doubles(relation, &relations)?)) {

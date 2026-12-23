@@ -23,6 +23,12 @@ SHAPE = (
     "    at: Date\n"
     "    ts: Timestamp\n"
     "    unit: Text\n"
+    "    cost: Decimal(10, 2)\n"
+    "    paid: Decimal(20, 4)\n"
+    "    whole: Decimal(12, 0)\n"
+    "    seen: Timestamp\n"
+    "    code: Any\n"
+    "    mark: Any\n"
     'source t: T = mysql.table("t")\n'
 )
 
@@ -349,20 +355,284 @@ def test_between_ir_renders_inclusive_predicate(tmp_path: Path) -> None:
     )
 
 
-def test_a_date_beside_a_timestamp_is_compared_as_a_datetime(tmp_path: Path) -> None:
-    """MySQL rounds a Timestamp to a day to look it up in an index on a Date, and
-    then takes 23:59:59.5 for the next day."""
-    day = "CAST(`at` AS DATETIME(6))"
-    for test, expected in (
-        ("at == ts", f"{day} = `ts`"),
-        ("ts < at", f"`ts` < {day}"),
-        ("at <= ts <= deleted_at", f"`ts` BETWEEN {day} AND `deleted_at`"),
-        ("same_value(at, ts)", f"({day} <=> `ts`)"),
-        ("at == date_of(ts)", "`at` = DATE(`ts`)"),
+_HALF = "2024-01-31 23:59:59.5"
+
+
+@pytest.mark.parametrize(
+    ("condition", "expected"),
+    [
+        # A key rounds the wider number, and a hash key clamps the longer one.
+        ("age == cost", "`age` = `cost` AND `age` <= `cost` AND `age` >= `cost`"),
+        ("cost == age", "`cost` = `age` AND `cost` <= `age` AND `cost` >= `age`"),
+        (
+            "cost == whole",
+            "`cost` = `whole` AND `cost` <= `whole` AND `cost` >= `whole`",
+        ),
+        (
+            "cost * 2 == paid",
+            "(`cost` * 2) = `paid` AND (`cost` * 2) <= `paid` AND (`cost` * 2) >= `paid`",
+        ),
+        ("age == 1.5", "`age` = 1.5 AND `age` <= 1.5 AND `age` >= 1.5"),
+        ("age == -1.5", "`age` = (-1.5) AND `age` <= (-1.5) AND `age` >= (-1.5)"),
+        ("age in (cost)", "`age` IN (`cost`) AND `age` <= `cost` AND `age` >= `cost`"),
+        ("not (age != cost)", "NOT (`age` < `cost` OR `age` > `cost`)"),
+        ("not (age not in (cost))", "NOT (`age` < `cost` OR `age` > `cost`)"),
+        (
+            "cost <= age <= cost",
+            "`age` BETWEEN `cost` AND `cost` AND `age` <= `cost` AND `age` >= `cost`",
+        ),
+        (
+            "same_value(age, cost)",
+            "(`age` <=> `cost` AND COALESCE(`age` <= `cost` AND `age` >= `cost`, TRUE))",
+        ),
+        # MySQL puts the constant that a time equals into bounds, but not into a cast.
+        ("at == ts", "`at` = `ts` AND CAST(`at` AS DATETIME(6)) = `ts`"),
+        (
+            f'at == "{_HALF}"',
+            f"`at` = '{_HALF}' AND CAST(`at` AS DATETIME(6)) = '{_HALF}'",
+        ),
+        # The columns of two Timestamps may have different digits.
+        (
+            "ts == seen",
+            "`ts` = `seen` AND CAST(`ts` AS DATETIME(6)) = CAST(`seen` AS DATETIME(6))",
+        ),
+        (
+            f'ts == "{_HALF}"',
+            f"`ts` = '{_HALF}' AND CAST(`ts` AS DATETIME(6)) = '{_HALF}'",
+        ),
+        ("not (at != ts)", "NOT (CAST(`at` AS DATETIME(6)) <> `ts`)"),
+        # Beside a Float every test goes wrong, and MySQL may read no index of the other side.
+        ("age == ratio", "CAST(`age` AS DOUBLE) = `ratio`"),
+        ("ratio < cost", "`ratio` < CAST(`cost` AS DOUBLE)"),
+        ("same_value(age, ratio)", "(CAST(`age` AS DOUBLE) <=> `ratio`)"),
+        (
+            "age <= ratio <= cost",
+            "`ratio` BETWEEN CAST(`age` AS DOUBLE) AND CAST(`cost` AS DOUBLE)",
+        ),
+        (
+            "cost <= age <= ratio",
+            "`age` >= `cost` AND CAST(`age` AS DOUBLE) <= `ratio`",
+        ),
+        # `1e+16` is a DOUBLE in MySQL.
+        ("age < 10000000000000000.0", "`age` < 10000000000000000"),
+        # A field typed Any may store any of these, so its second test needs no type.
+        ("code == cost", "`code` = `cost` AND COALESCE(`code` = `cost`)"),
+        ("ts == code", "`ts` = `code` AND COALESCE(`ts` = `code`)"),
+        ("code == mark", "`code` = `mark` AND COALESCE(`code` = `mark`)"),
+        ("code == 1.5", "`code` = 1.5 AND COALESCE(`code` = 1.5)"),
+        (f'code == "{_HALF}"', f"`code` = '{_HALF}' AND COALESCE(`code` = '{_HALF}')"),
+        ("code != cost", "COALESCE(`code` <> `cost`)"),
+        (
+            "same_value(code, age)",
+            "(`code` <=> `age` AND COALESCE(`code` <=> `age`))",
+        ),
+        ("code < ratio", "CAST(`code` AS DOUBLE) < `ratio`"),
+        # MySQL puts a constant that `ratio` equals into every test of the query.
+        (
+            "(1 if age == ratio else 0) == 1",
+            "(CASE WHEN (CAST(`age` AS DOUBLE) = `ratio`) THEN 1 ELSE 0 END) = 1",
+        ),
+    ],
+)
+def test_two_types_are_compared_where_a_key_cannot_round_them(
+    condition: str, expected: str, tmp_path: Path
+) -> None:
+    """MySQL looks a value up in the type of the key (1.5 as 2, half a second before midnight as
+    the next day) and then drops the `=`, and it joins two numbers by a hash that clamps one, so
+    rows that do not match came back. The second test keeps them out and leaves the key to the
+    first."""
+    assert _where(tmp_path, condition).endswith(f"\nWHERE {expected}")
+
+
+@pytest.mark.parametrize(
+    ("condition", "expected"),
+    [
+        ("age == count", "`age` = `count`"),
+        # One hash key holds both: 16 digits before the point and 4 after it.
+        ("cost == paid", "`cost` = `paid`"),
+        ("cost == 1.234", "`cost` = 1.234"),
+        ("age == 2.0", "`age` = 2.0"),
+        ("cost == 1", "`cost` = 1"),
+        ("ts == ts", "`ts` = `ts`"),
+        ('ts == "2024-01-31 23:59:59"', "`ts` = '2024-01-31 23:59:59'"),
         ('at == "2024-01-31"', "`at` = '2024-01-31'"),
-    ):
-        sql = _where(tmp_path, test)
-        assert sql.endswith(f"\nWHERE {expected}"), sql
+        # MySQL keeps every test but `=` beside the key that it looks up.
+        ("age < cost", "`age` < `cost`"),
+        ("at >= ts", "`at` >= `ts`"),
+        ("at <= ts <= deleted_at", "`ts` BETWEEN `at` AND `deleted_at`"),
+        ("at == date_of(ts)", "`at` = DATE(`ts`)"),
+        ("1.5 <= age <= 2.5", "`age` BETWEEN 1.5 AND 2.5"),
+        ("age in (cost, 2)", "`age` IN (`cost`, 2)"),
+        ("same_value(at, ts)", "(`at` <=> `ts`)"),
+        ("cost == -1", "`cost` = (-1)"),
+        ("cost != -1", "`cost` <> (-1)"),
+        ("cost in (-1,)", "`cost` IN ((-1))"),
+        ("same_value(cost, -1)", "(`cost` <=> (-1))"),
+        ("ratio > -1", "`ratio` > (-1)"),
+        ("ratio == age * 0.5", "`ratio` = (`age` * 0.5)"),
+        ("nullif(ratio, 0.1) > ratio", "NULLIF(`ratio`, 0.1) > `ratio`"),
+        ("nullif(age * 0.5, 0.00001) > age", "NULLIF((`age` * 0.5), 1e-05) > `age`"),
+        # No type of `code` rounds these.
+        ("code == -1", "`code` = (-1)"),
+        ('code == "paid"', "`code` = 'paid'"),
+        ('code == "2024-01-31"', "`code` = '2024-01-31'"),
+        ("code == unit", "`code` = `unit`"),
+        ("code < cost", "`code` < `cost`"),
+        # MySQL reads a key for a test under AND, OR and NOT only.
+        (
+            "(1 if age == cost else 0) == 1",
+            "(CASE WHEN (`age` = `cost`) THEN 1 ELSE 0 END) = 1",
+        ),
+        ("coalesce(at != ts, False)", "COALESCE((`at` <> `ts`), FALSE)"),
+        ("(code == cost) == (age > 1)", "(`code` = `cost`) = (`age` > 1)"),
+    ],
+)
+def test_a_pair_that_no_key_rounds_keeps_its_one_test(
+    condition: str, expected: str, tmp_path: Path
+) -> None:
+    assert _where(tmp_path, condition).endswith(f"\nWHERE {expected}")
+
+
+def test_an_output_keeps_the_declared_digits_of_its_column(tmp_path: Path) -> None:
+    """The digits decide whether two Decimals need the second test; a computed one has none."""
+    run = cli_public.emit_sql(
+        tmp_path,
+        SHAPE
+        + "table a:\n    from t\n    select:\n        id\n        c = cost\n        d = cost * 2\n"
+        + "table b:\n    from a\n    select:\n        id\n        c\n        d\n"
+        + "query q:\n    from b\n    let u = t\n    inner join u on b.c == u.paid and b.d == u.paid\n"
+        + "    select:\n        id = b.id\n",
+        "mysql",
+        "--format",
+        "json",
+    )
+    assert run.code == 0, run.out
+    sql = run.json["artifacts"][-1]["sql"]
+    read = "(`b`.`c` = `u`.`paid`) AND (`b`.`d` = `u`.`paid`"
+    assert f"{read} AND `b`.`d` <= `u`.`paid` AND `b`.`d` >= `u`.`paid`)" in sql
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (
+            "    where b.tenth == b.cost\n    select:\n        id = b.id\n",
+            "\nWHERE `b`.`tenth` = `b`.`cost` AND `b`.`tenth` <= `b`.`cost` AND `b`.`tenth` >= `b`.`cost`",
+        ),
+        (
+            "    where b.count > b.most\n    select:\n        id = b.id\n",
+            "\nWHERE `b`.`count` > `b`.`most`",
+        ),
+        (
+            "    where b.tenth == b.most\n    select:\n        id = b.id\n",
+            "\nWHERE `b`.`tenth` = `b`.`most` AND `b`.`tenth` <= `b`.`most` AND `b`.`tenth` >= `b`.`most`",
+        ),
+        # PostgreSQL compares a numeric with a double precision as two of the latter.
+        (
+            "    where b.tenth == b.ratio\n    select:\n        id = b.id\n",
+            "\nWHERE CAST(`b`.`tenth` AS DOUBLE) = `b`.`ratio`",
+        ),
+        (
+            "    where b.mixed == b.count\n    select:\n        id = b.id\n",
+            "\nWHERE `b`.`mixed` = CAST(`b`.`count` AS DOUBLE)",
+        ),
+        # MySQL reads the exponent of `1e-05` as a DOUBLE.
+        (
+            "    where b.share > b.count and b.tiny < b.cost\n    select:\n        id = b.id\n",
+            "\nWHERE (`b`.`share` > CAST(`b`.`count` AS DOUBLE))"
+            " AND (`b`.`tiny` < CAST(`b`.`cost` AS DOUBLE))",
+        ),
+        (
+            "    group by:\n        cost\n    select:\n        cost\n        top = max(tenth)\n"
+            "    having top > cost and top == cost\n",
+            "\nHAVING\n    (MAX(`tenth`) > `cost`) AND (MAX(`tenth`) = `cost` AND MAX(`tenth`) <= `cost`"
+            " AND MAX(`tenth`) >= `cost`)",
+        ),
+        # PostgreSQL gives a nullif the type that it compares in; MySQL adds up DOUBLEs.
+        (
+            "    where nullif(b.tenth, b.ratio) == b.count\n    select:\n        id = b.id\n",
+            "\nWHERE NULLIF(CAST(`b`.`tenth` AS DOUBLE), `b`.`ratio`) = CAST(`b`.`count` AS DOUBLE)",
+        ),
+        (
+            "    group by:\n        cost\n    select:\n        cost\n        whole = sum(tenth)\n"
+            "    having whole > cost\n",
+            " END) > CAST(`cost` AS DOUBLE)",
+        ),
+        (
+            "    select:\n        low = b.tenth\n        place = row_number() window(order by b.id)\n"
+            "    qualify place > 0 and b.tenth > b.count and low > b.count\n",
+            "(`__pietto_qualify_0` > `__pietto_qualify_1`)) AND (`low` > `__pietto_qualify_1`)",
+        ),
+        (
+            "    let c = t\n    full join c on b.id == c.id\n    where b.tenth > c.age\n"
+            "    select:\n        id = b.id\n",
+            "\nWHERE `__pietto_full`.`__pietto_full_1` > `__pietto_full`.`__pietto_full_2`",
+        ),
+    ],
+    ids=[
+        "exact",
+        "literal",
+        "two",
+        "double",
+        "mixed",
+        "exponent",
+        "having",
+        "nullif",
+        "total",
+        "qualify",
+        "full",
+    ],
+)
+def test_a_float_output_is_compared_as_the_number_that_mysql_computes(
+    body: str, expected: str, tmp_path: Path
+) -> None:
+    """A Float field is a DOUBLE. A Float that a table computes from exact numbers is a DECIMAL,
+    as it is `numeric` in PostgreSQL: read as a DOUBLE it equals a number that differs from it."""
+    run = cli_public.emit_sql(
+        tmp_path,
+        SHAPE
+        + "table a:\n    from t\n    select:\n        id\n        count\n        cost\n"
+        + "        ratio\n        tenth = age * 0.1\n        most = 9007199254740992.0\n"
+        + "        mixed = age * 0.1 if age > 1 else ratio\n"
+        + "        share = age * 0.00001\n        tiny = 0.00001\n"
+        + "table b:\n    from a\n    select:\n"
+        + "".join(
+            f"        {name}\n"
+            for name in (
+                *("id", "count", "cost", "ratio", "tenth", "most", "mixed"),
+                *("share", "tiny"),
+            )
+        )
+        + "query q:\n    from b\n"
+        + body,
+        "mysql",
+        "--format",
+        "json",
+    )
+    assert run.code == 0, run.out
+    assert expected in run.json["artifacts"][-1]["sql"]
+
+
+@pytest.mark.parametrize("beside", ["cost", "ratio", "code"])
+def test_a_chain_of_conditionals_over_two_types_grows_by_the_step(
+    beside: str, tmp_path: Path
+) -> None:
+    """Each step reads the value of the last one once, so a second test there would multiply it."""
+    sizes = []
+    for steps in (4, 8, 12):
+        lets = "".join(
+            f"    let a{step} = 1 if a{step - 1} == {beside} else 2\n"
+            for step in range(1, steps + 1)
+        )
+        sizes.append(
+            len(
+                _sql(
+                    tmp_path,
+                    f"    let a0 = age\n{lets}    select:\n        a = a{steps}\n",
+                )
+            )
+        )
+    assert sizes[2] - sizes[1] == sizes[1] - sizes[0]
 
 
 @pytest.mark.parametrize(("operator", "expected"), [("+", "+1"), ("-", "-1")])

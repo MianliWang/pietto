@@ -9255,6 +9255,19 @@ reproducer = "tests/test_semantic_join_fanout.py::test_an_aggregate_whose_inputs
 reason = "A single file now also proves, as a project does, that an aggregate over an outer JOIN reads each input row once (Q40; docs/decisions.md, One outer-JOIN proof for single files and projects). harvest-file/00c04cf7e07b1ab9 sums the FROM side of a FULL JOIN of orders to itself on its key, and harvest-file/c74fc43ea85e85d4 counts orders after a LEFT JOIN whose `on` relates two earlier inputs and an INNER JOIN on its key: 0.2.3 refused both with PIE-S2381 (exit 1), and both now check with exit 0 and emit PostgreSQL SQL; for MySQL they still exit 1, now with PIE-B1000 for their postgres sources. inline/4afd0fdb63170420 keeps exit 1: three of its RIGHT JOIN relations (lines 246, 252 and 271) are no longer refused, and the refusal at line 228 also names the remedy `read no row that JOIN c keeps without a match`, as a project's does. Each newly emitted form gives the once-per-row answer on PostgreSQL 18.6, MySQL 8.4.12, DuckDB 2.0.1 and SQLite 3.53.1. No emitted SQL of a program that 0.2.3 accepted changes."
 
 [[row]]
+id = "RG-Q76-1"
+category = "KNOWN_DIFFERENCE"
+between = "anchor~current"
+cells = [
+    "file.emit-sql.mysql::json::inline/f080ba69eff5fc41.pietto::E0",
+]
+match = { count = 1, ids_sha256 = "63f7a8e7c1b6db3b72c2a4b874b11a87c79acb81341f89a7a1026e2980fd35b8" }
+approved = { by = "lead", record = "c1 landing dispatch trainv1 2026-12-23: approved for the integration tree (lane pairs EN-16, rounds 1-2, b-pairs/register-draft.toml)" }
+release = "next"
+reproducer = "tests/test_sql_mysql_expressions.py::test_two_types_are_compared_where_a_key_cannot_round_them"
+reason = "The QUALIFY of the program compares a Float (a CASE over a window) with an Int window value. MySQL 8.4.12 compares an exact number with a DOUBLE in more than one way (as a constant, in a key, in a range), so rows beyond 2**53 could be missing or wrong; the single-file emitter now writes the exact side of every such test as CAST(... AS DOUBLE), here `END > CAST(`__pietto_qualify_0` AS DOUBLE)`. The rows of this program do not change. Release note: docs/release-notes.d/90-q76-mysql-comparisons-of-two-types.md."
+
+[[row]]
 id = "RG-Q78-1"
 category = "KNOWN_DIFFERENCE"
 between = "anchor~current"

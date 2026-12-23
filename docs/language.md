@@ -5214,11 +5214,62 @@ its reading to the server. Under the bind-safe literal policy the slot stays
 `Text`; a value bound to it that does not spell such a value is refused with
 PIE-R1004 `slot_value_out_of_range`. These projects also compare a `Date` with a
 `Timestamp`, where the `Date` is the midnight that begins it: `born == at` holds
-for `at` at 00:00:00 of that day alone. On MySQL, in a project and in a single
-file, the SQL of a comparison, an inclusive chain or `same_value` of the two
-writes the `Date` as `CAST(born AS DATETIME(6))`, so it uses no index on the
-`Date` column. MySQL would round the `Timestamp` to a day for a lookup in that
-index and take `2024-01-31 23:59:59.5` for 2024-02-01.
+for `at` at 00:00:00 of that day alone. On MySQL the project SQL of a comparison,
+an inclusive chain or `same_value` of the two writes the `Date` as
+`CAST(born AS DATETIME(6))`, so it uses no index on the `Date` column. MySQL
+would round the `Timestamp` to a day for a lookup in such an index, its own on a
+relation that it stores included, and take `2024-01-31 23:59:59.5` for
+2024-02-01. A single file writes a second test instead, as follows.
+
+<a id="mysql-comparisons-of-two-types"></a>In a single file for MySQL, a comparison of two types also carries a test that
+MySQL cannot lose. MySQL 8.4 looks a value up in a key of the other side's
+type, rounds it to that type (`1.5` finds an `Int` 2, and half a second before
+midnight finds the next `Date`) and may then drop the test; it builds such keys
+on the relations that it stores, so this needs no index of yours. In a hash
+JOIN it compares two numbers in the larger `p` and the larger `s` of both and
+cuts a longer one to that, and beside a `Float` it compares two exact numbers
+that are one `DOUBLE` in more than one way.
+
+| Operands `a` and `b` | `a == b` | `a != b` |
+|---|---|---|
+| `Int` and `Decimal`; two `Decimal(p, s)` whose most digits before the point and most digits after it add up to more than the larger `p`; a `Decimal` that is computed or declared without `(p, s)`, beside another `Decimal` | `a = b AND a <= b AND a >= b` | `a < b OR a > b` |
+| `Date` and `Timestamp` | `a = b AND CAST(a AS DATETIME(6)) = b` | `CAST(a AS DATETIME(6)) <> b` |
+| two `Timestamp` values, whose columns may keep different digits of a second | `a = b AND CAST(a AS DATETIME(6)) = CAST(b AS DATETIME(6))` | the second test with `<>` |
+| `Int`, `Decimal` or `Any` and `Float` | `CAST(a AS DOUBLE) = b`, and so every other test of the two | `CAST(a AS DOUBLE) <> b` |
+| `Any` and `Any`, `Int`, `Decimal`, `Date`, `Timestamp` or a `Text` literal that starts as a number or a time and is not one of digits and `-` alone, such as `"2024-01-31 10:00:00"` | `a = b AND COALESCE(a = b)` | `COALESCE(a <> b)` |
+
+A `Float` counts here as what MySQL computes. A `Float` field is a DOUBLE, and so
+is a value computed from one, a `nullif` with one, a `Float(...)` cast, an `avg`
+of an `Int`, a `sum` or `avg` of a `Float` and a value computed with a literal
+below 0.0001 or from 10000000000000000.0 on, which MySQL reads as a DOUBLE. A `Float` that a table
+computes from other numbers, such as `amount = cents * 0.01` or `rate = 0.1`, is a
+DECIMAL, as it is `numeric` in PostgreSQL: it follows the first row beside an
+`Int`, a `Decimal` or another such `Float`, and is itself cast beside a DOUBLE.
+
+An `in` or `not in` of one option and a chain whose two bounds are written
+alike follow the same rows, since MySQL reads them as `=` or `<>`, and so does
+`same_value` of two numbers or beside an `Any`. Every other comparison keeps one
+test: one type, a number literal beside a `Decimal` field, a whole one beside an
+`Int` or `Any` field, a time literal that the field's type holds, and `<`, `<=`,
+`>` and `>=` beside no `Float`. So does one that MySQL answers from no key: the
+condition of a conditional, an argument, or a comparison that is compared itself,
+as in `1 if a == b else 0`; there only the cast beside a `Float` stays. The first
+test still uses an index of either column. Beside a `Float`, MySQL can use only
+an index of the `Float` column. PostgreSQL, SQLite and DuckDB lose no such test
+and keep one. A MySQL project compares a `Date` with a `Timestamp` as above and
+refuses any other comparison of two types with PIE-B1003
+`comparison_types_not_admitted`.
+
+Three things stay outside. An `Any` field that stores a DOUBLE is compared with
+an `Int` or a `Decimal` as with an exact number, so a number beyond
+9007199254740992 or of more than 15 digits may match wrongly or not at all:
+declare such a field `Float`. A `sum` or `avg` of a `Float` that MySQL computes
+as a DECIMAL is itself a DOUBLE there and `numeric` in PostgreSQL, so beyond
+those digits the two totals differ before anything compares them. And MySQL
+compares two `TIMESTAMP` columns as local times of the session, so where the
+session's zone repeats an hour, as at the end of daylight saving time, the answer
+depends on the index: run the SQL in a session with `time_zone = '+00:00'`, as
+Pietto's own connections do, or store `DATETIME`.
 
 An `in` or `not in` list tests `value == option` for each option, but its value
 and options must have one type once aliases are expanded, except that `Decimal`

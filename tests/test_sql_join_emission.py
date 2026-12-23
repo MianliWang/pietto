@@ -550,6 +550,45 @@ def test_mysql_emits_an_asof_join_beside_a_full_join_in_a_paired_file(
     assert {fragment: sql.count(fragment) for fragment in counts} == counts
 
 
+@pytest.mark.parametrize(
+    ("clauses", "read"),
+    [
+        ("    inner join days on {}\n", ""),
+        ("    left join days on {}\n", ""),
+        ("    right join days on {}\n", ""),
+        ("    asof left join days on {} and days.since <= stamps.at\n", ""),
+        ("    inner join days on same(days, stamps)\n", ""),
+        ("    where any({} for days in days)\n", "_pietto_value_1"),
+        ("    where not any({} for days in days)\n", "_pietto_value_1"),
+    ],
+    ids=["inner", "left", "right", "asof", "relationship", "any", "not any"],
+)
+def test_mysql_tests_a_day_beside_a_timestamp_twice_in_each_join(
+    clauses: str, read: str, tmp_path: Path
+) -> None:
+    """The first test reads an index of `day`, which finds the next day for a Timestamp half a
+    second before midnight; MySQL cannot drop the second one."""
+    run = cli_public.emit_sql(
+        tmp_path,
+        "shape Day:\n    day: Date\n    since: Timestamp\n    key = unique(day, since)\n"
+        "shape Stamp:\n    id: Int\n    at: Timestamp\n"
+        "relationship same(d: Day, s: Stamp): d.day == s.at\n"
+        'source days: Day = mysql.table("days")\n'
+        'source stamps: Stamp = mysql.table("stamps")\n'
+        "query result:\n    from stamps\n"
+        + clauses.format("days.day == stamps.at")
+        + "    select:\n        id = stamps.id\n",
+        "mysql",
+        "--format",
+        "json",
+    )
+    assert run.code == 0, run.out
+    day = f"`{read or 'days'}`.`day`"
+    twice = f"{day} = `stamps`.`at` AND CAST({day} AS DATETIME(6)) = `stamps`.`at`"
+    sql = run.json["artifacts"][-1]["sql"]
+    assert sql.count(twice) == sql.count("CAST(") == sql.count(f"{day} = ") == 1, sql
+
+
 @pytest.mark.parametrize("name", list(_S25_FORMS))
 def test_mysql_join_layout_preserves_both_statements(
     name: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]

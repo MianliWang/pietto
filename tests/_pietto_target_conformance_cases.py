@@ -47,18 +47,73 @@ MEANING_UUID_HEX = (
 
 
 def legacy_source(target: str) -> str:
+    """Rows of one table beside each pair of types that MySQL 8.4 compares wrongly through
+    an index of the narrower one: it rounds 1.5 to 2 and 23:59:59.5 to the next day, and
+    finds one of the two integers that are one DOUBLE."""
     if target not in TARGETS:
         raise ValueError("unknown target")
     return (
         "shape LegacyRow:\n    id: Int\n"
+        "shape LegacyPair:\n    id: Int\n    whole: Int\n    tenth: Decimal(10, 1)\n"
+        "    day: Date\n    stamp: Timestamp\n    instant: Timestamp\n    ratio: Float\n    code: Any\n"
         f'source source_rows: LegacyRow = {target}.table("phase66_rows")\n'
-        "table legacy_rows:\n    from source_rows\n    select:\n        id\n"
+        f'source pairs: LegacyPair = {target}.table("phase66_pairs")\n'
+        f'source keys: LegacyPair = {target}.table("phase66_pairs")\n'
+        "table legacy_rows:\n    from source_rows\n"
+        "    inner join pairs on pairs.id == source_rows.id\n"
+        '    where pairs.tenth == 1.5 and pairs.instant == "2024-01-31 23:59:59.5"'
+        " and pairs.ratio == 9007199254740992.0"
+        " and not any(key.whole == pairs.tenth for key in keys)"
+        " and not any(key.day == pairs.instant for key in keys)"
+        " and not any(key.stamp == pairs.instant for key in keys)"
+        " and any(key.whole == pairs.ratio for key in keys)"
+        " and not any(key.code == pairs.tenth for key in keys)\n"
+        "    select:\n        id = source_rows.id\n"
     )
 
 
 def legacy_sql(target: str) -> str:
-    quote = '"' if target == "postgres" else "`"
-    return f"SELECT\n    {quote}id{quote} AS {quote}id{quote}\nFROM {quote}phase66_rows{quote}"
+    if target == "postgres":
+        return (
+            'SELECT\n    "source_rows"."id" AS "id"\n'
+            'FROM "phase66_rows" AS "source_rows"\n'
+            'INNER JOIN "phase66_pairs" AS "pairs" ON "pairs"."id" = "source_rows"."id"\n'
+            """WHERE ((((((("pairs"."tenth" = 1.5) AND ("pairs"."instant" = '2024-01-31 23:59:59.5'))"""
+            ' AND ("pairs"."ratio" = 9007199254740992.0))'
+            ' AND (NOT EXISTS (SELECT 1 FROM "phase66_pairs" AS "_pietto_value_1"'
+            ' WHERE "_pietto_value_1"."whole" = "pairs"."tenth")))'
+            ' AND (NOT EXISTS (SELECT 1 FROM "phase66_pairs" AS "_pietto_value_2"'
+            ' WHERE "_pietto_value_2"."day" = "pairs"."instant")))'
+            ' AND (NOT EXISTS (SELECT 1 FROM "phase66_pairs" AS "_pietto_value_3"'
+            ' WHERE "_pietto_value_3"."stamp" = "pairs"."instant")))'
+            ' AND EXISTS (SELECT 1 FROM "phase66_pairs" AS "_pietto_value_4"'
+            ' WHERE "_pietto_value_4"."whole" = "pairs"."ratio"))'
+            ' AND (NOT EXISTS (SELECT 1 FROM "phase66_pairs" AS "_pietto_value_5"'
+            ' WHERE "_pietto_value_5"."code" = "pairs"."tenth"))'
+        )
+    return (
+        "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
+        "    `source_rows`.`id` AS `id`\nFROM `phase66_rows` AS `source_rows`\n"
+        "INNER JOIN `phase66_pairs` AS `pairs` ON `pairs`.`id` = `source_rows`.`id`\n"
+        "WHERE (((((((`pairs`.`tenth` = 1.5) AND (`pairs`.`instant` = '2024-01-31 23:59:59.5'"
+        " AND CAST(`pairs`.`instant` AS DATETIME(6)) = '2024-01-31 23:59:59.5'))"
+        " AND (`pairs`.`ratio` = 9007199254740992.0))"
+        " AND (NOT EXISTS (SELECT 1 FROM `phase66_pairs` AS `_pietto_value_1`"
+        " WHERE `_pietto_value_1`.`whole` = `pairs`.`tenth`"
+        " AND `_pietto_value_1`.`whole` <= `pairs`.`tenth`"
+        " AND `_pietto_value_1`.`whole` >= `pairs`.`tenth`)))"
+        " AND (NOT EXISTS (SELECT 1 FROM `phase66_pairs` AS `_pietto_value_2`"
+        " WHERE `_pietto_value_2`.`day` = `pairs`.`instant`"
+        " AND CAST(`_pietto_value_2`.`day` AS DATETIME(6)) = `pairs`.`instant`)))"
+        " AND (NOT EXISTS (SELECT 1 FROM `phase66_pairs` AS `_pietto_value_3`"
+        " WHERE `_pietto_value_3`.`stamp` = `pairs`.`instant`"
+        " AND CAST(`_pietto_value_3`.`stamp` AS DATETIME(6)) = CAST(`pairs`.`instant` AS DATETIME(6)))))"
+        " AND EXISTS (SELECT 1 FROM `phase66_pairs` AS `_pietto_value_4`"
+        " WHERE CAST(`_pietto_value_4`.`whole` AS DOUBLE) = `pairs`.`ratio`))"
+        " AND (NOT EXISTS (SELECT 1 FROM `phase66_pairs` AS `_pietto_value_5`"
+        " WHERE `_pietto_value_5`.`code` = `pairs`.`tenth`"
+        " AND COALESCE(`_pietto_value_5`.`code` = `pairs`.`tenth`)))"
+    )
 
 
 def control(target: str, case: str) -> tuple[str, tuple[object, ...]]:
@@ -103,9 +158,35 @@ def setup(target: str) -> tuple[tuple[str, tuple[object, ...]], ...]:
         )
         + emission_setup(target)
         + native_setup(target)
+        + pair_setup(target)
         + row_domain_setup(target)
         + collect_setup(target)
         + retained_setup(target)
+    )
+
+
+def pair_setup(target):
+    """The columns of `legacy_source`'s pairs, each narrower one with an index."""
+    stamp = "TIMESTAMP" if target == "postgres" else "DATETIME"
+    return (
+        (
+            "CREATE TABLE phase66_pairs (id BIGINT NOT NULL, whole BIGINT NOT NULL, "
+            "tenth DECIMAL(10,1) NOT NULL, day DATE NOT NULL, "
+            f"stamp {stamp}(0) NOT NULL, instant {stamp}(6) NOT NULL, "
+            "ratio DOUBLE PRECISION NOT NULL, code BIGINT NOT NULL)",
+            (),
+        ),
+        *(
+            (f"CREATE INDEX phase66_pairs_{name} ON phase66_pairs ({name})", ())
+            for name in ("whole", "day", "stamp", "code")
+        ),
+        (
+            "INSERT INTO phase66_pairs VALUES (1, 2, 1.5, '2024-02-01', "
+            "'2024-02-01 00:00:00', '2024-01-31 23:59:59.5', 9007199254740992, 2), "
+            "(2, 9007199254740993, 0, '2024-01-01', "
+            "'2024-01-01 00:00:00', '2024-01-01 00:00:00', 0, 0)",
+            (),
+        ),
     )
 
 
