@@ -174,6 +174,74 @@ fn format_source_with(
     })
 }
 
+/// Native only (Q17): the one text of a module's program, whatever comments, blank lines, line
+/// breaks in parentheses, spacing, indentation, line ends or BOM `source` has: the formatter's
+/// output with each logical line on one line and no comment.
+///
+/// Refuses what [`format_source`] refuses, a source that does not parse, and one whose canonical
+/// text would have other tokens or would not be its own canonical text.
+pub fn canonical_source(source: &str) -> Result<String, FormatRefusedError> {
+    let formatted = format_source(source, None)?.source;
+    let text = formatted.and_then(|formatted| canonical_text(&formatted));
+    text.filter(|text| canonical_text(text).as_ref() == Some(text))
+        .ok_or_else(|| FormatRefusedError("the source has no canonical text".to_owned()))
+}
+
+/// Whether a `(` after the token opens its arguments: a name, or a keyword used like one.
+fn called(ty: u16) -> bool {
+    matches!(
+        ty,
+        IDENTIFIER
+            | ALL
+            | ANY
+            | CHECK
+            | COLLECT
+            | FIRST
+            | INDEX
+            | LAST
+            | TABLE
+            | UNIQUE
+            | VALUES
+            | WINDOW
+    )
+}
+
+fn canonical_text(source: &str) -> Option<String> {
+    let body = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let edits = Edits::new();
+    let (_, joined, errors) = _tokens(body);
+    let expected = _effective_tokens(&joined, errors, body, &edits)?;
+    let mut text = String::with_capacity(body.len());
+    let mut depth = 0usize;
+    let mut before = NEWLINE;
+    for (ty, written) in &expected {
+        match *ty {
+            NEWLINE => text.push('\n'),
+            INDENT => depth += 1,
+            DEDENT => depth = depth.checked_sub(1)?,
+            EOF => {}
+            _ => {
+                if matches!(before, NEWLINE | INDENT | DEDENT) {
+                    text.push_str(&"    ".repeat(depth));
+                } else if !matches!(*ty, COMMA | RPAREN | COLON | DOT)
+                    && !matches!(before, LPAREN | DOT | AT)
+                    && !(*ty == LPAREN && called(before))
+                {
+                    // Where `_gap` keeps a blank as written, the tokens alone now decide it.
+                    text.push(' ');
+                }
+                text.push_str((*written)?);
+            }
+        }
+        before = *ty;
+    }
+    let (_, joined, errors) = _tokens(&text);
+    if _effective_tokens(&joined, errors, &text, &edits)? != expected {
+        return None;
+    }
+    format_source(&text, None).ok()?.source
+}
+
 /// py: `source_format.py:30` — `text.translate(_BLANKS)`.
 fn without_blanks(text: &str) -> String {
     text.chars()

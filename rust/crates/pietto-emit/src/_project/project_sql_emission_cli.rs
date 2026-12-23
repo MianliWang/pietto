@@ -33,13 +33,16 @@ use pietto_ast::ast_nodes::{Ast, Id, Script};
 use pietto_diag::errors::{Diagnostic, Severity};
 use pietto_plan::_project::project_sql_plan::build_project_sql_plan;
 use pietto_plan::_project::project_sql_plan_verification::verify_project_sql_plan;
-use pietto_project::_project::check::{ProjectAdmission, parse_for_sql};
+use pietto_project::_project::check::{
+    CheckInputs, ProjectAdmission, SignedInputs, parse_for_sql, read_memory_project,
+};
 use pietto_project_base::_project::project_verification_scope::{entry, item};
 use pietto_project_core::_project::model::{
     ProjectParseCheckResult, build_empty_project_semantic_result_at,
 };
 use pietto_project_core::_project::module_carrier::{ProjectCompilationMode, ProjectLogicalModule};
 use pietto_project_core::_project::module_catalog::{ProjectDeclarationOccurrence, occ_def_name};
+use pietto_project_core::_project::module_graph::module_import_closure;
 use pietto_project_core::_project::module_package_compilation::{
     _dependency_package, ProjectPackageCompilation,
 };
@@ -47,6 +50,7 @@ use pietto_project_core::_project::project_completed_semantics::{
     ProjectCompletedSemanticResult, ProjectConcreteCompletedSemanticResult,
     build_project_completed_semantic_result_at,
 };
+use pietto_project_core::_project::trusted_source::ProjectSource;
 use pietto_qbir::_project::project_query_block_ir::build_project_query_block_ir;
 use pietto_qbir::_project::project_query_block_ir_verification::{
     ProjectIRQueryBlockAnalysisBundle, build_project_query_block_ir_analysis_bundle,
@@ -654,6 +658,129 @@ pub fn emit_project_as_main(
     (outcome, main_emits, package_root)
 }
 
+/// Native only (Q17): all that a compiled query is a function of, with the installed code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompileInputs {
+    /// The path and source text of each module in the query's import closure, in path order.
+    pub modules: Vec<(PyStr, String)>,
+    /// The emission contract trimmed to what the query reads, as canonical JSON.
+    pub contract: Vec<u8>,
+    pub module: PyStr,
+    pub kind: String,
+    pub name: PyStr,
+    pub dialect: String,
+    pub policy: ProjectSQLLiteralPolicy,
+}
+
+/// [`emit_project_as_main`], with the inputs of a VERIFIED statement, their texts as read; None
+/// for any other outcome and for a package root, whose closure would need package identities.
+pub fn emit_project_with_inputs(
+    project: &PyStr,
+    module: &PyStr,
+    kind: &str,
+    name: &PyStr,
+    dialect: &str,
+    contract: &PyStr,
+    policy: ProjectSQLLiteralPolicy,
+) -> (Outcome, Option<bool>, bool, Option<CompileInputs>) {
+    let (at, frames) = selection_depth(true);
+    let context = match selected_context(project, dialect, contract, frames, true) {
+        Ok(context) => context,
+        Err(common) => return (Outcome::EmissionOutcome(common), None, false, None),
+    };
+    let (outcome, _, main_emits, package_root) = emit_from_context(
+        &context, module, kind, name, dialect, policy, "off", true, true, at,
+    );
+    let inputs = accepted_contract(&outcome)
+        .filter(|_| !package_root)
+        .and_then(|contract| {
+            Some(CompileInputs {
+                modules: closure_sources(&context, module)?,
+                contract,
+                module: module.clone(),
+                kind: kind.to_owned(),
+                name: name.clone(),
+                dialect: dialect.to_owned(),
+                policy,
+            })
+        });
+    (outcome, main_emits, package_root, inputs)
+}
+
+/// The trimmed contract a VERIFIED outcome was emitted under, as canonical JSON.
+fn accepted_contract(outcome: &Outcome) -> Option<Vec<u8>> {
+    Some(match outcome {
+        Outcome::EmissionOutcome(outcome) => {
+            let artifact = outcome.artifact.as_ref()?.fields()?;
+            artifact.request.normalized_bytes.clone()
+        }
+        Outcome::DuckDBEmission(outcome, _) => {
+            outcome.artifact.as_ref()?.contract.normalized.clone()
+        }
+        Outcome::SQLiteEmission(outcome) => outcome.artifact.as_ref()?.contract.normalized.clone(),
+    })
+}
+
+/// The path and text of each module in the import closure of `module`, in path order; None if one
+/// has no trusted text (emission refuses an overlay).
+fn closure_sources(context: &_EmissionContext, module: &PyStr) -> Option<Vec<(PyStr, String)>> {
+    let sources = &context.completed.semantic_result.trusted_source_snapshots;
+    module_import_closure(&context.ast, &context.modules, module)
+        .into_iter()
+        .map(
+            |module| match sources.get(usize::try_from(module.position).ok()?)? {
+                ProjectSource::ProjectTrustedSourceSnapshot(source) => {
+                    Some((source.path(), source.source_text.clone()))
+                }
+                ProjectSource::ProjectOverlaySource(_) => None,
+            },
+        )
+        .collect()
+}
+
+/// Native only (Q17): [`emit_project_as_main`] of the project that is exactly `inputs`, with no
+/// root, configuration or file.
+pub fn emit_inputs_as_main(inputs: &CompileInputs) -> (Outcome, Option<bool>) {
+    let (at, frames) = selection_depth(true);
+    let mut ast = Ast::new();
+    let anchor_ints = matches!(inputs.dialect.as_str(), "postgres" | "mysql");
+    let context = read_memory_project(&mut ast, &inputs.modules, frames, anchor_ints)
+        .map_err(|error| {
+            let error = input_error("project_path", error.message);
+            _emission_failure("INPUT_REJECTED", &[], &[error])
+        })
+        .and_then(|(parsed, signed, checks)| {
+            analyzed_context(
+                ast,
+                &parsed,
+                signed,
+                checks,
+                inputs.contract.clone(),
+                vec![],
+                frames,
+                inputs.dialect == "mysql",
+                &mut None,
+            )
+        });
+    let context = match context {
+        Ok(context) => context,
+        Err(common) => return (Outcome::EmissionOutcome(common), None),
+    };
+    let (outcome, _, main_emits, _) = emit_from_context(
+        &context,
+        &inputs.module,
+        &inputs.kind,
+        &inputs.name,
+        &inputs.dialect,
+        inputs.policy,
+        "off",
+        true,
+        true,
+        at,
+    );
+    (outcome, main_emits)
+}
+
 /// `modules[owner.module_position].path`.
 pub(crate) fn module_path<'a>(
     modules: &'a [Arc<ProjectLogicalModule>],
@@ -682,17 +809,7 @@ pub fn _emit_selected(
     as_main: bool,
 ) -> (Outcome, _Protected, Option<bool>, bool) {
     let (at, frames) = selection_depth(as_main);
-    let context = match encoded_project(project).and_then(|root| {
-        prepare_context(
-            &root,
-            Some(contract),
-            frames,
-            ProjectAdmission::PackageRoot,
-            matches!(dialect, "postgres" | "mysql"),
-            as_main && dialect == "mysql",
-            &mut None,
-        )
-    }) {
+    let context = match selected_context(project, dialect, contract, frames, as_main) {
         Ok(context) => context,
         Err(common) => return (Outcome::EmissionOutcome(common), vec![], None, false),
     };
@@ -707,6 +824,24 @@ pub fn _emit_selected(
         read_sources_only,
         as_main,
         at,
+    )
+}
+
+fn selected_context(
+    project: &PyStr,
+    dialect: &str,
+    contract: &PyStr,
+    frames: u32,
+    as_main: bool,
+) -> Result<Arc<_EmissionContext>, Arc<EmissionOutcome>> {
+    prepare_context(
+        &encoded_project(project)?,
+        Some(contract),
+        frames,
+        ProjectAdmission::PackageRoot,
+        matches!(dialect, "postgres" | "mysql"),
+        as_main && dialect == "mysql",
+        &mut None,
     )
 }
 
@@ -1156,12 +1291,6 @@ fn prepare_context(
         anchor_ints,
     );
     let diagnostics = parsed.diagnostics.clone();
-    let unnamed: Vec<PyStr> = parsed
-        .inputs
-        .iter()
-        .map(|item| PyStr::from(&item.path))
-        .filter(|path| !_utf8(path))
-        .collect();
     if !parsed.errors.is_empty() {
         let errors: Vec<Arc<InputError>> = parsed
             .errors
@@ -1236,6 +1365,38 @@ fn prepare_context(
         let found = &contract_state.physical_identity;
         protected.push((contract_path, (found.device, found.inode)));
     }
+    analyzed_context(
+        ast,
+        &parsed,
+        signed,
+        checks,
+        contract_bytes,
+        protected,
+        frames,
+        retain_mysql_original,
+        checked,
+    )
+}
+
+/// The analysis and plan of a read project, for each of its owners; no I/O.
+fn analyzed_context(
+    mut ast: Ast,
+    parsed: &Arc<ProjectParseCheckResult>,
+    signed: Option<SignedInputs>,
+    checks: Option<CheckInputs>,
+    contract_bytes: Vec<u8>,
+    protected: _Protected,
+    frames: u32,
+    retain_mysql_original: bool,
+    checked: &mut Option<bool>,
+) -> Result<Arc<_EmissionContext>, Arc<EmissionOutcome>> {
+    let diagnostics = parsed.diagnostics.clone();
+    let unnamed: Vec<PyStr> = parsed
+        .inputs
+        .iter()
+        .map(|item| PyStr::from(&item.path))
+        .filter(|path| !_utf8(path))
+        .collect();
     if !parsed.ok() {
         *checked = Some(false);
         return Err(_normalized_failure("BLOCKED", &diagnostics, &[], &[], None));
@@ -1275,7 +1436,7 @@ fn prepare_context(
         *status = Some(false);
         Err(_normalized_failure("BLOCKED", &errors, &[], &[], None))
     };
-    let mut completed = analyze(&mut ast, &parsed, checked)?;
+    let mut completed = analyze(&mut ast, parsed, checked)?;
     // The first check owns public diagnostics. Rebuild the lowered plan's
     // semantic identities using the same opened inputs, without further I/O.
     let mut diagnostics = completed.diagnostics.clone();

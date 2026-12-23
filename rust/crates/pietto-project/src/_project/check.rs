@@ -29,7 +29,7 @@ use pietto_package::_project::package_compilation::load_package_compilation;
 use pietto_package::py::StrOrPath as PackageStrOrPath;
 use pietto_project_base::_project::path_trust::{
     _fstat_state, _open_pinned_directory, _supports_directory_relative_open,
-    ProjectFilesystemState, ProjectPinnedRoot,
+    ProjectFilesystemState, ProjectPhysicalIdentity, ProjectPinnedRoot, S_IFREG,
 };
 use pietto_project_core::_project::model::{
     ProjectConfigLoadResult, ProjectConfigPath, ProjectDiscoveryError, ProjectDiscoveryErrorKind,
@@ -44,6 +44,7 @@ use pietto_project_core::_project::module_bindings::{
 };
 use pietto_project_core::_project::module_carrier::{
     _build_project_logical_modules, ProjectCompilationMode, ProjectLogicalModule,
+    ProjectModuleIdentity,
 };
 use pietto_project_core::_project::module_catalog::_build_project_module_catalog_set;
 use pietto_project_core::_project::module_exports::{
@@ -94,6 +95,7 @@ use pietto_semantic::semantic::inline_functions::{
 use pietto_semantic::semantic::modern_inputs::normalize_query_names;
 use pietto_semantic::semantic::type_aliases::{DepthExceeded, caller_frames, with_caller_frames};
 use pietto_syntax::parser_api::{parse_source, source_declares_concat};
+use pyvalue::hashlib::sha256_hexdigest;
 use pyvalue::{PyErrorKind, PyStr};
 
 use crate::_editor_facts::{
@@ -111,7 +113,7 @@ use pietto_project_core::_project::module_semantic_fact_preservation::{
 use pietto_project_core::py::DefinitionOrValuesRelationDefEtcab6652 as OccDef;
 use pietto_project_core::py::NameExprOrDottedNameExpr;
 
-use crate::_project::source_selection::select_project_sources;
+use crate::_project::source_selection::{_SELECTED_STATUS, select_project_sources};
 use crate::py::ProjectOverlaySourceOrDiagnostic;
 
 /// py: `_project/check.py:116`
@@ -1183,6 +1185,90 @@ pub fn parse_for_sql(
     (with_import_hints(ast, parsed), signed, checks)
 }
 
+/// Native only (Q17): [`parse_for_sql`] of the `schema_version = 2` project whose selected sources
+/// are exactly `modules`, each a module path and its text, in path order. It opens no root,
+/// configuration or file.
+///
+/// # Errors
+/// `ValueError` for a path that no selected source can have, or paths out of order.
+pub fn read_memory_project(
+    ast: &mut Ast,
+    modules: &[(PyStr, String)],
+    frames: u32,
+    anchor_ints: bool,
+) -> Result<
+    (
+        Arc<ProjectParseCheckResult>,
+        Option<SignedInputs>,
+        Option<CheckInputs>,
+    ),
+    pyvalue::PyError,
+> {
+    if !modules.is_sorted_by(|left, right| left.0 < right.0) {
+        return Err(pyvalue::PyError {
+            kind: PyErrorKind::ValueError,
+            message: "In-memory project modules must be in path order.".to_owned(),
+        });
+    }
+    // No file has these states: they only keep the selection's facts distinct and consistent.
+    let state = |inode: usize, size: usize| ProjectFilesystemState {
+        physical_identity: ProjectPhysicalIdentity {
+            device: 0,
+            inode: inode as u128,
+        },
+        file_type: S_IFREG,
+        size: size as i64,
+        mtime_ns: 0,
+        ctime_ns: 0,
+    };
+    let root = PathBuf::from(if cfg!(windows) { r"C:\" } else { "/" });
+    let mut snapshots = Vec::with_capacity(modules.len());
+    for (position, (path, text)) in modules.iter().enumerate() {
+        let identity = Arc::new(ProjectModuleIdentity::new(path)?);
+        let state = Arc::new(state(position + 2, text.len()));
+        let selected_input = Arc::new(ProjectSelectedInputEntry {
+            identity,
+            position: position as i64,
+            project_input: Arc::new(ProjectInput {
+                path: path.clone(),
+                status: _SELECTED_STATUS.to_owned(),
+            }),
+            canonical_path: pyvalue::path::joinpath(&root, path)?,
+            logical_leaf_state: Arc::clone(&state),
+            final_target_state: Arc::clone(&state),
+            final_leaf_is_symlink: false,
+            symlink_target: None,
+        });
+        snapshots.push(Arc::new(ProjectTrustedSourceSnapshot {
+            selected_input,
+            byte_count: text.len() as i64,
+            sha256: sha256_hexdigest(text.as_bytes()),
+            source_text: text.clone(),
+            opened_target_state: state,
+        }));
+    }
+    let pinned_root = Arc::new(ProjectPinnedRoot {
+        display_path: _PROJECT_ROOT_PATH.to_owned(),
+        invocation_path: root.clone(),
+        canonical_path: root,
+        physical_identity: state(1, 0).physical_identity,
+    });
+    let selection = snapshot_selection(None, None, pinned_root, &snapshots)?;
+    let (mut signed, mut checks) = (None, None);
+    let parsed = read_selection(
+        ast,
+        &selection,
+        None,
+        Some(&snapshots),
+        &IndexMap::new(),
+        frames,
+        None,
+        anchor_ints.then_some(&mut signed),
+        Some(&mut checks),
+    );
+    Ok((with_import_hints(ast, parsed), signed, checks))
+}
+
 /// The same opened sources, with direct signs lowered before inlining.
 /// A minus outside a call cannot rescue an out-of-range argument.
 /// Also the sources whose check blocks stand as their queries ([`CheckInputs`]).
@@ -1379,7 +1465,7 @@ fn read_project(
     exclude: &BTreeSet<PyStr>,
     frames: u32,
     admission: ProjectAdmission,
-    mut changes: Option<&mut EditorChanges>,
+    changes: Option<&mut EditorChanges>,
     signed: Option<&mut Option<SignedInputs>>,
     checks: Option<&mut Option<CheckInputs>>,
 ) -> Arc<ProjectParseCheckResult> {
@@ -1419,33 +1505,60 @@ fn read_project(
     if !selection.errors.is_empty() {
         return selected(&selection.errors);
     }
-    let (Some(pinned_root), Some(index)) =
-        (&selection.pinned_root, &selection.selected_input_index)
-    else {
-        return _selection_resource_error(&selection);
-    };
     if admission == ProjectAdmission::RelationColumns
         && selection.compilation_mode == ProjectCompilationMode::LegacyFlat
+        && selection.selected_input_index.is_some()
     {
         return selected(&[]);
     }
+    let compilation = (package.as_ref()).map(|(compilation, _)| Arc::clone(compilation));
+    read_selection(
+        ast,
+        &selection,
+        compilation,
+        package.is_some().then_some(&snapshots),
+        overlays,
+        frames,
+        changes,
+        signed,
+        checks,
+    )
+}
+
+/// Read and finish a selection's sources: an overlay's text, else the snapshot in `snapshots`
+/// (one for each entry), else, without snapshots, the file.
+fn read_selection(
+    ast: &mut Ast,
+    selection: &Arc<ProjectDiscoveryResult>,
+    package: Option<Arc<ProjectPackageCompilation>>,
+    snapshots: Option<&Vec<Arc<ProjectTrustedSourceSnapshot>>>,
+    overlays: &IndexMap<PyStr, String>,
+    frames: u32,
+    mut changes: Option<&mut EditorChanges>,
+    signed: Option<&mut Option<SignedInputs>>,
+    checks: Option<&mut Option<CheckInputs>>,
+) -> Arc<ProjectParseCheckResult> {
+    let (Some(pinned_root), Some(index)) =
+        (&selection.pinned_root, &selection.selected_input_index)
+    else {
+        return _selection_resource_error(selection);
+    };
     let explicit_modules = selection.compilation_mode == ProjectCompilationMode::ExplicitModules;
     // Every input is read and admitted first, so imports bind each def to its declaring module
     // before any def call is inlined; each input still reports in selected order.
     let mut read: Vec<_Read> = Vec::new();
     for (position, entry) in index.entries.iter().enumerate() {
-        let overlay = overlays.get(&entry.identity.path);
-        let source = match (&package, overlay) {
-            // D7: editor text stands in for a root package's module only; a dependency's module
-            // is always read from its verified bytes, whatever the editor holds.
-            (Some((compilation, _)), Some(text))
-                if (compilation.module_package.get(&entry.identity))
-                    .is_some_and(|&owner| compilation.packages[owner].root) =>
-            {
-                _InputSource::Overlay(text)
-            }
-            (Some(_), _) => _InputSource::Verified(&snapshots[position]),
-            (None, Some(text)) => _InputSource::Overlay(text),
+        // D7: editor text stands in for a root package's module only; a dependency's module
+        // is always read from its verified bytes, whatever the editor holds.
+        let overlay = overlays.get(&entry.identity.path).filter(|_| {
+            package.as_ref().is_none_or(|compilation| {
+                (compilation.module_package.get(&entry.identity))
+                    .is_some_and(|&owner| compilation.packages[owner].root)
+            })
+        });
+        let source = match (overlay, snapshots) {
+            (Some(text), _) => _InputSource::Overlay(text),
+            (None, Some(snapshots)) => _InputSource::Verified(&snapshots[position]),
             (None, None) => _InputSource::Disk,
         };
         let outcome = read_input(
@@ -1462,14 +1575,13 @@ fn read_project(
             break;
         }
     }
-    let package_compilation = package.map(|(compilation, _)| compilation);
     if explicit_modules
         && let Some(slot) = signed
         && let Some(alternate) = signed_inputs(ast, &read)
     {
         *slot = Some(SignedInputs {
             selection: selection.clone(),
-            package: package_compilation.clone(),
+            package: package.clone(),
             frames,
             read: alternate,
         });
@@ -1481,7 +1593,7 @@ fn read_project(
         *slot = Some(CheckInputs {
             inputs: SignedInputs {
                 selection: selection.clone(),
-                package: package_compilation.clone(),
+                package: package.clone(),
                 frames,
                 read: alternate,
             },
@@ -1490,7 +1602,7 @@ fn read_project(
             parsed,
         });
     }
-    finish_project(ast, &selection, package_compilation, frames, read)
+    finish_project(ast, selection, package, frames, read)
 }
 
 fn finish_project(
@@ -1833,7 +1945,24 @@ fn _package_selection(
             })
         })
         .collect();
-    let entries: Vec<Arc<ProjectSelectedInputEntry>> = kept
+    let selection = snapshot_selection(
+        config_result.root.clone(),
+        config_result.config_path.clone(),
+        pinned_root,
+        &kept,
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+    (selection, kept)
+}
+
+/// The explicit-module selection whose entries are those of `snapshots`.
+fn snapshot_selection(
+    root: Option<Arc<ProjectRoot>>,
+    config_path: Option<Arc<ProjectConfigPath>>,
+    pinned_root: Arc<ProjectPinnedRoot>,
+    snapshots: &[Arc<ProjectTrustedSourceSnapshot>],
+) -> Result<Arc<ProjectDiscoveryResult>, pyvalue::PyError> {
+    let entries: Vec<Arc<ProjectSelectedInputEntry>> = snapshots
         .iter()
         .map(|snapshot| Arc::clone(&snapshot.selected_input))
         .collect();
@@ -1842,17 +1971,15 @@ fn _package_selection(
         .map(|entry| Arc::clone(&entry.project_input))
         .collect();
     let mode = ProjectCompilationMode::ExplicitModules;
-    let modules = _build_project_logical_modules(mode, &inputs, &[])
-        .unwrap_or_else(|error| panic!("{error}"));
-    let index = ProjectSelectedInputIndex::new(Arc::clone(&pinned_root), entries)
-        .unwrap_or_else(|error| panic!("{error}"));
-    let selection = Arc::new(ProjectDiscoveryResult {
-        root: Some(config_result.root.clone().unwrap_or_else(|| {
+    let modules = _build_project_logical_modules(mode, &inputs, &[])?;
+    let index = ProjectSelectedInputIndex::new(Arc::clone(&pinned_root), entries)?;
+    Ok(Arc::new(ProjectDiscoveryResult {
+        root: Some(root.unwrap_or_else(|| {
             Arc::new(ProjectRoot {
                 path: PyStr::from(_PROJECT_ROOT_PATH),
             })
         })),
-        config_path: Some(config_result.config_path.clone().unwrap_or_else(|| {
+        config_path: Some(config_path.unwrap_or_else(|| {
             Arc::new(ProjectConfigPath {
                 path: _PROJECT_CONFIG_PATH.to_owned(),
             })
@@ -1863,8 +1990,7 @@ fn _package_selection(
         modules,
         pinned_root: Some(pinned_root),
         selected_input_index: Some(Arc::new(index)),
-    });
-    (selection, kept)
+    }))
 }
 
 fn source_text(source: &ProjectSource) -> &str {

@@ -1,8 +1,13 @@
 //! `format_source` and `migrate_source` on a few sources, against what the oracle printed
 //! (Pietto 10d55d6c, CPython 3.13.13). `fmtmig_oracle.rs` holds the full differential.
 
-use pietto_syntax::source_format::format_source;
+use pietto_syntax::cst::Ch;
+use pietto_syntax::parser_api::{_parse_contained, ParseTree, Reading};
+use pietto_syntax::source_format::{canonical_source, format_source};
 use pietto_syntax::source_migration::migrate_source;
+use pietto_syntax::tokens::{
+    COMMA, LPAREN, NEWLINE, RPAREN, RULE_exportStatement, RULE_importStatement,
+};
 
 fn codes(diagnostics: &[std::sync::Arc<pietto_diag::errors::Diagnostic>]) -> Vec<&str> {
     diagnostics.iter().map(|d| d.code.as_str()).collect()
@@ -140,4 +145,131 @@ fn migrates() {
         assert_eq!(result.source.as_deref(), migrated, "{source:?}");
         assert_eq!(codes(&result.diagnostics), expected, "{source:?}");
     }
+}
+
+/// Q17: comments, blank lines, line breaks in parentheses, gaps, indentation, line ends, a BOM and
+/// the spellings the formatter replaces do not reach the canonical text; each token does.
+#[test]
+fn canonical_text_is_a_function_of_the_tokens() {
+    let canonical = "from \"m.pietto\" import def pos, relationship oc\n\n\
+         source r: R = postgres.table(\"a  # b\")\n\n\
+         query q:\n    from r\n    where x - -y > pos(1, z.id) and not (a or b)\n    \
+         select:\n        id\n        n = -y\n    order by id, n desc\n";
+    let layouts = [
+        canonical.to_owned(),
+        canonical.replace('\n', "\r\n"),
+        format!("\u{feff}# head\n\n\n{canonical}\n\n# tail"),
+        canonical.replace("    ", "  "),
+        canonical.replace("\n        ", "  # c\n\n  # c\n           "),
+        canonical.replace("x - -y", "x--y").replace("-y\n", "- y\n"),
+        canonical.replace("(1, z.id)", "( # c\n1 ,\n\n      z . id)"),
+        canonical.replace("(a or b)", "(\n  a or b\n)"),
+        canonical.replace(
+            "def pos, relationship oc",
+            "(\n    def pos,\n    relationship oc,\n)",
+        ),
+        canonical.replace("\"m.pietto\"", "'m.pietto'"),
+        canonical.replace("by id,", "by id  asc ,"),
+    ];
+    for source in layouts {
+        assert_eq!(
+            canonical_source(&source).as_deref(),
+            Ok(canonical),
+            "{source:?}"
+        );
+    }
+    for (from, to) in [
+        ("a  # b", "a # b"),
+        ("(a or b)", "a or b"),
+        ("(a or b)", "((a or b))"),
+        ("id, n desc", "id"),
+        ("query q", "table q"),
+    ] {
+        let other = canonical_source(&canonical.replace(from, to)).expect("a program");
+        assert_ne!(other, canonical, "{from:?}");
+    }
+    assert_eq!(canonical_source("").as_deref(), Ok(""));
+    assert_eq!(canonical_source("# only\n").as_deref(), Ok(""));
+    for refused in [
+        "query q:\n",
+        "query q:\n\tfrom a\n",
+        "query q:\n    from a\n  select b\n",
+        "import \"m\": table a\n",
+        "shape A:\n    id: Int \u{1}\n",
+    ] {
+        assert!(canonical_source(refused).is_err(), "{refused:?}");
+    }
+}
+
+/// The nodes and tokens the parser read, without their places, the line ends and the punctuation
+/// of an import or export list, which the formatter keeps only over several lines.
+fn tree(source: &str) -> Option<Vec<String>> {
+    let mut trees = Vec::new();
+    _parse_contained(source, None, Reading::MODERN, Some(&mut trees));
+    let parsed: ParseTree = trees.pop()?;
+    let tree = parsed.cst();
+    let mut out = Vec::new();
+    let mut pending = vec![(ParseTree::ROOT, 0)];
+    while let Some((node, next)) = pending.pop() {
+        let rule = tree.rule_of(node);
+        if next == 0 {
+            out.push(format!("({rule}"));
+        }
+        let Some(&child) = tree.n(node).kids.get(next) else {
+            out.push(")".to_owned());
+            continue;
+        };
+        pending.push((node, next + 1));
+        match child {
+            Ch::N(child) => pending.push((child, 0)),
+            Ch::T(token) => {
+                let token = &parsed.tokens[token as usize];
+                let list = (rule == RULE_importStatement || rule == RULE_exportStatement)
+                    && matches!(token.ty, LPAREN | RPAREN | COMMA);
+                if token.ty != NEWLINE && !list {
+                    let text = token.text(&parsed.source).trim();
+                    out.push(format!("{} {text}", token.ty));
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Every source of the repository's fixtures that formats has a canonical text, with the
+/// formatted text's parse tree.
+#[test]
+fn canonical_text_parses_to_the_same_tree() {
+    let mut pending = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..")];
+    let (mut seen, mut compared) = (std::collections::HashSet::new(), 0);
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).expect("a directory") {
+            let path = entry.expect("an entry").path();
+            if path.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            if path.extension().is_none_or(|name| name != "pietto") {
+                continue;
+            }
+            let Ok(source) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            if !seen.insert(source.clone()) {
+                continue;
+            }
+            let Ok(Some(formatted)) = format_source(&source, None).map(|result| result.source)
+            else {
+                assert!(canonical_source(&source).is_err(), "{}", path.display());
+                continue;
+            };
+            let canonical = canonical_source(&source)
+                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            let parsed = tree(&canonical);
+            assert!(parsed.is_some(), "{}", path.display());
+            assert_eq!(parsed, tree(&formatted), "{}", path.display());
+            compared += 1;
+        }
+    }
+    assert!(compared > 0);
 }

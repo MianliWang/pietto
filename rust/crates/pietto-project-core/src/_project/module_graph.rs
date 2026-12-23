@@ -31,7 +31,9 @@ use crate::_project::module_bindings::{
     ProjectModuleBindingIssue, ProjectModuleBindingIssueStatus as BindingStatus,
     ProjectModuleImportRequest,
 };
-use crate::_project::module_carrier::{ProjectCompilationMode, ProjectModuleIdentity};
+use crate::_project::module_carrier::{
+    ProjectCompilationMode, ProjectLogicalModule, ProjectModuleIdentity,
+};
 use crate::_project::module_catalog::{
     RelationReadExpression, occ_def_name, occ_def_raw, relation_read_expressions,
     script_definitions,
@@ -1266,6 +1268,40 @@ pub fn _derive_binding_authority_graph(
         cycles,
         graph_issues,
     ))
+}
+
+/// Native only (Q17): the module at `path` and every module its imports reach, re-export chains
+/// included, in the order of `modules`; empty when no parsed module has the path. It follows the
+/// import statements, not the graph's edges: a def or relationship import has no edge, but the
+/// parsed script keeps its statement.
+pub fn module_import_closure<'a>(
+    ast: &Ast,
+    modules: &'a [Arc<ProjectLogicalModule>],
+    path: &PyStr,
+) -> Vec<&'a Arc<ProjectLogicalModule>> {
+    let scripts: HashMap<&PyStr, _> = modules
+        .iter()
+        .filter_map(|module| Some((&module.path, module.parsed_input.as_ref()?.script)))
+        .collect();
+    let mut reached: HashSet<PyStr> = HashSet::new();
+    let mut pending = vec![path.clone()];
+    while let Some(path) = pending.pop() {
+        let Some(&script) = scripts.get(&path) else {
+            continue;
+        };
+        if !reached.insert(path) {
+            continue;
+        }
+        for statement in &ast.get(script).module_statements {
+            if let ModuleStatement::ImportStatement(id) = *statement {
+                pending.push(PyStr::from(&ast.get(id).target));
+            }
+        }
+    }
+    modules
+        .iter()
+        .filter(|module| reached.contains(&module.path))
+        .collect()
 }
 
 /// py: `_project/module_graph.py:1307`
