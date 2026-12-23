@@ -334,29 +334,30 @@ infinity, a wrapped integer or a zero where binary64 underflowed.
   overflow check even if an aggregate could otherwise move a calculation
   outside its input.
 - A `Float` `+`, `-` or `*` fails with `PIE-R3003` and the detail
-  `DUCKDB_FLOAT_OVERFLOW` where its result is outside binary64 (DuckDB
+  `float_overflow` where its result is outside binary64 (DuckDB
   `2.0.0` and `2.0.1` return an infinity, as observed), and a `*` fails with
-  the detail `DUCKDB_FLOAT_UNDERFLOW` where two non-zero operands give 0, which
+  the detail `float_underflow` where two non-zero operands give 0, which
   DuckDB returns where PostgreSQL fails with SQLSTATE 22003. Either
   failure's text is that of any `PIE-R3003` with its detail. Its hint,
   which this page and the [diagnostics](diagnostics.md) page give and the
   text does not carry (D79.18), is the words of its check's `error()`
   message in the [SQL](#sql): `the result is outside binary64` for
-  `DUCKDB_FLOAT_OVERFLOW`, and `a product of two non-zero Float values
-  rounded to 0; use Int or scale the values` for `DUCKDB_FLOAT_UNDERFLOW`.
+  `float_overflow`, and `a product of two non-zero Float values
+  rounded to 0; use Int or scale the values` for `float_underflow`.
   A zero operand, a NULL, and a subnormal product are not failures. Every raw cell of this check, run on
   `2.0.0` against the PostgreSQL law, matched it; had one differed, `*`
   would have stayed refused (D79.18).
 - A `Float` `/` of two `Float` values, which the statement's stages write,
   is the quotient PostgreSQL's float8 `/` gives, and fails where it fails:
-  with the detail `DUCKDB_FLOAT_DIVISION_BY_ZERO` for a zero divisor, `-0.0`
+  with the detail `float_division_by_zero` for a zero divisor, `-0.0`
   included, beside a non-NULL dividend (PostgreSQL's SQLSTATE 22012),
-  `DUCKDB_FLOAT_OVERFLOW` for a quotient outside binary64 and
-  `DUCKDB_FLOAT_UNDERFLOW` for a non-zero dividend whose quotient rounds to 0
+  `float_overflow` for a quotient outside binary64 and
+  `float_underflow` for a non-zero dividend whose quotient rounds to 0
   (22003). DuckDB returns an infinity, NaN or 0 there. Their hints are the
-  words of the checks' `error()` messages: `Pietto Float division by zero`
-  for the first and `a quotient of a non-zero Float value rounded to 0; use
-  Int or scale the values` for the last. A NULL operand gives NULL. An `Int`
+  words of the checks' `error()` messages: `a divisor was 0; test it first, as
+  in y / z if z != 0.0 else None` for the first and `a quotient of a non-zero
+  Float value rounded to 0; use Int or scale the values` for the last. A NULL
+  operand gives NULL. An `Int`
   operand beside a `Float` one, in `/` as in `+`, `-` and `*`, stays refused,
   as `Float(amount) / quantity`'s does unless `quantity` is a `Float` too.
 - A `Float` sign keeps the sign of a zero: `-(0.0)` is `-0.0`. A result is
@@ -402,7 +403,7 @@ binary64 result may depend on accumulation order. Each occurrence,
 including a restatement in `HAVING` or `ORDER BY`, uses
 `CASE WHEN NOT isfinite(a) THEN error(...) ELSE a END` over the aggregate
 `a`. DuckDB can return either infinity or NaN for finite inputs. Both
-fail with PIE-R3003 and detail `DUCKDB_FLOAT_OVERFLOW`. A NULL result
+fail with PIE-R3003 and detail `float_overflow`. A NULL result
 passes through the guard.
 
 Not in B1: single-file mode (`pietto check FILE` and `pietto emit-sql FILE
@@ -577,7 +578,8 @@ verifier, and consumes `ProjectSQLPlan`).
   values rounded to 0; use Int or scale the values`, so a caller who runs
   the SQL directly reads them too. A staged `Float` operation writes `(<a>
   <op> <b>)` where these forms write `<a> <op> <b>`, and a `/` is `CASE WHEN
-  <b> = 0 AND <a> IS NOT NULL THEN error('Pietto Float division by zero')
+  <b> = 0 AND <a> IS NOT NULL THEN error('Pietto Float division by zero: a
+  divisor was 0; test it first, as in y / z if z != 0.0 else None')
   WHEN isinf((<a> / <b>)) THEN error('<overflow>') WHEN (<a> / <b>) = 0 AND
   <a> <> 0 THEN error('Pietto Float underflow: a quotient of a non-zero Float
   value rounded to 0; use Int or scale the values') ELSE (<a> / <b>) END`. A
@@ -1111,7 +1113,7 @@ The lead stated AD79.01 to the owner as inform on 2026-11-11.
 | Event | Failure |
 | --- | --- |
 | A DuckDB error while the statement runs or its result is read, an integer overflow and `OutOfMemoryException` included | `PIE-R3003` |
-| A checked `Float` operation's error ([arithmetic](#arithmetic)) | `PIE-R3003` with the detail `DUCKDB_FLOAT_OVERFLOW`, `DUCKDB_FLOAT_UNDERFLOW` or `DUCKDB_FLOAT_DIVISION_BY_ZERO` |
+| A checked `Float` operation's error ([arithmetic](#arithmetic)) | `PIE-R3003` with the detail `float_overflow`, `float_underflow` or `float_division_by_zero` |
 | The caller cancels the attempt; the route interrupts the connection (`InterruptException` on `2.0.1` while the reader is created, `OSError` while a batch is read) | `PIE-R3009` |
 | `limits.seconds` expires; the route interrupts the connection | `PIE-R3001` |
 | A DuckDB error while the session is set up or the capture registered | `PIE-R2006` `DUCKDB_SESSION_CONTEXT` (accepted by the owner) |
@@ -1580,7 +1582,7 @@ raw outputs are owner-held working records outside Git.
 | Spelling | Canonical form | Works with | Errors | Discoverability |
 | --- | --- | --- | --- | --- |
 | `source orders: Order = duckdb.arrow("orders")` in an explicit-module module | As written; `pietto fmt` keeps it byte for byte | `check --project`; `emit-sql --project --dialect duckdb`; `compile_sql`, `compile_all_sql`, `compile_query`; `execute(route="duckdb_arrow", access=DuckDBArrowInput(name="orders", table=t), premise=None)`, or with a tuple of inputs, one for each key that the query reads | Not one non-empty string literal: `PIE-S2306` `Invalid source connector arguments for duckdb.arrow`, except that an argument of unknown type reports only its own diagnostic, as for `mysql.table` (see [source connector](#source-connector)). A single file or legacy-flat project: `PIE-S2306` `Unknown source connector: duckdb.arrow`. Another dialect: `PIE-B1001` `source_family_mismatch`. An unsupported shape: `PIE-B1003` with a detail and suggestion above. An input that does not match: `PIE-R1002` `DUCKDB_ARROW_SCHEMA`; too large: `DUCKDB_ARROW_CAPTURE_LIMIT` | The source connectors of the language guide, this page, the capability page's DuckDB subsection and the release notes |
-| The existing `where`, `group by`, `having`, `order by` and `limit` clauses, aggregates, literals and parameters, and `+`, `-`, `*` and signs in the final projection, in a query or table over a `duckdb.arrow` source | As written; B2 adds no spelling, and `pietto fmt` is unchanged | `check --project`; `emit-sql --project --dialect duckdb`; `compile_sql`, `compile_all_sql`, `compile_query`; `execute(route="duckdb_arrow", access=DuckDBArrowInput(name="orders", table=t), premise=None, parameters={...})`, or with a tuple of inputs, one for each key that the query reads | A shape that B2 does not admit: `PIE-B1003` with a detail and suggestion of [compile refusals](#compile-refusals). An input beyond the limits: `PIE-R1002` `DUCKDB_ARROW_CAPTURE_LIMIT`. A sum outside signed 64 bits or a statement beyond `memory_limit`: `PIE-R3003`. A `Float` result outside binary64, or a product of non-zero `Float` values that underflows to 0: `PIE-R3003` `DUCKDB_FLOAT_OVERFLOW` or `DUCKDB_FLOAT_UNDERFLOW` ([arithmetic](#arithmetic)). A bound value of another type: `PIE-R1006` | This page, the capability page's DuckDB subsection and the release notes |
+| The existing `where`, `group by`, `having`, `order by` and `limit` clauses, aggregates, literals and parameters, and `+`, `-`, `*` and signs in the final projection, in a query or table over a `duckdb.arrow` source | As written; B2 adds no spelling, and `pietto fmt` is unchanged | `check --project`; `emit-sql --project --dialect duckdb`; `compile_sql`, `compile_all_sql`, `compile_query`; `execute(route="duckdb_arrow", access=DuckDBArrowInput(name="orders", table=t), premise=None, parameters={...})`, or with a tuple of inputs, one for each key that the query reads | A shape that B2 does not admit: `PIE-B1003` with a detail and suggestion of [compile refusals](#compile-refusals). An input beyond the limits: `PIE-R1002` `DUCKDB_ARROW_CAPTURE_LIMIT`. A sum outside signed 64 bits or a statement beyond `memory_limit`: `PIE-R3003`. A `Float` result outside binary64, or a product of non-zero `Float` values that underflows to 0: `PIE-R3003` `float_overflow` or `float_underflow` ([arithmetic](#arithmetic)). A bound value of another type: `PIE-R1006` | This page, the capability page's DuckDB subsection and the release notes |
 
 ## Shared-page hunks
 

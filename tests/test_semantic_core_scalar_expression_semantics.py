@@ -198,9 +198,16 @@ def test_integer_division_truncates_and_widens_narrow_postgres_operands(
     assert sql(source("postgres"))["divided"] == (
         f'SELECT\n    {postgres_sql} AS "value"\nFROM "rows"'
     )
-    assert sql(source("mysql"), "mysql")["divided"] == (
-        f"SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    {mysql_sql} AS `value`\nFROM `rows`"
-    )
+    select = "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */"
+    divided = sql(source("mysql"), "mysql")["divided"]
+    if type_name == "Float":
+        # A guard fails a zero divisor and a quotient that rounds to zero.
+        guard, _, divided = divided.rpartition(" ELSE ")
+        assert guard.startswith(f"{select}\n    CASE WHEN ")
+        assert " + CAST(4 AS SIGNED)" in guard and " * 1e0 / " in guard
+        mysql_sql = f"{mysql_sql} END"
+        divided = f"{select}\n    {divided}"
+    assert divided == f"{select}\n    {mysql_sql} AS `value`\nFROM `rows`"
 
 
 def test_division_of_a_call_over_an_unknown_row_is_typed_by_its_signature() -> None:

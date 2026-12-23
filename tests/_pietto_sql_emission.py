@@ -609,6 +609,19 @@ COUNT_MAX = (1 << 63) - 1
 # Q1/Q2 evidence: a bigint result the target's checked operation bounds.
 TARGET_CHECKED = "target_checked_signed64_narrowing"
 TARGET_CHECKED_BINARY64 = "target_checked_binary64_overflow"
+# The evidence of each way a Float operator can fail its statement on both targets.
+_OVERFLOW = {"overflow": TARGET_CHECKED_BINARY64}
+_UNDERFLOW = {"underflow": "target_checked_binary64_underflow"}
+FLOAT_FAILURES = {
+    " + ": (_OVERFLOW,),
+    " - ": (_OVERFLOW,),
+    " * ": (_OVERFLOW, _UNDERFLOW),
+    " / ": (
+        _OVERFLOW,
+        _UNDERFLOW,
+        {"division_by_zero": "target_checked_binary64_division"},
+    ),
+}
 AGGREGATE_DEMAND_RULES = {
     "aggregation": "R12",
     "group_key": "R12",

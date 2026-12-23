@@ -2738,7 +2738,8 @@ def test_a_staged_block_writes_the_one_stage_calls_and_checked_arithmetic(
         ' SELECT "e0" AS "id", coalesce(substr("e2", CAST(1 AS BIGINT),'
         ' CAST(2 AS BIGINT)), \'\') AS "x", length(upper("e2")) AS "n",'
         ' CAST("e1" AS VARCHAR) AS "f", CASE WHEN "e4" = 0 AND "e4" IS NOT NULL'
-        f" THEN error('Pietto Float division by zero') WHEN isinf({quotient})"
+        " THEN error('Pietto Float division by zero: a divisor was 0; test it"
+        f" first, as in y / z if z != 0.0 else None') WHEN isinf({quotient})"
         " THEN error('Pietto Float overflow: the result is outside binary64')"
         f' WHEN {quotient} = 0 AND "e4" <> 0 THEN error(\'Pietto Float underflow:'
         " a quotient of a non-zero Float value rounded to 0; use Int or scale the"

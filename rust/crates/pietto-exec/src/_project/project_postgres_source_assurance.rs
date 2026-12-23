@@ -673,6 +673,23 @@ impl SourceQualification {
         }
     }
 
+    /// Whether a view or a generated column that the statement reads calls a function that can
+    /// itself fail with SQLSTATE 22003 or 22012 ([`CORE`]'s Int arithmetic, narrowing and `abs`).
+    #[must_use]
+    pub fn computes_int(&self) -> bool {
+        const RAISING: [&str; 11] = [
+            "int8mi", "int84mi", "int8div", "int84div", "int8mod", "int4mod", "int84", "int82",
+            "i4toi2", "int8abs", "int4abs",
+        ];
+        (self.replies.iter())
+            .filter(|reply| reply.kind == "function")
+            .flat_map(|reply| &reply.rows)
+            .any(|row| {
+                matches!(row.get(2), Some(PyValue::Str(name))
+                    if name.as_str().is_some_and(|name| RAISING.contains(&name)))
+            })
+    }
+
     /// py: line 211
     ///
     /// # Errors

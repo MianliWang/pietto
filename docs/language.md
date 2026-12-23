@@ -600,7 +600,8 @@ value, and each `where`, is a step like a table of its own. PostgreSQL also
 copies the value that `a <= v <= b` tests, and that of `v in (a, b)` once for
 each option that reads a column and once for all the others, so
 `v = 1 if 0 <= v <= 10 else 2` doubles at each step there. MySQL computes the
-first argument of `nullif` twice.
+first argument of `nullif` twice, and the guard of a
+[`Float` `/`](#float-division) holds its dividend four times.
 
 A step with GROUP BY, an aggregate, DISTINCT, a window or LIMIT stays apart,
 and its columns count as one node each in what reads them. A filter on such a
@@ -1178,7 +1179,8 @@ value.
   a folded product of two non-zero literals that rounds to zero, is BLOCKED
   with `PIE-B1002` `float_result_out_of_range`. A subnormal product, a product
   with a zero factor and a sum or difference that is exactly zero keep their
-  value.
+  value. `/` gives the binary64 quotient where the divisor is not zero, and
+  otherwise fails the statement, as [its rules](#float-division) state.
 - **No later step can tell.** Every Float operation Pietto admits gives
   `==`-equal results for `==`-equal inputs. So no later filter, comparison,
   group key or set operation can tell which zero a merge kept; only the
@@ -1316,11 +1318,12 @@ and the guard's `BIGINT` branch raises it where a product of two non-zero
 values rounds to zero, which MySQL alone would return as `0.0`; PostgreSQL
 raises 22003 in both cases. The result is a `my_double` `finite_float` of
 the nullability PostgreSQL gives it, and each `+`, `-` and `*` carries the
-binary64 evidence of PostgreSQL's (a sign carries none). Every other MySQL
-`Float` arithmetic keeps its refusal outside
+binary64 evidence of PostgreSQL's (a sign carries none). A `Float` `/` needs
+no cell. Every other MySQL `Float` arithmetic keeps its refusal outside
 [E4B's cells](#mysql-float-wider-cells): two fields (`x + y`, `x - x`), a
 nested operation (`(x * 2.0) + 1.0`, `-(-x)`), unary `+`, an `Int` literal,
-a literal under `+` or two signs, `/`, `%`, `abs` of the operation, a header
+a literal under `+` or two signs, an operand that is a
+[quotient](#float-division), `%`, `abs` of the operation, a header
 parameter, the same operation in a `let`, a WHERE, an ORDER BY key or an
 aggregate argument, and a cell's operation in a query that holds any of the
 clauses above or beside any other SELECT item, such as an `lpad`, `now()` or
@@ -4408,15 +4411,90 @@ would return a DECIMAL, emits `a DIV b`. This holds for the `sum` of an `Int`
 too, which PostgreSQL emits as a checked `int8` (see
 [Aggregates and grouping](#aggregates-and-grouping)): `s / 2` with `s = 3` is
 `1` on both targets. With a `Float` operand the result is a
-`Float`, emitted as a bare `a / b` on both targets; Pietto never inserts a
-cast. Project SQL on PostgreSQL fails the statement with SQLSTATE 22003 where
-the quotient of two non-zero values rounds to zero, which Python gives as
-`0.0`, as it does for such a product. DuckDB project SQL divides two `Float`
-values as PostgreSQL does and checks the quotient where PostgreSQL fails: a
-zero divisor, a result outside binary64 and a non-zero dividend whose
-quotient rounds to zero fail the statement with `PIE-R3003`
-([arithmetic](spec/duckdb-arrow-route-v1.md#arithmetic)). Because Python's `/` keeps the
-fraction, every `/` whose two operands are
+`Float`, and Pietto never inserts a cast.
+
+<a id="float-division"></a>A `Float` `/` fails the statement where the divisor
+is zero (`0.0` or `-0.0`), where the quotient is outside binary64 and where
+the quotient of a non-zero value rounds to zero, which Python gives as `0.0`.
+A `None` operand gives `None`, also over a zero divisor. To get `None` for a
+zero divisor, test it first:
+
+```pietto
+shape Sample:
+    y: Float
+    z: Float
+
+source samples: Sample = postgres.table("samples")
+
+query ratios:
+    from samples
+    select ratio = y / z if z != 0.0 else None
+```
+
+PostgreSQL emits a bare `a / b`, whose own operator fails (SQLSTATE 22012 for
+the zero divisor, else 22003). MySQL's `/` gives NULL for a zero divisor and
+`0.0` for the rounded quotient, so MySQL SQL writes a guard around it, in a
+project and in a single file:
+
+```sql
+CASE WHEN a IS NOT NULL AND b = 0
+     THEN CAST(9223372036854775807 AS SIGNED) + CAST(4 AS SIGNED)
+     WHEN (a / b) = 0 AND a <> 0
+     THEN CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED)
+     ELSE (a / b) END
+```
+
+Each sum leaves `BIGINT`, which raises error 1690 (SQLSTATE 22003), as MySQL's
+own `/` does for a quotient outside binary64. A single file has no contract
+that says how a column is stored, so its second test reads `(a * 1e0 / b) = 0`:
+where MySQL computes the quotient as a DECIMAL, as in `amount * 1.0 /
+quantity`, the test still computes in DOUBLE and the quotient keeps the digits
+that MySQL gives it, also where those are all zero. DuckDB project SQL writes
+the same three checks
+([arithmetic](spec/duckdb-arrow-route-v1.md#arithmetic)). Which rows a target
+computes stays its choice, as for a [Float product](#float-values).
+
+A guard repeats its operands, but its tests read their quotients bare, so a
+chain of quotients in one relation, through `let` names, calls, signs and
+conditionals too, adds one guard a step. MySQL SQL admits about 110 steps, but
+only 4 to 10 where each step reads the last value more than once, as `round`
+and MySQL's own `NULLIF` do. MySQL merges a relation into the one that reads
+it, and a guard writes its dividend four times and its divisor three times. A
+chain of relations that each divide the last one's column therefore grows
+fourfold at each: a single file admits six to eight such relations, but four
+where each step also calls `nullif` and three where it rounds. A longer chain is
+[too large for the server](#statements-too-large-for-the-server) and refused
+with PIE-B1000; divide through `let` names in one relation instead.
+
+A MySQL project emits such a `/` of two finite `DOUBLE` values (fields,
+`Float` literals, `Float(n)`, another `/`) wherever the value may stand. The
+guard writes each operand again, so an operand that reads a header parameter,
+a bind-safe `?` or another relation is refused with PIE-B1003
+`float_division_not_admitted`, and so is one with quotients nested two deep
+(`a / (b / (c / d))`, `a / b / c / d`, also through `abs` or `coalesce`). Name
+such an operand in a `let` and divide by the name, as the suggestion says:
+
+```pietto PIE-S2346
+query scaled(rate: Float):
+    from samples
+    let divisor = rate
+    select scaled = y / divisor
+```
+
+A JOIN `on` reads no `let`. Compute such an operand in a table that the JOIN
+reads, or test the quotient in `where` after an INNER JOIN.
+
+A `let` or a relation that divides the last one's quotient multiplies the
+expression that MySQL makes of the statement by four. A project that chains
+more than seven, or six that each test the divisor first, is BLOCKED with
+PIE-B1007 `merged_expression_limit_exceeded`; PostgreSQL and DuckDB have
+no such limit there. A `Float` `+`, `-` or
+`*` around a quotient, or beside one in the same select list, is outside
+[E4's cell](#mysql-float-arithmetic-cell) and stays refused, and so does a
+quotient where MySQL admits no computed `Float`, such as a GROUP BY or window
+key, `round` or an `==` of two fields.
+
+Because Python's `/` keeps the fraction, every `/` whose two operands are
 `Int` (an alias of `Int` included) reports the warning PIE-S2106 in every check
 mode, where it is written: once in a `def` body, not at its calls, and in a
 `let` value, not where its name is read; it checks and emits as before. It is
@@ -4454,8 +4532,7 @@ Float `%`, every other MySQL Float `%` (a literal operand, `(a % b) + n`, a `%`
 beside `s = a + b`, beside a comparison or beside a `DECIMAL`, text or `INT`
 field, or under a WHERE), mixed Int/Float and Decimal `%` stay refused, and a
 statement still refused reports exactly the blockers it has without this
-cell. MySQL `Float /` stays refused (PIE-B1003 `float_division_not_admitted`)
-and MySQL project `Int /` too, outside the cell below.
+cell. MySQL project `Int /` stays refused too, outside the cell below.
 
 A MySQL project emits `Int / Int` in one `0.1.12` (Phase77 R08) cell only,
 where an `Int` literal proves the quotient: a literal dividend over a field
@@ -4503,8 +4580,9 @@ query rates:
 (PostgreSQL `numeric`, MySQL DECIMAL), and `Float(amount) / quantity`
 divides binary floating-point values. Any other known operand type, such as
 `Text`, `Bytes`, `Json`, `Any` or an enum, is PIE-S2105, as for `+`, `-` and
-`*`. Division by zero follows the target: PostgreSQL
-raises an error, while MySQL `/` and `DIV` return NULL. Single-file MySQL
+`*`. An `Int` or `Decimal` division by zero follows the target: PostgreSQL
+raises an error, while MySQL `/` and `DIV` return NULL. A
+[`Float` one](#float-division) fails on both. Single-file MySQL
 `CONCAT` and `REPLACE` also return NULL for a result longer than
 `max_allowed_packet`; Pietto still types them by their arguments. Dividing the smallest
 `Int` by -1 overflows the signed 64-bit range; what each target does then is
@@ -5600,8 +5678,8 @@ WHERE ("ordered_at" BETWEEN '2026-01-01 00:00:00' AND '2026-12-31 23:59:59') AND
   `+`, `-` or `*` of non-null
   operands is non-null, so `def lt(a: Int, b: Int) -> Bool:
   return a < b` is accepted, and so are bodies such as `not lt(x,
-  1)` and `abs(a - b)` over non-null parameters, while MySQL `/` and `%` give
-  NULL for a zero divisor. `is None`, `coalesce` with a non-null argument and
+  1)` and `abs(a - b)` over non-null parameters, while MySQL gives NULL for a
+  zero divisor of `%` and of an `Int` or `Decimal` `/`. `is None`, `coalesce` with a non-null argument and
   a conditional with non-null branches are non-null whatever else they read.
   An argument of a def call fits its parameter as it does outside a body,
   every part of it typed as there, where a comparison, an inclusive chain or

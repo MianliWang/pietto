@@ -345,6 +345,140 @@ def test_mysql_float_round_rejects_repeated_nested_calls(tmp_path):
     assert result["blockers"][0]["subject"]["detail"] == "call_signature_not_admitted"
 
 
+def _arithmetic_evidence(document):
+    """The failures that each arithmetic requirement records, in order."""
+    return [
+        [key for item in requirement["evidence"] for key in item if key != "operator"]
+        for requirement in document["requirements"]
+        if requirement["denominator"] == "generated"
+        and requirement["kind"] == "arithmetic"
+    ]
+
+
+def test_a_mysql_float_quotient_fails_as_postgresqls_does(tmp_path):
+    body = "query result:\n    from rows\n    select id, r = ratio / Float(id)\n"
+    documents = {}
+    for target in TARGETS:
+        directory = tmp_path / target
+        directory.mkdir()
+        _, data = emit(directory, target, body)
+        documents[target] = emission_public.decode_public(data)
+        assert documents[target]["status"] == "VERIFIED"
+    x, y = "`s0`.`ratio value`", "CAST(`s0`.`order.id` AS DOUBLE)"
+    raises = "CAST(9223372036854775807 AS SIGNED) + CAST({} AS SIGNED)"
+    assert (
+        f"CASE WHEN {x} IS NOT NULL AND {y} = 0 THEN {raises.format(4)} "
+        f"WHEN ({x} / {y}) = 0 AND {x} <> 0 THEN {raises.format(1)} "
+        f"ELSE ({x} / {y}) END"
+    ) in documents["mysql"]["sql"]
+    postgres, mysql = (_arithmetic_evidence(documents[t]) for t in TARGETS)
+    assert postgres == mysql == [["overflow", "underflow", "division_by_zero"]]
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    "body",
+    [
+        "    select r = ratio / ratio if ratio != 0.0 else None",
+        "    let half = ratio / 2.0\n    where half > 1.0\n    select half",
+        "    let r = ratio / (1.0 / 3.0)\n    select id, r\n    order by r, id",
+        "    let r = 1.0 / ratio\n    group by id\n    select id, most = max(r)",
+        "    select r = coalesce(ratio, 2.0) / Float(id)",
+    ],
+)
+def test_a_float_quotient_verifies_wherever_a_value_is_read(tmp_path, target, body):
+    _, data = emit(tmp_path, target, f"query result:\n    from rows\n{body}\n")
+    result = emission_public.decode_public(data)
+    assert result["status"] == "VERIFIED"
+    if target == "mysql":
+        assert result["sql"].count(" / ") == 2 * result["sql"].count(
+            "CAST(4 AS SIGNED)"
+        )
+
+
+@pytest.mark.parametrize(
+    ("header", "value", "named", "policy"),
+    [
+        ("query result(z: Float)", "ratio / {}", "z", "bind_safe_literals"),
+        ("query result(z: Float)", "{} / ratio", "z", "bind_safe_literals"),
+        ("query result", "ratio / {}", "2.0", "bind_safe_literals"),
+        ("query result", "ratio / ({})", "ratio / (ratio / 2.0)", "preserve_literals"),
+        ("query result", "{} / 2.0", "ratio / ratio / ratio", "preserve_literals"),
+        (
+            "query result",
+            "abs({}) / 2.0",
+            "abs(ratio / ratio) / ratio",
+            "preserve_literals",
+        ),
+        (
+            "query result",
+            "ratio / ({})",
+            "1.0 if any(e.id == rows.id for e in rows) else 2.0",
+            "preserve_literals",
+        ),
+    ],
+)
+def test_a_mysql_float_quotient_that_repeats_too_much_names_the_let_that_works(
+    tmp_path, header, value, named, policy
+):
+    """MySQL's guard writes each operand again: a `?` is one read, and quotients
+    nested three deep would multiply the statement. A `let` names the operand."""
+
+    def document(name, target, body):
+        directory = tmp_path / name
+        directory.mkdir()
+        body = f"{header}:\n    from rows\n{body}"
+        return json.loads(emit(directory, target, body, policy)[1])
+
+    direct = f"    select id, r = {value.format(named)}\n"
+    through = f"    let part = {named}\n    select id, r = {value.format('part')}\n"
+    assert document("postgres", "postgres", direct)["status"] == "VERIFIED"
+    assert document("named", "mysql", through)["status"] == "VERIFIED"
+    refused = document("mysql", "mysql", direct)
+    assert refused["status"] == "BLOCKED"
+    (blocker,) = refused["blockers"]
+    assert blocker["subject"]["detail"] == "float_division_not_admitted"
+    assert "name it in a `let` and divide by the name" in blocker["suggestion"]
+
+
+def test_a_mysql_float_quotient_in_a_join_on_names_the_ways_without_a_let(tmp_path):
+    """A JOIN `on` reads no `let`: a table that the JOIN reads computes the operand,
+    and `where`, after an INNER JOIN, reads the `let`."""
+
+    def document(name, body):
+        directory = tmp_path / name
+        directory.mkdir()
+        return json.loads(emit(directory, "mysql", body)[1])
+
+    join = "    inner join o on o.id == rows.id"
+    query = "query result:\n    from rows\n    let o = {}\n{}    select id = rows.id\n"
+    part = "ratio / (ratio / 2.0)"
+    halves = f"table halves:\n    from rows\n    select id, part = {part}\n"
+    nested = "o.ratio / (o.ratio / 2.0)"
+    refused = document(
+        "direct", query.format("rows", f"{join} and rows.ratio / ({nested}) > 1.0\n")
+    )
+    (blocker,) = refused["blockers"]
+    assert blocker["subject"]["detail"] == "float_division_not_admitted"
+    assert (
+        "A JOIN `on` reads no `let`: compute the operand in a table that the JOIN reads,"
+        " or test the quotient in `where` after an INNER JOIN."
+    ) in blocker["suggestion"]
+    named = f"    let part = {nested}\n"
+    (unknown,) = document(
+        "let", query.format("rows", f"{join} and rows.ratio / part > 1.0\n{named}")
+    )["diagnostics"]
+    assert unknown["code"] == "PIE-S2335"
+    for name, body in {
+        "table": halves
+        + query.format("halves", f"{join} and rows.ratio / o.part > 1.0\n"),
+        "where": query.format(
+            "rows", f"{join}\n{named}    where rows.ratio / part > 1.0\n"
+        ),
+    }.items():
+        assert document(name, body)["status"] == "VERIFIED"
+
+
 TEXT_GROWTH_BODY = """table result:
     from rows
     let joined = concat(text, "雪é", text)

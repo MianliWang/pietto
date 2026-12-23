@@ -2475,7 +2475,7 @@ def test_nonfinite_float_aggregates_fail_closed(
     )
     data = ((1, 0, None, True, 1e308), (2, 1, None, True, second * 1e308))
     failure = _failed(_handle(pa, query, orders(pa, data))).failure
-    assert (failure.code, failure.detail) == ("PIE-R3003", "DUCKDB_FLOAT_OVERFLOW")
+    assert (failure.code, failure.detail) == ("PIE-R3003", "float_overflow")
 
 
 def test_signed_int_division_and_remainder_follow_the_dividend(tmp_path: Path) -> None:
@@ -2545,12 +2545,12 @@ def test_a_float_result_outside_binary64_fails_the_statement(tmp_path: Path) -> 
     query, table = _pair(pa, tmp_path)
     big, tiny = sys.float_info.max, 1e-200
     for x, y, detail in (
-        (big, big, "DUCKDB_FLOAT_OVERFLOW"),
-        (-big, big, "DUCKDB_FLOAT_OVERFLOW"),
-        (1e200, 1e200, "DUCKDB_FLOAT_OVERFLOW"),
-        (tiny, tiny, "DUCKDB_FLOAT_UNDERFLOW"),
-        (-tiny, tiny, "DUCKDB_FLOAT_UNDERFLOW"),
-        (5e-324, 0.5, "DUCKDB_FLOAT_UNDERFLOW"),
+        (big, big, "float_overflow"),
+        (-big, big, "float_overflow"),
+        (1e200, 1e200, "float_overflow"),
+        (tiny, tiny, "float_underflow"),
+        (-tiny, tiny, "float_underflow"),
+        (5e-324, 0.5, "float_underflow"),
     ):
         handle = _handle(pa, query, table(((1, 0, 0, x, y),)))
         failure = _failed(handle).failure
@@ -2569,7 +2569,7 @@ def test_a_float_result_outside_binary64_fails_the_statement(tmp_path: Path) -> 
     failure = _failed(handle).failure
     assert (failure.code, failure.detail, failure.phase, failure.cause) == (
         "PIE-R3003",
-        "DUCKDB_FLOAT_OVERFLOW",
+        "float_overflow",
         "query",
         "OSError",
     )
@@ -2578,7 +2578,7 @@ def test_a_float_result_outside_binary64_fails_the_statement(tmp_path: Path) -> 
         body = f"table result:\n    from orders\n    select:\n        {value}\n"
         query, table = _pair(pa, tmp_path / value[:2], body)
         failure = _failed(_handle(pa, query, table(((1, 0, 0, x, big),)))).failure
-        assert (failure.code, failure.detail) == ("PIE-R3003", "DUCKDB_FLOAT_OVERFLOW")
+        assert (failure.code, failure.detail) == ("PIE-R3003", "float_overflow")
 
 
 STAGED_PAIR = """table base:
@@ -2631,11 +2631,11 @@ def test_staged_float_quotients_and_products_follow_postgres_float8(
     )
     big = sys.float_info.max
     for x, y, detail in (
-        (1.0, 0.0, "DUCKDB_FLOAT_DIVISION_BY_ZERO"),
-        (0.0, -0.0, "DUCKDB_FLOAT_DIVISION_BY_ZERO"),
-        (big, 0.5, "DUCKDB_FLOAT_OVERFLOW"),
-        (5e-324, 4.0, "DUCKDB_FLOAT_UNDERFLOW"),
-        (1e-200, 1e200, "DUCKDB_FLOAT_UNDERFLOW"),
+        (1.0, 0.0, "float_division_by_zero"),
+        (0.0, -0.0, "float_division_by_zero"),
+        (big, 0.5, "float_overflow"),
+        (5e-324, 4.0, "float_underflow"),
+        (1e-200, 1e200, "float_underflow"),
     ):
         failure = _failed(_handle(pa, query, table(((1, 1, 0, x, y),)))).failure
         assert (failure.code, failure.detail, failure.phase) == (
@@ -2739,7 +2739,7 @@ def test_staged_float_sums_of_expressions_are_checked(tmp_path: Path) -> None:
     big = sys.float_info.max
     rows = ((1, 1, 0, big, 1.0), (2, 1, 0, big, 1.0))
     failure = _failed(_handle(pa, query, table(rows))).failure
-    assert (failure.code, failure.detail) == ("PIE-R3003", "DUCKDB_FLOAT_OVERFLOW")
+    assert (failure.code, failure.detail) == ("PIE-R3003", "float_overflow")
 
 
 def test_a_late_failure_keeps_whole_delivered_batches_and_the_route(
@@ -2780,7 +2780,7 @@ def test_a_late_failure_keeps_whole_delivered_batches_and_the_route(
     failure = failed.value.failure
     assert (failure.code, failure.detail, failure.phase) == (
         "PIE-R3003",
-        "DUCKDB_FLOAT_OVERFLOW",
+        "float_overflow",
         "query",
     )
     assert ids and set(sizes) == {256}
@@ -2847,7 +2847,7 @@ def test_grouped_arithmetic_returns_the_oracle_values(tmp_path: Path) -> None:
     assert bag([{k: _bits(v) for k, v in row.items()} for row in delivered]) == expected
     handle = _handle(pa, query, table(((1, 1, 0, 1e-200, 0.0),)))
     failure = _failed(handle).failure
-    assert (failure.code, failure.detail) == ("PIE-R3003", "DUCKDB_FLOAT_UNDERFLOW")
+    assert (failure.code, failure.detail) == ("PIE-R3003", "float_underflow")
 
 
 # Each tier 2 type at both ends of its interval, NULL where the field admits

@@ -41,9 +41,9 @@ key that a `let` names.
 
 A `Float` `/` of two `Float` values now emits on DuckDB. It fails with
 `PIE-R3003` where PostgreSQL's float8 division fails: the new detail
-`DUCKDB_FLOAT_DIVISION_BY_ZERO` for a zero divisor, `DUCKDB_FLOAT_OVERFLOW`
-for a quotient outside binary64 and `DUCKDB_FLOAT_UNDERFLOW` for a non-zero
-dividend whose quotient rounds to 0.
+`float_division_by_zero` for a zero divisor, `float_overflow` for a quotient
+outside binary64 and `float_underflow` for a non-zero dividend whose quotient
+rounds to 0.
 
 A refused node of a staged statement that one stage refuses too is now
 reported once, at its own site, under the rule of the clause that holds it.

@@ -443,6 +443,14 @@ pub fn _row_realization(
                     // E4B P9: the JOIN, its inputs and `on`, and the operation's place.
                     && _mysql_float_join(ast, &plan, expression)
             };
+            if mysql
+                && binary
+                && operator == Some("/")
+                && tag == "Float"
+                && !(operand_values.iter()).all(|value| _repeatable(ast, value, 0))
+            {
+                return Err("float division operands");
+            }
             let operands: Vec<&Realization> = operands.iter().map(Arc::as_ref).collect();
             return resolved_row_realization(
                 family,
@@ -480,6 +488,27 @@ pub(super) fn chain_of(value: &RowValue) -> Option<Chain> {
         RowValue::SQLUnary(v) => Some(Chain::SQLUnary(v.clone())),
         _ => None,
     }
+}
+
+/// Whether the quotient guard may write this operand again: no `?`, no read of another relation
+/// and at most one quotient above any of its leaves.
+fn _repeatable(ast: &Ast, value: &RowValue, quotients: usize) -> bool {
+    if let RowValue::SQLOperation(operation) = value {
+        let divides = operation.kind == "arithmetic"
+            && operation.realization.tag == "Float"
+            && operator(ast, &operation.original) == Some("/");
+        return !(divides && quotients > 0)
+            && (operation.operands.iter())
+                .all(|operand| _repeatable(ast, operand, quotients + usize::from(divides)));
+    }
+    if let Some(chain) = chain_of(value) {
+        let nodes = parameters::value_nodes(&chain);
+        return !matches!(nodes.last(), Some(ValueNode::SQLParameter(_)));
+    }
+    matches!(
+        value,
+        RowValue::SQLStageReference(_) | RowValue::SQLCapturedReference(_)
+    )
 }
 
 /// py: `_project/project_sql_emission_verification.py:1541`
@@ -995,12 +1024,12 @@ pub fn resolved_row_realization(
         && operands.iter().all(|item| item.tag == "Float")
     {
         if binary && matches!(operator, Some("/" | "%")) {
-            if !remainder
-                && (family != "postgres"
-                    || !operands
-                        .iter()
-                        .all(|item| _float_carrier(item, Some("postgres"), false)))
-            {
+            // PostgreSQL's float8 `/` and the exact remainder fail what they cannot give; a
+            // MySQL `/` stands under its guard, and a MySQL `%` in its cell.
+            let carried = (operands.iter()).all(|item| _float_carrier(item, Some(family), false))
+                && (family == "postgres"
+                    || operator == Some("/") && operands.iter().all(|item| !item.binding));
+            if !remainder && !carried {
                 return Err("float division or remainder");
             }
             return Ok(float_result());
@@ -1307,18 +1336,51 @@ pub fn _temporal_carrier(realization: &Realization) -> bool {
 /// py: `_project/project_sql_emission_verification.py:2178`
 pub const TARGET_CHECKED: &str = "target_checked_signed64_narrowing";
 
-/// py: `_project/project_sql_emission_verification.py:2181`
-/// Independent E4 image: a Float `+`, `-` or `*` with an operand no literal fold reads, whose
-/// finite result the target's checked float8 or DOUBLE operator bounds (SQLSTATE 22003);
-/// MySQL admits one only in an MC E4 cell.
-pub fn _float_checked(ast: &Ast, _family: &str, value: &RowValue) -> bool {
-    let RowValue::SQLOperation(value) = value else {
-        return false;
+/// Independent evidence of the ways an operation can fail on the target: its checked signed 64
+/// bits, a Float result outside binary64 or rounded to zero, and a zero divisor. PostgreSQL's
+/// Int division and the int4 months of its `add_months` have kinds of their own; every MySQL `/`
+/// or `%` but the guarded Float `/` gives NULL for a zero divisor.
+pub(super) fn _failure_evidence(ast: &Ast, family: &str, value: &RowValue) -> Vec<&'static str> {
+    if _target_checked(ast, family, value) {
+        return vec![TARGET_CHECKED];
+    }
+    let RowValue::SQLOperation(operation) = value else {
+        return Vec::new();
     };
-    value.kind == "arithmetic"
-        && operator(ast, &value.original) != Some("%")
-        && value.realization.tag == "Float"
-        && (value.operands.iter()).any(|operand| _float_literal_value(ast, operand).is_none())
+    if operation.kind != "arithmetic" {
+        let months = (family == "postgres" && operation.kind == "scalar_call")
+            .then(|| operation.original.callee_name())
+            .filter(|callee| *callee == Some("add_months"))
+            .and_then(|_| operation.operands.last());
+        let narrowed = months.is_some_and(|months| {
+            rows::proven_int_bounds(&rows::realization_of(ast, months, family))
+                .is_none_or(|(low, high)| low < -(1 << 31) || high >= 1 << 31)
+        });
+        return Vec::from_iter(narrowed.then_some("target_checked_signed32_narrowing"));
+    }
+    let written = operator(ast, &operation.original);
+    let float = operation.realization.tag == "Float";
+    let mut evidence = Vec::new();
+    // Realization folds the Float literals of `+`, `-` and `*`, never those of `/`.
+    if float
+        && written != Some("%")
+        && (written == Some("/")
+            || (operation.operands.iter())
+                .any(|operand| _float_literal_value(ast, operand).is_none()))
+    {
+        evidence.push("target_checked_binary64_overflow");
+        if matches!(written, Some("*" | "/")) {
+            evidence.push("target_checked_binary64_underflow");
+        }
+    }
+    if family == "postgres" && matches!(written, Some("/" | "%")) || float && written == Some("/") {
+        evidence.push(if float {
+            "target_checked_binary64_division"
+        } else {
+            "target_checked_signed64_division"
+        });
+    }
+    evidence
 }
 
 /// py: `_project/project_sql_emission_verification.py:2195`

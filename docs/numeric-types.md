@@ -78,6 +78,7 @@ and the [DuckDB route](spec/duckdb-arrow-route-v1.md).
 | `avg(amount)` | Blocked | Blocked | Blocked |
 | `sum` of a signed 64-bit field | Checked signed 64-bit result | Checked signed 64-bit result for [admitted forms](language.md#mysql-project-sumint-forms) | Checked signed 64-bit result |
 | `avg` of a signed 64-bit field | Approximate `Float` | Approximate `Float` for admitted forms | Approximate `Float` |
+| `y / z` of two `Float` fields | Fails on a zero divisor ([`Float` division](language.md#float-division)) | Fails on a zero divisor | Fails on a zero divisor |
 
 The table is for projects. A single PostgreSQL or MySQL file writes
 `avg(amount)` as the target's own `AVG`, with the rounding of the next

@@ -248,15 +248,9 @@ impl<'a> Expectations<'a> {
                         .find(|(k, _)| *k == kind)
                         .map(|(_, rule)| *rule)
                         .ok_or("KeyError")?;
-                    let evidence: &[&str] = if _target_checked(ast, family, &node) {
-                        &[TARGET_CHECKED]
-                    } else if _float_checked(ast, family, &node) {
-                        &[grouping::TARGET_CHECKED_BINARY64]
-                    } else {
-                        &[]
-                    };
+                    let evidence = _failure_evidence(ast, family, &node);
                     let premises = node_premises(request, realization, &operands, kind);
-                    self.push(kind, original.r#ref().into(), rule, premises, evidence);
+                    self.push(kind, original.r#ref().into(), rule, premises, &evidence);
                 }
                 RowValue::SQLNull(_) | RowValue::SQLAnchor(_) | RowValue::SQLUnary(_) => {
                     let constant = rows::constant_of(&node).ok_or("constant chain")?;

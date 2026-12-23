@@ -10,16 +10,16 @@ from _pietto_sql_emission import (
     _need,
     encoded,
     FINITE_FLOAT,
+    FLOAT_FAILURES,
     I64_MAX,
     I64_MIN,
     TARGET_CHECKED,
-    TARGET_CHECKED_BINARY64,
 )
 from _pietto_sql_emission_document import (
     _field_compatibility,
     _keys,
     _ordinal,
-    MYSQL_PRODUCT_GUARD,
+    MYSQL_FLOAT_GUARDS,
 )
 from _pietto_sql_emission_parameters import _fixed_payload, _fixed_physical
 from _pietto_sql_emission_state import _State
@@ -586,27 +586,23 @@ class _Scalars(_State):
             }
         original = self.expression_ref(False)
         self.seen_expressions.add(original["position"])
-        if role == "product_guard_open":
-            # MC.05: a MySQL Float `*` under its underflow guard, which reads
-            # its operands x and y three times each, in written order; their
-            # expressions and literal sites are seen again at each round.
-            _need(self.family == "mysql", "guarded product family")
+        if role in MYSQL_FLOAT_GUARDS:
+            # MC.05: a MySQL Float `*` under its underflow guard, or a `/` under
+            # its zero-divisor and underflow guard, which reads its operands x
+            # and y again and again, x first; their expressions and literal
+            # sites are seen again at each round.
+            guard, sides, guarded_operator = MYSQL_FLOAT_GUARDS[role]
+            _need(self.family == "mysql", "guarded Float operation family")
             unseen, unsited = set(self.seen_expressions), set(self.seen_sites)
             reads: list[Any] = []
-
-            def guarded_operand():
-                if not len(reads) % 2:
+            closed, _ = self.take("syntax", *guard[0], original)
+            for side, (guard_role, text) in zip(sides, guard[1:], strict=True):
+                if side == 0:
                     self.seen_expressions.intersection_update(unseen)
                     for site in set(self.seen_sites) - unsited:
                         del self.seen_sites[site]
                 reads.append(self.row_parse(block, port_kind, repeated=len(reads) > 1))
-
-            self.take("syntax", *MYSQL_PRODUCT_GUARD[0], original)
-            for guard_role, text in MYSQL_PRODUCT_GUARD[1:-1]:
-                guarded_operand()
-                self.take("syntax", guard_role, text, original)
-            guarded_operand()
-            closed, _ = self.take("syntax", *MYSQL_PRODUCT_GUARD[-1], original)
+                closed, _ = self.take("syntax", guard_role, text, original)
 
             def read(item):
                 """A read without its repetition marks."""
@@ -617,15 +613,16 @@ class _Scalars(_State):
 
             _need(
                 all(
-                    len({read(item) for item in reads[side::2]}) == 1 for side in (0, 1)
+                    read(item) == read(reads[side])
+                    for side, item in zip(sides, reads, strict=True)
                 ),
-                "guarded product operands",
+                "guarded Float operands",
             )
             self.expected_ranges.append(("binary", original, start, closed["end"]))
             return {
                 "kind": "arithmetic",
                 "expression": original,
-                "operator": " * ",
+                "operator": guarded_operator,
                 "operands": reads[:2],
                 "widened": False,
                 "null_casts": [None, None],
@@ -2577,19 +2574,18 @@ class _Scalars(_State):
                     # E4: no literal fold proves the result finite; PostgreSQL's
                     # checked float8 operator refuses an infinity (22003), and
                     # so does MySQL's DOUBLE `+`, `-` and `*` over one literal,
-                    # or over two values in E4B, a `*` only under MC.05's
-                    # underflow guard (MC E4, E4B; the readers under test
-                    # derive its cell, and E4B's operand law, which this
-                    # decoder does not restate).
+                    # or over two values in E4B (MC E4, E4B; the readers under
+                    # test derive its cell, and E4B's operand law, which this
+                    # decoder does not restate), and `/` over any two values. A
+                    # MySQL `*` or `/` stands only under its guard.
                     _need(
                         self.family == "postgres"
-                        or node["operator"] != " * "
+                        or node["operator"] in {" + ", " - "}
                         or node.get("guarded") is True,
-                        "unguarded MySQL Float product",
+                        "unguarded MySQL Float product or quotient",
                     )
                     _need(
-                        (self.family == "postgres" or node["operator"] != " / ")
-                        and all(
+                        all(
                             item["storage"]
                             == {
                                 "kind": "pg_float8"
@@ -2601,7 +2597,7 @@ class _Scalars(_State):
                         ),
                         "finite Float literal operands",
                     )
-                    result["checked_binary64"] = True
+                    result["checked_binary64"] = FLOAT_FAILURES[node["operator"]]
                 else:
                     _need(
                         all(type(v) is float and math.isfinite(v) for v in values),
@@ -2908,7 +2904,7 @@ class _Scalars(_State):
         if result.get("checked"):
             evidence = [evidence, {"overflow": TARGET_CHECKED}]
         elif result.get("checked_binary64"):
-            evidence = [evidence, {"overflow": TARGET_CHECKED_BINARY64}]
+            evidence = [evidence, *result["checked_binary64"]]
         self.row_generated[slot] = (
             kind,
             generated_subject,

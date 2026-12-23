@@ -16,6 +16,25 @@ const PRODUCT_GUARD: [(&str, &str); 7] = [
     ("product_guard_close", ") END"),
 ];
 
+/// The guarded MySQL Float quotient: each operand's position and the text after it.
+const QUOTIENT_GUARD: [(usize, &str, &str); 7] = [
+    (0, "quotient_guard_present", " IS NOT NULL AND "),
+    (
+        1,
+        "quotient_guard_zero",
+        " = 0 THEN CAST(9223372036854775807 AS SIGNED) + CAST(4 AS SIGNED) WHEN (",
+    ),
+    (0, "arithmetic_operator", " / "),
+    (1, "quotient_guard_and", ") = 0 AND "),
+    (
+        0,
+        "quotient_guard_underflow",
+        " <> 0 THEN CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED) ELSE (",
+    ),
+    (0, "arithmetic_operator", " / "),
+    (1, "quotient_guard_close", ") END"),
+];
+
 impl RowBytes<'_> {
     /// py: `operation_operand`: a narrow PostgreSQL Int operation computed in bigint
     /// CASTs its first operand; a typed NULL Int arithmetic operand CASTs to the Int
@@ -513,6 +532,16 @@ impl RowBytes<'_> {
                 if position > 0 {
                     self.operand(value, (position - 1) % 2, alias)?;
                 }
+                self.syn(role, &reference, text)?;
+            }
+            self.span("binary", &reference, start);
+            return Ok(());
+        }
+        if self.family == "mysql" && value.kind == "arithmetic" && operator == "/" && tag == "Float"
+        {
+            self.syn("quotient_guard_open", &reference, "CASE WHEN ")?;
+            for (position, role, text) in QUOTIENT_GUARD {
+                self.operand(value, position, alias)?;
                 self.syn(role, &reference, text)?;
             }
             self.span("binary", &reference, start);

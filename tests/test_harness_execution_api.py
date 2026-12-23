@@ -213,6 +213,53 @@ def test_the_rows_public_port_judges_public_facts_with_the_s05_s06_oracles(tmp_p
     }
 
 
+@pytest.mark.parametrize("target", ["postgres", "mysql"])
+def test_the_rows_campaign_judges_the_word_of_each_float_failure(tmp_path, target):
+    """Every Float `/` case compiles, and a route that names another failure, or
+    names one where two kinds are possible, fails the campaign."""
+    from pietto.execution import compile_query
+
+    failures = rows_public.FLOAT_FAILURES[target]
+    names = [("float_division", variant) for variant in ("tested", *failures)]
+    facts = {}
+    for cell, (_, variant) in zip(
+        rows_public.write_cases(tmp_path, target, names), names, strict=True
+    ):
+        compile_query(
+            cell["root"],
+            module="main.pietto",
+            kind=cell["kind"],
+            name="result",
+            dialect=target,
+            emission_contract="contract.json",
+            literal_policy=cell["policy"],
+        )
+        if variant == "tested":
+            continue
+        _, sqlstate, word = failures[variant]
+        raised = {"code": "PIE-R3003", "detail": word, "sqlstate": sqlstate}
+        facts[cell["key"]] = {
+            "compile": {"status": "compiled"},
+            "routes": {
+                route: {"raised": dict(raised), "outcome": {"end": "FAILED"}}
+                for route in rows_public.ROUTES[target]
+            },
+        }
+
+    def verdicts():
+        found = rows_public.judge_target(target, facts)
+        return {key: found[key] for key in facts}
+
+    assert verdicts() == dict.fromkeys(facts, [])
+    for fact in facts.values():
+        for route in fact["routes"].values():
+            named = route["raised"]["detail"] is not None
+            route["raised"]["detail"] = None if named else "float_overflow"
+    assert verdicts() == dict.fromkeys(
+        facts, [f"{route}: Float failure" for route in rows_public.ROUTES[target]]
+    )
+
+
 def test_mysql_uuid_window_requires_source_refusal_before_delivery():
     key = "uuid_window-varbinary"
     error = {

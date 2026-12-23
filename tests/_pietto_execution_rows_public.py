@@ -420,12 +420,70 @@ query result:
     return source + "    order by rid\n", contract
 
 
+_LARGE = "1" + "0" * 308 + ".0"
+# A Float failure on each server: the clauses that fail, the SQLSTATE and the
+# detail, None where another failure that the statement records has the same
+# SQLSTATE. The rows hold the ratios -1.5, 2.5, None, None and 0.0.
+FLOAT_FAILURES: dict[str, dict[str, tuple[str, str, str | None]]] = {
+    "postgres": {
+        "zero": ("select r = 1.0 / ratio", "22012", "float_division_by_zero"),
+        "overflow": (
+            f"select r = (ratio + {_LARGE}) + {_LARGE}",
+            "22003",
+            "float_overflow",
+        ),
+        # A `/` may overflow too.
+        "underflow": (
+            f"where rid == 1\n    select r = ratio / {_LARGE} / {_LARGE}",
+            "22003",
+            None,
+        ),
+        "beside_int": ("select r = 1.0 / ratio, q = rid / rid", "22012", None),
+        "beside_months": (
+            "select r = ratio + 1.0, d = add_months(date_of(now()), rid * 3000000000)",
+            "22003",
+            None,
+        ),
+        # The view computes `rid` by an Int division.
+        "view": ("select r = 1.0 / ratio", "22012", None),
+    },
+    "mysql": {
+        "zero": ("select r = 1.0 / ratio", "22003", "float_division_by_zero"),
+        "underflow": (
+            f"where rid == 1\n    select r = ratio / {_LARGE} / {_LARGE}",
+            "22003",
+            "float_underflow",
+        ),
+        "beside_int": (
+            f"where rid == 1\n    select r = ratio / {_LARGE} / {_LARGE}, q = rid + 1",
+            "22003",
+            "float_underflow",
+        ),
+    },
+}
+
+
+def float_division(target: str, variant: str) -> tuple[str, dict]:
+    """A quotient by a column with a zero, or by one tested first."""
+    source, contract = numeric_windows(target, "ratios")
+    body, _, _ = FLOAT_FAILURES[target].get(
+        variant, ("select r = 1.0 / ratio if ratio != 0.0 else None", "", None)
+    )
+    if variant == "view":
+        contract["sources"][0]["relation"]["name"] = "numeric_view"
+    return source.partition("    let prior")[0] + f"    {body}\n", contract
+
+
 def case_names(target: str) -> tuple[tuple[str, str], ...]:
     from _pietto_execution_source_assurance_cases import CASES
 
+    divisions = tuple(
+        ("float_division", variant) for variant in ("tested", *FLOAT_FAILURES[target])
+    )
     if target == "mysql":
         return (
             CASES
+            + divisions
             + (("numeric_windows", "prior"), ("numeric_windows", "left"))
             + tuple(
                 ("uuid_window", variant)
@@ -486,13 +544,17 @@ def case_names(target: str) -> tuple[tuple[str, str], ...]:
                 ("values_only", "derived"),
             )
         )
-    return CASES + (
-        ("numeric_windows", "prior"),
-        ("numeric_windows", "left"),
-        ("numeric_windows", "names"),
-        ("documents", "json"),
-        ("documents", "jsonb"),
-        ("fractions", "wide"),
+    return (
+        CASES
+        + divisions
+        + (
+            ("numeric_windows", "prior"),
+            ("numeric_windows", "left"),
+            ("numeric_windows", "names"),
+            ("documents", "json"),
+            ("documents", "jsonb"),
+            ("fractions", "wide"),
+        )
     )
 
 
@@ -506,8 +568,9 @@ def write_cases(
     for index, (case, variant) in enumerate(names):
         root = work / f"c{index:02d}"
         root.mkdir()
-        if case == "numeric_windows":
-            source, declaration = numeric_windows(target, variant)
+        if case in {"numeric_windows", "float_division"}:
+            build = numeric_windows if case == "numeric_windows" else float_division
+            source, declaration = build(target, variant)
             files = {"main.pietto": source}
             contract, policy = json.dumps(declaration), "preserve_literals"
         elif case == "fractions":
@@ -854,7 +917,13 @@ def run(directory: Path, *, python: Path, targets=("postgres", "mysql")) -> dict
                     "(NULL,NULL,4),(-2.00,0,5)",
                 )
                 if pg:
-                    manager(resource, f"GRANT SELECT ON {table} TO pietto_query")
+                    manager(
+                        resource,
+                        "CREATE VIEW public.numeric_view WITH (security_invoker=true) "
+                        f"AS SELECT amount, ratio, rid / 1::bigint AS rid FROM {table}",
+                    )
+                    for name in (table, "public.numeric_view"):
+                        manager(resource, f"GRANT SELECT ON {name} TO pietto_query")
                     manager(
                         resource,
                         "CREATE TABLE public.fractions (amount NUMERIC(65,65))",
@@ -1037,6 +1106,8 @@ def expected(target: str, case: str, variant: str, columns: list[dict]) -> tuple
     """Expected Python rows and whether their order is declared."""
     from _pietto_execution_rows_cases import expected as rows_expected, seven_rows
 
+    if case == "float_division":
+        return [(1.0 / -1.5,), (0.4,), (None,), (None,), (None,)], False
     if case == "numeric_windows":
         if variant == "names":
             return [("5,4,3,2,1",)], False
@@ -1333,6 +1404,8 @@ def expected(target: str, case: str, variant: str, columns: list[dict]) -> tuple
 
 
 def expected_schema(case: str, variant: str, columns: list[dict]) -> list[list[Any]]:
+    if case == "float_division":
+        return [["r", "double", True]]
     if case == "numeric_windows":
         if variant == "names":
             return [["names", "string", True]]
@@ -1599,6 +1672,7 @@ def judge_target(target: str, facts: dict) -> dict[str, Any]:
                 "decimal_sum",
                 "fractions",
                 "numeric_windows",
+                "float_division",
                 "analytics",
                 "calendar",
                 "arithmetic",
@@ -1615,6 +1689,19 @@ def judge_target(target: str, facts: dict) -> dict[str, Any]:
             continue
         if compiled["status"] != "compiled":
             verdicts[key] = ["compile " + json.dumps(compiled)]
+            continue
+        if case == "float_division" and variant != "tested":
+            _, sqlstate, word = FLOAT_FAILURES[target][variant]
+            verdicts[key] = [
+                f"{route}: Float failure"
+                for route in ROUTES[target]
+                if [
+                    (fact["routes"][route].get("raised") or {}).get(name)
+                    for name in ("code", "detail", "sqlstate")
+                ]
+                != ["PIE-R3003", word, sqlstate]
+                or fact["routes"][route].get("outcome", {}).get("end") != "FAILED"
+            ]
             continue
         if case == "analytics" and variant in (
             "wide_high",
@@ -1633,7 +1720,13 @@ def judge_target(target: str, facts: dict) -> dict[str, Any]:
             primary = (
                 ["PIE-R3005", "EXECUTION_METADATA", "query", None, "ResultError"]
                 if decimal
-                else ["PIE-R3003", None, "query", "22003", "DataError"]
+                else [
+                    "PIE-R3003",
+                    "float_overflow" if variant == "spread_overflow" else None,
+                    "query",
+                    "22003",
+                    "DataError",
+                ]
             )
             raised = read.get("raised") or {}
             refused = (

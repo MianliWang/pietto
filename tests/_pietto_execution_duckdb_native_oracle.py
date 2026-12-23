@@ -511,9 +511,9 @@ def _scalar(item, row, values):
     result = ARITH[item[1]](a, b)
     if isinstance(result, float):
         if math.isinf(result):
-            raise FloatFailure("DUCKDB_FLOAT_OVERFLOW")
+            raise FloatFailure("float_overflow")
         if item[1] == "*" and result == 0.0 and a != 0.0 and b != 0.0:
-            raise FloatFailure("DUCKDB_FLOAT_UNDERFLOW")
+            raise FloatFailure("float_underflow")
     elif not INT64[0] <= result <= INT64[1]:
         raise AssertionError("an Int result outside its proved range")
     return result

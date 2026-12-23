@@ -660,12 +660,18 @@ literals, such as `price * 2.0` or `price + cost`, whose `finite_float` result
 is finite because PostgreSQL's float8 operator refuses a result outside binary64
 with SQLSTATE 22003, and also a non-zero product that rounds to zero; the
 statement may fail while PostgreSQL plans or executes it and never returns an
-infinity or a wrong value. A sign on a `Float` (`-price`, requirement kind
+infinity or a wrong value. A `*` among them also carries
+`{"underflow": "target_checked_binary64_underflow"}`, for the non-zero product
+that rounds to zero, and every `Float` `/`, two literals included, carries both
+and then `{"division_by_zero": "target_checked_binary64_division"}`, for a
+zero divisor (SQLSTATE 22012 on PostgreSQL); a PostgreSQL `Float` `%` carries
+the last alone. A sign on a `Float` (`-price`, requirement kind
 `arithmetic` with the operator `-`) and arithmetic of two `Float` literals,
 which the compiler folds, carry none, and no MySQL document carries it
-outside the MC E4 and E4B cells below. A consumer that requires a statically proved
+outside the MC E4 and E4B cells and the `Float` `/` below. A consumer that
+requires a statically proved
 finite result refuses a document with this evidence. The emission
-observation lists the token in that requirement's `evidence`.
+observation lists each token in that requirement's `evidence`.
 
 In MySQL's MC E4 cell, which the
 [language page](../language.md#mysql-float-arithmetic-cell)
@@ -701,12 +707,32 @@ nullability, between the `syntax` roles `aggregate_evaluate_open` (`CASE
 WHEN TRUE THEN `) and `aggregate_evaluate_close` (` END`) inside its
 `aggregate` range. No other role or field is added.
 
+A MySQL `Float` `/` of two finite `my_double` operands, which the
+[language page](../language.md#float-division) states, has the storage
+`my_double`, the domain `finite_float` `binary64` and the evidence above. It
+is written `CASE WHEN x IS NOT NULL AND y = 0 THEN CAST(9223372036854775807 AS
+SIGNED) + CAST(4 AS SIGNED) WHEN (x / y) = 0 AND x <> 0 THEN
+CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED) ELSE (x / y) END`,
+whose `BIGINT` sums raise error 1690: the first, whose addend 4 no other
+guard writes, for a zero divisor and the second for a quotient that rounds to
+zero. Its additive `ranges` roles are the `syntax` roles `quotient_guard_open`
+(`CASE WHEN `), `quotient_guard_present` (` IS NOT NULL AND `),
+`quotient_guard_zero` (` = 0 THEN CAST(9223372036854775807 AS SIGNED) + CAST(4
+AS SIGNED) WHEN (`), `quotient_guard_and` (`) = 0 AND `),
+`quotient_guard_underflow` (` <> 0 THEN CAST(9223372036854775807 AS SIGNED) +
+CAST(1 AS SIGNED) ELSE (`) and `quotient_guard_close` (`) END`), which open and
+close its `binary` range, with the operands read between them in the order
+`x`, `y`, `x`, `y`, `x`, `x`, `y` and each `x / y` written with the
+`arithmetic_operator` role (` / `).
+
 After `0.1.10`, a project `Float / Float` or `Float % Float` that is not
 emitted is BLOCKED with the additive PIE-B1003 detail
 `float_division_not_admitted` or `float_remainder_not_admitted`,
 located as `binary_operator_not_admitted` is and with its suggestion: a MySQL
-one (a `Float %` outside the `0.1.12` (Phase77 S15) cell that the
-[language page](../language.md) states), and a PostgreSQL one with an operand whose carrier is not the reviewed
+one (a `Float %` outside the `0.1.12` (Phase77 S15) cell, and a `Float /` whose
+guard cannot write an operand again, that the
+[language page](../language.md#float-division) states; the suggestion of this
+`/` names the operand in a `let`), and a PostgreSQL one with an operand whose carrier is not the reviewed
 finite `pg_float8` carrier, such as a `percent_rank` or `cume_dist` result
 read from another relation, whose window distribution carrier is admitted for
 comparisons but not for `/` or `%`. On either target, one with an operand

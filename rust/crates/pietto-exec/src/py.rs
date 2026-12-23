@@ -105,6 +105,19 @@ impl<'a> ArtifactFields<'a> {
         }
     }
 
+    /// How the statement's operations can fail on the target: the kind and the evidence of every
+    /// generated requirement.
+    pub fn evidence(self) -> Vec<(&'a str, &'a str)> {
+        match self {
+            Self::Project(a) => (a.generated_requirements.iter())
+                .flat_map(|item| (item.evidence.iter()).map(|way| (&*item.kind, &**way)))
+                .collect(),
+            Self::Compiled(a) => (a.generated_requirements.iter())
+                .flat_map(|item| (item.evidence.iter()).map(|way| (&*item.kind, &**way)))
+                .collect(),
+        }
+    }
+
     /// `len(artifact.fixed_values)`.
     pub fn fixed_values_len(self) -> usize {
         match self {

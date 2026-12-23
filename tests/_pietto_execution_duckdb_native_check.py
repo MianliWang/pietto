@@ -1901,7 +1901,7 @@ def _t2_shapes() -> list[tuple[str, str, Any, Any]]:
                 "C24",
                 "overflow * forward",
                 "raised",
-                _raised(detail="DUCKDB_FLOAT_UNDERFLOW"),
+                _raised(detail="float_underflow"),
             ),
             3,
         ),

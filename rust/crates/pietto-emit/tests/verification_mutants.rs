@@ -222,12 +222,28 @@ fn row_verifiers_refuse_the_oracle_mutants() {
 /// `key: Int | None`).
 #[allow(clippy::arc_with_non_send_sync)] // the plan's records are not `Send`/`Sync`
 fn mysql_artifact(directory: &str, query: &str) -> Arc<EmissionOutcome> {
+    project_artifact("mysql", directory, query)
+}
+
+/// `mysql_artifact` on either server.
+#[allow(clippy::arc_with_non_send_sync)] // the plan's records are not `Send`/`Sync`
+fn project_artifact(family: &str, directory: &str, query: &str) -> Arc<EmissionOutcome> {
+    let (release, encoding, storage, case) = if family == "mysql" {
+        (
+            "8.4.12",
+            "utf8mb4",
+            "my_bigint",
+            r#",{"key":"identifier_case","scope":"statement","value":"lower_case_table_names=0"}"#,
+        )
+    } else {
+        ("18.6", "UTF8", "pg_int8", "")
+    };
     let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(directory);
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).expect("dir");
     let field = |ordinal: usize, column: &str, nullable: bool| {
         format!(
-            r#"{{"column":"{column}","name":"{column}","ordinal":{ordinal},"representation":{{"domain":{{"kind":"int_range","max":"5","min":"0"}},"nullable":{nullable},"storage":{{"kind":"my_bigint"}}}}}}"#
+            r#"{{"column":"{column}","name":"{column}","ordinal":{ordinal},"representation":{{"domain":{{"kind":"int_range","max":"5","min":"0"}},"nullable":{nullable},"storage":{{"kind":"{storage}"}}}}}}"#
         )
     };
     let source = |name: &str| {
@@ -238,12 +254,12 @@ fn mysql_artifact(directory: &str, query: &str) -> Arc<EmissionOutcome> {
         )
     };
     let contract = format!(
-        r#"{{"environment":[{{"key":"client_encoding","scope":"statement","value":"utf8mb4"}},{{"key":"operator_environment","scope":"statement","value":"builtin_only"}},{{"key":"identifier_case","scope":"statement","value":"lower_case_table_names=0"}}],"format":"pietto.emission-contract.v1","sources":[{},{}],"target":{{"family":"mysql","release":"8.4.12"}}}}"#,
+        r#"{{"environment":[{{"key":"client_encoding","scope":"statement","value":"{encoding}"}},{{"key":"operator_environment","scope":"statement","value":"builtin_only"}}{case}],"format":"pietto.emission-contract.v1","sources":[{},{}],"target":{{"family":"{family}","release":"{release}"}}}}"#,
         source("rows"),
         source("others")
     );
     let main = format!(
-        "shape Row:\n    id: Int\n    key: Int | None\nsource rows: Row = mysql.table(\"rows\")\nsource others: Row = mysql.table(\"others\")\n{query}"
+        "shape Row:\n    id: Int\n    key: Int | None\nsource rows: Row = {family}.table(\"rows\")\nsource others: Row = {family}.table(\"others\")\n{query}"
     );
     for (file, text) in [
         (
@@ -261,7 +277,7 @@ fn mysql_artifact(directory: &str, query: &str) -> Arc<EmissionOutcome> {
         .find(|owner| owner.identity.declared_name == "result")
         .expect("result");
     let policy = ProjectSQLLiteralPolicy::PreserveLiterals;
-    match _emit_owner(&context, owner, "mysql", policy, false) {
+    match _emit_owner(&context, owner, family, policy, false) {
         Outcome::EmissionOutcome(outcome) => outcome,
         _ => panic!("not an emission outcome"),
     }
@@ -391,6 +407,65 @@ fn row_verifier_refuses_a_mysql_join_without_the_test_of_its_lateral_row() {
     let test = " WHERE NULLIF(`m1`.`c0`, `m1`.`c0`) IS NULL";
     let edits = [("lateral_row_open", "lateral_row_close", test, "")];
     assert!(!verifies_edited(&*artifact, &edits));
+}
+
+/// A PostgreSQL `add_months` CASTs its months to int4, which fails as a Float overflow does: its
+/// requirement records it where no range proves that they fit.
+#[test]
+fn a_postgres_add_months_records_the_months_that_int4_may_not_hold() {
+    for (family, months, expected) in [
+        ("postgres", "id", vec!["target_checked_signed32_narrowing"]),
+        ("postgres", "3", vec![]),
+        ("mysql", "id", vec![]),
+    ] {
+        let query = format!(
+            "query result:\n    from rows\n    select d = add_months(date_of(now()), {months})\n"
+        );
+        let outcome = project_artifact(family, "verification_months", &query);
+        let artifact = outcome.artifact.clone().expect("VERIFIED");
+        let base = artifact.base().expect("base");
+        let evidence: Vec<&str> = (base.generated_requirements.iter())
+            .flat_map(|item| item.evidence.iter().map(String::as_str))
+            .collect();
+        assert_eq!(evidence, expected, "{family} {months}");
+    }
+}
+
+/// A MySQL Float `/` verifies under its guard, neither bare nor with a zero divisor that raises
+/// as an underflow does.
+#[test]
+fn row_verifier_refuses_a_mysql_float_quotient_without_its_guard() {
+    let artifact = mysql_result(
+        "verification_float_quotient",
+        "query result:\n    from rows\n    select r = Float(id) / Float(key)\n",
+    );
+    let (x, y) = ("CAST(`s0`.`id` AS DOUBLE)", "CAST(`s0`.`key` AS DOUBLE)");
+    let raise =
+        |addend: u8| format!("THEN CAST(9223372036854775807 AS SIGNED) + CAST({addend} AS SIGNED)");
+    let zero = |addend: u8| format!(" = 0 {} WHEN (", raise(addend));
+    let underflow = raise(1);
+    let guard = format!(
+        "CASE WHEN {x} IS NOT NULL AND {y}{}{x} / {y}) = 0 AND {x} <> 0 {underflow} ELSE (",
+        zero(4)
+    );
+    let bare = [
+        ("quotient_guard_close", "quotient_guard_close", ") END", ""),
+        (
+            "quotient_guard_open",
+            "quotient_guard_underflow",
+            &*guard,
+            "",
+        ),
+    ];
+    let swapped = [(
+        "quotient_guard_zero",
+        "quotient_guard_zero",
+        &*zero(4),
+        &*zero(1),
+    )];
+    for edits in [&bare[..], &swapped[..]] {
+        assert!(!verifies_edited(&*artifact, edits));
+    }
 }
 
 /// A MySQL statement whose FULL JOIN reads a grouped relation twice, which MySQL keeps in one

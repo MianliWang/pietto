@@ -63,6 +63,7 @@ struct State {
     cleanup: String,
     primary: Option<ExecutionFailure>,
     duplicate_key: Option<RelationKey>,
+    numeric_word: Option<&'static str>,
     finalization: Option<ExecutionFailure>,
     failing_steps: Vec<&'static str>,
     cleanup_failures: Vec<ExecutionFailure>,
@@ -95,6 +96,7 @@ impl StubOwner {
             cleanup: not(),
             primary: None,
             duplicate_key: None,
+            numeric_word: None,
             finalization,
             failing_steps: cleanup.to_vec(),
             cleanup_failures: Vec::new(),
@@ -170,6 +172,9 @@ impl Owner for StubOwner {}
 impl OwnerMethods for StubOwner {
     fn duplicate_key(&self) -> Option<RelationKey> {
         self.state().duplicate_key.clone()
+    }
+    fn numeric_word(&self, _error: &Raised) -> Option<&'static str> {
+        self.state().numeric_word
     }
     fn attempt(&self) -> String {
         "stub-attempt".to_owned()
@@ -652,6 +657,29 @@ fn only_the_duplicate_refusal_carries_the_verified_key_through_cleanup() {
         assert_eq!(end.primary.as_ref(), Some(failure));
         assert_eq!(end.cleanup_failures.len(), 1);
         assert!(end.cleanup_failures[0].duplicate_key.is_none());
+    }
+}
+
+/// The owner's word for a numeric error is the detail of a statement failure alone.
+#[test]
+fn only_a_failed_statement_takes_the_owners_numeric_word() {
+    let zero = Some("float_division_by_zero");
+    for (sqlstate, word, code, expected) in [
+        ("22012", zero, "PIE-R3003", zero),
+        ("22012", None, "PIE-R3003", None),
+        ("57014", zero, "PIE-R3002", None),
+    ] {
+        let mut raised = Raised::new(("psycopg.errors", "DataError"), "translated");
+        raised.sqlstate = Some(sqlstate.to_owned());
+        let (handle, owner) = stubbed(vec![Step::Raise(raised)]);
+        owner.state().numeric_word = word;
+        let failed = attempt_failed(within(&handle, || drain(&handle)));
+        let failure = failed.failure.as_ref();
+        assert_eq!(
+            (failure.code.as_str(), failure.detail.as_deref()),
+            (code, expected)
+        );
+        assert_eq!(outcome(&handle).primary.as_ref(), Some(failure));
     }
 }
 

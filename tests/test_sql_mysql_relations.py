@@ -737,3 +737,57 @@ def test_mysql_keeps_a_relation_whose_any_reads_a_constant_through_a_full_join(
         assert ("`__pietto_full`.`__pietto_full_1` = " in body) == (join == "full")
         assert sql.count(f"(\n{body}\nLIMIT 18446744073709551615\n)") == copies
         assert ("JOIN `flagged`" in sql) == (copies == 0)
+
+
+@pytest.mark.parametrize(
+    ("step", "most"),
+    [
+        ("{x} / p", 7),
+        ("{x} / p if p != 0.0 else None", 6),
+        # MySQL SQL writes the operand of a Float `round` five times.
+        ("round({x} / p)", 3),
+    ],
+)
+def test_mysql_merges_the_relations_that_divide_and_refuses_a_longer_chain(
+    tmp_path: Path, step: str, most: int
+) -> None:
+    """A relation that a LIMIT keeps apart is stored, and MySQL stores `share` and
+    `unit`, DECIMAL quotients, with fewer digits than it computes: the chain beside
+    them stays merged, and the relation that passes the node limit is refused."""
+    source = (
+        "shape Row:\n    id: Int\n    y: Float\n    p: Float\n    n: Int\n"
+        "    cost: Decimal(10, 2)\n"
+        'source rows: Row = mysql.table("app.rows")\n'
+        "table t1:\n    from rows\n    select id, p, share = n * 1.0 / id,"
+        f" unit = cost / id, r = {step.format(x='y')}\n"
+    )
+    for n in range(2, most + 2):
+        source += (
+            f"table t{n}:\n    from t{n - 1}\n"
+            f"    select id, p, share, unit, r = {step.format(x='r')}\n"
+        )
+    run = cli_public.emit_sql(tmp_path, source, "mysql", "--format", "json")
+    names = [item["name"] for item in run.json["artifacts"]]
+    assert names == [f"t{n}" for n in range(1, most + 1)]
+    assert not any("LIMIT" in item["sql"] for item in run.json["artifacts"])
+    (refused,) = run.json["diagnostics"]
+    assert refused["code"] == "PIE-B1000"
+    assert (
+        f"RelationIR: t{most + 1}. Its SQL has more than 100000" in refused["message"]
+    )
+
+
+def test_mysql_merges_a_quotient_that_a_chain_of_lets_reads(tmp_path: Path) -> None:
+    """The first relation is not stored for the guards of the 26 quotients."""
+    lets = "".join(
+        f"    let b{n} = {f'b{n - 1}' if n > 1 else 'r'} / p\n" for n in range(1, 27)
+    )
+    source = (
+        "shape Row:\n    id: Int\n    p: Float\n    n: Int\n"
+        'source rows: Row = mysql.table("app.rows")\n'
+        "table shares:\n    from rows\n    select id, p, r = n * 1.0 / id\n"
+        f"table result:\n    from shares\n{lets}    select id, r = b26\n"
+    )
+    run = cli_public.emit_sql(tmp_path, source, "mysql", "--format", "json")
+    assert run.code == 0, run.json
+    assert not any("LIMIT" in item["sql"] for item in run.json["artifacts"])

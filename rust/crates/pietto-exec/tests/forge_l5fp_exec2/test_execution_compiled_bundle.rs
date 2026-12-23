@@ -2343,7 +2343,7 @@ mod cells {
         }
         assert_eq!(
             (all.len(), forged),
-            (39, 30),
+            (38, 30),
             "the dumped _E4B_FORGED and _E4B_UNFORGEABLE"
         );
     }

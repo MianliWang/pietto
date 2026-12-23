@@ -553,6 +553,26 @@ fn test_a_zero_root_statement_is_qualified_by_its_session_context_alone() {
     );
 }
 
+/// A view that divides can fail a statement with the SQLSTATE of the statement's own division, so
+/// the qualification says it; one that only widens an `Int` cannot.
+#[test]
+fn a_qualification_says_whether_a_source_computes_an_int_that_can_fail() {
+    let (_, _, replies) = catalog();
+    let mut row = (replies.iter())
+        .find(|reply| reply.kind == "function")
+        .expect("a function")
+        .rows[0]
+        .clone();
+    for (name, expected) in [("int8div", true), ("int48", false)] {
+        row[2] = text(name);
+        let mut called = replies.clone();
+        called.push(reply("function", vec![int(9)], vec![row.clone()]));
+        let request = zero_source_request(&["pg_catalog"]);
+        let record = SourceQualification::new(0, request, vec![], vec![], called, vec![]);
+        assert_eq!(record.computes_int(), expected, "{name}");
+    }
+}
+
 /// tests/test_execution_postgres_source_assurance.py::test_an_adbc_premise_for_a_zero_source_statement_names_pg_catalog
 #[test]
 fn test_an_adbc_premise_for_a_zero_source_statement_names_pg_catalog() {

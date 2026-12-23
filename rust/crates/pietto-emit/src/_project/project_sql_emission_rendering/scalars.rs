@@ -544,6 +544,16 @@ impl<'a> _Writer<'a> {
             self.enclose("binary", &reference, start);
             return Ok(());
         }
+        if rows::mysql_guarded_quotient(ast, family, value) {
+            let [(open_role, open), rest @ ..] = rows::MYSQL_QUOTIENT_GUARD;
+            self.syntax(open, open_role, &reference)?;
+            for (position, (role, text)) in [0, 1, 0, 1, 0, 0, 1].into_iter().zip(rest) {
+                self.operand(value, position, alias)?;
+                self.syntax(text, role, &reference)?;
+            }
+            self.enclose("binary", &reference, start);
+            return Ok(());
+        }
         let roles = OPERATORS
             .iter()
             .find(|(kind, _)| *kind == value.kind)

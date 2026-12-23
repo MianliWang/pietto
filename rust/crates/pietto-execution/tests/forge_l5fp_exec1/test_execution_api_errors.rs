@@ -243,6 +243,65 @@ fn test_a_mysql_key_scan_that_its_bound_ends_is_a_statement_timeout() {
     );
 }
 
+/// A server's numeric error gets a detail word only where one kind of failure among those that the
+/// statement records can have raised it, and none where a PostgreSQL source computes an `Int` too.
+#[test]
+fn a_numeric_error_is_named_by_the_only_failure_that_the_statement_records() {
+    use pietto_emit::_project::project_sql_emission_rows::{
+        TARGET_CHECKED_BINARY64 as OVERFLOW, TARGET_CHECKED_BINARY64_DIVISION as DIVISION,
+        TARGET_CHECKED_BINARY64_UNDERFLOW as UNDERFLOW, TARGET_CHECKED_SIGNED32 as INT4,
+        TARGET_CHECKED_SIGNED64 as INT, TARGET_CHECKED_SIGNED64_DIVISION as INT_DIVISION,
+    };
+    let quotient = [OVERFLOW, UNDERFLOW, DIVISION].map(|kind| ("arithmetic", kind));
+    let (sum, int) = (("aggregate", INT), ("arithmetic", INT));
+    let (overflow_of, underflow_of) = (("arithmetic", OVERFLOW), ("arithmetic", UNDERFLOW));
+    let guard = |addend: u8| {
+        format!(
+            "1690 (22003): BIGINT value is out of range in '(cast(9223372036854775807 as signed) + cast({addend} as signed))'"
+        )
+    };
+    let double = "1690 (22003): DOUBLE value is out of range in '(`p`.`s0`.`x` / `p`.`s0`.`y`)'";
+    let postgres = |state: &str, evidence: &[(&str, &str)], computing: bool| {
+        let mut raised = Raised::new(("psycopg.errors", "DataError"), "translated");
+        raised.sqlstate = Some(state.to_owned());
+        errors::numeric_word(&raised, evidence, computing)
+    };
+    let mysql = |text: &str, evidence: &[(&str, &str)]| {
+        let mut raised = Raised::new(("mysql.connector.errors", "DataError"), text);
+        raised.sqlstate = Some("22003".to_owned());
+        errors::numeric_word(&raised, evidence, false)
+    };
+    let (zero, overflow) = (Some("float_division_by_zero"), Some("float_overflow"));
+    let int_division = ("arithmetic", INT_DIVISION);
+    assert_eq!(postgres("22012", &quotient, false), zero);
+    assert_eq!(postgres("22012", &quotient, true), None);
+    assert_eq!(postgres("22012", &[quotient[2], int_division], false), None);
+    assert_eq!(postgres("22012", &[overflow_of], false), None);
+    // The months of an `add_months` leave int4 with an overflow's SQLSTATE, not a division's.
+    let months = ("scalar_call", INT4);
+    assert_eq!(postgres("22012", &[quotient[2], months], false), zero);
+    assert_eq!(postgres("22003", &[overflow_of, months], false), None);
+    assert_eq!(
+        postgres("22003", &[overflow_of, overflow_of], false),
+        overflow
+    );
+    assert_eq!(postgres("22003", &quotient, false), None);
+    assert_eq!(postgres("22003", &[overflow_of, int], false), None);
+    assert_eq!(postgres("22003", &[int], false), None);
+    assert_eq!(postgres("22P02", &quotient, false), None);
+    assert_eq!(mysql(&guard(4), &quotient), zero);
+    assert_eq!(mysql(&guard(1), &quotient), Some("float_underflow"));
+    assert_eq!(mysql(&guard(1), &[sum, underflow_of]), None);
+    // Only a `sum` writes the guard of an Int: any other Int operation quotes itself.
+    assert_eq!(
+        mysql(&guard(1), &[int, underflow_of]),
+        Some("float_underflow")
+    );
+    assert_eq!(mysql(&guard(2), &quotient), None);
+    assert_eq!(mysql(double, &quotient), overflow);
+    assert_eq!(mysql(double, &[int]), None);
+}
+
 /// tests/test_execution_api_errors.py::test_public_errors_carry_no_credential_or_chained_driver_exception
 ///
 /// Python cleared the ambient `PG*`/TLS/`PSYCOPG_IMPL` variables and stubbed the PyArrow pin

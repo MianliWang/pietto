@@ -926,6 +926,23 @@ fn test_the_mysql_float_arithmetic_laws_refuse_each_edited_carrier() {
             mysql_float,
         )
     };
+    let quotient = |left: &Arc<Realization>, right: &Arc<Realization>| {
+        rows::resolved_binary_realization(
+            "mysql",
+            "/",
+            "Float",
+            &unknown(),
+            left,
+            right,
+            false,
+            None,
+            None,
+            false,
+            false,
+            false,
+            false,
+        )
+    };
     let mut not_null = (*double).clone();
     not_null.nullable = BoolOrStr::Bool(false);
     assert!(rows::mysql_float_operands(&[
@@ -966,6 +983,19 @@ fn test_the_mysql_float_arithmetic_laws_refuse_each_edited_carrier() {
                 );
             }
         }
+        for (left, right) in [(&edited, &double), (&double, &edited)] {
+            assert_eq!(
+                quotient(left, right).expect_err("refused"),
+                ("PIE-B1003", "float_division_not_admitted"),
+                "{name}"
+            );
+            let refused = verify("binary", "/", &unknown(), &[left, right], false);
+            assert_eq!(
+                refused.expect_err("refused"),
+                "float division or remainder",
+                "{name}"
+            );
+        }
         let refused = verify("unary", "-", &TRUE, &[&edited], true);
         assert_eq!(
             refused.expect_err("refused"),
@@ -1002,6 +1032,18 @@ fn test_the_mysql_float_arithmetic_laws_refuse_each_edited_carrier() {
         let refused = verify("binary", operator, &unknown(), &[&double, &double], false);
         assert_eq!(refused.expect_err("unmarked"), "float literal operands");
     }
+    // A quotient stands under its own guard, so it needs no marked cell.
+    let realized = quotient(&double, &double).expect("a quotient");
+    let verified = verify("binary", "/", &unknown(), &[&double, &double], false);
+    let verified = verified.expect("a quotient");
+    assert_eq!(
+        (&realized.storage, &realized.domain),
+        (&kind("my_double"), &finite)
+    );
+    assert_eq!(
+        (&verified.storage, &verified.domain),
+        (&kind("my_double"), &finite)
+    );
     assert!(rows::float_sign("mysql", &double, &TRUE, false).is_none());
     let signed = rows::float_sign("mysql", &double, &TRUE, true).expect("a marked sign");
     assert_eq!(signed.storage, kind("my_double"));

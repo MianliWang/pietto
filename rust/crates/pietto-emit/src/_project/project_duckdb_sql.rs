@@ -107,7 +107,7 @@ pub const FLOAT_UNDERFLOW: &str = "Pietto Float underflow: a product of two non-
 
 /// A staged `Float` `/` fails where PostgreSQL's float8 division does: a zero divisor
 /// (22012) and a non-zero dividend whose quotient rounds to 0 (22003).
-pub const FLOAT_ZERO_DIVISOR: &str = "Pietto Float division by zero";
+pub const FLOAT_ZERO_DIVISOR: &str = "Pietto Float division by zero: a divisor was 0; test it first, as in y / z if z != 0.0 else None";
 
 pub const FLOAT_QUOTIENT_UNDERFLOW: &str = "Pietto Float underflow: a quotient of a non-zero Float value rounded to 0; use Int or scale the values";
 

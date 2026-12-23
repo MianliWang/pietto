@@ -966,6 +966,26 @@ than one row is the database's own runtime error: `PIE-R3003` with
 `sqlstate` `21000`, in no promised order relative to other runtime errors of
 the statement.
 
+A `Float` operation that fails its statement is `PIE-R3003` too, and its
+`detail` names what failed: `float_division_by_zero`, `float_overflow` (a
+result outside binary64) or `float_underflow` (a product or quotient of
+non-zero values that rounds to zero). `duckdb_arrow` always names it, by the
+text of its own check. A server gives one SQLSTATE to several failures, so
+`postgres_rows`, `postgres_adbc` and `mysql_rows` name it only where nothing
+else that the compiled statement records can have raised that error, and
+otherwise leave `detail` as `None`:
+
+- PostgreSQL's 22012, of a `Float` `/` or `%`, beside an `Int` `/` or `%`.
+- PostgreSQL's 22003 of any statement with a `Float` `*` or `/`, which gives an
+  overflow and an underflow alike, so `float_underflow` is a word of
+  `mysql_rows` and `duckdb_arrow` alone.
+- PostgreSQL's 22003 of another `Float` operation beside an `Int` or `Decimal`
+  result that PostgreSQL bounds, or beside an `add_months` whose months may lie
+  outside a 32-bit integer.
+- Either of them where a view or generated column that the statement reads
+  computes an `Int`.
+- A MySQL underflow beside an `Int` `sum`, whose guard raises the same text.
+
 `Failure` also has two optional keyword-only fields. When a
 [declared-key check](#declared-key-verification) finds a duplicate on
 `postgres_rows`, `postgres_adbc` or `mysql_rows`, `failure.relation` is
@@ -1872,9 +1892,9 @@ short:
   statement beyond the memory limit, `PIE-R3009` for a cancellation, `PIE-R3001` for the
   deadline) and no DuckDB message. A non-finite `Float` result of `+`, `-`,
   `*`, `/` or a guarded aggregate fails with `PIE-R3003` and the detail
-  `DUCKDB_FLOAT_OVERFLOW`. A product of two non-zero values, or a quotient of
-  a non-zero value, that rounds to 0 fails with `DUCKDB_FLOAT_UNDERFLOW`, and
-  a `/` by zero with `DUCKDB_FLOAT_DIVISION_BY_ZERO`. The failure's text is that of any
+  `float_overflow`. A product of two non-zero values, or a quotient of
+  a non-zero value, that rounds to 0 fails with `float_underflow`, and
+  a `/` by zero with `float_division_by_zero`. The failure's text is that of any
   `PIE-R3003`, and the hint for an underflow, to compute with `Int` or scale
   the values, is in the
   [route's arithmetic](spec/duckdb-arrow-route-v1.md#arithmetic). A result

@@ -21,7 +21,7 @@ use arrow_schema::SchemaRef;
 use crate::execution::_duckdb::DuckDBAttempt;
 use crate::execution::_errors::{
     AttemptFailed, ExecutionError, Failure, HandleMisuse, Raised, RequestRejected, attempt_failure,
-    batch_failure, failure, record_failure, request_failure, schema_failure,
+    batch_failure, failure, numeric_word, record_failure, request_failure, schema_failure,
 };
 use crate::execution::_query::Template;
 use crate::execution::_sqlite::SQLiteAttempt;
@@ -330,6 +330,10 @@ pub trait OwnerMethods {
     fn duplicate_key(&self) -> Option<RelationKey> {
         None
     }
+    /// The detail word of a server's numeric error ([`numeric_word`]).
+    fn numeric_word(&self, _error: &Raised) -> Option<&'static str> {
+        None
+    }
     /// `owner.open()`.
     ///
     /// # Errors
@@ -475,6 +479,10 @@ trait RouteAttempt: AttemptOwner + Send + 'static {
     fn statement_bound(&self) -> bool {
         false
     }
+    /// Whether a source of the statement computes an Int that can fail as its own operations do.
+    fn sources_compute(&self) -> bool {
+        false
+    }
 }
 
 /// A class name for the owner's `&'static` failure kind: each distinct name is leaked once.
@@ -545,6 +553,9 @@ impl RouteAttempt for PostgresExecution {
     fn duplicate_key(&self) -> Option<&RelationKey> {
         PostgresExecution::duplicate_key(self)
     }
+    fn sources_compute(&self) -> bool {
+        (self.qualification()).is_none_or(|qualification| qualification.computes_int())
+    }
     fn canceller(&self) -> Box<dyn Fn() + Send + Sync> {
         let control = self.control();
         Box::new(move || {
@@ -580,6 +591,9 @@ impl RouteAttempt for PostgresExecution {
 impl RouteAttempt for PostgresADBCExecution {
     fn duplicate_key(&self) -> Option<&RelationKey> {
         PostgresADBCExecution::duplicate_key(self)
+    }
+    fn sources_compute(&self) -> bool {
+        (self.qualification()).is_none_or(|qualification| qualification.computes_int())
     }
     fn canceller(&self) -> Box<dyn Fn() + Send + Sync> {
         let control = self.control();
@@ -718,6 +732,12 @@ impl<E: RouteAttempt> OwnerMethods for RouteOwner<E> {
     }
     fn statement_bound(&self) -> bool {
         self.owner().statement_bound()
+    }
+    fn numeric_word(&self, error: &Raised) -> Option<&'static str> {
+        let owner = self.owner();
+        let request = owner.request();
+        let evidence = request.artifact.fields().evidence();
+        numeric_word(error, &evidence, owner.sources_compute())
     }
 }
 
@@ -1031,6 +1051,9 @@ impl ResultHandle {
                 self._owner.statement_bound(),
             )
         };
+        if refusal.code == "PIE-R3003" && refusal.detail.is_none() {
+            refusal.detail = self._owner.numeric_word(&caught).map(str::to_owned);
+        }
         if refusal.code == "PIE-R2007"
             && matches!(
                 refusal.detail.as_deref(),

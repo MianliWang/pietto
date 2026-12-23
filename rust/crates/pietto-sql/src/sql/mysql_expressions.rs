@@ -50,6 +50,9 @@ pub const _COMPARISON_OPERATORS: &[(&str, &str)] = &[
     ("not like", "NOT LIKE"),
 ];
 
+/// The operator of a Float quotient that the tests of another's guard read.
+const BARE_QUOTIENT: &str = "bare /";
+
 /// py: `sql/mysql_expressions.py:75`
 pub const _BINARY_OPERATORS: &[(&str, &str)] = &[
     ("and", "AND"),
@@ -58,6 +61,7 @@ pub const _BINARY_OPERATORS: &[(&str, &str)] = &[
     ("-", "-"),
     ("*", "*"),
     ("/", "/"),
+    (BARE_QUOTIENT, "/"),
     ("%", "%"),
 ];
 
@@ -387,11 +391,18 @@ fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String
             }
             let left = _render_mysql_expression(&binary.left, true)?;
             let right = _render_mysql_expression(&binary.right, true)?;
-            format!(
-                "{} {operator} {}",
-                _number_operand(expression, &binary.left, left),
-                _number_operand(expression, &binary.right, right)
-            )
+            let left = _number_operand(expression, &binary.left, left);
+            let right = _number_operand(expression, &binary.right, right);
+            let sql = format!("{left} {operator} {right}");
+            if is_float_quotient(expression) {
+                let test = |operand: &ExpressionIR| -> SqlResultOf<String> {
+                    let bare = _render_mysql_expression(&unguarded(operand), true)?;
+                    Ok(_number_operand(expression, operand, bare))
+                };
+                guarded_quotient(&test(&binary.left)?, &test(&binary.right)?, &sql)
+            } else {
+                sql
+            }
         }
         ExpressionIR::ExpressionIRBase(_) => {
             return Err(mysql_error(format!(
@@ -401,6 +412,41 @@ fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String
         }
     };
     Ok(if nested { format!("({sql})") } else { sql })
+}
+
+/// Whether MySQL SQL writes an expression as a `guarded_quotient`.
+fn is_float_quotient(expression: &ExpressionIR) -> bool {
+    matches!(expression, ExpressionIR::BinaryIR(binary) if binary.operator == "/")
+        && is_builtin(expression, "Float")
+}
+
+/// A Float `/` that fails where PostgreSQL's does: MySQL's own gives NULL for a zero divisor and
+/// 0 for a DOUBLE quotient of a non-zero value that rounds to zero. `* 1e0` tests the quotient in
+/// DOUBLE: a column's type may be DECIMAL, whose quotient keeps the digits that MySQL computes.
+fn guarded_quotient(left: &str, right: &str, quotient: &str) -> String {
+    let raise =
+        |addend: u8| format!("CAST(9223372036854775807 AS SIGNED) + CAST({addend} AS SIGNED)");
+    format!(
+        "CASE WHEN {left} IS NOT NULL AND {right} = 0 THEN {} WHEN ({left} * 1e0 / {right}) = 0 AND {left} <> 0 THEN {} ELSE {quotient} END",
+        raise(4),
+        raise(1)
+    )
+}
+
+/// An operand as a quotient's guard tests it: its own quotients stand without their guards, which
+/// the guard's last arm holds, so a chain of `/` does not multiply its SQL at each step.
+fn unguarded(expression: &ExpressionIR) -> ExpressionIR {
+    // The check of an aggregate's argument admits no such operator, and no aggregate holds another.
+    if matches!(expression, ExpressionIR::AggregateCallIR(_)) {
+        return expression.clone();
+    }
+    match expression.map_expression_fields(unguarded) {
+        ExpressionIR::BinaryIR(mut binary) if is_float_quotient(expression) => {
+            Arc::make_mut(&mut binary).operator = BARE_QUOTIENT.to_owned();
+            ExpressionIR::BinaryIR(binary)
+        }
+        bare => bare,
+    }
 }
 
 /// py: `sql/mysql_expressions.py:306`: `rendered` with an always-null number typed as Pietto

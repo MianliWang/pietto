@@ -2824,6 +2824,58 @@ pub fn mysql_guarded_product(ast: &Ast, family: &str, operation: &SQLOperation) 
             .any(|o| _float_literal_value(ast, o).is_none())
 }
 
+/// The (role, text) tokens around the operands x, y, x, y, x, x, y of a MySQL Float `/`.
+/// MySQL's own `/` gives NULL for a zero divisor and 0.0 for a non-zero quotient that rounds to
+/// zero, where PostgreSQL's fails; it fails a quotient outside binary64 itself (1690). Only this
+/// guard writes the addend 4, by which a route names the zero divisor.
+pub const MYSQL_QUOTIENT_GUARD: [(&str, &str); 8] = [
+    ("quotient_guard_open", "CASE WHEN "),
+    ("quotient_guard_present", " IS NOT NULL AND "),
+    (
+        "quotient_guard_zero",
+        " = 0 THEN CAST(9223372036854775807 AS SIGNED) + CAST(4 AS SIGNED) WHEN (",
+    ),
+    ("arithmetic_operator", " / "),
+    ("quotient_guard_and", ") = 0 AND "),
+    (
+        "quotient_guard_underflow",
+        " <> 0 THEN CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED) ELSE (",
+    ),
+    ("arithmetic_operator", " / "),
+    ("quotient_guard_close", ") END"),
+];
+
+/// Whether one realized operation renders MYSQL_QUOTIENT_GUARD: every MySQL Float `/`.
+pub fn mysql_guarded_quotient(ast: &Ast, family: &str, operation: &SQLOperation) -> bool {
+    family == "mysql"
+        && operation.kind == "arithmetic"
+        && operation.original.operator(ast) == Some("/")
+        && operation.realization.tag == "Float"
+}
+
+/// Whether MYSQL_QUOTIENT_GUARD may repeat these operands: they read no parameter, whose `?` is
+/// one read, and no other relation, and no quotient of theirs holds another, which would multiply
+/// the SQL at each level.
+fn mysql_quotient_operands(ast: &Ast, values: &[RowValue], quotients: usize) -> bool {
+    use pietto_plan::_project::project_sql_emission_parameters::{ValueNode, value_nodes};
+    values.iter().all(|value| match value {
+        RowValue::SQLStageReference(_) | RowValue::SQLCapturedReference(_) => true,
+        RowValue::SQLNull(_) | RowValue::SQLAnchor(_) | RowValue::SQLUnary(_) => constant_of(value)
+            .is_some_and(|constant| {
+                !matches!(
+                    value_nodes(&constant).last(),
+                    Some(ValueNode::SQLParameter(_))
+                )
+            }),
+        RowValue::SQLOperation(operation) => {
+            let quotients =
+                quotients + usize::from(mysql_guarded_quotient(ast, "mysql", operation));
+            quotients < 2 && mysql_quotient_operands(ast, &operation.operands, quotients)
+        }
+        _ => false,
+    })
+}
+
 /// py: `_project/project_sql_emission_rows.py:2083`
 /// PL.82's first complete fix: a MySQL `count` of a Float operation (E4B's P6) reads it between
 /// these (role, text) tokens. MySQL counts a row without computing an argument it types
@@ -10663,6 +10715,21 @@ pub const TARGET_CHECKED_DECIMAL: &str = "target_checked_decimal_overflow";
 /// py: `_project/project_sql_emission_rows.py:7431`
 pub const TARGET_CHECKED_BINARY64: &str = "target_checked_binary64_overflow";
 
+/// A Float `*` or `/` whose non-zero result rounds to zero, which fails the statement.
+pub const TARGET_CHECKED_BINARY64_UNDERFLOW: &str = "target_checked_binary64_underflow";
+
+/// A Float `/`, or a PostgreSQL Float `%`, whose zero divisor fails the statement.
+pub const TARGET_CHECKED_BINARY64_DIVISION: &str = "target_checked_binary64_division";
+
+/// A PostgreSQL Int `/` or `%`: a zero divisor fails with a Float division's SQLSTATE and
+/// MIN / -1 with an overflow's. Kept from the project JSON: it only stops a route from naming
+/// such a failure as a Float one.
+pub const TARGET_CHECKED_SIGNED64_DIVISION: &str = "target_checked_signed64_division";
+
+/// PostgreSQL's CAST of the months of an `add_months` to int4, where no range proves that they
+/// fit: it fails with an overflow's SQLSTATE. Kept from the project JSON, as the one above.
+pub const TARGET_CHECKED_SIGNED32: &str = "target_checked_signed32_narrowing";
+
 use super::project_sql_emission_aggregation::mysql_signed_int;
 
 /// py: `_project/project_sql_emission_rows.py:7434`
@@ -10784,23 +10851,45 @@ pub fn target_checked(
 }
 
 /// py: `_project/project_sql_emission_rows.py:7497`
-/// The overflow evidence of one realized operation: a checked bigint range, or a Float `+`,
-/// `-` or `*` that no literal fold proves finite (E4; on MySQL only in an MC E4 cell).
+/// The evidence of each way one realized operation can fail its statement: a checked bigint
+/// range, a division, a narrowed argument, or a Float `+`, `-` or `*` that no literal fold proves
+/// finite (E4; on MySQL only in an MC E4 cell).
 pub fn checked_evidence(ast: &Ast, family: &str, operation: &SQLOperation) -> Vec<&'static str> {
     if target_checked(ast, family, operation) {
         return vec![TARGET_CHECKED_SIGNED64];
     }
-    if operation.kind == "arithmetic"
-        && operation.original.operator(ast) != Some("%")
-        && operation.realization.tag == "Float"
-        && operation
-            .operands
-            .iter()
-            .any(|o| _float_literal_value(ast, o).is_none())
+    if family == "postgres"
+        && operation.kind == "scalar_call"
+        && operation.original.callee_name() == Some("add_months")
+        && !proven_int_bounds(&realization_of(ast, &operation.operands[1], family))
+            .is_some_and(|(low, high)| int4_bounds(&[low, high]))
     {
-        return vec![TARGET_CHECKED_BINARY64];
+        return vec![TARGET_CHECKED_SIGNED32];
     }
-    Vec::new()
+    if operation.kind != "arithmetic" {
+        return Vec::new();
+    }
+    let folded =
+        || (operation.operands.iter()).all(|operand| _float_literal_value(ast, operand).is_some());
+    match (
+        operation.realization.tag.as_str(),
+        operation.original.operator(ast),
+    ) {
+        ("Float", Some("/")) => vec![
+            TARGET_CHECKED_BINARY64,
+            TARGET_CHECKED_BINARY64_UNDERFLOW,
+            TARGET_CHECKED_BINARY64_DIVISION,
+        ],
+        ("Float", Some("%")) if family == "postgres" => vec![TARGET_CHECKED_BINARY64_DIVISION],
+        ("Float", Some("*")) if !folded() => {
+            vec![TARGET_CHECKED_BINARY64, TARGET_CHECKED_BINARY64_UNDERFLOW]
+        }
+        ("Float", Some("+" | "-")) if !folded() => vec![TARGET_CHECKED_BINARY64],
+        ("Int", Some("/" | "%")) if family == "postgres" => {
+            vec![TARGET_CHECKED_SIGNED64_DIVISION]
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// py: `_project/project_sql_emission_rows.py:7514`
@@ -11205,6 +11294,13 @@ pub fn _binary(
         cell,
         family == "mysql" && mysql_float_arithmetic_cell(ast, &plan, expression, &values),
     )?;
+    if family == "mysql"
+        && operator == "/"
+        && tag == "Float"
+        && !mysql_quotient_operands(ast, &values, 0)
+    {
+        return Err(("PIE-B1003", "float_division_not_admitted"));
+    }
     let kind = if LOGICAL.contains(&operator) {
         "logical"
     } else {
@@ -11363,7 +11459,11 @@ pub fn resolved_binary_realization(
             ));
         }
         if operator == "%" || operator == "/" {
-            if !postgres_carriers {
+            let quotient = operator == "/"
+                && family == "mysql"
+                && extended_expressions(family)
+                && mysql_float_operands(&pair);
+            if !postgres_carriers && !quotient {
                 return Err((
                     "PIE-B1003",
                     if operator == "%" {
@@ -11373,9 +11473,10 @@ pub fn resolved_binary_realization(
                     },
                 ));
             }
+            let kind = if quotient { "my_double" } else { "pg_float8" };
             return Ok(realized(
                 "Float",
-                dict(&[("kind", "pg_float8")]),
+                dict(&[("kind", kind)]),
                 nullable,
                 dict(FINITE_FLOAT),
             ));

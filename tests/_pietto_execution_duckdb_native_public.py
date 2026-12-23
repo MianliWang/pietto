@@ -1166,7 +1166,7 @@ def current_cases(expected: dict) -> None:
     cells["C24"]["division forward"] = {
         "raised": oracle.failed(
             "PIE-R3003",
-            "DUCKDB_FLOAT_DIVISION_BY_ZERO",
+            "float_division_by_zero",
             "query",
             "InvalidInputException",
         ),

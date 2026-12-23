@@ -270,5 +270,48 @@ def test_binary_ir_renders_approved_operators(
     )
 
 
+def test_a_float_quotient_fails_where_postgresql_does(tmp_path: Path) -> None:
+    # MySQL's `/` gives NULL for a zero divisor and 0 for a DOUBLE quotient that
+    # rounds to it. A column may be a DECIMAL, whose quotient keeps the digits
+    # that MySQL computes: `* 1e0` tests the quotient in DOUBLE.
+    zero = "THEN CAST(9223372036854775807 AS SIGNED) + CAST(4 AS SIGNED)"
+    small = "THEN CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED)"
+    for value in ("ratio", "age * 1.0"):
+        x = "`ratio`" if value == "ratio" else "(`age` * 1.0)"
+        assert _selected(tmp_path, f"a = {value} / ratio") == (
+            f"SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    CASE WHEN {x} IS NOT NULL AND `ratio` = 0 {zero} "
+            f"WHEN ({x} * 1e0 / `ratio`) = 0 AND {x} <> 0 {small} "
+            f"ELSE {x} / `ratio` END AS `a`\nFROM `t`"
+        )
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        "{x} / ratio",
+        "{x} / ratio if ratio != 0.0 else None",
+        "coalesce({x} / ratio, 1.0)",
+        "-({x} / ratio)",
+        "abs({x} / ratio)",
+        "nullif({x} / ratio, 2.0)",
+        "2.0 / coalesce({x}, 1.0)",
+        "1.0 if {x} / ratio > 1.0 else 2.0",
+    ],
+)
+def test_a_chain_of_float_quotients_grows_by_one_guard_a_step(
+    tmp_path: Path, step: str
+) -> None:
+    # The tests of a guard read an inner quotient bare; only its last arm guards it.
+    guards = []
+    for length in range(1, 10):
+        lets = "".join(
+            f"    let r{n} = {step.format(x=f'r{n - 1}' if n > 1 else 'ratio')}\n"
+            for n in range(1, length + 1)
+        )
+        sql = _sql(tmp_path, f"{lets}    select:\n        a = r{length}\n")
+        guards.append(sql.count("+ CAST(4 AS SIGNED)"))
+    assert guards == list(range(1, 10))
+
+
 def test_mysql_expression_renderer_stays_out_of_the_public_sql_api() -> None:
     assert "render_mysql_expression" not in sql_api.__all__
