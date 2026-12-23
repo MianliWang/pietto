@@ -4,7 +4,6 @@
 //! error. New Boolean comparisons use an independent profile below.
 //! `ROWS_CARRIERS_VECTORS` names a full dump to run instead of the fixture sample.
 
-use std::collections::HashSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
@@ -170,10 +169,6 @@ fn cell(value: &Value) -> Option<Cell> {
     (!matches!(value, Value::Null)).then(|| tree(value))
 }
 
-fn cell_set(value: &Value) -> HashSet<Cell> {
-    items(value).iter().map(|v| cell(v).unwrap()).collect()
-}
-
 /// `[realization, None]` or `[None, [code, detail]]`.
 fn law(result: rows::Resolved) -> Value {
     match result {
@@ -326,7 +321,24 @@ fn rows_carrier_laws_match_the_oracle() {
         );
         // The dump also called the retired query-shape helpers directly.
         // Keep all scalar realization calls, including the old negative cases.
-        if matches!(name.as_str(), "MYSQL_SCALAR_CELLS" | "_mysql_cell_admits") {
+        if matches!(
+            name.as_str(),
+            "MYSQL_SCALAR_CELLS"
+                | "_mysql_cell_admits"
+                | "mysql_float_cell_carrier"
+                | "mysql_float_cell_items"
+                | "MYSQL_FLOAT_ROW_CELLS"
+        ) {
+            continue;
+        }
+        // The laws no longer ask whether two operands read rows, which MySQL refused of Floats.
+        let rows_asked = match name.as_str() {
+            "resolved_comparison_realization" => Some(6),
+            "resolved_membership_realization" => Some(4),
+            "resolved_scalar_call_realization" => Some(7),
+            _ => None,
+        };
+        if rows_asked.is_some_and(|at| a[0] == s("mysql") && flag(&a[at])) {
             continue;
         }
         // The recorded oracle predates comparisons of two Boolean carriers.
@@ -679,20 +691,8 @@ fn rows_carrier_laws_match_the_oracle() {
                     }
                 }
             }
-            "mysql_float_cell_carrier" => match rows::mysql_float_cell_carrier(&text(&a[0])) {
-                None => Value::Null,
-                Some(pietto_emit::py::StrOrInt::Str(t)) => s(&t),
-                Some(pietto_emit::py::StrOrInt::Int(n)) => big(n.into()),
-            },
             "mysql_float_key_carrier" => {
                 rows::mysql_float_key_carrier(&text(&a[0]), &text(&a[1])).map_or(Value::Null, s)
-            }
-            "MYSQL_FLOAT_ROW_CELLS" => {
-                if *rows::MYSQL_FLOAT_ROW_CELLS == cell_set(want) {
-                    want.clone()
-                } else {
-                    Value::Null
-                }
             }
             "null_cast_close" => s(&rows::null_cast_close(&text(&a[0]))),
             "resolved_binary_realization" => binary(a, &real(&a[4]), &real(&a[5])),
@@ -708,8 +708,6 @@ fn rows_carrier_laws_match_the_oracle() {
                 &real(&a[3]),
                 &real(&a[4]),
                 opt_text(&a[5]).as_deref(),
-                flag(&a[6]),
-                cell(&a[7]).as_ref(),
             )),
             "resolved_like_realization" => law(rows::resolved_like_realization(
                 &text(&a[0]),
@@ -735,7 +733,6 @@ fn rows_carrier_laws_match_the_oracle() {
                 &text(&a[1]),
                 &nullable(&a[2]),
                 &group(&a[3]),
-                flag(&a[4]),
             )),
             "resolved_cast_realization" => law(rows::resolved_cast_realization(
                 &text(&a[0]),
@@ -772,8 +769,6 @@ fn rows_carrier_laws_match_the_oracle() {
                     &nullable(&a[4]),
                     &group(&a[5]),
                     statics.as_deref(),
-                    flag(&a[7]),
-                    cell(&a[8]).as_ref(),
                     matches!(cell(&a[9]), Some(Cell::Tuple(ref t)) if t.first()==Some(&Cell::Str("lpad".to_owned()))),
                     flag(&a[10]),
                 ))
@@ -790,12 +785,6 @@ fn rows_carrier_laws_match_the_oracle() {
                     &text(&a[0]),
                     &real(&a[1]),
                 ),
-            ),
-            "mysql_float_cell_items" => Value::Array(
-                rows::mysql_float_cell_items(&cell(&a[0]).unwrap())
-                    .iter()
-                    .map(|item| s(item))
-                    .collect(),
             ),
             other => panic!("unknown call {other}"),
         }));

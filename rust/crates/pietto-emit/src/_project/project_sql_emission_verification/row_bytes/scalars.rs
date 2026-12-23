@@ -103,6 +103,54 @@ impl RowBytes<'_> {
         Ok(())
     }
 
+    /// Whether an equality must compare canonical zeros, of its constants too, which can be
+    /// `-0.0`: a MySQL Float one that reads a row, over kept rows; in a test also where it reads
+    /// the row that the test is for, or two of its operands read rows; and where two do and one
+    /// of them reads another relation.
+    pub(super) fn zeroed(&self, value: &SQLOperation) -> bool {
+        let [first, rest @ ..] = value.operands.as_slice() else {
+            return false;
+        };
+        let read = |operand: &RowValue| {
+            (rows::value_nodes(operand).iter()).any(|n| matches!(n, RowValue::SQLBlockRead(_)))
+        };
+        let pair = _reads_row(first) && rest.iter().any(_reads_row);
+        self.float(first)
+            && value.operands.iter().any(_reads_row)
+            && (self.kept_here
+                || value.operands.iter().any(|operand| self.crosses(operand))
+                || pair && (self.tested.is_some() || value.operands.iter().any(read)))
+    }
+
+    /// Whether a value in the test of a relation read does not stay within that relation's row.
+    pub(super) fn crosses(&self, value: &RowValue) -> bool {
+        let Some(tested) = &self.tested else {
+            return false;
+        };
+        rows::value_nodes(value).iter().any(|node| match node {
+            RowValue::SQLBlockRead(_) | RowValue::SQLCapturedReference(_) => true,
+            RowValue::SQLStageReference(field) => match (tested, &field.scope) {
+                (Tested::Body, _) => false,
+                (Tested::Read(own), Some(scope)) => scope.name != own.name,
+                (Tested::Read(_), None) => true,
+            },
+            _ => false,
+        })
+    }
+
+    /// Whether MySQL compares this value as a Float.
+    pub(super) fn float(&self, value: &RowValue) -> bool {
+        self.family == "mysql" && rows::realization_of(self.ast, value, "mysql").tag == "Float"
+    }
+
+    /// The canonical zero of an operand of `subject`.
+    pub(super) fn zero(&mut self, zeroed: bool, subject: &RenderSubject) -> Check<()> {
+        if zeroed {
+            self.syn("float_comparison_zero", subject, " + 0e0")?;
+        }
+        Ok(())
+    }
+
     /// The condition of an ON, a WHERE or a test. Inside an outer JOIN a MySQL semijoin or antijoin
     /// gives wrong rows, and MySQL makes one of each existence or membership test that is a
     /// conjunct of the condition once each NOT is pushed in. Beside the semijoin of a test
@@ -406,12 +454,24 @@ impl RowBytes<'_> {
                 } else {
                     (" BETWEEN ", " AND ")
                 };
+                // A range of one value finds the rows of a table by that value, and those of a
+                // kept one by a value between two of its columns.
+                // One of a source table's rows needs two constants for that.
+                let band = _reads_row(at(1)?) || _reads_row(at(2)?);
+                let zeroed = self.float(at(0)?)
+                    && operands.iter().any(_reads_row)
+                    && (self.kept_here
+                        || (self.kept_outside || !band)
+                            && operands.iter().any(|operand| self.crosses(operand)));
                 self.syn("between_open", &reference, "(")?;
                 self.ordered(value, 0, alias)?;
+                self.zero(zeroed, &reference)?;
                 self.syn("between_operator", &reference, operator)?;
                 self.ordered(value, 1, alias)?;
+                self.zero(zeroed, &reference)?;
                 self.syn("between_separator", &reference, separator)?;
                 self.ordered(value, 2, alias)?;
+                self.zero(zeroed, &reference)?;
                 self.syn("between_close", &reference, ")")?;
                 self.span("between", &reference, start);
                 return Ok(());
@@ -434,8 +494,10 @@ impl RowBytes<'_> {
                     let constant = if negated { "TRUE" } else { "FALSE" };
                     self.syn("membership_constant", &reference, constant)?;
                 } else {
+                    let zeroed = self.zeroed(value);
                     self.syn("membership_open", &reference, "(")?;
                     self.scalar(at(0)?, alias)?;
+                    self.zero(zeroed, &reference)?;
                     let operator = if negated { " NOT IN (" } else { " IN (" };
                     self.syn("membership_operator", &reference, operator)?;
                     for (position, operand) in operands.iter().skip(1).enumerate() {
@@ -443,6 +505,7 @@ impl RowBytes<'_> {
                             self.syn("membership_separator", &reference, ", ")?;
                         }
                         self.scalar(operand, alias)?;
+                        self.zero(zeroed, &reference)?;
                     }
                     self.syn("membership_close", &reference, "))")?;
                 }
@@ -579,14 +642,18 @@ impl RowBytes<'_> {
         } else {
             Self::operand
         };
+        let zeroed =
+            value.kind == "comparison" && ["==", "!="].contains(&operator) && self.zeroed(value);
         self.syn(roles[0], &reference, "(")?;
         side(self, value, 0, alias)?;
+        self.zero(zeroed, &reference)?;
         self.syn(
             roles[1],
             &reference,
             &operator_token(value, operator).ok_or("KeyError: operator")?,
         )?;
         side(self, value, 1, alias)?;
+        self.zero(zeroed, &reference)?;
         self.syn(roles[2], &reference, ")")?;
         self.span(roles[3], &reference, start);
         Ok(())

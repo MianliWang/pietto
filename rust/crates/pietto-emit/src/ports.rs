@@ -16,7 +16,7 @@ use pietto_project_core::_project::project_completed_semantics::{
     _Compiled, _CompiledRecords, CompiledScalarFact,
 };
 use pietto_project_core::ports::{
-    Cell, PyValue, Realization, RealizationDict, RowResolved, WindowStatic,
+    PyValue, Realization, RealizationDict, RowResolved, WindowStatic,
 };
 use pietto_project_core::py::BoolOrStr;
 use std::collections::{BTreeSet, HashSet};
@@ -290,26 +290,6 @@ impl pietto_project_core::ports::CompletionPort for CompletionPortImpl {
     ) -> _Compiled<bool> {
         crate::_project::project_sql_emission_rows::mysql_compiled_typed_cells(records, entry)
     }
-    fn mysql_float_cell_carrier(
-        &self,
-        representation: &str,
-    ) -> Option<pietto_project_core::ports::Cell> {
-        crate::_project::project_sql_emission_rows::mysql_float_cell_carrier(representation).map(
-            |carrier| match carrier {
-                crate::py::StrOrInt::Str(text) => pietto_project_core::ports::Cell::Str(text),
-                crate::py::StrOrInt::Int(width) => pietto_project_core::ports::Cell::Int(width),
-            },
-        )
-    }
-    fn mysql_float_cell_items(
-        &self,
-        cell: &pietto_project_core::ports::Cell,
-    ) -> Vec<pietto_project_core::ports::Cell> {
-        crate::_project::project_sql_emission_rows::mysql_float_cell_items(cell)
-            .iter()
-            .map(|carrier| pietto_project_core::ports::Cell::s(carrier))
-            .collect()
-    }
     fn mysql_float_key_carrier(&self, tag: &str, representation: &str) -> Option<String> {
         crate::_project::project_sql_emission_rows::mysql_float_key_carrier(tag, representation)
             .map(str::to_owned)
@@ -399,18 +379,9 @@ impl pietto_project_core::ports::CompletionPort for CompletionPortImpl {
         left: &Realization,
         right: &Realization,
         operator: Option<&str>,
-        rows_both_sides: bool,
-        float_cell: Option<&Cell>,
     ) -> RowResolved {
         crate::_project::project_sql_emission_rows::resolved_comparison_realization(
-            family,
-            tag,
-            nullable,
-            left,
-            right,
-            operator,
-            rows_both_sides,
-            float_cell,
+            family, tag, nullable, left, right, operator,
         )
     }
     fn resolved_conditional_realization(
@@ -442,14 +413,9 @@ impl pietto_project_core::ports::CompletionPort for CompletionPortImpl {
         tag: &str,
         nullable: &BoolOrStr,
         values: &[Arc<Realization>],
-        row_option_pair: bool,
     ) -> RowResolved {
         crate::_project::project_sql_emission_rows::resolved_membership_realization(
-            family,
-            tag,
-            nullable,
-            values,
-            row_option_pair,
+            family, tag, nullable, values,
         )
     }
     fn resolved_scalar_call_realization(
@@ -460,8 +426,6 @@ impl pietto_project_core::ports::CompletionPort for CompletionPortImpl {
         nullable: &BoolOrStr,
         values: &[Arc<Realization>],
         static_values: Option<&[Option<(String, PyValue)>]>,
-        rows_both_sides: bool,
-        float_cell: Option<&Cell>,
         leaf_operands: bool,
         mysql_checked: bool,
     ) -> RowResolved {
@@ -476,8 +440,6 @@ impl pietto_project_core::ports::CompletionPort for CompletionPortImpl {
             nullable,
             values,
             static_values,
-            rows_both_sides,
-            float_cell,
             leaf_operands,
             mysql_checked,
         )
@@ -572,8 +534,6 @@ impl pietto_project_core::ports::CompletionPort for CompletionPortImpl {
         direct_decimal_sources: bool,
         decimal_operand_origins: Option<&[Option<String>]>,
         float_values: Option<&[f64]>,
-        rows_both_sides: Option<bool>,
-        float_cell: Option<&pietto_project_core::ports::Cell>,
         mysql_checked: bool,
         mysql_remainder: bool,
     ) -> Result<Arc<Realization>, &'static str> {
@@ -598,8 +558,6 @@ impl pietto_project_core::ports::CompletionPort for CompletionPortImpl {
             direct_decimal_sources,
             decimal_operand_origins,
             float_values,
-            rows_both_sides,
-            float_cell,
             mysql_checked,
             mysql_remainder,
         )
@@ -736,26 +694,6 @@ impl pietto_project_core::ports::CompletionPort for CompletionPortImpl {
     }
     fn filtered_functions(&self) -> &'static [&'static str] {
         crate::_project::project_sql_emission_aggregation::FILTERED_FUNCTIONS
-    }
-    fn mysql_float_cell_table(&self, kind: &str) -> Option<Vec<pietto_project_core::ports::Cell>> {
-        crate::_project::project_sql_emission_rows::MYSQL_FLOAT_CELL_TABLES
-            .get(kind)
-            .map(|carriers| {
-                carriers
-                    .iter()
-                    .map(|carrier| match carrier {
-                        crate::py::StrOrInt::Str(text) => {
-                            pietto_project_core::ports::Cell::Str(text.clone())
-                        }
-                        crate::py::StrOrInt::Int(width) => {
-                            pietto_project_core::ports::Cell::Int(*width)
-                        }
-                    })
-                    .collect()
-            })
-    }
-    fn mysql_float_cell_key_widths(&self) -> &'static [i64] {
-        crate::_project::project_sql_emission_rows::MYSQL_FLOAT_CELL_KEY_WIDTHS
     }
     fn mysql_float_key_cell(&self, cell: &pietto_project_core::ports::Cell) -> bool {
         crate::_project::project_sql_emission_rows::MYSQL_FLOAT_KEY_CELLS.contains(cell)

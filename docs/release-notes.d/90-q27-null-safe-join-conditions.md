@@ -39,9 +39,7 @@ or `uuid`, now fails on the server in such an `on`.
 
 A MySQL FULL JOIN without an `==` finds the unmatched rows of its right input by a
 generated value beside the left input, because a matched row can have only NULL
-keys there. MySQL keeps `<=>`. In a MySQL project, `same_value` of two `Float`
-row values stays refused where `==` is, in an `any(...)` and in the `on` of a JOIN
-that reads a query or an earlier JOIN (PIE-B1003 `comparison_types_not_admitted`).
+keys there. MySQL keeps `<=>`.
 
 **MySQL no longer keeps a pair of NULLs that an `==` rejects.** MySQL 8.4 drops
 `a = b` where it looks `b` up in an index by `a <=> b`, so a statement with both

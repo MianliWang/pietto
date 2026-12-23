@@ -956,7 +956,7 @@ and [DuckDB projects](spec/duckdb-arrow-route-v1.md#admission).
 | `quarter`, `weekday`, `day_of_year`, `iso_year`, `iso_week`, `second`, `microsecond`, `months_between`, `add_months` of a `Timestamp`, `date_trunc` units `quarter`, `week` and `second` ([Expressions](#expressions)) | refused (PIE-B1000) | refused (PIE-B1000) | refused (PIE-B1003 `call_signature_not_admitted`; a unit `date_trunc_unit_not_admitted`; an ORDER BY key `order_expression_not_admitted`) | as PostgreSQL project |
 | `now()` ([Expressions](#expressions)) | `(statement_timestamp() AT TIME ZONE 'UTC')`, in SELECT items and WHERE | `UTC_TIMESTAMP(6)`, in SELECT items and WHERE | emitted, compiled and bound as a template | `UTC_TIMESTAMP(6)` in SELECT items and WHERE, including `date_of(now())` |
 | Always-null numbers, D-12 ([Expressions](#expressions)) | typed NULL casts | typed NULL casts | `Int` arithmetic with `None`; `Float` and `Decimal` refused | as PostgreSQL |
-| `Float` equality ([Float values](#float-values)) | comparisons, GROUP BY and direct-column DISTINCT on one source, set forms in projects only | comparisons and GROUP BY. GROUP BY beside a wide `Text` key may split `-0.0` and `0.0` | comparisons, GROUP BY, DISTINCT, ORDER BY, every set form, window `partition by` and `order by`, `string_agg` order keys and FULL JOIN equalities, also over a window `percent_rank` or `cume_dist` result | comparisons with a literal or header parameter, ordering inequalities, `in` and `not in` (a literal list only when its value or all of its options read no row, a read of a let with `capture` lines only as a SELECT item (since `0.1.12`)), `nullif`, relation ORDER BY, single-column DISTINCT on a finite DOUBLE and every set form, that one also over a window `percent_rank` or `cume_dist` result; `==`, `!=` and `same_value` of two `Float` fields in the qualified same-row, JOIN and `not any(...)` forms, and GROUP BY of one to three keys in the qualified one-source forms, of [Float values](#float-values), and `same_value` in the null-safe JOIN statements of [Expressions](#expressions); the other forms refused (PIE-B1003) |
+| `Float` equality ([Float values](#float-values)) | comparisons, GROUP BY and direct-column DISTINCT on one source, set forms in projects only | comparisons and GROUP BY. GROUP BY beside a wide `Text` key may split `-0.0` and `0.0` | comparisons, GROUP BY, DISTINCT, ORDER BY, every set form, window `partition by` and `order by`, `string_agg` order keys and FULL JOIN equalities, also over a window `percent_rank` or `cume_dist` result | comparisons, `in` and `not in`, `nullif`, relation ORDER BY, FULL JOIN equalities, single-column DISTINCT on a finite DOUBLE and every set form, that one also over a window `percent_rank` or `cume_dist` result; GROUP BY of one to three keys in the qualified one-source forms of [Float values](#float-values), and `same_value` in a JOIN `on` in the null-safe statements of [Expressions](#expressions); the other forms refused (PIE-B1003) |
 | JOIN aggregates without fan-out ([Aggregates](#aggregates-and-grouping)) | accepted | accepted | accepted | accepted; `sum(Int)` stays PIE-B1004 outside the guarded `SUM` of the [MySQL project sum(Int) forms](#mysql-project-sumint-forms), the S03 JOIN and two-level forms and MC's JOIN families among them |
 | Top-level constants and `--set` ([Top-level constants](#top-level-constants)) | literals; `DATE '...'`, `TIMESTAMP '...'` | as PostgreSQL; a `Timestamp` always with six fractional digits, a `DATETIME(6)` | literals; `CAST('...' AS pg_catalog.date)`, `CAST('...' AS pg_catalog.timestamp)` ([Constants in projects](#constants-in-projects)) | literals; `CAST('...' AS DATE)`, `CAST('...' AS DATETIME(6))` |
 | Project aggregate arguments ([Aggregates](#aggregates-and-grouping)): `count`/`count_distinct` of `Text`, `Bool`, `Float`, `Decimal`; `min`/`max` of `Float`, `Decimal`; `sum`/`avg` of `Float`; a row expression argument (`sum(qty * 2)`) | emitted (unchanged) | emitted (unchanged) | emitted, also an argument holding a scalar call over JOIN rows (`count(lower(r.label))`); direct `sum(Decimal(p, s))` emits as checked `numeric(p + 19, s)` only for `p + 19 <= 65`; Decimal `avg` and other Decimal sum shapes stay PIE-B1004 | as PostgreSQL for a single finite DOUBLE in `count_distinct` and for signed integer arithmetic such as `sum(qty * 2)`. Float `sum` and `avg` of a column are [Float totals](#float-totals). Decimal `sum` requires a single whole-source sum, a non-null unique `Int` key and `p <= 43`. A direct `sum(Int)` needs a [guarded form](#mysql-project-sumint-forms) |
@@ -1461,66 +1461,54 @@ a `VARCHAR(1000)` or wider key; a `VARCHAR(64)` key merged them). Project
 emission refuses those MySQL forms instead (see
 [project SQL emission](project-package.md#project-sql-emission)). In both
 modes a MySQL session that sets `internal_tmp_mem_storage_engine` to `MEMORY`,
-which is not the default, keeps `-0.0` and `0.0` apart in GROUP BY, DISTINCT
-and tests such as `x in r`. There a test that a `Float` equals a value, such as
-`x == 0.0`, `x in (0.0)` or `0.0 <= x <= 0.0`, can also lose rows that hold either
-zero, in every clause that filters or joins rows: `where`, `having`, `qualify`, a
-JOIN's `on` and `any`. Under a `not any` or a `not in`, the query then keeps rows
-that it should drop. Run Pietto's SQL in a session with the default, `TempTable`.
+which is not the default, keeps `-0.0` and `0.0` apart in GROUP BY and
+DISTINCT.
 
-MySQL plans its own joins and semijoins for a Float `==` whose two operands
-read rows, and a materialized semijoin beside a `VARCHAR(1000)` key returned
-outer rows twice (Phase72 B10, reproduced in Phase77). MySQL project emission
-therefore emits a `==`, `!=` or `same_value` of two Float row reads only in
-the forms its native qualification matched under this contract (since `0.1.12`,
-Phase77 S06): `a == b`, `a != b`, `not (a != b)`,
-`same_value(a, b)` or `not same_value(a, b)` of two different nullable Float
-fields of a query's one source, as one SELECT item's whole value or as the
-whole WHERE; and an INNER JOIN on `==` or `not (a != b)`, or a LEFT JOIN on
-`==`, of a nullable Float field of each of two tables, as the whole `on` or
-followed by `and` one `==` of a NOT NULL binary `Text` key of width 64 or
-1000 on each side. The query holds nothing else: no other expression,
-clause, JOIN or upstream query, no header parameter, no `let` (a relation
-alias such as `let i = items` included, read or not), no named window and no
-`def` call, but for whole SELECT items over its JOIN forms that are each one
-`Float` `+`, `-` or `*` of a field and a literal, one `+` or `*` of two
-fields, or one `-` of a field; those hold at most nine expressions beyond one
-for each item. Its other SELECT items read a non-null `Int` (BIGINT) field,
-and beside a WHERE or a JOIN also a nullable Float field. Its sources have,
-selected or not (the CTE of a WHERE or a JOIN writes them all), exactly the
-fields of the qualification's tables in their order: a non-null `Int`
-(BIGINT) and two nullable Floats for a same-row form; a non-null `Int`
-(BIGINT), a nullable Float and NOT NULL binary `Text` fields of width 64 and
-1000 for each JOIN input. One more form matched (since `0.1.12`, Phase77 R02):
-a WHERE that is all `not any(z.v == o.v for z in i)`, or
-`not any(z.v == o.v and z.k == o.k for z in i)`, over a nullable Float
-field of the outer source `o` and of another table `i`, the `==` of a NOT
-NULL binary `Text` key of width 64 or 1000 on each side after the Float
-one, operands in either order. Its query holds nothing else and selects
-only `o`'s `Int` (BIGINT) and Float fields; `o` has, in any order, exactly
-a non-null `Int` (BIGINT), a nullable Float and NOT NULL binary `Text`
-fields of width 64 and 1000, and `i`'s other fields are free. The one `let`
-it may declare is a relation alias of `i` that the `any(...)` reads (`let z
-= i` with `for z in z`). A `same_value` of two Float fields also emits in
-the `on` of an INNER, LEFT or RIGHT JOIN of two sources
-([Expressions](#expressions)). Every other form,
-`any(...)` and every other `not any(...)` included, is PIE-B1003
-`comparison_types_not_admitted`.
-A statement of these forms that emission refuses for another reason, such
-as an output label past 256 characters, reports the blockers it has
-without the forms, this PIE-B1003 included.
+<a id="mysql-float-equality"></a>MySQL compares two Float columns by value, but
+it finds a Float in a temporary table in `MEMORY` by its bits, where `-0.0` and
+`0.0` differ, and a semijoin that it stores in one beside a `VARCHAR(1000)` key
+returned outer rows twice. Where MySQL may look one side of an equality up in a
+table that it fills for the statement, the SQL of both modes therefore compares
+the sums with zero, which are `0.0` for both zeros. A project writes
+``(`t0`.`c1` + 0e0 = `t1`.`c1` + 0e0)`` and a single file
+``(`o`.`x` + 0.0) = (`a`.`x` + 0.0)``. That holds
 
-A Float `value in r` or `value not in r` whose `r` is a let with `capture`
-lines is a correlated IN subquery, which MySQL may flatten into a semijoin:
-materialized beside a `VARCHAR(1000)` key, MySQL 8.4.12 returned the outer
-rows of `-0.0` and `0.0` twice (the Phase77 R01 cells). MySQL project
-emission therefore refuses every such read written in a WHERE, whatever its
-key, operator or nullability, with PIE-B1003
-`membership_types_not_admitted` at the read (`0.1.11` emitted it). As a
-SELECT item, and over a let without `capture` lines or a source, the read
-emits on both dialects as before, and PostgreSQL emits every form. A
-statement that emission refuses for another reason reports the blockers it
-has without this one.
+- over the rows of a relation that MySQL stores
+  ([which ones](#mysql-relations-that-a-statement-reads-twice)), read at once or
+  through relations that MySQL merges, for each `==`, `!=`, `same_value`, `in`
+  or `not in` that reads one of their Float values, also beside a literal or a
+  parameter, and for a range that reads one, `a <= x <= b` or `x <= a <= y`,
+  which MySQL looks up where both bounds are one value;
+- inside an `any(...)`, a let with `capture` lines or a LATERAL one, for an
+  equality, or a list of `in` or `not in`, that compares two operands that each
+  read a row, or that reads the row outside, also beside a constant, such as
+  `a.x` in `any(o.id == a.id and a.x == 0.0 for o in b)`; and for a range of
+  that row's value between two constants;
+- beside an operand that reads another relation, such as `scalar r.x`, where
+  the other operand reads a row.
+
+Each operand of such a comparison takes the zero, a constant and the bounds of
+a range too, because a constant can be `-0.0`. A single file also compares a
+Float with an Int or a Decimal column, which it
+[casts to DOUBLE](#mysql-comparisons-of-two-types), and adds zero to the Float
+alone: in an `any(...)` also to a constant such as `-Float(0)` beside such a column
+of the row outside. A DECIMAL has no `-0.0`, so a Float literal, which a single
+file writes as one, takes no zero, nor does a Float that MySQL computes as one.
+MySQL makes no semijoin table with a literal as the key of a Float, so in an
+`any(...)` the row outside keeps its column beside a literal, unless MySQL stores
+that row's relation.
+
+In a project `x in r` and `x not in r` always compare the sums, also for a
+literal `x`. Any other equality over the rows of source tables, joined or not,
+compares the columns, so MySQL can use an index on them. That includes, in an
+`any(...)` or a let, the rows of the source table that it reads beside a
+constant: `o.x == 0.0` in `any(o.id == a.id and o.x == 0.0 for o in b)`. MySQL
+uses no index for a sum: an `any(o.x == a.x for o in b)` reads all rows of `b`
+once, or for each row of `a` where nothing else ties the two. Add an equality
+of an `Int` or `Text` key where there is one, or compare in a JOIN. Write a test
+of the row outside before the `any`: `a.x == 0.0 and any(o.id == a.id for o in b)`
+keeps its column. Any other ordering comparison finds nothing by its bits and
+keeps the column.
 
 MySQL deduplicates GROUP BY rows in an internal temporary table, which kept
 `-0.0` and `0.0` apart beside a `VARCHAR(1000)` key. MySQL project emission
@@ -2920,7 +2908,7 @@ write a direct equality such as `orders.customer_id == customers.id`, or
 `same_value(orders.customer_id, customers.id)` to match two NULL keys too.
 Each additional condition must also compare a field from each side using
 `==` or `same_value`, joined with `and`. Both fields must have the same type and a
-supported comparison representation. These include `Int`, `Bool`, `Text`,
+supported comparison representation. These include `Int`, `Float`, `Bool`, `Text`,
 matching `Decimal(p, s)`, `Date`, `Timestamp`, `UUID` and `Bytes` keys; a `Text`
 key of a MySQL `TEXT` column is refused (PIE-B1003 `full_join_not_admitted`).
 The usual source, comparison and output checks still apply. A disjunction
@@ -3758,8 +3746,8 @@ block stay inside its CTE and no IN subquery carries a LIMIT; under
 `(NOT EXISTS (SELECT 1 FROM <block> AS e<n> WHERE e<n>.<column> = value) AND
 NOT EXISTS (SELECT 1 FROM <block> AS e<n> WHERE e<n>.<column> IS NULL) AND
 (value IS NOT NULL OR NOT EXISTS (SELECT 1 FROM <block> AS e<n>)))`
-([Rewrite rules](#rewrite-rules)). On MySQL a `Float` read of a let with
-`capture` lines emits only as a SELECT item (see [Float values](#float-values)).
+([Rewrite rules](#rewrite-rules)). On MySQL a `Float` read compares the sums
+of both sides with zero ([Float values](#mysql-float-equality)).
 
 In an EXPLICIT_MODULES project a typed VALUES body is also the body of a
 top-level table or query. It is its own zero-input relation, read by `from`, a
@@ -5425,11 +5413,8 @@ wherever it admits a built-in call: a select item, WHERE,
 operand pairs that `==` admits there. On PostgreSQL and MySQL, `Bool` operands support all six
 comparisons and `same_value` when both represent Boolean values. False
 sorts before True. Each ordinary comparison gives NULL for a NULL operand. `same_value` always gives a Boolean.
-It emits a `Float` `same_value` exactly where it emits a `Float` `==`: on
-PostgreSQL, and on MySQL only beside an operand that reads no row, such as
-`same_value(ratio, 1.5)`, written with `<=>`; a MySQL `same_value` of two
-row `Float` operands is PIE-B1003 `comparison_types_not_admitted`, as
-their `==` is, but in the `on` of a JOIN of two sources. On MySQL, a
+It emits a `Float` `same_value` exactly where it emits a `Float` `==`; MySQL
+writes `<=>`. On MySQL, a
 `same_value` value that is a GROUP BY key (`let k = same_value(a, b)`,
 `group by k`) or a SELECT DISTINCT column, also when that value is read
 through a `let` name, a named relation (`from t0`, also after a JOIN or
@@ -5486,11 +5471,9 @@ whose `v` is `None` pairs with every right row whose `v` is `None`, so test
 a non-null field of the right side instead.
 
 A `Float` compares as Python floats do: `-0.0` and `0.0` match and each row
-keeps its own bits. A MySQL project takes a `same_value` of two `Float` row
-values in the `on` of an INNER, LEFT or RIGHT JOIN of two sources; in the `on`
-of a JOIN that reads a query or an earlier JOIN, and in an `any(...)` in an
-`on`, it is PIE-B1003 `comparison_types_not_admitted`, as `==` is, because a
-MySQL table in memory keeps `-0.0` and `0.0` apart. A query
+keeps its own bits. Where MySQL may keep `-0.0` and `0.0` apart, `same_value`
+compares [the sums with zero](#mysql-float-equality), as `==` does, and then
+needs no `COALESCE` beside an `==`. A query
 header parameter is not yet a `same_value` operand: `where same_value(a, k)`
 is PIE-S2355 (`Query parameters are not available in this position`), while
 `where a == k` is admitted. A `having` condition admits no function call, so

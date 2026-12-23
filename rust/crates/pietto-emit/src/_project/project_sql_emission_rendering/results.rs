@@ -78,7 +78,7 @@ pub fn _result_select(w: &mut _Writer<'_>, body: &RowResultBody) -> Raises<()> {
     if inline_body(&unit) {
         // A capturing let's projection is the derived relation it orders.
         w.syntax("(", "inline_open", &reference)?;
-        _row_select(w, &scan.body)?;
+        _unit_select(w, &unit)?;
         w.syntax(")", "inline_close", &reference)?;
     } else {
         w.unit_read(&unit, "stage_reference", &reference)?;

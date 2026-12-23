@@ -190,7 +190,7 @@ impl RowBytes<'_> {
                 let mut copied = false;
                 if _inline_body(&unit) {
                     self.syn("inline_open", &reference, "(")?;
-                    self.select(&scan.body)?;
+                    self.unit_select(&unit)?;
                     self.syn("inline_close", &reference, ")")?;
                 } else {
                     copied = self.unit_read(&unit, "stage_reference", &reference)?;

@@ -443,7 +443,7 @@ pub fn refused_full_way(
     typed: bool,
 ) -> String {
     let fields = if family == "mysql" {
-        "fields of its two sides that have one type other than Float and are no `TEXT` columns"
+        "fields of its two sides that have one type and are no `TEXT` columns"
     } else {
         "two Int or two Float fields of its two sides"
     };
@@ -896,6 +896,7 @@ pub fn full_admissible(
                 left.tag == right.tag
                     && [left, right].into_iter().all(|v| match v.tag.as_str() {
                         "Int" | "Bool" | "Text" => grouping::mysql_distinct_member(v),
+                        "Float" => rows::float_carrier(v, Some(family), true),
                         "Decimal" => {
                             rows::_decimal_parameters(family, v).is_some()
                                 && left.storage == right.storage

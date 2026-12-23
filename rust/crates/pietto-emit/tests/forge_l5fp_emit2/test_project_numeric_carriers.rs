@@ -132,7 +132,6 @@ struct Options<'a> {
     direct: bool,
     origins: Option<&'a [Option<String>]>,
     floats: Option<(f64, f64)>,
-    rows_both_sides: Option<bool>,
 }
 
 fn binary(
@@ -180,8 +179,6 @@ fn verified(
         options.direct,
         options.origins,
         options.floats,
-        options.rows_both_sides,
-        None,
         false,
         false,
     )
@@ -463,31 +460,6 @@ fn test_a_bigint_range_wholly_outside_signed_64_stays_refused() {
     let bottom = point("pg_int8", i64::MIN);
     let edge = 1i128 << 63;
     assert!(rows::_unary_int("postgres", &bottom, edge, edge, &NOT_NULL, false).is_none());
-}
-
-/// tests/test_project_numeric_carriers.py::test_the_comparison_row_read_fact_is_required
-///
-/// The first refusal (`resolved_comparison_realization` called without `rows_both_sides`, a
-/// `TypeError`) is type-enforced: the Rust parameter is a required `bool`.
-#[test]
-fn test_the_comparison_row_read_fact_is_required() {
-    let finite = Dict::from([
-        ("kind".to_owned(), text("finite_float")),
-        ("format".to_owned(), text("binary64")),
-    ]);
-    let value = realization("Float", storage("my_double"), finite, None);
-    assert_refused(
-        verified(
-            "mysql",
-            "comparison",
-            Some("=="),
-            "Bool",
-            false,
-            &[&value, &value],
-            &Options::default(),
-        ),
-        "comparison row reads",
-    );
 }
 
 /// tests/test_project_numeric_carriers.py::test_decimal_int_product_uses_its_own_digits_bound
@@ -876,9 +848,11 @@ fn test_float_equivalence_admits_postgres_keys_and_order_each_finite() {
         }));
         let admissible = |family| joins::full_admissible(&case.ast, &[], Some(&full), family);
         assert_eq!(admissible("postgres").is_none(), admitted, "{name}");
+        let refused = Some(("PIE-B1003", "full_join_not_admitted"));
         assert_eq!(
             admissible("mysql"),
-            Some(("PIE-B1003", "full_join_not_admitted"))
+            refused.filter(|_| !matches!(name, "my" | "my_distribution")),
+            "{name}"
         );
         assert_eq!(
             verification::_float_carrier(&value, Some("postgres"), false),

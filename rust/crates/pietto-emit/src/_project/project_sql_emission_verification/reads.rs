@@ -87,7 +87,6 @@ pub fn _verify_block_membership(
     state: &mut State,
     reference_type: rows::ReferenceNode,
 ) -> Check<Arc<Realization>> {
-    let plan = request.plan().map_err(|_| "ValueError")?;
     let expected = expression_use(expression).and_then(|r| columns.get(&ReadKey::of(r)));
     let target = &value.target;
     let E::ProjectSQLRelationMembership(membership) = expression else {
@@ -172,23 +171,9 @@ pub fn _verify_block_membership(
         "Bool",
         &BoolOrStr::Bool(true),
         &[left.clone(), candidate],
-        false,
     ) {
         Ok(checked) if _same_realization(&value.realization, &checked) => {}
         _ => return Err("membership read realization"),
-    }
-    // R01 (rows.mysql_float_memberships), read again from the plan: MySQL emits a Float read
-    // of a let with capture lines only as a SELECT item, unless emission derives as main.
-    if request.family == "mysql"
-        && !rows::AS_MAIN.with(std::cell::Cell::get)
-        && left.tag == "Float"
-        && plan
-            .captures
-            .iter()
-            .any(|c| Arc::ptr_eq(&c.inner, &expected.r#use.producer))
-        && site_role(expression) != ProjectSQLExpressionRole::Select
-    {
-        return Err("membership read correlated Float");
     }
     Ok(value.realization.clone())
 }

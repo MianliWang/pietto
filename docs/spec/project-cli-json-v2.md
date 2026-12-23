@@ -1639,15 +1639,22 @@ and unreviewed coercions remain refused.
 A finite Float compares, groups, deduplicates, orders and joins by Float
 equality (`-0.0 == 0.0`) on PostgreSQL, in every set form included; after
 `0.1.10` it is also a window partition and order key, a `string_agg` order
-key and a FULL JOIN equality there. On MySQL, comparisons with a literal or a
-header parameter, ordering inequalities, `in` and `not in` (a literal list
-only when its value or all of its options read no row), `nullif`, relation
-ORDER BY and every set form emit, and, since `0.1.12`, so do a Float GROUP BY key in
-the one-source forms and an `==`, `!=` or `same_value` between two row reads
-in the same-row and JOIN forms that
+key and a FULL JOIN equality there. On MySQL, comparisons, `in` and `not in`,
+`nullif`, FULL JOIN equalities, relation
+ORDER BY and every set form emit, and, since `0.1.12`, so does a Float GROUP BY key in
+the one-source forms that
 [Float values](../language.md#float-values) lists; every other Float GROUP
-BY, DISTINCT and `==`, `!=` or `same_value` between two row reads is BLOCKED with `PIE-B1003`. A window
+BY and DISTINCT is BLOCKED with `PIE-B1003`. A window
 `percent_rank`/`cume_dist` result compares on both targets; both
 take it in every set form; after `0.1.10` PostgreSQL also takes it as a
 DISTINCT, GROUP BY, ORDER and window key, which MySQL keeps BLOCKED. A merged row shows
 the value of some member of its class.
+
+Where MySQL may look one side of a Float `==`, `!=`, `same_value`, `in` or
+`not in`, or a value of a range, up in a temporary table, each operand
+is written `x + 0e0`
+([where](../language.md#mysql-float-equality)). The additive `ranges` role is
+the `syntax` role `float_comparison_zero` (` + 0e0`), whose subject is that of
+the comparison; it stands after each operand, a constant and the bounds of a
+range among them, and, in a relation read `x in r`, after `x` and after the
+column of `r`.

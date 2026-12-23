@@ -1429,20 +1429,10 @@ id = "RG-MSGS-1"
 category = "KNOWN_DIFFERENCE"
 between = "anchor~current"
 cells = [
-    "api.compiler::compile-all-sql::project/F_float_values/fj_inner/mysql::E0",
-    "api.compiler::compile-all-sql::project/F_float_values/fj_left/mysql::E0",
-    "api.compiler::compile-all-sql::project/F_float_values/fx_any/mysql::E0",
-    "api.compiler::compile-all-sql::project/F_float_values/fx_not_any/mysql::E0",
     "api.compiler::compile-all-sql::project/V_aggregate_blocked/sum_hidden_right/mysql::E0",
-    "api.compiler::compile-all-sql::project/V_row_blocked/float_comparison/mysql::E0",
     "api.compiler::compile-all-sql::project/V_set_blocked/type_mismatch/mysql::E0",
     "api.compiler::compile-all-sql::project/V_set_blocked/type_mismatch/postgres::E0",
-    "api.compiler::compile-sql::project/F_float_values/fj_inner/mysql::E0",
-    "api.compiler::compile-sql::project/F_float_values/fj_left/mysql::E0",
-    "api.compiler::compile-sql::project/F_float_values/fx_any/mysql::E0",
-    "api.compiler::compile-sql::project/F_float_values/fx_not_any/mysql::E0",
     "api.compiler::compile-sql::project/V_aggregate_blocked/sum_hidden_right/mysql::E0",
-    "api.compiler::compile-sql::project/V_row_blocked/float_comparison/mysql::E0",
     "api.compiler::compile-sql::project/V_set_blocked/type_mismatch/mysql::E0",
     "api.compiler::compile-sql::project/V_set_blocked/type_mismatch/postgres::E0",
     "file.check::json-h-b19a12401498::harvest/003c6e456962e330::E0",
@@ -2586,45 +2576,20 @@ cells = [
     "project.check.check::text-tree::harvest-project/ffb428f9c6e70acb::E0",
     "project.check.check::text::project/V_set_blocked/type_mismatch/mysql::E0",
     "project.check.check::text::project/V_set_blocked/type_mismatch/postgres::E0",
-    "project.emit.bundle::compile-query-export::project/F_float_values/fj_inner/mysql::E0",
-    "project.emit.bundle::compile-query-export::project/F_float_values/fj_left/mysql::E0",
-    "project.emit.bundle::compile-query-export::project/F_float_values/fx_any/mysql::E0",
-    "project.emit.bundle::compile-query-export::project/F_float_values/fx_not_any/mysql::E0",
     "project.emit.bundle::compile-query-export::project/V_aggregate_blocked/sum_hidden_right/mysql::E0",
-    "project.emit.bundle::compile-query-export::project/V_row_blocked/float_comparison/mysql::E0",
     "project.emit.bundle::compile-query-export::project/V_set_blocked/type_mismatch/mysql::E0",
     "project.emit.bundle::compile-query-export::project/V_set_blocked/type_mismatch/postgres::E0",
-    "project.emit.mysql::all-json::project/F_float_values/fj_inner/mysql::E0",
-    "project.emit.mysql::all-json::project/F_float_values/fj_left/mysql::E0",
-    "project.emit.mysql::all-json::project/F_float_values/fx_any/mysql::E0",
-    "project.emit.mysql::all-json::project/F_float_values/fx_not_any/mysql::E0",
     "project.emit.mysql::all-json::project/V_aggregate_blocked/sum_hidden_right/mysql::E0",
-    "project.emit.mysql::all-json::project/V_row_blocked/float_comparison/mysql::E0",
     "project.emit.mysql::all-json::project/V_set_blocked/type_mismatch/mysql::E0",
-    "project.emit.mysql::all-output::project/F_float_values/fj_inner/mysql::E0",
-    "project.emit.mysql::all-output::project/F_float_values/fj_left/mysql::E0",
-    "project.emit.mysql::all-output::project/F_float_values/fx_any/mysql::E0",
-    "project.emit.mysql::all-output::project/F_float_values/fx_not_any/mysql::E0",
     "project.emit.mysql::all-output::project/V_aggregate_blocked/sum_hidden_right/mysql::E0",
-    "project.emit.mysql::all-output::project/V_row_blocked/float_comparison/mysql::E0",
     "project.emit.mysql::all-output::project/V_set_blocked/type_mismatch/mysql::E0",
     "project.emit.mysql::h-028cf8727181::harvest/3bee0ab25d7f89f6::E0",
     "project.emit.mysql::h-058b6ebd5a67::harvest/3bee0ab25d7f89f6::E0",
     "project.emit.mysql::h-6356f94e75f4::harvest/4bdae7f0d28de11e::E0",
     "project.emit.mysql::h-ce155cd3e870::harvest/4bdae7f0d28de11e::E0",
-    "project.emit.mysql::json::project/F_float_values/fj_inner/mysql::E0",
-    "project.emit.mysql::json::project/F_float_values/fj_left/mysql::E0",
-    "project.emit.mysql::json::project/F_float_values/fx_any/mysql::E0",
-    "project.emit.mysql::json::project/F_float_values/fx_not_any/mysql::E0",
     "project.emit.mysql::json::project/V_aggregate_blocked/sum_hidden_right/mysql::E0",
-    "project.emit.mysql::json::project/V_row_blocked/float_comparison/mysql::E0",
     "project.emit.mysql::json::project/V_set_blocked/type_mismatch/mysql::E0",
-    "project.emit.mysql::text::project/F_float_values/fj_inner/mysql::E0",
-    "project.emit.mysql::text::project/F_float_values/fj_left/mysql::E0",
-    "project.emit.mysql::text::project/F_float_values/fx_any/mysql::E0",
-    "project.emit.mysql::text::project/F_float_values/fx_not_any/mysql::E0",
     "project.emit.mysql::text::project/V_aggregate_blocked/sum_hidden_right/mysql::E0",
-    "project.emit.mysql::text::project/V_row_blocked/float_comparison/mysql::E0",
     "project.emit.mysql::text::project/V_set_blocked/type_mismatch/mysql::E0",
     "project.emit.postgres::all-json::project/V_set_blocked/type_mismatch/postgres::E0",
     "project.emit.postgres::all-output::project/V_set_blocked/type_mismatch/postgres::E0",
@@ -2843,7 +2808,7 @@ cells = [
     "project.explain::text::project/V_set_blocked/type_mismatch/mysql::E0",
     "project.explain::text::project/V_set_blocked/type_mismatch/postgres::E0",
 ]
-match = { count = 1413, ids_sha256 = "7c733fb23532e24dc592acf0a82314f2fe1d1adeae2ad60fcd8c1f8b11194d22" }
+match = { count = 1378, ids_sha256 = "6ba85f111d2755978ecc6cf141c70be15ea0255e3bd9e6a746c5344d00ba6724" }
 approved = { by = "lead", record = "int-10 dispatch 2026-12-21: approved for the merged tree (lane msgs round 3 and its check's five repairs); 4 cells to RG-P90-1, c1 port of lane fan-out 2026-12-22" }
 reproducer = "tests/test_semantic_sum_avg_semantics.py::test_sum_avg_refusals_state_the_rule_and_the_way"
 reason = "Message text only (lane msgs, 90-p76): the message, the JSON suggestion and, for the located PostgreSQL and MySQL project blockers, the location of PIE-S2102, S2103, S2105, S2308, S2312, S2314, S2315, S2318, S2319, S2330, S2333, S2343, S2369, S2803 and S2381 and of the PIE-B1003 and PIE-B1004 details comparison_types_not_admitted, join_shape_not_admitted, field_meaning_not_admitted, decimal_aggregate_range_proof_missing and sum_range_proof_missing; PIE-S2321 beside a PIE-S2315 output and the slice follow-on blockers beside a located join_shape blocker are dropped. Codes, severities, order, JSON keys, exit codes and SQL bytes are unchanged: each cell, rerun with the pre-merge and the merged install, differs only in those items or, for a bundle, in the build's identity. Four lsp sessions leave RG-0002 for this row, since their stdout now differs beyond the version."
@@ -8063,13 +8028,9 @@ cells = [
     "api.compiler::compile-all-sql::project/F_float_values/fi_all/mysql::E0",
     "api.compiler::compile-all-sql::project/F_float_values/fi_distinct/mysql::E0",
     "api.compiler::compile-all-sql::project/F_float_values/fi_negative/mysql::E0",
-    "api.compiler::compile-all-sql::project/F_float_values/fj_inner/mysql::E0",
-    "api.compiler::compile-all-sql::project/F_float_values/fj_left/mysql::E0",
     "api.compiler::compile-all-sql::project/F_float_values/fu_left_right/mysql::E0",
     "api.compiler::compile-all-sql::project/F_float_values/fu_negative/mysql::E0",
     "api.compiler::compile-all-sql::project/F_float_values/fv_union/mysql::E0",
-    "api.compiler::compile-all-sql::project/F_float_values/fx_any/mysql::E0",
-    "api.compiler::compile-all-sql::project/F_float_values/fx_not_any/mysql::E0",
     "api.compiler::compile-all-sql::project/L_emission_blocked/bool_domain/mysql::E0",
     "api.compiler::compile-all-sql::project/L_emission_blocked/bool_domain/postgres::E0",
     "api.compiler::compile-all-sql::project/L_emission_blocked/decimal_mismatch/mysql::E0",
@@ -8108,7 +8069,6 @@ cells = [
     "api.compiler::compile-all-sql::project/V_aggregate_blocked/sum_hidden_right/mysql::E0",
     "api.compiler::compile-all-sql::project/V_result_blocked/hidden_strict_fd/mysql::E0",
     "api.compiler::compile-all-sql::project/V_result_blocked/hidden_strict_fd/postgres::E0",
-    "api.compiler::compile-all-sql::project/V_row_blocked/float_comparison/mysql::E0",
     "api.compiler::compile-all-sql::project/V_set_blocked/float_intersect_all/mysql::E0",
     "api.compiler::compile-all-sql::project/V_set_blocked/physical_mismatch/mysql::E0",
     "api.compiler::compile-all-sql::project/V_set_blocked/physical_mismatch/postgres::E0",
@@ -8128,13 +8088,9 @@ cells = [
     "api.compiler::compile-sql::project/F_float_values/fi_all/mysql::E0",
     "api.compiler::compile-sql::project/F_float_values/fi_distinct/mysql::E0",
     "api.compiler::compile-sql::project/F_float_values/fi_negative/mysql::E0",
-    "api.compiler::compile-sql::project/F_float_values/fj_inner/mysql::E0",
-    "api.compiler::compile-sql::project/F_float_values/fj_left/mysql::E0",
     "api.compiler::compile-sql::project/F_float_values/fu_left_right/mysql::E0",
     "api.compiler::compile-sql::project/F_float_values/fu_negative/mysql::E0",
     "api.compiler::compile-sql::project/F_float_values/fv_union/mysql::E0",
-    "api.compiler::compile-sql::project/F_float_values/fx_any/mysql::E0",
-    "api.compiler::compile-sql::project/F_float_values/fx_not_any/mysql::E0",
     "api.compiler::compile-sql::project/L_emission_blocked/bool_domain/mysql::E0",
     "api.compiler::compile-sql::project/L_emission_blocked/bool_domain/postgres::E0",
     "api.compiler::compile-sql::project/L_emission_blocked/decimal_mismatch/mysql::E0",
@@ -8173,7 +8129,6 @@ cells = [
     "api.compiler::compile-sql::project/V_aggregate_blocked/sum_hidden_right/mysql::E0",
     "api.compiler::compile-sql::project/V_result_blocked/hidden_strict_fd/mysql::E0",
     "api.compiler::compile-sql::project/V_result_blocked/hidden_strict_fd/postgres::E0",
-    "api.compiler::compile-sql::project/V_row_blocked/float_comparison/mysql::E0",
     "api.compiler::compile-sql::project/V_set_blocked/float_intersect_all/mysql::E0",
     "api.compiler::compile-sql::project/V_set_blocked/physical_mismatch/mysql::E0",
     "api.compiler::compile-sql::project/V_set_blocked/physical_mismatch/postgres::E0",
@@ -8212,13 +8167,9 @@ cells = [
     "project.emit.bundle::compile-query-export::project/F_float_values/fi_all/mysql::E0",
     "project.emit.bundle::compile-query-export::project/F_float_values/fi_distinct/mysql::E0",
     "project.emit.bundle::compile-query-export::project/F_float_values/fi_negative/mysql::E0",
-    "project.emit.bundle::compile-query-export::project/F_float_values/fj_inner/mysql::E0",
-    "project.emit.bundle::compile-query-export::project/F_float_values/fj_left/mysql::E0",
     "project.emit.bundle::compile-query-export::project/F_float_values/fu_left_right/mysql::E0",
     "project.emit.bundle::compile-query-export::project/F_float_values/fu_negative/mysql::E0",
     "project.emit.bundle::compile-query-export::project/F_float_values/fv_union/mysql::E0",
-    "project.emit.bundle::compile-query-export::project/F_float_values/fx_any/mysql::E0",
-    "project.emit.bundle::compile-query-export::project/F_float_values/fx_not_any/mysql::E0",
     "project.emit.bundle::compile-query-export::project/L_emission_blocked/bool_domain/mysql::E0",
     "project.emit.bundle::compile-query-export::project/L_emission_blocked/bool_domain/postgres::E0",
     "project.emit.bundle::compile-query-export::project/L_emission_blocked/decimal_mismatch/mysql::E0",
@@ -8257,7 +8208,6 @@ cells = [
     "project.emit.bundle::compile-query-export::project/V_aggregate_blocked/sum_hidden_right/mysql::E0",
     "project.emit.bundle::compile-query-export::project/V_result_blocked/hidden_strict_fd/mysql::E0",
     "project.emit.bundle::compile-query-export::project/V_result_blocked/hidden_strict_fd/postgres::E0",
-    "project.emit.bundle::compile-query-export::project/V_row_blocked/float_comparison/mysql::E0",
     "project.emit.bundle::compile-query-export::project/V_set_blocked/float_intersect_all/mysql::E0",
     "project.emit.bundle::compile-query-export::project/V_set_blocked/physical_mismatch/mysql::E0",
     "project.emit.bundle::compile-query-export::project/V_set_blocked/physical_mismatch/postgres::E0",
@@ -8279,13 +8229,9 @@ cells = [
     "project.emit.mysql::all-json::project/F_float_values/fi_all/mysql::E0",
     "project.emit.mysql::all-json::project/F_float_values/fi_distinct/mysql::E0",
     "project.emit.mysql::all-json::project/F_float_values/fi_negative/mysql::E0",
-    "project.emit.mysql::all-json::project/F_float_values/fj_inner/mysql::E0",
-    "project.emit.mysql::all-json::project/F_float_values/fj_left/mysql::E0",
     "project.emit.mysql::all-json::project/F_float_values/fu_left_right/mysql::E0",
     "project.emit.mysql::all-json::project/F_float_values/fu_negative/mysql::E0",
     "project.emit.mysql::all-json::project/F_float_values/fv_union/mysql::E0",
-    "project.emit.mysql::all-json::project/F_float_values/fx_any/mysql::E0",
-    "project.emit.mysql::all-json::project/F_float_values/fx_not_any/mysql::E0",
     "project.emit.mysql::all-json::project/L_emission_blocked/bool_domain/mysql::E0",
     "project.emit.mysql::all-json::project/L_emission_blocked/decimal_mismatch/mysql::E0",
     "project.emit.mysql::all-json::project/L_let_relations/diamond_limit/mysql::E0",
@@ -8319,7 +8265,6 @@ cells = [
     "project.emit.mysql::all-json::project/V_aggregate_blocked/sum_float/mysql::E0",
     "project.emit.mysql::all-json::project/V_aggregate_blocked/sum_hidden_right/mysql::E0",
     "project.emit.mysql::all-json::project/V_result_blocked/hidden_strict_fd/mysql::E0",
-    "project.emit.mysql::all-json::project/V_row_blocked/float_comparison/mysql::E0",
     "project.emit.mysql::all-json::project/V_set_blocked/float_intersect_all/mysql::E0",
     "project.emit.mysql::all-json::project/V_set_blocked/physical_mismatch/mysql::E0",
     "project.emit.mysql::all-json::project/V_window_blocked/from_last/mysql::E0",
@@ -8335,13 +8280,9 @@ cells = [
     "project.emit.mysql::all-output::project/F_float_values/fi_all/mysql::E0",
     "project.emit.mysql::all-output::project/F_float_values/fi_distinct/mysql::E0",
     "project.emit.mysql::all-output::project/F_float_values/fi_negative/mysql::E0",
-    "project.emit.mysql::all-output::project/F_float_values/fj_inner/mysql::E0",
-    "project.emit.mysql::all-output::project/F_float_values/fj_left/mysql::E0",
     "project.emit.mysql::all-output::project/F_float_values/fu_left_right/mysql::E0",
     "project.emit.mysql::all-output::project/F_float_values/fu_negative/mysql::E0",
     "project.emit.mysql::all-output::project/F_float_values/fv_union/mysql::E0",
-    "project.emit.mysql::all-output::project/F_float_values/fx_any/mysql::E0",
-    "project.emit.mysql::all-output::project/F_float_values/fx_not_any/mysql::E0",
     "project.emit.mysql::all-output::project/L_emission_blocked/bool_domain/mysql::E0",
     "project.emit.mysql::all-output::project/L_emission_blocked/decimal_mismatch/mysql::E0",
     "project.emit.mysql::all-output::project/L_let_relations/diamond_limit/mysql::E0",
@@ -8375,7 +8316,6 @@ cells = [
     "project.emit.mysql::all-output::project/V_aggregate_blocked/sum_float/mysql::E0",
     "project.emit.mysql::all-output::project/V_aggregate_blocked/sum_hidden_right/mysql::E0",
     "project.emit.mysql::all-output::project/V_result_blocked/hidden_strict_fd/mysql::E0",
-    "project.emit.mysql::all-output::project/V_row_blocked/float_comparison/mysql::E0",
     "project.emit.mysql::all-output::project/V_set_blocked/float_intersect_all/mysql::E0",
     "project.emit.mysql::all-output::project/V_set_blocked/physical_mismatch/mysql::E0",
     "project.emit.mysql::all-output::project/V_window_blocked/from_last/mysql::E0",
@@ -8500,13 +8440,9 @@ cells = [
     "project.emit.mysql::json::project/F_float_values/fi_all/mysql::E0",
     "project.emit.mysql::json::project/F_float_values/fi_distinct/mysql::E0",
     "project.emit.mysql::json::project/F_float_values/fi_negative/mysql::E0",
-    "project.emit.mysql::json::project/F_float_values/fj_inner/mysql::E0",
-    "project.emit.mysql::json::project/F_float_values/fj_left/mysql::E0",
     "project.emit.mysql::json::project/F_float_values/fu_left_right/mysql::E0",
     "project.emit.mysql::json::project/F_float_values/fu_negative/mysql::E0",
     "project.emit.mysql::json::project/F_float_values/fv_union/mysql::E0",
-    "project.emit.mysql::json::project/F_float_values/fx_any/mysql::E0",
-    "project.emit.mysql::json::project/F_float_values/fx_not_any/mysql::E0",
     "project.emit.mysql::json::project/L_emission_blocked/bool_domain/mysql::E0",
     "project.emit.mysql::json::project/L_emission_blocked/decimal_mismatch/mysql::E0",
     "project.emit.mysql::json::project/L_let_relations/diamond_limit/mysql::E0",
@@ -8540,7 +8476,6 @@ cells = [
     "project.emit.mysql::json::project/V_aggregate_blocked/sum_float/mysql::E0",
     "project.emit.mysql::json::project/V_aggregate_blocked/sum_hidden_right/mysql::E0",
     "project.emit.mysql::json::project/V_result_blocked/hidden_strict_fd/mysql::E0",
-    "project.emit.mysql::json::project/V_row_blocked/float_comparison/mysql::E0",
     "project.emit.mysql::json::project/V_set_blocked/float_intersect_all/mysql::E0",
     "project.emit.mysql::json::project/V_set_blocked/physical_mismatch/mysql::E0",
     "project.emit.mysql::json::project/V_window_blocked/from_last/mysql::E0",
@@ -8556,13 +8491,9 @@ cells = [
     "project.emit.mysql::text::project/F_float_values/fi_all/mysql::E0",
     "project.emit.mysql::text::project/F_float_values/fi_distinct/mysql::E0",
     "project.emit.mysql::text::project/F_float_values/fi_negative/mysql::E0",
-    "project.emit.mysql::text::project/F_float_values/fj_inner/mysql::E0",
-    "project.emit.mysql::text::project/F_float_values/fj_left/mysql::E0",
     "project.emit.mysql::text::project/F_float_values/fu_left_right/mysql::E0",
     "project.emit.mysql::text::project/F_float_values/fu_negative/mysql::E0",
     "project.emit.mysql::text::project/F_float_values/fv_union/mysql::E0",
-    "project.emit.mysql::text::project/F_float_values/fx_any/mysql::E0",
-    "project.emit.mysql::text::project/F_float_values/fx_not_any/mysql::E0",
     "project.emit.mysql::text::project/L_emission_blocked/bool_domain/mysql::E0",
     "project.emit.mysql::text::project/L_emission_blocked/decimal_mismatch/mysql::E0",
     "project.emit.mysql::text::project/L_let_relations/diamond_limit/mysql::E0",
@@ -8596,7 +8527,6 @@ cells = [
     "project.emit.mysql::text::project/V_aggregate_blocked/sum_float/mysql::E0",
     "project.emit.mysql::text::project/V_aggregate_blocked/sum_hidden_right/mysql::E0",
     "project.emit.mysql::text::project/V_result_blocked/hidden_strict_fd/mysql::E0",
-    "project.emit.mysql::text::project/V_row_blocked/float_comparison/mysql::E0",
     "project.emit.mysql::text::project/V_set_blocked/float_intersect_all/mysql::E0",
     "project.emit.mysql::text::project/V_set_blocked/physical_mismatch/mysql::E0",
     "project.emit.mysql::text::project/V_window_blocked/from_last/mysql::E0",
@@ -8675,7 +8605,7 @@ cells = [
     "project.emit.postgres::text::project/V_window_blocked/offset_range_keys/postgres::E0",
     "project.emit.sqlite::json-h-b0d84114d36b::harvest/c8f717a5393b6ad7::E0",
 ]
-match = { count = 621, ids_sha256 = "9b42e26a0a0615c224fcdcb151057efafa3459416e4eb3cec5bf6fb6eac3ad52" }
+match = { count = 586, ids_sha256 = "57f8a04df1402db464db3bfdc246aa06660ce350dcc89dd1abd3b983dd9b6b4d" }
 approved = { by = "lead", record = "c1 landing dispatch N1 2026-12-22: approved for the landed tree (lane N1 rounds 1-2, b-n1 draft RG-Q12-1.toml and b-n1-check2; the same 621 cells on the landed tree, c1/land-n1)" }
 authority = "DECISIONS-v2 Q12 = C; owner 2026-12-21T00:36Z"
 reason = "Q12 names every public detail word by one scheme, <subject>_<problem> or internal_<label>. In these cells the only difference from the previous build is that word: subject.detail in the JSON of a BLOCKED project emission, the word after the reason in the text output, and the same word in the text and the emission of a compile error (compile_sql, compile_all_sql, compile_query and their bundles). Codes, reasons, order, locations, suggestions, exits and every emitted SQL statement are unchanged. docs/spec/diagnostics.md#detail-words lists the words, and the release note One scheme for the detail words of project SQL emission maps each old one."
@@ -9090,6 +9020,70 @@ match = { count = 0 }
 approved = { by = "lead", record = "c1 landing dispatch train6 2026-12-22, intdiv: rows the lead approves (lane numeric Q25 rounds 1-2, b-intdiv register-draft.toml; DECISIONS-v4 Q25 A)" }
 reproducer = "tests/test_sql_project_scalar_expressions.py::test_a_mysql_int_division_reads_each_operand_twice"
 reason = "BLOCKED PIE-B1003 relation_read_limit_exceeded: a MySQL project `%` by anything but a literal of which an operand reads a relation that picks among tied rows, as `a % scalar top.m` with a limit in `top`, or one that the statement reads a third time so. 0.2.3 emits it and gives NULL for a zero divisor. The guard writes the operand twice, and two copies of such a relation could pick different rows. The read as an output of a relation of its own emits. The suggestion of every blocker with this detail says so in a second sentence. No corpus cell holds one."
+
+[[row]]
+id = "RG-Q26-1"
+category = "R-OPEN"
+between = "anchor~current"
+cells = [
+    "api.compiler::compile-all-sql::project/F_float_values/fj_inner/mysql::E0",
+    "api.compiler::compile-all-sql::project/F_float_values/fj_left/mysql::E0",
+    "api.compiler::compile-all-sql::project/F_float_values/fx_any/mysql::E0",
+    "api.compiler::compile-all-sql::project/F_float_values/fx_not_any/mysql::E0",
+    "api.compiler::compile-all-sql::project/V_row_blocked/float_comparison/mysql::E0",
+    "api.compiler::compile-sql::project/F_float_values/fj_inner/mysql::E0",
+    "api.compiler::compile-sql::project/F_float_values/fj_left/mysql::E0",
+    "api.compiler::compile-sql::project/F_float_values/fx_any/mysql::E0",
+    "api.compiler::compile-sql::project/F_float_values/fx_not_any/mysql::E0",
+    "api.compiler::compile-sql::project/V_row_blocked/float_comparison/mysql::E0",
+    "project.emit.bundle::compile-query-export::project/F_float_values/fj_inner/mysql::E0",
+    "project.emit.bundle::compile-query-export::project/F_float_values/fj_left/mysql::E0",
+    "project.emit.bundle::compile-query-export::project/F_float_values/fx_any/mysql::E0",
+    "project.emit.bundle::compile-query-export::project/F_float_values/fx_not_any/mysql::E0",
+    "project.emit.bundle::compile-query-export::project/V_row_blocked/float_comparison/mysql::E0",
+    "project.emit.mysql::all-json::project/F_float_values/fj_inner/mysql::E0",
+    "project.emit.mysql::all-json::project/F_float_values/fj_left/mysql::E0",
+    "project.emit.mysql::all-json::project/F_float_values/fx_any/mysql::E0",
+    "project.emit.mysql::all-json::project/F_float_values/fx_not_any/mysql::E0",
+    "project.emit.mysql::all-json::project/V_row_blocked/float_comparison/mysql::E0",
+    "project.emit.mysql::all-output::project/F_float_values/fj_inner/mysql::E0",
+    "project.emit.mysql::all-output::project/F_float_values/fj_left/mysql::E0",
+    "project.emit.mysql::all-output::project/F_float_values/fx_any/mysql::E0",
+    "project.emit.mysql::all-output::project/F_float_values/fx_not_any/mysql::E0",
+    "project.emit.mysql::all-output::project/V_row_blocked/float_comparison/mysql::E0",
+    "project.emit.mysql::json::project/F_float_values/fj_inner/mysql::E0",
+    "project.emit.mysql::json::project/F_float_values/fj_left/mysql::E0",
+    "project.emit.mysql::json::project/F_float_values/fx_any/mysql::E0",
+    "project.emit.mysql::json::project/F_float_values/fx_not_any/mysql::E0",
+    "project.emit.mysql::json::project/V_row_blocked/float_comparison/mysql::E0",
+    "project.emit.mysql::text::project/F_float_values/fj_inner/mysql::E0",
+    "project.emit.mysql::text::project/F_float_values/fj_left/mysql::E0",
+    "project.emit.mysql::text::project/F_float_values/fx_any/mysql::E0",
+    "project.emit.mysql::text::project/F_float_values/fx_not_any/mysql::E0",
+    "project.emit.mysql::text::project/V_row_blocked/float_comparison/mysql::E0",
+]
+match = { count = 35, ids_sha256 = "0806b9b47af059ef08554776f13b3f5e2923cd16e665593f399195edc3e6f8b1" }
+approved = { by = "lead", record = "c1 landing dispatch fcmp 2026-12-23: approved for the integration tree (sheet v4 Q26 and the semijoin part of its rule on a canonical zero, lane fcmp rounds 1-3 and fcmp-check3)" }
+authority = "sheet v4 Q26, option A (owner, 2026-12-21); docs/decisions.md#mysql-float-equality-of-two-rows-2026-12-21"
+reason = "A MySQL project emits `==`, `!=`, `same_value`, `in` and `not in` of two Float row reads wherever a PostgreSQL project does. These five programs (an INNER and a LEFT JOIN on a Float, any and not any over one, and two fields of one row) were BLOCKED with PIE-B1003 comparison_type_pair_not_admitted (comparison_types_not_admitted since N1) and are VERIFIED now, as their PostgreSQL cells are. The two with any and not any compare x + 0e0 on both sides; the others compare the columns. The preregistered two-database differential of the lane found no difference in the opened shapes. Release note: docs/release-notes.d/90-q22-mysql-float-equality.md."
+
+[[row]]
+id = "RG-Q26-2"
+category = "R-REPAIR"
+between = "anchor~current"
+cells = [
+    "api.compiler::compile-all-sql::project/F_float_values/fc_rows/mysql::E0",
+    "api.compiler::compile-sql::project/F_float_values/fc_rows/mysql::E0",
+    "project.emit.bundle::compile-query-export::project/F_float_values/fc_rows/mysql::E0",
+    "project.emit.mysql::all-json::project/F_float_values/fc_rows/mysql::E0",
+    "project.emit.mysql::all-output::project/F_float_values/fc_rows/mysql::E0",
+    "project.emit.mysql::json::project/F_float_values/fc_rows/mysql::E0",
+    "project.emit.mysql::text::project/F_float_values/fc_rows/mysql::E0",
+]
+match = { count = 7, ids_sha256 = "740bf827aaf3101df2461c7bfa9f47233fb9126f674ced98e67451bd1ff51867" }
+approved = { by = "lead", record = "c1 landing dispatch fcmp 2026-12-23: approved for the integration tree (sheet v4 Q26 and the semijoin part of its rule on a canonical zero, lane fcmp rounds 1-3 and fcmp-check3)" }
+release = "next"
+reason = "MySQL writes a Float `x in r` as `x + 0e0 IN (SELECT e.c + 0e0 ...)`, and `not in` so too: MySQL 8.4.12 keeps -0.0 and 0.0 apart in a temporary table in MEMORY and returned rows twice or lost them. The four sums of this program, and their ranges (role float_comparison_zero), are the only difference from the previous build. Release note: docs/release-notes.d/90-q22-mysql-float-equality.md."
 
 [[row]]
 id = "RG-Q27-1"

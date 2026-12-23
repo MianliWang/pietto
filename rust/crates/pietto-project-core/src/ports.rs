@@ -180,8 +180,6 @@ pub trait CompletionPort: Send + Sync {
     fn same_value(&self, left: &PyValue, right: &PyValue) -> _Compiled<bool>;
     /// `pietto._project.project_sql_emission_parameters.value_valid` (called from `project_completed_semantics:3594`, `project_completed_semantics:4999`)
     fn value_valid(&self, tag: &str, value: &PyValue, family: &str) -> bool;
-    // `pietto._project.project_sql_emission_rows.MYSQL_FLOAT_CELL_KEY_WIDTHS` (a value; called from `project_completed_semantics:2785`)
-    // `pietto._project.project_sql_emission_rows.MYSQL_FLOAT_CELL_TABLES` (a value; called from `project_completed_semantics:2785`)
     // `pietto._project.project_sql_emission_rows.MYSQL_FLOAT_KEY_CELLS` (a value; called from `project_completed_semantics:3069`)
     // `pietto._project.project_sql_emission_rows.NULLABILITY` (a value; called from `project_completed_semantics:3584`, `project_completed_semantics:5004`)
     // `pietto._project.project_sql_emission_rows.SIGNED64` (a value; called from `project_completed_semantics:3584`)
@@ -253,10 +251,6 @@ pub trait CompletionPort: Send + Sync {
         records: &_CompiledRecords,
         entry: &Record,
     ) -> _Compiled<bool>;
-    /// `pietto._project.project_sql_emission_rows.mysql_float_cell_carrier` (called from `project_completed_semantics:2785`)
-    fn mysql_float_cell_carrier(&self, representation: &str) -> Option<Cell>;
-    /// `pietto._project.project_sql_emission_rows.mysql_float_cell_items` (called from `project_completed_semantics:2785`)
-    fn mysql_float_cell_items(&self, cell: &Cell) -> Vec<Cell>;
     /// `pietto._project.project_sql_emission_rows.mysql_float_key_carrier` (called from `project_completed_semantics:3069`)
     fn mysql_float_key_carrier(&self, tag: &str, representation: &str) -> Option<String>;
     /// `pietto._project.project_sql_emission_rows.mysql_s03_compiled` (called from `project_completed_semantics:3584`, `project_completed_semantics:4996`)
@@ -317,8 +311,6 @@ pub trait CompletionPort: Send + Sync {
         left: &Realization,
         right: &Realization,
         operator: Option<&str>,
-        rows_both_sides: bool,
-        float_cell: Option<&Cell>,
     ) -> RowResolved;
     /// `pietto._project.project_sql_emission_rows.resolved_conditional_realization` (called from `project_completed_semantics:3584`, `project_completed_semantics:4996`)
     fn resolved_conditional_realization(
@@ -344,7 +336,6 @@ pub trait CompletionPort: Send + Sync {
         tag: &str,
         nullable: &BoolOrStr,
         values: &[Arc<Realization>],
-        row_option_pair: bool,
     ) -> RowResolved;
     /// `pietto._project.project_sql_emission_rows.resolved_scalar_call_realization` (called from `project_completed_semantics:3584`, `project_completed_semantics:4996`); `callable` is the name of `SymbolId(CALLABLE, callable)`
     fn resolved_scalar_call_realization(
@@ -355,8 +346,6 @@ pub trait CompletionPort: Send + Sync {
         nullable: &BoolOrStr,
         values: &[Arc<Realization>],
         static_values: Option<&[Option<(String, PyValue)>]>,
-        rows_both_sides: bool,
-        float_cell: Option<&Cell>,
         leaf_operands: bool,
         mysql_checked: bool,
     ) -> RowResolved;
@@ -416,8 +405,6 @@ pub trait CompletionPort: Send + Sync {
         direct_decimal_sources: bool,
         decimal_operand_origins: Option<&[Option<String>]>,
         float_values: Option<&[f64]>,
-        rows_both_sides: Option<bool>,
-        float_cell: Option<&Cell>,
         mysql_checked: bool,
         mysql_remainder: bool,
     ) -> Result<Arc<Realization>, &'static str>;
@@ -488,10 +475,6 @@ pub trait CompletionPort: Send + Sync {
     ) -> (Option<Arc<Realization>>, Option<(String, String)>);
     /// `pietto._project.project_sql_emission_aggregation.FILTERED_FUNCTIONS`
     fn filtered_functions(&self) -> &'static [&'static str];
-    /// `pietto._project.project_sql_emission_rows.MYSQL_FLOAT_CELL_TABLES[kind]` (None: a KeyError)
-    fn mysql_float_cell_table(&self, kind: &str) -> Option<Vec<Cell>>;
-    /// `pietto._project.project_sql_emission_rows.MYSQL_FLOAT_CELL_KEY_WIDTHS`
-    fn mysql_float_cell_key_widths(&self) -> &'static [i64];
     /// `cell in pietto._project.project_sql_emission_rows.MYSQL_FLOAT_KEY_CELLS`
     fn mysql_float_key_cell(&self, cell: &Cell) -> bool;
     /// `pietto._project.project_sql_plan_joins.compiled_join_rejections` (called from `project_completed_semantics:4140`, `project_completed_semantics:5645`): (use, port) address pairs

@@ -2785,7 +2785,11 @@ def test_every_postgres_float_cell_has_one_merged_class_oracle():
             if key[0] == emission.FLOAT_CASE
             and key[1] in emission.FLOAT_ON_BOTH_TARGETS
             or key in emission.MIGRATED_TO_SUCCESS
-            or key == ("V_row_blocked", "float_arithmetic")
+            or key
+            in {
+                ("V_row_blocked", "float_arithmetic"),
+                ("V_row_blocked", "float_comparison"),
+            }
             else "BLOCKED"
         )
         assert len(labels) == len(logical)

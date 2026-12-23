@@ -455,6 +455,46 @@ fn mysql_stored(unit: &Unit, limited: bool) -> Option<bool> {
     }
 }
 
+/// The units that read, at once or through relations that MySQL merges, a relation that MySQL
+/// keeps in a table of its own. MySQL can look up the rows of such a table by a value, and it
+/// tells `-0.0` from `0.0` there when the session's temporary tables use MEMORY.
+pub(super) fn stored_readers(units: &[Unit], limited: &HashSet<Unit>) -> HashSet<Unit> {
+    let mut found = HashSet::new();
+    // Readers follow what they read.
+    for unit in units {
+        if reads_stored(unit, &found, limited) {
+            found.insert(unit.clone());
+        }
+    }
+    found
+}
+
+/// Whether `unit` is one of the `readers`, which hold those among the units that it reads.
+pub(super) fn reads_stored(unit: &Unit, readers: &HashSet<Unit>, limited: &HashSet<Unit>) -> bool {
+    let keeps = |input: &Producer| keeps(input, readers, limited);
+    match unit {
+        Unit::Row(body) => scanned(body).is_some_and(|input| keeps(&Producer::Unit(input))),
+        Unit::Result(body) => keeps(&Producer::Unit(Unit::Row(body.scan.body.clone()))),
+        Unit::Join(join) => keeps(&join.inputs.0.producer) || keeps(&join.inputs.1.producer),
+        Unit::Set(_) | Unit::Values(_) => false,
+    }
+}
+
+/// Whether the rows of `input` can come from a table that MySQL keeps for the statement.
+pub(super) fn keeps(input: &Producer, readers: &HashSet<Unit>, limited: &HashSet<Unit>) -> bool {
+    match input {
+        Producer::Source(_) => false,
+        Producer::Unnest(_) => true,
+        Producer::Unit(input) => {
+            readers.contains(input)
+                || inline_body(input)
+                // A SUM window stands in a derived table inside its merged CTE.
+                || matches!(input, Unit::Row(body) if body.window.is_some())
+                || mysql_stored(input, limited.contains(input)).is_some()
+        }
+    }
+}
+
 /// What a MySQL statement's tokens say of its CTEs: the CTEs that each body reads, by name or
 /// by a copy of its SQL, the final body last; the CTEs that end in `every_row`; the CTEs whose
 /// SQL stands in a copy; the bodies that hold a parameter; and those that pick among tied rows.

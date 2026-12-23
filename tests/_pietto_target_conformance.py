@@ -736,7 +736,6 @@ def verify_emission_generation(value, target, expected, members):
                     # Slice6 row boundaries: an unadmitted operator or node type
                     # against an overflowing checked physical result.
                     "float_arithmetic": "PIE-B1003",
-                    "float_comparison": "PIE-B1003",
                     "between": "PIE-B1003",
                     # The numeric realization keeps SUM blocked without a range
                     # proof.  AVG(Int) is a verified result-cast path and does

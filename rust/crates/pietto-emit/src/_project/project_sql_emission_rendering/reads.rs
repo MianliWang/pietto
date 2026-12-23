@@ -39,7 +39,11 @@ impl<'a> _Writer<'a> {
         self.block_producer(target, kind, &use_ref)?;
         if let Some(predicate) = &value.predicate {
             self.syntax(" WHERE ", "exists_where", &reference)?;
+            let over_stored = keeps(&target.producer, &self.readers, &self.stored);
+            let place = (self.place).inside(over_stored, Some(target.symbol.clone()));
+            let place = std::mem::replace(&mut self.place, place);
             self.condition(predicate, alias, Place::Test)?;
+            self.place = place;
         }
         let close = if compared { ") = 1)" } else { ")" };
         self.syntax(close, &format!("{kind}_close"), &reference)?;
@@ -127,8 +131,10 @@ impl<'a> _Writer<'a> {
         };
         let use_ref = Subject::from(&target.r#use.r#ref());
         let compared = self.compares(value);
+        let zeroed = self.float_zeros(Some(operand));
         self.syntax(if compared { "((" } else { "(" }, "in_open", &reference)?;
         self.scalar(operand, alias)?;
+        self.canonical_zero(zeroed, &reference)?;
         let operator = if value.kind == "not_in" {
             " NOT IN ("
         } else {
@@ -142,6 +148,7 @@ impl<'a> _Writer<'a> {
         self.syntax(".", "in_column_qualifier", &use_ref)?;
         self.identifier(&name, role, &subject)?;
         self.char_close(char, &use_ref)?;
+        self.canonical_zero(zeroed, &reference)?;
         self.syntax(" FROM ", "in_from", &reference)?;
         self.block_producer(target, "in", &use_ref)?;
         let close = if compared { ")) = 1)" } else { "))" };
@@ -180,10 +187,13 @@ impl<'a> _Writer<'a> {
             }
             Ok(())
         };
+        let zeroed = self.float_zeros(Some(operand));
         self.syntax("(NOT EXISTS (SELECT ", "not_in_match_open", &reference)?;
         read(self, true)?;
+        self.canonical_zero(zeroed, &reference)?;
         self.syntax(" = ", "not_in_match_equal", &reference)?;
         self.scalar(operand, alias)?;
+        self.canonical_zero(zeroed, &reference)?;
         self.syntax(") AND NOT EXISTS (SELECT ", "not_in_null_open", &reference)?;
         read(self, true)?;
         self.syntax(" IS NULL) AND (", "not_in_null_close", &reference)?;

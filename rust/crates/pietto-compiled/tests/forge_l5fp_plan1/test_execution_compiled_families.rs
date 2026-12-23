@@ -1768,13 +1768,7 @@ mod semantic_verifier {
     use pyvalue::json::Value as Json;
 
     use crate::common::Exec;
-    use crate::forge_l5fp_plan1::hooks::{
-        Cells, Guard as Installed, emission, hooked, none, rows_apart, semantics,
-    };
-
-    fn cell(items: &[&str]) -> _Compiled<Option<Cell>> {
-        Ok(Some(Cell::strs(items)))
-    }
+    use crate::forge_l5fp_plan1::hooks::{emission, hooked, none, semantics};
 
     /// The address of the grouped Decimal MAX renamed SUM.
     fn grouped_sum(records: &_CompiledRecords) -> _Compiled<Option<Address>> {
@@ -1848,59 +1842,6 @@ mod semantic_verifier {
         );
     }
 
-    /// tests/test_execution_compiled_families.py::test_a_compiled_float_equality_of_two_row_reads_is_refused_on_mysql
-    #[test]
-    fn test_a_compiled_float_equality_of_two_row_reads_is_refused_on_mysql() {
-        hooked(
-            "test_a_compiled_float_equality_of_two_row_reads_is_refused_on_mysql",
-            &|_, name| {
-                (name == "project_sql_emission_rows.resolved_comparison_realization").then(|| {
-                    emission(
-                        "rows.resolved_comparison_realization",
-                        rows_apart as crate::forge_l5fp_plan1::hooks::Comparison,
-                    )
-                })
-            },
-        );
-    }
-
-    fn float_cell(cell_of: Cells) -> impl Fn(&Json, &str) -> Option<Installed> {
-        move |_, name| {
-            (name == "project_completed_semantics._compiled_float_cell")
-                .then(|| semantics("semantics._compiled_float_cell", cell_of))
-        }
-    }
-
-    /// tests/test_execution_compiled_families.py::test_a_compiled_mysql_float_comparison_outside_its_cell_is_refused
-    #[test]
-    fn test_a_compiled_mysql_float_comparison_outside_its_cell_is_refused() {
-        let same_row: Cells = |_, _, _| cell(&["same_row", "select", "=="]);
-        hooked(
-            "test_a_compiled_mysql_float_comparison_outside_its_cell_is_refused",
-            &float_cell(same_row),
-        );
-    }
-
-    /// tests/test_execution_compiled_families.py::test_a_tampered_compiled_mysql_float_cell_is_refused
-    #[test]
-    fn test_a_tampered_compiled_mysql_float_cell_is_refused() {
-        let negated: Cells = |_, _, _| cell(&["same_row", "select", "not !="]);
-        hooked(
-            "test_a_tampered_compiled_mysql_float_cell_is_refused",
-            &float_cell(negated),
-        );
-    }
-
-    /// tests/test_execution_compiled_families.py::test_a_compiled_mysql_anti_comparison_outside_its_cell_is_refused
-    #[test]
-    fn test_a_compiled_mysql_anti_comparison_outside_its_cell_is_refused() {
-        let anti: Cells = |_, _, _| cell(&["anti", "none", "=="]);
-        hooked(
-            "test_a_compiled_mysql_anti_comparison_outside_its_cell_is_refused",
-            &float_cell(anti),
-        );
-    }
-
     /// tests/test_execution_compiled_families.py::test_a_compiled_mysql_float_key_outside_its_cell_is_refused
     #[test]
     fn test_a_compiled_mysql_float_key_outside_its_cell_is_refused() {
@@ -1928,24 +1869,6 @@ mod semantic_verifier {
                 "{verified:?}"
             );
         }
-    }
-
-    /// tests/test_execution_compiled_families.py::test_a_compiled_float_membership_of_two_row_reads_is_refused_on_mysql
-    #[test]
-    fn test_a_compiled_float_membership_of_two_row_reads_is_refused_on_mysql() {
-        hooked(
-            "test_a_compiled_float_membership_of_two_row_reads_is_refused_on_mysql",
-            &none,
-        );
-    }
-
-    /// tests/test_execution_compiled_families.py::test_a_compiled_correlated_float_membership_is_refused_on_mysql
-    #[test]
-    fn test_a_compiled_correlated_float_membership_is_refused_on_mysql() {
-        hooked(
-            "test_a_compiled_correlated_float_membership_is_refused_on_mysql",
-            &none,
-        );
     }
 
     /// `lambda *_: unchecked`: a Bool of unknown nullability, no problem.
@@ -1985,8 +1908,6 @@ mod semantic_verifier {
         _: &pietto_emit::_project::project_sql_emission_rows::Realization,
         _: &pietto_emit::_project::project_sql_emission_rows::Realization,
         _: Option<&str>,
-        _: bool,
-        _: Option<&Cell>,
     ) -> pietto_emit::_project::project_sql_emission_rows::Resolved {
         use pietto_emit::_project::project_sql_emission_rows::_bool;
         Ok(_bool(family, &pietto_emit::py::BoolOrStr::Bool(false)))

@@ -34,8 +34,8 @@ mod values;
 mod windows;
 
 use mysql::{
-    Of, body_facts, compared_tests, extended_units, extended_values, reads_hold, reads_no_left,
-    rerun_units, stored_rows, unmerged_bodies,
+    Of, body_facts, compared_tests, extended_units, extended_values, kept_rows, reads_hold,
+    reads_no_left, rerun_units, stored_rows, unmerged_bodies,
 };
 use results::direction;
 use stages::{column_label, export_subject};
@@ -111,6 +111,10 @@ pub(super) fn verify(
         extended: HashSet::new(),
         named: HashSet::new(),
         copied: HashSet::new(),
+        kept: HashSet::new(),
+        kept_here: false,
+        kept_outside: false,
+        tested: None,
         unhinted: false,
         hinted: MysqlNeeds::default(),
         needs: MysqlNeeds::default(),
@@ -131,6 +135,7 @@ pub(super) fn verify(
         stored.extend(unmerged_bodies(units));
         stored.extend(rerun_units(ast, units, &r.extended, &stored));
         (r.markers, _) = extended_values(ast, units, &r.extended, &stored);
+        r.kept = kept_rows(units, &stored);
         r.stored = stored;
         r.equated = equated_types(ast, units);
     }
@@ -191,6 +196,14 @@ pub(super) fn verify(
     Ok(!r.unhinted && r.hinted == r.needs && r.t.finished() && r.t.ranges_match(rendered))
 }
 
+/// The test whose equalities are being read, which MySQL can answer by a lookup: that of an
+/// inline body, which names the row it is for by its captures, or that of a relation read or a
+/// semi or anti JOIN over this relation.
+enum Tested {
+    Body,
+    Read(Arc<SQLSymbol>),
+}
+
 struct RowBytes<'a> {
     ast: &'a Ast,
     family: &'a str,
@@ -221,6 +234,14 @@ struct RowBytes<'a> {
     extended: HashSet<Unit>,
     named: HashSet<usize>,
     copied: HashSet<usize>,
+    /// `kept_rows` of a MySQL statement, whether the SELECT or the test being read stands over
+    /// rows of such a unit, whether one around the test does, and which test that is, if any:
+    /// Floats must compare as their canonical zeros over such rows, and in a test where they
+    /// read rows of two relations or the row outside.
+    kept: HashSet<Unit>,
+    kept_here: bool,
+    kept_outside: bool,
+    tested: Option<Tested>,
     /// Whether the next SELECT is a MySQL statement's own, which pins its settings; what those
     /// say that the statement holds, and what it holds.
     unhinted: bool,
@@ -405,6 +426,8 @@ impl RowBytes<'_> {
     }
 
     fn unit_select(&mut self, unit: &Unit) -> Check<()> {
+        let body = _inline_body(unit).then_some(Tested::Body);
+        let outside = self.enter(self.reads_kept(unit), body);
         match unit {
             Unit::Join(u) => self.join_select(u),
             Unit::Result(u) => self.result_select(u),
@@ -412,11 +435,22 @@ impl RowBytes<'_> {
             Unit::Values(u) => self.values_select(u),
             Unit::Row(u) => self.select(u),
         }?;
+        (self.kept_here, self.kept_outside, self.tested) = outside;
         if self.stored.contains(unit) {
             let limit = " LIMIT 18446744073709551615";
             self.syn("every_row", &unit_subject(unit)?, limit)?;
         }
         Ok(())
+    }
+
+    /// Go to a SELECT or a test, whose rows may be kept ones, and give what held before.
+    fn enter(&mut self, kept: bool, tested: Option<Tested>) -> (bool, bool, Option<Tested>) {
+        let outside = tested.is_some() && (self.kept_here || self.kept_outside);
+        (
+            std::mem::replace(&mut self.kept_here, kept),
+            std::mem::replace(&mut self.kept_outside, outside),
+            std::mem::replace(&mut self.tested, tested),
+        )
     }
 
     /// An inline producer: `result_select` of a result body, else `select`.

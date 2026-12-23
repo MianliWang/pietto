@@ -195,6 +195,13 @@ fn run(variable: &str, name: &str) {
             panic!("call")
         };
         let args = items(args);
+        // The law no longer asks whether two operands read rows, which MySQL refused of Floats.
+        if text(name) == "resolved_row_realization"
+            && args[1] == s("comparison")
+            && (args[8] == Value::Null || args[0] == s("mysql") && args[8] == Value::Bool(true))
+        {
+            continue;
+        }
         let kept = (text(name) == "resolved_window_value_result").then(|| &args[4]);
         let mut expected = expected.clone();
         if let Some(kept) = kept {
@@ -280,10 +287,6 @@ fn run(variable: &str, name: &str) {
                     Value::Null => None,
                     pair => Some((float(&items(pair)[0]), float(&items(pair)[1]))),
                 };
-                let both = match &args[8] {
-                    Value::Bool(b) => Some(*b),
-                    _ => None,
-                };
                 let flags = &args[9];
                 v::resolved_row_realization(
                     &text(&args[0]),
@@ -295,8 +298,6 @@ fn run(variable: &str, name: &str) {
                     flag(flags, "direct_decimal_sources"),
                     origins.as_deref(),
                     floats,
-                    both,
-                    None,
                     flag(flags, "mysql_checked"),
                     flag(flags, "mysql_remainder"),
                 )
@@ -338,8 +339,7 @@ fn run(variable: &str, name: &str) {
             assert_eq!(found, Ok(encode(&result)), "{line}");
             equal += 1;
         } else if text(name) == "resolved_row_realization"
-            && (args[1] == s("comparison") && args[8] != Value::Null
-                || args[1] == s("between") && args[2] == Value::Null)
+            && (args[1] == s("comparison") || args[1] == s("between") && args[2] == Value::Null)
             && let Some(result) = crate::rows_carriers::comparison_bool(
                 &text(&args[0]),
                 &text(&args[3]),

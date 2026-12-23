@@ -4,35 +4,22 @@
 //! one recorded call the test made under them (`replay::replay_hooked`).
 
 use std::any::Any;
-use std::sync::Arc;
 
 use pietto_emit::_project::forge_hooks as emit_hooks;
-use pietto_emit::_project::project_sql_emission_rows::{
-    Cell, Realization, Resolved, resolved_comparison_realization, resolved_membership_realization,
-};
+use pietto_emit::_project::project_sql_emission_rows::{Realization, Resolved};
 use pietto_emit::py::BoolOrStr;
-use pietto_project_base::_project::project_compiled_schema::{Address, Record};
+use pietto_project_base::_project::project_compiled_schema::Address;
 use pietto_project_core::_project::forge_hooks as core_hooks;
 use pietto_project_core::_project::project_completed_semantics::{
     _Compiled, _CompiledRecords, CompiledScalarFact,
 };
-use pietto_project_core::ports::CompletionPort;
 use pyvalue::json::Value as Json;
 
 use crate::forge_l5fp_plan1::replay::{Install, Replayed, replay_hooked};
 
 pub type Guard = Box<dyn Any>;
-pub type Cells = fn(&dyn CompletionPort, &_CompiledRecords, &Address) -> _Compiled<Option<Cell>>;
-pub type Comparison = fn(
-    &str,
-    &str,
-    &BoolOrStr,
-    &Realization,
-    &Realization,
-    Option<&str>,
-    bool,
-    Option<&Cell>,
-) -> Resolved;
+pub type Comparison =
+    fn(&str, &str, &BoolOrStr, &Realization, &Realization, Option<&str>) -> Resolved;
 
 /// A `project_completed_semantics` replacement.
 pub fn semantics<F: Copy + 'static>(name: &'static str, replacement: F) -> Guard {
@@ -65,52 +52,7 @@ fn shared(name: &str) -> Option<Guard> {
             (|_, address: &Address| Ok(address.clone()))
                 as fn(&_CompiledRecords, &Address) -> _Compiled<Address>,
         ),
-        // `lambda *a: False`
-        "project_completed_semantics._compiled_float_membership" => semantics(
-            "semantics._compiled_float_membership",
-            (|_, _, _| Ok(false))
-                as fn(
-                    &_CompiledRecords,
-                    &Record,
-                    &pietto_semantic::semantic::model::ValueType,
-                ) -> _Compiled<bool>,
-        ),
-        // `admitted(*args, row_option_pair)`: the law with `row_option_pair=False`.
-        "project_sql_emission_rows.resolved_membership_realization" => emission(
-            "rows.resolved_membership_realization",
-            admitted as fn(&str, &str, &BoolOrStr, &[Arc<Realization>], bool) -> Resolved,
-        ),
         _ => return None,
-    })
-}
-
-fn admitted(
-    family: &str,
-    tag: &str,
-    nullable: &BoolOrStr,
-    values: &[Arc<Realization>],
-    _row_option_pair: bool,
-) -> Resolved {
-    emit_hooks::original("rows.resolved_membership_realization", || {
-        resolved_membership_realization(family, tag, nullable, values, false)
-    })
-}
-
-/// `lambda *args, operator, rows_both_sides, **_: law(*args, operator=operator,
-/// rows_both_sides=False)` (`float_cell` falls in `**_`).
-#[allow(clippy::too_many_arguments)]
-pub fn rows_apart(
-    family: &str,
-    tag: &str,
-    nullable: &BoolOrStr,
-    left: &Realization,
-    right: &Realization,
-    operator: Option<&str>,
-    _rows_both_sides: bool,
-    _float_cell: Option<&Cell>,
-) -> Resolved {
-    emit_hooks::original("rows.resolved_comparison_realization", || {
-        resolved_comparison_realization(family, tag, nullable, left, right, operator, false, None)
     })
 }
 

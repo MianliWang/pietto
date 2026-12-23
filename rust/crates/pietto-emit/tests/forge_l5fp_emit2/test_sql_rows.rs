@@ -9,7 +9,7 @@ use pietto_ast::ast_nodes::Ast;
 use pietto_emit::_project::forge_hooks::patch;
 use pietto_emit::_project::project_sql_emission::EmissionArtifact;
 use pietto_emit::_project::project_sql_emission_contract::{Blocker, PreparedEmission};
-use pietto_emit::_project::project_sql_emission_rows::{Cell, RowValue};
+use pietto_emit::_project::project_sql_emission_rows::RowValue;
 use pietto_emit::_project::project_sql_emission_verification::verify_project_sql_emission;
 use pietto_emit::ports::GuardPort;
 use pietto_emit::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery as Query;
@@ -20,98 +20,16 @@ use crate::forge_l5fp_emit2::FIXTURE;
 use crate::forge_l5fp_emit2::forge_l5fp_emit2::common::{numeric, numeric_blockers};
 
 const FILE: &str = "test_sql_rows";
-const PLAN: &str = "plan_ast_correspondence";
 
-type FloatCell = fn(&Ast, &PreparedEmission, &PlanExpr) -> Option<Cell>;
 type Blockers =
     fn(&Ast, &Arc<PreparedEmission>, Option<&dyn Fn(&PreparedEmission)>) -> Vec<Arc<Blocker>>;
 type RowQueryCheck = fn(&Ast, &Arc<PreparedEmission>, &Query, Option<&dyn GuardPort>) -> bool;
-
-fn cell(parts: [&str; 3]) -> Cell {
-    Cell::Tuple(parts.iter().map(|part| Cell::s(part)).collect())
-}
 
 /// `verify_project_sql_emission(artifact, artifact.request).issues` of a built case.
 fn live_issues(case: &Case) -> Vec<String> {
     let artifact: Arc<dyn EmissionArtifact> = case.outcome.artifact.clone().expect("an artifact");
     let request = case.artifact().request.clone();
     verify_project_sql_emission(&artifact, &request).issues
-}
-
-/// The live verifier refuses a forged success by its plan walk, also with its own derivation
-/// of the emission blockers bypassed (`patch.setattr(verification, "emission_blockers", ...)`).
-fn assert_live_refusal(case: &Case, id: &str, bypassed_too: bool) {
-    assert_eq!(
-        case.outcome.status, "VERIFIED",
-        "{id}: {:?}",
-        case.outcome.blockers
-    );
-    assert_eq!(live_issues(case), [PLAN], "{id}");
-    if bypassed_too {
-        let _bypass = patch::<Blockers>("verification.emission_blockers", |_, _, _| Vec::new());
-        assert_eq!(live_issues(case), [PLAN], "{id}: blockers bypassed");
-    }
-}
-
-/// tests/test_sql_rows.py::test_a_mysql_float_row_comparison_forged_past_its_cell_is_refused
-///
-/// The pure-boundary half (the test-side observation refused by the test-side
-/// `_pietto_sql_emission_pure_boundary`) retires with its helpers (09:18Z harness-helper class).
-#[test]
-fn test_a_mysql_float_row_comparison_forged_past_its_cell_is_refused() {
-    let all = cases(
-        FIXTURE,
-        FILE,
-        "test_a_mysql_float_row_comparison_forged_past_its_cell_is_refused",
-    );
-    assert_eq!(all.len(), 24);
-    for (id, calls) in all {
-        let case = {
-            let _cell = patch::<FloatCell>("rows.mysql_float_cell", |_, _, _| {
-                Some(cell(["same_row", "select", "=="]))
-            });
-            build_case(&calls[0])
-        };
-        assert_live_refusal(&case, &id, true);
-    }
-}
-
-/// `_forged_anti`: the build while the cell law admits every comparison as an ANTI cell.
-fn forged_anti(record: &Record) -> Case {
-    let _cell = patch::<FloatCell>("rows.mysql_float_cell", |_, _, _| {
-        Some(cell(["anti", "none", "=="]))
-    });
-    build_case(record)
-}
-
-/// tests/test_sql_rows.py::test_a_mysql_anti_comparison_forged_past_its_cell_is_refused
-///
-/// The pure-boundary half retires with its helpers (09:18Z harness-helper class).
-#[test]
-fn test_a_mysql_anti_comparison_forged_past_its_cell_is_refused() {
-    let all = cases(
-        FIXTURE,
-        FILE,
-        "test_a_mysql_anti_comparison_forged_past_its_cell_is_refused",
-    );
-    assert_eq!(all.len(), 27);
-    for (id, calls) in all {
-        assert_live_refusal(&forged_anti(&calls[0]), &id, true);
-    }
-}
-
-/// tests/test_sql_rows.py::test_a_forged_anti_source_only_difference_is_refused_live
-#[test]
-fn test_a_forged_anti_source_only_difference_is_refused_live() {
-    let all = cases(
-        FIXTURE,
-        FILE,
-        "test_a_forged_anti_source_only_difference_is_refused_live",
-    );
-    assert_eq!(all.len(), 5);
-    for (id, calls) in all {
-        assert_live_refusal(&forged_anti(&calls[0]), &id, false);
-    }
 }
 
 thread_local! {

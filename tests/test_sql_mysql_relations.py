@@ -777,6 +777,154 @@ def test_one_select_has_at_most_the_windows_that_mysql_takes(
     )
 
 
+FLOATS = """shape Point:
+    id: Int
+    x: Float
+    y: Float | None
+    cost: Decimal(12, 2)
+source a: Point = mysql.table("a")
+source b: Point = mysql.table("b")
+table peaks:
+    from b
+    group by:
+        id
+    select:
+        id
+        top = max(y)
+table high:
+    from peaks
+    where top > 1.0
+    select:
+        id
+        top
+query result:
+"""
+
+
+@pytest.mark.parametrize(
+    ("body", "compared"),
+    [
+        # Rows of source tables: MySQL compares the columns, and can use an index.
+        ("    where x == y\n    select id\n", "WHERE `x` = `y`"),
+        (
+            "    let o = b\n    inner join o on o.y == a.x\n    select a.id\n",
+            "ON `o`.`y` = `a`.`x`",
+        ),
+        ("    where any(o.y < a.x for o in b)\n    select id\n", ".`y` < `a`.`x`"),
+        # An `any`, and the rows of a relation that MySQL stores, also through one it merges.
+        (
+            "    where any(o.y == a.x for o in b)\n    select id\n",
+            ".`y` + 0.0) = (`a`.`x` + 0.0)",
+        ),
+        (
+            "    let o = peaks\n    left join o on o.top == a.x\n    select a.id\n",
+            "(`o`.`top` + 0.0) = (`a`.`x` + 0.0)",
+        ),
+        (
+            "    let o = high\n    inner join o on o.id == a.id\n"
+            "    where not same_value(o.top, a.x)\n    select a.id\n",
+            "(`o`.`top` + 0.0) <=> (`a`.`x` + 0.0)",
+        ),
+        (
+            "    let o = high\n    inner join o on o.id == a.id\n"
+            "    select r = o.top in (a.x, 0.5)\n",
+            "(`o`.`top` + 0.0) IN ((`a`.`x` + 0.0), 0.5)",
+        ),
+        # The derived table that holds the inputs before a RIGHT JOIN ends in a LIMIT.
+        (
+            "    let o = b\n    let p = b\n    let r = b\n    left join o on o.id == a.id\n"
+            "    inner join p on p.id == a.id\n    right join r on r.x == a.x\n    select r.id\n",
+            "ON (`r`.`x` + 0.0) = (`__pietto_chain`.`__pietto_chain_0` + 0.0)",
+        ),
+        # An Int column, which MySQL converts to the Float.
+        (
+            "    let o = high\n    inner join o on o.id == a.id\n"
+            "    where o.top != a.id\n    select a.id\n",
+            "(`o`.`top` + 0.0) <> CAST(`a`.`id` AS DOUBLE)",
+        ),
+        # The row outside an `any` beside a DOUBLE, which can be -0.0 itself. MySQL reads a
+        # literal as a DECIMAL and looks no DOUBLE up by one.
+        (
+            "    where any(o.id == a.id and a.x == -Float(0) for o in b)\n    select id\n",
+            "(`a`.`x` + 0.0) = ((-(CAST(0 AS DOUBLE))) + 0.0)",
+        ),
+        (
+            "    where not any(o.id == a.id and Float(0) <= a.x <= Float(0) for o in b)\n"
+            "    let p = b\n    inner join p on p.id == a.id\n    select a.id\n",
+            "(`a`.`x` + 0.0) BETWEEN ((CAST(0 AS DOUBLE)) + 0.0) AND "
+            "((CAST(0 AS DOUBLE)) + 0.0)",
+        ),
+        (
+            "    where any(o.id == a.id and a.x == 0.0 for o in b)\n    select id\n",
+            "`a`.`x` = 0.0",
+        ),
+        # So an Int and a Decimal of that row, but not those of the row that it tests.
+        (
+            "    where any(o.y == 0.5 and a.id == -Float(0) for o in b)\n    select id\n",
+            "CAST(`a`.`id` AS DOUBLE) = ((-(CAST(0 AS DOUBLE))) + 0.0)",
+        ),
+        (
+            "    where not any(o.id == a.id and same_value(a.cost, -Float(0)) for o in b)\n"
+            "    let p = b\n    inner join p on p.id == a.id\n    select a.id\n",
+            "CAST(`a`.`cost` AS DOUBLE) <=> ((-(CAST(0 AS DOUBLE))) + 0.0)",
+        ),
+        (
+            "    where any(o.id == a.id and Float(0) <= a.cost <= Float(0) for o in b)\n"
+            "    select id\n",
+            "CAST(`a`.`cost` AS DOUBLE) BETWEEN ((CAST(0 AS DOUBLE)) + 0.0) AND "
+            "((CAST(0 AS DOUBLE)) + 0.0)",
+        ),
+        (
+            "    where any(o.id == a.id and o.cost == -Float(0) for o in b)\n    select id\n",
+            ".`cost` AS DOUBLE) = (-(CAST(0 AS DOUBLE)))",
+        ),
+        (
+            "    from high\n    where any(o.id == high.id and high.top == 0.5 for o in b)\n"
+            "    select id\n",
+            "(`high`.`top` + 0.0) = 0.5",
+        ),
+        (
+            "    from high\n    where any(high.top <= 0.5 <= high.top for o in b)\n"
+            "    select id\n",
+            "0.5 BETWEEN (`high`.`top` + 0.0) AND (`high`.`top` + 0.0)",
+        ),
+        # A constant, also as both bounds of a range, but not for the rows of a source table.
+        ("    where any(o.y == 0.5 for o in b)\n    select id\n", ".`y` = 0.5"),
+        (
+            "    where any(o.id == a.id and o.y == Float(0) for o in b)\n    select id\n",
+            ".`y` = (CAST(0 AS DOUBLE))",
+        ),
+        ("    from high\n    where top == 0.5\n    select id\n", "(`top` + 0.0) = 0.5"),
+        (
+            "    from high\n    where top == -Float(0)\n    select id\n",
+            "(`top` + 0.0) = ((-(CAST(0 AS DOUBLE))) + 0.0)",
+        ),
+        (
+            "    where any(0.5 <= o.top <= 0.5 for o in high)\n    select id\n",
+            ".`top` + 0.0) BETWEEN 0.5 AND 0.5",
+        ),
+        (
+            "    select:\n        id\n"
+            "        f = first_value(x) window(partition by id order by y)\n"
+            "    qualify f == 0.5\n",
+            "(`f` + 0.0) = 0.5",
+        ),
+    ],
+)
+def test_two_floats_compare_as_sums_with_zero_where_mysql_may_store_one(
+    tmp_path: Path, body: str, compared: str
+) -> None:
+    """MySQL finds a Float in a temporary table in MEMORY by its bits, so -0.0 and 0.0
+    are apart there; `x + 0.0` is 0.0 for both. Elsewhere it compares the columns."""
+    body = body if body.startswith("    from") else "    from a\n" + body
+    run = cli_public.emit_sql(tmp_path, FLOATS + body, "mysql", "--format", "json")
+
+    assert run.code == 0, run.json
+    sql = run.json["artifacts"][-1]["sql"]
+    assert compared in sql
+    assert sql.count(" + 0.0") == compared.count(" + 0.0")
+
+
 @pytest.mark.parametrize(
     ("kept", "column", "reads", "copies"),
     [

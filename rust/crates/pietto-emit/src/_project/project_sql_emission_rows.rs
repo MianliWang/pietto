@@ -44,10 +44,9 @@ thread_local! {
 }
 
 /// py: `_project/project_sql_emission_rows.py:52`
-/// `derive()`; when `refused` holds of it for a MySQL statement, `derive()` once more as main (AS_MAIN), unless it already is. When main does not refuse it
-/// and its plan holds an R01 Float membership (mysql_float_memberships), the first derivation
-/// stands: that refusal. So does one that is `limited`, a limit of the contract, where main
-/// refuses too: main's words would name a form that Pietto does emit.
+/// `derive()`; when `refused` holds of it for a MySQL statement, `derive()` once more as main
+/// (AS_MAIN), unless it already is. The first derivation stands where it is `limited`, a limit of
+/// the contract, and main refuses too: main's words would name a form that Pietto does emit.
 pub fn as_main_if_refused<T>(
     request: &PreparedEmission,
     derive: impl Fn() -> T,
@@ -71,13 +70,11 @@ pub fn as_main_if_refused<T>(
         let _reset = Reset;
         crate::frames::genexpr(&derive)
     };
-    let plan = request.plan().unwrap_or_else(|error| raise(error));
-    let stands = if refused(&main) {
-        limited(&result)
+    if refused(&main) && limited(&result) {
+        result
     } else {
-        !mysql_float_memberships(&plan).is_empty()
-    };
-    if stands { result } else { main }
+        main
+    }
 }
 
 thread_local! {
@@ -5178,17 +5175,6 @@ impl<'a> FloatJoinWalk<'a> {
             && e4_arity(record.get("operator")?).is_some()
             && !self.float_literal(address)?)
     }
-
-    fn size(&self, address: &Value) -> _Compiled<usize> {
-        let record = self.at(address)?;
-        let mut total = 1;
-        if kind_eq(address, "operation")? {
-            for operand in items(record.get("operands")?)? {
-                total += self.size(operand)?;
-            }
-        }
-        Ok(total)
-    }
 }
 
 /// `_E4_COMPILED.get(operator)`.
@@ -5245,9 +5231,8 @@ pub fn mysql_compiled_float_join_statement(
     } else {
         &[]
     };
-    let keyed = walk.pair(Some(on), "==", &["Int", "Text"])?;
     if value_truthy(walk.join.get("equalities")?)
-        || !(keyed
+        || !(walk.pair(Some(on), "==", &["Int", "Text"])?
             || chain.len() == 1
                 && (walk.float_key(Some(on))?
                     || both.len() == 2
@@ -5324,17 +5309,6 @@ pub fn mysql_compiled_float_join_statement(
         }
         let address = Value::Address((**address).clone());
         if walk.arithmetic(&address)? && !cells.contains(&&address) {
-            return empty();
-        }
-    }
-    // S06's bound (_unit_query) over its tree: nine expressions at most in the ON and the
-    // values beyond one per value.
-    if !keyed {
-        let mut total = walk.size(on)?;
-        for value in values {
-            total += walk.size(value)?;
-        }
-        if total > values.len() + 9 {
             return empty();
         }
     }
@@ -11699,26 +11673,13 @@ pub fn _comparison(
             realization_of(ast, &values[1], family),
         )
     });
+    if matches!(operator, "==" | "!=") && unrecovered_float_rows(&left, &values) {
+        return Err(("PIE-B1003", "comparison_types_not_admitted"));
+    }
     let checked = if matches!(operator, "like" | "not like") {
         resolved_like_realization(family, tag, nullable, &left, &right)
     } else {
-        let rows_both_sides = crate::frames::genexpr(|| values.iter().all(_reads_row));
-        let float_cell = (family == "mysql"
-            && rows_both_sides
-            && left.tag == "Float"
-            && matches!(operator, "==" | "!="))
-        .then(|| mysql_float_cell(ast, request, expression))
-        .flatten();
-        resolved_comparison_realization(
-            family,
-            tag,
-            nullable,
-            &left,
-            &right,
-            Some(operator),
-            rows_both_sides,
-            float_cell.as_ref(),
-        )
+        resolved_comparison_realization(family, tag, nullable, &left, &right, Some(operator))
     }?;
     Ok(operation(expression, "comparison", values, checked))
 }
@@ -11767,50 +11728,15 @@ pub fn _reads_row(value: &RowValue) -> bool {
     })
 }
 
-/// py: `_project/project_sql_emission_rows.py:8157`
-pub const _SAME_ROW_FORMS: &[&str] = &["==", "!=", "not !=", "same_value", "not same_value"];
+/// Whether an equality compares its first operand, a row read, with another one.
+pub(super) fn compares_rows(values: &[RowValue]) -> bool {
+    matches!(values, [first, rest @ ..] if _reads_row(first) && rest.iter().any(_reads_row))
+}
 
-/// py: `_project/project_sql_emission_rows.py:8158`
-pub static MYSQL_FLOAT_ROW_CELLS: std::sync::LazyLock<std::collections::HashSet<Cell>> =
-    std::sync::LazyLock::new(|| {
-        let mut cells = std::collections::HashSet::new();
-        for place in ["select", "where"] {
-            for form in _SAME_ROW_FORMS {
-                cells.insert(Cell::strs(&["same_row", place, form]));
-            }
-        }
-        for (kind, form) in [
-            ("inner", "=="),
-            ("inner", "not !="),
-            ("left", "=="),
-            ("anti", "=="),
-        ] {
-            for key in ["none", "text"] {
-                cells.insert(Cell::strs(&[kind, key, form]));
-            }
-        }
-        cells
-    });
-
-/// py: `_project/project_sql_emission_rows.py:8179`
-pub const MYSQL_FLOAT_CELL_KEY_WIDTHS: &[i64] = &[64, 1000];
-
-/// py: `_project/project_sql_emission_rows.py:8187`
-/// The fields of each source of a cell as carriers (mysql_float_cell_carrier), in declaration
-/// order, by the cell's frame.
-pub static MYSQL_FLOAT_CELL_TABLES: std::sync::LazyLock<
-    indexmap::IndexMap<&'static str, Vec<crate::py::StrOrInt>>,
-> = std::sync::LazyLock::new(|| {
-    use crate::py::StrOrInt::{Int, Str};
-    let s = |text: &str| Str(text.to_owned());
-    let joined = vec![s("int"), s("float"), Int(64), Int(1000)];
-    indexmap::IndexMap::from([
-        ("same_row", vec![s("int"), s("float"), s("float")]),
-        ("inner", joined.clone()),
-        ("left", joined.clone()),
-        ("anti", joined),
-    ])
-});
+/// R2 recovers only what 0.1.11 emitted, which refused a MySQL Float equality of two row reads.
+fn unrecovered_float_rows(first: &Realization, values: &[RowValue]) -> bool {
+    RECOVERY_PROFILE.get() && first.tag == "Float" && compares_rows(values)
+}
 
 /// py: `_project/project_sql_emission_rows.py:8194`
 pub const _MYSQL_FLOAT_PLAN_PARTS: &[&str] = &[
@@ -11840,56 +11766,6 @@ pub const _MYSQL_FLOAT_PLAN_PARTS: &[&str] = &[
     "join_tails",
     "expression_block_uses",
 ];
-
-/// py: `_project/project_sql_emission_rows.py:8225`
-/// The qualified carrier of one contract field representation (JSON text), or None.
-pub fn mysql_float_cell_carrier(representation: &str) -> Option<crate::py::StrOrInt> {
-    let value = json_value(representation)?;
-    if !matches!(value, pyvalue::json::Value::Object(_)) {
-        return None;
-    }
-    let double = json_value(
-        r#"{"domain": {"kind": "finite_float", "format": "binary64"}, "nullable": true, "storage": {"kind": "my_double"}}"#,
-    )
-    .expect("literal");
-    if py_eq(&value, &double) {
-        return Some(crate::py::StrOrInt::Str("float".to_owned()));
-    }
-    let member = |key: &str| object_get(&value, key);
-    let bigint = json_value(r#"{"kind": "my_bigint"}"#).expect("literal");
-    if member("storage").is_some_and(|s| py_eq(s, &bigint))
-        && matches!(member("nullable"), Some(pyvalue::json::Value::Bool(false)))
-        && member("domain").is_some_and(|domain| {
-            object_get(domain, "kind").is_some_and(|kind| str_is(kind, "int_range"))
-        })
-    {
-        return Some(crate::py::StrOrInt::Str("int".to_owned()));
-    }
-    MYSQL_FLOAT_CELL_KEY_WIDTHS
-        .iter()
-        .find(|width| {
-            let varchar = json_value(&format!(
-                r#"{{"domain": {{"collation": "utf8mb4_0900_bin", "encoding": "utf8mb4", "kind": "text", "max_characters": {width}, "padding": "NO PAD"}}, "nullable": false, "storage": {{"kind": "my_varchar", "length": {width}}}}}"#
-            ))
-            .expect("literal");
-            py_eq(&value, &varchar)
-        })
-        .map(|width| crate::py::StrOrInt::Int(*width))
-}
-
-/// py: `_project/project_sql_emission_rows.py:8266`
-/// The carriers the other SELECT items of `cell` may read directly: a non-null BIGINT id
-/// beside a SELECT item cell, also the nullable DOUBLE values beside a WHERE or a JOIN.
-pub fn mysql_float_cell_items(cell: &Cell) -> &'static [&'static str] {
-    let Cell::Tuple(items) = cell else {
-        panic!("TypeError: a cell is a tuple")
-    };
-    if items[1] == Cell::s("select") {
-        &["int"]
-    } else {
-        &["int", "float"]
-    }
-}
 
 /// py: `_project/project_sql_emission_rows.py:8273`
 /// The frame every Phase77 statement cell shares: the JOIN kind ("inner", "left" or "right";
@@ -11953,53 +11829,21 @@ pub fn _unit_query(plan: &ProjectSQLPlan, joined: bool) -> Option<Option<&'stati
 
 /// py: `_project/project_sql_emission_rows.py:8343`
 /// The selected query as written declares no `let` and no named window, and no plan
-/// expression comes from an inlined `def`; with `anti` (an R02 ANTI cell) it may declare one
-/// alias: the binder its WHERE's `not any(...)` names.
-pub fn _unit_written(ast: &Ast, plan: &ProjectSQLPlan, anti: bool) -> bool {
+/// expression comes from an inlined `def`.
+pub fn _unit_written(ast: &Ast, plan: &ProjectSQLPlan) -> bool {
     let owner = &plan.scope.selected_owner;
     let module = &plan.scope.completed.semantic_result.modules[owner.module_position as usize];
     let written = authored_definitions(ast, module)[owner.declaration_position as usize];
-    let (lets, tree, named_windows) = match ast.node(written) {
-        Node::QueryDef(d) => (
-            &d.naming_declarations,
-            d.where_clause,
-            !d.named_windows.is_empty(),
-        ),
-        Node::TableDef(d) => (
-            &d.naming_declarations,
-            d.where_clause,
-            !d.named_windows.is_empty(),
-        ),
-        _ => return false,
+    let bare = match ast.node(written) {
+        Node::QueryDef(d) => d.naming_declarations.is_empty() && d.named_windows.is_empty(),
+        Node::TableDef(d) => d.naming_declarations.is_empty() && d.named_windows.is_empty(),
+        _ => false,
     };
-    let tree = tree.map(|clause| ast.get(clause).expression);
-    // The plan's `any(...)` names the source an alias resolves to; the binder an ANTI `let`
-    // must be is the one its WHERE names as written.
-    let binder = match tree {
-        Some(Expr::UnaryExpr(unary)) if anti && ast.get(unary).operator == "not" => {
-            match ast.get(unary).operand {
-                Expr::AnyExpr(any) => Some(ast.get(any).relation_name.as_str()),
-                _ => None,
-            }
-        }
-        _ => None,
-    };
-    !(named_windows
-        || plan
-            .expressions
-            .iter()
-            .any(|item| !ast.inlined_arguments(item.expression()).is_empty())
-        || !lets.is_empty() && (lets.len() != 1 || Some(ast.get(lets[0]).name.as_str()) != binder))
+    bare && plan
+        .expressions
+        .iter()
+        .all(|item| ast.inlined_arguments(item.expression()).is_empty())
 }
-
-/// One `_mysql_float_shape`: (cell, operands, keys, selected, computed).
-pub type FloatShape<'p> = (
-    Cell,
-    Vec<Option<&'p PlanExpr>>,
-    Vec<Option<&'p PlanExpr>>,
-    Vec<&'p PlanExpr>,
-    Vec<&'p PlanExpr>,
-);
 
 /// `getattr(value, name)` for `name` in ("left", "right", "operand") that `value` has.
 fn left_right_operand(value: &PlanExpr) -> Vec<&std::sync::Arc<ProjectSQLPlanRef>> {
@@ -12009,194 +11853,6 @@ fn left_right_operand(value: &PlanExpr) -> Vec<&std::sync::Arc<ProjectSQLPlanRef
         PlanExpr::ProjectSQLUnary(e) => vec![&e.operand],
         _ => Vec::new(),
     }
-}
-
-/// `item.port` of a reference expression (AttributeError for another kind).
-fn reference_port(item: &PlanExpr) -> Option<&std::sync::Arc<ProjectSQLPlanRef>> {
-    match item {
-        PlanExpr::ProjectSQLReference(e) => Some(&e.port),
-        PlanExpr::ProjectSQLJoinedReference(e) => Some(&e.port),
-        PlanExpr::ProjectSQLMatchReference(e) => Some(&e.port),
-        PlanExpr::ProjectSQLAnyReference(e) => e.port.as_ref(),
-        _ => panic!("AttributeError: this expression has no attribute 'port'"),
-    }
-}
-
-/// py: `_project/project_sql_emission_rows.py:8386`
-/// The structural cell of `expression` from the plan, with the reference expressions it reads:
-/// (cell, operands, keys, selected, computed), or None (see the Python docstring).
-pub fn _mysql_float_shape<'p>(
-    ast: &Ast,
-    plan: &'p ProjectSQLPlan,
-    expression: &PlanExpr,
-) -> Option<FloatShape<'p>> {
-    use pietto_plan::_project::project_sql_plan::ProjectSQLBoundaryReason;
-    use pietto_plan::py::ProjectSQLBoundaryOrProjectSQLJoinTail as Boundary;
-    #[derive(Clone, Copy, PartialEq)]
-    enum Kind {
-        Reference,
-        Joined,
-        Match,
-        Any,
-    }
-    let kind_of = |e: Option<&PlanExpr>| match e {
-        Some(PlanExpr::ProjectSQLReference(_)) => Some(Kind::Reference),
-        Some(PlanExpr::ProjectSQLJoinedReference(_)) => Some(Kind::Joined),
-        Some(PlanExpr::ProjectSQLMatchReference(_)) => Some(Kind::Match),
-        Some(PlanExpr::ProjectSQLAnyReference(_)) => Some(Kind::Any),
-        _ => None,
-    };
-    let operator = |e: Option<&PlanExpr>| e.and_then(|e| original_operator(ast, e));
-    let mut kind = _unit_query(plan, plan.joins.len() == 1)?;
-    let at = |reference: &std::sync::Arc<ProjectSQLPlanRef>| _planned(plan, reference);
-    let (blocks, joins, uses) = (&plan.blocks, &plan.joins, &plan.expression_block_uses);
-    let roots: Vec<Option<&PlanExpr>> = plan
-        .projections
-        .iter()
-        .map(|item| at(&item.expression))
-        .collect();
-    let (mut keys, mut parts, mut shape) = (Vec::new(), 0usize, ("same_row", "select"));
-    let (mut reference, items, mut root);
-    if !joins.is_empty() {
-        if !matches!(kind, Some("inner" | "left")) {
-            return None;
-        }
-        (reference, items, root) = (Kind::Match, Kind::Joined, joins[0].on.as_ref().and_then(at));
-    } else {
-        let stages: &[Stage] = if plan.filters.is_empty() {
-            &[Stage::Projection]
-        } else {
-            &[Stage::Where, Stage::Projection]
-        };
-        if blocks.len() != stages.len()
-            || blocks
-                .iter()
-                .zip(stages)
-                .any(|(block, stage)| block.kind != *stage)
-            || blocks.iter().any(|block| {
-                !matches!(&block.boundary, Boundary::ProjectSQLBoundary(b)
-                    if b.reason == ProjectSQLBoundaryReason::SourceInput)
-            })
-        {
-            return None;
-        }
-        (reference, items) = (Kind::Reference, Kind::Reference);
-        if let Some(filter) = plan.filters.first() {
-            (root, shape) = (at(&filter.predicate), ("same_row", "where"));
-        } else {
-            let trees: Vec<_> = roots
-                .iter()
-                .filter(|value| kind_of(**value) != Some(items))
-                .collect();
-            let [tree] = trees[..] else {
-                return None;
-            };
-            (root, shape) = (*tree, ("same_row", "select"));
-        }
-        if !uses.is_empty() {
-            let exists = match root {
-                Some(PlanExpr::ProjectSQLUnary(unary)) if operator(root) == Some("not") => {
-                    at(&unary.operand)
-                }
-                _ => None,
-            };
-            let Some(PlanExpr::ProjectSQLAny(exists)) = exists.filter(|_| !plan.filters.is_empty())
-            else {
-                return None;
-            };
-            (root, reference, kind, parts) = (at(&exists.predicate), Kind::Any, Some("anti"), 2);
-        }
-    }
-    if !joins.is_empty() || !uses.is_empty() {
-        let mut place = "none";
-        if let Some(PlanExpr::ProjectSQLBinary(binary)) = root
-            && operator(root) == Some("and")
-        {
-            let Some(PlanExpr::ProjectSQLComparison(key)) = at(&binary.right) else {
-                return None;
-            };
-            if ast.get(key.expression).operator != "==" {
-                return None;
-            }
-            keys = vec![at(&key.left), at(&key.right)];
-            if keys.iter().any(|side| kind_of(*side) != Some(reference)) {
-                return None;
-            }
-            (root, place, parts) = (at(&binary.left), "text", parts + 4);
-        }
-        shape = (kind.expect("a JOIN or ANTI frame has a kind"), place);
-    }
-    let (mut node, mut negated) = (root, false);
-    if let Some(PlanExpr::ProjectSQLUnary(unary)) = root
-        && operator(root) == Some("not")
-    {
-        (node, negated) = (at(&unary.operand), true);
-    }
-    let node = node.filter(|node| std::sync::Arc::ptr_eq(node.r#ref(), expression.r#ref()))?;
-    let (form, operands): (&str, Vec<&std::sync::Arc<ProjectSQLPlanRef>>) = match node {
-        PlanExpr::ProjectSQLComparison(c)
-            if matches!(ast.get(c.expression).operator.as_str(), "==" | "!=") =>
-        {
-            (
-                ast.get(c.expression).operator.as_str(),
-                vec![&c.left, &c.right],
-            )
-        }
-        PlanExpr::ProjectSQLScalarCall(call)
-            if call.callee_symbol.namespace == pietto_ir::ir::model::SymbolNamespace::Callable
-                && call.callee_symbol.name == "same_value"
-                && call.arguments.len() == 2 =>
-        {
-            ("same_value", call.arguments.iter().collect())
-        }
-        _ => return None,
-    };
-    let operands: Vec<Option<&PlanExpr>> = operands.into_iter().map(at).collect();
-    let selected: Vec<&PlanExpr> = roots
-        .iter()
-        .flatten()
-        .copied()
-        .filter(|v| kind_of(Some(v)) == Some(items))
-        .collect();
-    // MC E4B's P9: a JOIN cell's SELECT item may be an E4B operation over its joined fields.
-    let computed: Vec<&PlanExpr> = if joins.is_empty() {
-        Vec::new()
-    } else {
-        let statement = mysql_float_statement(ast, plan);
-        roots
-            .iter()
-            .flatten()
-            .copied()
-            .filter(|v| kind_of(Some(v)) != Some(items) && statement.contains(v.r#ref()))
-            .collect()
-    };
-    fn size(plan: &ProjectSQLPlan, value: &PlanExpr) -> usize {
-        1 + left_right_operand(value)
-            .into_iter()
-            .filter_map(|r| _planned(plan, r))
-            .map(|child| size(plan, child))
-            .sum::<usize>()
-    }
-    if operands
-        .iter()
-        .any(|item| kind_of(*item) != Some(reference))
-        || plan.expressions.len()
-            != selected.len()
-                + computed.iter().map(|c| size(plan, c)).sum::<usize>()
-                + 3
-                + usize::from(negated)
-                + parts
-        || !_unit_written(ast, plan, !uses.is_empty())
-    {
-        return None;
-    }
-    let form = if negated {
-        format!("not {form}")
-    } else {
-        form.to_owned()
-    };
-    let cell = Cell::Tuple(vec![Cell::s(shape.0), Cell::s(shape.1), Cell::Str(form)]);
-    Some((cell, operands, keys, selected, computed))
 }
 
 /// py: `_project/project_sql_emission_rows.py:8520`
@@ -12247,189 +11903,6 @@ pub fn _mysql_float_field(
         reference = step?;
     }
     None
-}
-
-/// py: `_project/project_sql_emission_rows.py:8548`
-/// The cell of one MySQL Float comparison or `same_value` call of two row reads (see the
-/// Python docstring); None outside every cell and while emission derives as main.
-pub fn mysql_float_cell(
-    ast: &Ast,
-    request: &PreparedEmission,
-    expression: &PlanExpr,
-) -> Option<Cell> {
-    use crate::py::StrOrInt;
-    use std::sync::Arc;
-    #[cfg(feature = "forge-hooks")]
-    if let Some(replaced) = crate::_project::forge_hooks::hook::<
-        fn(&Ast, &PreparedEmission, &PlanExpr) -> Option<Cell>,
-    >("rows.mysql_float_cell")
-    {
-        return replaced(ast, request, expression);
-    }
-    if AS_MAIN.get() {
-        return None;
-    }
-    let plan = request.plan().unwrap_or_else(|error| raise(error));
-    let plan = &*plan;
-    let (cell, operands, keys, mut selected, computed) = _mysql_float_shape(ast, plan, expression)?;
-    let representation = |field: &crate::_project::project_sql_emission_contract::BoundField| {
-        std::str::from_utf8(&field.representation)
-            .expect("UTF-8")
-            .to_owned()
-    };
-    for value in computed {
-        // P9: the first joined field operand, in written order, whose declared nullability is
-        // the operation's (any operand's); none refuses.
-        let fields: Vec<&PlanExpr> = left_right_operand(value)
-            .into_iter()
-            .filter_map(|r| _planned(plan, r))
-            .filter(|item| matches!(item, PlanExpr::ProjectSQLJoinedReference(_)))
-            .collect();
-        let found: Vec<_> = fields
-            .iter()
-            .map(|item| {
-                _mysql_float_field(request, plan, reference_port(item).expect("a joined port"))
-            })
-            .collect();
-        if fields.is_empty() || found.iter().any(Option::is_none) {
-            return None;
-        }
-        let nulls: Vec<bool> = found
-            .iter()
-            .flatten()
-            .map(|(_, field)| {
-                let value =
-                    json_value(&representation(field)).expect("a contract representation is JSON");
-                matches!(
-                    object_get(&value, "nullable"),
-                    Some(pyvalue::json::Value::Bool(true))
-                )
-            })
-            .collect();
-        let any = nulls.iter().any(|null| *null);
-        let chosen = fields.iter().zip(&nulls).find(|(_, null)| **null == any)?;
-        selected.push(chosen.0);
-    }
-    let Cell::Tuple(parts) = &cell else {
-        unreachable!("a cell is a tuple")
-    };
-    let Cell::Str(frame) = &parts[0] else {
-        unreachable!("a cell starts with its frame")
-    };
-    let binder = (frame == "anti").then(|| &plan.expression_block_uses[0]);
-    let exports: Vec<_> = plan
-        .bindings
-        .definitions
-        .iter()
-        .filter(|item| binder.is_some_and(|b| Arc::ptr_eq(&item.r#ref, &b.producer)))
-        .map(|item| &item.exports)
-        .collect();
-    let read_port = |item: &PlanExpr| -> Option<Arc<ProjectSQLPlanRef>> {
-        // A binder field reads I's export at its position, as any_column does.
-        match item {
-            PlanExpr::ProjectSQLAnyReference(any) if any.r#use.is_some() => {
-                let [export] = exports[..] else { return None };
-                let (position, width) = (any.position?, export.len() as i64);
-                if position >= width {
-                    return None;
-                }
-                // A negative position indexes from the end, as Python's does.
-                let position = usize::try_from(if position < 0 {
-                    width + position
-                } else {
-                    position
-                })
-                .expect("IndexError: tuple index out of range");
-                Some(export[position].r#ref.clone())
-            }
-            _ => reference_port(item).cloned(),
-        }
-    };
-    let found: Vec<_> = operands
-        .iter()
-        .chain(&keys)
-        .map(|item| item.expect("a typed reference"))
-        .chain(selected.iter().copied())
-        .map(|item| read_port(item).and_then(|port| _mysql_float_field(request, plan, &port)))
-        .collect();
-    if found.iter().any(Option::is_none) {
-        return None;
-    }
-    let reads: Vec<_> = found.into_iter().flatten().collect();
-    let ports: Vec<_> = reads.iter().map(|(port, _)| port).collect();
-    let carriers: Vec<Option<StrOrInt>> = reads
-        .iter()
-        .map(|(_, field)| mysql_float_cell_carrier(&representation(field)))
-        .collect();
-    let owners: Vec<_> = ports.iter().map(|port| &port.owner).collect();
-    let sources: Vec<_> = request
-        .sources
-        .iter()
-        .filter(|source| {
-            plan.sources
-                .iter()
-                .any(|item| Arc::ptr_eq(&source.owner, &item.source.owner()))
-        })
-        .collect();
-    let tables: std::collections::HashSet<(&str, &str)> = sources
-        .iter()
-        .map(|s| (s.namespace.as_str(), s.name.as_str()))
-        .collect();
-    let allowed = mysql_float_cell_items(&cell);
-    let checked: Vec<_> = sources
-        .iter()
-        .filter(|source| {
-            binder.is_none_or(|binder| {
-                !plan.sources.iter().any(|item| {
-                    Arc::ptr_eq(&item.r#ref, &binder.producer)
-                        && Arc::ptr_eq(&item.source.owner(), &source.owner)
-                })
-            })
-        })
-        .collect();
-    let table: Vec<Option<StrOrInt>> = MYSQL_FLOAT_CELL_TABLES
-        .get(frame.as_str())
-        .unwrap_or_else(|| panic!("KeyError: '{frame}'"))
-        .iter()
-        .cloned()
-        .map(Some)
-        .collect();
-    let held_ok = |source: &crate::_project::project_sql_emission_contract::BoundSource| {
-        let mut found: Vec<Option<StrOrInt>> = source
-            .fields
-            .iter()
-            .map(|f| mysql_float_cell_carrier(&representation(f)))
-            .collect();
-        if binder.is_none() {
-            return found == table;
-        }
-        // ANTI: O's fields in any order (the R02 whitelist): Counter equality.
-        let mut expected = table.clone();
-        found.sort();
-        expected.sort();
-        found == expected
-    };
-    let float = Some(StrOrInt::Str("float".to_owned()));
-    let is_str = |carrier: &Option<StrOrInt>, names: &[&str]| matches!(carrier, Some(StrOrInt::Str(s)) if names.contains(&s.as_str()));
-    if sources.len() != plan.sources.len()
-        || checked.iter().any(|source| !held_ok(source))
-        || carriers.len() < 2
-        || carriers[0] != float
-        || carriers[1] != float
-        || Arc::ptr_eq(ports[0], ports[1])
-        || carriers
-            .iter()
-            .skip(2 + keys.len())
-            .any(|carrier| !is_str(carrier, allowed))
-        || frame != "same_row" && (Arc::ptr_eq(owners[0], owners[1]) || tables.len() != 2)
-        || !keys.is_empty()
-            && (carriers[2] != carriers[3]
-                || !matches!(carriers[2], Some(StrOrInt::Int(w)) if MYSQL_FLOAT_CELL_KEY_WIDTHS.contains(&w))
-                || Arc::ptr_eq(owners[2], owners[3]))
-    {
-        return None;
-    }
-    Some(cell)
 }
 
 /// py: `_project/project_sql_emission_rows.py:8689`
@@ -12724,47 +12197,8 @@ pub fn mysql_float_key_admitted(
         && mysql_float_key_cell(ast, request).is_some()
 }
 
-/// Whether `call`, a `same_value` of `values`, stands in the ON of an INNER, LEFT or RIGHT JOIN of
-/// two source tables and reads only these. MySQL stores no row of these on its way to the test, so
-/// that `<=>` holds for -0.0 and 0.0 there; a MEMORY table keeps the two apart, and MySQL may store
-/// the relation of an `any`.
-pub fn joins_sources(plan: &ProjectSQLPlan, call: &PlanExpr, values: &[RowValue]) -> bool {
-    use pietto_ast::ast_nodes::AuthoredJoinKind as Kind;
-    use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLSite as Site;
-    let Site::ProjectSQLMatchSite(site) = call.site() else {
-        return false;
-    };
-    let reads_input = |node: RowValue| match node {
-        RowValue::SQLStageReference(read) => {
-            matches!(&*read.original, PlanExpr::ProjectSQLMatchReference(_))
-        }
-        RowValue::SQLCapturedReference(_) | RowValue::SQLBlockRead(_) => false,
-        _ => true,
-    };
-    if !values.iter().flat_map(value_nodes).all(reads_input) {
-        return false;
-    }
-    let at_site = |join: &&std::sync::Arc<_>| {
-        let join: &pietto_plan::_project::project_sql_plan_joins::ProjectSQLJoin = join;
-        (join.site.as_ref()).is_some_and(|own| std::sync::Arc::ptr_eq(own, &site))
-    };
-    (plan.joins.iter().find(at_site)).is_some_and(|join| {
-        matches!(join.kind, Kind::Inner | Kind::Left | Kind::Right)
-            && [&join.inputs.0, &join.inputs.1].iter().all(|input| {
-                (plan.join_inputs.iter())
-                    .find(|item| std::sync::Arc::ptr_eq(&item.r#ref, input))
-                    .and_then(|item| item.producer.as_ref())
-                    .is_some_and(|producer| {
-                        (plan.sources.iter())
-                            .any(|source| std::sync::Arc::ptr_eq(&source.r#ref, producer))
-                    })
-            })
-    })
-}
-
 /// py: `_project/project_sql_emission_rows.py:9173`
-/// Original comparison-domain law over already resolved physical inputs; a MySQL Float `==`
-/// or `!=` whose operands both read rows opens only in a qualified cell (`float_cell`).
+/// Original comparison-domain law over already resolved physical inputs.
 pub fn resolved_comparison_realization(
     family: &str,
     tag: &str,
@@ -12772,33 +12206,13 @@ pub fn resolved_comparison_realization(
     left: &Realization,
     right: &Realization,
     operator: Option<&str>,
-    rows_both_sides: bool,
-    float_cell: Option<&Cell>,
 ) -> Resolved {
     #[cfg(feature = "forge-hooks")]
     if let Some(replaced) = crate::_project::forge_hooks::hook::<
-        fn(
-            &str,
-            &str,
-            &crate::py::BoolOrStr,
-            &Realization,
-            &Realization,
-            Option<&str>,
-            bool,
-            Option<&Cell>,
-        ) -> Resolved,
+        fn(&str, &str, &crate::py::BoolOrStr, &Realization, &Realization, Option<&str>) -> Resolved,
     >("rows.resolved_comparison_realization")
     {
-        return replaced(
-            family,
-            tag,
-            nullable,
-            left,
-            right,
-            operator,
-            rows_both_sides,
-            float_cell,
-        );
+        return replaced(family, tag, nullable, left, right, operator);
     }
     const PAIR: Problem = ("PIE-B1003", "comparison_types_not_admitted");
     if tag != "Bool" {
@@ -12846,18 +12260,8 @@ pub fn resolved_comparison_realization(
     {
         return Err(PAIR);
     }
-    let qualified = || {
-        float_cell.is_some_and(|cell| MYSQL_FLOAT_ROW_CELLS.contains(cell))
-            && float_carrier(left, Some(family), false)
-            && float_carrier(right, Some(family), false)
-    };
     if left.tag == "Float"
-        && (!float_carrier(left, Some(family), true)
-            || !float_carrier(right, Some(family), true)
-            || family == "mysql"
-                && matches!(operator, Some("==" | "!="))
-                && rows_both_sides
-                && !qualified())
+        && (!float_carrier(left, Some(family), true) || !float_carrier(right, Some(family), true))
     {
         return Err(PAIR);
     }
@@ -12941,16 +12345,7 @@ pub fn resolved_between_realization(
         // The other inequality still checks the value's carrier when
         // one typed bound is NULL. SQL BETWEEN keeps three-valued logic.
         if !_typed_null(bound) {
-            resolved_comparison_realization(
-                family,
-                tag,
-                nullable,
-                first,
-                bound,
-                Some(operator),
-                false,
-                None,
-            )?;
+            resolved_comparison_realization(family, tag, nullable, first, bound, Some(operator))?;
         }
     }
     Ok(_bool(family, nullable))
@@ -12987,17 +12382,15 @@ pub fn _scalar_call(
             .map(|value| realization_of(ast, value, family))
             .collect()
     });
-    let rows_both_sides = crate::frames::genexpr(|| values.iter().all(_reads_row))
-        && !(symbol.name == "same_value" && joins_sources(&plan, expression, &values));
     let statics: Vec<StaticValue> = crate::frames::genexpr(|| {
         values
             .iter()
             .map(|value| _static_literal_value(ast, value))
             .collect()
     });
-    let float_cell = (family == "mysql" && rows_both_sides && symbol.name == "same_value")
-        .then(|| mysql_float_cell(ast, request, expression))
-        .flatten();
+    if symbol.name == "same_value" && unrecovered_float_rows(&realized[0], &values) {
+        return Err(("PIE-B1003", "comparison_types_not_admitted"));
+    }
     let checked = resolved_scalar_call_realization(
         family,
         symbol,
@@ -13005,8 +12398,6 @@ pub fn _scalar_call(
         nullable,
         &realized,
         Some(&statics),
-        rows_both_sides,
-        float_cell.as_ref(),
         repeatable_scalar_operands(ast, &values)
             || symbol.name == "round" && mysql_round_operands(&values, 0),
         family == "mysql" && mysql_checked_cell(ast, &plan, expression, &values),
@@ -13113,10 +12504,10 @@ pub fn _membership(
             .map(|value| realization_of(ast, value, family))
             .collect()
     });
-    let row_option_pair =
-        _reads_row(&values[0]) && crate::frames::genexpr(|| values[1..].iter().any(_reads_row));
-    let checked =
-        resolved_membership_realization(family, tag, nullable, &realized, row_option_pair)?;
+    if unrecovered_float_rows(&realized[0], &values) {
+        return Err(("PIE-B1003", "membership_types_not_admitted"));
+    }
+    let checked = resolved_membership_realization(family, tag, nullable, &realized)?;
     Ok(operation(expression, "membership", values, checked))
 }
 
@@ -13165,7 +12556,7 @@ pub fn _relation_membership(
             "internal_relation_membership_result_not_nullable_bool",
         ));
     }
-    let checked = resolved_membership_realization(family, tag, nullable, &[left, column], false)?;
+    let checked = resolved_membership_realization(family, tag, nullable, &[left, column])?;
     let kind = if ast.get(membership.expression).negated {
         "not_in"
     } else {
@@ -13182,62 +12573,19 @@ pub fn _relation_membership(
     })))
 }
 
-/// py: `_project/project_sql_emission_rows.py:9428`
-/// R01 (D77.28, PL.13): the plan's Float `in` and `not in` reads of a let with capture lines
-/// outside a SELECT item, which MySQL emission refuses (see the Python docstring).
-pub fn mysql_float_memberships(plan: &ProjectSQLPlan) -> Vec<&PlanExpr> {
-    #[cfg(test)]
-    if crate::_project::seam::NO_FLOAT_MEMBERSHIPS.get() {
-        return Vec::new();
-    }
-    let inline: std::collections::HashSet<*const ProjectSQLPlanRef> = plan
-        .captures
-        .iter()
-        .map(|capture| std::sync::Arc::as_ptr(&capture.inner))
-        .collect();
-    let producers: std::collections::HashMap<
-        *const ProjectSQLPlanRef,
-        &std::sync::Arc<ProjectSQLPlanRef>,
-    > = plan
-        .expression_block_uses
-        .iter()
-        .map(|item| (std::sync::Arc::as_ptr(&item.r#ref), &item.producer))
-        .collect();
-    plan.expressions
-        .iter()
-        .filter(|expression| match expression {
-            PlanExpr::ProjectSQLRelationMembership(membership) => {
-                producers
-                    .get(&std::sync::Arc::as_ptr(&membership.r#use))
-                    .is_some_and(|producer| inline.contains(&std::sync::Arc::as_ptr(producer)))
-                    && membership.site.role() != Role::Select
-                    && plan.expressions[membership.value.position as usize]
-                        .value_type()
-                        .resolved_type
-                        .name
-                        == "Float"
-            }
-            _ => false,
-        })
-        .collect()
-}
-
 /// py: `_project/project_sql_emission_rows.py:9452`
-/// `row_option_pair`: the value and a literal-list option both read rows (a relation read
-/// passes false).
 pub fn resolved_membership_realization(
     family: &str,
     tag: &str,
     nullable: &crate::py::BoolOrStr,
     values: &[std::sync::Arc<Realization>],
-    row_option_pair: bool,
 ) -> Resolved {
     #[cfg(feature = "forge-hooks")]
     if let Some(replaced) = crate::_project::forge_hooks::hook::<
-        fn(&str, &str, &crate::py::BoolOrStr, &[std::sync::Arc<Realization>], bool) -> Resolved,
+        fn(&str, &str, &crate::py::BoolOrStr, &[std::sync::Arc<Realization>]) -> Resolved,
     >("rows.resolved_membership_realization")
     {
-        return replaced(family, tag, nullable, values, row_option_pair);
+        return replaced(family, tag, nullable, values);
     }
     const PAIR: Problem = ("PIE-B1003", "membership_types_not_admitted");
     if values.is_empty() || tag != "Bool" {
@@ -13266,9 +12614,6 @@ pub fn resolved_membership_realization(
         .iter()
         .any(|option| !_membership_carrier_matches(&first, option))
     {
-        return Err(PAIR);
-    }
-    if family == "mysql" && first.tag == "Float" && row_option_pair {
         return Err(PAIR);
     }
     Ok(_bool(family, nullable))
@@ -13573,8 +12918,7 @@ fn int4_bounds(bounds: &[i64]) -> bool {
 
 /// py: `_project/project_sql_emission_rows.py:9556`
 /// Admit only a canonical builtin identity with its proved physical result. `static_values`
-/// None is one None per operand; Python's defaults are `rows_both_sides=True`,
-/// `float_cell=None`, `mysql_checked=False`.
+/// None is one None per operand; Python's default is `mysql_checked=False`.
 pub fn resolved_scalar_call_realization(
     family: &str,
     symbol: &pietto_ir::ir::model::SymbolId,
@@ -13582,8 +12926,6 @@ pub fn resolved_scalar_call_realization(
     nullable: &crate::py::BoolOrStr,
     values: &[std::sync::Arc<Realization>],
     static_values: Option<&[StaticValue]>,
-    rows_both_sides: bool,
-    float_cell: Option<&Cell>,
     leaf_operands: bool,
     mysql_checked: bool,
 ) -> Resolved {
@@ -13915,8 +13257,6 @@ pub fn resolved_scalar_call_realization(
             &values[0],
             &values[1],
             Some("=="),
-            rows_both_sides,
-            float_cell,
         );
     }
     if ["contains", "starts_with", "ends_with", "matches"].contains(&name)

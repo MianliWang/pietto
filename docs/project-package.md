@@ -2096,33 +2096,20 @@ PostgreSQL emits (above): a `*` or `/` with an
 a `Float` window `partition by` or `order by` key, and `group by`, `order by` and
 `select distinct:` over a window `percent_rank` or `cume_dist` result. MySQL has no project `string_agg`.
 A [project FULL JOIN](language.md#mysql-project-full-join) needs comparable
-direct keys and excludes Float equality. MySQL also reports
+direct keys. MySQL also reports
 BLOCKED `group by` over a `Float` outside the one-source forms that
 [Float values](language.md#float-values) lists (since `0.1.12`),
-a composite `select distinct:` key containing a `Float`, and a Float `==` or `!=` whose two operands both read rows (a JOIN
-`on`, a WHERE comparison across inputs, a correlated
-`any`/`exists`/scalar/capture predicate, or two fields of one row, such as
-`price == cost` or `not (price != cost)`) outside the same-row, JOIN and
-`not any(...)` forms that [Float values](language.md#float-values) lists,
-and a Float `in`
-or `not in`
-literal list whose value and one of its options both read rows, such as
-`price in (cost, 0.0)`, as each option stands for an `==` with the value,
-and a Float `in` or `not in` read of a let with `capture` lines in a WHERE,
-such as `where price in m`, as MySQL may flatten it into a semijoin
-(since `0.1.12`; `0.1.11` emitted it);
-PostgreSQL emits them. A comparison with a literal or a header parameter
-(`price == 0.0`, `price == p`), a literal list whose value reads no row or
-whose options read none (`0.0 in (price, cost)`, `price in (0.0, -0.0)`)
-and every ordering inequality (`price < cost`) emit on both
-dialects. On MySQL 8.4.12, DISTINCT, GROUP BY and UNION DISTINCT kept
-`-0.0` and `0.0` apart beside a `VARCHAR(1000)` or wider key, INTERSECT and
-EXCEPT compared them as different values, and a semijoin forced to
-materialize over such a key returned outer rows twice. Narrow keys and every
-JOIN tried matched `-0.0` with `0.0`, but Pietto does not choose MySQL's
-plan, and MySQL's parser turns `NOT (x <> y)` into `x = y`. So a Float
+a composite `select distinct:` key containing a `Float`;
+PostgreSQL emits them. Every comparison, `in` and `not in` of `Float` values
+emits on both dialects; MySQL compares the sums of its operands with zero where
+it may look one of them up in a temporary table, and the column otherwise
+([Float values](language.md#mysql-float-equality)).
+On MySQL 8.4.12, DISTINCT, GROUP BY and UNION DISTINCT kept
+`-0.0` and `0.0` apart beside a `VARCHAR(1000)` or wider key, and INTERSECT and
+EXCEPT compared them as different values. So a Float
 [set](language.md#mysql-float-sets) is emitted as groups by `x + 0e0`, one key
-for both zeros. A relation `order by` over a `Float` is emitted on both dialects: MySQL's sort key writes
+for both zeros. A relation
+`order by` over a `Float` is emitted on both dialects: MySQL's sort key writes
 `-0.0` and `0.0` alike, so they tie, as the Float order law says.
 
 Admitting these forms needs reviewed SQL and a real-database differential on

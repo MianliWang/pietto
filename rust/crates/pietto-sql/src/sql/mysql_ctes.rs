@@ -20,12 +20,14 @@ use std::sync::Arc;
 
 use pietto_ir::ir::model::{
     _field_refs, BinaryIR, CallIR, ComparisonIR, ExistsIR, ExpressionIR, FieldId, FieldRefIR,
-    FieldRefRewrite, JoinIR, JoinKindIR, NamedWindowLocalSpecIR, NullabilityIR, RelationIR,
-    SymbolId, SymbolNamespace, TypeKindIR, rewrite_local_spec,
+    FieldRefRewrite, JoinIR, JoinKindIR, LiteralIR, NamedWindowLocalSpecIR, NullabilityIR,
+    RelationIR, StaticValue, SymbolId, SymbolNamespace, TypeKindIR, rewrite_local_spec,
 };
 
 use crate::sql::joins::{_exists_keyword, ConditionOf, full_join_key, joined_tests, rowless};
-use crate::sql::mysql_expressions::{_FUNCTION_ARITIES, is_choice, render_mysql_expression};
+use crate::sql::mysql_expressions::{
+    _FUNCTION_ARITIES, is_choice, is_mysql_double, render_mysql_expression, with_reader,
+};
 use crate::sql::mysql_relations::{_join_aliases, _relation_input_sql};
 use crate::sql::relations::{
     _exists_reads, _relation_uses_qualified_fields, Relations, Sources, casefold, generated,
@@ -216,6 +218,8 @@ impl Ctes {
             }));
         }
         self.hashes_apart(&mut written);
+        self.zeros_apart(&mut written);
+        // After it: a sum with zero gives MySQL no column to look up by.
         equalities_apart(&mut written);
         Ok(written)
     }
@@ -481,6 +485,62 @@ impl Ctes {
         found
     }
 
+    /// Write the Floats that an equality compares as sums with 0.0 where MySQL may look one of
+    /// them up in a temporary table: over the rows of a relation that MySQL stores, and in an
+    /// `any` that compares two columns, or a column of the row outside with a constant. MySQL 8.4
+    /// keeps -0.0 apart from 0.0 in some of those tables, and the sum is 0.0 for both. The rows of
+    /// source tables, joined or not, keep the bare columns and so their indexes.
+    fn zeros_apart(&self, statement: &mut [Arc<RelationIR>]) {
+        let limited = self.limited(statement);
+        let mut stored = HashSet::new();
+        for item in statement {
+            // Its clauses read its own outputs by name alone.
+            let name = item.name.clone();
+            with_reader(&name, || {
+                let reads = |any: bool| {
+                    (item.joins.iter())
+                        .filter(|join| _exists_keyword(join.kind).is_some() == any)
+                        .any(|join| {
+                            stored.contains(&item.inputs[join.target_input as usize].target)
+                        })
+                };
+                // The derived table of a chain ends in a LIMIT, so MySQL stores it.
+                let rows = stored.contains(&item.source.target)
+                    || reads(false)
+                    || self.chain(item).is_some()
+                    || (item.joins.iter())
+                        .any(|join| join.latest.is_some() || join.kind == JoinKindIR::Full);
+                let tests = rows || reads(true);
+                let mut apart = (**item).clone();
+                // MySQL stores the rows that a QUALIFY tests.
+                let qualify = apart.qualify.take().map(|mut item| {
+                    let part = &mut Arc::make_mut(&mut item).expression;
+                    *part = zeros_apart(part, &stored, true, None);
+                    item
+                });
+                for place in places(&mut apart) {
+                    match place {
+                        Place::Expression(part) => *part = zeros_apart(part, &stored, rows, None),
+                        Place::Condition(part, any) => {
+                            let over_stored = if any.is_some() { tests } else { rows };
+                            *part = zeros_apart(part, &stored, over_stored, any.map(Own::Input));
+                        }
+                        // A relationship's equalities are lowered into the condition of its JOIN, and
+                        // the keys of a named window are fields.
+                        Place::Field(_) | Place::Window(_) => {}
+                    }
+                }
+                apart.qualify = qualify;
+                if rows || limited.contains(&item.symbol) || !self.merges(&item.symbol) {
+                    stored.insert(item.symbol.clone());
+                }
+                if apart != **item {
+                    *item = Arc::new(apart);
+                }
+            });
+        }
+    }
+
     /// Write the relations of a statement so that MySQL takes no hash key for a sorted index.
     /// MySQL 8.4 hashes a CTE that the statement reads more than once by each column that a
     /// condition compares by equality. Then it may group or sort by that key, which gives the
@@ -555,7 +615,7 @@ impl Ctes {
                         *part = range_apart(part, &is_hashed, false, false, false);
                     }
                     Place::Condition(part, any) => {
-                        *part = range_apart(part, &is_hashed, true, any, false);
+                        *part = range_apart(part, &is_hashed, true, any.is_some(), false);
                     }
                     Place::Field(_) | Place::Window(_) => {}
                 }
@@ -1832,6 +1892,111 @@ fn range_apart(
     })
 }
 
+/// The relation whose rows an `any` or a semi or anti JOIN tests: by the name of the `any`, with
+/// whether the rows outside it can be those of a stored relation, or as an input of the reader.
+#[derive(Clone, Copy)]
+enum Own<'a> {
+    Any(&'a str, bool),
+    Input(i64),
+}
+
+impl Own<'_> {
+    /// Whether an expression reads a column of another row than this relation's.
+    fn reads_outside(self, expression: &ExpressionIR) -> bool {
+        source_order(vec![expression.clone()]).any(|item| match (&item, self) {
+            (ExpressionIR::FieldRefIR(field), Own::Input(own)) => {
+                input_ordinal(field) != usize::try_from(own).ok()
+            }
+            (ExpressionIR::AnyFieldIR(field), Own::Any(own, _)) => field.binding != own,
+            (ExpressionIR::FieldRefIR(_) | ExpressionIR::AnyFieldIR(_), _) => true,
+            _ => false,
+        })
+    }
+}
+
+/// An expression with `0.0` added to each Float that it compares by equality
+/// (`Ctes::zeros_apart`): a column of a row that can be one of a `stored` relation with anything,
+/// as `over_stored` says of the rows here; and in the test of an `own` relation two columns, or
+/// one of a row outside, an Int or a Decimal too, with a DOUBLE.
+fn zeros_apart(
+    expression: &ExpressionIR,
+    stored: &HashSet<Arc<SymbolId>>,
+    over_stored: bool,
+    own: Option<Own<'_>>,
+) -> ExpressionIR {
+    let (over_stored, own) = match expression {
+        ExpressionIR::ExistsIR(any) => {
+            let outside = over_stored || matches!(own, Some(Own::Any(_, true)));
+            let own = Own::Any(&any.binding, outside);
+            (stored.contains(&any.target), Some(own))
+        }
+        _ => (over_stored, own),
+    };
+    let apart =
+        expression.map_expression_fields(|part| zeros_apart(part, stored, over_stored, own));
+    if !over_stored && own.is_none() {
+        return apart;
+    }
+    let outside = |item: &&ExpressionIR| own.is_some_and(|own| own.reads_outside(item));
+    let over_stored = |item: &ExpressionIR| {
+        over_stored || matches!(own, Some(Own::Any(_, true))) && outside(&item)
+    };
+    // Beside an Int or a Decimal column too, which MySQL converts to the Float: in a semijoin
+    // it looks the row outside up by any DOUBLE, a constant -0.0 among them, but no DOUBLE by a
+    // DECIMAL, as which it reads a literal.
+    let equal = |values: &[&ExpressionIR]| {
+        let floats: Vec<_> = (values.iter())
+            .filter(|item| is_mysql_double(item))
+            .collect();
+        let beside = |item: &&ExpressionIR| floats.len() > usize::from(is_mysql_double(item));
+        floats.iter().any(|item| reads_column(item))
+            && (values.iter().any(|item| over_stored(item))
+                || values.iter().filter(|item| reads_column(item)).count() > 1)
+            || values.iter().any(|item| outside(item) && beside(item))
+    };
+    let compared = match &apart {
+        ExpressionIR::ComparisonIR(node) if matches!(&*node.operator, "==" | "!=") => {
+            equal(&[&node.left, &node.right])
+        }
+        ExpressionIR::MembershipIR(node) => {
+            let values: Vec<_> = std::iter::once(&node.value).chain(&node.options).collect();
+            equal(&values)
+        }
+        ExpressionIR::CallIR(call) if call.callee == "same_value" => {
+            equal(&call.arguments.iter().collect::<Vec<_>>())
+        }
+        // MySQL finds the rows of a range of one value by that value, those of a source table
+        // only where the bounds are constants. In a stored one it also finds a row by a value
+        // that the range holds between two of its columns.
+        ExpressionIR::BetweenIR(node) => {
+            let values = [&node.value, &node.lower, &node.upper];
+            (values.iter().any(|item| over_stored(item))
+                || !reads_column(&node.lower) && !reads_column(&node.upper))
+                && equal(&values)
+        }
+        _ => false,
+    };
+    if !compared {
+        return apart;
+    }
+    apart.map_expression_fields(|item| {
+        if !is_mysql_double(item) {
+            return item.clone();
+        }
+        ExpressionIR::BinaryIR(Arc::new(BinaryIR {
+            span: item.span().clone(),
+            value_type: item.value_type().clone(),
+            left: item.clone(),
+            operator: "+".to_owned(),
+            right: ExpressionIR::LiteralIR(Arc::new(LiteralIR {
+                span: item.span().clone(),
+                value_type: item.value_type().clone(),
+                value: StaticValue::Float(0.0),
+            })),
+        }))
+    })
+}
+
 fn reads_column(expression: &ExpressionIR) -> bool {
     source_order(vec![expression.clone()]).any(|item| {
         matches!(
@@ -1844,8 +2009,9 @@ fn reads_column(expression: &ExpressionIR) -> bool {
 /// A place of a relation that holds field references.
 enum Place<'a> {
     Expression(&'a mut ExpressionIR),
-    /// The WHERE, or the condition of a JOIN and whether SQL writes that as an existence test.
-    Condition(&'a mut ExpressionIR, bool),
+    /// The WHERE, or the condition of a JOIN, with its input where SQL writes that as an
+    /// existence test.
+    Condition(&'a mut ExpressionIR, Option<i64>),
     Field(&'a mut Arc<FieldRefIR>),
     Window(&'a mut Arc<NamedWindowLocalSpecIR>),
 }
@@ -1863,12 +2029,12 @@ fn places(relation: &mut RelationIR) -> Vec<Place<'_>> {
             found.push(Place::Field(&mut equality.left));
             found.push(Place::Field(&mut equality.right));
         }
-        let any = _exists_keyword(join.kind).is_some();
+        let any = _exists_keyword(join.kind).map(|_| join.target_input);
         found.extend((join.condition.iter_mut()).map(|item| Place::Condition(item, any)));
         found.extend(join.latest.iter_mut().map(Place::Field));
     }
     let filter = relation.filter.iter_mut();
-    found.extend(filter.map(|item| Place::Condition(&mut Arc::make_mut(item).expression, false)));
+    found.extend(filter.map(|item| Place::Condition(&mut Arc::make_mut(item).expression, None)));
     found.extend(relation.group_keys.iter_mut().map(Place::Expression));
     let having = relation.result_predicate.iter_mut();
     found.extend(having.map(|item| Place::Expression(&mut Arc::make_mut(item).expression)));

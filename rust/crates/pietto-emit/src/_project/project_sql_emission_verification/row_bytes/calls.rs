@@ -421,6 +421,7 @@ impl RowBytes<'_> {
                 };
                 let keyed = (self.keyed.iter()).any(|key| Arc::ptr_eq(key, value));
                 let between = "scalar_call_separator";
+                let zeroed = self.zeroed(value);
                 match (zero(at(0)?), zero(at(1)?)) {
                     (Some(left), Some(right)) if keyed => {
                         self.syn("scalar_call_open", &reference, "((")?;
@@ -434,7 +435,7 @@ impl RowBytes<'_> {
                         self.syn("scalar_call_close", &reference, &format!(", {right}))"))?;
                     }
                     // An index lookup by one column would stand for an equality of the two.
-                    _ if beside_equality(self.ast, &self.equated, operands) => {
+                    _ if !zeroed && beside_equality(self.ast, &self.equated, operands) => {
                         self.syn("scalar_call_open", &reference, "(COALESCE(")?;
                         self.civil_operand(value, 0, alias)?;
                         self.syn(between, &reference, ") <=> ")?;
@@ -453,8 +454,10 @@ impl RowBytes<'_> {
                         } else {
                             " <=> "
                         };
+                        self.zero(zeroed, &reference)?;
                         self.syn(between, &reference, operator)?;
                         self.civil_operand(value, 1, alias)?;
+                        self.zero(zeroed, &reference)?;
                         self.syn("scalar_call_close", &reference, ")")?;
                     }
                 }

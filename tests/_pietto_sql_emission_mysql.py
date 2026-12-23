@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
+from operator import itemgetter
 from typing import Any
 
 from _pietto_sql_emission import _need, MYSQL_TIED_WINDOWS
@@ -243,6 +245,86 @@ class _Mysql(_State):
             bounds[old["end"]] = new["end"]
         for role, subject, start, end in ranges:
             self.expected_ranges.append((role, subject, bounds[start], bounds[end]))
+
+    def canonical_zeros(self):
+        """Check that each MySQL Float equality writes ``x + 0e0`` for its operands just where
+        MySQL can look one of them up in a table that it fills for the statement, as a MEMORY one
+        tells -0.0 from 0.0: over rows that come from a relation that MySQL stores, at once or
+        through relations that it merges; in a relation read, a semi or anti JOIN or a LATERAL
+        body where it reads another row than that relation's, or two; and where it compares two
+        row reads, one of another relation. A range, which can be one of one value, counts as an
+        equality with a constant; with a row in a bound, for stored rows alone."""
+        # The CTEs, and the open relation reads and LATERAL bodies by their place, that read a
+        # stored relation; the alias whose rows a read or a semi JOIN tests; and each read of a
+        # field or a relation, a field by its alias.
+        kept: set[Any] = set()
+        own: dict[Any, str] = {}
+        fields: list[tuple[int, str | None]] = []
+        places: list[tuple[Any, tuple[Any, ...], bool]] = []
+        body: tuple[Any, ...] = (None,)
+        test, copy, previous = False, None, None
+        for interval, text in self.lexical:
+            role, before, previous = interval["role"], previous, interval["role"]
+            # The tokens of a copy are checked against those of the relation it copies.
+            if copy is not None:
+                if (role, interval["subject"]) == ("copy_close", copy):
+                    copy = None
+                continue
+            read = None
+            if role in {"cte_name", "with_body"}:
+                body, test = (text if role == "cte_name" else None,), False
+            elif role in {"exists_open", "inline_open", "lateral_open"}:
+                # A body in stages reads each as a derived table.
+                if role == "lateral_open" or before == "from":
+                    kept.add(body[-1])
+                body += (interval["start"],)
+            elif role in {"exists_close", "inline_close", "lateral_close"}:
+                body = body[:-1]
+            elif role == "membership_open" and text.startswith(" WHERE"):
+                test = True  # to the end of its SELECT
+            elif role == "exists_scope" or role == "join_scope" and test:
+                own.setdefault(body, text)
+            elif role == "copy_open":
+                copy = interval["subject"]
+                read = next(c[1] for c in self.cte_copies if c[0] == copy)
+                role = str(before)
+            elif role.endswith("_reference") and text in self.row_ctes:
+                read = text
+            elif role == "window_open" and len(body) == 1:
+                kept.add((body[0], "windowed"))
+            places.append((interval["start"], body, test))
+            if role in {"value_scope", "capture_scope", "in_open", "scalar_open"} | {
+                "exists_open",
+                "not_in_match_open",
+            }:
+                field = text if role == "value_scope" else None
+                fields.append((interval["start"], field))
+            if read is None or role.startswith(("in", "scalar")):
+                continue
+            table = self.row_ctes[read]
+            if (
+                "every_row" in table
+                or table.get("stored") is not None
+                or read in kept
+                or (read, "windowed") in kept
+            ):
+                kept.add(body[-1])
+        ends = {start: end for _, _, start, end in self.expected_ranges}
+        for start, zeroed, pair, reads, band in self.float_equalities:
+            end = ends[start]
+            _, body, test = places[bisect_right(places, start, key=itemgetter(0)) - 1]
+            tested = test or bool(body[1:])
+            # A body reads the row outside by its captures alone.
+            alias = own.get(body)
+            read = {field for at, field in fields if start <= at < end}
+            outside = None in read or alias is not None and read != {alias}
+            if band and kept.isdisjoint(body[:-1]):
+                outside = False
+            _need(
+                zeroed
+                == (body[-1] in kept or tested and (pair or outside) or pair and reads),
+                "canonical Float zeros",
+            )
 
     def stored_read_twice(self):
         """Whether the statement reads a CTE that MySQL stores in one temporary table with

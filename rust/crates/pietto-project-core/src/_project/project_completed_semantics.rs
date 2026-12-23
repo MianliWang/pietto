@@ -4229,31 +4229,6 @@ pub fn _null_arithmetic_type(
     Arc::clone(typed)
 }
 
-/// py: `_project/project_completed_semantics.py:2651`. The compiled row-read test of the
-/// comparison law: only a literal, a header parameter or an operation over only those reads no
-/// row.
-pub fn _compiled_reads_row(records: &_CompiledRecords, address: &Address) -> _Compiled<bool> {
-    let record = _compiled_at(records, address)?;
-    let kind = record.address.kind.as_str();
-    if matches!(kind, "literal" | "null_literal" | "parameter_read") {
-        return Ok(false);
-    }
-    let operands = if kind == "operation" {
-        _compiled_tuple(record.get("operands")?)?
-    } else {
-        &[]
-    };
-    if operands.is_empty() {
-        return Ok(true);
-    }
-    for child in operands {
-        if _compiled_reads_row(records, _compiled_address(child)?)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 /// py: `_project/project_completed_semantics.py:2663`. The operand a static Float fold reads,
 /// as emission and plain verification read it: a direct, possibly signed, literal, never a let
 /// or port read, whose fact carries its literal's origin and value.
@@ -4336,72 +4311,6 @@ fn compiled_repeatable(
     Ok(true)
 }
 
-/// py: `_project/project_completed_semantics.py:2676`. R01 from the bundle's records
-/// (emission: `rows.mysql_float_memberships`): the relation membership read `use` of a
-/// `value_type` value is a Float read of a let with capture lines (a capture record names the
-/// read) that is no SELECT item: its consumer is not a projection row whose values reach the
-/// read's operation through operations other than ANY or a list operation. The caller checks
-/// the MySQL family.
-pub fn _compiled_float_membership(
-    records: &_CompiledRecords,
-    r#use: &Record,
-    value_type: &pietto_semantic::semantic::model::ValueType,
-) -> _Compiled<bool> {
-    #[cfg(feature = "forge-hooks")]
-    if let Some(replaced) = crate::_project::forge_hooks::hook::<
-        fn(
-            &_CompiledRecords,
-            &Record,
-            &pietto_semantic::semantic::model::ValueType,
-        ) -> _Compiled<bool>,
-    >("semantics._compiled_float_membership")
-    {
-        return replaced(records, r#use, value_type);
-    }
-    if value_type.resolved_type.name != "Float" {
-        return Ok(false);
-    }
-    let mut captured = false;
-    for record in records.values() {
-        if record.address.kind == "capture_use"
-            && *record.get("read")? == Value::Address(r#use.address.clone())
-        {
-            captured = true;
-            break;
-        }
-    }
-    if !captured {
-        return Ok(false);
-    }
-    let consumer = _compiled_at(records, _compiled_address(r#use.get("consumer")?)?)?;
-    if consumer.address.kind != "row"
-        || !matches!(consumer.get("stage")?, Value::Str(stage) if stage == "projection")
-    {
-        return Ok(true);
-    }
-    // An emitted projection row's values reach its read; the stop at ANY or a list operation
-    // and the final True refuse forged records, untested.
-    let operation = r#use.get("operation")?;
-    let mut pending: Vec<Value> = _compiled_tuple(consumer.get("values")?)?.to_vec();
-    while let Some(item) = pending.pop() {
-        if item == *operation {
-            return Ok(false);
-        }
-        if let Some(address) = item.address()
-            && address.kind == "operation"
-        {
-            let record = _compiled_at(records, address)?;
-            let role = _compiled_tuple(record.get("operator")?)?
-                .first()
-                .ok_or(SchemaError::Python("IndexError"))?;
-            if !matches!(role, Value::Str(role) if role == "exists" || role == "list") {
-                pending.extend(_compiled_tuple(record.get("operands")?)?.iter().cloned());
-            }
-        }
-    }
-    Ok(true)
-}
-
 /// py: `_project/project_completed_semantics.py:2709`
 pub const _FLOAT_CELL_KINDS: &[&str] = &[
     "entry",
@@ -4474,435 +4383,6 @@ pub fn _compiled_declared_null(
         }
     }
     Ok(None)
-}
-
-/// A read of `_compiled_float_cell` (its `field`): a read of a source port, or of a WHERE row's
-/// or JOIN's port that carries one through its own read or JOIN value; also an ANTI `any` read of
-/// a field of I: `(port, carried record)`.
-fn _float_cell_field<'a>(
-    records: &'a _CompiledRecords,
-    item: &Value,
-) -> _Compiled<Option<(&'a Arc<Record>, &'a Arc<Record>)>> {
-    let mut item = item.clone();
-    for _ in 0..3 {
-        let Some(read) = _compiled_get(records, &item) else {
-            return Ok(None);
-        };
-        if read.address.kind != "read" {
-            return Ok(None);
-        }
-        let port = _compiled_at(records, _compiled_address(read.get("port")?)?)?;
-        let owner = _compiled_at(records, _compiled_address(port.get("owner")?)?)?;
-        let carried = _compiled_at(records, _compiled_address(port.get("source")?)?)?;
-        let role = read.get("role")?;
-        if _is_str(role, "any") {
-            return Ok(Some((port, carried)));
-        }
-        if !_is_str(role, "value") {
-            return Ok(None);
-        }
-        match (owner.address.kind.as_str(), carried.address.kind.as_str()) {
-            ("source", _) => return Ok(Some((port, carried))),
-            ("join", "join_value") => item = carried.get("input")?.clone(),
-            ("row", "read") => item = Value::Address(carried.address.clone()),
-            _ => return Ok(None),
-        }
-    }
-    Ok(None)
-}
-
-/// A carrier list compared as Python compares a `Counter` of it (any order).
-fn _same_multiset(
-    left: &[Option<crate::ports::Cell>],
-    right: &[Option<crate::ports::Cell>],
-) -> bool {
-    let mut rest = right.to_vec();
-    left.len() == right.len()
-        && left
-            .iter()
-            .all(|item| match rest.iter().position(|other| other == item) {
-                Some(at) => {
-                    rest.swap_remove(at);
-                    true
-                }
-                None => false,
-            })
-}
-
-/// py: `_project/project_completed_semantics.py:2761`. The cell (`rows.MYSQL_FLOAT_ROW_CELLS`) of
-/// the MySQL Float comparison or `same_value` call at `address`, re-derived from the bundle's own
-/// records as emission derives it from its plan (Phase77 S06, ANTI R02, MC E4B P9). None outside
-/// every cell.
-pub fn _compiled_float_cell(
-    port: &dyn crate::ports::CompletionPort,
-    records: &_CompiledRecords,
-    address: &Address,
-) -> _Compiled<Option<crate::ports::Cell>> {
-    #[cfg(feature = "forge-hooks")]
-    if let Some(replaced) = crate::_project::forge_hooks::hook::<
-        fn(
-            &dyn crate::ports::CompletionPort,
-            &_CompiledRecords,
-            &Address,
-        ) -> _Compiled<Option<crate::ports::Cell>>,
-    >("semantics._compiled_float_cell")
-    {
-        return replaced(port, records, address);
-    }
-    use crate::ports::Cell;
-    let by_kind = _by_kind(records);
-    let get = |kind: &str| by_kind.get(kind).map(Vec::as_slice).unwrap_or(&[]);
-    let (sources, joins, rows, uses) = (
-        get("source"),
-        get("join"),
-        get("row"),
-        get("expression_block_use"),
-    );
-    let entries = get("entry");
-    // MC E4B's P9: SELECT items that are E4B operations over the JOIN row.
-    let computed = if !joins.is_empty() && entries.len() == 1 {
-        port.mysql_compiled_float_join_statement(
-            records,
-            _compiled_at(records, &entries[0].address)?,
-        )?
-    } else {
-        std::collections::BTreeSet::new()
-    };
-    let mut extra = 0;
-    for cell in &computed {
-        extra += 1;
-        for item in _compiled_tuple(_compiled_at(records, cell)?.get("operands")?)? {
-            extra += usize::from(item.kind()? == "operation");
-        }
-    }
-    let operations = get("operation");
-    if !by_kind.keys().all(|kind| {
-        _FLOAT_CELL_KINDS.contains(kind)
-            || !uses.is_empty() && matches!(*kind, "expression_block_use" | "any_value")
-    }) || operations.len() > 5 + extra
-        || entries.len() != 1
-    {
-        return Ok(None);
-    }
-    for record in get("literal") {
-        let Some(site) = _compiled_get(records, record.get("site")?) else {
-            return Ok(None);
-        };
-        let role = site.get("role")?;
-        if !_is_str(role, "connector") && !(!computed.is_empty() && _is_str(role, "select")) {
-            return Ok(None);
-        }
-    }
-    let operation = |item: &Value| {
-        _compiled_get(records, item).filter(|record| record.address.kind == "operation")
-    };
-    let table_names = |sources: &[&Arc<Record>]| -> _Compiled<usize> {
-        let mut names = Vec::new();
-        for source in sources {
-            let name = (
-                source.get("namespace")?.clone(),
-                source.get("name")?.clone(),
-            );
-            if !names.contains(&name) {
-                names.push(name);
-            }
-        }
-        Ok(names.len())
-    };
-    let projection;
-    let selected;
-    let inner;
-    let mut root;
-    let mut kind;
-    let mut place;
-    if !joins.is_empty() {
-        if joins.len() != 1 || sources.len() != 2 || rows.len() != 1 {
-            return Ok(None);
-        }
-        let join = joins[0];
-        projection = rows[0];
-        let inputs = _compiled_tuple(join.get("inputs")?)?;
-        let mut producers = Vec::new();
-        for r#use in inputs {
-            let producer = _compiled_at(records, _compiled_address(r#use)?)?.get("producer")?;
-            if !producers.contains(&producer) {
-                producers.push(producer);
-            }
-        }
-        root = operation(join.get("predicate")?);
-        let addresses: Vec<Value> = sources
-            .iter()
-            .map(|s| Value::Address(s.address.clone()))
-            .collect();
-        kind = match join.get("kind")? {
-            Value::Str(kind) if kind == "inner" || kind == "left" => kind.clone(),
-            _ => return Ok(None),
-        };
-        if _truthy(join.get("equalities")?)
-            || inputs.len() != 2
-            || producers.len() != addresses.len()
-            || !producers
-                .iter()
-                .all(|producer| addresses.contains(producer))
-            || table_names(sources)? != 2
-            || !_is_str(projection.get("stage")?, "projection")
-            || projection.get("input")?.address() != Some(&join.address)
-            || root.is_none()
-        {
-            return Ok(None);
-        }
-        inner = Value::None;
-        let mut values = _compiled_tuple(projection.get("values")?)?.to_vec();
-        if !computed.is_empty() {
-            let mut substituted = Vec::new();
-            for item in values {
-                if !item.address().is_some_and(|a| computed.contains(a)) {
-                    substituted.push(item);
-                    continue;
-                }
-                let mut reads = Vec::new();
-                for operand in _compiled_tuple(
-                    _compiled_at(records, _compiled_address(&item)?)?.get("operands")?,
-                )? {
-                    if operand.kind()? == "read" {
-                        reads.push(_compiled_address(operand)?.clone());
-                    }
-                }
-                let mut nulls = Vec::new();
-                for read in &reads {
-                    nulls.push(_compiled_declared_null(records, read)?);
-                }
-                let any = nulls.contains(&Some(true));
-                if nulls.contains(&None) {
-                    return Ok(None);
-                }
-                let Some(chosen) = reads
-                    .iter()
-                    .zip(&nulls)
-                    .find(|(_, null)| **null == Some(any))
-                else {
-                    return Ok(None);
-                };
-                substituted.push(Value::Address(chosen.0.clone()));
-            }
-            values = substituted;
-        }
-        selected = values;
-        place = String::new();
-    } else {
-        inner = uses
-            .first()
-            .map_or(Ok(Value::None), |r#use| r#use.get("producer").cloned())?;
-        let outer: Vec<&Address> = sources
-            .iter()
-            .map(|source| &source.address)
-            .filter(|address| inner.address() != Some(address))
-            .collect();
-        if sources.len() != 1 + usize::from(!uses.is_empty())
-            || !(if uses.is_empty() {
-                matches!(rows.len(), 1 | 2)
-            } else {
-                rows.len() == 2
-            })
-            || !uses.is_empty() && table_names(sources)? != 2
-        {
-            return Ok(None);
-        }
-        projection = *rows.last().ok_or(SchemaError::Python("IndexError"))?;
-        let mut upstream = (*outer.first().ok_or(SchemaError::Python("IndexError"))?).clone();
-        place = "select".to_owned();
-        if rows.len() == 2 {
-            let r#where = rows[0];
-            if !_is_str(r#where.get("stage")?, "where")
-                || r#where.get("input")?.address() != Some(&upstream)
-            {
-                return Ok(None);
-            }
-            root = operation(r#where.get("predicate")?);
-            upstream = r#where.address.clone();
-            place = "where".to_owned();
-            selected = _compiled_tuple(projection.get("values")?)?.to_vec();
-        } else {
-            let values = _compiled_tuple(projection.get("values")?)?;
-            let mut trees = Vec::new();
-            let mut rest = Vec::new();
-            for item in values {
-                if item.kind()? == "operation" {
-                    trees.push(item);
-                } else {
-                    rest.push(item.clone());
-                }
-            }
-            root = match trees[..] {
-                [tree] => operation(tree),
-                _ => None,
-            };
-            selected = rest;
-        }
-        if !_is_str(projection.get("stage")?, "projection")
-            || projection.get("input")?.address() != Some(&upstream)
-        {
-            return Ok(None);
-        }
-        kind = "same_row".to_owned();
-        if !uses.is_empty() {
-            let exists = match root {
-                Some(root)
-                    if root.get("operator")?.is_pair("not", "not")
-                        && _compiled_tuple(root.get("operands")?)?.len() == 1 =>
-                {
-                    operation(&_compiled_tuple(root.get("operands")?)?[0])
-                }
-                _ => None,
-            };
-            let Some(exists) = exists else {
-                return Ok(None);
-            };
-            if !exists.get("operator")?.is_pair("exists", "exists")
-                || _compiled_tuple(exists.get("operands")?)?.len() != 1
-            {
-                return Ok(None);
-            }
-            root = operation(&_compiled_tuple(exists.get("operands")?)?[0]);
-            kind = "anti".to_owned();
-        }
-    }
-    let mut keys: &[Value] = &[];
-    if !joins.is_empty() || !uses.is_empty() {
-        let Some(tree) = root else {
-            return Ok(None);
-        };
-        place = "none".to_owned();
-        if tree.get("operator")?.is_pair("binary", "and") {
-            let [left, right] = _compiled_tuple(tree.get("operands")?)? else {
-                return Ok(None);
-            };
-            root = operation(left);
-            let Some(key) = operation(right) else {
-                return Ok(None);
-            };
-            if !key.get("operator")?.is_pair("comparison", "==") {
-                return Ok(None);
-            }
-            keys = _compiled_tuple(key.get("operands")?)?;
-            place = "text".to_owned();
-        }
-    }
-    let shape = (kind, place);
-    let Some(root) = root else {
-        return Ok(None);
-    };
-    if !projection.get("predicate")?.is_none() {
-        return Ok(None);
-    }
-    let negated = root.get("operator")?.is_pair("not", "not")
-        && _compiled_tuple(root.get("operands")?)?.len() == 1;
-    let node = if negated {
-        operation(&_compiled_tuple(root.get("operands")?)?[0])
-    } else {
-        Some(root)
-    };
-    let Some(node) = node else {
-        return Ok(None);
-    };
-    let operands = _compiled_tuple(node.get("operands")?)?;
-    if node.address != *address || operands.len() != 2 {
-        return Ok(None);
-    }
-    let operator = node.get("operator")?;
-    let form = if operator.is_pair("comparison", "==") {
-        "=="
-    } else if operator.is_pair("comparison", "!=") {
-        "!="
-    } else if operator.is_pair("scalar_call", "same_value") {
-        "same_value"
-    } else {
-        return Ok(None);
-    };
-    if operations.len()
-        != 1 + usize::from(negated)
-            + 2 * usize::from(!keys.is_empty())
-            + 2 * usize::from(!uses.is_empty())
-            + extra
-    {
-        return Ok(None);
-    }
-    let mut found = Vec::new();
-    for item in operands.iter().chain(keys).chain(&selected) {
-        found.push(_float_cell_field(records, item)?);
-    }
-    let Some(reads) = found.into_iter().collect::<Option<Vec<_>>>() else {
-        return Ok(None);
-    };
-    let carrier = |record: &Record| -> _Compiled<Option<Cell>> {
-        Ok(match record.get("physical")? {
-            Value::Str(physical) => port.mysql_float_cell_carrier(physical),
-            _ => None,
-        })
-    };
-    let mut carriers = Vec::new();
-    for (_, record) in &reads {
-        carriers.push(carrier(record)?);
-    }
-    let owners: Vec<&Value> = {
-        let mut owners = Vec::new();
-        for (port, _) in &reads {
-            owners.push(port.get("owner")?);
-        }
-        owners
-    };
-    let form = if negated {
-        format!("not {form}")
-    } else {
-        form.to_owned()
-    };
-    let cell = Cell::Tuple(vec![
-        Cell::Str(shape.0.clone()),
-        Cell::Str(shape.1),
-        Cell::Str(form),
-    ]);
-    let allowed = port.mysql_float_cell_items(&cell);
-    let table: Vec<Option<Cell>> = port
-        .mysql_float_cell_table(&shape.0)
-        .ok_or(SchemaError::Python("KeyError"))?
-        .into_iter()
-        .map(Some)
-        .collect();
-    for source in sources {
-        if inner.address() == Some(&source.address) {
-            continue;
-        }
-        let mut held = Vec::new();
-        for item in _compiled_tuple(source.get("fields")?)? {
-            held.push(carrier(_compiled_at(records, _compiled_address(item)?)?)?);
-        }
-        // ANTI: O's fields in any order; I's other fields never reach the SQL.
-        if if uses.is_empty() {
-            held != table
-        } else {
-            !_same_multiset(&held, &table)
-        } {
-            return Ok(None);
-        }
-    }
-    let float = Some(Cell::s("float"));
-    let widths = port.mysql_float_cell_key_widths();
-    if carriers[..2] != [float.clone(), float]
-        || reads[0].0.address == reads[1].0.address
-        || carriers[2 + keys.len()..].iter().any(|carrier| {
-            !carrier
-                .as_ref()
-                .is_some_and(|carrier| allowed.contains(carrier))
-        })
-        || (!joins.is_empty() || !uses.is_empty()) && owners[0] == owners[1]
-        || !keys.is_empty()
-            && (carriers.get(2) != carriers.get(3)
-                || !matches!(carriers.get(2), Some(Some(Cell::Int(width))) if widths.contains(width))
-                || owners.get(2) == owners.get(3))
-    {
-        return Ok(None);
-    }
-    Ok(Some(cell))
 }
 
 /// py: `_project/project_completed_semantics.py:3013`. The `first` and `last` of the one MySQL
@@ -5196,47 +4676,6 @@ pub fn compiled_float_key_admitted(
     };
     Ok(port.float_carrier(realization, Some("mysql"), false)
         && _compiled_float_key_cell(port, records)?.is_some())
-}
-
-/// Whether the operation at `address` lies in the `on` tree of an INNER, LEFT or RIGHT JOIN of
-/// two source tables and reads only these (`rows.joins_sources`).
-pub fn _compiled_joins_sources(records: &_CompiledRecords, address: &Address) -> _Compiled<bool> {
-    let mut pending = Vec::new();
-    for record in records.values().filter(|r| r.address.kind == "join") {
-        let kind = record.get("kind")?;
-        let mut sources = ["inner", "left", "right"].iter().any(|k| _is_str(kind, k));
-        for input in _compiled_tuple(record.get("inputs")?)? {
-            let input = _compiled_at(records, _compiled_address(input)?)?;
-            let producer = input.get("producer")?.address();
-            sources &= producer.is_some_and(|producer| producer.kind == "source");
-        }
-        if sources {
-            pending.push((record.get("predicate")?.clone(), false));
-        }
-    }
-    let mut seen = std::collections::HashSet::new();
-    let mut found = false;
-    while let Some((item, within)) = pending.pop() {
-        let within = within || item.address() == Some(address);
-        found |= within;
-        let Some(record) = _compiled_get(records, &item) else {
-            continue;
-        };
-        if record.address.kind != "operation" || !seen.insert(item) {
-            continue;
-        }
-        let role = _compiled_tuple(record.get("operator")?)?.first();
-        let reads_relation = ["exists", "scalar", "relation_membership"];
-        if role.is_some_and(|role| reads_relation.iter().any(|name| _is_str(role, name))) {
-            if within {
-                return Ok(false);
-            }
-            continue;
-        }
-        let operands = _compiled_tuple(record.get("operands")?)?;
-        pending.extend(operands.iter().map(|operand| (operand.clone(), within)));
-    }
-    Ok(found)
 }
 
 /// py: `_project/project_completed_semantics.py:3389`. Whether this argument of aggregate
@@ -7255,14 +6694,6 @@ pub fn derive_compiled_semantics(
                         .collect::<_Compiled<Vec<_>>>()?;
                     let nullable = port.nullability(typed.nullability);
                     let tag = typed.resolved_type.name.as_str();
-                    let reads_rows = || -> _Compiled<bool> {
-                        for child in &operands {
-                            if !_compiled_reads_row(records, child)? {
-                                return Ok(false);
-                            }
-                        }
-                        Ok(true)
-                    };
                     let resolved: crate::ports::RowResolved = if role == "scalar_call" {
                         let static_values: Vec<Option<(String, PyValue)>> = input_facts
                             .iter()
@@ -7277,13 +6708,6 @@ pub fn derive_compiled_semantics(
                                 })
                             })
                             .collect();
-                        let rows_both_sides = reads_rows()?
-                            && !(token == "same_value" && _compiled_joins_sources(records, &r)?);
-                        let float_cell = if family == "mysql" && token == "same_value" {
-                            _compiled_float_cell(port, records, &r)?
-                        } else {
-                            None
-                        };
                         port.resolved_scalar_call_realization(
                             family,
                             token,
@@ -7291,25 +6715,13 @@ pub fn derive_compiled_semantics(
                             &nullable,
                             &inputs,
                             Some(static_values.as_slice()),
-                            rows_both_sides,
-                            float_cell.as_ref(),
                             compiled_repeatable_operands(records, token, tag, &operands)?,
                             mysql_checked.contains(&*r),
                         )
                     } else if role == "conditional" {
                         port.resolved_conditional_realization(family, tag, &nullable, &inputs)
                     } else if role == "membership" {
-                        let mut pair = _compiled_reads_row(records, &operands[0])?;
-                        if pair {
-                            pair = false;
-                            for child in &operands[1..] {
-                                if _compiled_reads_row(records, child)? {
-                                    pair = true;
-                                    break;
-                                }
-                            }
-                        }
-                        port.resolved_membership_realization(family, tag, &nullable, &inputs, pair)
+                        port.resolved_membership_realization(family, tag, &nullable, &inputs)
                     } else if role == "cast" {
                         port.resolved_cast_realization(family, tag, &nullable, &inputs[0])
                     } else if role == "between" {
@@ -7386,15 +6798,6 @@ pub fn derive_compiled_semantics(
                                 family, tag, &nullable, &inputs[0], &inputs[1],
                             )
                         } else {
-                            let rows_both_sides = reads_rows()?;
-                            let float_cell = if family == "mysql"
-                                && (token == "==" || token == "!=")
-                                && inputs[0].tag == "Float"
-                            {
-                                _compiled_float_cell(port, records, &r)?
-                            } else {
-                                None
-                            };
                             port.resolved_comparison_realization(
                                 family,
                                 tag,
@@ -7402,8 +6805,6 @@ pub fn derive_compiled_semantics(
                                 &inputs[0],
                                 &inputs[1],
                                 Some(token),
-                                rows_both_sides,
-                                float_cell.as_ref(),
                             )
                         }
                     } else if role == "null_test" || role == "exists" {
@@ -7528,12 +6929,8 @@ pub fn derive_compiled_semantics(
                 "Bool",
                 &crate::py::BoolOrStr::Bool(true),
                 &[left.require_realization()?, column.require_realization()?],
-                false,
             );
-            if resolved.is_err()
-                || family == "mysql"
-                    && _compiled_float_membership(records, record, &left.value_type)?
-            {
+            if resolved.is_err() {
                 return _compiled_fail("COMPILED_PHYSICAL_DOMAIN");
             }
         }
@@ -8040,15 +7437,6 @@ pub fn verify_compiled_semantics(
             .and_then(|address| by_address.get(address))
             .copied()
             .ok_or(SchemaError::Python("KeyError"))
-    };
-    let reads_rows = |children: &[Address], every: bool| -> _Compiled<bool> {
-        // `all(...)` (every) or `any(...)` of `_compiled_reads_row`, short-circuiting.
-        for child in children {
-            if _compiled_reads_row(records, child)? != every {
-                return Ok(!every);
-            }
-        }
-        Ok(every)
     };
     let mut checked: HashSet<Address> = HashSet::new();
     let mut active: HashSet<Address> = HashSet::new();
@@ -9131,14 +8519,6 @@ pub fn verify_compiled_semantics(
                                 })
                             })
                             .collect();
-                        let rows_both_sides = reads_rows(&children, true)?
-                            && !(token == "same_value"
-                                && _compiled_joins_sources(records, &current)?);
-                        let float_cell = if family == "mysql" && token == "same_value" {
-                            _compiled_float_cell(port, records, &current)?
-                        } else {
-                            None
-                        };
                         Some(domain(port.resolved_scalar_call_realization(
                             family,
                             token,
@@ -9146,8 +8526,6 @@ pub fn verify_compiled_semantics(
                             &nullable,
                             &required()?,
                             Some(static_values.as_slice()),
-                            rows_both_sides,
-                            float_cell.as_ref(),
                             compiled_repeatable_operands(records, token, tag, &children)?,
                             mysql_checked.contains(&current),
                         ))?)
@@ -9159,14 +8537,11 @@ pub fn verify_compiled_semantics(
                             &required()?,
                         ))?)
                     } else if role == "membership" {
-                        let pair = reads_rows(&children[..1], false)?
-                            && reads_rows(&children[1..], false)?;
                         Some(domain(port.resolved_membership_realization(
                             family,
                             tag,
                             &nullable,
                             &required()?,
-                            pair,
                         ))?)
                     } else if role == "cast" {
                         Some(domain(port.resolved_cast_realization(
@@ -9265,23 +8640,6 @@ pub fn verify_compiled_semantics(
                                 }
                             }
                         }
-                        let rows_both_sides = if role == "comparison" {
-                            Some(reads_rows(&children, true)?)
-                        } else {
-                            None
-                        };
-                        let float_cell = if family == "mysql"
-                            && role == "comparison"
-                            && (token == "==" || token == "!=")
-                            && input(0)?
-                                .realization
-                                .as_ref()
-                                .is_some_and(|realization| realization.tag == "Float")
-                        {
-                            _compiled_float_cell(port, records, &current)?
-                        } else {
-                            None
-                        };
                         Some(
                             port.resolved_row_realization(
                                 family,
@@ -9293,8 +8651,6 @@ pub fn verify_compiled_semantics(
                                 inputs.iter().all(|item| item.origin == "field"),
                                 Some(origins.as_slice()),
                                 floats.as_deref(),
-                                rows_both_sides,
-                                float_cell.as_ref(),
                                 mysql_checked.contains(&current),
                                 mysql_remainders.contains(&current),
                             )
@@ -9403,19 +8759,9 @@ pub fn verify_compiled_semantics(
                 (Some(left), Some(column)) => [Arc::clone(left), Arc::clone(column)],
                 _ => return _compiled_fail("COMPILED_SEMANTIC_DOMAIN"),
             };
-            let resolved = port.resolved_membership_realization(
-                family,
-                "Bool",
-                &BoolOrStr::Bool(true),
-                &pair,
-                false,
-            );
-            need(
-                resolved.is_ok()
-                    && !(family == "mysql"
-                        && _compiled_float_membership(records, record, &left.value_type)?),
-                "SEMANTIC_DOMAIN",
-            )?;
+            let resolved =
+                port.resolved_membership_realization(family, "Bool", &BoolOrStr::Bool(true), &pair);
+            need(resolved.is_ok(), "SEMANTIC_DOMAIN")?;
         }
     }
     let effects = &crate::_project::project_joined_row_filter::_SQL_ROW_RETENTION_EFFECTS;
@@ -9511,7 +8857,7 @@ mod tests {
     }
 
     #[test]
-    fn compiled_row_reads_and_signed_literals() {
+    fn compiled_signed_literals() {
         let address = |kind: &str, position| Address::new(kind, position);
         let operation = |operator: &str, operands: Vec<Address>| Record {
             address: address("operation", 0),
@@ -9548,9 +8894,6 @@ mod tests {
             };
             records.insert(Arc::new(leaf), Arc::new(record));
         }
-        let reads = |position| _compiled_reads_row(&records, &address("operation", position));
-        assert!(!reads(1).unwrap() && !reads(2).unwrap());
-        assert!(reads(3).unwrap() && reads(4).unwrap());
         assert!(_compiled_float_literal(&records, &address("operation", 1)).unwrap());
         assert!(!_compiled_float_literal(&records, &address("operation", 2)).unwrap());
         let call = |role: &str, token: &str, operand: Address| Record {
@@ -9586,12 +8929,10 @@ mod tests {
         // A header parameter, a third level of copies and another relation.
         assert!(!rounds(2) && !rounds(7) && !rounds(10));
         assert!(!repeatable("lpad", "Float", 0) && !repeatable("round", "Decimal", 0));
-        // `records[address]` of a missing record is Python's KeyError.
-        assert!(_compiled_reads_row(&records, &address("operation", 9)).is_err());
     }
 
     #[test]
-    fn compiled_on_trees_and_ordered_values() {
+    fn compiled_ordered_values() {
         use pietto_semantic::semantic::model::EffectiveNullability;
         let address = |kind: &str, position| Address::new(kind, position);
         let a = |kind: &str, position| Value::Address(address(kind, position));
@@ -9603,48 +8944,6 @@ mod tests {
             };
             records.insert(Arc::new(record.address.clone()), Arc::new(record));
         };
-        // JOIN 0, of two sources, has `on` operation 0; JOIN 1, whose right input is a row, has
-        // operation 2.
-        let mut join = |position, kind: &str, right: &str, on| {
-            let input = |ordinal| a("use", 2 * position + ordinal);
-            for (ordinal, producer) in [(0, "source"), (1, right)] {
-                let values = vec![Value::None, a(producer, ordinal), Value::None, Value::None];
-                put("use", 2 * position + ordinal, values);
-            }
-            let mut fields = vec![Value::None; 10];
-            fields[2] = Value::str(kind);
-            fields[5] = Value::Tuple(vec![input(0), input(1)]);
-            fields[7] = a("operation", on);
-            put("join", position, fields);
-        };
-        join(0, "left", "source", 0);
-        join(1, "inner", "row", 2);
-        join(2, "full", "source", 3);
-        let node = |role: &str, operator: &str, operands: Vec<Value>| {
-            vec![
-                Value::Tuple(vec![Value::str(role), Value::str(operator)]),
-                Value::Tuple(operands),
-                Value::None,
-                Value::None,
-            ]
-        };
-        let and = |operands| node("binary", "and", operands);
-        let any = |operands| node("exists", "exists", operands);
-        // Operation 4 is an `any` of operation 5, and operation 6 reads one.
-        let tests = vec![
-            a("operation", 1),
-            a("read", 0),
-            a("operation", 4),
-            a("operation", 6),
-        ];
-        put("operation", 0, and(tests));
-        put("operation", 1, and(vec![]));
-        put("operation", 4, any(vec![a("operation", 5)]));
-        put("operation", 5, and(vec![]));
-        put("operation", 6, and(vec![a("operation", 7)]));
-        put("operation", 7, any(vec![]));
-        put("operation", 2, and(vec![]));
-        put("operation", 3, and(vec![]));
         // `first` 0 under a global aggregate only, `first` 1 under both modes, `count` 2.
         let aggregate = |mode: &str, values: Vec<Value>| {
             let mut fields = vec![Value::None; 9];
@@ -9673,12 +8972,6 @@ mod tests {
         put("aggregate_value", 0, value("first"));
         put("aggregate_value", 1, value("first"));
         put("aggregate_value", 2, value("count"));
-        let on = |kind: &str, position| {
-            _compiled_joins_sources(&records, &address(kind, position)).unwrap()
-        };
-        assert!(on("operation", 1) && on("read", 0));
-        assert!(!on("operation", 2) && !on("operation", 3));
-        assert!(!on("operation", 5) && !on("operation", 6));
         let typed = compiled_nested_value();
         let ordered = |position| {
             let record = &records[&address("aggregate_value", position)];

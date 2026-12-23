@@ -40,6 +40,9 @@ impl RowBytes<'_> {
                 self.syn("equality_separator", &reference, " AND ")?;
             }
             let start = self.t.offset;
+            let zeroed = self.family == "mysql"
+                && (self.kept_here || self.tested.is_some())
+                && item.right.realization().tag == "Float";
             self.syn("equality_open", &reference, "(")?;
             for (index, (scope, port, read)) in [
                 (&item.left_scope, &item.left_port, &item.left),
@@ -57,6 +60,7 @@ impl RowBytes<'_> {
                 self.syn("equality_qualifier", &reference, ".")?;
                 self.ident("equality_column", &sub(&read.terminal), &read.name)?;
                 self.char_close(read.char_source(), &reference)?;
+                self.zero(zeroed, &reference)?;
             }
             self.syn("equality_close", &reference, ")")?;
             self.span("relationship_equality", &reference, start);
@@ -244,7 +248,9 @@ impl RowBytes<'_> {
         self.syn("membership_from", &reference, " FROM ")?;
         self.join_relation(right)?;
         self.syn("correlation", &reference, " WHERE ")?;
+        self.tested = Some(Tested::Read(right.symbol.clone()));
         self.join_condition(unit)?;
+        self.tested = None;
         self.syn("membership_close", &reference, close)
     }
 }

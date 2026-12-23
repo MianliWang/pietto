@@ -384,8 +384,6 @@ fn test_the_mysql_checked_operand_law_refuses_each_edited_carrier() {
             false,
             None,
             None,
-            None,
-            None,
             mysql_checked,
             false,
         )
@@ -911,8 +909,6 @@ fn test_the_mysql_float_arithmetic_laws_refuse_each_edited_carrier() {
                 nullable,
                 &operands,
                 false,
-                None,
-                None,
                 None,
                 None,
                 false,

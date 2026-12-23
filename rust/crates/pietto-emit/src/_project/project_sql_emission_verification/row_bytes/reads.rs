@@ -31,8 +31,10 @@ impl RowBytes<'_> {
         } else {
             ("(", "))")
         };
+        let zeroed = self.float(operand);
         self.syn("in_open", &reference, open)?;
         self.scalar(operand, alias)?;
+        self.zero(zeroed, &reference)?;
         let operator = if value.kind == "not_in" {
             " NOT IN ("
         } else {
@@ -50,6 +52,7 @@ impl RowBytes<'_> {
                 let relation = sub(&source.r#ref());
                 self.ident("in_source_column", &relation, &name)?;
                 self.char_close(char, &use_ref)?;
+                self.zero(zeroed, &reference)?;
                 self.syn("in_from", &reference, " FROM ")?;
                 self.ident("in_namespace", &relation, &bound.namespace)?;
                 self.syn("in_qualifier", &relation, ".")?;
@@ -62,6 +65,7 @@ impl RowBytes<'_> {
                 let terminal = sub(&unit_column(unit, 0).terminal);
                 let producer = unit_subject(unit)?;
                 self.ident("in_column", &terminal, &name)?;
+                self.zero(zeroed, &reference)?;
                 self.syn("in_from", &reference, " FROM ")?;
                 self.syn("inline_open", &producer, "(")?;
                 let outer = std::mem::take(&mut self.outer);
@@ -72,6 +76,7 @@ impl RowBytes<'_> {
             (None, Producer::Unit(unit)) => {
                 let binding = &unit.cte_columns().first().ok_or("IndexError")?.binding;
                 self.ident("in_column", &sub(binding), &name)?;
+                self.zero(zeroed, &reference)?;
                 self.syn("in_from", &reference, " FROM ")?;
                 copied = self.unit_read(unit, "in_reference", &unit_subject(unit)?)?;
             }
@@ -95,10 +100,13 @@ impl RowBytes<'_> {
         let [operand] = value.operands.as_slice() else {
             return Err("ValueError: membership read shape");
         };
+        let zeroed = self.float(operand);
         self.syn("not_in_match_open", &reference, "(NOT EXISTS (SELECT ")?;
         self.guarded_read(value, &reference, true)?;
+        self.zero(zeroed, &reference)?;
         self.syn("not_in_match_equal", &reference, " = ")?;
         self.scalar(operand, alias)?;
+        self.zero(zeroed, &reference)?;
         self.syn("not_in_null_open", &reference, ") AND NOT EXISTS (SELECT ")?;
         self.guarded_read(value, &reference, true)?;
         self.syn("not_in_null_close", &reference, " IS NULL) AND (")?;
@@ -241,7 +249,10 @@ impl RowBytes<'_> {
         }
         if let Some(predicate) = &value.predicate {
             self.syn("exists_where", &reference, " WHERE ")?;
+            let kept = self.reads_kept_input(&target.producer);
+            let outside = self.enter(kept, Some(Tested::Read(target.symbol.clone())));
             self.condition(predicate, alias, Of::Test)?;
+            (self.kept_here, self.kept_outside, self.tested) = outside;
         }
         self.syn(&format!("{kind}_close"), &reference, close)?;
         self.span(kind, &reference, start);

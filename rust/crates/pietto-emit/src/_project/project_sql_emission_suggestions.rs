@@ -573,17 +573,12 @@ pub(crate) fn named_way(code: &str, detail: &str, family: &str) -> Option<String
              writes its value in full, such as \"2024-03-01\" or \"2024-03-01 12:30:00\". Otherwise, \
              {SINGLE_FILE}."
         ),
-        // Also the relation reads, and on MySQL the Float tests (`mysql_float_memberships` too).
+        // Also the relation reads.
         "membership_types_not_admitted" => format!(
             "Give every value of a list one type and carrier. Beside a Date or Timestamp, a Text literal writes \
              its value in full, such as \"2024-03-01\" or \"2024-03-01 12:30:00\". A relation read takes a \
              value of its column's type: to filter by a literal write `where any(r.day == \"2024-03-01\" for r \
-             in days)`, not `\"2024-03-01\" in days`.{} Otherwise, {SINGLE_FILE}.",
-            if family == "mysql" {
-                " A Float read of a `let` with `capture` lines emits as a SELECT item."
-            } else {
-                ""
-            }
+             in days)`, not `\"2024-03-01\" in days`. Otherwise, {SINGLE_FILE}."
         ),
         "decimal_comparison_parameters_conflict" => format!(
             "A project compares only Decimals of one precision and scale. Declare a header parameter with \

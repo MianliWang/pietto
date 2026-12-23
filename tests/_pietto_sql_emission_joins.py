@@ -196,8 +196,10 @@ class _Joins(_State):
             )
             start = open_token["start"]
             left = self.join_equality_side(scopes, match)
+            zeroed = self.canonical_zero(match)
             self.take("syntax", "equality_operator", " = ", match)
             right = self.join_equality_side(scopes, match)
+            _need(self.canonical_zero(match) == zeroed, "relationship canonical zeros")
             closed, _ = self.take("syntax", "equality_close", ")", match)
             _need(
                 left["alias"] != right["alias"],
@@ -208,6 +210,10 @@ class _Joins(_State):
                 == right["read"]["realization"]["tag"],
                 "relationship equality type pair",
             )
+            if self.family == "mysql" and left["read"]["realization"]["tag"] == "Float":
+                self.float_equalities.append((start, zeroed, True, False, False))
+            else:
+                _need(not zeroed, "canonical zero outside a Float equality of rows")
             if left["read"]["realization"]["tag"] in {"Timestamp", "Date", "UUID"}:
                 _need(
                     left["read"]["realization"]["storage"]

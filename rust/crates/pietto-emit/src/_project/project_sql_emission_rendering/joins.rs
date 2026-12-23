@@ -46,6 +46,9 @@ pub fn _join_condition(w: &mut _Writer<'_>, unit: &JoinBody) -> Raises<()> {
             w.syntax(" AND ", "equality_separator", &reference)?;
         }
         let start = w.offset;
+        let zeroed = (w.place.read || w.place.over_stored)
+            && w.family() == "mysql"
+            && item.left.realization().tag == "Float";
         w.syntax("(", "equality_open", &reference)?;
         for (index, (scope, port, read)) in [
             (&item.left_scope, &item.left_port, &item.left),
@@ -69,6 +72,7 @@ pub fn _join_condition(w: &mut _Writer<'_>, unit: &JoinBody) -> Raises<()> {
                 &Subject::from(&read.terminal),
             )?;
             w.char_close(read.char_source(), &reference)?;
+            w.canonical_zero(zeroed, &reference)?;
         }
         w.syntax(")", "equality_close", &reference)?;
         w.enclose("relationship_equality", &reference, start);
@@ -258,7 +262,9 @@ fn join_arm(w: &mut _Writer<'_>, unit: &JoinBody, kind: AuthoredJoinKind) -> Rai
     w.syntax(" FROM ", "membership_from", &reference)?;
     _join_relation(w, right)?;
     w.syntax(" WHERE ", "correlation", &reference)?;
+    (w.place.read, w.place.own) = (true, Some(right.symbol.clone()));
     _join_condition(w, unit)?;
+    (w.place.read, w.place.own) = (false, None);
     let close = if compared { ") = 1)" } else { ")" };
     w.syntax(close, "membership_close", &reference)
 }

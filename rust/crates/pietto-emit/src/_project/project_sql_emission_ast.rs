@@ -1576,11 +1576,7 @@ pub fn emission_blockers(
     let _frame = crate::frames::enter("emission_blockers");
     rows::as_main_if_refused(
         request,
-        || {
-            let mut blockers = _emission_blockers(ast, request, guarded);
-            blockers.extend(_float_membership_blockers(ast, request));
-            blockers
-        },
+        || _emission_blockers(ast, request, guarded),
         |blockers| {
             blockers
                 .iter()
@@ -1615,32 +1611,6 @@ fn node_span(ast: &Ast, raw: pietto_ast::ast_nodes::NodeId) -> Span {
         .span()
         .cloned()
         .expect("a plan node names a node with a span")
-}
-
-/// py: `_project/project_sql_emission_ast.py:486`
-/// R01: each MySQL Float membership rows.mysql_float_memberships finds, at its own read in
-/// source order; none while emission derives as main.
-pub fn _float_membership_blockers(ast: &Ast, request: &PreparedEmission) -> Vec<Arc<Blocker>> {
-    if rows::AS_MAIN.get() || request.family != "mysql" {
-        return Vec::new();
-    }
-    let plan = request_plan(request);
-    let mut items: Vec<(Span, &ProjectSQLExpression)> = rows::mysql_float_memberships(&plan)
-        .into_iter()
-        .map(|item| (node_span(ast, item.node()), item))
-        .collect();
-    items.sort_by_key(|(span, _)| source_order(span));
-    items
-        .into_iter()
-        .map(|(span, item)| {
-            problem(
-                "PIE-B1003",
-                "membership_types_not_admitted",
-                item.r#ref(),
-                Some(span),
-            )
-        })
-        .collect()
 }
 
 /// A blocker of the selected plan or another subject without a kind and position

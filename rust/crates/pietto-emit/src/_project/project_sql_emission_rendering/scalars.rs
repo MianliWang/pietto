@@ -65,7 +65,70 @@ pub(in crate::_project) fn operator_token(node: &SQLOperation, operator: &str) -
     Some(format!(" {operator} "))
 }
 
+/// What gives both zeros of a Float one value, so that MySQL finds one by the other in a
+/// semijoin and in a relation that it stores.
+const CANONICAL_ZERO: &str = " + 0e0";
+
 impl<'a> _Writer<'a> {
+    /// Whether the operands of an equality take canonical zeros: a MySQL Float one that reads a
+    /// row, over the rows of a stored table; one of two row reads in a relation read, or where one
+    /// reads another relation; and in a relation read one that reads the row outside. A constant
+    /// takes one as well, for it can be `-0.0`.
+    pub(super) fn zeroed(&self, value: &SQLOperation) -> bool {
+        let operands = value.operands.as_slice();
+        let relation = |node: &RowValue| matches!(node, RowValue::SQLBlockRead(_));
+        self.float_zeros(operands.first())
+            && operands.iter().any(rows::_reads_row)
+            && (self.place.over_stored
+                || self.reads_outside(operands)
+                || rows::compares_rows(operands)
+                    && (self.place.read
+                        || operands
+                            .iter()
+                            .flat_map(rows::value_nodes)
+                            .any(|n| relation(&n))))
+    }
+
+    /// Whether these values, in the test of a relation read, read another row than that
+    /// relation's: MySQL can look them up beside a constant too.
+    fn reads_outside(&self, values: &[RowValue]) -> bool {
+        self.place.read
+            && (values.iter().flat_map(rows::value_nodes)).any(|node| {
+                match (&node, &self.place.own) {
+                    (RowValue::SQLCapturedReference(_) | RowValue::SQLBlockRead(_), _) => true,
+                    (RowValue::SQLStageReference(field), Some(own)) => {
+                        !(field.scope.as_ref()).is_some_and(|scope| Arc::ptr_eq(scope, own))
+                    }
+                    _ => false,
+                }
+            })
+    }
+
+    /// Whether MySQL compares this value as a Float.
+    pub(super) fn float_zeros(&self, value: Option<&RowValue>) -> bool {
+        self.family() == "mysql"
+            && value.is_some_and(|v| rows::realization_of(self.ast, v, "mysql").tag == "Float")
+    }
+
+    /// `value`, an operand of the equality `subject`, with its canonical zero when `zeroed`.
+    pub(super) fn compared(
+        &mut self,
+        value: &RowValue,
+        zeroed: bool,
+        subject: &Subject,
+        alias: &str,
+    ) -> Raises<()> {
+        self.scalar(value, alias)?;
+        self.canonical_zero(zeroed, subject)
+    }
+
+    pub(super) fn canonical_zero(&mut self, zeroed: bool, subject: &Subject) -> Raises<()> {
+        if zeroed {
+            self.syntax(CANONICAL_ZERO, "float_comparison_zero", subject)?;
+        }
+        Ok(())
+    }
+
     /// py: line 316
     pub fn constant(&mut self, value: &Constant) -> Raises<()> {
         let ast = self.ast;
@@ -410,7 +473,7 @@ impl<'a> _Writer<'a> {
                 self.enclose("is_null", &reference, start);
                 return Ok(());
             }
-            ("between", [_, low, _]) => {
+            ("between", [operand, low, high]) => {
                 // PostgreSQL takes a COLLATE in the lower bound only inside parentheses.
                 let collated = match low {
                     RowValue::SQLAnchor(anchor) => anchor.physical_type == "pg_text",
@@ -422,12 +485,23 @@ impl<'a> _Writer<'a> {
                 } else {
                     (" BETWEEN ", " AND ")
                 };
+                // MySQL finds the rows of a range of one value by that value, those of a source
+                // table only where the bounds are constants. In a stored one it also finds a
+                // row by a value that the range holds between two of its columns.
+                let bounds = !rows::_reads_row(low) && !rows::_reads_row(high);
+                let zeroed = self.float_zeros(Some(operand))
+                    && operands.iter().any(rows::_reads_row)
+                    && (self.place.over_stored
+                        || (bounds || self.place.outside_stored) && self.reads_outside(operands));
                 self.syntax("(", "between_open", &reference)?;
                 self.ordered(value, 0, alias)?;
+                self.canonical_zero(zeroed, &reference)?;
                 self.syntax(open, "between_operator", &reference)?;
                 self.ordered(value, 1, alias)?;
+                self.canonical_zero(zeroed, &reference)?;
                 self.syntax(close, "between_separator", &reference)?;
                 self.ordered(value, 2, alias)?;
+                self.canonical_zero(zeroed, &reference)?;
                 self.syntax(")", "between_close", &reference)?;
                 self.enclose("between", &reference, start);
                 return Ok(());
@@ -450,15 +524,16 @@ impl<'a> _Writer<'a> {
                     let constant = if negated { "TRUE" } else { "FALSE" };
                     self.syntax(constant, "membership_constant", &reference)?;
                 } else {
+                    let zeroed = self.zeroed(value);
                     self.syntax("(", "membership_open", &reference)?;
-                    self.scalar(operand, alias)?;
+                    self.compared(operand, zeroed, &reference, alias)?;
                     let operator = if negated { " NOT IN (" } else { " IN (" };
                     self.syntax(operator, "membership_operator", &reference)?;
                     for (position, operand) in rest.iter().enumerate() {
                         if position > 0 {
                             self.syntax(", ", "membership_separator", &reference)?;
                         }
-                        self.scalar(operand, alias)?;
+                        self.compared(operand, zeroed, &reference, alias)?;
                     }
                     self.syntax("))", "membership_close", &reference)?;
                 }
@@ -562,6 +637,7 @@ impl<'a> _Writer<'a> {
             .find(|(kind, _)| *kind == value.kind)
             .map(|(_, roles)| *roles)
             .ok_or_else(|| unrenderable("operation"))?;
+        let zeroed = matches!(operator, "==" | "!=") && self.zeroed(value);
         self.syntax("(", roles[0], &reference)?;
         let ordered = value.kind == "comparison" && matches!(operator, "<" | "<=" | ">" | ">=");
         let side = if ordered {
@@ -570,9 +646,11 @@ impl<'a> _Writer<'a> {
             Self::operand
         };
         side(self, value, 0, alias)?;
+        self.canonical_zero(zeroed, &reference)?;
         let token = operator_token(value, operator).ok_or_else(|| unrenderable("operator"))?;
         self.syntax(&token, roles[1], &reference)?;
         side(self, value, 1, alias)?;
+        self.canonical_zero(zeroed, &reference)?;
         self.syntax(")", roles[2], &reference)?;
         self.enclose(roles[3], &reference, start);
         Ok(())

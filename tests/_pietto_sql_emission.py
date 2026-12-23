@@ -344,6 +344,10 @@ FLOAT_ON_BOTH_TARGETS = frozenset(
     {
         "fc_where",
         "fc_rows",
+        "fj_inner",
+        "fj_left",
+        "fx_any",
+        "fx_not_any",
         "fp_zeros",
         "fw_windows",
         "fh_average",
@@ -5080,9 +5084,14 @@ FLOAT_BODIES = {
 
 
 def float_fixture(target, variant):
+    return float_program(
+        target, *FLOAT_BODIES[variant], protocol=variant.startswith("fp_")
+    )
+
+
+def float_program(target, sources, body, protocol=False):
     """One Lane E Float program over `rows` and the Agg seeds it names."""
-    sources, body = FLOAT_BODIES[variant]
-    item = parameterized_fixture(target, body, protocol=variant.startswith("fp_"))
+    item = parameterized_fixture(target, body, protocol=protocol)
     header = item["source"].removesuffix(body)
     contract = json.loads(item["contract"])
     agg = tuple(name for name in sources if name != "rows")
@@ -5831,14 +5840,13 @@ PER_TARGET_STATUS = {
         ("L_relation_collect", variant): {"postgres": "VERIFIED", "mysql": "BLOCKED"}
         for variant in COLLECT_VARIANTS
     },
-    # Phase72 Lane E (Branch B): MySQL keeps Float GROUP BY and `==` between
-    # two row reads refused (it kept -0.0 and 0.0 apart beside a wide key)
-    # outside the Phase77 S06 and S07 cells. PostgreSQL emits each of
-    # these programs (relation ORDER is open on both, FLOAT_ON_BOTH_TARGETS).
+    # Phase72 Lane E (Branch B): MySQL keeps Float GROUP BY refused (it kept
+    # -0.0 and 0.0 apart beside a wide key) outside the Phase77 S07 cells.
+    # PostgreSQL emits each of these programs (relation ORDER is open on
+    # both, FLOAT_ON_BOTH_TARGETS).
     **{
         key: {"postgres": "VERIFIED", "mysql": "BLOCKED"}
         for key in (
-            ("V_row_blocked", "float_comparison"),
             *(
                 (FLOAT_CASE, variant)
                 for variant in VARIANTS[FLOAT_CASE]
@@ -5851,6 +5859,11 @@ PER_TARGET_STATUS = {
 
 # E4: both targets emit Float field arithmetic (`ratio + ratio`).
 PER_TARGET_STATUS["V_row_blocked", "float_arithmetic"] = {
+    "postgres": "VERIFIED",
+    "mysql": "VERIFIED",
+}
+# Both targets compare two Float reads.
+PER_TARGET_STATUS["V_row_blocked", "float_comparison"] = {
     "postgres": "VERIFIED",
     "mysql": "VERIFIED",
 }

@@ -527,6 +527,228 @@ def test_the_replay_refuses_a_filled_value_of_a_stored_relation(tmp_path):
         public(wrapped(doc, "c3", "c0"))
 
 
+_FLOATS = """table plain:
+    from sa
+    select z = ratio
+table few:
+    from sb
+    select:
+        rid
+        z = ratio
+    limit 3
+table wide:
+    from few
+    where rid > 0
+    select:
+        rid
+        z
+query result:
+"""
+_EQUAL_FLOATS = {
+    # Rows of source tables: MySQL compares the columns, and can use an index.
+    "row": ("    from sa\n    select:\n        r = sa.ratio == sa.ratio\n", 0),
+    "tables": (
+        "    from sa\n    let o = sb\n    inner join o on o.ratio == sa.ratio\n"
+        "    where sa.ratio != o.ratio\n    select:\n        r = sa.ratio\n",
+        0,
+    ),
+    "full": (
+        "    from sa\n    let o = sb\n    full join o on o.ratio == sa.ratio\n"
+        "    select:\n        r = sa.ratio\n",
+        0,
+    ),
+    "literal": (
+        "    from sa\n    where ratio == 0.0 or 0.0 <= ratio <= 0.0\n"
+        "    select:\n        r = ratio in (0.0, 1.5)\n",
+        0,
+    ),
+    "any of a literal": (
+        "    from sa\n    where any(o.ratio == 0.0 for o in sb)\n"
+        "    select:\n        r = sa.ratio\n",
+        0,
+    ),
+    "any of a literal before a join": (
+        "    from sa\n    where any(o.rid == sa.rid and o.ratio == 0.0 for o in sb)\n"
+        "    let p = sb\n    inner join p on p.rid == sa.rid\n"
+        "    select:\n        r = sa.ratio\n",
+        0,
+    ),
+    "any of a band": (
+        "    from sa\n    where any(o.ratio <= sa.ratio <= o.ratio for o in sb)\n"
+        "    select:\n        r = sa.ratio\n",
+        0,
+    ),
+    "any beside bounds": (
+        "    from sa\n    where any(o.rid == sa.rid and sa.ratio <= 0.0 <= sa.ratio "
+        "for o in sb)\n    select:\n        r = sa.ratio\n",
+        0,
+    ),
+    "captured own literal": (
+        "    let u:\n        capture sa\n        from sb\n"
+        "        where sb.rid == sa.rid and sb.ratio == 0.0\n"
+        "        select:\n            rid = sb.rid\n"
+        "    from sa\n    where exists u\n    select:\n        r = ratio\n",
+        0,
+    ),
+    "lateral own literal": (
+        "    let u:\n        capture sa\n        from sb\n"
+        "        where sb.rid == sa.rid and sb.ratio == 0.0\n"
+        "        select:\n            rid = sb.rid\n"
+        "    from sa\n    inner join u on True\n    select:\n        r = sa.ratio\n",
+        0,
+    ),
+    # A relation read, a semijoin of MySQL's.
+    "any": (
+        "    from sa\n    where any(o.ratio == sa.ratio for o in sb)\n"
+        "    select:\n        r = sa.ratio\n",
+        2,
+    ),
+    "not any": (
+        "    from sa\n    where not any(same_value(o.ratio, sa.ratio) for o in sb)\n"
+        "    select:\n        r = sa.ratio\n",
+        2,
+    ),
+    # There also the row outside beside a constant, which can be -0.0 itself.
+    "any beside a literal": (
+        "    from sa\n    where any(o.rid == sa.rid and sa.ratio == -0.0 for o in sb)\n"
+        "    select:\n        r = sa.ratio\n",
+        2,
+    ),
+    "not any beside literals": (
+        "    from sa\n    where not any(o.rid == sa.rid and sa.ratio in (0.0, 1.5) "
+        "and 0.0 <= sa.ratio <= 0.0 for o in sb)\n"
+        "    select:\n        r = sa.ratio\n",
+        6,
+    ),
+    "not any beside a literal before a join": (
+        "    from sa\n"
+        "    where not any(o.rid == sa.rid and sa.ratio == 0.0 for o in sb)\n"
+        "    let p = sb\n    inner join p on p.rid == sa.rid\n"
+        "    select:\n        r = sa.ratio\n",
+        2,
+    ),
+    "nested any beside a literal": (
+        "    from sa\n    where any(o.rid == sa.rid and any(i.rid == o.rid and "
+        "o.ratio == 0.0 for i in sa) for o in sb)\n"
+        "    select:\n        r = sa.ratio\n",
+        2,
+    ),
+    "captured beside a literal": (
+        "    let u:\n        capture sa\n        from sb\n"
+        "        where sb.rid == sa.rid and sa.ratio == 0.0\n"
+        "        select:\n            rid = sb.rid\n"
+        "    from sa\n    where exists u\n    select:\n        r = ratio\n",
+        2,
+    ),
+    # The guard of the product writes its operands three times.
+    "any of a product": (
+        "    from sa\n    where any(sa.ratio * (1.0 if o.ratio == sa.ratio else 2.0) "
+        "== o.ratio for o in sb)\n"
+        "    select:\n        r = sa.ratio\n",
+        8,
+    ),
+    "order in any": (
+        "    from sa\n    where any(o.ratio < sa.ratio for o in sb)\n"
+        "    select:\n        r = sa.ratio\n",
+        0,
+    ),
+    "member": (
+        "    from plain\n    where z in plain\n    select:\n        r = 1.5 not in plain\n",
+        4,
+    ),
+    "captured": (
+        "    let u:\n        capture sa\n        from sb\n        where sb.rid == sa.rid\n"
+        "        select:\n            z = ratio\n"
+        "    from sa\n    where ratio in u\n    select:\n        r = ratio\n",
+        2,
+    ),
+    # Rows of a relation that MySQL stores, here for its LIMIT, also through one it merges.
+    "stored": (
+        "    from sa\n    let o = few\n    left join o on o.z == sa.ratio\n"
+        "    select:\n        r = sa.ratio\n",
+        2,
+    ),
+    "merged": (
+        "    from sa\n    let o = wide\n    inner join o on o.rid == sa.rid\n"
+        "    where o.z == sa.ratio\n    select:\n        r = sa.ratio in (o.z, 0.5)\n",
+        5,
+    ),
+    # There also beside a constant, and in a range, which can be one of one value.
+    "stored literal": (
+        "    from wide\n    where -0.0 == z or z in (0.0, 1.5)\n"
+        "    select:\n        r = same_value(z, 0.0) and z < 1.5\n",
+        7,
+    ),
+    "stored range": (
+        "    from wide\n    where 0.0 <= z <= 0.0\n    select:\n        r = z\n",
+        3,
+    ),
+    "stored bounds": (
+        "    from wide\n    where z <= 0.0 <= z\n    select:\n        r = z\n",
+        3,
+    ),
+    "any of stored bounds": (
+        "    from sa\n    where any(o.rid == sa.rid and o.z <= -0.0 <= o.z for o in few)\n"
+        "    select:\n        r = sa.ratio\n",
+        3,
+    ),
+    "any of a stored literal": (
+        "    from sa\n    where any(o.z == 0.0 for o in few)\n"
+        "    select:\n        r = sa.ratio\n",
+        2,
+    ),
+    "any beside a stored literal": (
+        "    from few\n    where any(o.rid == few.rid and few.z == 0.0 for o in sb)\n"
+        "    select:\n        r = few.z\n",
+        2,
+    ),
+    "any beside stored bounds": (
+        "    from few\n    where any(o.rid == few.rid and few.z <= 0.0 <= few.z for o in sb)\n"
+        "    select:\n        r = few.z\n",
+        3,
+    ),
+    "any of a band around a stored value": (
+        "    from few\n    where any(o.ratio <= few.z <= o.ratio for o in sb)\n"
+        "    select:\n        r = few.z\n",
+        3,
+    ),
+    "captured stored literal": (
+        "    let u:\n        capture sa\n        from few\n"
+        "        where few.rid == sa.rid and few.z == 0.0\n"
+        "        select:\n            rid = few.rid\n"
+        "    from sa\n    where exists u\n    select:\n        r = ratio\n",
+        2,
+    ),
+}
+
+
+def _float_emission(tmp_path, target, shape):
+    item = probe.float_program(target, ("sa", "sb"), _FLOATS + _EQUAL_FLOATS[shape][0])
+    return probe.compile_case(tmp_path, *(item[k] for k in ("source", "contract")))[1]
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("shape", _EQUAL_FLOATS)
+def test_mysql_compares_two_floats_as_sums_with_zero_where_it_may_store_one(
+    tmp_path, target, shape
+):
+    """MySQL finds a Float in a temporary table in MEMORY by its bits, so -0.0 and 0.0
+    are apart there; `x + 0e0` is 0.0 for both. Elsewhere it compares the columns."""
+    doc = public(_float_emission(tmp_path, target, shape))
+    assert doc["status"] == "VERIFIED", doc["blockers"]
+    zeros = _EQUAL_FLOATS[shape][1] if target == "mysql" else 0
+    assert doc["sql"].count(" + 0e0") == zeros
+
+
+@pytest.mark.parametrize(
+    "shape", [name for name, (_, zeros) in _EQUAL_FLOATS.items() if zeros]
+)
+def test_the_replay_refuses_a_bare_float_where_mysql_may_store_one(tmp_path, shape):
+    doc = public(_float_emission(tmp_path, "mysql", shape))
+    with pytest.raises(ValueError, match="canonical"):
+        public(reformed(doc, {"float_comparison_zero": ""}))
+
+
 _STORED = """table limited:
     from rhs
     select id, key
@@ -1795,7 +2017,7 @@ _FULL_FIELDS = {
         "the key of that side",
     ),
     "mysql": (
-        "fields of its two sides that have one type other than Float and are no `TEXT` columns",
+        "fields of its two sides that have one type and are no `TEXT` columns",
         "the key of that side",
     ),
 }
@@ -2427,13 +2649,13 @@ def test_mysql_keeps_an_equality_beside_each_null_safe_test_of_the_statement(
 
 @pytest.mark.parametrize("target", TARGETS)
 @pytest.mark.parametrize(
-    ("clauses", "admitted"),
+    ("clauses", "zeroed"),
     [
-        ("    left join r on same_value(lhs.label, r.label)\n", True),
+        ("    left join r on same_value(lhs.label, r.label)\n", False),
         (
             "    inner join r on same_value(coalesce(lhs.label, 0.5), r.label)"
             " and lhs.id == r.id\n",
-            True,
+            False,
         ),
         ("    full join r on same_value(lhs.label, r.label)\n", False),
         (
@@ -2444,19 +2666,20 @@ def test_mysql_keeps_an_equality_beside_each_null_safe_test_of_the_statement(
         (
             "    left join r on lhs.id == r.id"
             " and any(same_value(z.label, lhs.label) for z in rhs)\n",
-            False,
+            True,
         ),
         (
             "    left join r on lhs.id == r.id"
             " and not any(same_value(r.label, lhs.label) and z.id == 1 for z in rhs)\n",
-            False,
+            True,
         ),
     ],
 )
-def test_mysql_takes_a_null_safe_test_of_floats_only_over_the_sources_of_its_join(
-    tmp_path, target, clauses, admitted
+def test_a_null_safe_test_of_floats_takes_a_zero_where_mysql_may_store_its_rows(
+    tmp_path, target, clauses, zeroed
 ):
-    """A table that MySQL keeps in memory tells -0.0 from 0.0."""
+    """A table that MySQL keeps in memory tells -0.0 from 0.0: a semijoin is one, and the
+    tables of a JOIN are not."""
     body = f"query result:\n    from lhs\n    let r = rhs\n{clauses}{_SHOWN}"
     item = probe.labelled_join_witness(target, body)
     source = json.dumps(item["source"]).replace("label: Text", "label: Float")
@@ -2471,11 +2694,8 @@ def test_mysql_takes_a_null_safe_test_of_floats_only_over_the_sources_of_its_joi
         tmp_path, json.loads(source), json.dumps(contract), item["policy"]
     )
     doc = public(outcome)
-    if admitted or target == "postgres":
-        assert doc["status"] == "VERIFIED", doc
-    else:
-        details = {item["subject"]["detail"] for item in doc["blockers"]}
-        assert details == {"comparison_types_not_admitted"}, doc
+    assert doc["status"] == "VERIFIED", doc
+    assert doc["sql"].count(" + 0e0") == 2 * (zeroed and target == "mysql")
 
 
 @pytest.mark.parametrize("target", TARGETS)

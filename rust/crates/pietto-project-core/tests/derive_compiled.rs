@@ -299,12 +299,6 @@ impl CompletionPort for Stub {
     ) -> _Compiled<bool> {
         Ok(true)
     }
-    fn mysql_float_cell_carrier(&self, representation: &str) -> Option<Cell> {
-        None
-    }
-    fn mysql_float_cell_items(&self, cell: &Cell) -> Vec<Cell> {
-        Vec::new()
-    }
     fn mysql_float_key_carrier(&self, tag: &str, representation: &str) -> Option<String> {
         None
     }
@@ -371,8 +365,6 @@ impl CompletionPort for Stub {
         left: &Realization,
         right: &Realization,
         operator: Option<&str>,
-        rows_both_sides: bool,
-        float_cell: Option<&Cell>,
     ) -> RowResolved {
         Ok(dummy())
     }
@@ -401,7 +393,6 @@ impl CompletionPort for Stub {
         tag: &str,
         nullable: &BoolOrStr,
         values: &[Arc<Realization>],
-        row_option_pair: bool,
     ) -> RowResolved {
         Ok(dummy())
     }
@@ -413,8 +404,6 @@ impl CompletionPort for Stub {
         nullable: &BoolOrStr,
         values: &[Arc<Realization>],
         static_values: Option<&[Option<(String, PyValue)>]>,
-        rows_both_sides: bool,
-        float_cell: Option<&Cell>,
         leaf_operands: bool,
         mysql_checked: bool,
     ) -> RowResolved {
@@ -490,8 +479,6 @@ impl CompletionPort for Stub {
         direct_decimal_sources: bool,
         decimal_operand_origins: Option<&[Option<String>]>,
         float_values: Option<&[f64]>,
-        rows_both_sides: Option<bool>,
-        float_cell: Option<&Cell>,
         mysql_checked: bool,
         mysql_remainder: bool,
     ) -> Result<Arc<Realization>, &'static str> {
@@ -580,12 +567,6 @@ impl CompletionPort for Stub {
     }
     fn filtered_functions(&self) -> &'static [&'static str] {
         &["filtered_count", "filtered_sum", "group_any", "group_all"]
-    }
-    fn mysql_float_cell_table(&self, kind: &str) -> Option<Vec<Cell>> {
-        None
-    }
-    fn mysql_float_cell_key_widths(&self) -> &'static [i64] {
-        &[]
     }
     fn mysql_float_key_cell(&self, cell: &Cell) -> bool {
         false

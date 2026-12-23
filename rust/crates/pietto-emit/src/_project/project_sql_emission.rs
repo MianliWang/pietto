@@ -644,13 +644,6 @@ pub fn _realize_row_query(
             },
         );
     };
-    #[cfg(test)]
-    if crate::_project::seam::ROW_QUERY_REFUSED.get() {
-        return blocked(
-            diagnostics,
-            one("PIE-B1008", "internal_plan_ast_correspondence"),
-        );
-    }
     #[cfg(feature = "forge-hooks")]
     let verify_row_query = crate::_project::forge_hooks::hook::<
         fn(

@@ -21,9 +21,7 @@ use crate::forge::{check_raised, int};
 fn same(values: &[PyValue], expected: &[PyValue]) -> bool {
     format!("{values:?}") == format!("{expected:?}")
 }
-use crate::forge_l5fp_exec1::forge_l5fp_exec1::common::{
-    DIRECT, Options, PATH, guarded, try_guarded,
-};
+use crate::forge_l5fp_exec1::forge_l5fp_exec1::common::{DIRECT, Options, PATH, guarded};
 
 /// `replace(program, subjects=subjects)`.
 fn with_subjects(program: &GuardProgram, subjects: Vec<Arc<GuardSubject>>) -> Arc<GuardProgram> {
@@ -275,28 +273,22 @@ fn test_refined_guards_keep_whole_subject_and_distinct_control_domain() {
 
 /// tests/test_execution_guard_programs.py::test_a_guarded_correlated_float_membership_is_refused_on_mysql
 #[test]
-fn test_a_guarded_correlated_float_membership_is_refused_on_mysql() {
+fn test_a_guarded_correlated_float_membership_prepares_on_both_dialects() {
     let body = DIRECT
         .replace(
             "query result:\n",
             "query result:\n    let m:\n        capture lhs\n        from rhs\n        where id == lhs.id\n        select:\n            f = 0.0\n",
         )
         .replace("    select:\n        left_id", "    where 0.0 in m\n    select:\n        left_id");
-    let program = prepare_program(
-        &guarded("float", "postgres", &body, &Options::default()),
-        None,
-        None,
-    )
-    .expect("prepare_program");
-    assert_eq!(program.subjects.len(), 1);
-    let Err(error) = try_guarded("float", "mysql", &body, &Options::default()) else {
-        panic!("prepared on mysql")
-    };
-    assert_eq!(error.category, "GUARD_PREPARATION_BLOCKED");
-    let blockers: Vec<(&str, &str)> = (error.blockers.iter())
-        .map(|b| (b.code.as_str(), b.detail.as_str()))
-        .collect();
-    assert_eq!(blockers, [("PIE-B1003", "membership_types_not_admitted")]);
+    for target in ["postgres", "mysql"] {
+        let program = prepare_program(
+            &guarded("float", target, &body, &Options::default()),
+            None,
+            None,
+        )
+        .expect("prepare_program");
+        assert_eq!(program.subjects.len(), 1, "{target}");
+    }
 }
 
 /// tests/test_execution_guard_programs.py::test_two_direct_boundaries_reject_complete_coordinated_grafts_without_builder

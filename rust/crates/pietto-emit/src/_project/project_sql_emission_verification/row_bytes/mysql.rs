@@ -529,6 +529,55 @@ pub(super) fn rerun_units(
     found
 }
 
+/// The units whose rows can come from a table that MySQL fills for the statement: a relation
+/// that it stores (`every_row`: one that ends in that LIMIT), a window's, a LATERAL body or an
+/// array's rows, which the unit reads itself or through relations that MySQL merges.
+pub(super) fn kept_rows(units: &[Unit], every_row: &HashSet<Unit>) -> HashSet<Unit> {
+    let mut found = HashSet::new();
+    for unit in units {
+        if (inputs_of(unit).iter()).any(|input| kept_input(input, &found, every_row)) {
+            found.insert(unit.clone());
+        }
+    }
+    found
+}
+
+/// What a unit scans or joins.
+fn inputs_of(unit: &Unit) -> Vec<Producer> {
+    match unit {
+        Unit::Join(join) => [&join.inputs.0, &join.inputs.1]
+            .map(|input| input.producer.clone())
+            .into(),
+        _ => scan_input(unit).map(Producer::Unit).into_iter().collect(),
+    }
+}
+
+/// Whether the rows of one input come from such a table; `kept` holds the units decided so far.
+fn kept_input(input: &Producer, kept: &HashSet<Unit>, every_row: &HashSet<Unit>) -> bool {
+    match input {
+        Producer::Unit(input) => {
+            let windowed = matches!(input, Unit::Row(body) if body.window.is_some());
+            windowed
+                || _inline_body(input)
+                || kept.contains(input)
+                || stored_rows(input, every_row.contains(input)).is_some()
+        }
+        Producer::Unnest(_) => true,
+        Producer::Source(_) => false,
+    }
+}
+
+impl RowBytes<'_> {
+    /// Whether a unit, also an inline body, which `kept_rows` does not see, reads kept rows.
+    pub(super) fn reads_kept(&self, unit: &Unit) -> bool {
+        (inputs_of(unit).iter()).any(|input| self.reads_kept_input(input))
+    }
+
+    pub(super) fn reads_kept_input(&self, input: &Producer) -> bool {
+        kept_input(input, &self.kept, &self.stored)
+    }
+}
+
 /// The LATERAL bodies that MySQL keeps as tables of their own although the let has no LIMIT: a
 /// column of them holds a field and the read of another relation. MySQL pushes conditions into
 /// such a table, out of the sight of its JOIN, unless it has a LIMIT.

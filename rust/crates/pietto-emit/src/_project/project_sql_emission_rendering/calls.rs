@@ -473,6 +473,7 @@ impl<'a> _Writer<'a> {
                     return Err(unrenderable("scalar call"));
                 };
                 let keyed = (self.keyed.iter()).any(|key| std::ptr::eq(&**key, value));
+                let zeroed = self.zeroed(value);
                 let stand_in = |operand| {
                     null_stand_in(&rows::realization_of(self.ast, operand, family).tag)
                         .filter(|_| keyed)
@@ -489,7 +490,8 @@ impl<'a> _Writer<'a> {
                     }
                     self.operand(value, 1, alias)?;
                     self.syntax(&format!(", {b}))"), "scalar_call_close", &reference)?;
-                } else if beside_equality(self.ast, &self.equated, operands) {
+                // A sum with zero gives MySQL no column to look up by.
+                } else if !zeroed && beside_equality(self.ast, &self.equated, operands) {
                     self.syntax("(COALESCE(", "scalar_call_open", &reference)?;
                     for (position, text) in [(0, ") <=> "), (1, " AND "), (0, " <=> COALESCE(")] {
                         self.operand(value, position, alias)?;
@@ -505,8 +507,10 @@ impl<'a> _Writer<'a> {
                     };
                     self.syntax("(", "scalar_call_open", &reference)?;
                     self.operand(value, 0, alias)?;
+                    self.canonical_zero(zeroed, &reference)?;
                     self.syntax(operator, "scalar_call_separator", &reference)?;
                     self.operand(value, 1, alias)?;
+                    self.canonical_zero(zeroed, &reference)?;
                     self.syntax(")", "scalar_call_close", &reference)?;
                 }
             }

@@ -36,6 +36,8 @@ class _State:
     c: Any
     call_argument_depth: Any
     canonical_preservations: Any
+    canonical_zero: Any
+    canonical_zeros: Any
     capture_frames: Any
     captured: Any
     carried_collection_exports: Any
@@ -76,6 +78,7 @@ class _State:
     expected_windows: Any
     expression_count: Any
     expression_ref: Any
+    expression_starts: Any
     extended: Any
     extended_ctes: Any
     extension_markers: Any
@@ -83,6 +86,8 @@ class _State:
     field_uses: Any
     fixed: Any
     float_failures: Any
+    float_equalities: Any
+    float_equality: Any
     following: Any
     full_orphans: Any
     function_evidence: Any

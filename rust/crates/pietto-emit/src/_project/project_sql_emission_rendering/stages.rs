@@ -194,7 +194,7 @@ pub fn _scan_from(w: &mut _Writer<'_>, scan: &Scan, alias: &str) -> Raises<()> {
             let unit = Unit::Row(scan.body.clone());
             if inline_body(&unit) {
                 w.syntax("(", "inline_open", &reference)?;
-                _row_select(w, &scan.body)?;
+                _unit_select(w, &unit)?;
                 w.syntax(")", "inline_close", &reference)?;
             } else {
                 w.unit_read(&unit, "stage_reference", &reference)?;

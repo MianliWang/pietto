@@ -224,6 +224,16 @@ pub fn _cte_columns(w: &mut _Writer<'_>, unit: &Unit) -> Raises<()> {
 
 /// py: `_project/project_sql_emission_rendering.py:2039`
 pub fn _unit_select(w: &mut _Writer<'_>, unit: &Unit) -> Raises<()> {
+    let over_stored = reads_stored(unit, &w.readers, &w.stored);
+    let place = if inline_body(unit) {
+        w.place.inside(over_stored, None)
+    } else {
+        Standing {
+            over_stored,
+            ..Standing::default()
+        }
+    };
+    let place = std::mem::replace(&mut w.place, place);
     match unit {
         Unit::Join(unit) => _join_select(w, unit),
         Unit::Result(unit) => _result_select(w, unit),
@@ -231,6 +241,7 @@ pub fn _unit_select(w: &mut _Writer<'_>, unit: &Unit) -> Raises<()> {
         Unit::Values(unit) => _values_select(w, unit),
         Unit::Row(unit) => _row_select(w, unit),
     }?;
+    w.place = place;
     if w.stored.contains(unit) {
         // MySQL's largest LIMIT keeps every row, and MySQL merges no relation with a LIMIT.
         w.syntax(
@@ -258,6 +269,7 @@ fn render_units(w: &mut _Writer<'_>, units: &[Unit]) -> Raises<()> {
         w.nullable = nullable_units(units);
         w.equated = equated_types(w.ast, units);
         (w.markers, w.stored) = null_extensions(w.ast, units, &w.nullable);
+        w.readers = stored_readers(units, &w.stored);
     }
     if !cte_units.is_empty() {
         let scope = w.scope()?;

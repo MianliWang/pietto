@@ -314,14 +314,6 @@ fn operator<'a>(ast: &'a Ast, original: &ProjectSQLExpression) -> Option<&'a str
     }
 }
 
-/// `value.original.callee_symbol.name` of a scalar call.
-fn callee(original: &ProjectSQLExpression) -> Option<&str> {
-    match original {
-        ProjectSQLExpression::ProjectSQLScalarCall(e) => Some(&e.callee_symbol.name),
-        _ => None,
-    }
-}
-
 /// py: `_project/project_sql_emission_verification.py:1342`
 pub fn _row_realization(
     ast: &Ast,
@@ -362,14 +354,6 @@ pub fn _row_realization(
         None
     };
     let at = |index: usize| operands.get(index).ok_or("IndexError");
-    let plan = request.plan().map_err(|_| "ValueError")?;
-    let same_value = kind == "scalar_call" && callee(expression) == Some("same_value");
-    let rows_both_sides = crate::frames::genexpr(|| operand_values.iter().all(_reads_row))
-        && !(same_value && rows::joins_sources(&plan, expression, operand_values));
-    let float_cell =
-        (mysql && rows_both_sides && (matches!(operator, Some("==" | "!=")) || same_value))
-            .then(|| rows::mysql_float_cell(ast, request, expression))
-            .flatten();
     let resolved = match kind {
         "scalar_call" => {
             let symbol = match expression {
@@ -390,8 +374,6 @@ pub fn _row_realization(
                 &nullable,
                 operands,
                 Some(statics.as_slice()),
-                rows_both_sides,
-                float_cell.as_ref(),
                 rows::repeatable_scalar_operands(ast, operand_values)
                     || symbol.name == "round"
                         && operand_values
@@ -401,11 +383,7 @@ pub fn _row_realization(
             )
         }
         "conditional" => rows::resolved_conditional_realization(family, tag, &nullable, operands),
-        "membership" => {
-            let row_option_pair = _reads_row(operand_values.first().ok_or("IndexError")?)
-                && crate::frames::genexpr(|| operand_values[1..].iter().any(_reads_row));
-            rows::resolved_membership_realization(family, tag, &nullable, operands, row_option_pair)
-        }
+        "membership" => rows::resolved_membership_realization(family, tag, &nullable, operands),
         "cast" => rows::resolved_cast_realization(family, tag, &nullable, at(0)?),
         "unary" if operator == Some("not") => {
             if tag != "Bool"
@@ -420,16 +398,9 @@ pub fn _row_realization(
         "comparison" if matches!(operator, Some("like" | "not like")) => {
             rows::resolved_like_realization(family, tag, &nullable, at(0)?, at(1)?)
         }
-        "comparison" => rows::resolved_comparison_realization(
-            family,
-            tag,
-            &nullable,
-            at(0)?,
-            at(1)?,
-            operator,
-            rows_both_sides,
-            float_cell.as_ref(),
-        ),
+        "comparison" => {
+            rows::resolved_comparison_realization(family, tag, &nullable, at(0)?, at(1)?, operator)
+        }
         _ => {
             let binary = kind == "binary";
             let floats: Option<Vec<f64>> = operand_values
@@ -487,8 +458,6 @@ pub fn _row_realization(
                         .all(|origin| origin.as_deref() == Some("decimal")),
                 (binary && origins.len() == 2).then_some(origins.as_slice()),
                 float_values,
-                None,
-                None,
                 // S01 and S15: emission's blockers leave a MySQL target-checked sign or
                 // arithmetic and a Float `%` only in their cells.
                 mysql && matches!(kind, "unary" | "binary"),
@@ -700,8 +669,7 @@ pub fn _mysql_remainder_operands(tag: &str, operands: &[&Realization]) -> bool {
 /// py: `_project/project_sql_emission_verification.py:1735`
 /// Existing independent physical-law checker over closed resolved inputs.
 ///
-/// A comparison requires `rows_both_sides` and takes `float_cell` (see the shared comparison
-/// law). The former S01 flag is ignored: the operands supply the signed check.
+/// The former S01 flag is ignored: the operands supply the signed check.
 /// `mysql_remainder` marks an S15 cell, which its caller derives.
 /// `Err` is the raised exception: a `ValueError`'s message (a comparison's problem detail), or
 /// the name of another one.
@@ -715,8 +683,6 @@ pub fn resolved_row_realization(
     direct_decimal_sources: bool,
     decimal_operand_origins: Option<&[Option<String>]>,
     float_values: Option<(f64, f64)>,
-    rows_both_sides: Option<bool>,
-    float_cell: Option<&rows::Cell>,
     _mysql_checked: bool,
     mysql_remainder: bool,
 ) -> Result<Realization, &'static str> {
@@ -782,24 +748,12 @@ pub fn resolved_row_realization(
         return boolean();
     }
     if kind == "comparison" {
-        let Some(rows_both_sides) = rows_both_sides else {
-            return Err("comparison row reads");
-        };
         let [left, right] = operands else {
             return Err("unpack");
         };
-        return rows::resolved_comparison_realization(
-            family,
-            tag,
-            nullable,
-            left,
-            right,
-            operator,
-            rows_both_sides,
-            float_cell,
-        )
-        .map(|result| (*result).clone())
-        .map_err(|problem| problem.1);
+        return rows::resolved_comparison_realization(family, tag, nullable, left, right, operator)
+            .map(|result| (*result).clone())
+            .map_err(|problem| problem.1);
     }
     if kind == "between" {
         let [first, lower, upper] = operands else {
@@ -1254,8 +1208,7 @@ pub fn _reads_row(value: &RowValue) -> bool {
     let _frame = crate::frames::enter("_reads_row");
     match value {
         RowValue::SQLOperation(operation) => {
-            operation.operands.is_empty()
-                || crate::frames::genexpr(|| operation.operands.iter().any(_reads_row))
+            crate::frames::genexpr(|| operation.operands.iter().any(_reads_row))
         }
         RowValue::SQLParameterRead(_)
         | RowValue::SQLAnchor(_)

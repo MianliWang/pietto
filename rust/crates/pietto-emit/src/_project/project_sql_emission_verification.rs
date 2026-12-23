@@ -51,9 +51,7 @@ use pietto_plan::_project::project_sql_plan::{
     ProjectSQLCapture, ProjectSQLExpressionBlockUse, ProjectSQLSourceBinding,
 };
 use pietto_plan::_project::project_sql_plan::{ProjectSQLPlan, ProjectSQLPlanRef as Ref, Raised};
-use pietto_plan::_project::project_sql_plan_expressions::{
-    ProjectSQLExpression as E, ProjectSQLExpressionRole,
-};
+use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression as E;
 use pietto_plan::_project::project_sql_plan_joins::{
     ProjectSQLJoin, ProjectSQLJoinInput, ProjectSQLJoinPort, ProjectSQLRelationshipMatch,
 };
@@ -948,18 +946,6 @@ fn unit_label(unit: &Unit, position: usize) -> Check<String> {
         Unit::Values(u) => u.columns.get(position).ok_or("IndexError")?.label.clone(),
         Unit::Join(_) => return Err("AttributeError"),
     })
-}
-
-/// `getattr(expression.site, "role", None)`: every site kind has one.
-fn site_role(expression: &ProjectSQLExpression) -> ProjectSQLExpressionRole {
-    use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLSite as S;
-    match expression.site() {
-        S::ProjectSQLExpressionSite(s) => s.role,
-        S::ProjectSQLJoinedSite(s) => s.role,
-        S::ProjectSQLMatchSite(s) => s.role,
-        S::ProjectSQLAggregateSite(s) => s.role,
-        S::ProjectSQLQualifySite(s) => s.role,
-    }
 }
 
 /// `getattr(expression, "use", None)`.

@@ -378,6 +378,12 @@ class _FixedDecoder(
         # COALESCE: it drops such a `=` beside an index lookup by `<=>`.
         self.equated: set[str] = set()
         self.same_values: list[tuple[set[str], bool]] = []
+        # Where each expression starts, and the MySQL Float equalities that read rows: their
+        # start, whether they compare canonical zeros, whether they compare two row reads,
+        # whether they read another relation and whether they are a range with a row in a
+        # bound.
+        self.expression_starts: dict[int, int] = {}
+        self.float_equalities: list[tuple[int, bool, bool, bool, bool]] = []
         self.condition_cte: list[str | None] = [None]
         self.outer_on = [False]
 
@@ -1447,6 +1453,7 @@ class _FixedDecoder(
             self.family != "mysql" or not self.stored_read_twice(),
             "a stored relation read twice",
         )
+        self.canonical_zeros()
 
 
 def _decode_fixed_public(document, limits):

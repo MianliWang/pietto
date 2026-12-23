@@ -3598,3 +3598,47 @@ recommendations"), Q35 option A.
   D77.77's narrow experiment, and the sentence on `same_value` in the entry
   [Forms beside a JOIN and groups over derived rows](#forms-beside-a-join-and-groups-over-derived-rows-2026-12-21).
   Their text stays.
+
+## MySQL `Float` equality of two rows, 2026-12-21
+
+The owner approved the recommendations of decision sheet v4 on the evening of
+2026-12-21 in Toronto (recorded 2026-12-22T03:54Z): "approve all your
+recommendations". This entry covers its question Q26 and the semijoin part of
+its general rule on a canonical zero.
+
+- Open on MySQL a `Float` `==`, `!=`, `same_value` and `in` between operands
+  that read rows wherever PostgreSQL admits it: SELECT items, WHERE, `in`
+  lists, `any(...)`, `in` over a relation, also one that captures the row, and
+  JOIN conditions, FULL JOIN among them. `same_value` of two such values in a
+  JOIN `on` was bounded by the entry above until this one; it now stands
+  wherever `==` does. With both sides as `x + 0e0` MySQL looks nothing up by a
+  column, so such a `same_value` takes no `COALESCE` beside an `==`.
+- MySQL SQL of both modes writes both sides of a semijoin as `x + 0e0`, which
+  is `0.0` for both zeros: every `in` and `not in` over a relation, and each such
+  equality in an `any(...)` or another read of a relation, also where it
+  compares the row outside with a constant. MySQL makes that a key of the
+  semijoin's table, and `any(o.id == a.id and a.x == 0.0 for o in b)` lost rows of
+  `-0.0`, which `not any(...)` kept, while the temporary tables were in `MEMORY`.
+- It writes them so too over the rows of a relation that MySQL stores, where
+  the differential found the same loss. There the sum also stands beside a
+  literal or a parameter and in a range: `x == 0.0`, `a <= x <= a` and
+  `x <= a <= x` lost rows too, in SQL that both modes already emitted.
+- A constant takes the zero with the row beside it, for it can be `-0.0`. A
+  single file writes a Float literal as a DECIMAL, which has no `-0.0` and by
+  which MySQL makes no semijoin table for a Float; it keeps both bare. A DOUBLE
+  constant there takes the zero also beside an Int or a Decimal of the row outside.
+- Over the rows of source tables an equality keeps the bare columns, which had
+  no difference, and with them their indexes. So do, beside a constant, the rows
+  that an `any(...)` or a let reads from a source table.
+- A form opens when a preregistered differential on PostgreSQL and MySQL under
+  forced plans finds no difference, and then in every statement. A shape that
+  differs stays refused and names why. The lead approves the design and the
+  result.
+- The extra cost was stated and accepted: an `any(...)` or `in` on an indexed
+  `Float` alone no longer uses that index.
+
+It replaces, for these comparisons, D77.08, which refused a canonical zero;
+(R01) and (R03) of D77.29; the class of D77.30; the refusal of D77.62; and, for
+every form that the sheet opens, the sentence of D77.21, D77.24 and D77.29
+that asks for paired qualification cells and the owner. Their text stays as it
+was written.

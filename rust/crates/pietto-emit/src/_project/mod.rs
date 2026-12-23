@@ -45,10 +45,6 @@ pub(crate) mod seam {
     use std::cell::Cell;
 
     thread_local! {
-        /// `emission.verify_row_query` patched to `lambda request, query: False`.
-        pub(crate) static ROW_QUERY_REFUSED: Cell<bool> = const { Cell::new(false) };
-        /// `rows.mysql_float_memberships` patched to `lambda plan: ()`.
-        pub(crate) static NO_FLOAT_MEMBERSHIPS: Cell<bool> = const { Cell::new(false) };
         /// `sql_ast.ORDERED_INLINE_READ_TARGETS` patched to `{"postgres", "mysql"}`.
         pub(crate) static ORDERED_INLINE_READ_EVERYWHERE: Cell<bool> = const { Cell::new(false) };
     }

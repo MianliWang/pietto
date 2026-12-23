@@ -88,8 +88,8 @@ pub use mysql::{
     MYSQL_TIED_WINDOWS, mysql_repeated_read,
 };
 use mysql::{
-    Place, lateral_body, limited, mysql_copies, null_extensions, nullable_units, rowless,
-    split_tests, where_place,
+    Place, keeps, lateral_body, limited, mysql_copies, null_extensions, nullable_units,
+    reads_stored, rowless, split_tests, stored_readers, where_place,
 };
 pub use results::_result_select;
 use results::direction;
@@ -264,6 +264,9 @@ pub struct _Writer<'a> {
     /// `nullable_units` of a MySQL statement, and its `mysql_copies`.
     nullable: HashSet<Unit>,
     copied: HashSet<Unit>,
+    /// `stored_readers` of a MySQL statement, and where the equalities being written stand.
+    readers: HashSet<Unit>,
+    place: Standing,
     /// Whether the next SELECT is a MySQL statement's own, which takes `mysql_hint(hinted)`.
     unhinted: bool,
     hinted: MysqlNeeds,
@@ -278,6 +281,31 @@ pub struct _Writer<'a> {
     testing: bool,
     /// Whether a MySQL guard repeats an operand, whose products and quotients then stand bare.
     repeating: bool,
+}
+
+/// Where a MySQL statement compares two Floats, which says whether it writes `x + 0e0`.
+#[derive(Default)]
+struct Standing {
+    /// Over rows that can come from a table that MySQL keeps for the statement.
+    over_stored: bool,
+    /// In a relation read, a semi or anti JOIN or a LATERAL body, whose test MySQL can answer by
+    /// a lookup, and the relation of that read or JOIN: a body reads its outer row by captures.
+    read: bool,
+    own: Option<Arc<SQLSymbol>>,
+    /// Whether the rows outside that read can come from such a table.
+    outside_stored: bool,
+}
+
+impl Standing {
+    /// The place of a test inside this one: a relation read of `own`, or a body.
+    fn inside(&self, over_stored: bool, own: Option<Arc<SQLSymbol>>) -> Self {
+        Standing {
+            over_stored,
+            read: true,
+            own,
+            outside_stored: self.over_stored || self.outside_stored,
+        }
+    }
 }
 
 impl<'a> _Writer<'a> {
@@ -339,6 +367,8 @@ impl<'a> _Writer<'a> {
             stored: HashSet::new(),
             nullable: HashSet::new(),
             copied: HashSet::new(),
+            readers: HashSet::new(),
+            place: Standing::default(),
             unhinted: false,
             hinted: MysqlNeeds::default(),
             needs: MysqlNeeds::default(),
