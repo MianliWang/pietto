@@ -2490,8 +2490,10 @@ def test_blockers_name_their_own_reason_place_and_remedy(tmp_path: Path) -> None
         "pietto.sql-emission.v1 BLOCKED\n"
         "blocker PIE-B1003 UNSUPPORTED_RULE: order_by_evidence_missing"
         " (main.pietto:32:5)\n"
-        "  hint: without GROUP BY, a key must be an input field, a restated"
-        " selected expression or a selected let name, of a type that orders\n",
+        "  hint: without GROUP BY, order by an input field or a `let` name, of a type"
+        " that orders; a value that reads a relation by `scalar`, `exists` or `in`,"
+        " which no such `let` takes, is selected in an earlier query and ordered by its"
+        " column\n",
     )
     assert _reasons(tmp_path, "arithmetic", contract) == (
         1,
@@ -3019,9 +3021,12 @@ def test_project_float_division_and_remainder_are_deterministic_refusals(
     }
     hint = (
         "A MySQL project writes each operand of a Float `/` more than once. Where an"
-        " operand reads a query parameter, a bind-safe literal or another relation, or"
+        " operand reads a query parameter, a bind-safe literal or `any(...)`, or"
         " nests two quotients, name it in a `let` and divide by the name: `let rate ="
-        " b`, then `y / rate`. A JOIN `on` reads no such name: compute the operand"
+        " b`, then `y / rate`. Where it reads a relation by `scalar`, `exists` or `in`,"
+        " which no such `let` takes, select it as a column of an earlier query (a `let`"
+        " block for a header parameter) and divide by that column."
+        " A JOIN `on` reads no such name: compute the operand"
         " in a table that the JOIN reads, or, where it reads a query parameter, in a"
         " `let` block of the query; or, after an INNER JOIN, test the quotient in"
         " `where`. Keep any other such quotient in check/plan."

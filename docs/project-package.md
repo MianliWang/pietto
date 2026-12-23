@@ -2050,15 +2050,14 @@ declares:
   or of a `Decimal` value with a literal (`amount > 1.5`);
 - `Decimal` division outside a SELECT item (below);
 - a nonliteral `Text` default of `lag` or `lead` (a header parameter or field);
-- `Int` arithmetic whose result is not proved to fit a signed 64-bit integer,
-  on PostgreSQL only where its range lies wholly outside signed 64 bits.
-  The proof uses the storage type, not the declared `int_range`. On
+- `Int` arithmetic whose range lies wholly outside signed 64 bits, such as
+  `9223372036854775807 + 1`, with `PIE-B1002`.
+  The range uses the storage type, not the declared `int_range`. On
   PostgreSQL an operation on `pg_int2`/`pg_int4` operands whose result may
   leave that type is computed in `bigint` (`CAST(x AS pg_catalog.int8)` on its
   first operand), so `id + id`, `id * id`, `-id` and `abs(id)` over `pg_int4`
-  are admitted, as they are over `my_int`, and `qty + 1` over `pg_int8` is
-  admitted with the checked `bigint` rule above, while `qty + 1` over
-  `my_bigint` is BLOCKED with `PIE-B1002`.
+  are admitted, as they are over `my_int`, and `qty + 1` over `pg_int8` or
+  `my_bigint` is admitted with the checked `bigint` rules above.
 
 Projects search with the [native regular expressions](language.md#expressions)
 of PostgreSQL, MySQL and DuckDB. PostgreSQL and MySQL require two
@@ -2079,11 +2078,8 @@ Projects keep these numeric restrictions on all targets.
 - A grouped or whole-relation `avg` of a `Decimal` passes `check --project`
   and is BLOCKED: `PIE-B1004` `decimal_aggregate_range_proof_missing` on
   PostgreSQL and MySQL, `PIE-B1003` `aggregate_not_admitted` on
-  DuckDB. In a window it is `PIE-B1004`
-  `decimal_aggregate_range_proof_missing` on PostgreSQL. A MySQL Decimal
-  `avg` window keeps `PIE-B1003`
-  `window_aggregate_not_admitted`. DuckDB also refuses
-  a Decimal `avg` window.
+  DuckDB. In a window it is the same `PIE-B1004` on PostgreSQL and MySQL.
+  DuckDB also refuses a Decimal `avg` window.
 - SQLite has no `Decimal` field: its contracts have no `Decimal` storage,
   and a source with a `Decimal` field is BLOCKED with `PIE-B1003`
   `field_type_not_admitted` unless an earlier refusal of the

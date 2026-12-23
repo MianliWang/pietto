@@ -3139,6 +3139,28 @@ def test_a_stage_orders_by_no_other_value_of_its_own_select(
     assert (status, blockers(document)) == ("BLOCKED", [SHAPE_REFUSED])
 
 
+@pytest.mark.parametrize("value", ["orders.amount", "lower(orders.note)"])
+def test_a_key_over_a_join_that_names_an_output_names_the_earlier_query(
+    tmp_path: Path, value: str
+) -> None:
+    """The way of PIE-S2102 emits here as well, where no `let` name is a key."""
+    join = "    from orders\n    left join customers on customers.id == orders.id\n"
+    select = f"    select id = orders.id, k = {value}\n"
+
+    def sent(name: str, body: str) -> tuple[str, dict[str, Any]]:
+        root = write(tmp_path / name, body, joined_contract(), JOINED_HEADER)
+        return emit(root, body)
+
+    _, refused = sent("p", f"query result:\n{join}{select}    order by k\n")
+    (told,) = refused["diagnostics"]
+    assert told["code"] == "PIE-S2102"
+    assert "compute it in an earlier query" in told["message"]
+    named = f"    let v = {value}\n    select id = orders.id, k = v\n    order by v\n"
+    assert sent("let", f"query result:\n{join}{named}")[0] == "BLOCKED"
+    way = "query result:\n    from t\n    select id, k\n    order by k\n"
+    assert sent("way", f"{way}table t:\n{join}{select}")[0] == "VERIFIED"
+
+
 @pytest.mark.parametrize(
     ("predicate", "operator"),
     [

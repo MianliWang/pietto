@@ -60,6 +60,10 @@ fn blocker_suggestions_match_the_oracle() {
                     {
                         INTERNAL_CHECK
                     }
+                    // Restating a value emits only where the SELECT also lists each field that it reads.
+                    "order_by_evidence_missing" => {
+                        "without GROUP BY, order by an input field or a `let` name, of a type that orders; a value that reads a relation by `scalar`, `exists` or `in`, which no such `let` takes, is selected in an earlier query and ordered by its column"
+                    }
                     _ if code == "PIE-B1008" => &want,
                     "count_distinct_tuple_not_admitted" => {
                         "For a MySQL distinct tuple use direct Int, Bool or binary-collated NO PAD Text fields. Check other tuples for PostgreSQL."
@@ -68,7 +72,7 @@ fn blocker_suggestions_match_the_oracle() {
                         "MySQL emits a GROUPS frame whose bounds are unbounded or current row. Use such bounds, or check this window for PostgreSQL."
                     }
                     "window_aggregate_not_admitted" => {
-                        "For a MySQL sum or avg window use a direct signed Int field. Check this aggregate window for PostgreSQL."
+                        "For a MySQL sum or avg window use an Int or Float field. Check this aggregate window for PostgreSQL."
                     }
                     _ if want.ends_with(
                         "Arbitrary ON expressions and MySQL FULL JOIN are not admitted.",
@@ -131,8 +135,10 @@ fn named_way(code: &str, detail: &str, family: Option<&str>) -> Option<String> {
         let mysql = family == "mysql";
         Some(match detail {
             "float_division_not_admitted" if mysql => "A MySQL project writes each operand of a Float `/` more \
-                 than once. Where an operand reads a query parameter, a bind-safe literal or another relation, or \
+                 than once. Where an operand reads a query parameter, a bind-safe literal or `any(...)`, or \
                  nests two quotients, name it in a `let` and divide by the name: `let rate = b`, then `y / rate`. \
+                 Where it reads a relation by `scalar`, `exists` or `in`, which no such `let` takes, select it as \
+                 a column of an earlier query (a `let` block for a header parameter) and divide by that column. \
                  A JOIN `on` reads no such name: compute the operand in a table that the JOIN reads, or, where \
                  it reads a query parameter, in a `let` block of the query; or, after an INNER JOIN, test the \
                  quotient in `where`. Keep any other such quotient in check/plan."

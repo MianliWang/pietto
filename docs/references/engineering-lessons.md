@@ -793,4 +793,8 @@ the evidence behind these lessons.
   `EmissionArtifact: EmissionArtifactMethods + Send + Sync` empty, that
   crate takes 38 s. The type checker proves the same bounds in one to three
   seconds, so the impls, a generic function, a spawned closure and
-  `Arc<dyn Any + Send + Sync>` need nothing.
+  `Arc<dyn Any + Send + Sync>` need nothing. Five older traits still hold
+  methods beside these supertraits: `CallerTable`, `CompiledEmissionCheck`,
+  `CompletionPort`, `DescriptionCheck` and `ExecutionChecks`. A profiled dev
+  build of `pietto-emit` on 2026-12-22 showed no vtable proof of 0.02 s or
+  more; split one when it is next changed or a build shows its cost.

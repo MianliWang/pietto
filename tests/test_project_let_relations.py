@@ -231,7 +231,8 @@ def _chain(depth: int) -> str:
 
 OUTPUT_ORDER = (
     "Unknown field: out; this project relation cannot order by a SELECT output "
-    "yet (restate its expression, or bind it with `let` and order by that name)"
+    "yet (compute it in an earlier query, or in a `let` block where it reads a header "
+    "parameter, and order by it in a query that reads that one with `from`)"
 )
 # Every let read error in full: one diagnostic per problem and no cascade.
 READ_ERRORS = {

@@ -775,10 +775,10 @@ located as `binary_operator_not_admitted` is and with its suggestion: a MySQL
 one (a `Float %` outside the `0.1.12` (Phase77 S15) cell, and a `Float /` whose
 guard cannot write an operand again, that the
 [language page](../language.md#float-division) states; the suggestion of this
-`/` names the operand in a `let`), and a PostgreSQL one with an operand whose carrier is not the reviewed
-finite `pg_float8` carrier, such as `None`. (PostgreSQL emits one over a
-`percent_rank` or `cume_dist` result read from another relation, a finite value
-from 0 to 1.) On either target, one with an operand refused on its own reports
+`/` names the operand in a `let` or in an earlier query), and a PostgreSQL one
+with an operand whose carrier is not the reviewed finite `pg_float8` carrier,
+such as `None`. (PostgreSQL emits one over a `percent_rank` or `cume_dist` result
+read from another relation, a finite value from 0 to 1.) On either target, one with an operand refused on its own reports
 that operand's refusal instead, as the operand alone reports it: PIE-B1003
 `sign_operand_type_mismatch` for MySQL `-ratio / ratio` and
 `-ratio % ratio`.

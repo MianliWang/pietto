@@ -2862,6 +2862,54 @@ reproducer = "tests/test_sql_compile_api.py::test_compile_query_locates_the_refu
 reason = "Message text and detail word only (lane msgs, 90-p76): the refusal that pietto.execution.compile_query raises for a PostgreSQL project statement whose CROSS JOIN the rule on Date, Timestamp and UUID columns refuses (docs/project-package.md#emission-rules), such as one that carries a Timestamp which the statement reads. Both builds raise CompileRejected, BLOCKED, with PIE-B1003 before any connection; the exit status and stderr are equal too, and the detail word scalar_meaning_requires_field_projection is now field_meaning_not_admitted (Q12, RG-Q12-1). 0.2.3 gave no location and a hint that fourteen rules shared, which names neither the JOIN nor a column type. The candidate gives the JOIN's location and a hint that names the JOIN, the column types and a way past it. Right, because the same query is refused for the same rule, and its reader now learns where and what to do. The nine PostgreSQL engine cells of M1_lateral_cross, through the sessions, bundles, interop and jobs, hold this one refusal. RG-MSGS-1 names the rule, but no pack cell shows it."
 
 [[row]]
+id = "RG-MSGS-3"
+category = "KNOWN_DIFFERENCE"
+between = "anchor~current"
+cells = [
+    "project.check.check::h-7a175636e786::harvest/683b48025fbb7de7::E0",
+    "project.check.check::json-tree::harvest-project/02ccd470f2a5b42f::E0",
+    "project.check.check::json-tree::harvest-project/23f78b196b314478::E0",
+    "project.check.check::json-tree::harvest-project/341e1b8b3241e59f::E0",
+    "project.check.check::json-tree::harvest-project/5eb6484781e732bf::E0",
+    "project.check.check::json-tree::harvest-project/61dc5bfc3c3b90fc::E0",
+    "project.check.check::json-tree::harvest-project/6ad2d13e07f101f2::E0",
+    "project.check.check::json-tree::harvest-project/6fa6677656af5d9a::E0",
+    "project.check.check::json-tree::harvest-project/8a8181232d11318a::E0",
+    "project.check.check::json-tree::harvest-project/e2cbd9bb2a2d3d56::E0",
+    "project.check.check::text-tree::harvest-project/02ccd470f2a5b42f::E0",
+    "project.check.check::text-tree::harvest-project/23f78b196b314478::E0",
+    "project.check.check::text-tree::harvest-project/341e1b8b3241e59f::E0",
+    "project.check.check::text-tree::harvest-project/5eb6484781e732bf::E0",
+    "project.check.check::text-tree::harvest-project/61dc5bfc3c3b90fc::E0",
+    "project.check.check::text-tree::harvest-project/6ad2d13e07f101f2::E0",
+    "project.check.check::text-tree::harvest-project/6fa6677656af5d9a::E0",
+    "project.check.check::text-tree::harvest-project/8a8181232d11318a::E0",
+    "project.check.check::text-tree::harvest-project/e2cbd9bb2a2d3d56::E0",
+    "project.explain::json-tree::harvest-project/02ccd470f2a5b42f::E0",
+    "project.explain::json-tree::harvest-project/23f78b196b314478::E0",
+    "project.explain::json-tree::harvest-project/341e1b8b3241e59f::E0",
+    "project.explain::json-tree::harvest-project/5eb6484781e732bf::E0",
+    "project.explain::json-tree::harvest-project/61dc5bfc3c3b90fc::E0",
+    "project.explain::json-tree::harvest-project/6ad2d13e07f101f2::E0",
+    "project.explain::json-tree::harvest-project/6fa6677656af5d9a::E0",
+    "project.explain::json-tree::harvest-project/8a8181232d11318a::E0",
+    "project.explain::json-tree::harvest-project/e2cbd9bb2a2d3d56::E0",
+    "project.explain::text-tree::harvest-project/02ccd470f2a5b42f::E0",
+    "project.explain::text-tree::harvest-project/23f78b196b314478::E0",
+    "project.explain::text-tree::harvest-project/341e1b8b3241e59f::E0",
+    "project.explain::text-tree::harvest-project/5eb6484781e732bf::E0",
+    "project.explain::text-tree::harvest-project/61dc5bfc3c3b90fc::E0",
+    "project.explain::text-tree::harvest-project/6ad2d13e07f101f2::E0",
+    "project.explain::text-tree::harvest-project/6fa6677656af5d9a::E0",
+    "project.explain::text-tree::harvest-project/8a8181232d11318a::E0",
+    "project.explain::text-tree::harvest-project/e2cbd9bb2a2d3d56::E0",
+]
+match = { count = 37, ids_sha256 = "f85822e79d7aaba33c6de451cff0c57a918ca13dba93cab2ac4ae1be965eb7a0" }
+approved = { by = "lead", record = "PROPOSED 2026-12-22 (run c1m, repairs of the merge): waits for the lead" }
+reproducer = "tests/test_sql_project_scalar_expressions.py::test_a_key_that_names_a_computed_output_names_the_ways_that_emit"
+reason = "Message text only: PIE-S2102 for an ORDER BY key that names a SELECT output which a project cannot order by yet, over a JOIN or in a relation that the project completes itself. 0.2.3 told the reader to restate the output's expression, or to bind it with `let`. The first is refused with PIE-B1003 order_expression_not_admitted unless the SELECT also lists each field that the expression reads. The second is refused on DuckDB over a JOIN (order_key_not_admitted), and in check where the value reads a relation by `scalar`, `exists` or `in` (PIE-S2348 to PIE-S2350). The candidate names the way that emits on PostgreSQL, MySQL and DuckDB for every such output: compute it in an earlier query, or in a `let` block where it reads a header parameter, and order by its column. Code, severity, location, order and exit code are unchanged; each of the 37 cells grows by the one sentence."
+
+[[row]]
 id = "RG-N03-1"
 category = "R-OPEN"
 between = "anchor~current"

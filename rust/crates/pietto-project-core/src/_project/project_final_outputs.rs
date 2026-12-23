@@ -7089,8 +7089,9 @@ pub fn _order_output_name_diagnostic(
         "PIE-S2102",
         Severity::Error,
         format!(
-            "Unknown field: {}; {relation} cannot order by a SELECT output yet (restate its \
-             expression, or bind it with `let` and order by that name)",
+            "Unknown field: {}; {relation} cannot order by a SELECT output yet (compute it in \
+             an earlier query, or in a `let` block where it reads a header parameter, and order by \
+             it in a query that reads that one with `from`)",
             ast.get(expression).name
         ),
         _source_location(ast, expression.into()),

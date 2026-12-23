@@ -54,7 +54,7 @@ pub fn _specific_hint(detail: &str, family: &str) -> Option<String> {
     }
     if detail == "order_by_evidence_missing" {
         return Some(
-            "without GROUP BY, a key must be an input field, a restated selected expression or a selected let name, of a type that orders".to_owned(),
+            "without GROUP BY, order by an input field or a `let` name, of a type that orders; a value that reads a relation by `scalar`, `exists` or `in`, which no such `let` takes, is selected in an earlier query and ordered by its column".to_owned(),
         );
     }
     if matches!(
@@ -487,7 +487,7 @@ pub const _ACTIONS: &[(&str, &str)] = &[
     ),
     (
         "window_aggregate_not_admitted",
-        "For a MySQL sum or avg window use a direct signed Int field. Check this aggregate window for PostgreSQL.",
+        "For a MySQL sum or avg window use an Int or Float field. Check this aggregate window for PostgreSQL.",
     ),
     (
         "stage_columns_missing",
@@ -561,8 +561,10 @@ pub(crate) fn named_way(code: &str, detail: &str, family: &str) -> Option<String
              otherwise, {SINGLE_FILE}. Do not invent a range in the contract."
         ),
         "float_division_not_admitted" if family == "mysql" => "A MySQL project writes each operand of a Float `/` more than once. \
-             Where an operand reads a query parameter, a bind-safe literal or another relation, or nests two \
-             quotients, name it in a `let` and divide by the name: `let rate = b`, then `y / rate`. A JOIN \
+             Where an operand reads a query parameter, a bind-safe literal or `any(...)`, or nests two \
+             quotients, name it in a `let` and divide by the name: `let rate = b`, then `y / rate`. Where it \
+             reads a relation by `scalar`, `exists` or `in`, which no such `let` takes, select it as a column \
+             of an earlier query (a `let` block for a header parameter) and divide by that column. A JOIN \
              `on` reads no such name: compute the operand in a table that the JOIN reads, or, where it reads a \
              query parameter, in a `let` block of the query; or, after an INNER JOIN, test the quotient in \
              `where`. Keep any other such quotient in check/plan."

@@ -498,6 +498,108 @@ def test_a_mysql_float_quotient_that_repeats_too_much_names_the_let_that_works(
     assert "name it in a `let` and divide by the name" in blocker["suggestion"]
 
 
+# Relations that a query reads by `scalar`, `exists` or `in`, each read as a Float and
+# the check's refusal of it in a row `let`.
+_RELATION_READS = "table big:\n    from rows\n    select most = max(ratio)\n"
+_RELATION_READS += "table some:\n    from rows\n    where ratio > 1.0\n    select id\n"
+_READS = {
+    "scalar": ("scalar big.most", "PIE-S2348"),
+    "exists": ("1.0 if exists some else 2.0", "PIE-S2349"),
+    "in": ("1.0 if id in some else 2.0", "PIE-S2350"),
+    "not in": ("1.0 if id not in some else 2.0", "PIE-S2350"),
+}
+
+
+@pytest.mark.parametrize("read", _READS)
+def test_a_mysql_float_quotient_over_a_relation_read_names_the_earlier_query(
+    tmp_path, read
+):
+    """No row `let` takes a `scalar`, `exists` or `in` read, so the hint sends such an
+    operand to a column of an earlier query, or of a `let` block."""
+    value, code = _READS[read]
+    query = "query result:\n    from {}\n{}"
+    items = "    select id, r = ratio / {}\n"
+    test = "    where ratio / {} > 1.0\n    select id\n"
+    columns = f"select id, ratio, rate = {value}\n"
+    table = f"table rated:\n    from rows\n    {columns}"
+    block = "query result(low: Int):\n    let rated:\n        from rows\n"
+    block += f"        where id > low\n        {columns}    from rated\n"
+
+    def document(name, target, body):
+        directory = tmp_path / name
+        directory.mkdir()
+        # The contract of `bind_safe_literals` admits a query parameter.
+        policy = ("preserve_literals", "bind_safe_literals")["(low:" in body]
+        return json.loads(emit(directory, target, _RELATION_READS + body, policy)[1])
+
+    for place, body in {"select": items, "where": test}.items():
+        direct = query.format("rows", body.format(f"({value})"))
+        assert document(f"{place} pg", "postgres", direct)["status"] == "VERIFIED"
+        (blocker,) = document(place, "mysql", direct)["blockers"]
+        assert blocker["subject"]["detail"] == "float_division_not_admitted"
+        assert (
+            "Where it reads a relation by `scalar`, `exists` or `in`, which no such `let`"
+            " takes, select it as a column of an earlier query (a `let` block for a header"
+            " parameter) and divide by that column."
+        ) in blocker["suggestion"]
+        named = query.format("rows", f"    let rate = {value}\n{body.format('rate')}")
+        (refused,) = document(f"{place} let", "mysql", named)["diagnostics"]
+        assert refused["code"] == code
+        read_back = body.format("rate")
+        for way, text in {
+            "table": table + query.format("rated", read_back),
+            "block": block + read_back,
+        }.items():
+            assert document(f"{place} {way}", "mysql", text)["status"] == "VERIFIED"
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("joined", (False, True))
+@pytest.mark.parametrize("read", (None, *_READS))
+def test_a_key_that_names_a_computed_output_names_the_ways_that_emit(
+    tmp_path, target, joined, read
+):
+    """A project cannot order by such an output. PIE-S2102 names the earlier query, which
+    emits for each; the blocker's hint names the `let` too, which takes no relation read.
+    The expression written again as the key emits only where the SELECT also lists each
+    field that it reads."""
+    value, code = _READS[read] if read else ("lower(rows.text)", None)
+    value = value.replace("if id", "if rows.id")
+    join = "    let o = rows\n    left join o on o.id == rows.id\n" if joined else ""
+    query = f"query result:\n    from rows\n{join}{{}}"
+
+    def document(name, body):
+        directory = tmp_path / name
+        directory.mkdir()
+        return json.loads(emit(directory, target, _RELATION_READS + body)[1])
+
+    select = f"    select k = rows.id, out = {value}"
+    refused = document("output", query.format(f"{select}\n    order by out\n"))
+    if joined:
+        (told,) = refused["diagnostics"]
+        assert told["code"] == "PIE-S2102"
+        told = told["message"]
+        assert "bind" not in told
+    else:
+        (told,) = refused["blockers"]
+        assert told["subject"]["detail"] == "order_by_evidence_missing"
+        told = told["suggestion"]
+        assert "a `let` name" in told
+    assert "an earlier query" in told and "restate" not in told
+    named = f"    let v = {value}\n    select k = rows.id, out = v\n    order by v\n"
+    named = document("let", query.format(named))
+    if code is None:
+        assert named["status"] == "VERIFIED"
+        for listed, status in (("", "BLOCKED"), (", rows.text", "VERIFIED")):
+            body = f"{select}{listed}\n    order by {value}\n"
+            assert document(f"again{listed}", query.format(body))["status"] == status
+    else:
+        assert named["diagnostics"][0]["code"] == code
+    earlier = query.format(f"{select}\n").replace("query result", "table t")
+    body = "query result:\n    from t\n    select k, out\n    order by out, k\n"
+    assert document("earlier", earlier + body)["status"] == "VERIFIED"
+
+
 def test_a_mysql_float_quotient_in_a_join_on_names_the_ways_without_a_let(tmp_path):
     """A JOIN `on` reads no `let` name: a table that the JOIN reads computes the
     operand, and `where`, after an INNER JOIN, reads the `let`. No table takes a query
@@ -1244,8 +1346,9 @@ _LPAD_NOW_BLOCKERS = {
     "order": (
         "order_by_evidence_missing",
         "UNSUPPORTED_RULE",
-        "without GROUP BY, a key must be an input field, a restated selected "
-        "expression or a selected let name, of a type that orders",
+        "without GROUP BY, order by an input field or a `let` name, of a type that "
+        "orders; a value that reads a relation by `scalar`, `exists` or `in`, which no "
+        "such `let` takes, is selected in an earlier query and ordered by its column",
     ),
     "unsuccessful": ("semantic_check_failed", "UNSUPPORTED_RULE", _RERUN),
     "unavailable": ("output_evidence_missing", "UNSUPPORTED_RULE", _RERUN),

@@ -1913,15 +1913,21 @@ without them in a relation that a project completes itself, such as one with
 `any(...)` or QUALIFY, or a relation `let` or a table or query that selects a
 value other than a field, without GROUP BY or aggregate, that a JOIN reads or
 that a relation with JOIN inputs reads with FROM, `check --project` reports the
-key with PIE-S2102 (restate the expression, or bind it with `let`, select that
-name and order by it). Without JOIN inputs or GROUP BY, `check --project`
-reports an ORDER BY key that reads an unknown field, also through a field of a
-shape (`home.nosuch`), or calls an unknown function (PIE-S2103), and one
-written as a bare constant (PIE-S2380), as a single file does; a SELECT output
-is a key only as the whole key, so `-total` reads an input field `total`. It
-does not type the key yet; a constant that a `let` name binds is ordered by as
-a value. Selected project SQL admits the documented project scalar subset when
-its physical carrier requirements are established.
+key with PIE-S2102. In each case compute the value in an earlier query, or in a
+`let` block where it reads a header parameter, and order by its column in a query
+that reads that one with `from`. On PostgreSQL and MySQL, and on DuckDB without
+a JOIN, a `let` name that the SELECT lists is such a key too, unless its value
+reads a relation by `scalar`, `exists` or `in`, which no such `let` takes. On
+PostgreSQL and MySQL the expression written again as the key emits only where
+the SELECT also lists each field that it reads, and is PIE-B1003
+`order_expression_not_admitted` otherwise. Without JOIN inputs or GROUP BY,
+`check --project` reports an ORDER BY key that reads an unknown field, also
+through a field of a shape (`home.nosuch`), or calls an unknown function
+(PIE-S2103), and one written as a bare constant (PIE-S2380), as a single file
+does; a SELECT output is a key only as the whole key, so `-total` reads an input
+field `total`. It does not type the key yet; a constant that a `let` name binds
+is ordered by as a value. Selected project SQL admits the documented project
+scalar subset when its physical carrier requirements are established.
 
 ### Named inputs and reusable relationship predicates
 
@@ -4406,8 +4412,8 @@ positions:
   GROUP BY, HAVING or aggregates;
 - `having` comparisons and `qualify`;
 - ORDER BY keys that name a `let` binding or restate a selected expression
-  (`order by id + cutoff` with `s = id + cutoff` selected); a restated key
-  reuses that SELECT value, so a read in an ORDER key renders no placeholder
+  (`order by id + cutoff` with `id` and `s = id + cutoff` selected); a restated
+  key reuses that SELECT value, so a read in an ORDER key renders no placeholder
   of its own, and under `select distinct` a read counts as a constant leaf.
   Outside a grouped query, the simple `Int` output keys described under
   Sources and relations do not take a parameter as an operand;
@@ -4728,7 +4734,8 @@ guard writes each operand again, so an operand that reads a header parameter,
 a bind-safe `?` or another relation is refused with PIE-B1003
 `float_division_not_admitted`, and so is one with quotients nested two deep
 (`a / (b / (c / d))`, `a / b / c / d`, also through `abs` or `coalesce`). Name
-such an operand in a `let` and divide by the name, as the suggestion says:
+such an operand in a `let` and divide by the name, as the suggestion says; this
+includes one that holds `any(...)`:
 
 ```pietto PIE-S2346
 query scaled(rate: Float):
@@ -4736,6 +4743,12 @@ query scaled(rate: Float):
     let divisor = rate
     select scaled = y / divisor
 ```
+
+No such `let` takes a read of a relation by `scalar`, `exists` or `in`
+(PIE-S2348, PIE-S2349, PIE-S2350). Select an operand that holds one as a column
+of an earlier query, such as `select y, rate = scalar big.m` in `table rated:`,
+and divide by that column in a query that reads it: `from rated` and `y / rate`.
+A `let` block of the query does the same where a header parameter is read too.
 
 A JOIN `on` reads no such name. Compute such an operand in a table that the JOIN
 reads, or test the quotient in `where` after an INNER JOIN. A table takes no

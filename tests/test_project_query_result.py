@@ -361,8 +361,9 @@ def test_explicit_project_order_keys_follow_the_name_rule_after_select(
     assert text.err == (
         f"main.pietto:18:14 {ambiguous}"
         "main.pietto:23:14 PIE-S2102 error: Unknown field: who; a project relation "
-        "with JOIN inputs cannot order by a SELECT output yet (restate its "
-        "expression, or bind it with `let` and order by that name)\n"
+        "with JOIN inputs cannot order by a SELECT output yet (compute it in an "
+        "earlier query, or in a `let` block where it reads a header parameter, and order "
+        "by it in a query that reads that one with `from`)\n"
         f"main.pietto:28:14 {ambiguous}"
     )
 

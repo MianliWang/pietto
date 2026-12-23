@@ -37,8 +37,10 @@ value may stand; they were BLOCKED with PIE-B1003 `float_division_not_admitted`.
 That refusal remains for an operand that reads a header parameter, a bind-safe
 `?` or another relation, since the guard writes each operand again, and for
 quotients nested three deep. Its suggestion now gives the way that works: name
-the operand in a `let` and divide by the name, or, in a JOIN `on`, which reads
-no `let`, compute the operand in a table or, after an INNER JOIN, test the
+the operand in a `let` and divide by the name, or, where it reads a relation by
+`scalar`, `exists` or `in`, which no such `let` takes, select it as a column of
+an earlier query and divide by that column, or, in a JOIN `on`, which reads no
+`let`, compute the operand in a table or, after an INNER JOIN, test the
 quotient in `where`. A table takes no header parameter: an operand that reads one
 stands in a `let` block of the query, which the JOIN reads.
 
