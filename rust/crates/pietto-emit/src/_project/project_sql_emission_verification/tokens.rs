@@ -1,6 +1,7 @@
 //! The token reader's methods and the value spaces.
 
 use super::*;
+use pietto_sql::sql::mysql_render::{MysqlNeeds, mysql_needs};
 
 /// `event.subject is subject` of two rendering subjects.
 pub(crate) fn same_subject(a: &RenderSubject, b: &RenderSubject) -> bool {
@@ -144,16 +145,13 @@ impl<'a> Tokens<'a> {
         Ok((token, event.start, event.end))
     }
 
-    /// The settings that a MySQL statement pins, once, right after its own SELECT: whether they
-    /// are those of a statement with a window that adds up DOUBLE values.
-    pub(crate) fn statement_hint(&mut self, subject: &RenderSubject) -> Check<bool> {
-        use pietto_sql::sql::mysql_render::{MYSQL_HINT, MYSQL_WINDOW_HINT};
+    /// The settings that a MySQL statement pins, once, right after its own SELECT: what they say
+    /// that the statement holds.
+    pub(crate) fn statement_hint(&mut self, subject: &RenderSubject) -> Check<MysqlNeeds> {
         let (hint, _, _) = self.take("syntax", "statement_hint", subject, None, false)?;
-        match hint.strip_suffix(' ') {
-            Some(MYSQL_HINT) => Ok(false),
-            Some(MYSQL_WINDOW_HINT) => Ok(true),
-            _ => Err("ValueError: SQL token"),
-        }
+        hint.strip_suffix(' ')
+            .and_then(mysql_needs)
+            .ok_or("ValueError: SQL token")
     }
 
     /// The role of the next token, if any.

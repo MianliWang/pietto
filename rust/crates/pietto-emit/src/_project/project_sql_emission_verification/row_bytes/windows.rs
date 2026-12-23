@@ -238,7 +238,7 @@ impl RowBytes<'_> {
     ) -> Check<()> {
         let reference = sub(&column.window.r#ref());
         let start = self.t.offset;
-        self.adds_doubles |= self.family == "mysql"
+        self.needs.windows |= self.family == "mysql"
             && ["sum", "avg"].contains(&column.function.as_str())
             && column.column.realization().tag == "Float";
         if float_window(column) {

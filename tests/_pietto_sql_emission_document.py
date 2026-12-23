@@ -506,14 +506,22 @@ def _without_value_spaces(document):
     return _cut(document, spaces)
 
 
-# The text that every MySQL statement holds once: two optimizer switches that Pietto
-# needs on for its rows to be correct, whatever the session set.
-MYSQL_HINT = "/*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */"
-# The same with the setting under which a window's DOUBLE sum or average is not kept by
-# subtraction, which only a statement with such a window holds.
-MYSQL_WINDOW_HINT = MYSQL_HINT.replace(
-    " */", " SET_VAR(windowing_use_high_precision=ON) */"
-)
+def mysql_hint(*, windows=False, sets=False):
+    """The text that every MySQL statement holds once.
+
+    It pins two optimizer switches that Pietto needs on for its rows to be correct,
+    whatever the session set. A statement with an INTERSECT or EXCEPT (`sets`) also
+    turns the hashed set operations off, with which it can fail by chance, and one with a
+    window that adds DOUBLE values (`windows`) sets the variable under which their sum
+    or average is not kept by subtraction.
+    """
+    hashed = ",hash_set_operations=off" if sets else ""
+    exact = " SET_VAR(windowing_use_high_precision=ON)" if windows else ""
+    switches = f"derived_merge=on,firstmatch=on{hashed}"
+    return f"/*+ SET_VAR(optimizer_switch='{switches}'){exact} */"
+
+
+MYSQL_HINT = mysql_hint()
 
 
 def _without_hint(document):
@@ -541,7 +549,11 @@ def _without_hint(document):
         and (item["role"] == "total_guard_open" or word == "AVG(")
         for item, word in zip(tokens, words, strict=True)
     )
-    expected = MYSQL_WINDOW_HINT if totals else MYSQL_HINT
+    sets = any(
+        item["role"] == "set_operator" and word.split()[0] in {"INTERSECT", "EXCEPT"}
+        for item, word in zip(tokens, words, strict=True)
+    )
+    expected = mysql_hint(windows=totals, sets=sets)
     _need(hints == [at] and words[at] == expected + " ", "wrong MySQL statement hint")
     before, hint = tokens[at - 1 : at + 1]
     place = {"role": "select", "start": 0, "end": 0}

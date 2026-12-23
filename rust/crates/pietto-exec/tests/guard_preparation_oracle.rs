@@ -20,6 +20,7 @@ use pietto_emit::_project::project_sql_emission::EmissionArtifactMethods;
 use pietto_emit::_project::project_sql_emission_ast::Unit;
 use pietto_emit::_project::project_sql_emission_cli::_prepare_emission_context;
 use pietto_emit::_project::project_sql_emission_inspection::InspectionArtifact;
+use pietto_emit::_project::project_sql_emission_rendering::{MysqlNeeds, mysql_hint};
 use pietto_exec::_project::project_execution_binding_verification::UseOwner;
 use pietto_exec::_project::project_execution_template::{ExecutionSlot, bind_values};
 use pietto_exec::_project::project_guard_lowering::{original_fragments, terminal_order};
@@ -989,10 +990,16 @@ fn repr(value: &PyValue) -> String {
     }
 }
 
-/// The statement without its hint, and with it changed or written twice.
+/// The statement without its hint, with it changed or written twice, and with that of a statement
+/// that differs in whether it holds an INTERSECT or EXCEPT.
 fn unpinned(sql: &[u8]) -> Vec<Vec<u8>> {
     let sql = std::str::from_utf8(sql).expect("UTF-8");
-    let hint = "/*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ ";
+    let sets = [" INTERSECT ", " EXCEPT "].iter().any(|s| sql.contains(s));
+    let hint_of = |sets| {
+        let windows = false;
+        format!("{} ", mysql_hint(MysqlNeeds { windows, sets }))
+    };
+    let (hint, other) = (&hint_of(sets), &hint_of(!sets));
     assert_eq!(sql.matches(hint).count(), 1, "{sql}");
     [
         "",
@@ -1000,6 +1007,7 @@ fn unpinned(sql: &[u8]) -> Vec<Vec<u8>> {
         &hint.replace("firstmatch=on", "firstmatch=off"),
         &hint.replace("derived_merge=on,", ""),
         &hint.repeat(2),
+        other,
     ]
     .iter()
     .map(|other| sql.replace(hint, other).into_bytes())

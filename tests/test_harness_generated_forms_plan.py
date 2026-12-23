@@ -33,6 +33,7 @@ from unittest.mock import MagicMock, patch
 import _pietto_harness_generated_forms_differential as diff
 import _pietto_harness_generated_forms_plan as plans
 from _pietto_harness_generated_forms_plan import Data, Plan, Program
+from _pietto_sql_emission_document import mysql_hint
 import pytest
 
 INT = Plan(form="an Int field", expression="{a}", type="Int")
@@ -1414,6 +1415,7 @@ def test_a_session_holds_the_values_of_its_setting(monkeypatch) -> None:
     }
     monkeypatch.setattr(diff, "_SESSION", {})
     monkeypatch.setitem(diff._HOLD, "settings", settings)
+    monkeypatch.setitem(diff._HOLD, "fixed", [])
     monkeypatch.setattr(diff, "_open", lambda target, manager: MagicMock())
     monkeypatch.setattr(
         diff,
@@ -1425,6 +1427,30 @@ def test_a_session_holds_the_values_of_its_setting(monkeypatch) -> None:
     with pytest.raises(diff._NotHeld, match="other: optimizer_switch is mrr=on"):
         diff._session("mysql", "other")
     first.close.assert_called_once()
+
+
+def test_a_statement_keeps_the_switches_that_it_fixes_in_each_session(
+    monkeypatch,
+) -> None:
+    """MySQL's default for hashed sets is on: the statement's own value has to
+    count in the session, or the hold would judge other statements."""
+    hint = mysql_hint(sets=True)
+    assert plans.fixed(f"SELECT {hint} 1") == f"{plans.PINS},hash_set_operations=off"
+    server = SimpleNamespace(reads_hints=True)
+
+    def asked(target, connection, sql) -> dict:
+        own = plans.fixed(sql) if server.reads_hints else ""
+        return {"rows": [[own or f"{plans.PINS},hash_set_operations=on"]]}
+
+    monkeypatch.setattr(diff, "_SESSION", {})
+    monkeypatch.setitem(diff._HOLD, "settings", {"default": {}, "again": {}})
+    monkeypatch.setitem(diff._HOLD, "fixed", [plans.PINS, plans.fixed(hint)])
+    monkeypatch.setattr(diff, "_open", lambda target, manager: MagicMock())
+    monkeypatch.setattr(diff, "_asked", asked)
+    diff._session("mysql", "default")
+    server.reads_hints = False
+    with pytest.raises(diff._NotHeld, match="again: with .*=off a statement has"):
+        diff._session("mysql", "again")
 
 
 def test_a_setting_begins_at_the_defaults_of_the_others(monkeypatch) -> None:
@@ -1481,6 +1507,7 @@ def test_the_question_for_the_status_is_no_table_on_disk(monkeypatch) -> None:
         ("data", [((), data)]),
         ("statements", [(Program("own"), sql)]),
         ("settings", {"big_tables": {"big_tables": "ON"}}),
+        ("fixed", []),
     ):
         monkeypatch.setitem(diff._HOLD, name, value)
     key = {"key": diff._hash([("1",)])}

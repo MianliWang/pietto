@@ -271,6 +271,8 @@ impl RowBytes<'_> {
             let spelling = crate::_project::project_sql_emission_sets::operator_spelling;
             format!(" {} ", spelling(unit.kind, unit.quantifier))
         };
+        self.needs.sets |=
+            self.family == "mysql" && !matches!(&*operator, " UNION ALL " | " UNION DISTINCT ");
         let count = unit.operands.len();
         if count < 2 {
             return Err("ValueError: set arity");

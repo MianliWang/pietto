@@ -18,7 +18,7 @@ use std::sync::Arc;
 use pietto_ast::ast_nodes::Ast;
 use pietto_emit::_project::project_sql_emission_aggregation::AggregateValueColumn;
 use pietto_emit::_project::project_sql_emission_rendering::{
-    _Writer, _aggregate_value, MYSQL_HINT, SQLSizeLimit, Subject, spaced,
+    _Writer, _aggregate_value, MysqlNeeds, SQLSizeLimit, Subject, mysql_hint, spaced,
 };
 use pietto_emit::_project::project_sql_emission_rows::{RowValue, SQLOperation, SQLParameterRead};
 use pietto_emit::_project::project_sql_emission_windows::{SPELLING, WindowColumn};
@@ -612,6 +612,8 @@ struct Renderer<'a, 'w> {
     clock_index: i64,
     clock: Option<&'a PyValue>,
     guards: Option<&'a GuardStatement>,
+    /// What the statement holds that its MySQL hint tells.
+    needs: MysqlNeeds,
 }
 
 impl Renderer<'_, '_> {
@@ -1026,6 +1028,7 @@ impl Renderer<'_, '_> {
                 }
                 self.emit("(")?;
                 self.query(&set.left)?;
+                self.needs.sets |= set.kind != "UNION";
                 self.emit(&format!(") {} {} (", set.kind, set.quantifier))?;
                 self.query(&set.right)?;
                 return self.emit(")");
@@ -1138,6 +1141,7 @@ pub fn render(
         clock_index,
         clock,
         guards: _guards,
+        needs: MysqlNeeds::default(),
     };
     if !statement.ctes.is_empty() {
         r.emit(if statement.recursive {
@@ -1164,10 +1168,13 @@ pub fn render(
         r.emit(" ")?;
     }
     r.emit("SELECT ")?;
-    if family == "mysql" {
-        r.emit(&format!("{MYSQL_HINT} "))?;
-    }
+    let hint_at = r.w.chunks.len();
     r.select(&statement.query)?;
+    if family == "mysql" {
+        // The hint tells what the whole statement holds.
+        let hint = format!("{} ", mysql_hint(r.needs));
+        r.w.chunks.splice(hint_at..hint_at, hint.into_bytes());
+    }
     let clock_uses = r.uses.iter().filter(|u| u.domain == "clock").count() as i64;
     if clock.is_some() && !(0 < r.w.clock_reads && r.w.clock_reads == clock_uses) {
         return Err(refused("REFINEMENT_STATEMENT_CLOCK"));

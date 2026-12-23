@@ -7,7 +7,7 @@
 use pietto_ir::oracle_codec::{dec_ScriptIR, get, int, list, lookup, opt, parse, py_s, s, s_ref};
 use pietto_sql::sql::model::SqlResult;
 use pietto_sql::sql::mysql::emit_mysql_sql;
-use pietto_sql::sql::mysql_render::{MYSQL_HINT, MYSQL_WINDOW_HINT};
+use pietto_sql::sql::mysql_render::{MYSQL_HINT, MysqlNeeds, mysql_hint};
 use pietto_sql::sql::postgres::emit_postgres_sql;
 use pietto_sql::sql::render::SqlResultOf;
 
@@ -131,7 +131,11 @@ fn float_windows(id: &str, old: String) -> String {
             .filter_map(|next| text[start..].find(next))
             .min()
             .map_or(text.len(), |at| start + at + 1);
-        let mut sql = text[start..end].replace(MYSQL_HINT, MYSQL_WINDOW_HINT);
+        let exact = mysql_hint(MysqlNeeds {
+            windows: true,
+            ..MysqlNeeds::default()
+        });
+        let mut sql = text[start..end].replace(MYSQL_HINT, &exact);
         for (call, x) in *totals {
             let over = "OVER `__pietto_window`";
             let mut total = format!(

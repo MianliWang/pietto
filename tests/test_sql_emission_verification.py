@@ -22,6 +22,7 @@ import pytest
 import _pietto_sql_emission as probe
 import _pietto_sql_emission_public as emission_public
 import _pietto_target_conformance_cases as cases
+from _pietto_sql_emission_document import mysql_hint
 
 TARGETS = ("postgres", "mysql")
 
@@ -212,7 +213,7 @@ def test_mysql_final_numbered_sets_name_their_columns_by_position(tmp_path, form
     document = emission_public.decode_public(data)
     assert [column["label"] for column in document["columns"]] == ["K", "k"]
     assert (
-        "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ `u2`.`c0` AS `K`, `u2`.`c1` AS `k` FROM ((SELECT "
+        f"SELECT {mysql_hint(sets=True)} `u2`.`c0` AS `K`, `u2`.`c1` AS `k` FROM ((SELECT "
         in document["sql"]
     )
     assert " AS `K`, " not in document["sql"].split(" FROM ((SELECT ", 1)[1]
@@ -358,6 +359,7 @@ def test_a_mysql_statement_pins_its_optimizer_switches_once(relation, body):
     emission_public.decode_public(probe.encoded(document))
     for text in (
         b"",
+        _HINT.replace(b"=on'", b"=on,hash_set_operations=off'"),
         _HINT.replace(b",firstmatch=on", b""),
         _HINT.replace(b"derived_merge=on", b"derived_merge=off"),
         _HINT.replace(b"firstmatch=on", b"firstmatch=on,semijoin=on"),
@@ -370,6 +372,106 @@ def test_a_mysql_statement_pins_its_optimizer_switches_once(relation, body):
         bare = _hinted(document, b"")
         first = next(r for r in bare["ranges"] if r["role"] == "select")
         refused(_hinted(bare, _HINT, first))
+
+
+_SIDES = """table a:
+    from rows
+    select k = id
+table b:
+    from rows
+    where id > 1
+    select k = id
+"""
+_SET = "table s:\n    except distinct a, b\n"
+
+
+@pytest.mark.parametrize(
+    ("body", "windows", "sets"),
+    [
+        ("query result:\n    intersect distinct a, b\n", False, True),
+        ("query result:\n    intersect all a, b\n", False, True),
+        ("query result:\n    except distinct a, b, a\n", False, True),
+        ("query result:\n    except all a, b, a\n", False, True),
+        (_SET + "query result:\n    from s\n    select k\n", False, True),
+        (_SET + "query result:\n    union all a, s\n", False, True),
+        (
+            _SET + "table n:\n    union distinct s, a\n"
+            "query result:\n    from n\n    select k\n",
+            False,
+            True,
+        ),
+        (
+            _SET + "query result:\n    from rows\n    where rows.id not in s\n"
+            "    select k = rows.id\n",
+            False,
+            True,
+        ),
+        (
+            _SET + "query result:\n    from rows\n    left join s on s.k == rows.id\n"
+            "    select:\n        i = rows.id\n        k = s.k\n",
+            False,
+            True,
+        ),
+        (
+            _SET + "query result:\n    let c:\n        capture rows\n        from s\n"
+            "        where s.k == rows.id\n        select k\n    from rows\n"
+            "    where exists c\n    select k = rows.id\n",
+            False,
+            True,
+        ),
+        (
+            _SET + "query result:\n    from rows\n    where rows.id in s\n"
+            "    select k = sum(rows.ratio) window(order by rows.id)\n",
+            True,
+            True,
+        ),
+        ("query result:\n    union distinct a, b\n", False, False),
+        (
+            "table s:\n    union all a, b\nquery result:\n    from s\n    select k\n",
+            False,
+            False,
+        ),
+        (
+            "table c:\n    from rows\n    select r = ratio\n"
+            "query result:\n    except all c, c\n",
+            False,
+            False,
+        ),
+    ],
+    ids=[
+        "intersect distinct",
+        "intersect all",
+        "except distinct",
+        "except all",
+        "relation",
+        "below union all",
+        "below union distinct",
+        "not in",
+        "left join",
+        "capture",
+        "window sum",
+        "union distinct",
+        "union all",
+        "groups of floats",
+    ],
+)
+def test_a_mysql_statement_with_an_intersect_or_except_hashes_no_set(
+    body, windows, sets
+):
+    """MySQL can fail by chance in the hash table of an INTERSECT or EXCEPT, so each
+    statement that holds one, wherever it stands, turns the switch off; no other does."""
+    document = _build(_item("mysql", _SIDES + body))
+    assert document["status"] == "VERIFIED"
+    sql, own = document["sql"], mysql_hint(windows=windows, sets=sets)
+    assert bool(re.search(r"\) (INTERSECT|EXCEPT) DISTINCT \(", sql)) is sets
+    assert sql.count("/*+") == sql.count(f"SELECT {own} ") == 1
+    emission_public.decode_public(probe.encoded(document))
+    other = mysql_hint(windows=windows, sets=not sets)
+    hashed = mysql_hint(windows=windows, sets=True).replace("=off", "=on")
+    for hint in (other, hashed):
+        changed = _hinted(document, f"{hint} ".encode())
+        with pytest.raises(ValueError):
+            emission_public.decode_public(probe.encoded(changed))
 
 
 I64_MAX = (1 << 63) - 1

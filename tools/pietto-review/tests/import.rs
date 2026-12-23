@@ -946,6 +946,16 @@ fn a_mysql_query_that_pietto_wrote_reads_as_without_its_hint() {
     let own = plain.2;
     assert_eq!(own.matches(hint).count(), 1);
     assert_eq!(read(&own), read(&own.replace(hint, "")));
+    // The hint of a query with an INTERSECT or EXCEPT turns one switch more.
+    let effect = |hint: &str| {
+        let side = "delta_cents FROM app.entries";
+        w.write(MYSQL[1], &format!("(SELECT {hint}{side}) EXCEPT DISTINCT (SELECT {side})"));
+        let effects = w.ok(&["review-effects", MYSQL[1], "mysql"]);
+        effects["statements"][0]["effect"].clone()
+    };
+    let set = hint.replace("firstmatch=on", "firstmatch=on,hash_set_operations=off");
+    assert_eq!(effect("")["kind"], "set");
+    assert_eq!(effect(&set), effect(""));
 }
 
 #[test]

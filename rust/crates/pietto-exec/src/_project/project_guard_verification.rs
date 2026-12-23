@@ -856,7 +856,7 @@ impl<'a> _Read<'a> {
             "NATIVE_COVERAGE",
         )?;
         crate::_project::project_refinement_verification::_need(
-            !self.bytes.misspaced,
+            !self.bytes.misspaced && self.bytes.well_hinted(),
             "NATIVE_SQL",
         )?;
         let expected: Vec<&PyValue> = if self.postgres() {

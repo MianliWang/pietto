@@ -5,7 +5,7 @@ use crate::_project::project_sql_emission_aggregation::{AggregateValueColumn, St
 use crate::_project::project_sql_emission_ast::{RowBody, RowColumn, Scan};
 use crate::_project::project_sql_emission_joins::{NATIVE_KINDS, SENTINEL, null_rejected_ports};
 use crate::_project::project_sql_emission_nested::{CollectLateral, CollectOrdinal};
-use crate::_project::project_sql_emission_rendering::{OPERATORS, operator_token};
+use crate::_project::project_sql_emission_rendering::{MysqlNeeds, OPERATORS, operator_token};
 use crate::_project::project_sql_emission_results::RowResultBody;
 use crate::_project::project_sql_emission_rows::{
     PlanRef, SQLBlockRead, SQLListOperation, SQLOperation, SQLParameterRead,
@@ -108,8 +108,8 @@ pub(super) fn verify(
         named: HashSet::new(),
         copied: HashSet::new(),
         unhinted: false,
-        window_hint: false,
-        adds_doubles: false,
+        hinted: MysqlNeeds::default(),
+        needs: MysqlNeeds::default(),
         char_sources: rows::char_sources(family, sources),
         testing: false,
         repeating: false,
@@ -183,10 +183,7 @@ pub(super) fn verify(
             return Ok(false);
         }
     }
-    Ok(!r.unhinted
-        && r.window_hint == r.adds_doubles
-        && r.t.finished()
-        && r.t.ranges_match(rendered))
+    Ok(!r.unhinted && r.hinted == r.needs && r.t.finished() && r.t.ranges_match(rendered))
 }
 
 struct RowBytes<'a> {
@@ -215,11 +212,11 @@ struct RowBytes<'a> {
     extended: HashSet<Unit>,
     named: HashSet<usize>,
     copied: HashSet<usize>,
-    /// Whether the next SELECT is a MySQL statement's own, which pins its settings; whether it
-    /// pinned those of a window that adds up DOUBLE values, and whether the statement has one.
+    /// Whether the next SELECT is a MySQL statement's own, which pins its settings; what those
+    /// say that the statement holds, and what it holds.
     unhinted: bool,
-    window_hint: bool,
-    adds_doubles: bool,
+    hinted: MysqlNeeds,
+    needs: MysqlNeeds,
     /// `rows::char_sources` of a MySQL statement.
     char_sources: bool,
     /// Whether the test of a MySQL guard is read, in which no Int quotient or remainder has its own.
@@ -233,7 +230,7 @@ impl RowBytes<'_> {
         self.t.take("syntax", role, subject, Some(text), false)?;
         if self.unhinted && text == "SELECT " {
             self.unhinted = false;
-            self.window_hint = self.t.statement_hint(subject)?;
+            self.hinted = self.t.statement_hint(subject)?;
         }
         Ok(())
     }

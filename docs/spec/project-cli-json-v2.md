@@ -1019,8 +1019,9 @@ Every MySQL statement sets two optimizer switches right after its own `SELECT`
 ([why](../language.md#mysqls-optimizer-switches)): the additive `syntax` role
 `statement_hint` (`/*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */`
 and a space), once per statement, with the subject and the origins of the
-`SELECT` token right before it. In a statement with a window that adds DOUBLE
-values the hint also sets `windowing_use_high_precision`.
+`SELECT` token right before it. In a statement with an INTERSECT or EXCEPT the
+hint also turns `hash_set_operations` off, as the third switch, and in one with a
+window that adds DOUBLE values it also sets `windowing_use_high_precision`.
 
 On MySQL a `?` in the body of a CTE that the statement reads more than once,
 also through a CTE that reads it, can follow extra spaces, as in

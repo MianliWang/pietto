@@ -2457,8 +2457,8 @@ a reader's filter into that copy, so a `where id == 77` on such a relation of
 refuses a chain of more than about 30 such relations that each read the one
 before with PIE-B1007 `select_nesting_limit_exceeded`,
 where about 60 compiled before and the release then sent SQL that MySQL refused
-with error 1473 past that depth. MySQL can also lose copies of a row in
-INTERSECT ALL and EXCEPT ALL once the set outgrows
+with error 1473 past that depth. MySQL's hash table for sets can also lose
+copies of a row in INTERSECT ALL and EXCEPT ALL once the set outgrows
 `set_operations_buffer_size`, 256 KiB by default. So MySQL SQL numbers the
 copies of each row in each operand with `ROW_NUMBER() OVER (PARTITION BY`
 every column`)`, compares the numbered rows with INTERSECT DISTINCT or EXCEPT
@@ -2469,8 +2469,8 @@ error 1038 once the texts of one row together take more than a fifteenth of
 three bytes do. It fails for some numbers of rows and not for others, so raise the
 variable for such rows. An INTERSECT or EXCEPT over a text that can pass 16,383
 characters is refused on MySQL with PIE-B1003 `set_text_width_limit_exceeded`:
-MySQL ended one with error 1037 where its rows just filled
-`set_operations_buffer_size`. UNION takes such a text beside another one, a
+MySQL ended one with error 1037 where its rows just filled that hash table.
+UNION takes such a text beside another one, a
 `TEXT` column of any length or a text literal. Every set operation refuses it
 beside a text that MySQL stores as a `VARCHAR`, which is a `VARCHAR` or `CHAR`
 column or a computed text of at most 16,383 characters, with PIE-B1002
@@ -2481,6 +2481,19 @@ MySQL's table of a UNION DISTINCT finds no NULL, so a MySQL relation that is a
 `union distinct` and may hold a None is SELECT DISTINCT over the UNION ALL of
 its operands; MySQL reads it as fast, but for a JOIN or `in` that reads a large
 set, which can take up to twice as long.
+
+<a id="mysql-set-memory"></a>MySQL 8.4 answers an INTERSECT or EXCEPT from a
+hash table, which it writes to files once the set outgrows
+`set_operations_buffer_size`. Over texts of very different lengths, such a
+statement can fail with error 1037 or lose its connection, by the chance of the
+hash values: 48 of 6,117 statements over sets of 0.3 to 2 MB did, at the default
+settings. So a MySQL statement that holds an INTERSECT or EXCEPT, DISTINCT or
+ALL, turns `hash_set_operations` off
+[for itself](#mysqls-optimizer-switches), and MySQL uses its older temporary
+table, with which none of 6,120 failed. That took 0.3 to 1.4 times as long for up to
+100,000 rows on each side. From 300,000 rows it depends on the row: narrow rows
+with few duplicates took 2.7 to 4.3 times as long (2.1 s in place of 0.5 s), and
+a million rows with a text of 200 characters took 0.1 to 0.4 times as long.
 
 <a id="mysql-float-sets"></a>MySQL compares `-0.0` and `0.0` as different
 values in an INTERSECT or EXCEPT, and can keep them apart in a UNION DISTINCT
@@ -3002,10 +3015,22 @@ subtracting the rows that leave it, which loses small values beside a large one:
 over `1e17, 1.0, 1.0, 1.0, 3.0` the sums of a row and the one before it ended in
 `1.0, 1.0, 3.0` instead of `2.0, 2.0, 4.0`.
 
+A statement that holds an INTERSECT or EXCEPT, in its result, a relation that it
+reads or a condition, also turns a switch off:
+
+```sql
+SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on,hash_set_operations=off') */ ...
+```
+
+MySQL's default is on, and a session that has it on does not change the
+statement. With it on, such a statement can fail with error 1037 or lose its
+connection ([what it costs](#mysql-set-memory)). A set of rows with a Float is
+[written without either operator](#mysql-float-sets) and needs no such switch.
+
 MySQL discards the hint, without a warning, from the body of a view that it
 stores. A statement that reads a view made from Pietto's SQL runs under its
 session's switches, and with one of the two off it can give the wrong rows
-above. Put the same hint right after the `SELECT` of the statement that reads
+above, or fail where the view holds an INTERSECT or EXCEPT. Put the same hint right after the `SELECT` of the statement that reads
 the view; it holds for the view's body too.
 
 The hint does not cover internal temporary tables in `MEMORY`: a session that

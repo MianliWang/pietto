@@ -7,7 +7,7 @@ mod filter;
 
 use std::{collections::BTreeSet, thread};
 
-use pietto_emit::_project::project_sql_emission_rendering::MYSQL_HINT;
+use pietto_emit::_project::project_sql_emission_rendering::mysql_needs;
 use sqlparser::{
     ast::{
         BinaryOperator, CastKind, DataType, Expr, Function, FunctionArg, FunctionArgExpr,
@@ -140,11 +140,17 @@ pub(super) fn parser_error(error: ParserError) -> &'static str {
     }
 }
 
-/// How often the text holds the hint of Pietto's own MySQL queries. It restates two defaults of the
-/// server, so every command reads the query as if it were absent.
+/// How often the text holds the hint of one of Pietto's own MySQL queries, byte for byte. Its
+/// settings change no right row, so every command reads the query as if it were absent.
 fn pinned(sql: &str, dialect: &str) -> usize {
+    let hint = |at: usize| {
+        let end = sql.get(at..)?.find("*/")? + 2;
+        mysql_needs(sql.get(at..at + end)?)
+    };
     match dialect {
-        "mysql" => sql.matches(MYSQL_HINT).count(),
+        "mysql" => (sql.match_indices("/*+"))
+            .filter(|(at, _)| hint(*at).is_some())
+            .count(),
         _ => 0,
     }
 }
@@ -1260,6 +1266,7 @@ mod joins;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pietto_emit::_project::project_sql_emission_rendering::{MysqlNeeds, mysql_hint};
 
     fn lines() -> Source {
         Source {
@@ -1333,8 +1340,18 @@ mod tests {
         ] {
             assert_eq!(inspect(q, "mysql"), Err("sql_conditional_comment"));
         }
-        // Pietto's own hint, byte for byte and on MySQL alone.
-        let own = format!("SELECT {MYSQL_HINT} 1");
+        // Pietto's own hints, byte for byte and on MySQL alone.
+        let own = |windows, sets| {
+            let hint = mysql_hint(MysqlNeeds { windows, sets });
+            format!("SELECT {hint} 1")
+        };
+        for (windows, sets) in [(false, true), (true, false), (true, true)] {
+            let q = own(windows, sets);
+            assert_eq!(inspect(&q, "mysql"), Ok(1), "{q}");
+            let q = q.replace("=off", "=on").replace("=ON", "=OFF");
+            assert_eq!(inspect(&q, "mysql"), Err("sql_conditional_comment"), "{q}");
+        }
+        let own = own(false, false);
         assert_eq!(inspect(&own, "mysql"), Ok(1));
         for q in [
             own.replace("firstmatch=on", "firstmatch=off"),

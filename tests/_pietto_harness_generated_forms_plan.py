@@ -176,9 +176,10 @@ SWITCHES = {
     ).split(",")
 }
 # Not turned: a release server refuses the first; no table here has an
-# invisible index.
-UNTURNED = ("hypergraph_optimizer", "use_invisible_indexes")
-# The switches that a MySQL statement of Pietto fixes for itself with SET_VAR.
+# invisible index; the last is for INTERSECT and EXCEPT alone, and each
+# statement of Pietto with one turns it off for itself.
+UNTURNED = ("hypergraph_optimizer", "use_invisible_indexes", "hash_set_operations")
+# The switches that every MySQL statement of Pietto fixes for itself with SET_VAR.
 # Both are on by default, so a session holds them for a statement without the
 # hint; only a statement with it runs in the sessions that turn them off.
 PINS = "derived_merge=on,firstmatch=on"
@@ -223,8 +224,7 @@ SETTINGS: dict[str, dict[str, Any]] = {
     },
     "no estimates, no pushdown": {
         _SWITCH: "condition_fanout_filter=off,derived_condition_pushdown=off,"
-        "subquery_materialization_cost_based=off,hash_join=off,"
-        "hash_set_operations=off"
+        "subquery_materialization_cost_based=off,hash_join=off"
     },
     "small buffers": {"sort_buffer_size": 32768, "join_buffer_size": 128},
     "no pruning": {"optimizer_prune_level": 0},
@@ -278,6 +278,11 @@ def judges(program: Program, data: Data, setting: str = VALUE_SETTINGS[0]) -> bo
     return not data.values or (setting in VALUE_SETTINGS and not program.beside)
 
 
+def fixed(sql: str) -> str:
+    """The optimizer switches that a statement of Pietto fixes for itself."""
+    return ",".join(re.findall(r"SET_VAR\(optimizer_switch='([^']*)'\)", sql))
+
+
 def applies(sql: str, values: dict[str, Any]) -> bool:
     """Whether a session with ``values`` says anything about the statement: one
     that turns a switch of ``PINS`` does so only where the statement fixes it."""
@@ -285,8 +290,7 @@ def applies(sql: str, values: dict[str, Any]) -> bool:
         item.replace("=off", "=on") for item in str(values.get(_SWITCH)).split(",")
     }
     turned -= set(str(values.get(_SWITCH)).split(","))
-    fixed = ",".join(re.findall(r"SET_VAR\(optimizer_switch='([^']*)'\)", sql))
-    return turned & set(PINS.split(",")) <= set(fixed.split(","))
+    return turned & set(PINS.split(",")) <= set(fixed(sql).split(","))
 
 
 # ---- the template: the form at every clause ----
@@ -1462,6 +1466,7 @@ def failure(code: Any, message: str) -> str:
 # What decides a cell: the digest covers the text of each.
 RULE = (
     judges,
+    fixed,
     applies,
     normal,
     _unsigned,

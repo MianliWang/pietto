@@ -142,7 +142,7 @@ pub fn _window_value(
 ) -> Raises<()> {
     let reference = Subject::from(&column.window.r#ref());
     let start = w.offset;
-    w.adds_doubles |= w.family() == "mysql" && windowing::adds_doubles(column);
+    w.needs.windows |= w.family() == "mysql" && windowing::adds_doubles(column);
     if windowing::totals_float(column) {
         let [argument] = column.arguments.as_slice() else {
             return Err(unrenderable("Float total"));

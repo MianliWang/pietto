@@ -277,6 +277,7 @@ fn set_derived_columns(
 pub fn _set_select(w: &mut _Writer<'_>, unit: &SetBody) -> Raises<()> {
     let reference = Subject::from(&unit.body.r#ref());
     let counted = mysql_counted(w, unit);
+    w.needs.sets |= counted;
     // MySQL forgets that a row stood there more than once when the set outgrows its buffer, so
     // ALL numbers equal rows and compares the numbers with DISTINCT.
     let numbered = numbered_set(w, unit);

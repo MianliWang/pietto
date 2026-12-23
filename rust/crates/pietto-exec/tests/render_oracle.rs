@@ -21,6 +21,7 @@ use pietto_emit::_project::project_sql_emission_cli::{_emit_owner, _prepare_emis
 use pietto_emit::_project::project_sql_emission_inspection::{
     InspectionArtifact, InspectionColumn, InspectionRequest, inspect_project_sql_emission,
 };
+use pietto_emit::_project::project_sql_emission_rendering::{MysqlNeeds, mysql_hint};
 use pietto_emit::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome;
 use pietto_emit::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery as Ast;
 use pietto_exec::_project::project_execution_binding_verification::UseOwner;
@@ -436,10 +437,16 @@ fn mutants(n: &NativeStatement) -> Vec<(&'static str, NativeStatement)> {
     ]
 }
 
-/// The statement without its hint, and with it changed or written twice.
+/// The statement without its hint, with it changed or written twice, and with that of a statement
+/// that differs in whether it holds an INTERSECT or EXCEPT.
 fn unpinned(sql: &[u8]) -> Vec<Vec<u8>> {
     let sql = std::str::from_utf8(sql).expect("UTF-8");
-    let hint = "/*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ ";
+    let sets = [" INTERSECT ", " EXCEPT "].iter().any(|s| sql.contains(s));
+    let hint_of = |sets| {
+        let windows = false;
+        format!("{} ", mysql_hint(MysqlNeeds { windows, sets }))
+    };
+    let (hint, other) = (&hint_of(sets), &hint_of(!sets));
     assert_eq!(sql.matches(hint).count(), 1, "{sql}");
     [
         "",
@@ -447,6 +454,7 @@ fn unpinned(sql: &[u8]) -> Vec<Vec<u8>> {
         &hint.replace("firstmatch=on", "firstmatch=off"),
         &hint.replace("derived_merge=on,", ""),
         &hint.repeat(2),
+        other,
     ]
     .iter()
     .map(|other| sql.replace(hint, other).into_bytes())
@@ -491,6 +499,10 @@ fn found(artifact: &Artifact, statement: &Arc<Statement>, clock: Option<&PyValue
                 .collect();
             verdicts.sort();
             if artifact.fields().family() == "mysql" {
+                let read = |native: &NativeStatement| {
+                    _Bytes::new(native, artifact, &pages, clock).and_then(|mut b| b.run())
+                };
+                let unread = read(&native).err().map(|e| e.message);
                 for sql in unpinned(&native.sql) {
                     let mutant = NativeStatement {
                         statement: native.statement.clone(),
@@ -498,12 +510,12 @@ fn found(artifact: &Artifact, statement: &Arc<Statement>, clock: Option<&PyValue
                         uses: native.uses.clone(),
                         arguments: native.arguments.clone(),
                     };
-                    let refusal = _Bytes::new(&mutant, artifact, &pages, clock)
-                        .and_then(|mut b| b.run())
-                        .expect_err("another hint");
-                    // `_SQL`, or `_IDENTIFIER` where a second hint stands in a name's place.
+                    let refusal = read(&mutant).expect_err("another hint");
+                    // `_SQL`, or `_IDENTIFIER` where a second hint stands in a name's place; a
+                    // statement that the reader cannot read is refused for that.
                     assert!(
-                        refusal.message.starts_with("REFINEMENT_NATIVE_"),
+                        refusal.message.starts_with("REFINEMENT_NATIVE_")
+                            || unread.as_ref() == Some(&refusal.message),
                         "{}: {}",
                         refusal.message,
                         String::from_utf8_lossy(&mutant.sql)

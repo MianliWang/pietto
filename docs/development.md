@@ -1439,7 +1439,7 @@ containers; the report names what failed.
 
 The MySQL sessions are those of `SETTINGS`: the semijoin strategies with
 TempTable and with MEMORY tables, temporary tables that must go to disk, small
-buffers, other join orders, and each `optimizer_switch` turned but the two of
+buffers, other join orders, and each `optimizer_switch` turned but those of
 `UNTURNED`. Each session reads its values back before its results count. The
 switches of `PINS` are turned off only for a statement that fixes them itself.
 

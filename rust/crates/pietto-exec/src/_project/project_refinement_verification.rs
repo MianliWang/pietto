@@ -23,7 +23,7 @@ use pietto_emit::_project::project_sql_emission_inspection::{
     InspectionColumn, last_columns, unit_columns,
 };
 use pietto_emit::_project::project_sql_emission_joins::{JoinBody, JoinOutput};
-use pietto_emit::_project::project_sql_emission_rendering::MYSQL_HINT;
+use pietto_emit::_project::project_sql_emission_rendering::{MysqlNeeds, mysql_hint, mysql_needs};
 use pietto_emit::_project::project_sql_emission_results::RowResultUse;
 use pietto_emit::_project::project_sql_emission_rows::{
     Realization, RowValue, SQLBlockRead, SQLOperation, StageColumn, char_column, int_of,
@@ -2023,6 +2023,9 @@ pub struct _Bytes<'a> {
     /// MySQL text that binds one value for another or has a needless space, refused once it is
     /// read, so that a text the reader cannot read is refused for that first.
     pub misspaced: bool,
+    /// What the statement read so far holds that its MySQL hint tells, and what the hint told.
+    needs: MysqlNeeds,
+    hinted: Option<MysqlNeeds>,
     /// The project arena the originals' operators and literals live in (empty when compiled).
     arena: Arc<Ast>,
 }
@@ -2067,6 +2070,8 @@ impl<'a> _Bytes<'a> {
             uses: Vec::new(),
             allocated: Vec::new(),
             misspaced: spaces.is_some_and(|spaces| spaces.is_none()),
+            needs: MysqlNeeds::default(),
+            hinted: None,
             base: fields
                 .parameter_uses()
                 .iter()
@@ -2088,9 +2093,17 @@ impl<'a> _Bytes<'a> {
     pub(crate) fn statement_select(&mut self) -> Result<(), Raised> {
         self.take("SELECT ")?;
         if self.family == "mysql" {
-            self.take(&format!("{MYSQL_HINT} "))?;
+            let text = &self.text[self.position..];
+            let hint = text.find("*/").and_then(|end| text.get(..end + 2));
+            self.hinted = hint.and_then(mysql_needs);
+            self.take(&format!("{} ", mysql_hint(self.hinted.unwrap_or_default())))?;
         }
         Ok(())
+    }
+
+    /// Whether the hint that `statement_select` took tells what the statement holds.
+    pub(crate) fn well_hinted(&self) -> bool {
+        self.hinted.is_none_or(|hinted| hinted == self.needs)
     }
 
     /// py: line 1155
@@ -2724,6 +2737,7 @@ impl<'a> _Bytes<'a> {
                 )?;
                 self.take("(")?;
                 self.query(&set.left)?;
+                self.needs.sets |= ["INTERSECT", "EXCEPT"].contains(&set.kind.as_str());
                 self.take(&format!(") {} {} (", set.kind, set.quantifier))?;
                 self.query(&set.right)?;
                 return self.take(")");
@@ -2813,7 +2827,7 @@ impl<'a> _Bytes<'a> {
             self.position == self.text.len() && self.uses.len() == native.uses.len(),
             "NATIVE_COVERAGE",
         )?;
-        _need(!self.misspaced, "NATIVE_SQL")?;
+        _need(!self.misspaced && self.well_hinted(), "NATIVE_SQL")?;
         let expected: Vec<PyValue> = if self.family == "mysql" {
             self.uses.iter().map(|u| u.3.clone()).collect()
         } else {

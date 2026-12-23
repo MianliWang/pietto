@@ -27,8 +27,8 @@ MySQL discards the hint, without a warning, from the body of a view that it
 stores. Where a session turns one of the two switches off, write the same hint
 in the statement that reads a view made from Pietto's SQL.
 
-The offline [review tools](../../tools/pietto-review/README.md) accept exactly
-this hint in a MySQL query and still refuse any other.
+The offline [review tools](../../tools/pietto-review/README.md) accept the hint
+that Pietto writes into a MySQL query, byte for byte, and still refuse any other.
 
 In project JSON the hint is one more `syntax` range, of role `statement_hint`,
 right after the statement's own `SELECT`. Details:

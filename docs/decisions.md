@@ -3534,3 +3534,28 @@ it and is then refused with the PIE-B1000 of that limit.
   since MySQL puts a constant that one side equals into both. `<=>` for `=` is
   wrong in the same hash JOIN. A refusal would take away valid queries, and a
   warning would leave the wrong rows.
+
+## MySQL statements with an INTERSECT or EXCEPT hash no set, 2026-12-22
+
+A defect repair under PL.150: released versions write such statements too. Q19 of
+the comparison sheet v2
+([Optimizer switches that a MySQL statement pins](#optimizer-switches-that-a-mysql-statement-pins-2026-12-21))
+lets a switch in only for correctness, with a recorded measurement of what it
+cures. This entry adds one switch under that rule.
+
+- Each MySQL statement that holds an INTERSECT or EXCEPT, DISTINCT or ALL,
+  wherever it stands, turns `hash_set_operations` off in its hint, after
+  `derived_merge` and `firstmatch`. Every other statement keeps its text.
+- The measurement: with MySQL 8.4.12's default, 48 of 6,117 such statements over
+  texts of very different lengths failed by chance, with error 1037 or a lost
+  connection, at default settings; with the switch off none of 6,120 did. A
+  statement that can fail by chance counts here as one that can give wrong rows.
+- The switch is not the server's default, unlike the first two, and it costs
+  time: at most 4.3 times as long, for narrow rows from 300,000 on with few
+  duplicates, and less time for wide rows
+  ([the numbers](language.md#mysql-set-memory)).
+- Not taken: a larger `set_operations_buffer_size` in the hint. It costs nothing,
+  but only moves the size of the set from which a statement can fail.
+- An INTERSECT or EXCEPT over a text that can pass 16,383 characters stays
+  refused (`set_text_width_limit_exceeded`). Its reason was that hash table; no
+  run has measured the older one with such texts yet.

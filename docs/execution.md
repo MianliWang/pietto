@@ -2135,7 +2135,9 @@ route, cursor API or whole-result materializer.
   `source_engine_not_admitted`).
 - **Optimizer switches.** The route admits a session with any
   `optimizer_switch`. Each statement that reads your rows, a guard or key check
-  too, pins the two switches that a right answer depends on, and so does the SQL
+  too, pins the two switches that a right answer depends on, and one with an
+  INTERSECT or EXCEPT turns `hash_set_operations` off, with which it can fail
+  with error 1037 or lose its connection; so does the SQL
   that `emit-sql` writes for you to run elsewhere, except as the body of a view
   ([MySQL's optimizer switches](language.md#mysqls-optimizer-switches)). With
   `subquery_to_derived=on`, which is not MySQL's default, MySQL refuses some

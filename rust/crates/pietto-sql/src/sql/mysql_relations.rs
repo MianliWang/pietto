@@ -172,7 +172,7 @@ pub fn refuse_clamped_sums(
     Ok(())
 }
 
-/// Whether the SQL of `relation` has a window that adds up DOUBLE values (`MYSQL_WINDOW_HINT`).
+/// Whether the SQL of `relation` has a window that adds up DOUBLE values (`MysqlNeeds::windows`).
 pub fn adds_window_doubles(relation: &Arc<RelationIR>, relations: &Relations) -> SqlResultOf<bool> {
     let read = _relation_dependencies(relation, relations).map_err(as_mysql)?;
     Ok(read.iter().chain([relation]).any(|item| {

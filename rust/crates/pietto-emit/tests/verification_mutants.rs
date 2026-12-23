@@ -830,13 +830,11 @@ fn row_verifier_refuses_a_month_shift_without_its_guard() {
 /// in groups and in windows, and only the statement with such a window pins the exact sliding sum.
 #[test]
 fn row_verifier_refuses_a_mysql_float_total_without_its_guard() {
-    use pietto_sql::sql::mysql_render::{MYSQL_HINT, MYSQL_WINDOW_HINT};
     let table = "table floats:\n    from rows\n    select:\n        id\n        f = Float(key)\nquery result:\n    from floats\n";
     let grouped = format!("{table}    group by id\n    select:\n        id\n        m = avg(f)\n");
     let window =
         format!("{table}    select:\n        id\n        m = avg(f) window(order by id)\n");
-    let hint = |settings: &str| format!("{settings} ");
-    let (plain, exact) = (hint(MYSQL_HINT), hint(MYSQL_WINDOW_HINT));
+    let (plain, exact) = (hint_of(false, false), hint_of(true, false));
     for (name, body, own, other) in [
         ("verification_float_groups", &grouped, &plain, &exact),
         ("verification_float_window", &window, &exact, &plain),
@@ -1000,6 +998,82 @@ fn row_verifier_refuses_a_mysql_intersect_all_without_row_numbers() {
         " INTERSECT ALL ",
     ));
     refuses_rewritten_tokens("mysql", "verification_numbered_set", body, &splices);
+}
+
+/// The hint token of a MySQL statement with such a window or an INTERSECT or EXCEPT.
+fn hint_of(windows: bool, sets: bool) -> String {
+    use pietto_sql::sql::mysql_render::{MysqlNeeds, mysql_hint};
+    format!("{} ", mysql_hint(MysqlNeeds { windows, sets }))
+}
+
+/// A MySQL statement verifies with `hash_set_operations=off` where an INTERSECT or EXCEPT stands
+/// anywhere in it, and without it where none does: neither with the hint of the other.
+#[test]
+fn row_verifier_refuses_a_mysql_set_without_its_switch() {
+    let sides = "table a:\n    from rows\n    select k = key\ntable b:\n    from others\n    select k = key\n";
+    let read = "query result:\n    from s\n    select k\n";
+    let window = "query result:\n    from s\n    select:\n        k\n        m = avg(k) window(order by k)\n";
+    for (name, body, windows, sets) in [
+        (
+            "final",
+            "query result:\n    intersect distinct a, b\n",
+            false,
+            true,
+        ),
+        ("all", "query result:\n    except all a, b\n", false, true),
+        (
+            "cte",
+            &format!("table s:\n    except distinct a, b\n{read}"),
+            false,
+            true,
+        ),
+        (
+            "below_union",
+            "table s:\n    intersect all a, b\nquery result:\n    union all s, a\n",
+            false,
+            true,
+        ),
+        (
+            "test",
+            "table s:\n    except distinct a, b\nquery result:\n    from rows\n    where not any(z.k == rows.key for z in s)\n    select id\n",
+            false,
+            true,
+        ),
+        (
+            "window",
+            &format!("table s:\n    except distinct a, b\n{window}"),
+            true,
+            true,
+        ),
+        (
+            "union",
+            &format!("table s:\n    union distinct a, b\n{read}"),
+            false,
+            false,
+        ),
+        (
+            "union_all",
+            "query result:\n    union all a, b\n",
+            false,
+            false,
+        ),
+        (
+            "floats",
+            "table c:\n    from rows\n    select r = percent_rank() window(order by id)\nquery result:\n    intersect distinct c, c\n",
+            false,
+            false,
+        ),
+    ] {
+        let (own, other) = (hint_of(windows, sets), hint_of(windows, !sets));
+        let splice = [("statement_hint", Some(own.as_str()), other.as_str())];
+        let body = format!("{sides}{body}");
+        refuses_rewritten_tokens(
+            "mysql",
+            &format!("verification_hint_{name}"),
+            &body,
+            &splice,
+        );
+    }
 }
 
 /// A key lookup in MySQL's table of a UNION DISTINCT finds no NULL: the CTE as a UNION

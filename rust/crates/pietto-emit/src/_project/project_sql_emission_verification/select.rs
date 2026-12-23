@@ -483,6 +483,7 @@ fn _verify_sql_bytes(
     rendered: &RenderedSQL,
 ) -> Check<bool> {
     use crate::_project::project_sql_emission_ast::SQLSelect;
+    use crate::_project::project_sql_emission_rendering::MysqlNeeds;
     use crate::py::{
         SQLColumnOrSQLLiteralColumn as C, SQLScanOrSQLNamedUse as Scanned,
         SQLSelectOrSQLRowQueryOrSQLJoinQuery as Q,
@@ -514,7 +515,7 @@ fn _verify_sql_bytes(
         tokens.take("syntax", "select", owner, Some("SELECT "), false)?;
         if family == "mysql"
             && matches!(owner, RenderSubject::Scope(_))
-            && tokens.statement_hint(owner)?
+            && tokens.statement_hint(owner)? != MysqlNeeds::default()
         {
             return Err("ValueError: SQL token");
         }

@@ -59,7 +59,9 @@ use crate::_project::project_sql_emission_windows::{
 use crate::py::StageColumnOrNestedRead;
 use pietto_plan::py::SQLNullOrSQLAnchorOrSQLUnary as Constant;
 use pietto_project_core::py::BoolOrStr;
-pub use pietto_sql::sql::mysql_render::{MYSQL_HINT, MYSQL_PINS, mysql_hint};
+pub use pietto_sql::sql::mysql_render::{
+    MYSQL_HINT, MYSQL_PINS, MysqlNeeds, mysql_hint, mysql_needs,
+};
 use pietto_sql::sql::server_limits::value_spaces;
 
 mod aggregates;
@@ -258,11 +260,11 @@ pub struct _Writer<'a> {
     /// `nullable_units` of a MySQL statement, and its `mysql_copies`.
     nullable: HashSet<Unit>,
     copied: HashSet<Unit>,
-    /// Whether the next SELECT is a MySQL statement's own, which takes `mysql_hint(window_hint)`.
+    /// Whether the next SELECT is a MySQL statement's own, which takes `mysql_hint(hinted)`.
     unhinted: bool,
-    window_hint: bool,
-    /// Whether a window written so far adds up DOUBLE values on MySQL.
-    adds_doubles: bool,
+    hinted: MysqlNeeds,
+    /// What the MySQL statement written so far holds that its hint tells.
+    needs: MysqlNeeds,
     /// `rows::char_sources` of a MySQL statement.
     char_sources: bool,
     /// Whether the statement's CTEs cast the `rows::char_column`s as they read each source.
@@ -332,8 +334,8 @@ impl<'a> _Writer<'a> {
             nullable: HashSet::new(),
             copied: HashSet::new(),
             unhinted: false,
-            window_hint: false,
-            adds_doubles: false,
+            hinted: MysqlNeeds::default(),
+            needs: MysqlNeeds::default(),
             char_sources: rows::char_sources(family, sources),
             text_sources: false,
             testing: false,
@@ -409,13 +411,9 @@ impl<'a> _Writer<'a> {
         self.emit(text, "syntax", role, subject)?;
         if self.unhinted && text == "SELECT " {
             self.unhinted = false;
-            self.window_hint |= self.adds_doubles;
-            self.emit(
-                &format!("{} ", mysql_hint(self.window_hint)),
-                "syntax",
-                "statement_hint",
-                subject,
-            )?;
+            self.hinted = self.needs;
+            let hint = format!("{} ", mysql_hint(self.hinted));
+            self.emit(&hint, "syntax", "statement_hint", subject)?;
         }
         Ok(())
     }

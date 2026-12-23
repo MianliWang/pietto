@@ -15,44 +15,70 @@ use crate::sql::server_limits::statement_select;
 ///   mem-min+carried-key), `s11-priv.jsonl` for a reader with SELECT alone.
 /// - `firstmatch=on`: with it off a bare NOT EXISTS over a JOIN returns wrong rows: `s1b.jsonl`
 ///   (k1-6693).
-macro_rules! pins {
+macro_rules! switches {
     () => {
-        "SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on')"
+        "derived_merge=on,firstmatch=on"
     };
 }
 
 /// The pins, for a statement that writes a hint comment of its own.
-pub const MYSQL_PINS: &str = pins!();
+pub const MYSQL_PINS: &str = concat!("SET_VAR(optimizer_switch='", switches!(), "')");
 
-/// The comment that goes right after the SELECT of a statement, once.
-pub const MYSQL_HINT: &str = concat!("/*+ ", pins!(), " */");
+/// The comment that goes right after the SELECT of a statement, once: `mysql_hint` of one that
+/// needs no more than the pins.
+pub const MYSQL_HINT: &str = concat!("/*+ SET_VAR(optimizer_switch='", switches!(), "') */");
 
-/// The same comment for a statement with a window that adds up DOUBLE values, a `sum` or `avg`
-/// of Float or an `avg` of Int. With `windowing_use_high_precision` off MySQL moves a frame by
-/// subtracting the rows that leave it, which loses the small ones beside a large one: 1, 1 and 3
-/// for the sums 2, 2 and 4.
-pub const MYSQL_WINDOW_HINT: &str = concat!(
-    "/*+ ",
-    pins!(),
-    " SET_VAR(windowing_use_high_precision=ON) */"
-);
-
-/// The comment of a statement: whether a window of it adds up DOUBLE values.
-pub fn mysql_hint(windows: bool) -> &'static str {
-    if windows {
-        MYSQL_WINDOW_HINT
-    } else {
-        MYSQL_HINT
-    }
+/// What a MySQL statement holds, wherever it stands, that its hint sets something more for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MysqlNeeds {
+    /// A window that adds up DOUBLE values, a `sum` or `avg` of Float or an `avg` of Int. With
+    /// `windowing_use_high_precision` off MySQL moves a frame by subtracting the rows that leave
+    /// it, which loses the small ones beside a large one: 1, 1 and 3 for the sums 2, 2 and 4.
+    pub windows: bool,
+    /// An INTERSECT or EXCEPT. MySQL 8.4.12 answers one with a hash table that goes to disk past
+    /// 256 KiB, and over texts of very different lengths that fails by chance, with error 1037 or
+    /// a lost connection: 48 of 6,117 statements, and none of 1,020 with its older temporary
+    /// table (EN-22, `b-setmem/REPORT.md`).
+    pub sets: bool,
 }
 
-/// A single-file statement with `mysql_hint` after its own SELECT.
+/// The comment of a statement: its switches in this order, then its other variables.
+pub fn mysql_hint(needs: MysqlNeeds) -> String {
+    let sets = if needs.sets {
+        ",hash_set_operations=off"
+    } else {
+        ""
+    };
+    let windows = if needs.windows {
+        " SET_VAR(windowing_use_high_precision=ON)"
+    } else {
+        ""
+    };
+    let switches = switches!();
+    format!("/*+ SET_VAR(optimizer_switch='{switches}{sets}'){windows} */")
+}
+
+/// What a comment says that its statement holds, if `mysql_hint` writes it byte for byte.
+pub fn mysql_needs(hint: &str) -> Option<MysqlNeeds> {
+    let needs = MysqlNeeds {
+        windows: hint.contains("windowing_use_high_precision"),
+        sets: hint.contains("hash_set_operations"),
+    };
+    (hint == mysql_hint(needs)).then_some(needs)
+}
+
+/// A single-file statement with `mysql_hint` after its own SELECT. No single file has a set
+/// operation, so a window is all that its hint can need more for.
 pub fn hinted(sql: String, windows: bool) -> SqlResultOf<String> {
     let select = statement_select(sql.as_bytes())
         .and_then(|select| sql.split_at_checked(select))
         .and_then(|(ctes, body)| Some((ctes, body.strip_prefix("SELECT")?)));
     let (ctes, body) = select.ok_or_else(|| mysql_error("MySQL SQL requires a SELECT"))?;
-    Ok(format!("{ctes}SELECT {}{body}", mysql_hint(windows)))
+    let hint = mysql_hint(MysqlNeeds {
+        windows,
+        sets: false,
+    });
+    Ok(format!("{ctes}SELECT {hint}{body}"))
 }
 
 /// py: `sql/mysql_render.py:9`

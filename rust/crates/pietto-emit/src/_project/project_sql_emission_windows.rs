@@ -1768,7 +1768,7 @@ pub fn totals_float(column: &WindowColumn) -> bool {
 }
 
 /// Whether a window column adds up DOUBLE values on MySQL, an average of Int among them, for
-/// which its statement takes `MYSQL_WINDOW_HINT`.
+/// which its statement takes the hint of `MysqlNeeds::windows`.
 pub fn adds_doubles(column: &WindowColumn) -> bool {
     matches!(column.function.as_str(), "sum" | "avg") && column.column.realization().tag == "Float"
 }

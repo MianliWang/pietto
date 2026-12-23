@@ -702,7 +702,7 @@ def _asked(
 def _session(target: str, setting: str = "", manager: bool = False) -> Any:
     """This process's connection of ``target`` under ``setting``. A new one
     takes the server's global values, which ``hold`` has set, and must read
-    them back."""
+    them back; and a statement in it, the switches that its hint fixes."""
     key = f"{target} {manager}"
     current, connection = _SESSION.get(key, (None, None))
     if connection is not None and current == setting:
@@ -725,6 +725,12 @@ def _session(target: str, setting: str = "", manager: bool = False) -> Any:
             wanted = {"ON": "1", "OFF": "0"}.get(str(value), str(value)).split(",")
             if not set(wanted) <= set(str(held).split(",")):
                 raise _NotHeld(f"{setting}: {name} is {held}")
+        for switches in _HOLD["fixed"]:
+            hint = f"/*+ SET_VAR(optimizer_switch='{switches}') */"
+            seen = _asked(target, connection, f"SELECT {hint} @@optimizer_switch")
+            held = str(seen["rows"][0][0])
+            if not set(switches.split(",")) <= set(held.split(",")):
+                raise _NotHeld(f"{setting}: with {switches} a statement has {held}")
         if setting in plans.MEASURED:
             first = _status(connection, setting)
             _SESSION["cost"] = _status(connection, setting) - first
@@ -1215,6 +1221,9 @@ def hold(directory: Path, seconds: float = HOLD_SECONDS) -> dict:
                 data=data,
                 statements=[(program, sql) for _, program, _, sql in statements],
                 settings=order,
+                fixed=sorted(
+                    {plans.fixed(sql["mysql"]) for *_, sql in statements} - {""}
+                ),
             )
             with _Readers(SESSIONS) as readers:
                 try:
