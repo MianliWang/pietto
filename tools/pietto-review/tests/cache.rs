@@ -149,6 +149,23 @@ fn selection_and_sql_options_replace_the_previous_entry() {
 }
 
 #[test]
+fn a_constant_keeps_its_source_value_and_an_edit_misses() {
+    let p = Project::new("constant", "postgres");
+    let path = p.dir.join("main.pietto");
+    let source = fs::read_to_string(&path).unwrap();
+    let edited = source.replace("    group by", "    where qty >= least\n    group by");
+    assert_ne!(source, edited);
+    for value in [2, 3] {
+        fs::write(&path, format!("least: Int = {value}\n\n{edited}")).unwrap();
+        p.once(&[], "miss");
+        p.once(&[], "disk");
+    }
+    let set = p.command(true).args(["--set", "least=4"]).output().unwrap();
+    assert_eq!(set.status.code(), Some(2));
+    assert!(set.stdout.is_empty());
+}
+
+#[test]
 fn session_rereads_files_and_keeps_failures_out_of_memory() {
     let p = Project::new("session", "postgres");
     let mut child = p

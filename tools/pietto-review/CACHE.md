@@ -29,7 +29,8 @@ Select `postgres`, `mysql`, `duckdb` or `sqlite`. Add any exact filters
 `--module main.pietto`, `--kind query` (or `table`) and `--name order_totals`.
 The optional `--literal-policy` and `--rewrite-rules` use the compiler's
 existing values. The defaults are `preserve` and `off`. The tool accepts
-only UTF-8 arguments, one value per flag. It has no output-directory mode.
+only UTF-8 arguments, one value per flag. It has no output-directory mode
+and no `--set`: a top-level constant keeps the value in its source.
 
 ## Reuse across processes
 

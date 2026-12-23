@@ -949,7 +949,10 @@ fn a_mysql_query_that_pietto_wrote_reads_as_without_its_hint() {
     // The hint of a query with an INTERSECT or EXCEPT turns one switch more.
     let effect = |hint: &str| {
         let side = "delta_cents FROM app.entries";
-        w.write(MYSQL[1], &format!("(SELECT {hint}{side}) EXCEPT DISTINCT (SELECT {side})"));
+        w.write(
+            MYSQL[1],
+            &format!("(SELECT {hint}{side}) EXCEPT DISTINCT (SELECT {side})"),
+        );
         let effects = w.ok(&["review-effects", MYSQL[1], "mysql"]);
         effects["statements"][0]["effect"].clone()
     };

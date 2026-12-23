@@ -140,6 +140,8 @@ impl Session {
         let batch = PreparedBatch::open(
             Path::new(&args["--project"]),
             &args["--emission-contract"],
+            // `parse` takes no `--set`: the constants keep the values of the hashed sources.
+            &[],
             &args["--dialect"],
         );
         let mut status = "bypass";
