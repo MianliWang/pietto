@@ -1,8 +1,8 @@
 ### `Float` arithmetic at every position on MySQL
 
 A MySQL project now emits `Float` `+`, `-`, `*` and signs wherever a PostgreSQL
-project does: over two fields, nested, in a `let`, a WHERE, a JOIN's `on`, an
-ORDER BY key, a function or aggregate argument or a `def`, over any
+project does: over two fields, nested, in a `let`, such as one that an ORDER BY
+key names, a WHERE, a JOIN's `on`, a function or aggregate argument or a `def`, over any
 relation and beside any other form
 ([language](../language.md#mysql-float-arithmetic-cell)). They were BLOCKED with
 PIE-B1003 `float_operand_not_admitted` or `sign_operand_type_mismatch`
@@ -55,15 +55,16 @@ What stays refused on MySQL:
   PIE-B1003 `float_operand_parameter_not_admitted`, since the guard reads an operand
   several times. Name the parameter in a `let` first: `let r = p`, then
   `price * r`. A JOIN's `on`, a `qualify` and a relation `let` with `capture` lines
-  read no such `let`: select the parameter there as a column of a relation `let`;
+  read no such `let`: select the parameter there as a column of a relation `let`. A
+  `def` holds none: give it an argument for a bind-safe literal;
 - a `*` or `/` whose operand reads another relation by `in`, `any`, `exists` or a
   `scalar` that reads the row outside it, now PIE-B1003
   `float_operand_relation_not_admitted`, and one with a `scalar` of a relation that
   MySQL stores, such as a grouped or limited one, PIE-B1003
-  `relation_read_limit_exceeded`. Select the read as a column of a table or a
-  relation `let` first;
+  `relation_read_limit_exceeded`. Select the read as a column of a table first, or of
+  a relation `let`, which holds no `any` and no read of a relation with `capture` lines;
 - what MySQL refuses of any computed `Float`, each by its own rule: most
-  GROUP BY keys and `==`, DISTINCT and window keys;
+  GROUP BY keys, DISTINCT and window keys;
 - R2 (`save_recoverable`, `recover`) of any of these forms, PIE-R1004
   `recovery_form_not_admitted`.
 

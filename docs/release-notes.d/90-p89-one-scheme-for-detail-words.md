@@ -39,6 +39,9 @@ execution errors (`PIE-R`) keep their words.
   `group by xs`, and accepted `order by y` after `select y = xs`, which no
   target emits. Both now report PIE-S2805 at the key.
 
+The other notes of this release give the word of an earlier refusal as it is now,
+unless a table of former words has it on the left.
+
 | Word before | Word now |
 | --- | --- |
 | `abs_result_outside_physical_range` | `abs_result_out_of_range` |

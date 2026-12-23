@@ -1801,8 +1801,9 @@ the whole attempt. All are finite positive integers; their defaults are 256
 rows, 1 MiB, 1,048,576 rows and 64 MiB. `batch_rows` is at most 4096 and
 `batch_bytes` at most 8 MiB; `max_rows` and `max_bytes` have no upper cap.
 `max_rows` counts the rows of the result and none of a catalog read. For a query
-that returns or expands a collection it applies to a bound on those rows, which the
-attempt takes from its sources before the statement runs and which can be higher
+that reads a collection, also in a relation whose collection it does not select, it
+applies to a bound on those rows, which the attempt takes from its sources before the
+statement runs and which can be higher
 ([Bounded Collect and Unnest](#bounded-collect-and-unnest)).
 `max_bytes` includes the route's qualifying profile and catalog reads plus every
 delivered batch, including one you have closed. A batch that would cross a bound

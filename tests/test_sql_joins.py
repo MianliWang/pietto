@@ -1222,8 +1222,8 @@ def test_mysql_computes_once_a_relation_that_it_would_run_again(
         assert (blocker["location"]["line"], related) == (joined, [declared])
 
 
-# A relation read a third time, and a FULL JOIN after a JOIN whose ON holds a parameter, as
-# written and as the refusal advises.
+# A relation read a third time, and a FULL JOIN after a JOIN whose ON tests a parameter
+# against its own input or against the left one, as written and as the refusal advises.
 _THREE = _RERUN["three joins"][0]
 _FULL = """from lhs
     let x = lhs
@@ -1233,13 +1233,26 @@ _FULL = """from lhs
     let z = rhs
     full join z on z.id == lhs.key
     select a = lhs.id, b = x.id, c = z.id"""
+_FULL_LEFT = """from lhs
+    let r = rhs
+    inner join r on lhs.id == r.id
+    let x = rhs
+    left join x on lhs.id == x.id and lhs.key == 5
+    let z = rhs
+    full join z on z.id == lhs.key
+    select a = lhs.id, b = x.id, c = z.id"""
 _ADVICE = {
     "three reads": (_THREE, _THREE.replace("let e = chained", "let e = again"), 4),
     "full join": (
         _FULL,
-        "let picked:\n        from rhs\n        where rhs.key == 5\n"
-        "        select id\n    "
-        + _FULL.replace("r = rhs", "r = picked").replace(" and r.key == 5", ""),
+        "let picked:\n        from rhs\n        select id, hit = rhs.key == 5\n    "
+        + _FULL.replace("r = rhs", "r = picked").replace("r.key == 5", "r.hit"),
+        3,
+    ),
+    "full join of the left input": (
+        _FULL_LEFT,
+        "let picked:\n        from lhs\n        select id, key, hit = lhs.key == 5\n    "
+        + _FULL_LEFT.replace("lhs.key == 5", "lhs.hit").replace("lhs", "picked"),
         3,
     ),
 }
@@ -1248,7 +1261,8 @@ _ADVICE = {
 @pytest.mark.parametrize("name", _ADVICE)
 def test_mysql_takes_the_advice_of_a_refused_read_of_a_joined_relation(tmp_path, name):
     """Each way that the refusal of a further read names is one that MySQL emission takes:
-    a second declaration of the relation, or the parameter in a let that the JOIN reads."""
+    a second declaration of the relation, or the parameter's test in a let that the JOIN
+    reads, which keeps the rows that a LEFT JOIN keeps."""
     refused, advised, limits = _ADVICE[name]
     chained = _CHAINED.split("table chained:")[1].split("table ids:")[0]
 
@@ -1260,9 +1274,9 @@ def test_mysql_takes_the_advice_of_a_refused_read_of_a_joined_relation(tmp_path,
                 tmp_path / directory,
                 "mysql",
                 body,
-                policy="bind_safe_literals"
-                if name == "full join"
-                else "preserve_literals",
+                policy="preserve_literals"
+                if name == "three reads"
+                else "bind_safe_literals",
             )
         )
 
@@ -1271,7 +1285,7 @@ def test_mysql_takes_the_advice_of_a_refused_read_of_a_joined_relation(tmp_path,
     for part in (
         "a FULL JOIN reads each of its inputs twice",
         "Declare it again under another name",
-        "filter by the parameter in a let that the JOIN reads",
+        "compute the parameter's test in a let and read that column in the ON",
     ):
         assert part in blocker["suggestion"]
     doc = result("advised", advised)

@@ -33,7 +33,10 @@ beside the relationship now, in `select` and in `qualify`.
 `check --project` ended in an internal error (`Unnest nested fields require one
 exact Collect authority`) when a query unnested a collected field that its
 relation only selects from another one, such as `rows = parent.nested`. It
-checks now, and PostgreSQL emits it by the rules of any other Unnest.
+checks now, and PostgreSQL emits it where the relation that hands the collection
+on has a CROSS, INNER or LEFT JOIN, groups by the field or is a
+`select distinct`. A relation that selects it without these is still BLOCKED
+with PIE-B1003 `expression_evidence_missing`.
 
 `emit-sql` also emits the Unnest of a relation with two collections behind
 another JOIN, which was PIE-B1008 `internal_plan_ast_correspondence`, and

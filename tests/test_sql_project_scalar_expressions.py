@@ -660,12 +660,28 @@ def test_a_mysql_float_guard_repeats_no_test_of_a_relation(
         refused = _refusal(tmp_path, name, body)
         assert refused is not None
         assert refused[0] == RELATION_OPERAND
-        assert (
-            "select the read as a column of a table or a relation `let`" in refused[1]
-        )
+        assert "select the read as a column of a table first" in refused[1]
     table = f"{head.format('table', 'w')}    select id, ratio, k = {read}\n\n"
-    over = f"query result:\n    from w\n    select id, r = ratio {operator} k\n"
-    assert _refusal(tmp_path, "table", f"{ids}{table}{over}") is None
+    over = f"    from w\n    select id, r = ratio {operator} k\n"
+    assert _refusal(tmp_path, "table", f"{ids}{table}query result:\n{over}") is None
+    # A relation `let` holds the `in`, but no `any` and no relation with `capture` lines.
+    block = f"{query.removesuffix('    from rows\n')}    let w:\n        from rows\n"
+    block += f"        select id, ratio, k = {read}\n"
+    (tmp_path / "let").mkdir()
+    document = json.loads(emit(tmp_path / "let", "mysql", f"{ids}{block}{over}")[1])
+    assert (document.get("status") == "VERIFIED") == ("in ids" in read)
+
+
+def test_a_mysql_float_guard_in_a_def_takes_the_literal_as_an_argument(tmp_path):
+    written = "def twice(a: Float) -> Float: return a * 2.0\n\n"
+    written += "query result:\n    from rows\n    select id, v = twice(ratio)\n"
+    refused = _refusal(tmp_path, "written", written, BIND)
+    assert refused is not None
+    assert refused[0] == PARAMETER_OPERAND
+    assert "In a `def`, which holds no `let`, take the literal as an arg" in refused[1]
+    way = "def by(a: Float, b: Float) -> Float: return a * b\n\nquery result:\n"
+    way += "    from rows\n    let r = 2.0\n    select id, v = by(ratio, r)\n"
+    assert _refusal(tmp_path, "way", way, BIND) is None
 
 
 @pytest.mark.parametrize("operator", ("*", "/"))
@@ -748,7 +764,11 @@ def test_a_mysql_float_guard_and_a_relation_that_reads_a_parameter(
         body = "    from rows\n    select id, r = scalar top.h\n"
         assert _refusal(tmp_path, "inside", inside + body, BIND) is None
         return
-    assert "of a table or a relation `let` first" in refused[1]
+    named = {
+        RELATION_OPERAND: "A relation `let` can hold it in place of the table",
+        "relation_read_limit_exceeded": "of a table or a relation `let` first",
+    }
+    assert named[detail] in refused[1]
     body = (
         f"    let w:\n        from rows\n        select id, ratio, k = {way}\n"
         f"    from w\n    select id, r = ratio {operator} k\n"
@@ -923,8 +943,8 @@ def test_a_mysql_float_quotient_over_a_relation_read_names_the_earlier_query(
             (blocker,) = written["blockers"]
             assert blocker["subject"]["detail"] == RELATION_OPERAND
             assert (
-                "select the read as a column of a table or a relation `let` first"
-            ) in blocker["suggestion"]
+                "select the read as a column of a table first" in blocker["suggestion"]
+            )
         named = query.format("rows", f"    let rate = {value}\n{body.format('rate')}")
         (refused,) = document(f"{place} let", "mysql", named)["diagnostics"]
         assert refused["code"] == code
@@ -1194,6 +1214,71 @@ def test_a_mysql_int_division_takes_an_output_that_reads_a_relation(
     _, data = emit(tmp_path, "mysql", body, "bind_safe_literals")
     assert emission_public.decode_public(data)["status"] == "VERIFIED"
     _verify_execution_replay(tmp_path, "mysql", "query", "bind_safe_literals")
+
+
+_HALF = (
+    "query half:\n    from rows\n    where id > 0\n    select m = 5 if id > 1 else 6\n"
+)
+_CHAIN = (
+    "query chain:\n    from rows\n    let o = rows\n    left join o on o.id == rows.id\n"
+    "    let p = rows\n    inner join p on p.id == rows.id\n    select id = o.id\n"
+)
+
+
+@pytest.mark.parametrize("operator", ("/", "%"))
+@pytest.mark.parametrize(
+    ("detail", "read", "join", "value", "policy"),
+    [
+        # `bind-safe` writes a `?` for the divisor, so the guard reads the dividend again.
+        ("relation", "scalar top.m", "", "({m}) {op} 7", "bind_safe_literals"),
+        (
+            "relation",
+            "rows.id if rows.id in seen else 2",
+            "",
+            "{t}.id {op} ({t}.id {op} ({m}))",
+            "preserve_literals",
+        ),
+        (
+            "outer_relation",
+            "rows.id if rows.id in half else 2",
+            "    let h = half\n    left join h on h.m == {t}.id\n",
+            "h.m {op} ({m})",
+            "preserve_literals",
+        ),
+        (
+            "outer_join_chain",
+            "rows.id if any(c.id == rows.id for c in chain) else 2",
+            "",
+            "{t}.id {op} ({t}.id {op} ({m}))",
+            "preserve_literals",
+        ),
+    ],
+)
+def test_a_mysql_int_division_that_reads_a_relation_too_often_names_the_output(
+    tmp_path, operator, detail, read, join, value, policy
+):
+    """Each refusal of a further read, whichever relation it names, says that a guard
+    repeats its operands and that an output of another relation is read once."""
+
+    def document(name, first, table, operand):
+        item = value.format(t=table, m=operand, op=operator)
+        body = (
+            f"{TOP}{_HALF}{_CHAIN}{first}query result:\n    from {table}\n"
+            f"{join.format(t=table)}    select id = {table}.id, r = {item}\n"
+        )
+        (tmp_path / name).mkdir()
+        return json.loads(emit(tmp_path / name, "mysql", body, policy)[1])
+
+    (blocker,) = document("inline", "", "rows", read)["blockers"]
+    assert blocker["subject"]["detail"] == f"{detail}_read_limit_exceeded"
+    assert blocker["suggestion"].endswith(
+        " An Int / or % writes each operand twice, and one inside another more often, unless"
+        " the SQL holds its divisor as a literal such as 7, which bind-safe binds instead:"
+        " select what an operand reads from this relation as an output of another relation,"
+        " and use that output in the / or %."
+    )
+    first = f"query first:\n    from rows\n    select id, m = {read}\n"
+    assert document("output", first, "first", "first.m")["status"] == "VERIFIED"
 
 
 # The letters whose lower-case or upper-case pair is longer in UTF-8, each with the pair.
@@ -2150,6 +2235,25 @@ def test_mysql_project_reads_a_text_wider_than_a_varchar(tmp_path, item, refusal
         ] == ([expected] if expected else []), width
 
 
+def test_mysql_project_case_of_a_wide_lpad_names_two_ways(tmp_path):
+    def padded(text):
+        return f'lpad({text}, sign(id) * 20_000_000, "0")'
+
+    for function in ("lower", "upper"):
+        document = _pad_document(tmp_path / function, f"{function}({padded('text')})")
+        (blocker,) = document["blockers"]
+        assert blocker["subject"]["detail"] == "text_case_result_bound_missing"
+        assert blocker["suggestion"].endswith(
+            'Cut a longer one first, such as `upper(substr(lpad(code, width, "0"), 1, 100))`,'
+            ' or pad the changed text: `lpad(upper(code), width, "0")`.'
+        )
+        for way in (
+            f"{function}(substr({padded('text')}, 1, 100))",
+            padded(f"{function}(text)"),
+        ):
+            _pad_item(tmp_path / function / str(len(way)), way)
+
+
 def test_mysql_project_nested_lpad_grows_by_one_table_a_level(tmp_path):
     # Every level reads the text below it from one derived table: two SELECTs a
     # level, up to the 64 that a MySQL statement nests here.
@@ -2619,3 +2723,35 @@ query result:
         assert document["status"] == "BLOCKED"
         assert "sql" not in document
         assert [b["code"] for b in document["blockers"]] == ["PIE-B1002"]
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    ("body", "key"),
+    [
+        (
+            'query result:\n    from rows\n    let e = same_value(text, "a")\n'
+            "    group by e\n    select e, n = count()\n",
+            "GROUP BY",
+        ),
+        (
+            "query result:\n    from rows\n"
+            '    select distinct:\n        e = same_value(text, "a")\n',
+            "DISTINCT",
+        ),
+        (
+            'table one:\n    from rows\n    select e = same_value(text, "a")\n\n'
+            "table two:\n    union all one, one\n\n"
+            "query result:\n    from two\n    group by e\n    select e, n = count()\n",
+            "GROUP BY",
+        ),
+    ],
+    ids=("group", "distinct", "earlier"),
+)
+def test_a_same_value_is_a_group_key_and_a_distinct_column(tmp_path, target, body, key):
+    document = json.loads(emit(tmp_path, target, body)[1])
+    assert document["status"] == "VERIFIED"
+    assert {"postgres": "IS NOT DISTINCT FROM", "mysql": "<=>"}[target] in document[
+        "sql"
+    ]
+    assert key in document["sql"]

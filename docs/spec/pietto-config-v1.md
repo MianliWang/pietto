@@ -169,9 +169,13 @@ network access.
 
 ## Resource Limits
 
-The configuration has no resource-budget setting. The limits are fixed and per
+The configuration has no resource-budget setting. The limits are fixed. Two are per
 file: each selected source holds at most 1 MiB (1,048,576 bytes) of UTF-8
-(`PIE-P1006`) and 200,000 tokens (`PIE-P1007`). There is no limit on the
+(`PIE-P1006`) and 200,000 tokens (`PIE-P1007`). Two are shared by the files of the
+project: 200,000 expressions that
+[nested comparison chains](../language.md#nested-chain-limit) write again
+(`PIE-P1000`) and 1,000,000 expression nodes that
+[expansions](../language.md#expansion-limit) add (`PIE-S2399`). There is no limit on the
 number of selected files, their total size, or the size of `pietto.toml`.
 TOML nested too deeply to load is `project_resource`.
 

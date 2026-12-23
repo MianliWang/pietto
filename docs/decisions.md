@@ -3330,8 +3330,10 @@ in Toronto ("approve all your recommendations").
   bounds with the server's packet before it runs. SQL that runs outside
   Pietto on a server with a small packet can still give NULL, and the
   language page says so.
-- `lower` and `upper` leave R15's known limitation, because the packet does
-  not affect them. `replace` stays in it.
+- `lower` and `upper` stay in R15's known limitation beside `replace`: their
+  SQL replaces letters by `REPLACE`, whose result past the packet is NULL. The
+  route compares the bounds of all three, and of `concat`, at four bytes a
+  character, with the server's packet.
 - In a project the compiler writes a computed text or width into a derived
   table, so the source needs no `let`. A single file keeps repeating it,
   because MySQL takes no subquery as a GROUP BY key of its own SELECT
@@ -3438,8 +3440,8 @@ your recommendations". These are its items Q27 and Q28, option A of each.
   operand several times and a `?` is one read. A `let` of the parameter is the
   way to write it, or a column of a relation `let` where no `let` is read. One
   that reads another relation by `in`, `any`, `exists` or a correlated `scalar`
-  stays refused as `float_operand_relation_not_admitted`: a column of a table or a
-  relation `let` is the way.
+  stays refused as `float_operand_relation_not_admitted`: a column of a table is the
+  way, or of a relation `let` but for an `any` and a relation with `capture` lines.
 - A guard's operands that are themselves guarded stand with their guard in the
   guard's first operation and bare after it, so n nested products and quotients
   have n guards. A quotient therefore tests for an underflow before a zero
@@ -3478,8 +3480,10 @@ it and is then refused with the PIE-B1000 of that limit.
   in `DATETIME(6)`, and only the latter for `!=`. An `Any` beside anything but a
   `Float`: `a = b AND COALESCE(a = b)`, and `COALESCE(a <> b)` for `!=`. A number
   or an `Any` beside a `Float`: the test in `DOUBLE`. Every other test keeps its
-  bytes. MySQL rounds no bound and no computed side, so it keeps the second test,
-  and the first still finds the key.
+  bytes, but for a number literal below 0.0001 or from 1e16 on beside an `Int`, a
+  `Decimal` or an `Any`: it is written in digits, as MySQL reads `1e-07` as a DOUBLE.
+  MySQL rounds no bound and no computed side, so it keeps the second test, and the first
+  still finds the key.
 - **An `Any` takes the one form that is right for every pair of types.** The
   bounds are wrong for two `DATETIME` of different digits, the cast to
   `DATETIME(6)` for a number. `COALESCE` of the test names no type, and MySQL
@@ -3498,9 +3502,11 @@ it and is then refused with the PIE-B1000 of that limit.
   another test pins into a CASE condition as well, and beside a DOUBLE that was
   wrong at 2^53 and at 17 digits, without any index. This also bounds growth: a
   chain of conditionals over two types grows by the step and not by powers of
-  three. One form still reads a value twice at each step: a chain whose value and
-  one bound are exact and whose other bound is a DOUBLE is two tests, as each
-  bound needs its own.
+  three. Two forms still multiply. A chain in which each step tests an `any` over the
+  value before it reads that value three times at each step, since MySQL may use a
+  key there: 10 steps are 5.5 MB of SQL and 11 are refused with PIE-B1000. And a chain
+  whose value and one bound are exact and whose other bound is a DOUBLE is two tests, as
+  each bound needs its own.
 - **Two `Timestamp` fields take the second test in a single file.** A source
   states no digits, and `DATETIME(0)` beside `DATETIME(6)` goes wrong like
   `Date` beside `Timestamp`. A project reads `DATETIME(6)` only and needs none.

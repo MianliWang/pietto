@@ -74,9 +74,15 @@ lexically, and are contained by the pinned root before trusted reads. A
   unreadable directory there is no error. An unreadable directory that could
   hold a selected file is a `project_glob` error.
 
-The only resource limits are per file: a selected source may hold at most
+Two resource limits are per file: a selected source may hold at most
 1 MiB (1,048,576 bytes) of UTF-8, or it is `PIE-P1006`, and at most 200,000
-tokens, or it is `PIE-P1007`. Pietto does not limit the number of selected
+tokens, or it is `PIE-P1007`. The files of a project share two more: the
+[nested comparison chains](language.md#nested-chain-limit) write at most 200,000
+expressions again (`PIE-P1000`), and the
+[expansions](language.md#expansion-limit) of `def`, `max(a, b)`, `min(a, b)` and
+the conditions of `check` blocks add at most 1,000,000 expression nodes
+(`PIE-S2399`). Files that are each valid alone can therefore pass a limit
+together. Pietto does not limit the number of selected
 files, their total size, or the size of `pietto.toml`, so the time and memory
 a project command uses grow with the project. Failures remain ordered project
 diagnostics rather than partial success.

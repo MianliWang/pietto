@@ -648,8 +648,10 @@ does for a long chain over a few thousand rows. While it compiles it obeys neith
 `statement_timeout` nor a cancel. On PostgreSQL 18.6 with a timeout of 10 s, chains of
 up to 36,000 nodes over 5,000 rows took at most 7 s and 0.9 GB of memory. Most of more
 than 57,000 timed out, some only after 3 to 8 minutes and with up to 4.6 GB, such as
-14 steps of `v = 1 if abs(v) in (1, n) else 2`. With JIT off all ran, in at most 9 s and
-0.4 GB. For such a statement run `SET jit = off` first, or set it for the account of
+14 steps of `v = 1 if abs(v) in (1, n) else 2`. With JIT off the server obeyed the
+timeout again and used at most 0.4 GB: all but the longest ran in at most 9 s, and
+14 steps of `v = 1 if 0 <= abs(v) <= 10 else 2` took 8 to 10 s and sometimes timed out.
+For such a statement run `SET jit = off` first, or set it for the account of
 `postgres_rows` and `postgres_adbc` (`ALTER ROLE reader SET jit = off`): these routes
 run a query with the account's setting.
 
@@ -943,7 +945,7 @@ and [DuckDB projects](spec/duckdb-arrow-route-v1.md#admission).
 | Feature | PostgreSQL single file | MySQL single file | PostgreSQL project | MySQL project |
 | --- | --- | --- | --- | --- |
 | `concat(a, b)` ([Expressions](#expressions)) | `(a \|\| b)` | `CONCAT(a, b)` | emitted; refused for only `None` (PIE-B1003) or a binding-width `Text` (PIE-B1004) | emitted for a common text profile and a known result width up to 16,777,216 characters |
-| `same_value(a, b)` ([Expressions](#expressions)) | `(a IS NOT DISTINCT FROM b)` | `(a <=> b)` | select items, WHERE, `let` and `qualify`, also after a JOIN; and a JOIN `on`, where a comparison of the two inputs is written with `=` ([Expressions](#expressions)); `Float` where `==` is | as PostgreSQL, always `<=>`, a `Float` only beside an operand that reads no row, of two `Float` fields in the qualified forms of [Float values](#float-values) or in the `on` of a JOIN of two sources (other two row `Float` operands PIE-B1003), and not a GROUP BY key or DISTINCT column |
+| `same_value(a, b)` ([Expressions](#expressions)) | `(a IS NOT DISTINCT FROM b)` | `(a <=> b)` | select items, WHERE, `let` and `qualify`, also after a JOIN; and a JOIN `on`, where a comparison of the two inputs is written with `=` ([Expressions](#expressions)); `Float` where `==` is | as PostgreSQL, always `<=>`; two `Float` operands may be [compared as sums with zero](#mysql-float-equality) |
 | `stddev(x)` ([Aggregates](#aggregates-and-grouping)) | `Int` and `Float` | `Float` (`STDDEV_SAMP`); `Int` refused (PIE-B1000) | `Int` and `Float` | refused: `Int` PIE-B1003, `Float` PIE-B1004, except `STDDEV_SAMP` as the only select item of a global aggregate over one direct nullable `Float` field of one source with no `let`, other clause or header parameter |
 | `variance(x)`, `pvariance(x)`, `pstdev(x)` ([Aggregates](#aggregates-and-grouping)) | `Int` and `Float` (`VAR_SAMP`, `VAR_POP`, `SQRT` of `VAR_POP`) | `Float` (`VAR_SAMP`, `VAR_POP`, `STDDEV_POP`); `Int` refused (PIE-B1000) | `Int` and `Float` | refused: `Int` PIE-B1003, `Float` PIE-B1004, except `VAR_SAMP`, `VAR_POP`, `STDDEV_POP` in the shape of `stddev` |
 | `median(x)`, `quantile(x, q)` ([Aggregates](#aggregates-and-grouping)) | `Int` and `Float` (`PERCENTILE_CONT ... WITHIN GROUP`) | refused (PIE-B1000) | `Int`; `Float` refused (PIE-B1004) | refused (PIE-B1003) |
@@ -1462,7 +1464,9 @@ emission refuses those MySQL forms instead (see
 [project SQL emission](project-package.md#project-sql-emission)). In both
 modes a MySQL session that sets `internal_tmp_mem_storage_engine` to `MEMORY`,
 which is not the default, keeps `-0.0` and `0.0` apart in GROUP BY and
-DISTINCT.
+DISTINCT, and a GROUP BY, DISTINCT or UNION over a `DOUBLE` column that holds both
+can end with error 1062 (`Duplicate entry`) once its table goes to disk, where one
+unique key takes them for one value.
 
 <a id="mysql-float-equality"></a>MySQL compares two Float columns by value, but
 it finds a Float in a temporary table in `MEMORY` by its bits, where `-0.0` and
@@ -1538,13 +1542,12 @@ without the forms, this PIE-B1003 included.
 <a id="mysql-float-arithmetic-cell"></a><a id="mysql-float-wider-cells"></a>MySQL
 emits `Float` `+`, `-`, `*` and the signs wherever PostgreSQL does, in a project
 and in a single file: in a SELECT item, a `let`, a WHERE, a JOIN's `on`, an
-ORDER BY key, a `qualify`, a function or aggregate argument or a
-`def`, over any relation, nested in one another and beside any other form
-(`x + y`, `-(x * y) - 1.0`, `let t = x * 2.0`, `where t + y > 0.0`). In an
-earlier release a project admitted a list of statements only. What MySQL
-refuses of any computed `Float` stays refused by its own rule, whatever the
-value is made of: a GROUP BY, DISTINCT or window key and an `==` outside the
-forms above.
+ORDER BY key (in a project, one that names a `let`), a `qualify`, a function or
+aggregate argument or a `def`, over any relation, nested in one another and beside any
+other form (`x + y`, `-(x * y) - 1.0`, `let t = x * 2.0`, `where t + y > 0.0`). In an
+earlier release a project admitted a list of statements only. What MySQL refuses of any
+computed `Float` stays refused by its own rule, whatever the value is made of: a
+window key, and a GROUP BY or DISTINCT key beside another key.
 
 MySQL's own `+`, `-` and `*` raise error 1690 (SQLSTATE 22003) where a result
 leaves binary64, as PostgreSQL raises 22003. Where a product of two non-zero
@@ -1584,14 +1587,17 @@ of `*`, at any depth, are refused:
   guard can read again: `let r = p`, then `x * r`. A JOIN's `on`, a `qualify` and a
   relation `let` with `capture` lines read no such `let`. There select it as a column
   of a relation `let`, `let w:` with `from t` and `select id, x, r = p`, and read `w`
-  in place of `t`; a literal can also be a column of a table. `+`, `-` and a sign take
-  a parameter as it stands.
+  in place of `t`; a literal can also be a column of a table. A `def` holds no `let`:
+  take the literal there as an argument and pass it `r`. `+`, `-` and a sign take a
+  parameter as it stands.
 - PIE-B1003 `float_operand_relation_not_admitted`: one that reads another relation
   by `in`, `any`, `exists` or a `scalar` that reads the row outside it. Select that
-  read as a column of a table or a relation `let` first and multiply the column.
-  Neither can hold the read of a relation with `capture` lines that reads a header
-  parameter: write the product in each branch, `x * 0.5 if exists r else x`, or that
-  of a `scalar` inside the relation.
+  read as a column of a table first and multiply the column. A relation `let` can
+  hold it in place of the table, also where the other relation reads a header
+  parameter, but not an `any(...)` or the read of a relation with `capture` lines.
+  Where one with `capture` lines reads a header parameter, no table can hold it
+  either: write the product in each branch, `x * 0.5 if exists r else x`, or that of a
+  `scalar` inside the relation.
 
 A `scalar r.field` that reads no row outside it may stand as an operand, and then
 each read of the guard reads `r`. Where MySQL stores `r`, as it does a grouped,
@@ -1610,7 +1616,8 @@ computes on every row it counts whatever the column's nullability:
 `n = count(x - 2.0)` is `COUNT(CASE WHEN TRUE THEN (x - CAST(2.0e0 AS
 DOUBLE)) END)` on MySQL and `COUNT((x - CAST('2.0' AS pg_catalog.float8)))`
 on PostgreSQL, and both fail the statement where the argument overflows on
-a row it counts. A `count` of a `let` over the operation, as a `count` of an
+a row it counts. A single file writes the argument alone, so there MySQL may count
+such a row where PostgreSQL fails. A `count` of a `let` over the operation, as a `count` of an
 `Int` operation, needs only to know whether the value is None: MySQL may not
 compute it, and then does not fail.
 
@@ -2996,8 +3003,11 @@ plan. They matter only where a session or the server turns one off, as MySQL
 
 The hint does not cover `subquery_to_derived`, which is off by default: with it
 on, MySQL 8.4.12 gave wrong rows, or failed with error 1815 or 3973, for some
-statements with an `any` or `not any`. Leave it off in a session that runs
-Pietto's SQL.
+statements with an `any` or `not any`, a nested `any` with `semijoin=off` beside
+it among them. Nor does it cover the variable `optimizer_search_depth`: at 1, where
+its default is 62, MySQL repeated rows of a query with a LEFT JOIN and two `any` or
+`in` tests over a relation with an INNER JOIN. Leave both at their defaults in a
+session that runs Pietto's SQL.
 
 The hint holds for that statement alone, needs no privilege and changes no
 session. In a measurement at a default session, 684 of 684 statements kept
@@ -3129,9 +3139,9 @@ grouping, DISTINCT, a limit or windows, a set operation, `values` or an output
 with an `any` that reads, or stands beside, a column of its row that is not a
 constant in one temporary table for the whole statement. Once that table leaves
 memory, as it does when it outgrows `tmp_table_size` or with `big_tables` on,
-MySQL 8.4.12 loses rows of a second read of it, fails with error 1146 or stops
-the server; `intersect` and `except` lost rows or failed with error 1030 even in
-memory. A project writes a FULL JOIN as a set operation of its own
+MySQL 8.4.12 loses rows of a second read of it or fails with error 1146;
+`intersect` and `except` lost rows or failed with error 1030 even in memory. A
+project writes a FULL JOIN as a set operation of its own
 ([MySQL project FULL JOIN](#mysql-project-full-join)) and the windows of a
 relation with a `sum` window of an `Int` in a derived table that MySQL computes
 for each read, while a relation whose only windows are `Float` totals or other
@@ -3153,7 +3163,8 @@ and nothing reads it.
 A read through a relation that MySQL merges counts once for each read of that
 relation, and the relations that a copy reads count once for each copy. An
 operand of an `Int` `/` or `%` under a [guard](#int-division) stands in it
-twice, and so does what it reads. Each copy computes the relation again, so the statement can take up to about twice
+twice, an operand of a guard inside another one more often, and so does what it
+reads. Each copy computes the relation again, so the statement can take up to about twice
 the time.
 
 `emit-sql` refuses a statement that reads such a relation more than twice, an
@@ -3177,9 +3188,11 @@ JOIN tests that column instead. One whose
 reports `outer_join_chain_read_limit_exceeded`, whether or not it selects its key:
 read it at most twice, and declare the relation again under another name for
 further reads. A FULL JOIN of a project reads each of its inputs twice. Where a
-parameter in the ON or WHERE of an input prevents the second copy, filter by the
-parameter in a [`let`](#relation-blocks-in-projects) before `from`, and join that
-`let` instead.
+parameter in the ON or WHERE of an input prevents the second copy, compute the
+parameter's test in a [`let`](#relation-blocks-in-projects) before `from`, such as
+`hit = q.a == k`, read that `let` in place of the input and test its column `hit`.
+A `let` that filters by the parameter instead would drop the rows that a LEFT JOIN
+keeps, where the test reads its left input.
 
 ### Backward asof JOIN
 
@@ -4345,7 +4358,8 @@ body names it, the body declares `o` only once and the module defines no
 `binding` is the FROM input or a CROSS, INNER or LEFT JOIN written before the
 let, and `field` is a nested field that a `collect` SELECT item of its relation
 outputs, or one that its relation selects from another (`rows = parent.nested`),
-which expands to the same rows as in `parent`. After `let p = parent` and
+which expands to the same rows as in `parent` and emits where that relation selects
+it beside a JOIN, by GROUP BY or with DISTINCT. After `let p = parent` and
 `from p`, write `unnest(p.nested)`, since `parent` is no binding of the body.
 Another binding, a field of another type or one of unknown type is PIE-S2806,
 and an unknown field PIE-S2102.
@@ -4728,7 +4742,8 @@ as the timestamps of one month, write `start <= ts < stop`, which includes
 `start` and excludes `stop`; it means `start <= ts and ts < stop`, and SQL
 writes it so (`('2026-03-01 00:00:00' <= "seen_at") AND ("seen_at" <
 '2026-04-01 00:00:00')`). Such a chain writes each inner operand twice, so one
-in the operand of another doubles it at each level. The chains inside the copy of
+in the operand of another doubles it at each level.
+<a id="nested-chain-limit"></a>The chains inside the copy of
 another chain write at most 200,000 expressions again in one file or project; the
 file that passes the limit is PIE-P1000, and so is each later file of the project
 that nests chains. Compute an inner operand in an earlier table:
@@ -5412,7 +5427,9 @@ query matched_visits:
 ```
 
 PostgreSQL writes `(a IS NOT DISTINCT FROM b)`, or an equality in a JOIN `on`
-(below), and MySQL `(a <=> b)`.
+(below), and MySQL `(a <=> b)`. A MySQL single file adds a second test or a cast
+where [two numbers of different types or an `Any`](#mysql-comparisons-of-two-types)
+are compared.
 On MySQL a `Text` comparison follows the target's binary collation premise
 `utf8mb4_0900_bin`; under another collation `'a'` and `'A'` would be the same
 value. A JOIN `on` with `same_value` matches no key: NULL keys match each
@@ -5429,18 +5446,9 @@ operand pairs that `==` admits there. On PostgreSQL and MySQL, `Bool` operands s
 comparisons and `same_value` when both represent Boolean values. False
 sorts before True. Each ordinary comparison gives NULL for a NULL operand. `same_value` always gives a Boolean.
 It emits a `Float` `same_value` exactly where it emits a `Float` `==`; MySQL
-writes `<=>`. On MySQL, a
-`same_value` value that is a GROUP BY key (`let k = same_value(a, b)`,
-`group by k`) or a SELECT DISTINCT column, also when that value is read
-through a `let` name, a named relation (`from t0`, also after a JOIN or
-`union all`) or another module, is PIE-B1003
-`call_signature_not_admitted` at the call, which is then in the
-upstream relation, possibly in another file; it is reported before the
-relation's aggregate blockers. A set operation's own deduplication
-(`union distinct`, `intersect distinct`, `except distinct` over such a
-column) is not refused; it was not run on a database. MySQL returns
-`<=>` grouped or deduplicated as a 4-byte `INT`, not the declared
-`my_signed_bool`. PostgreSQL emits both.
+writes `<=>`. Both targets also emit a `same_value` value that is a GROUP BY key
+(`let k = same_value(a, b)`, `group by k`) or a SELECT DISTINCT column, also one
+that an earlier relation computes.
 
 A JOIN `on` takes `same_value` wherever it takes `==`: over fields, literals
 and computed values, alone or under `and`, `or` and `not`, in every kind of
@@ -6642,9 +6650,11 @@ WHERE ("ordered_at" BETWEEN '2026-01-01 00:00:00' AND '2026-12-31 23:59:59') AND
   reads, once for each read. The call that passes the limit is PIE-S2399, once
   in a module, and no later call of that module is expanded. A condition that
   passes it is PIE-S2399 at its `ensure`, once for each such `check` block, and
-  the other blocks are still checked. Such an input would take more than 1 GB
-  to check. Compute a value that many outputs repeat once, in a `let`, and the
-  outputs that a condition repeats in an earlier table.
+  the other blocks are still checked. Where the calls of a module and such
+  conditions pass the limit only together, each `check` block of the module is
+  PIE-S2808 at its `ensure`, and the message quotes PIE-S2399. Such an input would
+  take more than 1 GB to check. Compute a value that many outputs repeat once, in a
+  `let`, and the outputs that a condition repeats in an earlier table.
   A single file counts the 450 levels of an expression (PIE-S2006, see
   Expressions) with every call in it replaced by its expansion, so a call
   nested 400 levels deep whose body nests 60 levels makes the expression 459
@@ -6802,9 +6812,10 @@ it resolves the statement, also through a view or a query that it merges, and a
 `DECIMAL` passes the end of signed 64 bits without an error. MySQL project SQL
 therefore writes the negation of an `Int`, except of a literal, as
 `(CAST(0 AS SIGNED) - x)`, which is `BIGINT`. Single-file SQL writes
-`CAST(0 AS SIGNED) - x` where the value of `x` comes from no source column, as
-in `-(-2)`, or in `-low` after `low = -2` in another table. It keeps `-x` over
-a source column, because `0 - x` of an `UNSIGNED` column fails with error 1690
+`CAST(0 AS SIGNED) - x` where `x` is built from literals, constants and null tests
+alone, as in `-(-2)`, or in `-low` after `low = -2` in another table. It keeps
+`-x` for a literal of 0 or more and elsewhere, also over a source column, because
+`0 - x` of an `UNSIGNED` column fails with error 1690
 and a single file does not say which columns are; there the negation of a MySQL
 view's own constant below zero is still a `DECIMAL`.
 
@@ -8753,6 +8764,9 @@ Both are NULL where no row has a value.
   of two values of `1.7976931348623157e308` reaches the client as `0.0`, or as
   the largest DOUBLE where a window or a temporary table held it. The sum of the
   halves is in range whenever the sum is, and doubling it gives the sum or fails.
+  MySQL also computes a grouped total that the query does not read, so one past the
+  range of its type, `Float` or `Int`, fails a statement there that PostgreSQL
+  answers.
 - **A partial sum can fail too.** The server adds rows in an order that it
   chooses. Where values near 1e308 have both signs, PostgreSQL fails if a partial
   sum leaves binary64, also when the whole sum, or the mean, is within it. MySQL,

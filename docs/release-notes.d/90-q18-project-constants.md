@@ -37,7 +37,7 @@ query recent:
   as `CAST('2024-01-31' AS DATE)` for MySQL.
 - `execute()` refuses a query that selects a `Timestamp` constant, or a value
   computed from such constants alone, as an output (PIE-R1004, detail
-  `MEANING_OUTPUT`), as it refuses a PostgreSQL `Timestamp` parameter there. A
+  `parameter_output_not_admitted`), as it refuses a PostgreSQL `Timestamp` parameter there. A
   `Date` constant there, and either type anywhere else in a query, runs.
 - `check` gives a single file with constants the same answer as a project of
   that one module. Project SQL still refuses the operations that it refuses for
@@ -54,10 +54,10 @@ See [Constants in projects](../language.md#constants-in-projects).
 
 ### Date constants in a single file's `having`
 
-A `Date` or `Timestamp` constant in `having`, such as
-`having max(placed) >= cutoff`, passed `check` and then failed in `emit-sql`
-with PIE-B1000. PostgreSQL and MySQL single files now emit it. A constant of
-the other of the two types there is PIE-S2105 at `check`.
+A `Date` or `Timestamp` constant in `having`, such as `having latest >= cutoff`
+over `latest = max(placed)`, passed `check` and then failed in `emit-sql` with
+PIE-B1000. PostgreSQL and MySQL single files now emit it. Between a `Date` and a
+`Timestamp` there, the date is the midnight that begins it.
 
 ### A long Text literal that is read often
 

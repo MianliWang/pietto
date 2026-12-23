@@ -479,15 +479,15 @@ pub const _ACTIONS: &[(&str, &str)] = &[
     ),
     (
         "relation_read_limit_exceeded",
-        "If an operand of a Float `*` or `/` reads this relation by `scalar`, MySQL SQL reads it once for each copy of the operand: select the `scalar` as a column of a table or a relation `let` first, such as `table w:` with `from t` and `select id, price, rate = scalar r.h`, and compute `price * rate` over `w`. Otherwise read this relation at most twice in the statement, and once a relation that picks among tied rows (a limit, a row_number, ntile, lag, lead, first_value, last_value or nth_value window, or a rows frame), an INTERSECT or EXCEPT whose rows hold no Float, or a relation whose SQL holds a parameter, or emit it for PostgreSQL: MySQL 8.4.12 keeps a grouped, DISTINCT, windowed or limited relation, a set operation, VALUES, a FULL JOIN or a relation with a subquery output, which an lpad of a calculated text or width gets unless a row let names that value first, in one temporary table for the whole statement and loses rows of a second read once that table leaves memory, so Pietto gives each of two reads its own copy of the relation; a third copy would cost more than twice the time, and two copies of a relation that picks among tied rows could differ. An Int / or % by anything but a literal writes each operand twice: select what an operand reads from this relation as an output of another relation, and use that output in the / or %.",
+        "If an operand of a Float `*` or `/` reads this relation by `scalar`, MySQL SQL reads it once for each copy of the operand: select the `scalar` as a column of a table or a relation `let` first, such as `table w:` with `from t` and `select id, price, rate = scalar r.h`, and compute `price * rate` over `w`. Otherwise read this relation at most twice in the statement, and once a relation that picks among tied rows (a limit, a row_number, ntile, lag, lead, first_value, last_value or nth_value window, or a rows frame), an INTERSECT or EXCEPT whose rows hold no Float, or a relation whose SQL holds a parameter, or emit it for PostgreSQL: MySQL 8.4.12 keeps a grouped, DISTINCT, windowed or limited relation, a set operation, VALUES, a FULL JOIN or a relation with a subquery output, which an lpad of a calculated text or width gets unless a row let names that value first, in one temporary table for the whole statement and loses rows of a second read once that table leaves memory, so Pietto gives each of two reads its own copy of the relation; a third copy would cost more than twice the time, and two copies of a relation that picks among tied rows could differ. An Int / or % writes each operand twice, and one inside another more often, unless the SQL holds its divisor as a literal such as 7, which bind-safe binds instead: select what an operand reads from this relation as an output of another relation, and use that output in the / or %.",
     ),
     (
         "outer_relation_read_limit_exceeded",
-        "If an operand of a Float `*` or `/` reads this relation by `scalar`, MySQL SQL reads it once for each copy of the operand: select the `scalar` as a column of a table or a relation `let` first, such as `table w:` with `from t` and `select id, price, rate = scalar r.h`, and compute `price * rate` over `w`. Otherwise select a column of this relation that is never None for a row that exists, such as its table's key, so that the outer JOIN tests that column and the relation needs no LIMIT 18446744073709551615, or read it at most twice, or emit it for PostgreSQL: MySQL 8.4.12 keeps the limited relation in one temporary table for the whole statement and loses rows of a second read once that table leaves memory, so Pietto gives each of two reads its own copy of the relation.",
+        "If an operand of a Float `*` or `/` reads this relation by `scalar`, MySQL SQL reads it once for each copy of the operand: select the `scalar` as a column of a table or a relation `let` first, such as `table w:` with `from t` and `select id, price, rate = scalar r.h`, and compute `price * rate` over `w`. Otherwise select a column of this relation that is never None for a row that exists, such as its table's key, so that the outer JOIN tests that column and the relation needs no LIMIT 18446744073709551615, or read it at most twice, or emit it for PostgreSQL: MySQL 8.4.12 keeps the limited relation in one temporary table for the whole statement and loses rows of a second read once that table leaves memory, so Pietto gives each of two reads its own copy of the relation. An Int / or % writes each operand twice, and one inside another more often, unless the SQL holds its divisor as a literal such as 7, which bind-safe binds instead: select what an operand reads from this relation as an output of another relation, and use that output in the / or %.",
     ),
     (
         "outer_join_chain_read_limit_exceeded",
-        "Read this relation at most twice in the statement (once if it picks among tied rows or its SQL holds a parameter), where a FULL JOIN reads each of its inputs twice. Declare it again under another name for further reads, filter by the parameter in a let that the JOIN reads, or emit the statement for PostgreSQL: MySQL 8.4.12 can return wrong rows where it computes a relation with an outer JOIN or a not any filter beside another JOIN once per row of an outer JOIN, any, in, exists or let that reads it, so Pietto has MySQL compute the relation once and gives each of two reads its own copy.",
+        "Read this relation at most twice in the statement (once if it picks among tied rows or its SQL holds a parameter), where a FULL JOIN reads each of its inputs twice. Declare it again under another name for further reads, compute the parameter's test in a let and read that column in the ON, or emit the statement for PostgreSQL: MySQL 8.4.12 can return wrong rows where it computes a relation with an outer JOIN or a not any filter beside another JOIN once per row of an outer JOIN, any, in, exists or let that reads it, so Pietto has MySQL compute the relation once and gives each of two reads its own copy. An Int / or % writes each operand twice, and one inside another more often, unless the SQL holds its divisor as a literal such as 7, which bind-safe binds instead: select what an operand reads from this relation as an output of another relation, and use that output in the / or %.",
     ),
     (
         "window_aggregate_not_admitted",
@@ -510,7 +510,9 @@ pub const MYSQL_CONDITIONAL_SUM: &str = "`sum(x.qty for x in group if test)` in 
 /// with these details keeps its general action.
 pub(crate) fn named_way(code: &str, detail: &str, family: &str) -> Option<String> {
     let owner = match detail {
-        "decimal_aggregate_range_proof_missing" | "sum_range_proof_missing" => "PIE-B1004",
+        "decimal_aggregate_range_proof_missing"
+        | "sum_range_proof_missing"
+        | "text_case_result_bound_missing" => "PIE-B1004",
         "contract_storage_mismatch" => "PIE-B1002",
         "decimal_comparison_parameters_conflict" => "PIE-B1005",
         "merged_expression_limit_exceeded" => "PIE-B1007",
@@ -542,19 +544,24 @@ pub(crate) fn named_way(code: &str, detail: &str, family: &str) -> Option<String
             }
         ),
         // Both only from a MySQL guard, which writes the operands of its operation again.
-        "float_operand_parameter_not_admitted" => "MySQL SQL writes each operand of a Float `*` or `/` \
-             several times, and a query header parameter or a bind-safe literal is one read: name it in a \
-             `let` first, such as `let r = rate` with `price * r`. A JOIN `on`, a `qualify` and a relation \
-             `let` with `capture` lines read no such `let`: select it there as a column of a relation `let`, \
-             such as `let w:` with `from t` and `select id, price, r = rate`, and read `w` in place of `t`. A \
-             literal can also be a column of a table."
+        "float_operand_parameter_not_admitted" => "MySQL SQL writes each operand of a Float `*` or \
+             `/` several times, and a query header parameter or a bind-safe literal is one read: \
+             name it in a `let` first, such as `let r = rate` with `price * r`. A JOIN `on`, a \
+             `qualify` and a relation `let` with `capture` lines read no such `let`: select it \
+             there as a column of a relation `let`, such as `let w:` with `from t` and `select id, \
+             price, r = rate`, and read `w` in place of `t`. A literal can also be a column of a \
+             table. In a `def`, which holds no `let`, take the literal as an argument and pass it \
+             `r`."
             .to_owned(),
-        "float_operand_relation_not_admitted" => "MySQL SQL writes each operand of a Float `*` or `/` several \
-             times, which this read of another relation does not allow: select the read as a column of a table \
-             or a relation `let` first, such as `table w:` with `from t` and `select id, price, rate = 0.5 if \
-             id in reduced else 1.0`, and compute `price * rate` over `w`. Neither can hold the read of a \
-             relation with `capture` lines that reads a query header parameter: write the operation in each \
-             branch, such as `price * 0.5 if exists r else price`, or that of a `scalar` inside the relation."
+        "float_operand_relation_not_admitted" => "MySQL SQL writes each operand of a Float `*` or \
+             `/` several times, which this read of another relation does not allow: select the \
+             read as a column of a table first, such as `table w:` with `from t` and `select id, \
+             price, rate = 0.5 if id in reduced else 1.0`, and compute `price * rate` over `w`. A \
+             relation `let` can hold it in place of the table, also where the other relation reads \
+             a query header parameter, but not an `any(...)` or the read of a relation with \
+             `capture` lines. Where one with `capture` lines reads such a parameter, no table can \
+             hold it either: write the operation in each branch, such as `price * 0.5 if exists r \
+             else price`, or that of a `scalar` inside the relation."
             .to_owned(),
         "merged_expression_limit_exceeded" if family == "mysql" => format!(
             "{} MySQL SQL also writes each operand of a Float `*` or `/` three or four times: a chain of them \
@@ -591,6 +598,13 @@ pub(crate) fn named_way(code: &str, detail: &str, family: &str) -> Option<String
              a grouped `avg` of values of at most 46 digits, and another `avg` of at most 61. Do not \
              invent a range in the contract."
         ),
+        "text_case_result_bound_missing" if family == "mysql" => {
+            "A MySQL project takes `lower` and `upper` of a text of at most 16,777,216 characters in the \
+             target's encoding and collation. Cut a longer one first, such as \
+             `upper(substr(lpad(code, width, \"0\"), 1, 100))`, or pad the changed text: \
+             `lpad(upper(code), width, \"0\")`."
+                .to_owned()
+        }
         // `decimal_sum_parameters` adds 19 digits to the field's own, within 65.
         "decimal_aggregate_range_proof_missing" => format!(
             "A PostgreSQL project emits a Decimal sum only of a field read directly with a precision of at \

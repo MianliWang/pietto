@@ -21,7 +21,10 @@ its SQL or its bytes, it means apart from this hint. A bundle or saved
 job of a MySQL query from an earlier build does not load under this one, as for
 any new build; compile the query again. The hint needs no privilege and changes
 no plan at a default session: 1,063 measured statements took 1.00 to 1.03 times
-as long in the median and 1.84 times at most.
+as long in the median and 1.84 times at most. In a statement with an INTERSECT
+or EXCEPT the hint also turns `hash_set_operations` off, which does change the
+plan: see
+[what MySQL's sets cost](../language.md#mysql-set-memory).
 
 MySQL discards the hint, without a warning, from the body of a view that it
 stores. Where a session turns one of the two switches off, write the same hint

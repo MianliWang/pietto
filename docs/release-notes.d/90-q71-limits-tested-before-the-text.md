@@ -41,9 +41,10 @@ Two limits are new. The expansions of one file or project add at most
 1,000,000 expression nodes to it: those of `def`, `max(a, b)` and `min(a, b)`
 calls and of the outputs that the conditions of `check` blocks read. Between
 one and two million, some files compiled before with 1.2 to 3.9 GB of memory
-and are refused now (`PIE-S2399`). The nested comparison chains of one file or
-project, such as `0 < (1 if 0 < n < 9 else 2) < 9`, write their inner operands
-again as at most 200,000 expressions; 14 levels in one value, or 13 levels in
+and are refused now (`PIE-S2399`). A chain such as
+`0 < (1 if 0 < n < 9 else 2) < 9` writes its inner operand twice; the chains inside
+the copy of another chain write at most 200,000 expressions again in one file or
+project; 14 levels in one value, or 13 levels in
 each of three values, stay inside. Past it the file, and each later one of the
 project that nests chains, is refused (`PIE-P1000`). A chain that holds no other
 chain does not count. A `let` that holds a repeated call once, or an earlier

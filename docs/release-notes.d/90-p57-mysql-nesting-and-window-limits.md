@@ -6,8 +6,8 @@ and `where`, so 64 `let` bindings gave SQL that MySQL refused, as did 64
 chained tables in both modes. A single file also emitted 128 windows, which a
 project already blocked.
 
-MySQL writes a relation again for each read of it as well. A chain of 11
-tables that each FULL JOIN the one before ended a server with 1 GB of memory.
+MySQL writes a relation again for each read of it as well, so each table of a
+chain that FULL JOINs the one before multiplies the SELECTs of the statement.
 
 `emit-sql` now refuses such a relation. A single file reports PIE-B1000. A
 project reports PIE-B1007 with

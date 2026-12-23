@@ -56,8 +56,8 @@ With each `let` reading the one before, `let next = add_months(last, 1) if n > 0
 else last` is refused from the 12th on, not from the 14th, and `let next =
 month(add_months(due, last))` from the 6th on on MySQL, whose check reads the months
 five times, and from the 8th on on PostgreSQL, whose check reads them three times;
-28 compiled before. A chain of 191 `let`s that each shift the date
-before now exceeds MySQL's thread stack (error 1436), and one of 400 tables
+28 compiled before. In a single file a chain of 191 `let`s that each shift the
+date before now exceeds MySQL's thread stack (error 1436), and one of 400 tables
 PostgreSQL's `max_stack_depth`.
 
 `add_months` of a `Timestamp` still checks and emits no SQL.

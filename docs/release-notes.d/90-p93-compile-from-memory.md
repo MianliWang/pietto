@@ -7,5 +7,5 @@ depend only on the query's own module, the modules its imports reach, the
 parts of the emission contract it reads, the target and the literal policy.
 When a project emits a statement, another module, a comment or the layout
 does not change that statement, though each can still decide whether the
-project emits it. No command or Python function uses this entry yet, and no
-output changes.
+project emits it. `export_bundle` and `load_bundle` compile a bundle's modules
+with it; no other command or Python function does, and no output changes.

@@ -10,6 +10,6 @@ took it for NULL.
 MySQL SQL now writes ``COALESCE(NULLIF((-1.5), `ratio`))`` where the first value
 of a `nullif` is a number computed from constants. A `nullif` whose first value
 is a literal such as `1.5`, a field or a value of another type keeps its SQL, as
-do projects and the other targets, which were right. Not yet repaired is a field
-that an earlier table computes so, such as `k = -1.5`: MySQL merges that table
-into the query and finds the constant again.
+do projects and the other targets, which were right. A table whose column such a
+`nullif` reads as a constant, such as `k = -1.5`, now ends in
+`LIMIT 18446744073709551615`, so that MySQL does not merge it into the query.

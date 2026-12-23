@@ -51,9 +51,6 @@ Totals and averages keep their values, but for these:
 - Over a PostgreSQL `real` column, which only a single file can read, a `sum` is
   now added in double precision. `SUM(x)` added in `real`: it gave 16777216 for
   40 million rows of `1.0`, and it failed past 3.4e38.
-- Over a PostgreSQL integer column that a single file declares `Float`, a `sum` is
-  now a `numeric` with one decimal place, `4.0`, where it was a whole number, and an
-  average of large `bigint` values can show one more decimal place.
 - Over a MySQL `DECIMAL` or `BIGINT` column that a single file declares `Float`,
   the values are still added exactly, but the total is then rounded to a DOUBLE,
   where it was a DECIMAL. `avg` divides that DOUBLE: the average of `0.01`, `0.01`
@@ -64,6 +61,9 @@ Totals and averages keep their values, but for these:
 - Over a PostgreSQL integer column that a single file declares `Float`, a `sum` is
   now a `numeric`, `4294967298.0` where it was the `bigint` `4294967298`, and an
   `avg` of large `bigint` values can show one more decimal place.
+
+MySQL also computes a grouped total that the query does not read, so an overflow
+in one fails a statement there that PostgreSQL answers.
 
 Near 1e308 a partial sum can still leave binary64 where the total or the mean is
 finite. It depends on the order in which the database adds the rows, so one

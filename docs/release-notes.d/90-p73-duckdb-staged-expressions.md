@@ -57,8 +57,7 @@ conditions. The suggestion of `group_key_not_admitted` now says how to
 group by a computed value.
 
 A `Decimal` `sum` or `avg` over JOIN rows or of a value computed in an earlier
-block, `avg` of a `Decimal`, a mixed `Int` and `Float` operation and the
-as-of JOIN form stay refused. Statements that emitted before keep their SQL:
-stages that need one of the new forms take a single query only when one stage
+block, `avg` of a `Decimal` and a mixed `Int` and `Float` operation stay refused.
+Stages that need one of the new forms take a single query only when one stage
 refuses it, so a single query that one stage writes, ordered by a selected
-name or with a nested projection as well, keeps its one-stage SQL.
+name or with a nested projection as well, stays in one stage.

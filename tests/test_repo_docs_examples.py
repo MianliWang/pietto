@@ -285,13 +285,65 @@ def test_interop_guide_compiles_the_documented_duckdb_project(tmp_path: Path) ->
     assert query.parameters == (("floor", "Int", False),)
 
 
+def _emit_queries(root: Path, dialect: str, source: str) -> list[str]:
+    """The queries of a page's module, each of which a project emits for ``dialect``."""
+    from pietto.compiler import compile_sql
+
+    shapes = {
+        shape: tuple(
+            (field, kind, bool(null))
+            for field, kind, null in re.findall(
+                r"^    (\w+): (\w+)( \| None)?$", body, re.MULTILINE
+            )
+        )
+        for shape, body in re.findall(
+            r"^shape (\w+):\n((?:    .*\n)+)", source, re.MULTILINE
+        )
+    }
+    contract = json.loads(
+        packages.sources_contract(
+            dialect,
+            *(
+                ("main.pietto", name, shapes[shape])
+                for name, shape in re.findall(
+                    r"^source (\w+): (\w+) = ", source, re.MULTILINE
+                )
+            ),
+        )
+    )
+    protocol = {"postgres": "postgres_extended", "mysql": "mysql_prepared"}
+    contract["environment"].append(
+        {
+            "key": "parameter_protocol",
+            "scope": "statement",
+            "value": protocol[dialect],
+        }
+    )
+    _project(
+        root,
+        'schema_version = 2\n\n[sources]\ninclude = ["*.pietto"]\n',
+        {"main.pietto": source},
+        json.dumps(contract),
+    )
+    names = re.findall(r"^query (\w+)", source, re.MULTILINE)
+    for name in names:
+        emission = compile_sql(
+            root,
+            module="main.pietto",
+            kind="query",
+            name=name,
+            dialect=dialect,
+            emission_contract="contract.json",
+        )
+        assert json.loads(emission.document)["status"] == "VERIFIED", name
+    return names
+
+
 @pytest.mark.parametrize("dialect", ("postgres", "mysql"))
 def test_the_queries_for_what_a_project_refuses_emit(
     dialect: str, tmp_path: Path
 ) -> None:
     """The hint of a blocker sends its reader to these sections of the project page."""
-    from pietto.compiler import compile_sql
-
     page = (REPO_ROOT / "docs/project-package.md").read_text(encoding="utf-8")
     section = page.split("\n### Queries for what a project refuses\n")[1]
     section = section.split("\n## ")[0]
@@ -309,53 +361,7 @@ def test_the_queries_for_what_a_project_refuses_emit(
             # The one way outside the project, a single file.
             emitted += [n for n in single_file.sql(source, dialect) if "_over_" in n]
             continue
-        shapes = {
-            shape: tuple(
-                (field, kind, bool(null))
-                for field, kind, null in re.findall(
-                    r"^    (\w+): (\w+)( \| None)?$", body, re.MULTILINE
-                )
-            )
-            for shape, body in re.findall(
-                r"^shape (\w+):\n((?:    .*\n)+)", source, re.MULTILINE
-            )
-        }
-        contract = json.loads(
-            packages.sources_contract(
-                dialect,
-                *(
-                    ("main.pietto", name, shapes[shape])
-                    for name, shape in re.findall(
-                        r"^source (\w+): (\w+) = ", source, re.MULTILINE
-                    )
-                ),
-            )
-        )
-        protocol = {"postgres": "postgres_extended", "mysql": "mysql_prepared"}
-        contract["environment"].append(
-            {
-                "key": "parameter_protocol",
-                "scope": "statement",
-                "value": protocol[dialect],
-            }
-        )
-        root = _project(
-            tmp_path / str(number),
-            'schema_version = 2\n\n[sources]\ninclude = ["*.pietto"]\n',
-            {"main.pietto": source},
-            json.dumps(contract),
-        )
-        for name in re.findall(r"^query (\w+)", source, re.MULTILINE):
-            emission = compile_sql(
-                root,
-                module="main.pietto",
-                kind="query",
-                name=name,
-                dialect=dialect,
-                emission_contract="contract.json",
-            )
-            assert json.loads(emission.document)["status"] == "VERIFIED", name
-            emitted.append(name)
+        emitted += _emit_queries(tmp_path / str(number), dialect, source)
     assert emitted == [
         "seen_by_level",
         "best_visits",
@@ -363,6 +369,23 @@ def test_the_queries_for_what_a_project_refuses_emit(
         "orders_over_credit",
         "visited_orders",
         "unvisited_orders",
+    ]
+
+
+@pytest.mark.parametrize("dialect", ("postgres", "mysql"))
+def test_the_float_quotients_with_a_named_operand_emit(
+    dialect: str, tmp_path: Path
+) -> None:
+    """The language page gives these queries for operands that MySQL's guard refuses."""
+    page = (REPO_ROOT / "docs/language.md").read_text(encoding="utf-8")
+    section = page.split('<a id="float-division"></a>')[1]
+    section = section.split('<a id="int-division"></a>')[0]
+    source = "\n".join(block for _, _, block in release_notes.examples(section))
+    source = source.replace("postgres.table", f"{dialect}.table")
+    source = source.replace("mysql.table", f"{dialect}.table")
+    assert _emit_queries(tmp_path / "samples", dialect, source)[-2:] == [
+        "scaled",
+        "leading",
     ]
 
 

@@ -113,6 +113,40 @@ fn blocker_suggestions_match_the_oracle() {
     assert!(cases > 4_000, "{cases}");
 }
 
+/// The dump holds no row of PIE-B1003, PIE-B1004 or PIE-B1005, whose texts `named_way` gives.
+#[test]
+fn each_named_way_is_the_suggestion_of_its_code() {
+    for (code, detail, families) in [
+        (
+            "PIE-B1003",
+            "float_operand_parameter_not_admitted",
+            &["mysql"][..],
+        ),
+        (
+            "PIE-B1003",
+            "float_operand_relation_not_admitted",
+            &["mysql"],
+        ),
+        ("PIE-B1003", "comparison_types_not_admitted", BOTH),
+        ("PIE-B1003", "between_types_not_admitted", BOTH),
+        ("PIE-B1003", "membership_types_not_admitted", BOTH),
+        ("PIE-B1004", "decimal_aggregate_range_proof_missing", BOTH),
+        ("PIE-B1004", "sum_range_proof_missing", &["mysql"]),
+        ("PIE-B1004", "text_case_result_bound_missing", &["mysql"]),
+        ("PIE-B1005", "decimal_comparison_parameters_conflict", BOTH),
+    ] {
+        for family in families {
+            assert_eq!(
+                Some(blocker_suggestion(code, detail, Some(family))),
+                named_way(code, detail, Some(family)),
+                "{code}/{detail}/{family}"
+            );
+        }
+    }
+}
+
+const BOTH: &[&str] = &["postgres", "mysql"];
+
 /// How every hint names the single file as the way past a project's refusal.
 const SINGLE_FILE: &str = "emit from a single file, unless the source uses a form that it refuses, \
      such as an imported name, a header parameter or a set operation";
@@ -125,6 +159,7 @@ const SINGLE_FILE: &str = "emit from a single file, unless the source uses a for
 fn named_way(code: &str, detail: &str, family: Option<&str>) -> Option<String> {
     let owner = match detail {
         "decimal_comparison_parameters_conflict" => "PIE-B1005",
+        "text_case_result_bound_missing" => "PIE-B1004",
         _ if detail.ends_with("_range_proof_missing") => "PIE-B1004",
         _ => "PIE-B1003",
     };
@@ -134,15 +169,30 @@ fn named_way(code: &str, detail: &str, family: Option<&str>) -> Option<String> {
     let one = |family: &str| -> Option<String> {
         let mysql = family == "mysql";
         Some(match detail {
-            "float_division_not_admitted" if mysql => "A MySQL project writes each operand of a Float `/` more \
-                 than once, so one that reads a header parameter, a bind-safe literal, `any(...)` or another \
-                 relation, or that nests two quotients, needs a name. Select it as a column of an earlier query, \
-                 or of a `let` block where it reads a header parameter, and write that column in its place. In a \
-                 SELECT item, a `where` or another `let`, but not inside a `let` with `capture` lines, a `let` \
-                 names it too, unless it reads a relation by `scalar`, `exists` or `in`: `let rate = b`, then \
-                 `y / rate`. An `order by` key names the whole quotient: `let share = y / rate`, then `order by \
-                 share`. After an INNER JOIN, a `where` can test the quotient that its `on` refuses. Keep any \
-                 other such quotient in check/plan."
+            "float_operand_parameter_not_admitted" => "MySQL SQL writes each operand of a Float \
+                 `*` or `/` several times, and a query header parameter or a bind-safe literal is \
+                 one read: name it in a `let` first, such as `let r = rate` with `price * r`. A \
+                 JOIN `on`, a `qualify` and a relation `let` with `capture` lines read no such \
+                 `let`: select it there as a column of a relation `let`, such as `let w:` with \
+                 `from t` and `select id, price, r = rate`, and read `w` in place of `t`. A \
+                 literal can also be a column of a table. In a `def`, which holds no `let`, take \
+                 the literal as an argument and pass it `r`."
+                .to_owned(),
+            "float_operand_relation_not_admitted" => "MySQL SQL writes each operand of a Float `*` \
+                 or `/` several times, which this read of another relation does not allow: select \
+                 the read as a column of a table first, such as `table w:` with `from t` and \
+                 `select id, price, rate = 0.5 if id in reduced else 1.0`, and compute `price * \
+                 rate` over `w`. A relation `let` can hold it in place of the table, also where \
+                 the other relation reads a query header parameter, but not an `any(...)` or the \
+                 read of a relation with `capture` lines. Where one with `capture` lines reads \
+                 such a parameter, no table can hold it either: write the operation in each \
+                 branch, such as `price * 0.5 if exists r else price`, or that of a `scalar` \
+                 inside the relation."
+                .to_owned(),
+            "text_case_result_bound_missing" if mysql => "A MySQL project takes `lower` and `upper` of a text of \
+                 at most 16,777,216 characters in the target's encoding and collation. Cut a longer one first, \
+                 such as `upper(substr(lpad(code, width, \"0\"), 1, 100))`, or pad the changed text: \
+                 `lpad(upper(code), width, \"0\")`."
                 .to_owned(),
             "comparison_types_not_admitted" => format!(
                 "Compare two values of one type and carrier. A Date or Timestamp also compares with the \
