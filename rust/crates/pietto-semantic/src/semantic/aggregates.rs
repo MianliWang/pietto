@@ -1849,9 +1849,7 @@ fn _untyped_cause(
             } else if let Some(temporal) =
                 temporal.filter(|_| matches!(node.operator.as_str(), "+" | "-" | "*" | "/" | "%"))
             {
-                format!(
-                    "a {temporal} takes no arithmetic (no {temporal} difference or interval exists)"
-                )
+                format!("a {temporal} takes no arithmetic (no {temporal} interval exists)")
             } else {
                 format!("`{}` of {left} and {right} has no type", node.operator)
             })

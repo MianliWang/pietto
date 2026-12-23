@@ -1924,7 +1924,10 @@ LINES = (
     "    from lines\n"
 )
 TIMESTAMP_PARTS = (
-    "read its parts with year, month, day, hour, minute, date_trunc or date_of"
+    "read its parts with year, quarter, month, day, hour, minute, second, "
+    "microsecond, weekday, day_of_year, iso_year, iso_week, date_trunc or date_of, "
+    "move it by months with add_months, or count the whole months between two "
+    "with months_between"
 )
 TEXT_WITH_TEXT = "compare a Text with a Text, such as a quoted literal"
 NO_DECIMAL_LITERAL = (
@@ -1989,7 +1992,7 @@ NO_DECIMAL_FLOAT = (
             (
                 "PIE-S2105",
                 "Invalid operands for operator -: a Timestamp takes no arithmetic, and "
-                "no Timestamp difference or interval exists; " + TIMESTAMP_PARTS,
+                "no Timestamp interval exists; " + TIMESTAMP_PARTS,
                 TIMESTAMP_PARTS,
             ),
         ),
@@ -2010,12 +2013,23 @@ NO_DECIMAL_FLOAT = (
                 "did you mean `lower`?",
             ),
         ),
+        # `second` is a builtin, which a call in capitals means.
         (
-            "    select id, s = second(seen)\n",
+            "    select id, s = SECOND(seen)\n",
             (
                 "PIE-S2103",
-                "Unknown function: second; year, month, day, hour, minute, date_trunc "
-                "and date_of read a Timestamp's parts, and no Timestamp difference or "
+                "Unknown function: SECOND; write `second(ts)` in lowercase",
+                None,
+            ),
+        ),
+        (
+            "    select id, s = epoch(seen)\n",
+            (
+                "PIE-S2103",
+                "Unknown function: epoch; year, quarter, month, day, hour, minute, "
+                "second, microsecond, weekday, day_of_year, iso_year, iso_week, "
+                "date_trunc and date_of read a Timestamp's parts, months_between counts "
+                "the whole months between two, and no other Timestamp difference or "
                 "interval exists",
                 None,
             ),

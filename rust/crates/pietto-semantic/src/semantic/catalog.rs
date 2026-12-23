@@ -55,6 +55,8 @@ pub static BUILTIN_FUNCTIONS: LazyLock<IndexMap<String, Arc<BuiltinFunction>>> =
             BuiltinFunction::of("date_of", &["Timestamp"], "Date"),
             BuiltinFunction::of("hour", &["Timestamp"], "Int"),
             BuiltinFunction::of("minute", &["Timestamp"], "Int"),
+            BuiltinFunction::of("second", &["Timestamp"], "Int"),
+            BuiltinFunction::of("microsecond", &["Timestamp"], "Int"),
             BuiltinFunction::of("add_months", &["Date", "Int"], "Date"),
             BuiltinFunction::of("matches", &["Text", "Text"], "Bool"),
         ]
@@ -71,6 +73,12 @@ pub const SPECIAL_BUILTIN_FUNCTION_NAMES: &[&str] = &[
     "year",
     "month",
     "day",
+    "quarter",
+    "weekday",
+    "day_of_year",
+    "iso_year",
+    "iso_week",
+    "months_between",
     "round",
     "date_trunc",
     "concat",
@@ -78,9 +86,37 @@ pub const SPECIAL_BUILTIN_FUNCTION_NAMES: &[&str] = &[
     "now",
 ];
 
+/// The calendar parts of a Date or a Timestamp, each an Int (Python's meanings: `weekday` is
+/// Monday 0 to Sunday 6, `iso_year` and `iso_week` are `isocalendar()`'s year and week).
+pub const CIVIL_DATE_PART_NAMES: &[&str] = &[
+    "year",
+    "month",
+    "day",
+    "quarter",
+    "weekday",
+    "day_of_year",
+    "iso_year",
+    "iso_week",
+];
+
 /// py: `semantic/catalog.py:77`
 pub static _NOW: LazyLock<Arc<BuiltinFunction>> =
     LazyLock::new(|| BuiltinFunction::of("now", &[], "Timestamp"));
+
+/// `add_months` of a Timestamp keeps its time of day; the catalog's signature is the Date one,
+/// which also types a None argument.
+pub static _ADD_MONTHS_TIMESTAMP: LazyLock<Arc<BuiltinFunction>> =
+    LazyLock::new(|| BuiltinFunction::of("add_months", &["Timestamp", "Int"], "Timestamp"));
+
+/// Every closed signature of a call of `name` with `arity` arguments: `add_months` also takes a
+/// Timestamp.
+pub fn builtin_signatures(name: &str, arity: i64) -> Vec<Arc<BuiltinFunction>> {
+    let mut found: Vec<_> = builtin_signature(name, arity).into_iter().collect();
+    if name == "add_months" {
+        found.push(_ADD_MONTHS_TIMESTAMP.clone());
+    }
+    found
+}
 
 /// py: `semantic/catalog.py:80` — the closed signature of a call of `name`
 /// with `arity` arguments.

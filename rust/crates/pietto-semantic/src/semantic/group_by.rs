@@ -2143,7 +2143,7 @@ pub fn _type_names(value_type: &Arc<ValueType>) -> BTreeSet<String> {
 /// function gives `node` over operands of the types `operands`; any type for
 /// another part, which no aggregate accepts in its argument.
 pub fn _part_types(ast: &Ast, node: Expr, operands: &[BTreeSet<String>]) -> BTreeSet<String> {
-    use crate::semantic::catalog::BUILTIN_FUNCTIONS;
+    use crate::semantic::catalog::{BUILTIN_FUNCTIONS, builtin_signatures};
 
     match node {
         Expr::UnaryExpr(id) => return _unary_types(&ast.get(id).operator, &operands[0]),
@@ -2152,18 +2152,22 @@ pub fn _part_types(ast: &Ast, node: Expr, operands: &[BTreeSet<String>]) -> BTre
         }
         Expr::CallExpr(id) => {
             if let NameOrDotted::NameExpr(callee) = ast.get(id).callee
-                && let Some(signature) = BUILTIN_FUNCTIONS.get(&ast.get(callee).name)
-                && signature.parameter_types.len() == operands.len()
+                && BUILTIN_FUNCTIONS
+                    .get(&ast.get(callee).name)
+                    .is_some_and(|signature| signature.parameter_types.len() == operands.len())
             {
-                if signature
-                    .parameter_types
-                    .iter()
-                    .zip(operands)
-                    .all(|(parameter, types)| types.contains(parameter))
-                {
-                    return BTreeSet::from([signature.return_type.clone()]);
-                }
-                return BTreeSet::new();
+                let arity = i64::try_from(operands.len()).unwrap_or(i64::MAX);
+                return builtin_signatures(&ast.get(callee).name, arity)
+                    .into_iter()
+                    .filter(|signature| {
+                        signature
+                            .parameter_types
+                            .iter()
+                            .zip(operands)
+                            .all(|(parameter, types)| types.contains(parameter))
+                    })
+                    .map(|signature| signature.return_type.clone())
+                    .collect();
             }
         }
         _ => {}

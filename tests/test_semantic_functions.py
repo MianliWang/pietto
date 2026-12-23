@@ -90,7 +90,8 @@ def test_scalar_functions_keep_their_approved_types() -> None:
 _DATE_TRUNC = (
     "Invalid arguments for function date_trunc: write "
     'date_trunc("month", value) with a Date or Timestamp value; the unit is a '
-    'quoted "year", "month" or "day", or for a Timestamp also "hour" or "minute"'
+    'quoted "year", "quarter", "month", "week" or "day", or for a Timestamp also '
+    '"hour", "minute" or "second"'
 )
 
 
@@ -103,8 +104,12 @@ _DATE_TRUNC = (
             [("PIE-S2104", _DATE_TRUNC), ("PIE-S2102", "Unknown field: month")],
         ),
         ('date_trunc("MONTH", opened_at)', [("PIE-S2104", _DATE_TRUNC)]),
-        ('date_trunc("week", opened_at)', [("PIE-S2104", _DATE_TRUNC)]),
+        ('date_trunc("weeks", opened_at)', [("PIE-S2104", _DATE_TRUNC)]),
+        ('date_trunc("millisecond", opened_at)', [("PIE-S2104", _DATE_TRUNC)]),
         ('date_trunc("hour", opened_on)', [("PIE-S2104", _DATE_TRUNC)]),
+        ('date_trunc("second", opened_on)', [("PIE-S2104", _DATE_TRUNC)]),
+        ('date_trunc("week", opened_on)', []),
+        ('date_trunc("quarter", opened_at)', []),
         ('date_trunc("month", id)', [("PIE-S2104", _DATE_TRUNC)]),
         ('date_trunc("month", opened_on)', []),
         (
@@ -128,6 +133,172 @@ def test_date_trunc_refusals_name_the_quoted_unit(
     )
 
     assert [(d.code, d.message) for d in result.diagnostics] == expected
+
+
+_CALENDAR = (
+    "shape Values:\n"
+    "    id: Int\n"
+    "    opened_on: Date | None\n"
+    "    opened_at: Timestamp\n"
+    "    closed_at: Timestamp | None\n"
+    'source values: Values = postgres.table("values")\n'
+    "table projected:\n"
+    "    from values\n"
+    "    select:\n"
+)
+
+
+def test_calendar_parts_and_months_between_read_dates_and_timestamps() -> None:
+    """Each calendar part is an Int of a Date or a Timestamp (`second` and
+    `microsecond` of a Timestamp), `months_between` an Int of two Dates or two
+    Timestamps, each as nullable as what it reads; the forms the habit hints
+    give check too."""
+    source = _CALENDAR + (
+        "        q = quarter(opened_on)\n"
+        "        wd = weekday(opened_at)\n"
+        "        doy = day_of_year(opened_on)\n"
+        "        iy = iso_year(opened_at)\n"
+        "        iw = iso_week(opened_on)\n"
+        "        s = second(opened_at)\n"
+        "        us = microsecond(closed_at)\n"
+        "        md = months_between(opened_on, opened_on)\n"
+        "        mt = months_between(opened_at, closed_at)\n"
+        "        ms = months_between(opened_at, opened_at)\n"
+        "        sunday_one = (weekday(opened_at) + 1) % 7 + 1\n"
+        "        monday_one = weekday(opened_on) + 1\n"
+    )
+
+    assert check(source).diagnostics == ()
+    assert _types(source) == [
+        ("Int", "nullable"),
+        ("Int", "non_null"),
+        ("Int", "nullable"),
+        ("Int", "non_null"),
+        ("Int", "nullable"),
+        ("Int", "non_null"),
+        ("Int", "nullable"),
+        ("Int", "nullable"),
+        ("Int", "nullable"),
+        ("Int", "non_null"),
+        # Arithmetic over them is of unknown nullability, as `year(x) + 1` is.
+        ("Int", "unknown"),
+        ("Int", "unknown"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("call", "message"),
+    [
+        (
+            "second(opened_on)",
+            "Invalid argument type for function second at position 1: expected "
+            "Timestamp, got Date",
+        ),
+        (
+            "microsecond(id)",
+            "Invalid argument type for function microsecond at position 1: "
+            "expected Timestamp, got Int",
+        ),
+        (
+            "quarter(id)",
+            "Invalid argument type for function quarter at position 1: expected "
+            "Date or Timestamp, got Int",
+        ),
+        (
+            "weekday(opened_at, opened_at)",
+            "Invalid arguments for function weekday: expected 1, got 2",
+        ),
+        ("iso_week()", "Invalid arguments for function iso_week: expected 1, got 0"),
+        (
+            "months_between(opened_on)",
+            "Invalid arguments for function months_between: expected 2, got 1",
+        ),
+        (
+            "months_between(opened_on, 3)",
+            "Invalid argument type for function months_between at position 2: "
+            "expected Date or Timestamp, got Int",
+        ),
+        (
+            "months_between(opened_on, opened_at)",
+            "Invalid arguments for function months_between: expected two Dates or "
+            "two Timestamps, got Date and Timestamp; date_of(ts) gives a "
+            "Timestamp's Date",
+        ),
+    ],
+)
+def test_calendar_parts_and_months_between_refuse_other_arguments(
+    call: str, message: str
+) -> None:
+    result = check(_CALENDAR + f"        value = {call}\n")
+
+    assert [
+        (d.code, d.location.line, d.location.column, d.message, d.suggestion)
+        for d in result.diagnostics
+    ] == [("PIE-S2104", 10, 17, message, None)]
+
+
+_WEEKDAY = "write `weekday(x)`, Monday 0 to Sunday 6"
+_ISO_WEEK = "write `iso_week(x)`, the ISO week 1 to 53"
+_DAY_OF_YEAR = "write `day_of_year(x)`, 1 to 366"
+
+
+# A SQL or pandas calendar part names the Pietto part and how to count as
+# the habit does; the hint is also the JSON suggestion.
+@pytest.mark.parametrize(
+    ("call", "hint"),
+    [
+        (
+            "dayofweek(opened_at)",
+            f"{_WEEKDAY} (pandas `dayofweek`, Python `weekday()`); MySQL "
+            "`DAYOFWEEK`, Sunday 1 to Saturday 7, is `(weekday(x) + 1) % 7 + 1`",
+        ),
+        (
+            "DAYOFWEEK(opened_on)",
+            f"{_WEEKDAY} (pandas `dayofweek`, Python `weekday()`); MySQL "
+            "`DAYOFWEEK`, Sunday 1 to Saturday 7, is `(weekday(x) + 1) % 7 + 1`",
+        ),
+        (
+            "day_of_week(opened_at)",
+            f"{_WEEKDAY} (pandas `day_of_week`, Python `weekday()`)",
+        ),
+        (
+            "dow(opened_at)",
+            f"{_WEEKDAY}; PostgreSQL `dow`, Sunday 0 to Saturday 6, is "
+            "`(weekday(x) + 1) % 7`",
+        ),
+        (
+            "isodow(opened_on)",
+            "write `weekday(x) + 1` for the ISO day of the week, Monday 1 to Sunday "
+            "7; `weekday(x)` is Monday 0 to Sunday 6",
+        ),
+        (
+            "weekofyear(opened_on)",
+            f"{_ISO_WEEK} (MySQL `WEEKOFYEAR`, pandas `weekofyear`), whose year is "
+            "`iso_year(x)`",
+        ),
+        (
+            "WEEKOFYEAR(opened_at)",
+            f"{_ISO_WEEK} (MySQL `WEEKOFYEAR`, pandas `weekofyear`), whose year is "
+            "`iso_year(x)`",
+        ),
+        (
+            "week(opened_at)",
+            f"{_ISO_WEEK} that starts on a Monday, whose year is `iso_year(x)`",
+        ),
+        ("dayofyear(opened_on)", _DAY_OF_YEAR),
+        ("DAYOFYEAR(opened_at)", _DAY_OF_YEAR),
+        ("doy(opened_at)", _DAY_OF_YEAR),
+    ],
+)
+def test_a_calendar_part_habit_names_the_pietto_part(call: str, hint: str) -> None:
+    result = check(_CALENDAR + f"        value = {call}\n")
+
+    assert [
+        (d.code, d.location.line, d.location.column, d.message, d.suggestion)
+        for d in result.diagnostics
+    ] == [
+        ("PIE-S2103", 10, 17, f"Unknown function: {call.split('(')[0]}; {hint}", hint)
+    ]
 
 
 _ROUND = (
@@ -1091,6 +1262,8 @@ def test_lpad_and_add_months_keep_their_types_and_none() -> None:
         "        later = add_months(due, 1)\n"
         "        stamped = add_months(date_of(at), qty)\n"
         "        unset = add_months(None, 1)\n"
+        "        moved = add_months(at, qty)\n"
+        "        unknown_months = add_months(at, None)\n"
     )
 
     assert check(source).diagnostics == ()
@@ -1102,6 +1275,8 @@ def test_lpad_and_add_months_keep_their_types_and_none() -> None:
         ("Date", "nullable"),
         ("Date", "non_null"),
         ("Date", "nullable"),
+        ("Timestamp", "non_null"),
+        ("Timestamp", "nullable"),
     ]
 
 
@@ -1137,11 +1312,16 @@ _RJUST = (
         ('rjust(code, 5, "0")', "PIE-S2103", f"Unknown function: rjust; {_RJUST}"),
         ('code.rjust(5, "0")', "PIE-S2103", f"Unknown function: code.rjust; {_RJUST}"),
         (
-            "add_months(at, 1)",
+            "add_months(qty, 1)",
             "PIE-S2104",
             "Invalid argument type for function add_months at position 1: "
-            "expected Date, got Timestamp; add_months takes a Date, such as "
-            "add_months(date_of(ts), n)",
+            "expected Date or Timestamp, got Int",
+        ),
+        (
+            'add_months(at, "1")',
+            "PIE-S2104",
+            "Invalid argument type for function add_months at position 2: "
+            "expected Int, got Text",
         ),
         (
             'add_months(due, "1")',

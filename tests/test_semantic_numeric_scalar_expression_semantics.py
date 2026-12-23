@@ -112,7 +112,10 @@ def test_unary_numeric_semantics_remain_unchanged(
         ),
         (
             "order_date - amount",
-            "Invalid operands for operator -: a Date takes no arithmetic, and no Date difference or interval exists; read its parts with year, month, day or date_trunc, or move it by months with add_months",
+            "Invalid operands for operator -: a Date takes no arithmetic, and no Date "
+            "interval exists; read its parts with year, quarter, month, day, weekday, "
+            "day_of_year, iso_year, iso_week or date_trunc, move it by months with "
+            "add_months, or count the whole months between two with months_between",
         ),
     ],
 )

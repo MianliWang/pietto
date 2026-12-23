@@ -3394,8 +3394,10 @@ pub fn _argument_factors(
 
 /// py: `_project/project_joined_aggregation.py:2225`
 pub fn _null_propagating_call(name: &str) -> bool {
-    pietto_semantic::semantic::catalog::BUILTIN_FUNCTIONS.contains_key(name)
-        || matches!(name, "sign" | "year" | "month" | "day" | "concat")
+    use pietto_semantic::semantic::catalog::{BUILTIN_FUNCTIONS, CIVIL_DATE_PART_NAMES};
+    BUILTIN_FUNCTIONS.contains_key(name)
+        || CIVIL_DATE_PART_NAMES.contains(&name)
+        || matches!(name, "sign" | "months_between" | "concat")
 }
 
 /// An Int constant of `expression_values` (Python's unbounded `int`): sign and canonical

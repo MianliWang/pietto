@@ -311,9 +311,10 @@ def test_a_null_arithmetic_operand_takes_the_type_of_the_other_operand() -> None
         (
             "order_date * None",
             "*",
-            "a Date takes no arithmetic, and no Date difference or interval exists; "
-            "read its parts with year, month, day or date_trunc, or move it by months "
-            "with add_months",
+            "a Date takes no arithmetic, and no Date interval exists; read its parts "
+            "with year, quarter, month, day, weekday, day_of_year, iso_year, iso_week or "
+            "date_trunc, move it by months with add_months, or count the whole months "
+            "between two with months_between",
         ),
         ("None / status", "/", "numeric operands"),
     ):

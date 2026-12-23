@@ -825,7 +825,7 @@ DECIMAL_FLOAT = "a Decimal does not mix with a Float in `+`, `-` or `*`, here {}
         (
             "",
             "sum(shipped - shipped)",
-            "a Timestamp takes no arithmetic (no Timestamp difference or interval exists)",
+            "a Timestamp takes no arithmetic (no Timestamp interval exists)",
         ),
         ("", "sum(-flag)", "`-` of Text has no type"),
         # Only a `/` with a Decimal operand gets the `/` text.

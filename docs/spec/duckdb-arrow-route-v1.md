@@ -255,8 +255,15 @@ are refused before DuckDB can choose a common type.
 
 - `year`, `month` and `day` read a `Date` or `Timestamp`. `hour`,
   `minute` and `date_of` read a `Timestamp`. `date_trunc` takes a literal
-  unit from the [language](../language.md#expressions) and preserves
-  `Date` or `Timestamp`. `add_months(day, n)` shifts by an integral
+  unit `year`, `month` or `day`, or for a `Timestamp` also `hour` or
+  `minute`, and preserves `Date` or `Timestamp`. The other calendar calls of
+  the [language](../language.md#expressions), the parts `quarter`, `weekday`,
+  `day_of_year`, `iso_year`, `iso_week`, `second` and `microsecond`,
+  `months_between`, `add_months` of a `Timestamp` and the `quarter`, `week`
+  and `second` units, are `duckdb_projection_not_admitted`, in a `where`
+  `duckdb_filter_not_admitted` and as an `order by` key
+  `duckdb_order_not_admitted`.
+  `add_months(day, n)` shifts by an integral
   number of calendar months and clamps the day at month end. DuckDB
   converts the offset to a signed 32-bit month count. These calls compose
   in parameter-free stages, as in `year(day) * 100 + month(day)`,

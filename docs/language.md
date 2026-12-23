@@ -804,6 +804,7 @@ and [DuckDB projects](spec/duckdb-arrow-route-v1.md#admission).
 | `max(a, b)`, `min(a, b)` ([Expressions](#expressions)) | `CASE WHEN` of `<`/`>` and `IS NOT NULL`; `Int`, `Decimal`, `Float`, `Text`, `Date`, `Timestamp`, `UUID`, `Bool` | as PostgreSQL; a `Bool` result arrives as an integer 0, 1 or NULL, as every computed `Bool` does on MySQL | `Int`, `Decimal`, `Float`, `Text`, `Date`, `Timestamp`, `UUID` as their comparison and conditional are; `Bool` refused (PIE-B1003) | as PostgreSQL project, except `Date`, refused (PIE-B1003) |
 | `lpad(s, width, fill)` ([Expressions](#expressions)) | `CASE WHEN length(s) >= width THEN s ELSE lpad(...) END`; a literal width outside the signed 32-bit range refused (PIE-S2385 at check) | `CASE WHEN CHAR_LENGTH(s) >= width THEN s ELSE LPAD(...) END` | emitted for a width proven in the signed 32-bit range; refused otherwise (PIE-B1002, PIE-B1004) | direct reads and literals with width proven in 0 to 256 |
 | `add_months(d, n)` ([Expressions](#expressions)) | `CAST((d + make_interval(months => CAST(n AS integer))) AS date)` | `DATE_ADD(d, INTERVAL n MONTH)` | emitted; a `None` argument refused (PIE-B1003) | as single-file MySQL for a Date and an integer month offset |
+| `quarter`, `weekday`, `day_of_year`, `iso_year`, `iso_week`, `second`, `microsecond`, `months_between`, `add_months` of a `Timestamp`, `date_trunc` units `quarter`, `week` and `second` ([Expressions](#expressions)) | refused (PIE-B1000) | refused (PIE-B1000) | refused (PIE-B1003 `scalar_call_signature_not_admitted`; a unit `date_trunc_unit_not_a_static_supported_text`) | as PostgreSQL project |
 | `now()` ([Expressions](#expressions)) | `(statement_timestamp() AT TIME ZONE 'UTC')`, in SELECT items and WHERE | `UTC_TIMESTAMP(6)`, in SELECT items and WHERE | emitted, compiled and bound as a template | `UTC_TIMESTAMP(6)` in SELECT items and WHERE, including `date_of(now())` |
 | Always-null numbers, D-12 ([Expressions](#expressions)) | typed NULL casts | typed NULL casts | `Int` arithmetic with `None`; `Float` and `Decimal` refused | as PostgreSQL |
 | `Float` equality ([Float values](#float-values)) | comparisons, GROUP BY and direct-column DISTINCT on one source, set forms in projects only | comparisons and GROUP BY. GROUP BY beside a wide `Text` key may split `-0.0` and `0.0` | comparisons, GROUP BY, DISTINCT, ORDER BY, every set form, window `partition by` and `order by`, `string_agg` order keys and FULL JOIN equalities, also over a window `percent_rank` or `cume_dist` result | comparisons with a literal or header parameter, ordering inequalities, `in` and `not in` (a literal list only when its value or all of its options read no row, a read of a let with `capture` lines only as a SELECT item (since `0.1.12`)), `nullif`, relation ORDER BY, single-column DISTINCT on a finite DOUBLE and UNION ALL; `==`, `!=` and `same_value` of two `Float` fields in the qualified same-row, JOIN and `not any(...)` forms, and GROUP BY of one to three keys in the qualified one-source forms, of [Float values](#float-values), and `same_value` in the null-safe JOIN statements of [Expressions](#expressions); the other forms refused (PIE-B1003) |
@@ -4813,10 +4814,20 @@ sign(Int | Decimal) -> Int
 year(Date | Timestamp) -> Int
 month(Date | Timestamp) -> Int
 day(Date | Timestamp) -> Int
+quarter(Date | Timestamp) -> Int
+weekday(Date | Timestamp) -> Int
+day_of_year(Date | Timestamp) -> Int
+iso_year(Date | Timestamp) -> Int
+iso_week(Date | Timestamp) -> Int
 hour(Timestamp) -> Int
 minute(Timestamp) -> Int
+second(Timestamp) -> Int
+microsecond(Timestamp) -> Int
 date_of(Timestamp) -> Date
 add_months(Date, Int) -> Date
+add_months(Timestamp, Int) -> Timestamp
+months_between(Date, Date) -> Int
+months_between(Timestamp, Timestamp) -> Int
 ```
 
 `sign` returns -1, 0 or 1 as an `Int`. D-12 also admits an always-null Float
@@ -4933,10 +4944,12 @@ LIMIT follows its own rules.
 negative `n`. When the day does not exist in the month reached, it is that
 month's last day, and a last day does not stay one: `add_months(d, 1)` is
 2024-02-29 for 2024-01-31 and 2024-03-29 for 2024-02-29. It is `None` when `d`
-or `n` is `None`; a `None` `d` is read as a `Date`. It takes only a `Date`: a
-`Timestamp` is PIE-S2104 `Invalid argument type for function add_months at
-position 1: expected Date, got Timestamp; add_months takes a Date, such as
-add_months(date_of(ts), n)`. PostgreSQL SQL is `CAST((d +
+or `n` is `None`; a `None` `d` is read as a `Date`. A `Timestamp` `t` moves
+the same way and keeps its time of day: `add_months(t, n)` is a `Timestamp`,
+which `check` admits and no target emits yet (see the calendar parts below).
+Any other first argument is PIE-S2104 `Invalid argument type for function
+add_months at position 1: expected Date or Timestamp, got Int`. For a `Date`,
+PostgreSQL SQL is `CAST((d +
 make_interval(months => CAST(n AS integer))) AS date)` (project SQL: `CAST(n AS
 pg_catalog.int4)`), and MySQL SQL is `DATE_ADD(d, INTERVAL n
 MONTH)`; PostgreSQL raises an error for an `n` outside the signed 32-bit range,
@@ -4945,9 +4958,51 @@ Pietto's dates: PostgreSQL gives a later date, MySQL NULL. Project SQL keeps
 the `Date` carrier. A nullable date or month offset propagates NULL.
 A literal `None` in place of a typed offset is refused (PIE-B1003).
 
+The calendar parts read a `Date` or a `Timestamp` as Python does:
+`quarter(x)` is 1 to 4, `weekday(x)` Monday 0 to Sunday 6 (Python
+`weekday()`), `day_of_year(x)` 1 to 366, and `iso_year(x)` and `iso_week(x)`
+the year and week of Python `isocalendar()`: ISO weeks start on a Monday and
+week 1 holds the year's first Thursday, so `iso_year` differs from `year` in a
+few days around New Year (2024-12-30 is ISO week 1 of 2025). `second(t)` is
+the whole seconds 0 to 59 of a `Timestamp` and `microsecond(t)` its fraction
+alone, 0 to 999999 (Python `second` and `microsecond`). Each is an `Int`,
+`None` when its argument is. `months_between(a, b)` of two `Date` or two
+`Timestamp` values is the largest whole `n` for which `add_months(a, n) <= b`,
+negative when `b` is before `a`: 1 from 2024-01-31 to 2024-02-29, and 0 from
+`2024-01-31 10:00:00` to `2024-02-29 09:59:59.999999`. Another argument type is
+PIE-S2104 (`Invalid argument type for function quarter at position 1:
+expected Date or Timestamp, got Int`, `... second ... expected Timestamp, got
+Date`), and so is a `Date` beside a `Timestamp` (`Invalid arguments for
+function months_between: expected two Dates or two Timestamps, got Date and
+Timestamp; date_of(ts) gives a Timestamp's Date`). A part's SQL or pandas
+spelling is PIE-S2103 with a hint, which is also the JSON `suggestion`, that
+names the Pietto part and how to count as that spelling does: `dayofweek`,
+`day_of_week`, `dow` and `isodow` name `weekday(x)` (MySQL `DAYOFWEEK` is
+`(weekday(x) + 1) % 7 + 1`, PostgreSQL `dow` `(weekday(x) + 1) % 7` and
+`isodow` `weekday(x) + 1`), `weekofyear` and `week` name `iso_week(x)`, and
+`dayofyear` and `doy` name `day_of_year(x)`.
+
+`check` admits these calls, `add_months` of a `Timestamp` and the `quarter`,
+`week` and `second` units of `date_trunc` in single files and projects, and
+the editor reports and completes them as `check` does; no target emits them
+yet. Single-file `emit-sql` refuses them (PIE-B1000: `Unsupported PostgreSQL
+function call: quarter`, `PostgreSQL function add_months has an invalid typed
+shape`, `... date_trunc unit is unsupported`, the MySQL texts alike, and
+`SQLite single-file SQL has no function weekday yet`), and project `emit-sql`
+blocks them with PIE-B1003, whose detail is that of their position: as a
+SELECT item `scalar_call_signature_not_admitted` or, for a unit,
+`date_trunc_unit_not_a_static_supported_text` on PostgreSQL and MySQL,
+`duckdb_projection_not_admitted` on DuckDB and `sqlite_expression_not_admitted`
+on SQLite, and elsewhere the detail that position gives, such as
+`duckdb_filter_not_admitted` in a DuckDB WHERE, `sqlite_order_not_admitted` in
+a SQLite ORDER BY or `order_expression_requires_established_port` in a
+PostgreSQL or MySQL ORDER BY.
+
 A `def lpad` or `def add_months` is PIE-S2398 with a suggestion to rename it
 (see the def section), and a `constraint` or `derive` of either name no longer
-makes a call of that name PIE-S2103: the call means the built-in.
+makes a call of that name PIE-S2103: the call means the built-in. A def named
+`second`, `microsecond`, `quarter`, `weekday`, `day_of_year`, `iso_year`,
+`iso_week` or `months_between` is PIE-S2398 with a rename suggestion too.
 
 `now()` takes no argument and is a `Timestamp` that is never None: the start
 of the running SQL statement in UTC, without a time zone, with microseconds.
@@ -5084,9 +5139,11 @@ Float and a Decimal alike, as PostgreSQL rounds a `numeric`: `round(2.5)` is 3
 and `round(-2.5)` is -3. This differs from Python, whose `round` takes a tie
 to the even neighbour: `round(2.5) == 2`, also for a `Decimal` under the
 default context.
-`date_trunc` accepts `year`, `month`, or `day` for Date values, and additionally
-`hour` or `minute` for Timestamp values. These calls preserve the operand's
-nullability.
+`date_trunc` accepts `year`, `quarter`, `month`, `week` (the ISO week, from its
+Monday) or `day` for Date values, and additionally `hour`, `minute` or
+`second` for Timestamp values; `check` admits `quarter`, `week` and `second`,
+which no target emits yet (see the calendar parts above). These calls
+preserve the operand's nullability.
 MySQL project SQL casts the rounded Decimal to its statically derived
 `DECIMAL(p, s)` so binding the digits argument keeps the same result
 width. For example, `round(price, 1)` on `Decimal(9, 2)` yields

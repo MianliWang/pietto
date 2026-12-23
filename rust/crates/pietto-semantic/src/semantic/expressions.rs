@@ -47,7 +47,10 @@ use crate::semantic::aggregates::{
     quantile_fraction_diagnostic, semantic_aggregate_call_name,
     semantic_projection_aggregate_result_value_type,
 };
-use crate::semantic::catalog::{BuiltinFunction, builtin_signature, is_builtin_function_name};
+use crate::semantic::catalog::{
+    _ADD_MONTHS_TIMESTAMP, BuiltinFunction, CIVIL_DATE_PART_NAMES, builtin_signature,
+    is_builtin_function_name,
+};
 use crate::semantic::constructor_calls::written_extremum;
 use crate::semantic::model::{
     EffectiveNullability, ResolvedType, RowField, RowSchema, TypeKind, ValueType, ValueTypeKind,
@@ -4491,13 +4494,17 @@ pub fn _binary_value_type(
             Some(temporal) if arithmetic && expected == "numeric operands" => {
                 let (rule, hint) = if _is_builtin(&temporal, "Timestamp") {
                     (
-                        "a Timestamp takes no arithmetic, and no Timestamp difference or interval exists",
-                        "read its parts with year, month, day, hour, minute, date_trunc or date_of",
+                        "a Timestamp takes no arithmetic, and no Timestamp interval exists",
+                        "read its parts with year, quarter, month, day, hour, minute, second, microsecond, \
+                         weekday, day_of_year, iso_year, iso_week, date_trunc or date_of, move it by months \
+                         with add_months, or count the whole months between two with months_between",
                     )
                 } else {
                     (
-                        "a Date takes no arithmetic, and no Date difference or interval exists",
-                        "read its parts with year, month, day or date_trunc, or move it by months with add_months",
+                        "a Date takes no arithmetic, and no Date interval exists",
+                        "read its parts with year, quarter, month, day, weekday, day_of_year, iso_year, \
+                         iso_week or date_trunc, move it by months with add_months, or count the whole \
+                         months between two with months_between",
                     )
                 };
                 _ruled_operands_diagnostic(ast, whole, rule, hint)
@@ -5483,7 +5490,7 @@ pub fn _call_value_type(
         return unknown();
     }
 
-    if matches!(function_name.as_str(), "sign" | "year" | "month" | "day")
+    if (function_name == "sign" || CIVIL_DATE_PART_NAMES.contains(&function_name.as_str()))
         && argument_types
             .iter()
             .any(|argument_type| argument_type.kind == ValueTypeKind::Unknown)
@@ -5521,13 +5528,23 @@ pub fn _call_value_type(
             type_expansions,
         );
     }
-    if matches!(function_name.as_str(), "year" | "month" | "day") {
+    if CIVIL_DATE_PART_NAMES.contains(&function_name.as_str()) {
         return _civil_date_part_value_type(
             ast,
             expression,
             &argument_types,
             diagnostics,
             type_expansions,
+        );
+    }
+    if function_name == "months_between" {
+        return _months_between_value_type(
+            ast,
+            expression,
+            &argument_types,
+            diagnostics,
+            type_expansions,
+            explained,
         );
     }
     if function_name == "round" {
@@ -5627,6 +5644,7 @@ pub fn _call_value_type(
         value_types,
         &nulls,
     );
+    let signature = _overload_signature(ast, signature, &argument_types, type_expansions);
     if function_name == "abs" {
         // `abs` keeps an Int, Float or Decimal argument's type, so over an
         // argument of unknown type that no error explains it is a number of
@@ -5692,6 +5710,25 @@ pub fn _call_value_type(
     _builtin_value_type(&signature.return_type, _join_nullability(&nullabilities))
 }
 
+/// The signature of `signature`'s function that a call with `argument_types` takes: a Timestamp
+/// moves by whole months too, keeping its time of day; the catalog's Date signature types the
+/// rest, a None argument included.
+fn _overload_signature(
+    ast: &Ast,
+    signature: Arc<BuiltinFunction>,
+    argument_types: &[Arc<ValueType>],
+    type_expansions: Option<&TypeExpansions>,
+) -> Arc<BuiltinFunction> {
+    if signature.name == "add_months"
+        && argument_types
+            .first()
+            .is_some_and(|first| _is_canonical_builtin(ast, first, "Timestamp", type_expansions))
+    {
+        return _ADD_MONTHS_TIMESTAMP.clone();
+    }
+    signature
+}
+
 /// py: `semantic/expressions.py:4687`
 #[must_use]
 pub fn _builtin_argument_mismatch(
@@ -5725,10 +5762,12 @@ pub fn _builtin_argument_mismatch(
         }
         let expected = if signature.name == "abs" {
             "Int, Float or Decimal"
+        } else if signature.name == "add_months" && position == 1 {
+            "Date or Timestamp"
         } else {
             expected_name.as_str()
         };
-        let mut diagnostic = _wrong_argument_type_diagnostic(
+        let diagnostic = _wrong_argument_type_diagnostic(
             ast,
             expression,
             signature,
@@ -5736,17 +5775,6 @@ pub fn _builtin_argument_mismatch(
             expected,
             &argument_type.resolved_type.name,
         );
-        if signature.name == "add_months"
-            && position == 1
-            && _is_canonical_builtin(ast, argument_type, "Timestamp", type_expansions)
-        {
-            let mut message = diagnostic.message.clone();
-            message.push_str("; add_months takes a Date, such as add_months(date_of(ts), n)");
-            diagnostic = Arc::new(Diagnostic {
-                message,
-                ..(*diagnostic).clone()
-            });
-        }
         return Some((position, diagnostic));
     }
     None
@@ -5839,6 +5867,9 @@ pub fn null_arithmetic_argument_diagnostics(
         }) {
             continue;
         }
+        // The signature and parameters that typed the call, so that the error found is the
+        // reported one.
+        let signature = _overload_signature(ast, signature, &argument_types, type_expansions);
         let mismatch =
             _builtin_argument_mismatch(ast, call, &signature, &argument_types, type_expansions)
                 .or_else(|| {
@@ -5846,7 +5877,7 @@ pub fn null_arithmetic_argument_diagnostics(
                         ast,
                         call,
                         &argument_types,
-                        &signature.parameter_types,
+                        &_number_parameters(&signature.name, Some(signature.as_ref()))?,
                     )
                 });
         if let Some((position, diagnostic)) = mismatch
@@ -5883,8 +5914,10 @@ pub fn condition_value_type(
     };
     let name = _callee_name(ast, call);
     let arguments = ast.get(call).arguments.len();
-    let result = if matches!(name.as_str(), "sign" | "year" | "month" | "day") {
+    let result = if name == "sign" || CIVIL_DATE_PART_NAMES.contains(&name.as_str()) {
         (arguments == 1).then(|| "Int".to_owned())
+    } else if name == "months_between" {
+        (arguments == 2).then(|| "Int".to_owned())
     } else {
         builtin_call_signature(ast, shadows, call)
             .filter(|signature| signature.parameter_types.len() == arguments)
@@ -6179,12 +6212,8 @@ pub fn _number_call_type(
         return value_type;
     }
     let signature = builtin_call_signature(ast, shadows, expression);
-    let parameters: Option<Vec<String>> = if matches!(name.as_str(), "year" | "month" | "day") {
-        Some(vec!["Date or Timestamp".to_owned()])
-    } else {
-        signature.map(|signature| signature.parameter_types.clone())
-    };
-    let Some(parameters) = parameters.filter(|parameters| parameters.len() == arguments.len())
+    let Some(parameters) = _number_parameters(&name, signature.as_deref())
+        .filter(|parameters| parameters.len() == arguments.len())
     else {
         return value_type;
     };
@@ -6199,6 +6228,21 @@ pub fn _number_call_type(
         return unknown();
     }
     value_type
+}
+
+/// The parameters `_number_argument_mismatch` checks a call of `name` against: a calendar
+/// call's own, else those of `signature`, its catalog signature.
+fn _number_parameters(name: &str, signature: Option<&BuiltinFunction>) -> Option<Vec<String>> {
+    let civil = || "Date or Timestamp".to_owned();
+    if CIVIL_DATE_PART_NAMES.contains(&name) {
+        Some(vec![civil()])
+    } else if name == "months_between" {
+        Some(vec![civil(), civil()])
+    } else if name == "add_months" {
+        Some(vec![civil(), "Int".to_owned()])
+    } else {
+        signature.map(|signature| signature.parameter_types.clone())
+    }
 }
 
 /// py: `semantic/expressions.py:5146`
@@ -6924,6 +6968,74 @@ pub fn _civil_date_part_value_type(
     _builtin_value_type("Int", argument_type.nullability)
 }
 
+/// `months_between(a, b)`, the largest whole `n` with `add_months(a, n) <= b`: an Int of two
+/// Dates or two Timestamps.
+pub fn _months_between_value_type(
+    ast: &Ast,
+    expression: Id<CallExpr>,
+    argument_types: &[Arc<ValueType>],
+    diagnostics: &mut Diags,
+    type_expansions: Option<&TypeExpansions>,
+    explained: bool,
+) -> Arc<ValueType> {
+    if argument_types.len() != 2 {
+        diagnostics.push(_call_diagnostic(
+            ast,
+            expression,
+            "PIE-S2104",
+            &format!(
+                "Invalid arguments for function months_between: expected 2, got {}",
+                argument_types.len()
+            ),
+        ));
+        return unknown();
+    }
+    let civil = |argument_type: &Arc<ValueType>| {
+        ["Date", "Timestamp"]
+            .into_iter()
+            .find(|name| _is_canonical_builtin(ast, argument_type, name, type_expansions))
+    };
+    for (index, argument_type) in argument_types.iter().enumerate() {
+        if argument_type.kind == ValueTypeKind::Known && civil(argument_type).is_none() {
+            diagnostics.push(_call_diagnostic(
+                ast,
+                expression,
+                "PIE-S2104",
+                &format!(
+                    "Invalid argument type for function months_between at position {}: expected Date or Timestamp, got {}",
+                    index + 1,
+                    argument_type.resolved_type.name
+                ),
+            ));
+            return unknown();
+        }
+    }
+    let (start, stop) = (&argument_types[0], &argument_types[1]);
+    if start.kind == ValueTypeKind::Unknown || stop.kind == ValueTypeKind::Unknown {
+        return if explained {
+            unknown()
+        } else {
+            _builtin_value_type("Int", EffectiveNullability::Unknown)
+        };
+    }
+    if civil(start) != civil(stop) {
+        diagnostics.push(_call_diagnostic(
+            ast,
+            expression,
+            "PIE-S2104",
+            &format!(
+                "Invalid arguments for function months_between: expected two Dates or two Timestamps, got {} and {}; date_of(ts) gives a Timestamp's Date",
+                start.resolved_type.name, stop.resolved_type.name
+            ),
+        ));
+        return unknown();
+    }
+    _builtin_value_type(
+        "Int",
+        _join_nullability(&[start.nullability, stop.nullability]),
+    )
+}
+
 /// A literal an admitted `let` chain ends at (`_static_literal`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StaticLiteral {
@@ -7070,28 +7182,25 @@ pub fn _date_trunc_value_type(
         Some(StaticLiteral::Str(text)) => Some(text.as_str()),
         _ => None,
     };
+    // `week` is the ISO week, from its Monday.
+    let date_unit = |unit| matches!(unit, "year" | "quarter" | "month" | "week" | "day");
+    let timestamp_unit = |unit| date_unit(unit) || matches!(unit, "hour" | "minute" | "second");
     if let Some(unit) = unit_text {
-        if _is_canonical_builtin(ast, value, "Date", type_expansions)
-            && matches!(unit, "year" | "month" | "day")
-        {
+        if _is_canonical_builtin(ast, value, "Date", type_expansions) && date_unit(unit) {
             return _builtin_value_type("Date", value.nullability);
         }
-        if _is_canonical_builtin(ast, value, "Timestamp", type_expansions)
-            && matches!(unit, "year" | "month" | "day" | "hour" | "minute")
-        {
+        if _is_canonical_builtin(ast, value, "Timestamp", type_expansions) && timestamp_unit(unit) {
             return _builtin_value_type("Timestamp", value.nullability);
         }
     }
     // A known unit beside a value of unknown type, such as a refused aggregate,
     // has nothing to rewrite in this call.
-    let hint = if unit_text
-        .is_some_and(|unit| matches!(unit, "year" | "month" | "day" | "hour" | "minute"))
-        && value.kind == ValueTypeKind::Unknown
-    {
+    let hint = if unit_text.is_some_and(timestamp_unit) && value.kind == ValueTypeKind::Unknown {
         ""
     } else {
         ": write date_trunc(\"month\", value) with a Date or Timestamp value; the unit is a quoted \
-         \"year\", \"month\" or \"day\", or for a Timestamp also \"hour\" or \"minute\""
+         \"year\", \"quarter\", \"month\", \"week\" or \"day\", or for a Timestamp also \"hour\", \
+         \"minute\" or \"second\""
     };
     diagnostics.push(_call_diagnostic(
         ast,
@@ -8136,6 +8245,39 @@ pub static _AGGREGATE_NAMES: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
 });
 /// py: `semantic/expressions.py:6789`
 pub const _CONDITIONAL_HABITS: &[&str] = &["count_if", "countif", "sum_if", "sumif"];
+/// Calendar part names of SQL and pandas, each with the Pietto part it means.
+pub const _CALENDAR_PART_HABITS: &[(&str, &str)] = &[
+    (
+        "dayofweek",
+        "write `weekday(x)`, Monday 0 to Sunday 6 (pandas `dayofweek`, Python `weekday()`); MySQL \
+         `DAYOFWEEK`, Sunday 1 to Saturday 7, is `(weekday(x) + 1) % 7 + 1`",
+    ),
+    (
+        "day_of_week",
+        "write `weekday(x)`, Monday 0 to Sunday 6 (pandas `day_of_week`, Python `weekday()`)",
+    ),
+    (
+        "dow",
+        "write `weekday(x)`, Monday 0 to Sunday 6; PostgreSQL `dow`, Sunday 0 to Saturday 6, is \
+         `(weekday(x) + 1) % 7`",
+    ),
+    (
+        "isodow",
+        "write `weekday(x) + 1` for the ISO day of the week, Monday 1 to Sunday 7; `weekday(x)` is \
+         Monday 0 to Sunday 6",
+    ),
+    (
+        "weekofyear",
+        "write `iso_week(x)`, the ISO week 1 to 53 (MySQL `WEEKOFYEAR`, pandas `weekofyear`), whose year \
+         is `iso_year(x)`",
+    ),
+    (
+        "week",
+        "write `iso_week(x)`, the ISO week 1 to 53 that starts on a Monday, whose year is `iso_year(x)`",
+    ),
+    ("dayofyear", "write `day_of_year(x)`, 1 to 366"),
+    ("doy", "write `day_of_year(x)`, 1 to 366"),
+];
 /// py: `semantic/expressions.py:6794`
 pub const _SPREAD_HINTS: &[(&str, &str)] = &[
     (
@@ -8328,6 +8470,9 @@ pub static _UNKNOWN_FUNCTION_HINTS: LazyLock<IndexMap<&'static str, String>> = L
             &["today", "date.today"],
             "write `date_of(now())`, the UTC date when the query runs",
         );
+        for &(name, hint) in _CALENDAR_PART_HABITS {
+            put(&[name], hint);
+        }
         put(&["in_range"], "write the half-open range `a <= ts < b`");
         put(
             &["ranges_overlap"],
@@ -8337,9 +8482,9 @@ pub static _UNKNOWN_FUNCTION_HINTS: LazyLock<IndexMap<&'static str, String>> = L
             &["rjust"],
             "write `lpad(s, width, fill)`, which pads like Python `str.rjust` and never truncates",
         );
+        put(&["second"], "write `second(ts)` in lowercase");
         put(
             &[
-                "second",
                 "epoch",
                 "date_diff",
                 "datediff",
@@ -8348,8 +8493,9 @@ pub static _UNKNOWN_FUNCTION_HINTS: LazyLock<IndexMap<&'static str, String>> = L
                 "extract",
                 "age",
             ],
-            "year, month, day, hour, minute, date_trunc and date_of read a Timestamp's parts, and no Timestamp \
-         difference or interval exists",
+            "year, quarter, month, day, hour, minute, second, microsecond, weekday, day_of_year, \
+         iso_year, iso_week, date_trunc and date_of read a Timestamp's parts, months_between counts \
+         the whole months between two, and no other Timestamp difference or interval exists",
         );
         put(
             &["int"],
@@ -8585,7 +8731,10 @@ pub fn _unknown_function_diagnostic(
         Some(hint) => format!("Unknown function: {function_name}; {hint}"),
     };
     let diagnostic = _call_diagnostic(ast, expression, "PIE-S2103", &message);
-    if _CONDITIONAL_HABITS.contains(&lowered.as_str())
+    if _CALENDAR_PART_HABITS
+        .iter()
+        .any(|(name, _)| *name == lowered)
+        || _CONDITIONAL_HABITS.contains(&lowered.as_str())
         || _DISTINCT_COUNT_HABITS.contains(&lowered.as_str())
         || lowered == "set"
         || _ORDERED_VALUE_HABITS.contains(&lowered.as_str())

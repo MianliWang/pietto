@@ -27,9 +27,10 @@ blockers of a JOIN and the INNER JOIN below; the message, the JSON `suggestion`
   `Decimal` beside a `Float` (beside a `Float` literal, the way past the
   missing Decimal literal; beside any other `Float`, that no form mixes them);
   arithmetic on a `Date` or `Timestamp` names the functions that read its
-  parts and says that no difference or interval exists; `Float(x)` of a
-  `Decimal` says that no conversion from `Decimal` exists, and a `Float(x)` or
-  `Text(x)` refusal no longer suggests the form it refuses.
+  parts, `add_months` and `months_between`, and says that no interval exists;
+  `Float(x)` of a `Decimal` says that no conversion from `Decimal` exists,
+  and a `Float(x)` or `Text(x)` refusal no longer suggests the form it
+  refuses.
 - PIE-S2103 and PIE-S2102 suggest the one function or visible field a
   misspelled name is close to (``Unknown field: c.c_mktsegmnt; did you mean
   `c.c_mktsegment`?``), in single files and projects; the functions are the
@@ -44,9 +45,9 @@ blockers of a JOIN and the INNER JOIN below; the message, the JSON `suggestion`
   `doy`, `eomonth`, `in`, `int2le`, `int4le`, `int8le`, `ln`, `log`,
   `loread`, `ltrim`, `mad`, `map`, `pow`, `power`, `rand`, `row`, `rpad`,
   `rtrim`, `sem`, `to_number`, `wavg`); `cast`, `mid` and `btrim` name the
-  Pietto spelling. PIE-S2103 also explains `second`,
-  `epoch`, `date_diff` and the other time functions Pietto lacks, and
-  `Int(x)`. A window over a grouped query that partitions by a computed `let`
+  Pietto spelling. PIE-S2103 also explains `epoch`, `date_diff` and the
+  other time functions Pietto lacks, `SECOND(ts)` (write `second` in
+  lowercase), and `Int(x)`. A window over a grouped query that partitions by a computed `let`
   that is one of its GROUP BY keys says to stage the key in an earlier query.
 - PIE-S2318 says to group the field or, where `max` takes its type, to
   aggregate it, PIE-S2308 in a WHERE names

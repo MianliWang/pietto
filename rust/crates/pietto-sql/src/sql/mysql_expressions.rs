@@ -1341,6 +1341,16 @@ pub fn _render_call(expression: &Arc<CallIR>) -> SqlResultOf<String> {
                 "CASE WHEN CHAR_LENGTH({text}) >= {width} THEN {text} ELSE LPAD({text}, {width}, {fill}) END"
             )
         }
+        // A Timestamp's month arithmetic has no form here yet.
+        ("add_months", _)
+            if [&whole, &expression.arguments[0]]
+                .into_iter()
+                .any(|value| _builtin_type_name(value) == Some("Timestamp")) =>
+        {
+            return Err(mysql_error(
+                "MySQL function add_months has an invalid typed shape",
+            ));
+        }
         // MySQL clamps the day to the end of a shorter month.
         ("add_months", [date, months]) => format!("DATE_ADD({date}, INTERVAL {months} MONTH)"),
         // MySQL types YEAR(x) as its unsigned YEAR (1901-2155), which a table

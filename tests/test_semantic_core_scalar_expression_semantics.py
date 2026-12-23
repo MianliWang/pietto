@@ -482,22 +482,31 @@ def test_a_null_number_fits_beside_numbers_as_the_database_reads_it(
 
 @pytest.mark.parametrize("grouped", [False, True], ids=["global", "grouped"])
 @pytest.mark.parametrize(
-    ("argument", "function", "position", "actual"),
+    ("argument", "function", "position", "expected", "actual"),
     [
-        ("trim(None + n)", "trim", 1, "Int"),
-        ("trim(-(None + n))", "trim", 1, "Int"),
-        ("trim(abs(None + n))", "trim", 1, "Int"),
-        ("lower(None % age)", "lower", 1, "Int"),
-        ('replace("x", None + n, "y")', "replace", 2, "Int"),
-        ("trim(None + d)", "trim", 1, "Decimal"),
-        ("trim(None / d)", "trim", 1, "numeric"),
-        ("trim(abs(None / d))", "trim", 1, "numeric"),
-        ('replace(None / d, "x", "y")', "replace", 1, "numeric"),
-        ('replace(d / 2, None + n, "y")', "replace", 2, "Int"),
+        ("trim(None + n)", "trim", 1, "Text", "Int"),
+        ("trim(-(None + n))", "trim", 1, "Text", "Int"),
+        ("trim(abs(None + n))", "trim", 1, "Text", "Int"),
+        ("lower(None % age)", "lower", 1, "Text", "Int"),
+        ('replace("x", None + n, "y")', "replace", 2, "Text", "Int"),
+        ("trim(None + d)", "trim", 1, "Text", "Decimal"),
+        ("trim(None / d)", "trim", 1, "Text", "numeric"),
+        ("trim(abs(None / d))", "trim", 1, "Text", "numeric"),
+        ('replace(None / d, "x", "y")', "replace", 1, "Text", "numeric"),
+        ('replace(d / 2, None + n, "y")', "replace", 2, "Text", "Int"),
+        # Each `add_months` signature, and a number where either takes its first argument.
+        ("add_months(day, None + 1.5)", "add_months", 2, "Int", "Float"),
+        ("add_months(at, None + 1.5)", "add_months", 2, "Int", "Float"),
+        ("add_months(None / d, 1)", "add_months", 1, "Date or Timestamp", "numeric"),
     ],
 )
 def test_aggregate_keeps_the_scalar_error_from_typed_null_arithmetic(
-    grouped: bool, argument: str, function: str, position: int, actual: str
+    grouped: bool,
+    argument: str,
+    function: str,
+    position: int,
+    expected: str,
+    actual: str,
 ) -> None:
     source = (
         "type Age = Int\n"
@@ -506,6 +515,8 @@ def test_aggregate_keeps_the_scalar_error_from_typed_null_arithmetic(
         "    n: Int | None\n"
         "    age: Age\n"
         "    d: Decimal(10, 2)\n"
+        "    day: Date\n"
+        "    at: Timestamp\n"
         'source rows: Row = postgres.table("rows")\n'
         "table selected:\n"
         "    from rows\n"
@@ -515,8 +526,8 @@ def test_aggregate_keeps_the_scalar_error_from_typed_null_arithmetic(
     assert _located(check(source)) == [
         (
             "PIE-S2104",
-            f"Invalid argument type for function {function} at position {position}: expected Text, got {actual}",
-            12 if grouped else 11,
+            f"Invalid argument type for function {function} at position {position}: expected {expected}, got {actual}",
+            14 if grouped else 13,
             19,
         )
     ]

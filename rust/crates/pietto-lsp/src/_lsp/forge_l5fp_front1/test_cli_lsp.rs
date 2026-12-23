@@ -1068,8 +1068,9 @@ fn completion_oracle() -> Vec<J> {
         when where window";
     let classes = "Any Bool Bytes Date Decimal Float Int Json Text Timestamp UUID";
     let functions = "abs add_months coalesce concat contains date_of date_trunc day
-        ends_with hour len lower lpad matches minute month now nullif replace round
-        same_value sign starts_with substr trim upper year";
+        day_of_year ends_with hour iso_week iso_year len lower lpad matches microsecond
+        minute month months_between now nullif quarter replace round same_value second
+        sign starts_with substr trim upper weekday year";
     let aggregates = "all any avg count count_distinct first last max median min
         pstdev pvariance quantile stddev string_agg sum variance";
     [(keywords, KEYWORD), (classes, CLASS), (functions, FUNCTION), (aggregates, FUNCTION)]

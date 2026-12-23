@@ -7801,9 +7801,24 @@ fn _scalar_call_type(
         let first = arguments.first().ok_or(SchemaError::Python("IndexError"))?;
         result = _retyped(&first.resolved_type, nullability);
     } else {
-        let signature = pietto_semantic::semantic::catalog::builtin_signature(token, n as i64);
-        let special = ["sign", "year", "month", "day"].contains(&token);
+        use pietto_semantic::semantic::catalog::CIVIL_DATE_PART_NAMES;
+        let civil_part = CIVIL_DATE_PART_NAMES.contains(&token);
+        let special = civil_part || token == "sign" || token == "months_between";
         let name = |position: usize| arguments[position].resolved_type.name.as_str();
+        let fits = |signature: &pietto_semantic::semantic::catalog::BuiltinFunction| {
+            n == signature.parameter_types.len()
+                && arguments
+                    .iter()
+                    .zip(&signature.parameter_types)
+                    .all(|(argument, expected)| argument.resolved_type.name == *expected)
+        };
+        // The signature the arguments fit, as `add_months` of a Timestamp, else the first.
+        let signatures = pietto_semantic::semantic::catalog::builtin_signatures(token, n as i64);
+        let signature = signatures
+            .iter()
+            .find(|signature| fits(signature))
+            .or(signatures.first())
+            .cloned();
         let c5_kept = token == "round"
             && (n == 1 || n == 2)
             && ["Decimal", "Float"].contains(&name(0))
@@ -7814,18 +7829,13 @@ fn _scalar_call_type(
                 && ["Date", "Timestamp"].contains(&name(1));
         // `abs` keeps an Int or Float argument's type.
         let kept = token == "abs" && n == 1 && ["Int", "Float"].contains(&name(0));
-        let fits = |signature: &pietto_semantic::semantic::catalog::BuiltinFunction| {
-            n == signature.parameter_types.len()
-                && arguments
-                    .iter()
-                    .zip(&signature.parameter_types)
-                    .all(|(argument, expected)| argument.resolved_type.name == *expected)
-        };
         if !(kept
             || c5_kept
             || token == "sign" && n == 1 && ["Int", "Decimal"].contains(&name(0))
-            || ["year", "month", "day"].contains(&token)
-                && n == 1
+            || civil_part && n == 1 && ["Date", "Timestamp"].contains(&name(0))
+            || token == "months_between"
+                && n == 2
+                && name(0) == name(1)
                 && ["Date", "Timestamp"].contains(&name(0))
             || signature.as_deref().is_some_and(fits))
         {

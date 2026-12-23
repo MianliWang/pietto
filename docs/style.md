@@ -1371,7 +1371,7 @@ Comments start with `#`, as in Python. `--` does not start a comment:
 | `group by date_trunc("month", d)`, `group by month = date_trunc(...)` | `month = date_trunc("month", d)` in the `select` of one query, then `group by month` in a query that reads it with `from` | `group by` lists names (PIE-P1000 names this route); a single file cannot group by a computed `let` yet (PIE-S2102, PIE-S2329) |
 | `round(avg(x), 2)`, `sum(x) / count()` | `mean = avg(x)` in one query, then `round(mean, 2)` in a query that reads it with `from` | an aggregate is a whole `select` item (PIE-S2310, whose hint names this route); digits need a Decimal `x`, since the `avg` of an Int or Float is a Float |
 | `round(ratio, 2)` with `ratio: Float` | declare the field `Decimal(p, s)`, such as `Decimal(12, 4)`, to round to digits; `round(ratio)` rounds a Float to a whole number | `round` takes digits only for a Decimal (PIE-S2104 names both forms) |
-| `date_trunc(month, d)`, `date_trunc("MONTH", d)` | `date_trunc("month", d)` | the unit is quoted lowercase Text: `"year"`, `"month"`, `"day"`, and for a Timestamp `"hour"`, `"minute"` (PIE-S2104) |
+| `date_trunc(month, d)`, `date_trunc("MONTH", d)` | `date_trunc("month", d)` | the unit is quoted lowercase Text: `"year"`, `"quarter"`, `"month"`, `"week"`, `"day"`, and for a Timestamp `"hour"`, `"minute"`, `"second"` (PIE-S2104); no target emits `"quarter"`, `"week"` or `"second"` yet |
 | `case when ... end` | `a if condition else b` | the conditional is Python's |
 | `&&`, `\|\|`, `!` | `and`, `or`, `not` | `\|\|` does not join text either: write `concat(a, b)` |
 | `a == b` where both may be None | `same_value(a, b)` | `==` is never true when an operand is None; `same_value` is True when both are None |
@@ -1419,7 +1419,8 @@ Comments start with `#`, as in Python. `--` does not start a comment:
 | `lpad(code, 5)` | `lpad(code, 5, " ")` | there is no default fill; the fill is one character written in the call (PIE-S2104) |
 | `LPAD(code, 5, " ")`, `ADD_MONTHS(d, 1)` | `lpad(code, 5, " ")`, `add_months(d, 1)` | built-in names are lowercase (PIE-S2103 `Unknown function: LPAD`) |
 | `d + relativedelta(months=1)`, `DATE_ADD(d, INTERVAL 1 MONTH)` | `add_months(d, 1)` | the day moves to the end of a shorter month, and a month end does not stay one: `add_months(d, 1)` of 2024-02-29 is 2024-03-29 |
-| `add_months(ts, 1)` for a Timestamp | `add_months(date_of(ts), 1)` | `add_months` takes a Date (PIE-S2104) |
+| `add_months(ts, 1)` for a Timestamp | `add_months(date_of(ts), 1)` to emit SQL today | `add_months(ts, 1)` checks and keeps the time of day, but no target emits it yet (PIE-B1000, PIE-B1003) |
+| `d.weekday()`, `DAYOFWEEK(d)`, `dow(d)`, `WEEKOFYEAR(d)`, `DAYOFYEAR(d)` | `weekday(d)`, `(weekday(d) + 1) % 7 + 1`, `(weekday(d) + 1) % 7`, `iso_week(d)`, `day_of_year(d)`; also `quarter(d)`, `iso_year(d)`, `second(ts)`, `microsecond(ts)` and `months_between(a, b)` | Python's meanings: `weekday(d)` is Monday 0 to Sunday 6, where MySQL's `DAYOFWEEK` (Sunday 1 to Saturday 7) and PostgreSQL's `dow` (Sunday 0 to Saturday 6) count from Sunday; PIE-S2103 hints the SQL names, in any letter case; they check, and no target emits them yet |
 | `true`, `null` | `True`, `None` | |
 | `-- note` | `# note` | `--` is a minus sign followed by another |
 

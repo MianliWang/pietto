@@ -158,8 +158,8 @@ ROUND_HINT = (
 )
 DATE_TRUNC_HINT = (
     'Invalid arguments for function date_trunc: write date_trunc("month", value)'
-    ' with a Date or Timestamp value; the unit is a quoted "year", "month" or'
-    ' "day", or for a Timestamp also "hour" or "minute"'
+    ' with a Date or Timestamp value; the unit is a quoted "year", "quarter",'
+    ' "month", "week" or "day", or for a Timestamp also "hour", "minute" or "second"'
 )
 
 
@@ -176,7 +176,7 @@ DATE_TRUNC_HINT = (
         pytest.param(
             'date_trunc("hour", at)', DATE_TRUNC_HINT, id="date-trunc-hour-of-a-date"
         ),
-        pytest.param('date_trunc("week", ts)', DATE_TRUNC_HINT, id="date-trunc-week"),
+        pytest.param('date_trunc("weeks", ts)', DATE_TRUNC_HINT, id="date-trunc-weeks"),
         pytest.param(
             "date_trunc(unit, ts)", DATE_TRUNC_HINT, id="date-trunc-unit-field"
         ),

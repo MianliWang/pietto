@@ -209,7 +209,10 @@ does, and the SQL writes that value in the stored values' width:
 such as `"2024-13-01"` or `"2024-02-29T00:00:00"`, is
 `sqlite_expression_not_admitted`. A `select distinct` that shows either
 type is `sqlite_relation_shape_not_admitted`. Extract `year`, `month` and `day` from
-either type, or `date_of`, `hour` and `minute` from a timestamp. The SQL reads fixed character positions
+either type, or `date_of`, `hour` and `minute` from a timestamp; the other calendar calls
+of the [language](../language.md#expressions), `add_months`, `date_trunc` and
+`months_between` among them, are `sqlite_expression_not_admitted`, and an `order by` key of one is
+`sqlite_order_not_admitted`. The SQL reads fixed character positions
 with `SUBSTR` and casts numeric parts to integers. This preserves the day of
 `2024-02-29 23:59:59.999999` without rounding to the nearest millisecond.
 An invalid value anywhere in a checked source fails the scan, even if a

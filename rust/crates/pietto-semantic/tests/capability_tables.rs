@@ -606,6 +606,10 @@ fn signature_keys_end_in_result_type_and_nullability() {
     }
 }
 
+/// The closed builtins that `check` admits and no target lowers yet: no fact claims them, so a
+/// capability lookup finds them absent, as emission blocks them.
+const CHECK_ONLY: [&str; 2] = ["second", "microsecond"];
+
 /// py: `test_scalar_function_facts_cover_the_closed_builtin_catalog`
 #[test]
 fn scalar_function_facts_cover_the_closed_builtin_catalog() {
@@ -692,9 +696,16 @@ fn scalar_function_facts_cover_the_closed_builtin_catalog() {
         "matches",
         "lpad",
         "add_months",
+        "second",
+        "microsecond",
     ]
     .into();
     assert_eq!(builtins, catalog);
+    assert!(
+        actual
+            .iter()
+            .all(|(_, operation, _)| !CHECK_ONLY.contains(&operation.as_str()))
+    );
 }
 
 /// py: `test_unary_operator_fact_is_exact`
@@ -856,6 +867,7 @@ fn scalar_catalog_excludes_aggregates_connectors_and_user_callables() {
     assert!(
         BUILTIN_FUNCTIONS
             .keys()
+            .filter(|name| !CHECK_ONLY.contains(&name.as_str()))
             .all(|name| operations.contains(name.as_str()))
     );
     for name in ["coalesce", "nullif", "sign", "year", "month", "day"] {

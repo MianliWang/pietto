@@ -1740,6 +1740,15 @@ pub fn _render_call(expression: &Arc<CallIR>) -> SqlResultOf<String> {
             )
         }
         "add_months" => {
+            // A Timestamp's month arithmetic has no form here yet.
+            if [&parent, &arguments_ir[0]]
+                .into_iter()
+                .any(|value| _builtin_type_name(value) == Some("Timestamp"))
+            {
+                return Err(value_error(
+                    "PostgreSQL function add_months has an invalid typed shape",
+                ));
+            }
             // A date plus months is a timestamp that PostgreSQL clamps to the end of a shorter month.
             let date = if arguments_ir[0].is_null_literal() {
                 "CAST(NULL AS date)"

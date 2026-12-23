@@ -72,7 +72,39 @@ pub const _NEW_BUILTIN_RENAMES: &[(&str, &str)] = &[
     ),
     (
         "add_months",
-        "Rename this def: `add_months` is now the built-in month arithmetic on Date, and a call to add_months always means it.",
+        "Rename this def: `add_months` is now the built-in month arithmetic on Date and Timestamp, and a call to add_months always means it.",
+    ),
+    (
+        "second",
+        "Rename this def: `second` is now the built-in second of a Timestamp, and a call to second always means it.",
+    ),
+    (
+        "microsecond",
+        "Rename this def: `microsecond` is now the built-in microsecond of a Timestamp, and a call to microsecond always means it.",
+    ),
+    (
+        "quarter",
+        "Rename this def: `quarter` is now the built-in quarter of a Date or Timestamp, and a call to quarter always means it.",
+    ),
+    (
+        "weekday",
+        "Rename this def: `weekday` is now the built-in day of the week of a Date or Timestamp, and a call to weekday always means it.",
+    ),
+    (
+        "day_of_year",
+        "Rename this def: `day_of_year` is now the built-in day of the year of a Date or Timestamp, and a call to day_of_year always means it.",
+    ),
+    (
+        "iso_year",
+        "Rename this def: `iso_year` is now the built-in ISO year of a Date or Timestamp, and a call to iso_year always means it.",
+    ),
+    (
+        "iso_week",
+        "Rename this def: `iso_week` is now the built-in ISO week of a Date or Timestamp, and a call to iso_week always means it.",
+    ),
+    (
+        "months_between",
+        "Rename this def: `months_between` is now the built-in count of whole months between two Dates or two Timestamps, and a call to months_between always means it.",
     ),
     (
         "median",

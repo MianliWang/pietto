@@ -1084,6 +1084,71 @@ def test_a_signature_type_whose_name_has_an_error_of_its_own_is_not_unknown(
     ]
 
 
+_CALENDAR_PROJECT = (
+    "shape Event:\n"
+    "    id: Int\n"
+    "    at: Timestamp\n"
+    "    end_at: Timestamp | None\n"
+    "    on: Date\n"
+    "    event_key = unique(id)\n"
+    'source events: Event = postgres.table("events")\n'
+    "query calendar:\n"
+    "    from events\n"
+    "    select:\n"
+    "        q = quarter(on)\n"
+    "        wd = weekday(end_at)\n"
+    "        doy = day_of_year(at)\n"
+    "        iy = iso_year(on)\n"
+    "        iw = iso_week(at)\n"
+    "        s = second(at)\n"
+    "        us = microsecond(end_at)\n"
+    "        m = months_between(at, end_at)\n"
+    "        later = add_months(at, 1)\n"
+    '        week = date_trunc("week", on)\n'
+    '        tick = date_trunc("second", end_at)\n'
+)
+
+
+def test_a_project_types_the_calendar_calls_as_a_single_file_does(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`check --project` admits the calendar parts, `months_between`,
+    `add_months` of a Timestamp and the new truncation units with the
+    single-file types; a Date beside a Timestamp is the single-file error."""
+    assert _def_check(tmp_path / "ok", capsys, {"main.pietto": _CALENDAR_PROJECT}) == []
+    root = str(tmp_path / "ok" / "project")
+    assert cli.main(["explain", "--project", root, "--format", "json"]) == 0
+    (relation,) = json.loads(capsys.readouterr().out)["relations"]
+    assert [
+        (c["name"], c["type"]["name"], c["nullability"]) for c in relation["columns"]
+    ] == [
+        ("q", "Int", "non_null"),
+        ("wd", "Int", "nullable"),
+        ("doy", "Int", "non_null"),
+        ("iy", "Int", "non_null"),
+        ("iw", "Int", "non_null"),
+        ("s", "Int", "non_null"),
+        ("us", "Int", "nullable"),
+        ("m", "Int", "nullable"),
+        ("later", "Timestamp", "non_null"),
+        ("week", "Date", "non_null"),
+        ("tick", "Timestamp", "nullable"),
+    ]
+    mixed = _CALENDAR_PROJECT.replace(
+        "months_between(at, end_at)", "months_between(on, at)"
+    )
+    assert _def_check(tmp_path / "mixed", capsys, {"main.pietto": mixed}) == [
+        (
+            "PIE-S2104",
+            "main.pietto",
+            18,
+            13,
+            "Invalid arguments for function months_between: expected two Dates or two "
+            "Timestamps, got Date and Timestamp; date_of(ts) gives a Timestamp's Date",
+        )
+    ]
+
+
 def _write(root: Path, relative_path: str, source: str) -> Path:
     path = root / relative_path
     path.parent.mkdir(parents=True, exist_ok=True)

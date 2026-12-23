@@ -384,7 +384,7 @@ def test_only_a_def_named_for_a_new_builtin_is_told_to_rename() -> None:
         (
             "PIE-S2398",
             "Rename this def: `add_months` is now the built-in month arithmetic "
-            "on Date, and a call to add_months always means it.",
+            "on Date and Timestamp, and a call to add_months always means it.",
         ),
         (
             "PIE-S2398",
@@ -411,6 +411,43 @@ def test_only_a_def_named_for_a_new_builtin_is_told_to_rename() -> None:
             "Rename this def: `pstdev` is now the built-in population standard "
             "deviation aggregate, and a call to pstdev always means it.",
         ),
+    ]
+
+
+_CALENDAR_RENAMES = {
+    "second": "the built-in second of a Timestamp",
+    "microsecond": "the built-in microsecond of a Timestamp",
+    "quarter": "the built-in quarter of a Date or Timestamp",
+    "weekday": "the built-in day of the week of a Date or Timestamp",
+    "day_of_year": "the built-in day of the year of a Date or Timestamp",
+    "iso_year": "the built-in ISO year of a Date or Timestamp",
+    "iso_week": "the built-in ISO week of a Date or Timestamp",
+    "months_between": "the built-in count of whole months between two Dates or two "
+    "Timestamps",
+}
+
+
+def test_a_def_named_for_a_calendar_builtin_is_told_to_rename() -> None:
+    """Each calendar builtin is a name a def cannot take, with the rename
+    suggestion; a def of a near name, such as `seconds`, stays a def."""
+    found = diagnostics(
+        "".join(f"def {name}(a: Int) -> Int: return a\n" for name in _CALENDAR_RENAMES)
+        + "def seconds(a: Int) -> Int: return a\n",
+        "m.pietto",
+    )
+    assert [
+        (d.code, d.location.line, d.location.column, d.message, d.suggestion)
+        for d in found
+    ] == [
+        (
+            "PIE-S2398",
+            line,
+            1,
+            f"Def {name} has the name of a built-in function; a def cannot shadow one",
+            f"Rename this def: `{name}` is now {meaning}, and a call to {name} "
+            "always means it.",
+        )
+        for line, (name, meaning) in enumerate(_CALENDAR_RENAMES.items(), 1)
     ]
 
 

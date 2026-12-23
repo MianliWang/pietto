@@ -583,6 +583,76 @@ query result:
         assert response(client.received, request_id)["result"] is None
 
 
+def test_calendar_calls_check_in_the_editor_and_complete(tmp_path: Path) -> None:
+    """The editor checks the calendar calls as `check` does: the parts,
+    `months_between` and `add_months` of a Timestamp pass, a Date beside a
+    Timestamp is PIE-S2104 at the call; completion offers each new name."""
+    text = """shape Event:
+    at: Timestamp
+    on: Date
+
+source events: Event = postgres.table("events")
+
+query result:
+    from events
+    select:
+        q = quarter(on)
+        w = weekday(at)
+        n = months_between(at, at)
+        later = add_months(at, 1)
+        cut = date_trunc("week", at)
+"""
+    uri = (tmp_path / "main.pietto").as_uri()
+    client = ProcessClient()
+    client.send(init(), notify("initialized"), opened(uri, text))
+    while not publishes(client.received, uri):
+        assert client.receive() is not None
+    client.send(changed(uri, text.replace("(at, at)", "(on, at)"), 2))
+    while len(publishes(client.received, uri)) < 2:
+        assert client.receive() is not None
+    client.send(
+        notify(
+            "textDocument/completion",
+            textDocument={"uri": uri},
+            position={"line": 0, "character": 0},
+        )
+        | {"id": 1}
+    )
+    assert client.finish() == 0
+    first, second = (item["diagnostics"] for item in publishes(client.received, uri))
+    assert first == []
+    assert [
+        (item["code"], item["range"], item["message"], item.get("data"))
+        for item in second
+    ] == [
+        (
+            "PIE-S2104",
+            {
+                "start": {"line": 11, "character": 12},
+                "end": {"line": 11, "character": 34},
+            },
+            "Invalid arguments for function months_between: expected two Dates or two "
+            "Timestamps, got Date and Timestamp; date_of(ts) gives a Timestamp's Date",
+            None,
+        )
+    ]
+    functions = {
+        item["label"]
+        for item in response(client.received, 1)["result"]
+        if item["kind"] == 3
+    }
+    assert functions >= {
+        "second",
+        "microsecond",
+        "quarter",
+        "weekday",
+        "day_of_year",
+        "iso_year",
+        "iso_week",
+        "months_between",
+    }
+
+
 @pytest.mark.parametrize("physical", [False, True])
 def test_recursive_let_hover_only_names_the_authored_binding(
     tmp_path: Path, physical: bool
