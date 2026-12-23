@@ -1536,6 +1536,7 @@ mod tests {
             result: vec![("id".to_owned(), "Int".to_owned(), false, None)],
             parameters: Vec::new(),
             placeholders: Vec::new(),
+            counts: Vec::new(),
         };
         let schema = Schema::new(vec![Field::new("c0", DataType::Int64, false)]);
         let table = Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef;

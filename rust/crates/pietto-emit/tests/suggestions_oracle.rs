@@ -176,7 +176,9 @@ fn named_way(code: &str, detail: &str, family: Option<&str>) -> Option<String> {
                  `let`: select it there as a column of a relation `let`, such as `let w:` with \
                  `from t` and `select id, price, r = rate`, and read `w` in place of `t`. A \
                  literal can also be a column of a table. In a `def`, which holds no `let`, take \
-                 the literal as an argument and pass it `r`."
+                 the literal as an argument and pass it `r`. An aggregate takes no such `let` beside \
+                 it: select it under a name in an earlier query, such as `s = sum(price)`, and \
+                 write `s * r` in a query that reads that one."
                 .to_owned(),
             "float_operand_relation_not_admitted" => "MySQL SQL writes each operand of a Float `*` \
                  or `/` several times, which this read of another relation does not allow: select \

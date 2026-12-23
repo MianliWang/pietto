@@ -685,6 +685,21 @@ def test_a_mysql_float_guard_in_a_def_takes_the_literal_as_an_argument(tmp_path)
 
 
 @pytest.mark.parametrize("operator", ("*", "/"))
+@pytest.mark.parametrize("group", ("", "    group by id\n"), ids=("global", "grouped"))
+def test_a_mysql_float_guard_beside_an_aggregate_reads_an_earlier_query(
+    tmp_path, operator, group
+):
+    written = f"query result:\n    from rows\n{group}    select v = sum(ratio) {operator} 2.0\n"
+    refused = _refusal(tmp_path, "written", written, BIND)
+    assert refused is not None
+    assert refused[0] == PARAMETER_OPERAND
+    assert "select it under a name in an earlier query" in refused[1]
+    way = f"table totals:\n    from rows\n{group}    select s = sum(ratio)\n\nquery result:\n"
+    way += f"    from totals\n    let r = 2.0\n    select v = s {operator} r\n"
+    assert _refusal(tmp_path, "way", way, BIND) is None
+
+
+@pytest.mark.parametrize("operator", ("*", "/"))
 @pytest.mark.parametrize(
     "relation",
     [

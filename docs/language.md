@@ -962,7 +962,7 @@ and [DuckDB projects](spec/duckdb-arrow-route-v1.md#admission).
 | `quarter`, `weekday`, `day_of_year`, `iso_year`, `iso_week`, `second`, `microsecond`, `months_between`, `add_months` of a `Timestamp`, `date_trunc` units `quarter`, `week` and `second` ([Expressions](#expressions)) | refused (PIE-B1000) | refused (PIE-B1000) | refused (PIE-B1003 `call_signature_not_admitted`; a unit `date_trunc_unit_not_admitted`; an ORDER BY key `order_expression_not_admitted`) | as PostgreSQL project |
 | `now()` ([Expressions](#expressions)) | `(statement_timestamp() AT TIME ZONE 'UTC')`, in SELECT items and WHERE | `UTC_TIMESTAMP(6)`, in SELECT items and WHERE | emitted, compiled and bound as a template | `UTC_TIMESTAMP(6)` in SELECT items and WHERE, including `date_of(now())` |
 | Always-null numbers, D-12 ([Expressions](#expressions)) | typed NULL casts | typed NULL casts | `Int` arithmetic with `None`; `Float` and `Decimal` refused | as PostgreSQL |
-| `Float` equality ([Float values](#float-values)) | comparisons, GROUP BY and direct-column DISTINCT on one source, set forms in projects only | comparisons and GROUP BY. GROUP BY beside a wide `Text` key may split `-0.0` and `0.0` | comparisons, GROUP BY, DISTINCT, ORDER BY, every set form, window `partition by` and `order by`, `string_agg` order keys and FULL JOIN equalities, also over a window `percent_rank` or `cume_dist` result | comparisons, `in` and `not in`, `nullif`, relation ORDER BY, FULL JOIN equalities, single-column DISTINCT on a finite DOUBLE and every set form, that one also over a window `percent_rank` or `cume_dist` result; GROUP BY of one to three keys in the qualified one-source forms of [Float values](#float-values), and `same_value` in a JOIN `on` in the null-safe statements of [Expressions](#expressions); the other forms refused (PIE-B1003) |
+| `Float` equality ([Float values](#float-values)) | comparisons, GROUP BY and direct-column DISTINCT on one source, set forms in projects only | comparisons and GROUP BY. GROUP BY beside a wide `Text` key may split `-0.0` and `0.0` | comparisons, GROUP BY, DISTINCT, ORDER BY, every set form, window `partition by` and `order by`, `string_agg` order keys and FULL JOIN equalities, also over a window `percent_rank` or `cume_dist` result | comparisons, `same_value`, `in` and `not in`, `nullif`, relation ORDER BY, FULL JOIN equalities, single-column DISTINCT on a finite DOUBLE and every set form, that one also over a window `percent_rank` or `cume_dist` result; GROUP BY of one to three keys in the qualified one-source forms of [Float values](#float-values); the other forms refused (PIE-B1003) |
 | JOIN aggregates without fan-out ([Aggregates](#aggregates-and-grouping)) | accepted | accepted | accepted | accepted; `sum(Int)` stays PIE-B1004 outside the guarded `SUM` of the [MySQL project sum(Int) forms](#mysql-project-sumint-forms), the S03 JOIN and two-level forms and MC's JOIN families among them |
 | Top-level constants and `--set` ([Top-level constants](#top-level-constants)) | literals; `DATE '...'`, `TIMESTAMP '...'` | as PostgreSQL; a `Timestamp` always with six fractional digits, a `DATETIME(6)` | literals; `CAST('...' AS pg_catalog.date)`, `CAST('...' AS pg_catalog.timestamp)` ([Constants in projects](#constants-in-projects)) | literals; `CAST('...' AS DATE)`, `CAST('...' AS DATETIME(6))` |
 | Project aggregate arguments ([Aggregates](#aggregates-and-grouping)): `count`/`count_distinct` of `Text`, `Bool`, `Float`, `Decimal`; `min`/`max` of `Float`, `Decimal`; `sum`/`avg` of `Float`; a row expression argument (`sum(qty * 2)`) | emitted (unchanged) | emitted (unchanged) | emitted, also an argument holding a scalar call over JOIN rows (`count(lower(r.label))`); direct `sum(Decimal(p, s))` emits as checked `numeric(p + 19, s)` only for `p + 19 <= 65`; Decimal `avg` and other Decimal sum shapes stay PIE-B1004 | as PostgreSQL for a single finite DOUBLE in `count_distinct` and for signed integer arithmetic such as `sum(qty * 2)`. Float `sum` and `avg` of a column are [Float totals](#float-totals). Decimal `sum` requires a single whole-source sum, a non-null unique `Int` key and `p <= 43`. A direct `sum(Int)` needs a [guarded form](#mysql-project-sumint-forms) |
@@ -1593,7 +1593,9 @@ of `*`, at any depth, are refused:
   relation `let` with `capture` lines read no such `let`. There select it as a column
   of a relation `let`, `let w:` with `from t` and `select id, x, r = p`, and read `w`
   in place of `t`; a literal can also be a column of a table. A `def` holds no `let`:
-  take the literal there as an argument and pass it `r`. `+`, `-` and a sign take a
+  take the literal there as an argument and pass it `r`. An aggregate takes no
+  such `let` beside it (PIE-S2310): in place of `sum(x) * 0.5`, select `s = sum(x)` in
+  an earlier query and write `s * r` in one that reads it. `+`, `-` and a sign take a
   parameter as it stands.
 - PIE-B1003 `float_operand_relation_not_admitted`: one that reads another relation
   by `in`, `any`, `exists` or a `scalar` that reads the row outside it. Select that
@@ -4737,7 +4739,7 @@ query neighbours(step: Int, fill: Int):
 | a value of a window function on SQLite | PIE-B1003 `window_not_admitted` | SQLite takes a field there, and no literal either |
 | the default of `lag` and `lead` on PostgreSQL and MySQL, but for `Int` and `Text` | PIE-B1003 `window_default_not_admitted` | as a literal default of these types |
 | a `Date` or `Timestamp` default of `lag` and `lead` on SQLite | PIE-B1003 `window_not_admitted` | the default must be an `Int`, `Float`, `Text` or `Bool` |
-| an operand of a `Float` `*` or `/` on MySQL | PIE-B1003 `float_operand_parameter_not_admitted` | the [guard](#mysql-float-arithmetic-cell) of the operation writes each operand several times; name the parameter in a `let` (`let r = rate`), which the guard can read again |
+| an operand of a `Float` `*` or `/` on MySQL | PIE-B1003 `float_operand_parameter_not_admitted` | the [guard](#mysql-float-arithmetic-cell) of the operation writes each operand several times; name the parameter in a `let` (`let r = rate`), which the guard can read again; beside an aggregate, select the aggregate in an earlier query and name the parameter in the query that reads it |
 | an operand of an `Int` `/` or `%` on MySQL in which the parameter can hide a NULL or a failure, such as `a / (b - n)` | PIE-B1003 `binary_operator_not_admitted` | the [guard](#int-division) reads the parameter once; name the operand in a `let` |
 | a `Float` GROUP BY key on MySQL that a parameter computes, such as `x + k` | PIE-B1003 `group_key_type_not_admitted` | the [key's rule](#float-values) takes a written number |
 | the number of a MySQL `sum` form that admits one number alone, such as `having paid >= 0` over a conditional sum | PIE-B1004 `sum_range_proof_missing` | the [form](#mysql-project-sumint-forms) admits no other literal either |
@@ -5004,9 +5006,9 @@ A MySQL project emits such a `/` of two finite `DOUBLE` values wherever the valu
 may stand, and nested as [a product](#mysql-float-arithmetic-cell) is. An operand
 that a product's guard cannot read again is refused here too, with the same
 PIE-B1003 words. A quotient stays refused where MySQL admits no computed
-`Float`, such as a GROUP BY or window key or an `==` of two fields. Give an
-operand that is refused a name. In a SELECT item, a `where` or another `let`, a
-`let` names it, also where it holds `any(...)`:
+`Float`, such as a GROUP BY or window key. Give an operand that is refused a
+name. In a SELECT item, a `where` or another `let`, a `let` names it, also where
+it holds `any(...)`:
 
 ```pietto PIE-S2346
 query scaled(rate: Float):
@@ -5028,6 +5030,8 @@ The earlier query also serves each place that reads no such `let`:
   GROUP BY, one computed from fields; only beside a JOIN does it read any other, such
   as a constant or one that reads only a header parameter (PIE-S2332);
 - an operand over the row of an `any(...)`, which reads the earlier query then;
+- an operand beside an aggregate, such as a bind-safe `2.0` in `sum(y) / 2.0`, where
+  the earlier query selects the aggregate and the query that reads it divides;
 - a `let` with `capture` lines, which takes no `let` of its own (PIE-S2370).
 
 A table takes no header parameter, and no relation reads a query that has one
@@ -8902,9 +8906,9 @@ Both are NULL where no row has a value.
   of two values of `1.7976931348623157e308` reaches the client as `0.0`, or as
   the largest DOUBLE where a window or a temporary table held it. The sum of the
   halves is in range whenever the sum is, and doubling it gives the sum or fails.
-  MySQL also computes a grouped total that the query does not read, so one past the
-  range of its type, `Float` or `Int`, fails a statement there that PostgreSQL
-  answers.
+  MySQL also computes a grouped total that the query does not read, so a `Float`
+  total past its range fails a statement there that PostgreSQL answers, and so does
+  an `Int` total that a project emits.
 - **A partial sum can fail too.** The server adds rows in an order that it
   chooses. Where values near 1e308 have both signs, PostgreSQL fails if a partial
   sum leaves binary64, also when the whole sum, or the mean, is within it. MySQL,
