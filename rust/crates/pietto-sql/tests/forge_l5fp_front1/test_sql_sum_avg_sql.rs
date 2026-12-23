@@ -151,7 +151,8 @@ fn test_numeric_aggregate_casts_match_their_logical_types() {
             [
                 "AVG(CAST(`amount` AS DOUBLE))",
                 "AVG(CAST((`amount` + 1) AS DOUBLE))",
-                "AVG(`score`)",
+                // A Float total is guarded: MySQL gives an overflowed one to the client as 0.0.
+                "AVG(`score`) * 1e0",
                 "AVG(`price`)",
                 "SUM(`amount`)",
             ],
@@ -285,4 +286,54 @@ fn test_malformed_hand_built_sum_avg_ir_fails_closed_with_pie_b1000() {
             assert_fails_closed(&result, &format!("{connector} {case}"));
         }
     }
+}
+
+/// No Python test: every Decimal or Int value of single-file MySQL SQL is counted, so no source
+/// reaches the refusal of a value whose digits `emit_mysql_file` does not count. An `Int` field
+/// that `digits` leaves out stands for one: a sum or average of it, also through a `coalesce`
+/// beside a counted value, is refused; with its 19 digits each keeps its SQL.
+#[test]
+fn mysql_refuses_a_decimal_total_of_a_value_whose_digits_it_does_not_count() {
+    use pietto_semantic::semantic::model::{DecimalPrecisionScale, DeclaredDigits};
+    use pietto_sql::sql::mysql::emit_mysql_file;
+
+    let script_ir = compile(
+        "shape Row:\n    id: Int\n    k: Int\n    a: Decimal(27, 2)\n    row_key = unique(id)\n\n\
+         source h: Row = mysql.table(\"h\")\n\n\
+         table t:\n    from h\n    select:\n        id\n        v = a * k\n        \
+         w = coalesce(a * k, a)\n\n\
+         query product:\n    from t\n    select total = sum(v)\n\n\
+         query either:\n    from t\n    select total = sum(w)\n\n\
+         query mean:\n    from t\n    select mean = avg(v)\n",
+    );
+    let digits = |fields: &[(&str, i64, i64)]| -> DeclaredDigits {
+        (fields.iter())
+            .map(|&(name, precision, scale)| {
+                let digits = DecimalPrecisionScale { precision, scale };
+                (("h".to_owned(), name.to_owned()), digits)
+            })
+            .collect()
+    };
+    let refused = emit_mysql_file(&script_ir, &digits(&[("a", 27, 2)])).expect("a MySQL result");
+    let values = "values whose digits Pietto does not count";
+    let sum = format!(
+        "MySQL stores a Decimal sum in at most 65 digits and clamps a larger total without an error: a SUM in its SQL adds {values}, and only values of at most 46 digits keep every total within 65; no MySQL form of such a sum exists yet"
+    );
+    let average = format!(
+        "MySQL stores a Decimal average in at most 65 digits with 4 more decimal places than its values and clamps a larger one without an error: an AVG in its SQL averages {values}, and only values of at most 61 digits keep every average within 65; no MySQL form of such an average exists yet"
+    );
+    let messages: Vec<_> = (refused.diagnostics.iter())
+        .map(|diagnostic| diagnostic.message.as_str().expect("UTF-8"))
+        .collect();
+    assert_eq!(
+        messages,
+        [("product", &sum), ("either", &sum), ("mean", &average)].map(|(name, reason)| {
+            format!("MySQL SQL emission is not implemented for RelationIR: {name}. {reason}")
+        })
+    );
+    let kept = emit_mysql_file(&script_ir, &digits(&[("a", 27, 2), ("k", 19, 0)]))
+        .expect("a MySQL result");
+    assert!(kept.diagnostics.is_empty(), "{:?}", kept.diagnostics);
+    let names: Vec<_> = kept.artifacts.iter().map(|a| a.name.as_str()).collect();
+    assert_eq!(names, ["t", "product", "either", "mean"]);
 }

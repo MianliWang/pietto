@@ -6728,6 +6728,46 @@ targets: as in project SQL, its argument is cast before averaging (PostgreSQL
 `AVG(CAST(x AS double precision))`, MySQL `AVG(CAST(x AS DOUBLE))`), so the
 target returns a binary64 average instead of its own decimal one.
 
+MySQL 8.4 gives a `Float` total that leaves binary64 to the client as `0.0`.
+Single-file MySQL SQL therefore writes a `sum` or `avg` of a `Float` as
+`SUM(x) * 1e0` or `AVG(x) * 1e0`, in parentheses inside an expression, and
+such a total fails the statement with error 1690 (SQLSTATE 22003); a finite
+one keeps its value. Over a window MySQL keeps such a total at the largest
+DOUBLE, which no check can tell from a value, so a window `sum` or `avg` of a
+`Float` is refused with PIE-B1000. MySQL also keeps a `DECIMAL` that it stores
+in at most 65 digits and clamps a larger one without an error: the running
+total of a grouped `SUM` or `AVG`, a window `SUM`, a `SUM` that a CTE, a
+derived table or a UNION ALL holds, and an `AVG`, which has 4 more decimal
+places than its values. Fewer than 2^63 values of at most 46 digits always sum
+within 65, and an average of values of at most 61 digits stays within it. So a
+single-file MySQL `sum` of a `Decimal` whose argument has more than 46 digits,
+with or without `group by` and over a window, and a grouped `avg` of one are
+refused with PIE-B1000, as are an `avg` without `group by` and a window `avg`
+of one with more than 61 digits, and a statement that reads a relation with
+such a sum or average. The argument has the `p` digits of a `Decimal(p, s)`
+field, also through a type alias, 19 for an `Int` field, another `Int` call
+such as `len`, an `Int` `/`, which MySQL writes as `DIV`, and a rank such as
+`rank()`, and as many as an integer literal writes. `a * b` has the digits of
+both sides, `a + b` and `a - b` one more than the wider integer part plus the
+larger scale, and `a % b` the narrower integer part plus the larger scale. A
+`coalesce`, a conditional, and a `lag` or `lead` with its default have the
+widest integer part plus the largest scale of their values, where `None` adds
+nothing. A unary `-`, `abs`, `nullif`, `first_value`, `last_value` and
+`nth_value` have the digits of their (first) value, and `round(x, n)` keeps
+those of `x` when `n` is at least its scale, else it has one more integer
+digit at scale `n`, or 0 for a negative `n`. A column of another relation has
+the digits of the expression that writes it, where a `sum` has 19 more than
+its argument, an `avg` 4 more digits and scale, as MySQL's default
+`div_precision_increment` gives it, a `min` or `max` those of its argument,
+and a `count`, also `count_distinct(a, b)` and `sum(1 for o in group if t)`,
+19. A window `sum` over grouped rows of a grouped `sum` counts that sum's
+argument instead, since its totals are sums of rows. A bare `Decimal` field
+declares no digits and adds none: a sum or average of a value that reads one,
+such as `coalesce(plain, a)`, is refused when the rest of the value already
+passes these limits, as for a `Decimal(60, 0)` field `a`, and otherwise keeps
+its SQL, which MySQL still clamps where the bare field's own digits pass them.
+A sum or average of a value of any other kind is refused with PIE-B1000.
+
 `stddev(x)` and `variance(x)` are the sample standard deviation and variance,
 as Python's `statistics.stdev` and `statistics.variance` (pandas `std()` and
 `var()`); `pstdev(x)` and `pvariance(x)` are the population standard deviation
@@ -7703,7 +7743,10 @@ preserve an omitted frame: with `ORDER BY` its default is peer-inclusive `RANGE
 UNBOUNDED PRECEDING` through the current row; without `ORDER BY` the whole
 partition is the frame. In single-file MySQL SQL,
 `sum` of an Int window returns DECIMAL and `avg` of an Int casts each
-input to DOUBLE. MySQL may compute a sliding `sum` or
+input to DOUBLE; a window `sum` or `avg` of a `Float`, and a window `sum` of
+a `Decimal` whose argument has more than 46 digits or an `avg` of one with
+more than 61, are refused with PIE-B1000
+([Aggregates and grouping](#aggregates-and-grouping)). MySQL may compute a sliding `sum` or
 `avg` frame of DOUBLE values by removing the rows that leave it, which can
 round differently; it does not under its default session setting
 `windowing_use_high_precision = ON`, which single-file MySQL SQL assumes as it

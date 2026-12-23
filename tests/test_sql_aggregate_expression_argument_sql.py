@@ -33,7 +33,7 @@ BASE_SHAPE = (
         (
             "weighted = avg(score * weight)",
             'AVG(("score" * "weight"))',
-            "AVG((`score` * `weight`))",
+            "AVG((`score` * `weight`)) * 1e0",
         ),
         (
             "decimal_total = sum(price + price)",
@@ -117,7 +117,7 @@ def test_direct_renderers_render_supported_expression_argument_aggregates(
             "mysql",
             "SELECT\n"
             "    SUM((`amount` + `tax`)) AS `total`,\n"
-            "    AVG((`score` * `weight`)) AS `weighted`,\n"
+            "    AVG((`score` * `weight`)) * 1e0 AS `weighted`,\n"
             "    SUM((`price` + `price`)) AS `decimal_total`,\n"
             "    AVG((`price` - `price`)) AS `decimal_average`,\n"
             "    COUNT(DISTINCT LOWER(`status`)) AS `normalized`\n"

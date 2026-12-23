@@ -255,7 +255,15 @@ fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String
             parts.push(field.name.clone());
             return quote_qualified_identifier(&parts);
         }
-        ExpressionIR::AggregateCallIR(call) => return _render_aggregate_call(call, false),
+        ExpressionIR::AggregateCallIR(call) => {
+            let sql = _render_aggregate_call(call, false)?;
+            // One operand: in `x / SUM(f) * 1e0` the guard would see the quotient.
+            return Ok(if nested && guards_float_total(call) {
+                format!("({sql})")
+            } else {
+                sql
+            });
+        }
         ExpressionIR::AggregateWindowCallIR(call) => {
             if nested {
                 return Err(mysql_error(
@@ -950,12 +958,31 @@ pub fn _render_numeric_aggregate(
             "MySQL aggregate {function} result type does not match approved logical shape"
         )));
     }
+    // MySQL 8.4.12 gives an overflowed DOUBLE SUM or AVG to the client as 0.0, and `* 1e0`
+    // raises error 1690 for it; a window's running total stays clamped at the largest DOUBLE,
+    // which no guard can tell from a value. Only a window call allows a grouped aggregate.
+    let float = argument_type == "Float";
+    if float && allow_grouped_aggregate {
+        return Err(mysql_error(format!(
+            "MySQL clamps the running total of a Float {function} over a window at the largest DOUBLE instead of failing; no MySQL form of it exists yet"
+        )));
+    }
     let mut argument_sql = _render_mysql_expression(argument, true)?;
     if function == "avg" && argument_type == "Int" {
         // MySQL AVG of an integer is an exact decimal; Pietto says Float.
         argument_sql = format!("CAST({argument_sql} AS DOUBLE)");
     }
-    Ok(format!("{function_name}({argument_sql})"))
+    let sql = format!("{function_name}({argument_sql})");
+    Ok(if float { format!("{sql} * 1e0") } else { sql })
+}
+
+/// Whether MySQL SQL writes this aggregate as a guarded Float total, `SUM(x) * 1e0`.
+fn guards_float_total(call: &AggregateCallIR) -> bool {
+    matches!(call.function.as_str(), "sum" | "avg")
+        && call
+            .arguments
+            .first()
+            .is_some_and(|argument| is_builtin(argument, "Float"))
 }
 
 /// py: `sql/mysql_expressions.py:797`

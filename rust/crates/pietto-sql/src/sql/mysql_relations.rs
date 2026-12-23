@@ -15,15 +15,17 @@ use pietto_ir::ir::model::{
     SourceIR, StaticValue, SymbolId, SymbolNamespace, TypeKindIR, WindowUseKindIR,
 };
 use pietto_semantic::_generated_names::generated_name;
+use pietto_semantic::semantic::model::DeclaredDigits;
 
+use crate::sql::expressions::{_builtin_type_name, _signed_int_literal};
 use crate::sql::joins::{
     MYSQL, compared_existence, full_join_key, render_conjunction_sql, render_join_sql,
 };
 use crate::sql::mysql_ctes::{Ctes, map_fields};
 use crate::sql::mysql_expressions::{
-    has_inexact_float_arithmetic, is_mysql_double, mysql_float_fields, mysql_rounded_float_fields,
-    render_mysql_aggregate_window_call, render_mysql_expression, render_mysql_window_call,
-    render_mysql_window_components,
+    _is_integer_division, has_inexact_float_arithmetic, is_mysql_double, mysql_float_fields,
+    mysql_rounded_float_fields, render_mysql_aggregate_window_call, render_mysql_expression,
+    render_mysql_window_call, render_mysql_window_components,
 };
 use crate::sql::mysql_render::{
     MYSQL_ALIAS_MAX_CHARACTERS, MYSQL_IDENTIFIER_MAX_CHARACTERS, mysql_error, quote,
@@ -96,6 +98,221 @@ fn expression_name(field: &ExpressionIR) -> &str {
         ExpressionIR::AnyFieldIR(field) => &field.name,
         _ => unreachable!("a Float field is a field reference"),
     }
+}
+
+/// native: MySQL 8.4.12 keeps a DECIMAL that it stores in at most 65 digits and clamps a larger
+/// one without an error: the running total of a grouped SUM or AVG in its temporary table, a
+/// window SUM, a SUM that a CTE, a derived table or a UNION ALL holds, and an AVG, which has 4
+/// more decimal places than its values. Fewer than 2^63 values of at most 46 digits always sum
+/// within 65, and an average of values of at most 61 digits stays within it, so the SQL of
+/// `relation` and of the relations it reads refuses a sum or grouped average of wider values,
+/// another average of values over 61 digits, and either of values that `value_digits` does not
+/// count. A bare `Decimal` declares no digits and adds none, so a value that reads one keeps its
+/// SQL (T14) unless the rest of it already passes the limit.
+pub fn refuse_clamped_sums(
+    relation: &Arc<RelationIR>,
+    relations: &Relations,
+    declared: &DeclaredDigits,
+) -> SqlResultOf<()> {
+    let mut outputs = HashMap::new();
+    let read = _relation_dependencies(relation, relations).map_err(as_mysql)?;
+    for item in read.iter().chain([relation]) {
+        for expression in source_order(relation_expressions(item)) {
+            let (function, arguments, window) = match &expression {
+                ExpressionIR::AggregateCallIR(call) => (&call.function, &call.arguments, false),
+                ExpressionIR::AggregateWindowCallIR(call) => {
+                    (&call.function, &call.arguments, true)
+                }
+                _ => continue,
+            };
+            let [argument] = arguments.as_slice() else {
+                continue;
+            };
+            if !matches!(function.as_str(), "sum" | "avg")
+                || _builtin_type_name(argument) != Some("Decimal")
+            {
+                continue;
+            }
+            // A grouped AVG keeps a running total, as a SUM does.
+            let average = function == "avg" && (window || item.group_keys.is_empty());
+            let limit = if average { 61 } else { 46 };
+            let mut count =
+                |value: &ExpressionIR| value_digits(value, declared, relations, &mut outputs);
+            let counted = match argument {
+                // A window over grouped rows adds up group totals, whose sum is one of rows.
+                ExpressionIR::AggregateCallIR(inner)
+                    if window && function == "sum" && inner.function == "sum" =>
+                {
+                    inner.arguments.first().map_or(Err(()), &mut count)
+                }
+                _ => count(argument),
+            };
+            let values = match counted {
+                Ok((precision, _)) if precision > limit => {
+                    format!("values of up to {precision} digits")
+                }
+                Ok(_) => continue,
+                Err(()) => "values whose digits Pietto does not count".to_owned(),
+            };
+            return Err(mysql_error(if average {
+                format!(
+                    "MySQL stores a Decimal average in at most 65 digits with 4 more decimal places than its values and clamps a larger one without an error: an AVG in its SQL averages {values}, and only values of at most 61 digits keep every average within 65; no MySQL form of such an average exists yet"
+                )
+            } else {
+                let call = if function == "avg" { "an AVG" } else { "a SUM" };
+                format!(
+                    "MySQL stores a Decimal sum in at most 65 digits and clamps a larger total without an error: {call} in its SQL adds {values}, and only values of at most 46 digits keep every total within 65; no MySQL form of such a sum exists yet"
+                )
+            }));
+        }
+    }
+    Ok(())
+}
+
+/// What `value_digits` finds: (p, s), or Err for a value that it does not count.
+type Counted = Result<(i64, i64), ()>;
+
+/// native: an upper bound (p, s) of a Decimal or Int value, at most p - s integer digits at a
+/// MySQL scale of at most s, by MySQL's own typing of each kind: a declared source field's, or
+/// the bound of the expression that writes a relation's output (each counted once in
+/// `outputs`, Err while it is counted). A bare `Decimal` field counts (0, 0), so the bound of a
+/// value that reads one is a lower bound of MySQL's.
+fn value_digits(
+    expression: &ExpressionIR,
+    declared: &DeclaredDigits,
+    relations: &Relations,
+    outputs: &mut HashMap<OutputKey, Counted>,
+) -> Counted {
+    let mut count = |item: &ExpressionIR| value_digits(item, declared, relations, outputs);
+    match expression {
+        ExpressionIR::FieldRefIR(read) => {
+            let field = read.field.as_ref().ok_or(())?;
+            let owner = field.owner.as_ref().ok_or(())?;
+            if let Some(found) = declared.get(&(owner.name.clone(), field.name.clone())) {
+                return Ok((found.precision, found.scale));
+            }
+            let Some(relation) = relations.get(owner) else {
+                // A source field that declares no digits, a bare `Decimal`.
+                return match _builtin_type_name(expression) {
+                    Some("Decimal") => Ok((0, 0)),
+                    _ => Err(()),
+                };
+            };
+            let key = (owner.clone(), field.name.clone());
+            if let Some(known) = outputs.get(&key) {
+                return *known;
+            }
+            outputs.insert(key.clone(), Err(()));
+            let output = (relation.projections.iter())
+                .find(|item| item.name.as_deref() == Some(&field.name))
+                .ok_or(())?;
+            let found = value_digits(&output.expression, declared, relations, outputs);
+            outputs.insert(key, found);
+            found
+        }
+        ExpressionIR::LiteralIR(literal) => match literal.value {
+            StaticValue::Int(value) => Ok((value.unsigned_abs().to_string().len() as i64, 0)),
+            StaticValue::None => Ok((0, 0)),
+            _ => Err(()),
+        },
+        ExpressionIR::UnaryIR(unary) if matches!(unary.operator.as_str(), "+" | "-") => {
+            count(&unary.operand)
+        }
+        // MySQL's DIV gives a BIGINT or fails, whatever its operands.
+        ExpressionIR::BinaryIR(_) if _is_integer_division(expression) => Ok((19, 0)),
+        ExpressionIR::BinaryIR(binary) => {
+            let ((p1, s1), (p2, s2)) = (count(&binary.left)?, count(&binary.right)?);
+            let scale = s1.max(s2);
+            match binary.operator.as_str() {
+                "*" => Ok((p1 + p2, s1 + s2)),
+                "+" | "-" => Ok(((p1 - s1).max(p2 - s2) + 1 + scale, scale)),
+                // A remainder is below its divisor and at most its dividend (T8), so an Int sum,
+                // a MySQL DECIMAL(41, 0), can give one of more than 19 digits.
+                "%" => Ok(((p1 - s1).min(p2 - s2) + scale, scale)),
+                _ => Err(()),
+            }
+        }
+        ExpressionIR::ConditionalIR(branches) => {
+            widest([&branches.when_true, &branches.when_false].map(count))
+        }
+        ExpressionIR::CallIR(call) => match (call.callee.as_str(), call.arguments.as_slice()) {
+            ("coalesce", values) => widest(values.iter().map(count)),
+            ("abs" | "nullif", [value, ..]) => count(value),
+            ("round", [value, places @ ..]) => {
+                let places = match places {
+                    [] => 0,
+                    [places] => _signed_int_literal(places)
+                        .and_then(|places| i64::try_from(places).ok())
+                        .ok_or(())?,
+                    _ => return Err(()),
+                };
+                // Rounding to fewer places may carry into one more integer digit.
+                let (p, s) = count(value)?;
+                Ok(if places >= s {
+                    (p, s)
+                } else {
+                    let places = places.max(0);
+                    (p - s + 1 + places, places)
+                })
+            }
+            // Every other call of an Int, such as `len` or `year`, is a BIGINT or narrower.
+            _ if _builtin_type_name(expression) == Some("Int") => Ok((19, 0)),
+            _ => Err(()),
+        },
+        ExpressionIR::WindowCallIR(call) => {
+            match (call.identity.name.as_str(), &call.arguments[..]) {
+                // The value, and the default of `lag` or `lead`.
+                ("lag" | "lead", [value, rest @ ..]) => {
+                    widest([Some(value), rest.get(1)].into_iter().flatten().map(count))
+                }
+                ("first_value" | "last_value" | "nth_value", [value, ..]) => count(value),
+                // A rank or bucket is cast to a BIGINT.
+                _ if _builtin_type_name(expression) == Some("Int") => Ok((19, 0)),
+                _ => Err(()),
+            }
+        }
+        ExpressionIR::AggregateCallIR(_) | ExpressionIR::AggregateWindowCallIR(_) => {
+            let (function, arguments) = match expression {
+                ExpressionIR::AggregateCallIR(call) => (&call.function, &call.arguments),
+                ExpressionIR::AggregateWindowCallIR(call) => (&call.function, &call.arguments),
+                _ => return Err(()),
+            };
+            // A COUNT is a BIGINT: also `count_distinct(a, b)` and `sum(1 for o in group if t)`.
+            if matches!(
+                function.as_str(),
+                "count" | "count_distinct" | "count_distinct_tuple" | "filtered_count"
+            ) {
+                return Ok((19, 0));
+            }
+            let [argument] = arguments.as_slice() else {
+                return Err(());
+            };
+            let (p, s) = count(argument)?;
+            match function.as_str() {
+                // Fewer than 2^63 rows add at most 19 digits.
+                "sum" => Ok((p + 19, s)),
+                "min" | "max" => Ok((p, s)),
+                // shortcut: AVG's scale at MySQL's default div_precision_increment of 4; a
+                // session with a larger one can clamp a sum or an average of such averages,
+                // until an exact average replaces AVG.
+                "avg" => Ok((p + 4, s + 4)),
+                _ => Err(()),
+            }
+        }
+        _ => Err(()),
+    }
+}
+
+/// MySQL types a CASE, a COALESCE and the value and default of a LAG or LEAD by the most integer
+/// digits and the largest scale of their values; a None adds neither.
+fn widest(values: impl IntoIterator<Item = Counted>) -> Counted {
+    let (mut digits, mut scale) = (0, 0);
+    for value in values {
+        let (p, s) = value?;
+        digits = digits.max(p - s);
+        scale = scale.max(s);
+    }
+    Ok((digits + scale, scale))
 }
 
 /// py: `sql/mysql_relations.py:99`: a minimal relation, defining the relations it reads as

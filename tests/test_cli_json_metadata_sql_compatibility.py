@@ -150,7 +150,7 @@ def test_combined_phase43_check_json_and_explain_shapes_remain_stable(
             MYSQL_SOURCE_PREFIX,
             (
                 "SUM((`amount` + `tax`)) AS `total_amounts`",
-                "AVG((`score` * `weight`)) AS `average_score`",
+                "AVG((`score` * `weight`)) * 1e0 AS `average_score`",
                 "COUNT((`amount` + `tax`)) AS `known_rows`",
                 "COUNT(DISTINCT LOWER(TRIM(`status`))) AS `unique_labels`",
                 "GROUP BY\n    `orders`.`status`",

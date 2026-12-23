@@ -5,9 +5,10 @@ use std::sync::Arc;
 use indexmap::IndexMap;
 use pietto_diag::errors::{Diagnostic, Severity, SourceLocation};
 use pietto_ir::ir::model::{DefinitionIR, ScriptIR};
+use pietto_semantic::semantic::model::DeclaredDigits;
 
 use crate::sql::model::{SqlArtifact, SqlArtifactKind, SqlResult};
-use crate::sql::mysql_relations::{MySqlEmission, render_mysql_relation};
+use crate::sql::mysql_relations::{MySqlEmission, refuse_clamped_sums, render_mysql_relation};
 use crate::sql::postgres::{
     OUTPUT_LIMIT_BYTES, definition_facts, over_output_limit, over_server_limit,
 };
@@ -30,6 +31,22 @@ pub fn emit_mysql_sql(script_ir: &ScriptIR, asof_beside_full: bool) -> SqlResult
 pub fn emit_mysql_sql_within(
     script_ir: &ScriptIR,
     asof_beside_full: bool,
+    limit: usize,
+) -> SqlResultOf<SqlResult> {
+    emit(script_ir, asof_beside_full, None, limit)
+}
+
+/// `emit_mysql_sql` of a file whose fields hold `digits` (`SemanticModel::declared_digits`),
+/// which the IR does not carry: after every other refusal, a sum that MySQL may clamp is
+/// refused.
+pub fn emit_mysql_file(script_ir: &ScriptIR, digits: &DeclaredDigits) -> SqlResultOf<SqlResult> {
+    emit(script_ir, false, Some(digits), OUTPUT_LIMIT_BYTES)
+}
+
+fn emit(
+    script_ir: &ScriptIR,
+    asof_beside_full: bool,
+    digits: Option<&DeclaredDigits>,
     limit: usize,
 ) -> SqlResultOf<SqlResult> {
     let mut sources: Sources = IndexMap::new();
@@ -61,6 +78,15 @@ pub fn emit_mysql_sql_within(
                 }
                 if let Some(refusal) = over_server_limit("MySQL", definition, &sql) {
                     diagnostics.push(refusal);
+                    continue;
+                }
+                if let Some(digits) = digits
+                    && let Err(error) = refuse_clamped_sums(relation, &relations, digits)
+                {
+                    diagnostics.push(_unsupported_definition_diagnostic(
+                        definition,
+                        Some(&error.message),
+                    ));
                     continue;
                 }
                 artifacts.push(Arc::new(SqlArtifact {

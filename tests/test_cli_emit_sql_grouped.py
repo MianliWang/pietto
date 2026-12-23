@@ -155,7 +155,7 @@ EXPRESSION_ARGUMENT_POSTGRES_NO_GROUP_SQL = (
 EXPRESSION_ARGUMENT_MYSQL_NO_GROUP_SQL = (
     "SELECT\n"
     "    SUM((`amount` + `tax`)) AS `total`,\n"
-    "    AVG((`score` * `weight`)) AS `weighted`,\n"
+    "    AVG((`score` * `weight`)) * 1e0 AS `weighted`,\n"
     "    COUNT(DISTINCT LOWER(`status`)) AS `normalized`,\n"
     "    COUNT(DISTINCT LOWER(TRIM(`status`))) AS `normalized_trimmed`\n"
     "FROM `orders`"
@@ -362,14 +362,14 @@ NUMERIC_LITERAL_MYSQL_SQL = (
     "SELECT\n"
     "    `region` AS `region`,\n"
     "    SUM((`amount` + 1)) AS `total`,\n"
-    "    AVG((`score` * 2)) AS `average`\n"
+    "    AVG((`score` * 2)) * 1e0 AS `average`\n"
     "FROM `orders`\n"
     "GROUP BY\n"
     "    `region`\n"
     "HAVING\n"
     "    SUM((`amount` + 1)) > 1000\n"
     "ORDER BY\n"
-    "    AVG((`score` * 2)) DESC,\n"
+    "    AVG((`score` * 2)) * 1e0 DESC,\n"
     "    SUM((`amount` + 1)) ASC\n"
     "LIMIT 10"
 )
@@ -1877,7 +1877,7 @@ def test_check_accepts_numeric_literal_aggregate_arguments(
             "mysql.table",
             NUMERIC_LITERAL_MYSQL_SQL,
             "SUM((`amount` + 1))",
-            "AVG((`score` * 2))",
+            "AVG((`score` * 2)) * 1e0",
         ),
     ],
 )

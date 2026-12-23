@@ -519,7 +519,59 @@ impl SemanticModel {
             .get(&expression)
             .cloned()
     }
+    /// native: the digits each declared field of each source holds, by the source's name and
+    /// the field's, which the IR does not carry: a `Decimal(p, s)` field, also through type
+    /// aliases, `(p, s)`, and an `Int` field `(19, 0)`, a signed 64-bit value. A bare `Decimal`
+    /// has none. MySQL single-file SQL refuses by them a sum that MySQL may clamp.
+    pub fn declared_digits(&self, ast: &pietto_ast::ast_nodes::Ast) -> DeclaredDigits {
+        let mut found = DeclaredDigits::new();
+        for (source, schema) in &self.source_row_schemas {
+            for (name, field) in &schema.fields {
+                let digits = (field.definition)
+                    .and_then(|definition| self.type_digits(ast, ast.get(definition).type_expr));
+                if let Some(digits) = digits {
+                    found.insert((ast.get(*source).name.clone(), name.clone()), digits);
+                }
+            }
+        }
+        found
+    }
+    /// The digits a value of the declared type `type_expr` holds, as `declared_digits` counts
+    /// them.
+    fn type_digits(
+        &self,
+        ast: &pietto_ast::ast_nodes::Ast,
+        type_expr: pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::TypeExpr>,
+    ) -> Option<DecimalPrecisionScale> {
+        let mut current = type_expr;
+        // One alias a step; an alias cycle is an error before emission, and the bound ends it.
+        for _ in 0..=self.type_resolutions.len() {
+            if let Some(found) = self.decimal_precision_scales.get(&current) {
+                return Some((**found).clone());
+            }
+            let resolved = self.type_resolutions.get(&current)?;
+            match resolved.kind {
+                TypeKind::Builtin => {
+                    return (resolved.name == "Int").then_some(DecimalPrecisionScale {
+                        precision: 19,
+                        scale: 0,
+                    });
+                }
+                TypeKind::TypeAlias => {
+                    let alias = resolved
+                        .definition
+                        .and_then(|raw| ast.cast::<pietto_ast::ast_nodes::TypeDef>(raw))?;
+                    current = ast.get(alias).base;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
 }
+
+/// `SemanticModel::declared_digits`: by source name and field name.
+pub type DeclaredDigits = indexmap::IndexMap<(String, String), DecimalPrecisionScale>;
 
 /// py: `semantic/model.py:602`
 #[derive(Debug, Clone, PartialEq, Eq)]

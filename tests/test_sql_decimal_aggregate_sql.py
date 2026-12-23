@@ -158,6 +158,539 @@ def test_phase24_decimal_aggregate_goldens_are_registered_and_audited() -> None:
     assert audit(REPO_ROOT) == ()
 
 
+_SUM_CLAMP = (
+    "MySQL stores a Decimal sum in at most 65 digits and clamps a larger total without an "
+    "error: {call} in its SQL adds {values}, and only values of at most 46 digits keep "
+    "every total within 65; no MySQL form of such a sum exists yet"
+)
+_AVERAGE_CLAMP = (
+    "MySQL stores a Decimal average in at most 65 digits with 4 more decimal places than "
+    "its values and clamps a larger one without an error: an AVG in its SQL averages "
+    "{values}, and only values of at most 61 digits keep every average within 65; no "
+    "MySQL form of such an average exists yet"
+)
+
+
+def _sum_clamp(call: str, digits: int) -> str:
+    return _SUM_CLAMP.format(call=call, values=f"values of up to {digits} digits")
+
+
+_WIDE_DECIMAL_SUMS = """type Wide = Decimal(60, 0)
+
+shape Row:
+    id: Int
+    k: Int
+    a46: Decimal(46, 2)
+    a47: Decimal(47, 2)
+    a27: Decimal(27, 2)
+    a28: Decimal(28, 2)
+    c40: Decimal(40, 2)
+    c42: Decimal(42, 0)
+    c43: Decimal(43, 0)
+    a61: Decimal(61, 2)
+    a62: Decimal(62, 2)
+    w: Wide
+    plain: Decimal
+    row_key = unique(id)
+
+source h: Row = mysql.table("h")
+
+query g46:
+    from h
+    group by k
+    select:
+        k
+        total = sum(a46)
+
+query g47:
+    from h
+    group by k
+    select:
+        k
+        total = sum(a47)
+
+query whole47:
+    from h
+    select total = sum(a47)
+
+query avg47:
+    from h
+    group by k
+    select:
+        k
+        mean = avg(a47)
+
+query whole_avg47:
+    from h
+    select mean = avg(a47)
+
+query window47:
+    from h
+    select:
+        id
+        running = sum(a47) window(order by id)
+
+query window_avg47:
+    from h
+    select:
+        id
+        running = avg(a47) window(order by id)
+
+query whole_avg61:
+    from h
+    select mean = avg(a61)
+
+query window_avg61:
+    from h
+    select:
+        id
+        running = avg(a61) window(order by id)
+
+query whole_avg62:
+    from h
+    select mean = avg(a62)
+
+query window_avg62:
+    from h
+    select:
+        id
+        running = avg(a62) window(order by id)
+
+table average62:
+    from h
+    select mean = avg(a62)
+
+query read_average62:
+    from average62
+    select mean
+
+query product46:
+    from h
+    group by k
+    select:
+        k
+        total = sum(a27 * k)
+
+query product47:
+    from h
+    group by k
+    select:
+        k
+        total = sum(a28 * k)
+
+query plus47:
+    from h
+    group by k
+    select:
+        k
+        total = sum(a46 + a27)
+
+query aliased:
+    from h
+    group by k
+    select:
+        k
+        total = sum(w)
+
+query bare:
+    from h
+    group by k
+    select:
+        k
+        total = sum(plain)
+
+query running40:
+    from h
+    group by k
+    select:
+        k
+        total = sum(c40)
+        running = sum(total) window(order by k)
+
+query running_avg42:
+    from h
+    group by k
+    select:
+        k
+        mean = avg(c42)
+        running = sum(mean) window(order by k)
+
+query running_avg43:
+    from h
+    group by k
+    select:
+        k
+        mean = avg(c43)
+        running = sum(mean) window(order by k)
+
+table renamed:
+    from h
+    select:
+        k
+        v = a47
+
+query from_renamed:
+    from renamed
+    group by k
+    select:
+        k
+        total = sum(v)
+
+table computed:
+    from h
+    select:
+        k
+        x = a28 * k
+
+query from_computed:
+    from computed
+    select total = sum(x)
+
+table daily27:
+    from h
+    group by k
+    select:
+        k
+        total = sum(a27)
+
+query grand27:
+    from daily27
+    select grand = sum(total)
+
+table daily28:
+    from h
+    group by k
+    select:
+        k
+        total = sum(a28)
+
+query grand28:
+    from daily28
+    select grand = sum(total)
+"""
+
+
+def test_mysql_refuses_a_decimal_sum_that_mysql_may_clamp(tmp_path: Path) -> None:
+    # MySQL 8.4.12 clamps a stored DECIMAL total at 65 digits without an error: a grouped SUM's
+    # or AVG's running total, a window SUM, a SUM in a CTE. Values of at most 46 digits keep
+    # every total of fewer than 2^63 rows within 65.
+    path = cli_public.source(tmp_path, _WIDE_DECIMAL_SUMS)
+
+    run = cli_public.run("emit-sql", path, "--dialect", "mysql", "--format", "json")
+
+    assert run.code == 1
+    assert [artifact["name"] for artifact in run.json["artifacts"]] == [
+        "g46",
+        "whole_avg47",
+        "window_avg47",
+        "whole_avg61",
+        "window_avg61",
+        "product46",
+        "bare",
+        "running40",
+        "running_avg42",
+        "renamed",
+        "computed",
+        "daily27",
+        "grand27",
+        "daily28",
+    ]
+    # An AVG has 4 more decimal places than its values: values of at most 61 digits keep
+    # it within 65, also where a window or a CTE stores it.
+    average = _AVERAGE_CLAMP.format(values="values of up to 62 digits")
+    refused = [
+        ("g47", _sum_clamp("a SUM", 47)),
+        ("whole47", _sum_clamp("a SUM", 47)),
+        ("avg47", _sum_clamp("an AVG", 47)),
+        ("window47", _sum_clamp("a SUM", 47)),
+        ("whole_avg62", average),
+        ("window_avg62", average),
+        ("average62", average),
+        ("read_average62", average),
+        ("product47", _sum_clamp("a SUM", 47)),
+        ("plus47", _sum_clamp("a SUM", 47)),
+        ("aliased", _sum_clamp("a SUM", 60)),
+        ("running_avg43", _sum_clamp("a SUM", 47)),
+        ("from_renamed", _sum_clamp("a SUM", 47)),
+        ("from_computed", _sum_clamp("a SUM", 47)),
+        ("grand28", _sum_clamp("a SUM", 47)),
+    ]
+    assert [item["message"] for item in run.json["diagnostics"]] == [
+        f"MySQL SQL emission is not implemented for RelationIR: {name}. {reason}"
+        for name, reason in refused
+    ]
+    assert set(run.codes) == {"PIE-B1000"}
+    sql = {item["name"]: item["sql"] for item in run.json["artifacts"]}
+    assert (
+        sql["g46"]
+        == "SELECT\n    `k` AS `k`,\n    SUM(`a46`) AS `total`\nFROM `h`\nGROUP BY\n    `k`"
+    )
+    assert "SUM(SUM(`c40`)) OVER (ORDER BY `k` ASC) AS `running`" in sql["running40"]
+    assert "SUM(`plain`) AS `total`" in sql["bare"]
+    postgres = cli_public.source(
+        tmp_path,
+        _WIDE_DECIMAL_SUMS.replace("mysql.table", "postgres.table"),
+        "postgres.pietto",
+    )
+    run = cli_public.run(
+        "emit-sql", postgres, "--dialect", "postgres", "--format", "json"
+    )
+    assert (run.code, run.codes) == (0, [])
+
+
+_COMPUTED_DECIMAL_SUMS = """shape Row:
+    id: Int
+    k: Int
+    name: Text
+    a60: Decimal(60, 0)
+    b60: Decimal(60, 0) | None
+    a46: Decimal(46, 2)
+    b46: Decimal(46, 2) | None
+    a27: Decimal(27, 2)
+    a28: Decimal(28, 2)
+    a48: Decimal(48, 2)
+    paid: Bool
+    plain: Decimal
+    row_key = unique(id)
+
+source h: Row = mysql.table("h")
+
+table computed:
+    from h
+    select:
+        id
+        k
+        a27
+        a28
+        coalesce60 = coalesce(b60, a60)
+        coalesce46 = coalesce(b46, a46)
+        coalesce62 = coalesce(a27, a60)
+        branch60 = a60 if k > 0 else -a60
+        branch46 = a46 if k > 0 else None
+        branch62 = a60 if k > 0 else a27
+        abs60 = abs(a60)
+        abs46 = abs(a46)
+        round60 = round(a60)
+        round46 = round(a46 + a27)
+        round47 = round(a46 + a27, 2)
+        carry47 = round(a48)
+        lag60 = lag(a60) window(order by id)
+        lag62 = lag(a46, 1, a60) window(order by id)
+        lag46 = lag(a27, 1, a46) window(order by id)
+        first60 = first_value(a60) window(order by id)
+        nullif60 = nullif(a60, a27)
+        nullif27 = nullif(a27, a60)
+        len46 = a27 * len(name)
+        len47 = a28 * len(name)
+        place = rank() window(order by id)
+        quotient46 = a27 * (k / 2)
+        quotient47 = a28 * (k / 2)
+        divisor29 = a28 * (k % 7)
+        dividend29 = a28 * (7 % k)
+        remainder47 = a28 * (k % id)
+        bare27 = coalesce(plain, a27)
+        bare60 = coalesce(plain, a60)
+        bare61 = a60 + plain
+
+table ranked:
+    from computed
+    select:
+        k
+        rank46 = a27 * place
+        rank47 = a28 * place
+
+table grouped:
+    from h
+    group by k
+    select:
+        k
+        top27 = max(a27)
+        top28 = max(a28)
+        paid_rows = sum(1 for o in group if o.paid)
+        pairs = count_distinct(id, name)
+        ids = sum(id)
+        ks = sum(k)
+
+table counted:
+    from grouped
+    select:
+        k
+        filtered46 = top27 * paid_rows
+        filtered47 = top28 * paid_rows
+        pairs46 = top27 * pairs
+        pairs47 = top28 * pairs
+        totals65 = top27 * (ids % ks)
+
+table keyed:
+    from h
+    let v = coalesce(b60, a60)
+    group by v
+    select:
+        v
+        n = count()
+
+query keyed_total:
+    from keyed
+    select total = sum(v)
+
+query running60:
+    from computed
+    select:
+        id
+        running = sum(coalesce60) window(order by id)
+
+query running_mean65:
+    from h
+    group by k
+    select:
+        k
+        total = sum(a46)
+        running = avg(total) window(order by k)
+"""
+
+# Each column of `computed`, `ranked` and `counted` but the keys and `place`, summed by `k` in
+# a query of its name.
+_COMPUTED_COLUMNS = {
+    "computed": [
+        "coalesce60",
+        "coalesce46",
+        "coalesce62",
+        "branch60",
+        "branch46",
+        "branch62",
+        "abs60",
+        "abs46",
+        "round60",
+        "round46",
+        "round47",
+        "carry47",
+        "lag60",
+        "lag62",
+        "lag46",
+        "first60",
+        "nullif60",
+        "nullif27",
+        "len46",
+        "len47",
+        "quotient46",
+        "quotient47",
+        "divisor29",
+        "dividend29",
+        "remainder47",
+        "bare27",
+        "bare60",
+        "bare61",
+    ],
+    "ranked": ["rank46", "rank47"],
+    "counted": ["filtered46", "filtered47", "pairs46", "pairs47", "totals65"],
+}
+
+
+def test_mysql_counts_the_digits_of_a_computed_value_before_summing_it(
+    tmp_path: Path,
+) -> None:
+    # MySQL types a COALESCE, CASE, LAG or LEAD by its widest integer part and largest scale,
+    # ABS, NULLIF and the other value windows as their value, ROUND to fewer places with one
+    # more integer digit, and an Int call, an Int DIV, a COUNT or a rank as a BIGINT; a
+    # remainder is no wider than either side (T8), and of two Int sums wider than a BIGINT. A
+    # bare Decimal adds no digits: a value that reads one keeps native SUM (T14) unless the
+    # rest of it passes 46 digits.
+    queries = "".join(
+        f"\nquery {column}:\n    from {table}\n    group by k\n    select:\n"
+        f"        k\n        total = sum({column})\n"
+        for table, columns in _COMPUTED_COLUMNS.items()
+        for column in columns
+    )
+    path = cli_public.source(tmp_path, _COMPUTED_DECIMAL_SUMS + queries)
+
+    run = cli_public.run("emit-sql", path, "--dialect", "mysql", "--format", "json")
+
+    assert run.code == 1
+    refused = {
+        "keyed_total": _sum_clamp("a SUM", 60),
+        "running60": _sum_clamp("a SUM", 60),
+        # An average of group totals of 46 digits: 65.
+        "running_mean65": _AVERAGE_CLAMP.format(values="values of up to 65 digits"),
+        "coalesce60": _sum_clamp("a SUM", 60),
+        "coalesce62": _sum_clamp("a SUM", 62),
+        "branch60": _sum_clamp("a SUM", 60),
+        "branch62": _sum_clamp("a SUM", 62),
+        "abs60": _sum_clamp("a SUM", 60),
+        "round60": _sum_clamp("a SUM", 60),
+        "round47": _sum_clamp("a SUM", 47),
+        "carry47": _sum_clamp("a SUM", 47),
+        "lag60": _sum_clamp("a SUM", 60),
+        "lag62": _sum_clamp("a SUM", 62),
+        "first60": _sum_clamp("a SUM", 60),
+        "nullif60": _sum_clamp("a SUM", 60),
+        "len47": _sum_clamp("a SUM", 47),
+        "quotient47": _sum_clamp("a SUM", 47),
+        "remainder47": _sum_clamp("a SUM", 47),
+        "bare60": _sum_clamp("a SUM", 60),
+        "bare61": _sum_clamp("a SUM", 61),
+        "rank47": _sum_clamp("a SUM", 47),
+        "filtered47": _sum_clamp("a SUM", 47),
+        "pairs47": _sum_clamp("a SUM", 47),
+        "totals65": _sum_clamp("a SUM", 65),
+    }
+    # With the two warnings of `k / 2`, which truncates.
+    assert sorted(run.codes) == ["PIE-B1000"] * len(refused) + ["PIE-S2106"] * 2
+    assert [
+        item["message"]
+        for item in run.json["diagnostics"]
+        if item["code"] == "PIE-B1000"
+    ] == [
+        f"MySQL SQL emission is not implemented for RelationIR: {name}. {reason}"
+        for name, reason in refused.items()
+    ]
+    sql = {item["name"]: item["sql"] for item in run.json["artifacts"]}
+    assert list(sql) == [
+        "computed",
+        "ranked",
+        "grouped",
+        "counted",
+        "keyed",
+        "coalesce46",
+        "branch46",
+        "abs46",
+        "round46",
+        "lag46",
+        "nullif27",
+        "len46",
+        "quotient46",
+        "divisor29",
+        "dividend29",
+        "bare27",
+        "rank46",
+        "filtered46",
+        "pairs46",
+    ]
+    for name in list(sql)[5:]:
+        assert f"SUM(`{name}`) AS `total`" in sql[name]
+
+
+def test_mysql_refuses_a_clamped_sum_after_its_server_limits(tmp_path: Path) -> None:
+    # The relation's other refusals keep their text: here MySQL's 127 windows in one SELECT.
+    ranks = "".join(
+        f"        r{n} = rank() window(order by id, k + {n})\n" for n in range(128)
+    )
+    run = cli_public.emit_sql(
+        tmp_path,
+        "shape Row:\n    id: Int\n    k: Int\n    a60: Decimal(60, 0)\n"
+        '\nsource h: Row = mysql.table("h")\n'
+        "\nquery many:\n    from h\n    select:\n        id\n"
+        f"{ranks}        total = sum(a60) window(order by id)\n",
+        "mysql",
+        "--format",
+        "json",
+    )
+
+    assert (run.code, run.codes, run.json["artifacts"]) == (1, ["PIE-B1000"], [])
+    message = run.json["diagnostics"][0]["message"]
+    assert "more than 127 windows in one SELECT" in message
+    assert "Decimal sum" not in message
+
+
 def _check_goldens() -> ModuleType:
     spec = importlib.util.spec_from_file_location(
         "pietto_phase24_decimal_check_goldens",

@@ -1280,8 +1280,8 @@ pub fn _run_emit_sql_json_command(arguments: &[PyStr]) -> Out<i64> {
 }
 
 /// py: `cli.py:701` — the backend's SQL over the IR of `script`; MySQL emits a paired S25 file it
-/// refuses, and the SQLite one also learns of a top-level constant, which the IR holds as its
-/// literals.
+/// refuses and learns the digits of the declared fields, and the SQLite one learns of a
+/// top-level constant, which the IR holds as its literals.
 fn _emitted(
     dialect: &str,
     script_ir: &pietto_ir::ir::model::ScriptIR,
@@ -1289,6 +1289,7 @@ fn _emitted(
     ast: &Ast,
     script: Id<Script>,
     source: Option<&str>,
+    model: &pietto_semantic::semantic::model::SemanticModel,
 ) -> SqlResult {
     reached("sql");
     #[cfg(test)]
@@ -1314,7 +1315,8 @@ fn _emitted(
             result
         }
         "mysql" => {
-            let result = pietto_sql::sql::mysql::emit_mysql_sql(script_ir, false)
+            let digits = model.declared_digits(ast);
+            let result = pietto_sql::sql::mysql::emit_mysql_file(script_ir, &digits)
                 .unwrap_or_else(|e| uncaught(e));
             if result.diagnostics.is_empty() {
                 return result;
@@ -2430,6 +2432,7 @@ pub fn _run_emit_sql_json(
         &analysed.nodes,
         script,
         parse_result.source.as_deref(),
+        &analysed.semantic.model,
     );
     diagnostics.extend(sql_result.diagnostics.iter().cloned());
     if _has_errors(&sql_result.diagnostics) {
@@ -2590,6 +2593,7 @@ pub fn _run_emit_sql(
         &analysed.nodes,
         script,
         parse_result.source.as_deref(),
+        &analysed.semantic.model,
     );
     _render_diagnostics(&sql_result.diagnostics, path);
     let has_backend_errors = _has_errors(&sql_result.diagnostics);

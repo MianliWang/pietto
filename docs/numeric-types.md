@@ -129,6 +129,14 @@ target's result type when saving or transferring this value.
   result uses `Decimal(p + 22, s)` for input precision up to 43 and
   scale up to `min(p, 30)`.
   [See the complete example](language.md#aggregates-and-grouping).
+  A MySQL single file emits native `SUM` up to precision 46 and refuses a
+  wider sum with PIE-B1000: MySQL clamps a stored total past 65 digits
+  without an error, and fewer than 2^63 values of at most 46 digits stay
+  within 65. It counts a computed value as
+  [Aggregates and grouping](language.md#aggregates-and-grouping) states and
+  refuses a sum of one that it does not count. A bare `Decimal` adds no
+  digits, so a sum of a value that reads one keeps its `SUM` unless the rest
+  of the value already passes precision 46.
 - DuckDB uses `Decimal(38, s)`. Even if the final value fits, an
   intermediate sum can overflow and fail the query. Equal-precision,
   equal-scale Decimal fields can also serve as equality keys in

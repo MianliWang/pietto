@@ -173,7 +173,7 @@ def test_postgres_and_private_mysql_sql_for_accepted_expressions_is_stable() -> 
                 "`price` - `discount` AS `decimal_delta`",
                 "`amount` % `tax` AS `modulo`",
                 "SUM((`amount` + 1)) AS `literal_total`",
-                "AVG((`score` * 2)) AS `literal_average`",
+                "AVG((`score` * 2)) * 1e0 AS `literal_average`",
                 "SUM((`price` + `discount`)) AS `decimal_total`",
                 "AVG((`price` - `discount`)) AS `decimal_average`",
             ),

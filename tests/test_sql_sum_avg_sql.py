@@ -6,6 +6,7 @@ from typing import cast
 
 import pytest
 
+import _pietto_cli_public as cli_public
 import pietto.cli as cli
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -197,6 +198,123 @@ def test_invalid_sum_avg_shapes_stop_before_sql_without_artifacts(
     assert codes == [expected_code]
     assert "PIE-B1000" not in codes
     assert result["artifacts"] == []
+
+
+_MYSQL_READINGS = (
+    "shape Reading:\n"
+    "    id: Int\n"
+    "    station: Int\n"
+    "    level: Float | None\n"
+    "    hits: Int\n"
+    "\n"
+    'source readings: Reading = mysql.table("readings")\n'
+    "\n"
+)
+
+
+def test_mysql_float_totals_fail_where_mysql_reads_an_overflow_as_zero(
+    tmp_path: Path,
+) -> None:
+    # MySQL 8.4 gives an overflowed DOUBLE SUM or AVG to the client as 0.0, and `* 1e0` raises
+    # error 1690 for it; inside an expression the guarded total is one operand. avg(Int)
+    # cannot overflow and keeps its SQL.
+    path = cli_public.source(
+        tmp_path,
+        _MYSQL_READINGS + "query station_levels:\n"
+        "    from readings\n"
+        "    group by station\n"
+        "    select:\n"
+        "        station\n"
+        "        total = sum(level)\n"
+        "        share = 2.0 / sum(level)\n"
+        "        lowered = -avg(level)\n"
+        "        mean_hits = avg(hits)\n"
+        "        lowest = min(level)\n"
+        "    having total > 1.0\n"
+        "    order by total desc\n",
+    )
+
+    run = cli_public.run("emit-sql", path, "--dialect", "mysql")
+
+    assert (run.code, run.err) == (0, b"")
+    assert run.text == (
+        "-- station_levels\n"
+        "SELECT\n"
+        "    `station` AS `station`,\n"
+        "    SUM(`level`) * 1e0 AS `total`,\n"
+        "    2.0 / (SUM(`level`) * 1e0) AS `share`,\n"
+        "    -(AVG(`level`) * 1e0) AS `lowered`,\n"
+        "    AVG(CAST(`hits` AS DOUBLE)) AS `mean_hits`,\n"
+        "    MIN(`level`) AS `lowest`\n"
+        "FROM `readings`\n"
+        "GROUP BY\n"
+        "    `station`\n"
+        "HAVING\n"
+        "    (SUM(`level`) * 1e0) > 1.0\n"
+        "ORDER BY\n"
+        "    SUM(`level`) * 1e0 DESC;\n"
+    )
+
+
+@pytest.mark.parametrize("function", ["sum", "avg"])
+def test_mysql_float_window_total_is_refused(function: str, tmp_path: Path) -> None:
+    # Over a window MySQL 8.4 keeps an overflowed DOUBLE total at the largest DOUBLE, which no
+    # guard can tell from a value; PostgreSQL raises SQLSTATE 22003 and emits it.
+    query = (
+        "query running:\n"
+        "    from readings\n"
+        "    select:\n"
+        "        id\n"
+        f"        total = {function}(level) window(order by id)\n"
+    )
+    path = cli_public.source(tmp_path, _MYSQL_READINGS + query)
+
+    run = cli_public.run("emit-sql", path, "--dialect", "mysql", "--format", "json")
+
+    assert run.code == 1
+    assert run.codes == ["PIE-B1000"]
+    assert run.json["artifacts"] == []
+    assert run.json["diagnostics"][0]["message"] == (
+        "MySQL SQL emission is not implemented for RelationIR: running. MySQL clamps the "
+        f"running total of a Float {function} over a window at the largest DOUBLE instead of "
+        "failing; no MySQL form of it exists yet"
+    )
+    postgres = cli_public.source(
+        tmp_path,
+        _MYSQL_READINGS.replace("mysql.table", "postgres.table") + query,
+        "postgres.pietto",
+    )
+    run = cli_public.run("emit-sql", postgres, "--dialect", "postgres")
+    assert (run.code, run.err) == (0, b"")
+    assert (
+        f'{function.upper()}("level") OVER (ORDER BY "id" ASC) AS "total"' in run.text
+    )
+
+
+def test_mysql_windows_of_other_totals_keep_their_sql(tmp_path: Path) -> None:
+    path = cli_public.source(
+        tmp_path,
+        _MYSQL_READINGS + "query running:\n"
+        "    from readings\n"
+        "    select:\n"
+        "        id\n"
+        "        lowest = min(level) window(order by id)\n"
+        "        mean_hits = avg(hits) window(order by id)\n"
+        "        hit_total = sum(hits) window(order by id)\n",
+    )
+
+    run = cli_public.run("emit-sql", path, "--dialect", "mysql")
+
+    assert (run.code, run.err) == (0, b"")
+    assert run.text == (
+        "-- running\n"
+        "SELECT\n"
+        "    `id` AS `id`,\n"
+        "    MIN(`level`) OVER (ORDER BY `id` ASC) AS `lowest`,\n"
+        "    AVG(CAST(`hits` AS DOUBLE)) OVER (ORDER BY `id` ASC) AS `mean_hits`,\n"
+        "    SUM(`hits`) OVER (ORDER BY `id` ASC) AS `hit_total`\n"
+        "FROM `readings`;\n"
+    )
 
 
 def _golden_text(name: str) -> str:
