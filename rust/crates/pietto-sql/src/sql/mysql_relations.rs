@@ -25,10 +25,10 @@ use crate::sql::joins::{
 };
 use crate::sql::mysql_ctes::{Ctes, map_fields};
 use crate::sql::mysql_expressions::{
-    _is_integer_division, canonical_key, has_inexact_float_arithmetic, hold_numbers,
+    _is_integer_division, canonical_key, has_inexact_float_arithmetic, hold_numbers, hold_times,
     is_mysql_double, mysql_float_fields, mysql_rounded_float_fields, output_sql,
     render_mysql_aggregate_window_call, render_mysql_expression, render_mysql_window_call,
-    render_mysql_window_components, with_reader,
+    render_mysql_window_components, types_times, with_reader,
 };
 use crate::sql::mysql_laterals::COPIES;
 use crate::sql::mysql_render::{
@@ -63,6 +63,9 @@ pub const _MAX_FULL_JOINS: usize = 8;
 /// A relation output: its relation and name.
 pub type OutputKey = (Arc<SymbolId>, String);
 
+/// The identity of a relation that a CTE writes, `nullable` and `types_times`.
+type CteKey = (usize, bool, bool);
+
 /// py: `sql/mysql_relations.py:87`: what one MySQL emission decides once, for each statement
 /// it renders.
 #[derive(Debug, Default)]
@@ -70,9 +73,9 @@ pub struct MySqlEmission {
     /// Each relation output decided so far, or being decided (None), and whether both targets
     /// hold it as a DOUBLE.
     pub proved: HashMap<OutputKey, Option<bool>>,
-    /// Each relation rendered as a CTE, by identity and `nullable`, with its SQL or refusal and
-    /// whether it refused; holding the relation keeps its identity unique.
-    pub ctes: HashMap<(usize, bool), (Arc<RelationIR>, String, bool)>,
+    /// Each relation rendered as a CTE, with its SQL or refusal and whether it refused;
+    /// holding the relation keeps its identity unique.
+    pub ctes: HashMap<CteKey, (Arc<RelationIR>, String, bool)>,
     /// The bytes of SQL in `ctes`, which no statement's count holds once it is refused.
     cached: usize,
     /// Whether the CTE being rendered is one of `Ctes::nullable`.
@@ -422,6 +425,7 @@ fn relation_sql(
     if _include_dependencies {
         let found = _relation_dependencies(relation, relations).map_err(as_mysql)?;
         let statement: Vec<_> = found.iter().chain([relation]).collect();
+        hold_times(&statement);
         match emission.facts.statement(&statement, sources, relations) {
             Ok(relations) => dependencies = relations,
             Err(facts) => {
@@ -1051,7 +1055,11 @@ pub fn _cte_sql(
     relations: &Relations,
     emission: &mut MySqlEmission,
 ) -> SqlResultOf<String> {
-    let key = (Arc::as_ptr(relation).addr(), emission.nullable);
+    let key = (
+        Arc::as_ptr(relation).addr(),
+        emission.nullable,
+        types_times(),
+    );
     let (sql, refused) = match emission.ctes.get(&key) {
         Some((_, sql, refused)) => {
             hold(sql.len())?;

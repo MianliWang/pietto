@@ -3877,3 +3877,57 @@ zero.
 It replaces D77.08 for these three clauses; of D77.29, the GROUP BY and
 DISTINCT shapes of (R16); and of D77.39, the window forms. Their text stays as
 it was written. The set operations of (R16) are decided apart.
+
+## MySQL texts beside a `Date` or a `Timestamp`, 2026-12-23
+
+A defect repair, `IMPLEMENTATION_FREEDOM`: no spelling, code or new refusal, and
+only the SQL that a single file emits for MySQL changes.
+
+- **The faults.** MySQL 8.4.12 puts a text that one value equals in the place of
+  that value in the other tests, and then compares two texts as texts:
+  `coalesce(day, due) = '2024-02-01' AND coalesce(day, due) = '2024-02-01 00:00:00'`
+  is an impossible WHERE, and so is the pair behind an equality of a `Date` and a
+  `Timestamp`. Beside a DATE it compares the time that a text holds, where
+  PostgreSQL reads a date and drops it. It also moves a time by the offset that
+  follows it, which PostgreSQL drops, and rounds a half of a microsecond up,
+  where PostgreSQL takes the even one. All of it comes without an error.
+- **The rule.** A text beside a `Date` or a `Timestamp` is written as `DATE '...'`
+  or `TIMESTAMP '....ffffff'`, one spelling for one value, unless every such text
+  of the statement writes its value in full and has the same length. Those few
+  keep their bytes, by proof: each alone gives PostgreSQL's rows, and two texts of
+  that one form are equal, or in order, as their values are. A text beside an
+  `Any` counts too, since an equality may bring it beside the others.
+- **The unit is the statement**, with every relation that it reads, because MySQL
+  merges them and moves the texts between them. Another query of the file keeps
+  its bytes.
+- **A chain whose one text stands between a `Date` and a `Timestamp`** is two
+  tests where the texts take their types: PostgreSQL reads the text once for each.
+- **What counts as a date or a time** is what PostgreSQL reads in year, month and
+  day in digits with `-`, alone or before `T` or a blank and a time, with an
+  offset or none (`read_time` in `pietto-sql`'s `mysql_times`). A name of a zone,
+  `AM` and `PM`, other separators and orders depend on the server and its
+  settings, so such a text stays as it was written, and the page says what may
+  differ.
+- **Projects need nothing.** They take only texts written in full and cast each
+  to its type: two spellings of one `Timestamp`, as literals and as bound values,
+  gave PostgreSQL's rows in all of 666 filters. `save_recoverable` takes no MySQL
+  query that compares with such a text, and its pages add no comparison of times.
+- **Evidence.** 103,193 programs: 21 spellings alone, in 25 tests and 21 places of
+  a query, and one value pinned by two spellings, directly and through an
+  equality with another column, over plain, computed and conditional values and
+  over merged, stored, grouped and window relations, with and without an index.
+  At MySQL's default settings the earlier compiler gave other rows than PostgreSQL
+  18.6 in 55,744 of 206,386 results, in 27,878 programs; this one in none of
+  6,191,580, in the default session and in 29 that force other plans and
+  temporary tables. Of 44,451 generated texts, each that the compiler reads has
+  the value that PostgreSQL gives it. Plans and times over 100,000 rows are those
+  of the texts.
+- **Not repaired.** A text beside an `Any` field that stores a DATE, or beside a
+  field of a source without a shape: no form is right for each type that the
+  field may store, and the page says to declare the type.
+- **Alternatives.** The typed literal everywhere is as right and needs no look at
+  the statement, but it changes the bytes of every query with a date in it. The
+  typed literal beside a `Timestamp` alone, and beside a `Date` for all but
+  `YYYY-MM-DD`, is right as well and changes every `Timestamp` test. A cast of
+  the text keeps `24:00:00` and an offset wrong. A refusal takes away valid
+  queries.

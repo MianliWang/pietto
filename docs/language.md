@@ -5486,8 +5486,9 @@ a [top-level constant](#top-level-constants) does: `"2024-03-01"` for a `Date`,
 other text, such as `"2024-3-1"`, `"2023-02-29"` or a date alone beside a
 `Timestamp`, is BLOCKED with PIE-B1003 `comparison_types_not_admitted`,
 `between_types_not_admitted` or `membership_types_not_admitted`, as is a
-`let` name bound to a literal. A single file writes the text as it is and leaves
-its reading to the server. Under the bind-safe literal policy the slot stays
+`let` name bound to a literal. A single file takes any text and leaves its
+reading to the server, but for MySQL, as [the next paragraph](#mysql-texts-beside-times)
+says. Under the bind-safe literal policy the slot stays
 `Text`; a value bound to it that does not spell such a value is refused with
 PIE-R1004 `slot_value_out_of_range`. These projects also compare a `Date` with a
 `Timestamp`, where the `Date` is the midnight that begins it: `born == at` holds
@@ -5497,6 +5498,33 @@ an inclusive chain or `same_value` of the two writes the `Date` as
 would round the `Timestamp` to a day for a lookup in such an index, its own on a
 relation that it stores included, and take `2024-01-31 23:59:59.5` for
 2024-02-01. A single file writes a second test instead, as follows.
+
+<a id="mysql-texts-beside-times"></a>In a single file for MySQL, a text beside a
+`Date` or a `Timestamp` is written in that type, with the value that PostgreSQL
+reads, unless all such texts of the statement write their values in full and
+alike: all as `2024-02-01`, all as `2024-02-01 12:00:00`, or all with the same
+number of digits of a second, up to six. So `day == "2024-02-01"` alone keeps its
+text, and `day == "2024-02-01" and at >= "2024-02-01 12:00:00"` writes
+`DATE '2024-02-01'` and `TIMESTAMP '2024-02-01 12:00:00.000000'`. MySQL 8.4 needs
+this for two reasons. Where two texts equal one value it compares the two as
+texts, so `coalesce(day, due) == "2024-02-01" and coalesce(day, due) == "2024-02-01 00:00:00"`
+found no row. And it compares a `Date` with the time that a text holds, where
+PostgreSQL drops that time: `day == "2024-02-01 12:00:00"` is
+`day == "2024-02-01"`.
+
+Such a text writes the year in four digits and the month and the day in one or
+two, with `-` between them. A time may follow after `T` or a blank: hours and
+minutes, then perhaps seconds with any number of digits after the point, and an
+offset such as `Z` or `+02:00`, which PostgreSQL drops too. `24:00:00` is the
+midnight that ends the day. Any other text is written as it is, and the two
+servers may differ on it: MySQL refuses some that PostgreSQL reads, such as
+`"Feb 1, 2024"`, and reads others in another way: beside a `Date` it keeps the
+time of `"2024/02/01 12:00:00"` and `"2024-02-01 12:00:00 UTC"`, and beside a
+`Timestamp` it drops the `PM` of `"2024-02-01 01:00:00 PM"`. A text beside an
+`Any` field counts as one of the statement's texts but stays as it is, since
+nothing says which type the field stores, so both faults remain there, as they
+do beside a field of a source without a shape. Declare the field `Date` or
+`Timestamp` in the shape of its source.
 
 <a id="mysql-comparisons-of-two-types"></a>In a single file for MySQL, a comparison of two types also carries a test that
 MySQL cannot lose. MySQL 8.4 looks a value up in a key of the other side's

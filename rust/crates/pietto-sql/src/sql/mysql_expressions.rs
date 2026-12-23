@@ -15,15 +15,16 @@
     clippy::enum_variant_names
 )] // Python names kept (RS-6)
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use pietto_ir::ir::model::{
-    AggregateCallIR, AggregateWindowCallIR, CallIR, ExpressionIR, NullabilityIR, OrderDirectionIR,
-    StaticValue, SymbolId, SymbolNamespace, TypeKindIR, WindowCallIR, WindowFrameBoundIR,
-    WindowFrameBoundKindIR, WindowFrameExclusionIR, WindowFrameIR, WindowFrameUnitIR,
-    WindowFunctionRoleIR, WindowOrderItemIR, aggregate_call_contract,
+    AggregateCallIR, AggregateWindowCallIR, CallIR, ExpressionIR, LiteralIR, NullabilityIR,
+    OrderDirectionIR, RelationIR, StaticValue, SymbolId, SymbolNamespace, TypeKindIR, WindowCallIR,
+    WindowFrameBoundIR, WindowFrameBoundKindIR, WindowFrameExclusionIR, WindowFrameIR,
+    WindowFrameUnitIR, WindowFunctionRoleIR, WindowOrderItemIR, aggregate_call_contract,
 };
 use pietto_semantic::semantic::model::DeclaredDigits;
 
@@ -42,6 +43,7 @@ use crate::sql::failures::{
 use crate::sql::joins::{ConditionOf, compared_existence};
 use crate::sql::mysql_pairs::{Operand, PairTest, again, bounded, pair_test};
 use crate::sql::mysql_render::{mysql_error, quote, quote_qualified_identifier, render_literal};
+use crate::sql::mysql_times::{Spellings, needs_types, read_time, spellings};
 use crate::sql::relations::{Relations, is_window, source_order};
 use crate::sql::render::{self, EXPRESSION_OVER_LIMIT, SqlError, SqlResultOf, dropped};
 use crate::sql::window_strategy::{
@@ -222,6 +224,10 @@ pub struct Facts {
     /// Decimal field has its declared digits, and a Float that an output computes from exact
     /// numbers is a DECIMAL.
     numbers: HashMap<(String, String), Operand>,
+    /// How each relation writes its texts beside times, and whether those of the statement being
+    /// written need their types.
+    times: HashMap<Arc<SymbolId>, Spellings>,
+    types_times: bool,
     /// The relation being written, whose outputs its own clauses read by name alone.
     reader: String,
 }
@@ -277,7 +283,10 @@ pub fn file_facts(relations: &Relations, declared: Option<&DeclaredDigits>) -> F
                 (field.clone(), Operand::Decimal(digits))
             })
             .collect(),
-        reader: String::new(),
+        times: (relations.iter())
+            .map(|(symbol, relation)| (symbol.clone(), spellings(relation)))
+            .collect(),
+        ..Facts::default()
     };
     with_facts(&mut facts, || {
         // A relation may read one that the file writes after it.
@@ -288,6 +297,36 @@ pub fn file_facts(relations: &Relations, declared: Option<&DeclaredDigits>) -> F
         }) {}
     });
     facts
+}
+
+/// Holds whether the statement that `relations` make gives its texts beside times their types.
+pub fn hold_times(relations: &[&Arc<RelationIR>]) {
+    FACTS.with_borrow_mut(|facts| {
+        let found = (relations.iter()).filter_map(|relation| facts.times.get(&relation.symbol));
+        facts.types_times = needs_types(&found.flatten().copied().collect());
+    });
+}
+
+/// Whether the statement being written gives its texts beside times their types.
+pub fn types_times() -> bool {
+    FACTS.with_borrow(|facts| facts.types_times)
+}
+
+/// A text beside a `Date` or a `Timestamp` as the value that it spells, where the statement gives
+/// it that type.
+fn typed_time(operand: &ExpressionIR, beside: &ExpressionIR) -> Option<ExpressionIR> {
+    let kind = _builtin_type_name(beside).filter(|kind| matches!(*kind, "Date" | "Timestamp"))?;
+    let ExpressionIR::LiteralIR(literal) = operand else {
+        return None;
+    };
+    let StaticValue::Str(text) = &literal.value else {
+        return None;
+    };
+    let value = types_times().then(|| read_time(kind, text))??;
+    Some(ExpressionIR::LiteralIR(Arc::new(LiteralIR {
+        value,
+        ..(**literal).clone()
+    })))
 }
 
 fn constant_outputs(relations: &Relations) -> Constants {
@@ -580,8 +619,10 @@ fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String
         ExpressionIR::BetweenIR(between) => {
             let (value, lower, upper) = (&between.value, &between.lower, &between.upper);
             let double = |operand| compared(operand) == Some(Operand::Double);
-            if !double(value) && double(lower) != double(upper) {
-                // MySQL compares the three as DOUBLE; here each pair has its own type.
+            if !double(value) && double(lower) != double(upper)
+                || typed_time(value, lower) != typed_time(value, upper)
+            {
+                // MySQL compares the three as one type; here each pair has its own.
                 let one = |test: &str, bound: &ExpressionIR| {
                     tested(test, &[value, bound], |sql| {
                         format!("{} {test} {}", sql[0], sql[1])
@@ -679,6 +720,19 @@ pub(crate) fn tested(
     write: impl Fn(&[String]) -> String,
 ) -> SqlResultOf<String> {
     let reads_keys = READS_KEYS.replace(false);
+    let operands: Vec<_> = (operands.iter().enumerate())
+        .map(|(at, operand)| {
+            let mut others = if at == 0 {
+                &operands[1..]
+            } else {
+                &operands[..1]
+            }
+            .iter();
+            (others.find_map(|beside| typed_time(operand, beside)))
+                .map_or(Cow::Borrowed(*operand), Cow::Owned)
+        })
+        .collect();
+    let operands: Vec<&ExpressionIR> = operands.iter().map(AsRef::as_ref).collect();
     let sql = (operands.iter())
         .map(|operand| _render_mysql_expression(operand, true))
         .collect::<SqlResultOf<Vec<_>>>();

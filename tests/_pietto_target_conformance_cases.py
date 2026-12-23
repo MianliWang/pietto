@@ -51,7 +51,9 @@ def legacy_source(target: str) -> str:
     an index of the narrower one: it rounds 1.5 to 2 and 23:59:59.5 to the next day, and
     finds one of the two integers that are one DOUBLE; and beside two unlike numbers that
     its hash join finds equal: it reads the longer one as the largest value of the other's
-    type, which has fewer digits in MySQL than in Pietto where a name gives the 5."""
+    type, which has fewer digits in MySQL than in Pietto where a name gives the 5. The last
+    two tests spell one day in two ways, which MySQL compares as texts, and one holds a time
+    that a Date drops."""
     if target not in TARGETS:
         raise ValueError("unknown target")
     return (
@@ -77,7 +79,9 @@ def legacy_source(target: str) -> str:
         " and any(key.whole == pairs.ratio for key in keys)"
         " and not any(key.code == pairs.tenth for key in keys)"
         " and wholes.id is None"
-        " and not any(key.whole == max(digits.fine, bound) for key in wholes)\n"
+        " and not any(key.whole == max(digits.fine, bound) for key in wholes)"
+        ' and coalesce(pairs.day, pairs.day) == "2024-02-01"'
+        ' and coalesce(pairs.day, pairs.day) == "2024-02-01 10:00:00"\n'
         "    select:\n        id = source_rows.id\n"
     )
 
@@ -90,7 +94,7 @@ def legacy_sql(target: str) -> str:
             'INNER JOIN "phase66_pairs" AS "pairs" ON "pairs"."id" = "source_rows"."id"\n'
             'INNER JOIN "phase66_digits" AS "digits" ON "digits"."id" = "source_rows"."id"\n'
             'LEFT JOIN "phase66_digits" AS "wholes" ON "wholes"."whole" = COALESCE("digits"."fine", 5)\n'
-            """WHERE ((((((((("pairs"."tenth" = 1.5) AND ("pairs"."instant" = '2024-01-31 23:59:59.5'))"""
+            """WHERE ((((((((((("pairs"."tenth" = 1.5) AND ("pairs"."instant" = '2024-01-31 23:59:59.5'))"""
             ' AND ("pairs"."ratio" = 9007199254740992.0))'
             ' AND (NOT EXISTS (SELECT 1 FROM "phase66_pairs" AS "_pietto_value_1"'
             ' WHERE "_pietto_value_1"."whole" = "pairs"."tenth")))'
@@ -105,7 +109,9 @@ def legacy_sql(target: str) -> str:
             ' AND ("wholes"."id" IS NULL))'
             ' AND (NOT EXISTS (SELECT 1 FROM "phase66_digits" AS "_pietto_value_6"'
             ' WHERE "_pietto_value_6"."whole" ='
-            ' (CASE WHEN ("digits"."fine" < 5) THEN 5 ELSE "digits"."fine" END)))'
+            ' (CASE WHEN ("digits"."fine" < 5) THEN 5 ELSE "digits"."fine" END))))'
+            """ AND (COALESCE("pairs"."day", "pairs"."day") = '2024-02-01'))"""
+            """ AND (COALESCE("pairs"."day", "pairs"."day") = '2024-02-01 10:00:00')"""
         )
     most = "(CASE WHEN (`digits`.`fine` < 5) THEN 5 ELSE `digits`.`fine` END)"
     return (
@@ -116,8 +122,9 @@ def legacy_sql(target: str) -> str:
         "LEFT JOIN `phase66_digits` AS `wholes` ON `wholes`.`whole` = COALESCE(`digits`.`fine`, 5)"
         " AND `wholes`.`whole` <= COALESCE(`digits`.`fine`, 5)"
         " AND `wholes`.`whole` >= COALESCE(`digits`.`fine`, 5)\n"
-        "WHERE (((((((((`pairs`.`tenth` = 1.5) AND (`pairs`.`instant` = '2024-01-31 23:59:59.5'"
-        " AND CAST(`pairs`.`instant` AS DATETIME(6)) = '2024-01-31 23:59:59.5'))"
+        "WHERE (((((((((((`pairs`.`tenth` = 1.5)"
+        " AND (`pairs`.`instant` = TIMESTAMP '2024-01-31 23:59:59.500000'"
+        " AND CAST(`pairs`.`instant` AS DATETIME(6)) = TIMESTAMP '2024-01-31 23:59:59.500000'))"
         " AND (`pairs`.`ratio` = 9007199254740992.0))"
         " AND (NOT EXISTS (SELECT 1 FROM `phase66_pairs` AS `_pietto_value_1`"
         " WHERE `_pietto_value_1`.`whole` = `pairs`.`tenth`"
@@ -137,7 +144,9 @@ def legacy_sql(target: str) -> str:
         " AND (`wholes`.`id` IS NULL))"
         " AND (NOT EXISTS (SELECT 1 FROM `phase66_digits` AS `_pietto_value_6`"
         f" WHERE `_pietto_value_6`.`whole` = {most}"
-        f" AND `_pietto_value_6`.`whole` <= {most} AND `_pietto_value_6`.`whole` >= {most}))"
+        f" AND `_pietto_value_6`.`whole` <= {most} AND `_pietto_value_6`.`whole` >= {most})))"
+        " AND (COALESCE(`pairs`.`day`, `pairs`.`day`) = DATE '2024-02-01'))"
+        " AND (COALESCE(`pairs`.`day`, `pairs`.`day`) = DATE '2024-02-01')"
     )
 
 

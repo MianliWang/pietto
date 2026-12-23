@@ -387,10 +387,6 @@ _HALF = "2024-01-31 23:59:59.5"
         ),
         # MySQL puts the constant that a time equals into bounds, but not into a cast.
         ("at == ts", "`at` = `ts` AND CAST(`at` AS DATETIME(6)) = `ts`"),
-        (
-            f'at == "{_HALF}"',
-            f"`at` = '{_HALF}' AND CAST(`at` AS DATETIME(6)) = '{_HALF}'",
-        ),
         # The columns of two Timestamps may have different digits.
         (
             "ts == seen",
@@ -491,6 +487,148 @@ def test_a_pair_that_no_key_rounds_keeps_its_one_test(
     condition: str, expected: str, tmp_path: Path
 ) -> None:
     assert _where(tmp_path, condition).endswith(f"\nWHERE {expected}")
+
+
+_NOON = "TIMESTAMP '2024-01-31 12:00:00.000000'"
+
+
+@pytest.mark.parametrize(
+    ("condition", "expected"),
+    [
+        # Two texts for one time are two texts to MySQL, and beside a Date it keeps the time.
+        (
+            'at == "2024-01-31" and at == "2024-01-31 00:00:00"',
+            "(`at` = DATE '2024-01-31') AND (`at` = DATE '2024-01-31')",
+        ),
+        ('at == "2024-01-31 12:00:00"', "`at` = DATE '2024-01-31'"),
+        ('"2024-01-31T12:00" >= at', "DATE '2024-01-31' >= `at`"),
+        ('at != "2024-1-31"', "`at` <> DATE '2024-01-31'"),
+        ('same_value(at, " 2024-01-31 ")', "(`at` <=> DATE '2024-01-31')"),
+        ('at == "2024-01-31 24:00:00"', "`at` = DATE '2024-01-31'"),
+        (
+            'at in ("2024-01-31", "2024-02-01 12:00:00")',
+            "`at` IN (DATE '2024-01-31', DATE '2024-02-01')",
+        ),
+        (
+            '"2024-01-31" <= ts <= "2024-02-01 00:00:00"',
+            "`ts` BETWEEN TIMESTAMP '2024-01-31 00:00:00.000000'"
+            " AND TIMESTAMP '2024-02-01 00:00:00.000000'",
+        ),
+        # One text, two types: each bound reads its own.
+        (
+            'at <= "2024-01-31 12:00:00" <= ts',
+            f"DATE '2024-01-31' >= `at` AND {_NOON} <= `ts`",
+        ),
+        (
+            'at == "2024-01-31" and ts == "2024-01-31 12:00:00"',
+            f"(`at` = DATE '2024-01-31') AND (`ts` = {_NOON})",
+        ),
+        # PostgreSQL drops an offset, which MySQL would add.
+        ('ts > "2024-01-31 12:00:00+02:00"', f"`ts` > {_NOON}"),
+        ('ts > "2024-01-31T12:00:00Z"', f"`ts` > {_NOON}"),
+        ('ts > "2024-01-31 12:00:00 -0530"', f"`ts` > {_NOON}"),
+        # It rounds a half to the even digit and carries into the next day.
+        ('ts > "2024-01-31 12:00:00.0000005"', f"`ts` > {_NOON}"),
+        (
+            'ts > "2024-02-29 23:59:59.9999999"',
+            "`ts` > TIMESTAMP '2024-03-01 00:00:00.000000'",
+        ),
+        (
+            'ts > "2024-12-31 24:00:00"',
+            "`ts` > TIMESTAMP '2025-01-01 00:00:00.000000'",
+        ),
+        # The other text has no type to take, and stays.
+        (
+            'at == "2024-01-31" and code != "2024-01-31 00:00:00"',
+            "(`at` = DATE '2024-01-31')"
+            " AND (COALESCE(`code` <> '2024-01-31 00:00:00'))",
+        ),
+        (
+            'at == "2024-01-31" and at != "2024/01/30"',
+            "(`at` = DATE '2024-01-31') AND (`at` <> '2024/01/30')",
+        ),
+    ],
+)
+def test_a_text_beside_a_time_is_the_value_that_postgresql_reads(
+    condition: str, expected: str, tmp_path: Path
+) -> None:
+    """MySQL 8.4 found no row for `coalesce(d, e) = '2024-01-31' AND coalesce(d, e) =
+    '2024-01-31 00:00:00'`, since it compared the two texts, nor for a date beside a time."""
+    assert _where(tmp_path, condition).endswith(f"\nWHERE {expected}")
+
+
+@pytest.mark.parametrize(
+    ("condition", "expected"),
+    [
+        (
+            '"2024-01-31" <= at and ts < "2024-02-01"',
+            "('2024-01-31' <= `at`) AND (`ts` < '2024-02-01')",
+        ),
+        (
+            'ts in ("2024-01-31 12:00:00", "2024-02-01 12:00:00")',
+            "`ts` IN ('2024-01-31 12:00:00', '2024-02-01 12:00:00')",
+        ),
+        ('at <= "2024-01-31" <= ts', "'2024-01-31' BETWEEN `at` AND `ts`"),
+        (
+            'at == "2024-01-31" and code != "paid"',
+            "(`at` = '2024-01-31') AND (`code` <> 'paid')",
+        ),
+        # No full date or time: the server reads it, or refuses it.
+        ('at == "2024-02-30"', "`at` = '2024-02-30'"),
+        ('ts == "2024-01-31 12:00:00 UTC"', "`ts` = '2024-01-31 12:00:00 UTC'"),
+        ('ts == "2024-01-31 24:00:01"', "`ts` = '2024-01-31 24:00:01'"),
+        ('ts == "2024-01-31 12"', "`ts` = '2024-01-31 12'"),
+        ('ts < "9999-12-31 24:00:00"', "`ts` < '9999-12-31 24:00:00'"),
+        ('ts > "2024-01-31 12:00:00+16:00"', "`ts` > '2024-01-31 12:00:00+16:00'"),
+        ('ts > "20240131 120000"', "`ts` > '20240131 120000'"),
+    ],
+)
+def test_texts_that_write_times_in_full_and_alike_keep_their_bytes(
+    condition: str, expected: str, tmp_path: Path
+) -> None:
+    assert _where(tmp_path, condition).endswith(f"\nWHERE {expected}")
+
+
+def test_a_text_beside_a_field_without_a_type_stays(tmp_path: Path) -> None:
+    run = cli_public.emit_sql(
+        tmp_path,
+        'source t = mysql.table("t")\n'
+        'query q:\n    from t\n    where day == "2024-01-31" and day == "2024-01-31 00:00:00"\n'
+        "    select:\n        day\n",
+        "mysql",
+    )
+    assert run.code == 0, run.out
+    assert "(`day` = '2024-01-31') AND (`day` = '2024-01-31 00:00:00')" in run.text
+
+
+def test_the_texts_of_a_whole_statement_are_written_alike(tmp_path: Path) -> None:
+    """MySQL merges the relations of a statement, so a text in one meets those of another."""
+    run = cli_public.emit_sql(
+        tmp_path,
+        "shape T:\n    day: Date | None\n    at: Timestamp | None\n"
+        'source t: T = mysql.table("t")\n'
+        'table noon:\n    from t\n    where at == "2024-01-31 12:00:00"\n'
+        "    select:\n        day\n"
+        'query both:\n    from noon\n    where day == "2024-01-31"\n'
+        "    select:\n        day\n"
+        "query first:\n    from t\n    inner join noon on noon.day == t.day\n"
+        '    where any(x.at == "2024-01-31" for x in t)\n'
+        "    select:\n        day = t.day\n"
+        'query one:\n    from t\n    where day == "2024-01-31"\n'
+        "    select:\n        day\n",
+        "mysql",
+        "--format",
+        "json",
+    )
+    assert run.code == 0, run.out
+    sql = {item["name"]: item["sql"] for item in run.json["artifacts"]}
+    noon = "`at` = '2024-01-31 12:00:00'"
+    assert noon in sql["noon"]
+    assert "`day` = '2024-01-31'" in sql["one"]
+    assert f"`at` = {_NOON}" in sql["both"]
+    assert "`day` = DATE '2024-01-31'" in sql["both"]
+    assert f"`at` = {_NOON}" in sql["first"]
+    assert "`at` = TIMESTAMP '2024-01-31 00:00:00.000000'" in sql["first"]
 
 
 def test_an_output_keeps_the_declared_digits_of_its_column(tmp_path: Path) -> None:

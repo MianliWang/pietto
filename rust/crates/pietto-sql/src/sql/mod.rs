@@ -13,6 +13,7 @@ pub mod mysql_paired;
 pub mod mysql_pairs;
 pub mod mysql_relations;
 pub mod mysql_render;
+pub mod mysql_times;
 pub mod postgres;
 pub mod relations;
 pub mod render;

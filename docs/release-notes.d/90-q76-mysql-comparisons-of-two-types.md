@@ -32,8 +32,8 @@ The new SQL carries a second test that MySQL cannot drop, such as
 ``a = b AND COALESCE(a = b)`` for an `Any`. It still uses the index. A number
 beside a `Float` is now written `CAST(a AS DOUBLE)`, so MySQL no longer uses an
 index of `a` there; one of the `Float` column still helps. Any other comparison
-keeps its SQL, but for the literals below, and so does one that MySQL never answers from
-an index, such as the condition of `1 if a == b else 0`, unless a `Float` is in it. A
+of two types keeps its SQL, but for the literals below, and so does one that MySQL never
+answers from an index, such as the condition of `1 if a == b else 0`, unless a `Float` is in it. A
 `nullif` is such a comparison too: `nullif(cents * 0.01, ratio)` with a `Float` field
 `ratio` now reads its first value as a DOUBLE and gives one, as in PostgreSQL. A number
 literal below 0.0001 or from 10000000000000000.0 on beside an `Int`, a `Decimal` or an
