@@ -2171,6 +2171,13 @@ TYPED_REFUSALS = {
             ("decimal_scale_beyond_38", "big > 0.00000000001"),
         )
     },
+    # A select takes year(day); a where takes no call but a Bool one.
+    "calendar_call_in_a_where": ("where year(day) == 2024", "", FILTER),
+    "calendar_call_as_an_order_key": (
+        "select:\n        id\n    order by year(day)",
+        "",
+        [("PIE-B1003", "order_key_not_admitted")],
+    ),
     "incompatible_decimal_columns": ("where cost > big", "", FILTER),
     "incompatible_decimal_list": ("where cost in (big, 0)", "", FILTER),
     "incompatible_decimal_bounds": ("where big <= cost <= 1", "", FILTER),
@@ -2534,6 +2541,19 @@ def test_join_aggregate_cannot_compare_a_json_key_implicitly(tmp_path: Path) -> 
     status, emitted = emit(write(tmp_path / "p", body, document, header), body)
     assert status == "BLOCKED" and not emitted.get("sql")
     assert blockers(emitted) == [SHAPE_REFUSED]
+
+
+@pytest.mark.parametrize(
+    "call", ['starts_with(note, "a")', "coalesce(ok, True)", "same_value(note, note)"]
+)
+def test_a_where_takes_the_bool_calls_that_a_select_takes(
+    tmp_path: Path, call: str
+) -> None:
+    body = (
+        f"table result:\n    from orders\n    where {call}\n    select hit = {call}\n"
+    )
+    status, emitted = emit(write(tmp_path / "p", body, contract()), body)
+    assert status == "VERIFIED", emitted
 
 
 def test_regex_is_an_explicit_duckdb_call_with_real_bound_parameters(
@@ -3041,6 +3061,10 @@ STAGED_FENCES = {
         _TOP + "    select id, k = id * 2\n    order by k desc\n" + _FROM_TOP,
         0,
     ),
+    "ordered_by_renamed_int": (
+        _TOP + "    select id, k = amount\n    order by k desc\n" + _FROM_TOP,
+        0,
+    ),
 }
 
 
@@ -3077,11 +3101,20 @@ def test_staged_fences_and_columns_follow_the_reads(tmp_path: Path, case: str) -
             ' ORDER BY "r"."c1" DESC NULLS FIRST, "r"."c0" ASC NULLS LAST LIMIT 2)'
             in sql
         )
-    if case == "ordered_by_position":
+    if case in ("ordered_by_position", "ordered_by_renamed_int"):
         # ORDER BY 2 names k, which no later stage reads: the stage keeps it.
         assert (
             ' AS "e1" FROM ' in sql and " ORDER BY 2 DESC NULLS FIRST LIMIT 2)" in sql
         )
+
+
+@pytest.mark.parametrize("value", ["len(note)", "amount * id", "1 + amount", "note"])
+def test_a_stage_orders_by_no_other_value_of_its_own_select(
+    tmp_path: Path, value: str
+) -> None:
+    body = _TOP + f"    select id, k = {value}\n    order by k\n" + _FROM_TOP
+    status, document = emit(write(tmp_path / "p", body, contract()), body)
+    assert (status, blockers(document)) == ("BLOCKED", [SHAPE_REFUSED])
 
 
 @pytest.mark.parametrize(

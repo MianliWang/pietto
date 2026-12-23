@@ -365,7 +365,7 @@ fn first_over_join_diagnostics(dump: &str, cell: &str, lines: &[&str]) -> Option
         return None;
     }
     let old = "join in one query, then group it in another that reads it with `from`";
-    let new = "select `rn = row_number() window(partition by ... order by ...)` with the group keys and its order, then keep the rows with `rn == 1` in another query that reads this one with `from`";
+    let new = "select `rn = row_number() window(partition by ... order by ...)` with the group keys and its order, which must end in fields that together are unique in each group, then keep the rows with `rn == 1` in another query that reads this one with `from`";
     Some(lines.iter().map(|line| line.replace(old, new)).collect())
 }
 

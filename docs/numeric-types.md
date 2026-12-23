@@ -182,6 +182,10 @@ it stores (over a window, or in a CTE, a derived table or a UNION ALL) and
 clamps a larger one to a wrong value without an error. The setting, the digits
 of the values and, in a division, the decimal places of the divisor together
 must not pass 65: at most 27 for an average of `DECIMAL(38, 2)` values.
+Where a sum or an average reads such results, as an average of averages does,
+the limit is 46: a setting of 18 then needs values of at most 28 digits, and
+`DECIMAL(38, 2)` values need a setting of at most 8
+([Aggregates](language.md#aggregates-and-grouping)).
 The `mysql_rows` route sets only the time zone and the transaction, so it
 runs with the server's value. On DuckDB, even the whole units can change. Two
 `DECIMAL(24, 2)` amounts of `9007199254740993.01` and

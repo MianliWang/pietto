@@ -358,7 +358,8 @@ def test_join_rows_and_a_query_input_are_refused() -> None:
 
     join_hint = (
         "select `rn = row_number() window(partition by ... order by ...)` with the "
-        "group keys and its order, then keep the rows with `rn == 1` in another "
+        "group keys and its order, which must end in fields that together are "
+        "unique in each group, then keep the rows with `rn == 1` in another "
         "query that reads this one with `from`"
     )
     source_hint = (

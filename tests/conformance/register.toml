@@ -1382,9 +1382,9 @@ cells = [
     "file.emit-sql.postgres::json::harvest-file/377fb9eafff38d43.pietto::E0",
 ]
 match = { count = 4, ids_sha256 = "b63ed71023a69c08c933150dbf15d9d1524c23c077bf6c2f310fbc75cdb87509" }
-approved = { by = "lead", record = "c1 landing dispatch trainz1 2026-12-22: approved for the integration tree (lane lows, item 8 of LOWS.md, b-lows/register-rows.toml)" }
+approved = { by = "lead", record = "c1 landing dispatch trainz1 2026-12-22: approved for the integration tree (lane lows, item 8 of LOWS.md, b-lows/register-rows.toml); c1 landing dispatch trainz2 2026-12-22: approved with the longer hint (lane sweep-c1z-1, finding 2, sweep-c1z-1/register-rows.toml)" }
 reproducer = "tests/test_semantic_aggregate_ordered_value.py::test_join_rows_and_a_query_input_are_refused"
-reason = "The hint of the PIE-S2334 for a `first` or `last` over JOIN rows names a route that works (`row_number()` over the group keys, then `where rn == 1`) in place of `join in one query, then group it in another that reads it with `from``, which PIE-S2104 then refuses, since a query has no `unique(...)` key: 113 more bytes in the message, and as many again in the JSON `suggestion`. Codes, places, order and exit codes are unchanged. Release note: docs/release-notes.d/90-p90-composed-aggregate-fanout.md."
+reason = "The hint of the PIE-S2334 for a `first` or `last` over JOIN rows names a route that works (`row_number()` over the group keys in an order that ends in fields unique in each group, then `where rn == 1`) in place of `join in one query, then group it in another that reads it with `from``, which PIE-S2104 then refuses, since a query has no `unique(...)` key: 178 more bytes in the message, and as many again in the JSON `suggestion`. Codes, places, order and exit codes are unchanged. Release note: docs/release-notes.d/90-p90-composed-aggregate-fanout.md."
 
 [[row]]
 id = "RG-MSGS-1"

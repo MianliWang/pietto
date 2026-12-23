@@ -7270,7 +7270,10 @@ a window, or in a CTE, a derived table or a UNION ALL) and clamps a larger one
 without an error. Values with at most 35 digits before the point are safe at
 every setting; for others the setting and their digits together must not pass
 65, so it is at most 27 for a `Decimal(38, 2)`. A division that MySQL stores
-counts the divisor's decimal places too. The `mysql_rows` route sets only the
+counts the divisor's decimal places too. A sum or an average of such averages
+or quotients needs those digits within 46, also for values with fewer digits
+before the point: a setting of 18 then needs values of at most 28 digits, and a
+`Decimal(38, 2)` a setting of at most 8. The `mysql_rows` route sets only the
 session's time zone and transaction, so it runs with the server's setting.
 `avg(Int)` is a `Float` average on both targets: as in project SQL, its
 argument is cast before averaging (PostgreSQL `AVG(CAST(x AS double
@@ -7492,9 +7495,11 @@ BY key; a group's rows have no order: write `first(x, order by k, id)` ``. A
 generator argument (`first(o.x for o in group)`) is PIE-S2334 ``first takes no
 generator; write `first(x, order by k, id)` ``, and over JOIN rows the call is
 PIE-S2334 ``first over JOIN rows is not available yet; select `rn = row_number()
-window(partition by ... order by ...)` with the group keys and its order, then keep
-the rows with `rn == 1` in another query that reads this one with `from` `` (`last`:
-`its order reversed`). A call with an error inside it, such as
+window(partition by ... order by ...)` with the group keys and its order, which must
+end in fields that together are unique in each group, then keep the rows with
+`rn == 1` in another query that reads this one with `from` `` (`last`: `its order
+reversed`). No check proves the order of that `row_number()`: the target numbers rows
+of a group that tie in any order. A call with an error inside it, such as
 an unknown field of a key, reports that error alone, in a single file and a project
 alike. With a `window`, an internal `order by` is the one PIE-S2104 ``Internal ORDER
 BY is not supported in a window; for one value per group, drop the `window(...)` ``,
