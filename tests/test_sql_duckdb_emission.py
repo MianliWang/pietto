@@ -60,7 +60,7 @@ from pietto.compiler import compile_sql
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-def selected(body: str) -> dict[str, str]:
+def selected(body: str) -> dict[str, Any]:
     kind = "query" if body.startswith("query") else "table"
     return {"module": "main.pietto", "kind": kind, "name": "result"}
 

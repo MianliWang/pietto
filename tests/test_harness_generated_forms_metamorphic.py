@@ -18,6 +18,7 @@ from contextlib import redirect_stdout
 import io
 import json
 from pathlib import Path
+from typing import Any
 import re
 
 import _pietto_harness_generated_forms as forms
@@ -85,7 +86,7 @@ def observe(
         files = forms.project_files(case, target) | {"main.pietto": text(target)}
         for name, content in files.items():
             (project / name).write_text(content, encoding="utf-8")
-        arguments = {
+        arguments: dict[str, Any] = {
             "module": "main.pietto",
             "kind": "query",
             "name": "q",

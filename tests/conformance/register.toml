@@ -8845,9 +8845,20 @@ cells = [
     "exec.session::surface::surface/probe/query::E0",
 ]
 match = { count = 268, ids_sha256 = "08f009f4ae52a0072f3e8bac15f0abf03e89a9189da954dc85fd9bb69f489a19" }
-approved = { by = "lead", record = "c1 landing dispatch traina6 2026-12-22: approved for the integration tree (lane naming N3, rounds 1-3, b-n3/RG-Q12-2.toml; computed again on the landed tree, c1/traina6)" }
+approved = { by = "lead", record = "c1 landing dispatch traina6 2026-12-22: approved for the integration tree (lane naming N3, rounds 1-3, b-n3/RG-Q12-2.toml; computed again on the landed tree, c1/traina6); the sentence on RG-Q12-3: PROPOSED 2026-12-22 (run c1g, cell repairs 2)" }
 authority = "DECISIONS-v2 Q12 = C; owner 2026-12-21T00:36Z"
-reason = "Each run-time detail word follows the scheme of docs/spec/diagnostics.md, Detail words: a private label is a word <subject>_<problem> or internal_<label>, chosen by one table when the failure is made, and the DuckDB Arrow source check gives a NULL, a value outside its domain and a repeated key words of their own. In 264 cells the detail words, and the frame lengths that count them, are the only difference from 0.2.3. Four cells that other rows name (RG-Q17-1, RG-R-24, RG-P87-1) differ in the same words, and pietto.execution's docstrings name them. Codes, categories, phases, outcomes and rows are unchanged. The reasons of other rows may give a former label, as 0.2.3 printed it; the release note Run-time detail words follow one scheme maps each."
+reason = "Each run-time detail word follows the scheme of docs/spec/diagnostics.md, Detail words: a private label is a word <subject>_<problem> or internal_<label>, chosen by one table when the failure is made, and the DuckDB Arrow source check gives a NULL, a value outside its domain and a repeated key words of their own. In 264 cells the detail words, and the frame lengths that count them, are the only difference from 0.2.3. Four cells that other rows name (RG-Q17-1, RG-R-24, RG-P87-1) differ in the same words, and pietto.execution's docstrings name them. In these cells codes, categories, phases, outcomes and rows are unchanged; RG-Q12-3 holds the one outcome that the same change alters, in a cell that this pack does not have. The reasons of other rows may give a former label, as 0.2.3 printed it; the release note Run-time detail words follow one scheme maps each."
+
+[[row]]
+id = "RG-Q12-3"
+category = "R-REPAIR"
+between = "anchor~current"
+cells = []
+match = { count = 0 }
+approved = { by = "lead", record = "PROPOSED 2026-12-22 (run c1g, cell repairs 2): waits for the lead" }
+release = "next"
+reproducer = "rust/crates/pietto-exec/tests/mysql_scripted.rs::a_refused_last_batch_is_not_the_end_of_the_source"
+reason = "The end of the source on mysql_rows when the last batch of a result fails its checks (lane naming N3, item a10; 90-p92 mysql-saved-last-batch): outcome.source is INCOMPLETE where 0.2.3 gave EOF. The error, its code and phase, and the rows and batches delivered before it are the same. Right, because the rows of the refused batch were never delivered: 0.2.3's save() recorded the end of the source with it, and open_saved_read and verified_export with the scope complete_capture then gave the batches before it as the whole result. Both refuse such a generation now, and the PostgreSQL routes never recorded EOF for one: in the same cell postgres_rows gives INCOMPLETE and postgres_adbc FAILED in both builds. No pack cell; the engine cell exec/mysql_rows/refuse-limits-batch-bytes shows it."
 
 [[row]]
 id = "RG-Q17-1"
@@ -8860,10 +8871,10 @@ cells = [
     "exec.session::bundle::bundle/load/load-other::E0",
 ]
 match = { count = 4, ids_sha256 = "1b6b79d27c3469bf7dc11b5871cedab8a770b315f2c099b78f8240006bc3302e" }
-approved = { by = "lead", record = "c1 landing dispatch traina2 2026-12-22: approved for the integration tree (lane contracts B2, Q17 option E, b-b2/register-rows.toml)" }
+approved = { by = "lead", record = "c1 landing dispatch traina2 2026-12-22: approved for the integration tree (lane contracts B2, Q17 option E, b-b2/register-rows.toml); the text of PIE-R1008 and the two engine cells: PROPOSED 2026-12-22 (run c1g, cell repairs 2)" }
 release = "next"
 reproducer = "tests/test_execution_compiled_families.py::test_a_changed_bundle_has_another_producer"
-reason = "Loading a query bundle (Q17, option E, slice B2): these cells print the refusals of load_bundle, and each word is a word of the new checks: bundle_pin_mismatch for COMPILED_CONTENT_PIN, accepted_compatibility_mismatch for PUBLIC_BUNDLE_CODE_IDENTITY, bundle_size_out_of_range for PUBLIC_BUNDLE_SIZE, bundle_producer_mismatch for COMPILED_COMPATIBILITY and bundle_format_mismatch for COMPILED_JSON; the codes are the reference's but for load-bytes' step 5. There a ] follows the payload: the reference read the text before it compared the pin (PIE-R1008 COMPILED_JSON), and the pin is compared first now (PIE-R1007). Step 4 of load-bytes replaces a text that only the reference's records hold (\"1\"]), so it changes no byte of this bundle and the bundle loads."
+reason = "Loading a query bundle (Q17, option E, slice B2): these cells print the refusals of load_bundle, and each word is a word of the new checks: bundle_pin_mismatch for COMPILED_CONTENT_PIN, accepted_compatibility_mismatch for PUBLIC_BUNDLE_CODE_IDENTITY, bundle_size_out_of_range for PUBLIC_BUNDLE_SIZE, bundle_producer_mismatch for COMPILED_COMPATIBILITY and bundle_format_mismatch for COMPILED_JSON; the codes are the reference's but for load-bytes' step 5. The text of PIE-R1008 names what a load checks now, also in the refusals of recover that no pack cell shows. There a ] follows the payload: the reference read the text before it compared the pin (PIE-R1008 COMPILED_JSON), and the pin is compared first now (PIE-R1007). Step 4 of load-bytes replaces a text that only the reference's records hold (\"1\"]), so it changes no byte of this bundle and the bundle loads. The engine cells bundle/engine/mysql-forged and bundle/engine/postgres-forged, which this pack does not have, make the same replacement and then run the bundle, so their rows differ too: with no value given they show the rows of the query's own default 1 (none on MySQL, 4 on PostgreSQL), where 0.2.3 ran the default written into the compiled record (0: 2 rows on MySQL and 5 on PostgreSQL; 7: none on PostgreSQL). A bundle whose default is changed in the source that it holds is refused with PIE-R1008 bundle_producer_mismatch, or loads as the query of that source under the producer which that source gives (rust/crates/pietto-execution/tests/forge_l5fp_exec1/test_execution_api_queries.rs::test_a_bundle_never_vouches_for_itself). In 7 of the r2 engine cells the text of PIE-R1008 is the only difference that is no detail word: recover refuses a pin, producer or compatibility that is not the one of the query's bundle, as 0.2.3 did, and the text names that reason too."
 
 [[row]]
 id = "RG-Q25-1"

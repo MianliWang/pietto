@@ -136,7 +136,7 @@ def emit(
     body: str,
     document: dict[str, Any] | None = None,
     header: str = sqlite.HEADER,
-    **options: str,
+    **options: Any,
 ) -> tuple[str, dict[str, Any]]:
     root = sqlite.write(
         tmp_path / "project", body, document or sqlite.contract(), header

@@ -367,7 +367,8 @@ UNNEST = (
                 + COLLECTS
                 + "query s:\n    let p = r\n    from t\n    left join p on t.id == p.id\n"
                 "    select:\n        id = t.id\n        kept = p.kept\n",
-                "b.pietto": 'from "a.pietto" import query s as r\nk: Int = 3\n' + UNNEST,
+                "b.pietto": 'from "a.pietto" import query s as r\nk: Int = 3\n'
+                + UNNEST,
             },
             "k",
         ),

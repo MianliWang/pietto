@@ -20,6 +20,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+from typing import Any
 
 import _pietto_harness_generated_forms as forms
 import pytest
@@ -100,7 +101,7 @@ def observe(case: forms.Case, root: Path) -> list[str]:
     targets = ("postgres", "mysql") if case.profile == "narrow" else ("postgres",)
     for target in targets:
         project = _write(root / f"project-{target}", forms.project_files(case, target))
-        arguments = {
+        arguments: dict[str, Any] = {
             "module": "main.pietto",
             "kind": "query",
             "name": "q",

@@ -44,7 +44,7 @@ table active_items:
         qty
         price
 """
-QUERY = {
+QUERY: dict[str, Any] = {
     "module": "main.pietto",
     "kind": "table",
     "name": "active_items",

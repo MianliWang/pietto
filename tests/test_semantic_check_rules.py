@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 import shutil
 
 import pytest
@@ -458,7 +459,7 @@ def test_the_compile_apis_refuse_an_invalid_check(tmp_path: Path) -> None:
     valid, invalid = tmp_path / "valid", tmp_path / "invalid"
     _example_with_check(valid, "qty > 0")
     _example_with_check(invalid, "qty + 1")
-    selection = {
+    selection: dict[str, Any] = {
         "module": "main.pietto",
         "kind": "query",
         "name": "order_totals",

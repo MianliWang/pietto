@@ -8,6 +8,7 @@ import copy
 import hashlib
 import importlib
 from pathlib import Path
+from typing import Any
 import pickle
 import re
 import shutil
@@ -253,7 +254,7 @@ def test_a_package_root_query_runs_only_on_the_direct_routes(tmp_path):
     its schema-2 twin's facts; the five routes that export or save a record
     refuse it PIE-R1004 package_root_query_not_admitted, unchained, before any workspace
     or sink effect; a BLOCKED one stays the command's document."""
-    arguments = {
+    arguments: dict[str, Any] = {
         "module": "main.pietto",
         "kind": "table",
         "name": "active_items",

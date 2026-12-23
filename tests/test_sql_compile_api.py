@@ -62,7 +62,7 @@ def project(
     return root, POLICIES[item["policy"]]
 
 
-def single(target: str, **change: str) -> dict[str, str]:
+def single(target: str, **change: str) -> dict[str, Any]:
     arguments = {
         "module": "main.pietto",
         "kind": "table",
@@ -198,7 +198,7 @@ def test_a_package_root_is_compiled_as_the_command_compiles_it(
         b'schema_version = 2\n[sources]\ninclude = ["*.pietto", "deps/model/*.pietto"]\n'
     )
     values = single(dialect, kind="query" if dialect == "duckdb" else "table")
-    batch = {"dialect": dialect, "emission_contract": "contract.json"}
+    batch: dict[str, Any] = {"dialect": dialect, "emission_contract": "contract.json"}
     expected = compile_sql(root, **values), compile_all_sql(root, **batch)
     assert [emission.status for emission in expected] == ["VERIFIED", "VERIFIED"]
     package_tree._write_package_tree(
@@ -244,7 +244,7 @@ def test_project_left_join_warning_preserves_verified_sql(
     sql = document["sql"]
     assert sql.index(" LEFT JOIN ") < sql.index(" WHERE ")
     assert " INNER JOIN " not in sql
-    batch = {"dialect": target, "emission_contract": "contract.json"}
+    batch: dict[str, Any] = {"dialect": target, "emission_contract": "contract.json"}
     result = same(compile_all_sql(root, **batch), space_argv(root, batch, batch=True))
     assert [item["document"] for item in result["items"]] == [document]
 
@@ -309,7 +309,7 @@ def test_duckdb_emission_is_the_command_document(tmp_path: Path) -> None:
         "VERIFIED",
         "pietto.sql-emission.v2",
     )
-    batch = {"dialect": "duckdb", "emission_contract": "contract.json"}
+    batch: dict[str, Any] = {"dialect": "duckdb", "emission_contract": "contract.json"}
     emission = compile_all_sql(root, **batch)
     assert same(emission, space_argv(root, batch, batch=True))["status"] == "VERIFIED"
     blocked = compile_sql(root, **values, literal_policy="bind-safe")
@@ -328,7 +328,7 @@ def test_sqlite_emission_is_the_command_document(tmp_path: Path) -> None:
     values = single("sqlite", kind="table")
     document = same(compile_sql(root, **values), space_argv(root, values, batch=False))
     assert (document["status"], document["sql"]) == ("VERIFIED", sqlite.PROJECTION_SQL)
-    batch = {"dialect": "sqlite", "emission_contract": "contract.json"}
+    batch: dict[str, Any] = {"dialect": "sqlite", "emission_contract": "contract.json"}
     emission = compile_all_sql(root, **batch)
     assert same(emission, space_argv(root, batch, batch=True))["status"] == "VERIFIED"
     blocked = compile_sql(root, **values, literal_policy="bind-safe")
@@ -351,7 +351,7 @@ def test_rewrite_rules_are_the_command_documents(tmp_path: Path, dialect: str) -
         adapter = duckdb if dialect == "duckdb" else sqlite
         root = adapter.write(tmp_path / dialect, adapter.PROJECTION, adapter.contract())
     default = compile_sql(root, **single(dialect))
-    batch = {"dialect": dialect, "emission_contract": "contract.json"}
+    batch: dict[str, Any] = {"dialect": dialect, "emission_contract": "contract.json"}
     for rules in ("off", "v1"):
         values = single(dialect, rewrite_rules=rules)
         emission = compile_sql(root, **values)
@@ -468,7 +468,11 @@ def test_batch_is_the_command_batch_in_authority_order(
         target,
         extra="\nquery selected:\n    from rows\n    select:\n        selected_id = id\n",
     )
-    values = {**selectors, "dialect": target, "emission_contract": "contract.json"}
+    values: dict[str, Any] = {
+        **selectors,
+        "dialect": target,
+        "emission_contract": "contract.json",
+    }
     emission = compile_all_sql(root, **values)
     document = same(emission, space_argv(root, values, batch=True))
     owners = [item["owner"] for item in document["items"]]
@@ -487,7 +491,10 @@ def test_batch_keeps_every_outcome_and_rejects_an_empty_match(tmp_path: Path) ->
         "postgres",
         extra="\nquery blocked:\n    from result\n    select:\n        record_id\n",
     )
-    values = {"dialect": "postgres", "emission_contract": "contract.json"}
+    values: dict[str, Any] = {
+        "dialect": "postgres",
+        "emission_contract": "contract.json",
+    }
     emission = compile_all_sql(root, **values)
     document = same(emission, space_argv(root, values, batch=True))
     assert emission.status == "BLOCKED"
@@ -500,7 +507,7 @@ def test_batch_keeps_every_outcome_and_rejects_an_empty_match(tmp_path: Path) ->
     document = same(emission, space_argv(root, values, batch=True))
     assert emission.status == "INPUT_REJECTED" and document["items"] == []
     assert document["failure"]["cli_errors"][0]["kind"] == "emission_selector"
-    values = {"dialect": "oracle", "emission_contract": "contract.json"}
+    values: dict[str, Any] = {"dialect": "oracle", "emission_contract": "contract.json"}
     emission = compile_all_sql(root, **values)
     document = same(emission, space_argv(root, values, batch=True))
     assert document["failure"]["cli_errors"][0]["kind"] == "usage"
@@ -721,7 +728,10 @@ def test_a_closed_standard_output_changes_no_document(
 ) -> None:
     root, _ = project(tmp_path, "postgres")
     values = single("postgres")
-    batch = {"dialect": "postgres", "emission_contract": "contract.json"}
+    batch: dict[str, Any] = {
+        "dialect": "postgres",
+        "emission_contract": "contract.json",
+    }
     expected = (compile_sql(root, **values), compile_all_sql(root, **batch))
     # Python 3.14's argparse asks stdout whether it is a terminal unless one
     # of these answers first; the calls never write or ask stdout.
