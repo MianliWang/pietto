@@ -165,6 +165,8 @@ impl RowBytes<'_> {
             "round" if self.family == "mysql" && tag == "Float" && operands.len() == 1 => {
                 self.syn("scalar_call_open", &reference, "(CASE WHEN ABS(")?;
                 self.scalar(at(0)?, alias)?;
+                // No later copy holds the guards that the first one has.
+                let outer = std::mem::replace(&mut self.repeating, true);
                 for separator in [
                     " - TRUNCATE(",
                     ", 0)) >= 0.5 THEN TRUNCATE(",
@@ -174,6 +176,7 @@ impl RowBytes<'_> {
                     self.syn("scalar_call_separator", &reference, separator)?;
                     self.scalar(at(0)?, alias)?;
                 }
+                self.repeating = outer;
                 self.syn("scalar_call_close", &reference, ", 0) END)")?;
             }
             "round" => {

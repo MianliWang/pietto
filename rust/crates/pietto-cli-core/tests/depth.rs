@@ -604,7 +604,7 @@ fn mysql_realization_edges() -> Vec<Edge> {
         ),
         (
             "float select item",
-            1,
+            0,
             325,
             |n| {
                 owner(
@@ -659,7 +659,7 @@ fn mysql_realization_edges() -> Vec<Edge> {
         (
             "aggregate argument",
             1,
-            325,
+            326,
             |n| {
                 owner(
                     "query",

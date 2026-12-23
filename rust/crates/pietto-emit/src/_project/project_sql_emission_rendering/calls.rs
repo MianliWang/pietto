@@ -185,7 +185,9 @@ impl<'a> _Writer<'a> {
             }
             "round" if family == "mysql" && tag == "Float" && operands.len() == 1 => {
                 // ROUND(DOUBLE) can take ties to even. Truncate first so
-                // the fractional comparison uses the exact input value.
+                // the fractional comparison uses the exact input value. The first
+                // copy alone holds the guards of the Float operations in it.
+                let outer = self.repeating;
                 for (part, role) in [
                     ("(CASE WHEN ABS(", "scalar_call_open"),
                     (" - TRUNCATE(", "scalar_call_separator"),
@@ -198,7 +200,9 @@ impl<'a> _Writer<'a> {
                 ] {
                     self.syntax(part, role, &reference)?;
                     self.scalar(&operands[0], alias)?;
+                    self.repeating = true;
                 }
+                self.repeating = outer;
                 self.syntax(", 0) END)", "scalar_call_close", &reference)?;
             }
             "round" => {

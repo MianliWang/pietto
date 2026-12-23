@@ -5,34 +5,37 @@ use crate::_project::project_sql_emission_verification::scalars::{
     _divides_guarded, _holds_guard, _null_tests, _reads_slot,
 };
 
-/// MC.05: the guarded MySQL Float product, its operands x, y three times.
-const PRODUCT_GUARD: [(&str, &str); 7] = [
-    ("product_guard_open", "CASE WHEN ("),
-    ("arithmetic_operator", " * "),
-    ("product_guard_zero", ") = 0 AND "),
-    ("product_guard_and", " <> 0 AND "),
+/// A MySQL guard after its opening: each operand's position and the text after it.
+type Guard = [(usize, &'static str, &'static str)];
+
+/// MC.05: the guarded MySQL Float product.
+const PRODUCT_GUARD: &Guard = &[
+    (0, "arithmetic_operator", " * "),
+    (1, "product_guard_zero", ") = 0 AND "),
+    (0, "product_guard_and", " <> 0 AND "),
     (
+        1,
         "product_guard_then",
         " <> 0 THEN CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED) ELSE (",
     ),
-    ("arithmetic_operator", " * "),
-    ("product_guard_close", ") END"),
+    (0, "arithmetic_operator", " * "),
+    (1, "product_guard_close", ") END"),
 ];
 
-/// The guarded MySQL Float quotient: each operand's position and the text after it.
-const QUOTIENT_GUARD: [(usize, &str, &str); 7] = [
-    (0, "quotient_guard_present", " IS NOT NULL AND "),
-    (
-        1,
-        "quotient_guard_zero",
-        " = 0 THEN CAST(9223372036854775807 AS SIGNED) + CAST(4 AS SIGNED) WHEN (",
-    ),
+/// The guarded MySQL Float quotient.
+const QUOTIENT_GUARD: &Guard = &[
     (0, "arithmetic_operator", " / "),
     (1, "quotient_guard_and", ") = 0 AND "),
     (
         0,
         "quotient_guard_underflow",
-        " <> 0 THEN CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED) ELSE (",
+        " <> 0 THEN CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED) WHEN ",
+    ),
+    (0, "quotient_guard_present", " IS NOT NULL AND "),
+    (
+        1,
+        "quotient_guard_zero",
+        " = 0 THEN CAST(9223372036854775807 AS SIGNED) + CAST(4 AS SIGNED) ELSE (",
     ),
     (0, "arithmetic_operator", " / "),
     (1, "quotient_guard_close", ") END"),
@@ -536,28 +539,21 @@ impl RowBytes<'_> {
             self.span("binary", &reference, start);
             return Ok(());
         }
-        if self.family == "mysql"
-            && value.kind == "arithmetic"
-            && operator == "*"
-            && tag == "Float"
-            && !operands
-                .iter()
-                .all(|operand| _float_literal_value(ast, operand).is_some())
-        {
-            for (position, (role, text)) in PRODUCT_GUARD.iter().enumerate() {
-                if position > 0 {
-                    self.operand(value, (position - 1) % 2, alias)?;
-                }
-                self.syn(role, &reference, text)?;
-            }
-            self.span("binary", &reference, start);
-            return Ok(());
-        }
-        if self.family == "mysql" && value.kind == "arithmetic" && operator == "/" && tag == "Float"
-        {
-            self.syn("quotient_guard_open", &reference, "CASE WHEN ")?;
-            for (position, role, text) in QUOTIENT_GUARD {
-                self.operand(value, position, alias)?;
+        let folded = || (operands.iter()).all(|o| _float_literal_value(ast, o).is_some());
+        let guard = match operator {
+            _ if self.family != "mysql" || self.repeating => None,
+            _ if value.kind != "arithmetic" || tag != "Float" => None,
+            "*" if !folded() => Some(("product_guard_open", PRODUCT_GUARD)),
+            "/" => Some(("quotient_guard_open", QUOTIENT_GUARD)),
+            _ => None,
+        };
+        if let Some((role, rest)) = guard {
+            self.syn(role, &reference, "CASE WHEN (")?;
+            for (index, (position, role, text)) in rest.iter().enumerate() {
+                // Only the operands that the guard computes first hold guards of their own.
+                self.repeating = index > 1;
+                self.operand(value, *position, alias)?;
+                self.repeating = false;
                 self.syn(role, &reference, text)?;
             }
             self.span("binary", &reference, start);

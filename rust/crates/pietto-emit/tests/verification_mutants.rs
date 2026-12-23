@@ -413,41 +413,55 @@ fn row_verifier_refuses_a_mysql_join_without_the_test_of_its_lateral_row() {
     assert!(!verifies_edited(&*artifact, &edits));
 }
 
-/// A MySQL Float `/` verifies under its guard, neither bare nor with a zero divisor that raises
-/// as an underflow does.
+/// A MySQL Float `*` or `/` verifies under its guard, neither bare nor, for `/`, with a zero
+/// divisor that raises as an underflow does.
 #[test]
-fn row_verifier_refuses_a_mysql_float_quotient_without_its_guard() {
-    let artifact = mysql_result(
-        "verification_float_quotient",
-        "query result:\n    from rows\n    select r = Float(id) / Float(key)\n",
-    );
+fn row_verifier_refuses_a_mysql_float_product_or_quotient_without_its_guard() {
+    let artifact = |directory: &str, operator: &str| {
+        mysql_result(
+            directory,
+            &format!(
+                "query result:\n    from rows\n    select r = Float(id) {operator} Float(key)\n"
+            ),
+        )
+    };
     let (x, y) = ("CAST(`s0`.`id` AS DOUBLE)", "CAST(`s0`.`key` AS DOUBLE)");
     let raise =
         |addend: u8| format!("THEN CAST(9223372036854775807 AS SIGNED) + CAST({addend} AS SIGNED)");
-    let zero = |addend: u8| format!(" = 0 {} WHEN (", raise(addend));
-    let underflow = raise(1);
-    let guard = format!(
-        "CASE WHEN {x} IS NOT NULL AND {y}{}{x} / {y}) = 0 AND {x} <> 0 {underflow} ELSE (",
+    let small = raise(1);
+    let product = format!("CASE WHEN ({x} * {y}) = 0 AND {x} <> 0 AND {y} <> 0 {small} ELSE (");
+    let zero = |addend: u8| format!(" = 0 {} ELSE (", raise(addend));
+    let quotient = format!(
+        "CASE WHEN ({x} / {y}) = 0 AND {x} <> 0 {small} WHEN {x} IS NOT NULL AND {y}{}",
         zero(4)
     );
-    let bare = [
-        ("quotient_guard_close", "quotient_guard_close", ") END", ""),
-        (
+    let bare = |first, last, close, guard| [(close, close, ") END", ""), (first, last, guard, "")];
+    assert!(!verifies_edited(
+        &*artifact("verification_float_product", "*"),
+        &bare(
+            "product_guard_open",
+            "product_guard_then",
+            "product_guard_close",
+            &*product
+        )
+    ));
+    let artifact = artifact("verification_float_quotient", "/");
+    assert!(!verifies_edited(
+        &*artifact,
+        &bare(
             "quotient_guard_open",
-            "quotient_guard_underflow",
-            &*guard,
-            "",
-        ),
-    ];
+            "quotient_guard_zero",
+            "quotient_guard_close",
+            &*quotient
+        )
+    ));
     let swapped = [(
         "quotient_guard_zero",
         "quotient_guard_zero",
         &*zero(4),
         &*zero(1),
     )];
-    for edits in [&bare[..], &swapped[..]] {
-        assert!(!verifies_edited(&*artifact, edits));
-    }
+    assert!(!verifies_edited(&*artifact, &swapped));
 }
 
 /// A MySQL Int `/` verifies under its guard, neither bare nor with a zero divisor that raises as

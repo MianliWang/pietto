@@ -122,10 +122,9 @@ pub use row_query::{_row_reads, verify_row_query};
 use row_query::{ByJoin, DefinitionBlocks, Produced, ensure, listed, origin_port_is, ports_are};
 pub use scalars::{
     _civil_cast, _decimal_operand_origin, _float_carrier, _float_literal_value, _int8_widened,
-    _mysql_float_join, _mysql_float_shape, _mysql_remainder_operands, _null_cast,
-    _operand_children, _order_key, _reads_row, _row_realization, _target_checked,
-    _temporal_carrier, _uuid_carrier, _verify_list_operation, _verify_row_value, _verify_value,
-    TARGET_CHECKED, resolved_row_realization,
+    _mysql_remainder_operands, _null_cast, _operand_children, _order_key, _reads_row,
+    _row_realization, _target_checked, _temporal_carrier, _uuid_carrier, _verify_list_operation,
+    _verify_row_value, _verify_value, TARGET_CHECKED, resolved_row_realization,
 };
 use scalars::{_failure_evidence, chain_of, same_chain};
 pub use select::{verify_requirements, verify_sql_ast, verify_sql_bytes};

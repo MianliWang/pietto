@@ -264,7 +264,6 @@ impl CompletionPort for Stub {
         family: &str,
         inner: &Arc<Realization>,
         nullable: &BoolOrStr,
-        mysql_float: bool,
     ) -> Option<Arc<Realization>> {
         Some(dummy())
     }
@@ -272,12 +271,7 @@ impl CompletionPort for Stub {
         &self,
         records: &_CompiledRecords,
         entry: &Record,
-    ) -> _Compiled<(
-        BTreeSet<Address>,
-        BTreeSet<Address>,
-        BTreeSet<Address>,
-        BTreeSet<Address>,
-    )> {
+    ) -> _Compiled<(BTreeSet<Address>, BTreeSet<Address>, BTreeSet<Address>)> {
         Ok(Default::default())
     }
     fn mysql_compiled_float_join_statement(
@@ -365,7 +359,6 @@ impl CompletionPort for Stub {
         float_values: Option<&(f64, f64)>,
         mysql_checked: bool,
         mysql_remainder: bool,
-        mysql_float: bool,
     ) -> RowResolved {
         Ok(dummy())
     }
@@ -509,7 +502,6 @@ impl CompletionPort for Stub {
         float_cell: Option<&Cell>,
         mysql_checked: bool,
         mysql_remainder: bool,
-        mysql_float: bool,
     ) -> Result<Arc<Realization>, &'static str> {
         // What the stub's derive-route answers give for the same operation.
         Ok(match (kind, tag, operands) {

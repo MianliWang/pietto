@@ -1654,9 +1654,9 @@ mod cells {
         }
     }
 
-    /// The E4 world of the dumped item `key` (`float_world`/`e4_world`, every module it writes):
-    /// the kit's `emission` over several modules.
-    fn e4(key: &str) -> Arc<EmissionOutcome> {
+    /// The dumped item `key` (`float_world`/`e4_world`, every module it writes), each module's
+    /// text through `edit`: the kit's `emission` over several modules.
+    fn e4(key: &str, edit: impl Fn(String) -> String) -> Arc<EmissionOutcome> {
         use pietto_emit::_project::project_sql_emission_cli::{
             _emit_owner, _prepare_emission_context,
         };
@@ -1671,7 +1671,7 @@ mod cells {
         let mut files: Vec<(String, String)> = (modules.iter())
             .map(|(name, text)| match name {
                 pyvalue::json::Key::Str(name) => {
-                    (name.as_str().expect("UTF-8").to_owned(), s(text))
+                    (name.as_str().expect("UTF-8").to_owned(), edit(s(text)))
                 }
                 _ => panic!("a module name"),
             })
@@ -1701,400 +1701,118 @@ mod cells {
         outcome
     }
 
-    type FloatCell = fn(&Ast, &ProjectSQLPlan, &X, &[RowValue]) -> bool;
-    type FloatShape = fn(&Ast, &[RowValue], bool) -> bool;
-    type FloatJoin = fn(&Ast, &ProjectSQLPlan, &X) -> bool;
-    type FloatSelect = fn(&Ast, &ProjectSQLPlan) -> bool;
-
-    fn any_cell(_: &Ast, _: &ProjectSQLPlan, _: &X, _: &[RowValue]) -> bool {
-        true
-    }
-
-    fn any_shape(_: &Ast, _: &[RowValue], _: bool) -> bool {
-        true
-    }
-
-    fn any_join(_: &Ast, _: &ProjectSQLPlan, _: &X) -> bool {
-        true
-    }
-
-    fn any_select(_: &Ast, _: &ProjectSQLPlan) -> bool {
-        true
-    }
-
-    fn blockers(outcome: &EmissionOutcome) -> Vec<(String, String)> {
+    fn blockers(outcome: &EmissionOutcome) -> Vec<(&str, &str)> {
         (outcome.blockers.iter())
-            .map(|b| (b.code.clone(), b.detail.clone()))
+            .map(|b| (b.code.as_str(), b.detail.as_str()))
             .collect()
     }
 
-    /// The dumped keys with `prefix`, the prefix stripped.
-    fn shapes(prefix: &str) -> Vec<String> {
+    /// The dumped keys with `prefix`.
+    fn keys(prefix: &str) -> Vec<String> {
         let doc = document();
         let pyvalue::json::Value::Object(pairs) = &doc else {
             panic!("an object")
         };
         (pairs.iter())
             .filter_map(|(key, _)| match key {
-                pyvalue::json::Key::Str(key) => {
-                    key.as_str()?.strip_prefix(prefix).map(str::to_owned)
-                }
+                pyvalue::json::Key::Str(key) => key
+                    .as_str()
+                    .filter(|key| key.starts_with(prefix))
+                    .map(str::to_owned),
                 _ => None,
             })
             .collect()
     }
 
-    /// Once the laws are back: plain verification refuses the artifact, the live template raises
-    /// `BINDING_ARTIFACT`, and compiled replay and its template `COMPILED_PHYSICAL_DOMAIN`.
-    fn every_later_reader_refuses(
-        case: &str,
-        outcome: &EmissionOutcome,
-        root: &Arc<CompiledProjectInput>,
-    ) {
-        let live = outcome.artifact.clone().expect("an artifact");
-        let base = live.base().expect("a base");
-        assert!(
-            !verify_project_sql_emission(&live, &base.request).verified(),
-            "{case}"
-        );
-        let template = prepare_live_template(&artifact(outcome), None, None, &supported());
-        assert_eq!(
-            raised(template),
-            ("BindingError".to_owned(), "BINDING_ARTIFACT".to_owned()),
-            "{case}"
-        );
-        let physical = (
-            "CompiledError".to_owned(),
-            "COMPILED_PHYSICAL_DOMAIN".to_owned(),
-        );
-        assert_eq!(replay_refusal(root), physical, "{case}");
-        assert_eq!(
-            raised(prepare_compiled_template(root, &supported())),
-            physical,
-            "{case}"
-        );
-    }
-
-    /// tests/test_execution_compiled_bundle.py::test_each_mysql_float_law_refuses_alone
-    ///
-    /// With emission's cell function taking every Float operation, plain verification's own
-    /// operand law refuses the shape (PIE-B1008 `internal_plan_ast_correspondence`); with that law taking
-    /// any operands, emission reports main's blockers (`E4_REFUSAL_BLOCKERS`).
+    /// Each shape that a cell of MySQL Float `+`, `-`, `*` and sign once left out, one clause,
+    /// value or operand beside it, passes plain verification and both templates, and compiled
+    /// replay renders its SQL; the ones that stay refused name another rule.
     #[test]
-    fn test_each_mysql_float_law_refuses_alone() {
-        for shape in ["plus_literal", "double_negation"] {
-            let key = format!("e4/{shape}");
-            let outcome = {
-                let _cell = patch("rows.mysql_float_arithmetic_cell", any_cell as FloatCell);
-                e4(&key)
-            };
-            assert!(
-                outcome.status == "BLOCKED" && outcome.artifact.is_none(),
-                "{shape}"
-            );
-            let correspondence = vec![(
-                "PIE-B1008".to_owned(),
-                "internal_plan_ast_correspondence".to_owned(),
-            )];
-            assert_eq!(blockers(&outcome), correspondence, "{shape}");
-            let _shape = patch("verification._mysql_float_shape", any_shape as FloatShape);
-            let doc = document();
-            let pyvalue::json::Value::Array(expected) = get(get(&doc, &key), "blockers") else {
-                panic!("{shape}: blockers")
-            };
-            let expected: Vec<(String, String)> = (expected.iter())
-                .map(|pair| match pair {
-                    pyvalue::json::Value::Array(pair) => (s(&pair[0]), s(&pair[1])),
-                    _ => panic!("a pair"),
-                })
-                .collect();
-            assert_eq!(blockers(&e4(&key)), expected, "{shape}");
-        }
-    }
-
-    /// tests/test_execution_compiled_bundle.py::test_forged_mysql_float_cells_fail_every_later_reader
-    ///
-    /// Each `_E4_FORGED`/`_E4_PLACE_FORGED` shape, emitted while every Float operation is a cell,
-    /// verification's operand law takes any operands and its E4B JOIN law any JOIN, has an
-    /// artifact that every later reader refuses once the laws are back. The observation half
-    /// (portable export, pure boundary) is a Python test-side reader (not ported).
-    #[test]
-    fn test_forged_mysql_float_cells_fail_every_later_reader() {
-        let forged = [
-            "plus_literal",
-            "double_negation",
-            "r07_order_by_id",
-            "r08_limit",
-            "r14_join",
-            "r15_window",
-            "coalesced",
-            "upstream",
-            "abs_of_operation",
-            "let_beside",
-            "set_operand",
-            "unread_parameter",
+    fn test_every_mysql_float_shape_passes_every_reader() {
+        let long = ("PIE-B1002", "output_label_unrepresentable");
+        let refused = [
+            (
+                "e4b/int_literal",
+                ("PIE-B1003", "arithmetic_operand_not_admitted"),
+            ),
+            ("e4b/p1_long_label", long),
+            ("e4b/p2_long_label", long),
+            ("e4b/p3_long_label", long),
         ];
-        for shape in forged {
-            let (outcome, root) = {
-                let _patches = [
-                    patch("rows.mysql_float_arithmetic_cell", any_cell as FloatCell),
-                    patch("verification._mysql_float_shape", any_shape as FloatShape),
-                    patch("verification._mysql_float_join", any_join as FloatJoin),
-                ];
-                let outcome = e4(&format!("e4/{shape}"));
-                assert!(
-                    outcome.artifact.is_some(),
-                    "{shape}: {:?}",
-                    blockers(&outcome)
-                );
-                let root = loaded(&outcome);
-                (outcome, root)
-            };
-            every_later_reader_refuses(shape, &outcome, &root);
-        }
-    }
-
-    /// tests/test_execution_compiled_bundle.py::test_forged_mysql_float_neighbours_fail_every_later_reader
-    ///
-    /// Each `E4_NEIGHBOURS` shape, emitted while every SELECT list counts as a cell's
-    /// (`rows.mysql_float_select`), has an artifact that every later reader refuses once the rule
-    /// is back. The observation half is a Python test-side reader (not ported).
-    #[test]
-    fn test_forged_mysql_float_neighbours_fail_every_later_reader() {
-        let neighbours = shapes("e4_neighbour/");
-        assert_eq!(neighbours.len(), 26, "the dumped E4_NEIGHBOURS");
-        for shape in &neighbours {
-            let (outcome, root) = {
-                let _select = patch("rows.mysql_float_select", any_select as FloatSelect);
-                let outcome = e4(&format!("e4_neighbour/{shape}"));
-                assert!(
-                    outcome.artifact.is_some(),
-                    "{shape}: {:?}",
-                    blockers(&outcome)
-                );
-                let root = loaded(&outcome);
-                (outcome, root)
-            };
-            every_later_reader_refuses(shape, &outcome, &root);
-        }
-    }
-
-    /// tests/test_execution_compiled_bundle.py::test_forged_mysql_float_aliases_fail_the_plan_readers_only
-    ///
-    /// An imported source, a relation alias or an unread window around an E4 cell, forged as
-    /// above, fails plain verification and the live template only: its SQL is the direct read's
-    /// (EM1), and compiled replay renders the same SQL and its template prepares. The pure
-    /// boundary half is a Python test-side reader (not ported).
-    #[test]
-    fn test_forged_mysql_float_aliases_fail_the_plan_readers_only() {
-        let sql = |outcome: &EmissionOutcome| {
-            let live = outcome.artifact.clone().expect("an artifact");
-            live.base().expect("a base").rendered.sql.clone()
-        };
-        for shape in ["r17_imported", "row_input_alias", "unread_window"] {
-            let (outcome, root) = {
-                let _patches = [
-                    patch("rows.mysql_float_arithmetic_cell", any_cell as FloatCell),
-                    patch("verification._mysql_float_shape", any_shape as FloatShape),
-                ];
-                let outcome = e4(&format!("e4/{shape}"));
-                assert!(
-                    outcome.artifact.is_some(),
-                    "{shape}: {:?}",
-                    blockers(&outcome)
-                );
-                let root = loaded(&outcome);
-                (outcome, root)
-            };
-            let live = outcome.artifact.clone().expect("an artifact");
-            let base = live.base().expect("a base");
-            assert!(
-                !verify_project_sql_emission(&live, &base.request).verified(),
-                "{shape}"
-            );
-            let template = prepare_live_template(&artifact(&outcome), None, None, &supported());
-            assert_eq!(
-                raised(template),
-                ("BindingError".to_owned(), "BINDING_ARTIFACT".to_owned()),
-                "{shape}"
-            );
-            let direct = e4("e4_form/EM1");
-            assert_eq!(sql(&outcome), sql(&direct), "{shape}");
-            let replayed = emit_compiled(&root, &[], None, &ExecArtifactPortImpl)
-                .unwrap_or_else(|e| panic!("{shape}: emit_compiled: {e:?}"));
-            assert_eq!(replayed.0.rendered.sql, sql(&outcome), "{shape}");
-            prepare_compiled_template(&root, &supported())
-                .unwrap_or_else(|e| panic!("{shape}: prepare_compiled_template: {e:?}"));
-        }
-    }
-
-    /// The dumped item's `name` field as a string (`true` for a true flag), if any.
-    fn field(key: &str, name: &str) -> Option<String> {
-        let doc = document();
-        let pyvalue::json::Value::Object(pairs) = get(&doc, key) else {
-            panic!("{key}: an object")
-        };
-        (pairs.iter()).find_map(|(k, v)| match (k, v) {
-            (pyvalue::json::Key::Str(k), pyvalue::json::Value::Str(v))
-                if k.as_str() == Some(name) =>
-            {
-                Some(v.as_str().expect("UTF-8").to_owned())
-            }
-            (pyvalue::json::Key::Str(k), pyvalue::json::Value::Bool(true))
-                if k.as_str() == Some(name) =>
-            {
-                Some("true".to_owned())
-            }
-            _ => None,
-        })
-    }
-
-    /// The dumped item's `blockers` pairs.
-    fn dumped_blockers(key: &str) -> Vec<(String, String)> {
-        let doc = document();
-        let pyvalue::json::Value::Array(pairs) = get(get(&doc, key), "blockers") else {
-            panic!("{key}: blockers")
-        };
-        (pairs.iter())
-            .map(|pair| match pair {
-                pyvalue::json::Value::Array(pair) => (s(&pair[0]), s(&pair[1])),
-                _ => panic!("a pair"),
-            })
-            .collect()
-    }
-
-    /// tests/test_execution_compiled_bundle.py::test_each_mysql_e4b_operand_law_refuses_alone
-    ///
-    /// With emission's cell function taking every Float operation, plain verification's own E4B
-    /// operand law refuses each shape (PIE-B1008 `internal_plan_ast_correspondence`); with that law taking
-    /// any operands, emission reports main's blockers (`E4BC_REFUSAL_BLOCKERS`).
-    #[test]
-    fn test_each_mysql_e4b_operand_law_refuses_alone() {
-        let operand_law = shapes("e4bc/");
-        assert_eq!(operand_law.len(), 6, "the test's own shapes");
-        for shape in &operand_law {
-            let key = format!("e4bc/{shape}");
-            let outcome = {
-                let _cell = patch("rows.mysql_float_arithmetic_cell", any_cell as FloatCell);
-                e4(&key)
-            };
-            assert!(
-                outcome.status == "BLOCKED" && outcome.artifact.is_none(),
-                "{shape}"
-            );
-            let correspondence = vec![(
-                "PIE-B1008".to_owned(),
-                "internal_plan_ast_correspondence".to_owned(),
-            )];
-            assert_eq!(blockers(&outcome), correspondence, "{shape}");
-            let _shape = patch("verification._mysql_float_shape", any_shape as FloatShape);
-            assert_eq!(blockers(&e4(&key)), dumped_blockers(&key), "{shape}");
-        }
-    }
-
-    /// tests/test_execution_compiled_bundle.py::test_forged_mysql_e4b_cells_fail_every_later_reader
-    ///
-    /// Each chain B neighbour (`_E4B_FORGED`), emitted while every Float operation is a cell and
-    /// verification's operand law takes any operands, has an artifact that every later reader
-    /// refuses once the laws are back; an `_E4B_UNFORGEABLE` one reports its other rule's code.
-    /// The observation half is a Python test-side reader (not ported).
-    #[test]
-    fn test_forged_mysql_e4b_cells_fail_every_later_reader() {
-        let all = shapes("e4b/");
-        let mut forged = 0;
-        for shape in &all {
-            let key = format!("e4b/{shape}");
-            if field(&key, "alias").is_some() {
+        let keys: Vec<String> = (["e4/", "e4_neighbour/", "e4b/", "e4bc/"].into_iter())
+            .flat_map(keys)
+            .collect();
+        assert_eq!(keys.len(), 85, "the dumped shapes");
+        for key in &keys {
+            let outcome = e4(key, |text| text);
+            if let Some((_, blocker)) = refused.iter().find(|(shape, _)| shape == key) {
+                assert_eq!(blockers(&outcome), [*blocker], "{key}");
                 continue;
             }
-            // A single finite Float can now be distinct. The let still needs both
-            // Float laws disabled, so exercise all downstream readers for it too.
-            if shape == "distinct" {
-                assert_eq!(
-                    blockers(&e4(&key)),
-                    [("PIE-B1003".into(), "float_operand_not_admitted".into())]
-                );
-            }
-            let unforgeable = field(&key, "unforgeable").filter(|_| shape != "distinct");
-            let (outcome, root) = {
-                let _patches = [
-                    patch("rows.mysql_float_arithmetic_cell", any_cell as FloatCell),
-                    patch("verification._mysql_float_shape", any_shape as FloatShape),
-                ];
-                let outcome = e4(&key);
-                if let Some(code) = &unforgeable {
-                    assert!(outcome.artifact.is_none(), "{shape}");
-                    let codes: std::collections::BTreeSet<_> =
-                        (outcome.blockers.iter()).map(|b| b.code.clone()).collect();
-                    assert_eq!(codes, [code.clone()].into(), "{shape}");
-                    continue;
-                }
-                assert!(
-                    outcome.artifact.is_some(),
-                    "{shape}: {:?}",
-                    blockers(&outcome)
-                );
-                let root = loaded(&outcome);
-                (outcome, root)
-            };
-            forged += 1;
-            every_later_reader_refuses(shape, &outcome, &root);
-        }
-        assert_eq!(
-            (all.len(), forged),
-            (38, 30),
-            "the dumped _E4B_FORGED and _E4B_UNFORGEABLE"
-        );
-    }
-
-    /// tests/test_execution_compiled_bundle.py::test_a_forged_mysql_e4b_alias_fails_the_plan_readers_only
-    ///
-    /// A chain B statement over a relation alias of its source or beside an unread window, forged
-    /// as above, fails plain verification and the live template only: its SQL is the direct
-    /// read's, compiled replay renders the same SQL and its template prepares. The pure-boundary
-    /// half is a Python test-side reader (not ported).
-    #[test]
-    fn test_a_forged_mysql_e4b_alias_fails_the_plan_readers_only() {
-        let sql = |outcome: &EmissionOutcome| {
-            let live = outcome.artifact.clone().expect("an artifact");
-            live.base().expect("a base").rendered.sql.clone()
-        };
-        for shape in ["relation_alias", "unread_window"] {
-            let key = format!("e4b/{shape}");
-            assert!(field(&key, "alias").is_some(), "{shape}");
-            let (outcome, root) = {
-                let _patches = [
-                    patch("rows.mysql_float_arithmetic_cell", any_cell as FloatCell),
-                    patch("verification._mysql_float_shape", any_shape as FloatShape),
-                ];
-                let outcome = e4(&key);
-                assert!(
-                    outcome.artifact.is_some(),
-                    "{shape}: {:?}",
-                    blockers(&outcome)
-                );
-                let root = loaded(&outcome);
-                (outcome, root)
-            };
-            let live = outcome.artifact.clone().expect("an artifact");
+            assert_eq!(blockers(&outcome), [], "{key}");
+            let live = outcome.artifact.as_ref().expect("an artifact");
             let base = live.base().expect("a base");
             assert!(
-                !verify_project_sql_emission(&live, &base.request).verified(),
-                "{shape}"
+                verify_project_sql_emission(live, &base.request).verified(),
+                "{key}"
             );
-            let template = prepare_live_template(&artifact(&outcome), None, None, &supported());
-            assert_eq!(
-                raised(template),
-                ("BindingError".to_owned(), "BINDING_ARTIFACT".to_owned()),
-                "{shape}"
-            );
-            let read = e4("e4b_direct");
-            assert_eq!(sql(&outcome), sql(&read), "{shape}");
+            prepare_live_template(&artifact(&outcome), None, None, &supported())
+                .unwrap_or_else(|e| panic!("{key}: prepare_live_template: {e:?}"));
+            let root = loaded(&outcome);
             let replayed = emit_compiled(&root, &[], None, &ExecArtifactPortImpl)
-                .unwrap_or_else(|e| panic!("{shape}: emit_compiled: {e:?}"));
-            assert_eq!(replayed.0.rendered.sql, sql(&outcome), "{shape}");
+                .unwrap_or_else(|e| panic!("{key}: emit_compiled: {e:?}"));
+            assert_eq!(replayed.0.rendered.sql, base.rendered.sql, "{key}");
             prepare_compiled_template(&root, &supported())
-                .unwrap_or_else(|e| panic!("{shape}: prepare_compiled_template: {e:?}"));
+                .unwrap_or_else(|e| panic!("{key}: prepare_compiled_template: {e:?}"));
+        }
+    }
+
+    /// A MySQL guard writes each operand again, so it takes no operand that reads a `?` or tests
+    /// another relation: emission's law, plain verification's own and, for a `?`, its count of the
+    /// statement's `?` each refuse it alone.
+    #[test]
+    fn test_a_mysql_guard_over_one_read_is_refused_by_each_law() {
+        const PARAMETER: &str = "float_operand_parameter_not_admitted";
+        const RELATION: &str = "float_operand_relation_not_admitted";
+        for (operation, detail) in [
+            ("x * p", PARAMETER),
+            ("p * x", PARAMETER),
+            ("(x + p) * 2.0", PARAMETER),
+            ("x / p", PARAMETER),
+            ("x * (2.0 if id in ids else 1.0)", RELATION),
+            ("(2.0 if id in ids else 1.0) / x", RELATION),
+        ] {
+            let outcome = || {
+                e4("e4bc/parameter_beside_inner", |text| {
+                    let ids = "table ids:\n    from csrc\n    select k = g\nquery result";
+                    text.replace("(x * 2.0) + p", operation)
+                        .replace("query result", ids)
+                })
+            };
+            assert_eq!(blockers(&outcome()), [("PIE-B1003", detail)], "{operation}");
+            let _emission = patch(
+                "rows.mysql_unrepeatable_operand",
+                (|_| None) as fn(&[RowValue]) -> Option<&'static str>,
+            );
+            assert_eq!(
+                blockers(&outcome()),
+                [("PIE-B1008", "internal_plan_ast_correspondence")],
+                "{operation}"
+            );
+            let _verification = patch(
+                "verification._repeatable",
+                (|_| true) as fn(&RowValue) -> bool,
+            );
+            let unchecked = outcome();
+            let expected: &[_] = if detail == PARAMETER {
+                &[(
+                    "PIE-B1008",
+                    "internal_fixed_value_or_parameter_correspondence",
+                )]
+            } else {
+                &[]
+            };
+            assert_eq!(blockers(&unchecked), expected, "{operation}");
         }
     }
 }

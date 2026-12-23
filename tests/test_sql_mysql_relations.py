@@ -891,7 +891,7 @@ def test_mysql_keeps_a_relation_whose_any_reads_a_constant_through_a_full_join(
         ("{x} / p", 7),
         ("{x} / p if p != 0.0 else None", 6),
         # MySQL SQL writes the operand of a Float `round` five times.
-        ("round({x} / p)", 3),
+        ("round({x} / p)", 4),
     ],
 )
 def test_mysql_merges_the_relations_that_divide_and_refuses_a_longer_chain(

@@ -270,6 +270,8 @@ pub struct _Writer<'a> {
     /// Whether a guard's test is being written, where MySQL Int quotients and remainders stand
     /// bare: the guard's last arm holds their guards, so a chain does not multiply its SQL.
     testing: bool,
+    /// Whether a MySQL guard repeats an operand, whose products and quotients then stand bare.
+    repeating: bool,
 }
 
 impl<'a> _Writer<'a> {
@@ -335,6 +337,7 @@ impl<'a> _Writer<'a> {
             char_sources: rows::char_sources(family, sources),
             text_sources: false,
             testing: false,
+            repeating: false,
         }
     }
 

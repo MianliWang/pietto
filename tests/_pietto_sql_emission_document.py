@@ -1086,17 +1086,17 @@ MYSQL_PRODUCT_GUARD = (
 # other guard writes, and its underflow as the product's; restated here, never
 # imported from the emitter.
 MYSQL_QUOTIENT_GUARD = (
-    ("quotient_guard_open", "CASE WHEN "),
-    ("quotient_guard_present", " IS NOT NULL AND "),
-    (
-        "quotient_guard_zero",
-        " = 0 THEN CAST(9223372036854775807 AS SIGNED) + CAST(4 AS SIGNED) WHEN (",
-    ),
+    ("quotient_guard_open", "CASE WHEN ("),
     ("arithmetic_operator", " / "),
     ("quotient_guard_and", ") = 0 AND "),
     (
         "quotient_guard_underflow",
-        " <> 0 THEN CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED) ELSE (",
+        " <> 0 THEN CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED) WHEN ",
+    ),
+    ("quotient_guard_present", " IS NOT NULL AND "),
+    (
+        "quotient_guard_zero",
+        " = 0 THEN CAST(9223372036854775807 AS SIGNED) + CAST(4 AS SIGNED) ELSE (",
     ),
     ("arithmetic_operator", " / "),
     ("quotient_guard_close", ") END"),
@@ -1108,5 +1108,5 @@ MYSQL_ZERO_DIVISOR = "CAST(9223372036854775807 AS SIGNED) + CAST(5 AS SIGNED)"
 # but the first, and the operator it guards.
 MYSQL_FLOAT_GUARDS = {
     "product_guard_open": (MYSQL_PRODUCT_GUARD, (0, 1, 0, 1, 0, 1), " * "),
-    "quotient_guard_open": (MYSQL_QUOTIENT_GUARD, (0, 1, 0, 1, 0, 0, 1), " / "),
+    "quotient_guard_open": (MYSQL_QUOTIENT_GUARD, (0, 1, 0, 0, 1, 0, 1), " / "),
 }

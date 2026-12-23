@@ -88,6 +88,7 @@ class _State:
     function_select: Any
     generated: Any
     generated_requirements: Any
+    guard_repeats: Any
     having_context: Any
     having_ranges: Any
     having_uses: Any

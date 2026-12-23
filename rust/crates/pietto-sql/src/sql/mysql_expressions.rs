@@ -15,7 +15,7 @@
     clippy::enum_variant_names
 )] // Python names kept (RS-6)
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -56,10 +56,6 @@ pub const _COMPARISON_OPERATORS: &[(&str, &str)] = &[
     ("not like", "NOT LIKE"),
 ];
 
-/// The operators of a quotient and a remainder that the tests of another's guard read.
-const BARE_QUOTIENT: &str = "bare /";
-const BARE_REMAINDER: &str = "bare %";
-
 /// py: `sql/mysql_expressions.py:75`
 pub const _BINARY_OPERATORS: &[(&str, &str)] = &[
     ("and", "AND"),
@@ -68,9 +64,7 @@ pub const _BINARY_OPERATORS: &[(&str, &str)] = &[
     ("-", "-"),
     ("*", "*"),
     ("/", "/"),
-    (BARE_QUOTIENT, "/"),
     ("%", "%"),
-    (BARE_REMAINDER, "%"),
 ];
 
 /// py: `sql/mysql_expressions.py:84`
@@ -377,8 +371,19 @@ fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String
         }
         ExpressionIR::ConditionalIR(conditional) => {
             let condition = _render_mysql_expression(&conditional.condition, true)?;
-            let when_true = _render_mysql_expression(&conditional.when_true, true)?;
-            let when_false = _render_mysql_expression(&conditional.when_false, true)?;
+            // The values that the test has computed where each branch is read, as those of
+            // `max(a, b)`. MySQL may know that `b` is not NULL without computing it, and reads the
+            // second value of a comparison only where the first is not NULL.
+            let (met, unmet): (Vec<&ExpressionIR>, Vec<&ExpressionIR>) =
+                match &conditional.condition {
+                    ExpressionIR::ComparisonIR(test) => {
+                        (vec![&test.left, &test.right], vec![&test.left])
+                    }
+                    ExpressionIR::IsNullIR(test) if test.negated => (vec![], vec![&test.value]),
+                    _ => (vec![], vec![]),
+                };
+            let when_true = branch_sql(&conditional.when_true, &met)?;
+            let when_false = branch_sql(&conditional.when_false, &unmet)?;
             format!(
                 "CASE WHEN {condition} THEN {} ELSE {} END",
                 _number_operand(expression, &conditional.when_true, when_true),
@@ -468,12 +473,12 @@ fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String
                 // PostgreSQL's integer `/` does.
                 operator = "DIV";
             }
-            // `unguarded` operands stand in the tests of a guard.
+            // `bare` operands stand where the guard has computed them.
             let operand = |operand: &ExpressionIR| -> SqlResultOf<String> {
                 let sql = _render_mysql_expression(operand, true)?;
                 Ok(_number_operand(expression, operand, sql))
             };
-            let bare = |part: &ExpressionIR| operand(&unguarded(part));
+            let bare = |part: &ExpressionIR| repeated(|| operand(part));
             let (left, right) = (operand(&binary.left)?, operand(&binary.right)?);
             let guarded = divides_guarded(expression);
             let divided = |divisor: &str| {
@@ -484,7 +489,7 @@ fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String
                     format!("{left} {operator} {divisor}")
                 }
             };
-            if matches!(binary.operator.as_str(), BARE_QUOTIENT | BARE_REMAINDER) {
+            if REPEATING.get() {
                 divided(&right)
             } else if guarded {
                 // MySQL does not read the divisor of a NULL dividend as a DECIMAL: the test holds
@@ -497,9 +502,15 @@ fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String
                 )
             } else if operator == "/" && is_builtin(expression, "Float") {
                 guarded_quotient(
-                    &bare(&binary.left)?,
-                    &bare(&binary.right)?,
-                    &divided(&right),
+                    [&left, &right],
+                    [&bare(&binary.left)?, &bare(&binary.right)?],
+                )
+            } else if multiplies_guarded(expression) {
+                let (x, y) = (bare(&binary.left)?, bare(&binary.right)?);
+                format!(
+                    "CASE WHEN ({}) = 0 AND {x} <> 0 AND {y} <> 0 THEN {} ELSE {x} * {y} END",
+                    divided(&right),
+                    mysql_raise(MYSQL_FLOAT_UNDERFLOW)
                 )
             } else {
                 divided(&right)
@@ -539,40 +550,73 @@ fn divides_guarded(expression: &ExpressionIR) -> bool {
         return false;
     };
     let least = match binary.operator.as_str() {
-        "/" | BARE_QUOTIENT => 2,
-        "%" | BARE_REMAINDER => 1,
+        "/" => 2,
+        "%" => 1,
         _ => return false,
     };
     is_builtin(expression, "Int")
         && !_signed_int_literal(&binary.right).is_some_and(|value| value < 0 || value >= least)
 }
 
+thread_local! {
+    /// Whether SQL repeats an operand, whose own operations then stand without their guards.
+    static REPEATING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// `render` for the later copies of an operand that the SQL computes with its guards first.
+fn repeated<T>(render: impl FnOnce() -> T) -> T {
+    let outer = REPEATING.replace(true);
+    let sql = render();
+    REPEATING.set(outer);
+    sql
+}
+
+/// A branch of a conditional, without guards where it is one of the values that the test has
+/// `computed`: the same SQL over the same row.
+fn branch_sql(branch: &ExpressionIR, computed: &[&ExpressionIR]) -> SqlResultOf<String> {
+    let kind = std::mem::discriminant(branch);
+    let bare = |value: &ExpressionIR| repeated(|| _render_mysql_expression(value, true));
+    for value in computed {
+        if !REPEATING.get()
+            && std::mem::discriminant(*value) == kind
+            && bare(value)? == bare(branch)?
+        {
+            return bare(branch);
+        }
+    }
+    _render_mysql_expression(branch, true)
+}
+
+/// Whether a Float `*` needs a guard: MySQL's DOUBLE product of values that are not zero may round
+/// to 0, where PostgreSQL's fails. A factor that is written as a number of 1 or more cannot do so,
+/// and a DECIMAL product keeps the digits MySQL computes.
+fn multiplies_guarded(expression: &ExpressionIR) -> bool {
+    let ExpressionIR::BinaryIR(binary) = expression else {
+        return false;
+    };
+    let scales = |factor: &ExpressionIR| {
+        matches!(factor, ExpressionIR::LiteralIR(_))
+            && _render_mysql_expression(factor, true)
+                .is_ok_and(|sql| sql.parse::<f64>().is_ok_and(|value| value >= 1.0))
+    };
+    binary.operator == "*"
+        && is_builtin(expression, "Float")
+        && is_mysql_double(expression)
+        && !scales(&binary.left)
+        && !scales(&binary.right)
+}
+
 /// A Float `/` that fails where PostgreSQL's does: MySQL's own gives NULL for a zero divisor and
 /// 0 for a DOUBLE quotient of a non-zero value that rounds to zero. `* 1e0` tests the quotient in
 /// DOUBLE: a column's type may be DECIMAL, whose quotient keeps the digits that MySQL computes.
-fn guarded_quotient(left: &str, right: &str, quotient: &str) -> String {
+/// That test comes first and alone holds the operands' own guards; `x` and `y` are the operands
+/// without them, so a chain of operations does not multiply its SQL.
+fn guarded_quotient([left, right]: [&str; 2], [x, y]: [&str; 2]) -> String {
     format!(
-        "CASE WHEN {left} IS NOT NULL AND {right} = 0 THEN {} WHEN ({left} * 1e0 / {right}) = 0 AND {left} <> 0 THEN {} ELSE {quotient} END",
-        mysql_raise(MYSQL_FLOAT_DIVISION_BY_ZERO),
-        mysql_raise(MYSQL_FLOAT_UNDERFLOW)
+        "CASE WHEN ({left} * 1e0 / {right}) = 0 AND {x} <> 0 THEN {} WHEN {x} IS NOT NULL AND {y} = 0 THEN {} ELSE {x} / {y} END",
+        mysql_raise(MYSQL_FLOAT_UNDERFLOW),
+        mysql_raise(MYSQL_FLOAT_DIVISION_BY_ZERO)
     )
-}
-
-/// An operand as a quotient's guard tests it: its own quotients stand without their guards, which
-/// the guard's last arm holds, so a chain of `/` does not multiply its SQL at each step.
-fn unguarded(expression: &ExpressionIR) -> ExpressionIR {
-    // The check of an aggregate's argument admits no such operator, and no aggregate holds another.
-    if matches!(expression, ExpressionIR::AggregateCallIR(_)) {
-        return expression.clone();
-    }
-    match expression.map_expression_fields(unguarded) {
-        ExpressionIR::BinaryIR(mut binary) if matches!(binary.operator.as_str(), "/" | "%") => {
-            let operator = format!("bare {}", binary.operator);
-            Arc::make_mut(&mut binary).operator = operator;
-            ExpressionIR::BinaryIR(binary)
-        }
-        bare => bare,
-    }
 }
 
 /// py: `sql/mysql_expressions.py:306`: `rendered` with an always-null number typed as Pietto
@@ -586,7 +630,7 @@ pub fn _is_integer_division(expression: &ExpressionIR) -> bool {
     let ExpressionIR::BinaryIR(binary) = expression else {
         return false;
     };
-    matches!(binary.operator.as_str(), "/" | BARE_QUOTIENT)
+    binary.operator == "/"
         && [expression, &binary.left, &binary.right]
             .iter()
             .all(|part| is_builtin(part, "Int"))
@@ -1686,9 +1730,11 @@ fn whole_case_sql(function: &str, text: &str) -> String {
 pub fn is_choice(expression: &ExpressionIR) -> bool {
     match expression {
         ExpressionIR::ConditionalIR(_) => true,
-        // A quotient or remainder that a CASE guards.
+        // A quotient, remainder or product that a CASE guards.
         ExpressionIR::BinaryIR(node) => {
-            divides_guarded(expression) || node.operator == "/" && is_builtin(expression, "Float")
+            divides_guarded(expression)
+                || node.operator == "/" && is_builtin(expression, "Float")
+                || multiplies_guarded(expression)
         }
         ExpressionIR::CallIR(call) => match call.callee.as_str() {
             "coalesce" | "nullif" | "lpad" => true,
@@ -1762,11 +1808,12 @@ pub fn _render_round_call(expression: &Arc<CallIR>) -> SqlResultOf<String> {
             ));
         }
         // MySQL ROUND of a DOUBLE follows the C library, which may round half to even; this is
-        // PostgreSQL's half away from zero, on the same value.
+        // PostgreSQL's half away from zero, on the same value. The first copy is computed first.
         let value_sql = _render_mysql_expression(value, true)?;
-        let trunc_sql = format!("TRUNCATE({value_sql}, 0)");
+        let again = repeated(|| _render_mysql_expression(value, true))?;
+        let trunc_sql = format!("TRUNCATE({again}, 0)");
         return Ok(format!(
-            "CASE WHEN ABS({value_sql} - {trunc_sql}) >= 0.5 THEN {trunc_sql} + CASE WHEN {value_sql} < 0 THEN -1.0 ELSE 1.0 END ELSE {trunc_sql} END"
+            "CASE WHEN ABS({value_sql} - {trunc_sql}) >= 0.5 THEN {trunc_sql} + CASE WHEN {again} < 0 THEN -1.0 ELSE 1.0 END ELSE {trunc_sql} END"
         ));
     }
     if expression.arguments.len() == 1 {

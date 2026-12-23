@@ -722,7 +722,7 @@ def test_rewrite_rules_v1_blocks_mysql_beside_the_default_blockers(
     main = root / "main.pietto"
     main.write_text(
         main.read_text(encoding="utf-8")
-        + "\nquery halved:\n    from rows\n    select:\n        half = -ratio / 2.0\n",
+        + "\nquery halved:\n    from rows\n    select:\n        half = ratio / None\n",
         encoding="utf-8",
     )
     halved = argv(root, "mysql", kind="query")
@@ -2976,12 +2976,7 @@ def test_each_public_blocker_suggestion_is_the_text_hint(tmp_path, target):
 @pytest.mark.parametrize(
     "target,value,detail",
     [
-        # The guard repeats a MySQL quotient's operands: at most two levels.
-        (
-            "mysql",
-            "ratio / (ratio / (ratio / ratio))",
-            "float_division_not_admitted",
-        ),
+        ("mysql", "ratio / None", "float_division_not_admitted"),
         ("mysql", "ratio % 0.1", "float_remainder_not_admitted"),
         # S15 opens a MySQL `%` over fields only as a whole SELECT item.
         (
@@ -3000,11 +2995,10 @@ def test_each_public_blocker_suggestion_is_the_text_hint(tmp_path, target):
 def test_project_float_division_and_remainder_are_deterministic_refusals(
     tmp_path: Path, target: str, value: str, detail: str, policy: str
 ) -> None:
-    """A Float `/` or `%` the target cannot realize, a MySQL `/` of three nested
-    levels or `%` over a literal and a PostgreSQL one with a `None` operand, is
-    refused at its select item, alike in JSON and text and for both literal
-    policies. The MySQL `/` names the `let` that works, any other has the
-    suggestion of `binary_operator_not_admitted`."""
+    """A Float `/` or `%` the target cannot realize, one with a `None` operand
+    or a MySQL `%` over a literal, is refused at its select item with the
+    suggestion of `binary_operator_not_admitted`, alike in JSON and text and for
+    both literal policies."""
     item = "g = " + value
     body = f"query result:\n    from rows\n    select:\n        id\n        {item}\n"
     case = probe.parameterized_fixture(target, body)
@@ -3023,18 +3017,7 @@ def test_project_float_division_and_remainder_are_deterministic_refusals(
         "path": "main.pietto",
     }
     hint = (
-        "A MySQL project writes each operand of a Float `/` more than once, so one"
-        " that reads a header parameter, a bind-safe literal, `any(...)` or another"
-        " relation, or that nests two quotients, needs a name. Select it as a column"
-        " of an earlier query, or of a `let` block where it reads a header parameter,"
-        " and write that column in its place. In a SELECT item, a `where` or another"
-        " `let`, but not inside a `let` with `capture` lines, a `let` names it too,"
-        " unless it reads a relation by `scalar`, `exists` or `in`: `let rate = b`,"
-        " then `y / rate`. An `order by` key names the whole quotient: `let share = y"
-        " / rate`, then `order by share`. After an INNER JOIN, a `where` can test the"
-        " quotient that its `on` refuses. Keep any other such quotient in check/plan."
-        if (target, detail) == ("mysql", "float_division_not_admitted")
-        else "Use an already supported scalar form with its reviewed operand carriers,"
+        "Use an already supported scalar form with its reviewed operand carriers,"
         " or keep this expression in check/plan. Do not use a cast or a different"
         " contract to force emission."
     )

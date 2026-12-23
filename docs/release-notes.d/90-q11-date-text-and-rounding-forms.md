@@ -64,6 +64,6 @@ instead of SQL or a diagnostic, in 0.2.6 too. They now have an answer:
 | `intersect` and `except` over a text that can pass 16,383 characters, MySQL project | the text itself was refused | BLOCKED PIE-B1003 `set_text_width_limit_exceeded`; `union` is emitted |
 | any set operation over such a text beside one that MySQL stores as a `VARCHAR`, a `VARCHAR` or `CHAR` column or a computed text of at most 16,383 characters, MySQL project | the text itself was refused | BLOCKED PIE-B1002 `set_column_storage_mismatch` |
 | `replace` by a longer text in a stored table, MySQL project | the text was cut | the whole text |
-| `round` of a computed `Float`, MySQL project | BLOCKED `call_signature_not_admitted` | emitted, but not over a read of another relation, or two quotients or computed `round` calls inside each other |
+| `round` of a computed `Float`, MySQL project | BLOCKED `call_signature_not_admitted` | emitted, but not over a read of another relation, or three computed `round` calls inside each other |
 | `lpad` to a `bigint` width, PostgreSQL project | BLOCKED `lpad_width_out_of_range` | emitted; a width with no 32-bit value stays BLOCKED |
 | `+`, `-`, `*`, `/`, `%` and a sign over a `percent_rank` or `cume_dist` result of another relation, PostgreSQL project | BLOCKED `float_operand_not_admitted`, `float_division_not_admitted` or `float_remainder_not_admitted`, the sign `unary_sign_requires_int_operand` (now `sign_operand_type_mismatch`) | emitted |

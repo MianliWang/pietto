@@ -324,6 +324,10 @@ LOWERED = "    from {p}\n    select id, v = lower(v)\n"
 RAISED = "    from {p}\n    select id, v = upper(v)\n"
 SWAPPED = "    from {p}\n    select id, v = lower(upper(v))\n"
 
+# MySQL SQL writes each operand of a Float `*` or `/` three or four times. `round`,
+# `min` and `max` copy their values; the later copies stand without that guard.
+GUARDED = "    from {{p}}\n    select id, w, v = {}\n"
+
 
 def chained(head, steps, step, value="text"):
     """`t0` over `rows`, then one table per step; the last is `result`."""
@@ -349,6 +353,19 @@ def chained(head, steps, step, value="text"):
         ("mysql", LOWERED, 5, "more than 100000 expression nodes in one SELECT"),
         ("mysql", RAISED, 5, "more than 100000 expression nodes in one SELECT"),
         ("mysql", SWAPPED, 2, "more than 100000 expression nodes in one SELECT"),
+        *(
+            ("mysql", GUARDED.format(value), held, "grows least as one expression")
+            for value, held in (
+                ("v * w", 8),
+                ("v * w * w", 5),
+                ("v * w * w * w", 4),
+                ("v / w", 7),
+                ("round(v * w)", 4),
+                ("round(v * w * 0.9)", 4),
+                ("min(v * w, w)", 6),
+                ("max(w, v * w)", 4),
+            )
+        ),
     ),
 )
 def test_file_relation_past_a_limit_of_its_server_is_refused_alone(
@@ -357,10 +374,12 @@ def test_file_relation_past_a_limit_of_its_server_is_refused_alone(
     head = f"""shape Row:
     id: Int
     text: Text | None
+    ratio: Float
 source rows: Row = {target}.table("rows")
 """
+    value = "ratio, w = ratio" if "id, w" in step else "text"
     run = cli.emit_sql(
-        tmp_path, chained(head, held + 1, step), target, "--format", "json"
+        tmp_path, chained(head, held + 1, step, value), target, "--format", "json"
     )
     assert [a["name"] for a in run.json["artifacts"]] == [
         f"t{n}" for n in range(held + 1)
@@ -371,6 +390,8 @@ source rows: Row = {target}.table("rows")
     start = f"{backend} SQL emission refuses RelationIR: result. "
     assert refusal["message"].startswith(start)
     assert reason in refusal["message"]
+    # Only SQL that holds a guard speaks of it.
+    assert ("a Float `*` or `/`" in refusal["message"]) == ("id, w" in step)
 
 
 @pytest.mark.parametrize(
@@ -387,6 +408,16 @@ source rows: Row = {target}.table("rows")
         ("postgres", NULLIF, 15, None),
         ("mysql", LOWERED, 15, None),
         ("mysql", RAISED, 6, "merged_expression_limit_exceeded"),
+        *(
+            (
+                "mysql",
+                GUARDED.format(value),
+                held,
+                "merged_expression_limit_exceeded",
+            )
+            for value, held in (("v * w", 8), ("v * w * w * w", 4), ("v / w", 7))
+        ),
+        ("postgres", GUARDED.format("v * w"), 12, None),
     ),
 )
 def test_project_statement_past_a_limit_of_its_server_is_blocked(
@@ -394,10 +425,11 @@ def test_project_statement_past_a_limit_of_its_server_is_blocked(
 ):
     item, _ = built(target)
     head = item["source"].partition("table first:")[0]
+    value = "ratio, w = ratio" if "id, w" in step else "text"
 
     def emit(steps):
         _, document = probe.compile_case(
-            tmp_path / str(steps), chained(head, steps, step), item["contract"]
+            tmp_path / str(steps), chained(head, steps, step, value), item["contract"]
         )
         return json.loads(document)
 
@@ -409,6 +441,9 @@ def test_project_statement_past_a_limit_of_its_server_is_blocked(
     assert past["status"] == "BLOCKED"
     (blocker,) = past["blockers"]
     assert (blocker["code"], blocker["subject"]["detail"]) == ("PIE-B1007", detail)
+    guards = "MySQL SQL also writes each operand of a Float `*` or `/`"
+    merged = detail == "merged_expression_limit_exceeded"
+    assert (guards in blocker["suggestion"]) == (target == "mysql" and merged)
 
 
 def test_a_server_limit_is_reported_for_a_query_of_the_wider_mysql_forms(

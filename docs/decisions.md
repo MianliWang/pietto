@@ -3411,3 +3411,41 @@ opens on MySQL projects. D77.23 had reserved a partial S20 for the owner.
   stays refused, and D77.23's "known MySQL failure" at the lowest `Int`.
 - The two-query route stays accepted (J16). `save_recoverable` and `recover`
   refuse the forms on MySQL (D77.67, D77.68).
+
+## Float arithmetic on MySQL, 2026-12-21
+
+The owner approved decision sheet v4 on 2026-12-21, in Toronto: "approve all
+your recommendations". These are its items Q27 and Q28, option A of each.
+
+- MySQL emits Float `+`, `-`, `*` and the signs
+  [wherever PostgreSQL does](language.md#mysql-float-arithmetic-cell). `*`
+  keeps E4's underflow guard, in a single file too, but for a product there with
+  a number of 1 or more, which cannot round to zero. A sign needs none, as it
+  can neither overflow nor underflow.
+- A value that the statement does not need follows the rule that Int has: it
+  may fail the statement on one target and not on the other, as the plan
+  decides. A value that the result shows, or that decides its rows, groups or
+  order, fails on both. A `count` still computes the Float operation that is
+  written inside it (PL.82); one of a `let` needs only whether it is None.
+- A position opens after a two-database comparison whose clauses, data and
+  MySQL settings were written down before it ran, in which no result differed
+  but where a direct `Float` field's differs too (the two zeros in MySQL's
+  MEMORY tables) or by the rule above. A form that differs otherwise stays
+  refused and says why.
+- An operand of `*` or `/` that reads a header parameter or a bind-safe `?`
+  stays refused, as `float_operand_parameter_not_admitted`: the guard reads each
+  operand several times and a `?` is one read. A `let` of the parameter is the
+  way to write it, or a column of a relation `let` where no `let` is read. One
+  that reads another relation by `in`, `any`, `exists` or a correlated `scalar`
+  stays refused as `float_operand_relation_not_admitted`: a column of a table or a
+  relation `let` is the way.
+- A guard's operands that are themselves guarded stand with their guard in the
+  guard's first operation and bare after it, so n nested products and quotients
+  have n guards. A quotient therefore tests for an underflow before a zero
+  divisor. In a single file the later copies of `round`'s argument, and a branch
+  that the test of its conditional has computed, stand bare too.
+
+This replaces MC.04's "Not taken: C" and item (2) of PL.75, and with them the
+wait of PL.68 for Float arithmetic in a JOIN `on` on MySQL. It lifts PL.76's
+refusal of a `*` beside a header parameter only through the `let`. R2
+keeps refusing every one of these forms on MySQL.

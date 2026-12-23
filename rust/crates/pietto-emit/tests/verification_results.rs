@@ -293,7 +293,6 @@ fn run(variable: &str, name: &str) {
                     None,
                     flag(flags, "mysql_checked"),
                     flag(flags, "mysql_remainder"),
-                    flag(flags, "mysql_float"),
                 )
                 .map(|found| encode(&found))
             }

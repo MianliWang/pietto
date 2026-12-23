@@ -2570,18 +2570,16 @@ or a successful semantic check alone establishes none of those premises.
   `0.1.11` refused, including a predicate or projection that requires
   the direct `Int` lower bound, the forms that Phase77 opens in `0.1.12`, the MySQL
   `Float` `same_value` in a null-safe JOIN `on` that `0.2.1` opens, a
-  [set of `Float` rows](language.md#mysql-float-sets) other than `union all` and the
-  `Float` `+`, `-`, `*` and sign of MC's
-  [E4 cell](language.md#mysql-float-arithmetic-cell) and of
-  [E4B's cells](language.md#mysql-float-wider-cells), and values computed
-  from aggregates, such as `count() + 1`, with
+  [set of `Float` rows](language.md#mysql-float-sets) other than `union all`, the
+  `Float` [`+`, `-`, `*`, `/` and signs](language.md#mysql-float-arithmetic-cell),
+  and values computed from aggregates, such as `count() + 1`, with
   PIE-R1004 `recovery_form_not_admitted` before any workspace access or
   connection: no native qualification has run R2's refined statement of any
   of them. It is the last R2 check, so a query that another one refuses
   keeps that refusal: a paired form (`recovery_paired_form_not_admitted`), a
   query that reads `now()` (`recovery_statement_time_not_admitted`), an
   [S07](release-notes-archive.md#float-group-by-keys-in-mysql-projects) `Float` GROUP BY key
-  form, an E4B `Float` ORDER BY key or a `distinct` set of `Float` rows
+  form, a computed `Float` ORDER BY key or a `distinct` set of `Float` rows
   (`refinement_comparison_not_admitted`)
   when they prepare it, and, when its
   values and parameters bind, an

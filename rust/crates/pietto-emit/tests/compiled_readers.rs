@@ -127,11 +127,10 @@ fn readers_match_the_oracle() {
         let got = match function.as_str() {
             "mysql_compiled_cells" => shown(rows::mysql_compiled_cells(map, entry), |cells| {
                 format!(
-                    "[{},{},{},{}]",
+                    "[{},{},{}]",
                     shown_set(&cells.0),
                     shown_set(&cells.1),
-                    shown_set(&cells.2),
-                    shown_set(&cells.3)
+                    shown_set(&cells.2)
                 )
             }),
             "mysql_compiled_float_statement" => {

@@ -615,10 +615,10 @@ def test_wrong_python_types_raise_before_the_project_is_read(
 
 # A Float `/` or `%` that the target cannot realize is a classified refusal,
 # returned by compile_sql and raised as CompileRejected by compile_query: a
-# MySQL `/` of three nested levels or `%` below another operation, and a
-# PostgreSQL one with a `None` operand.
+# MySQL `/` by `None` or `%` below another operation, and a PostgreSQL one
+# with a `None` operand.
 FLOAT_REFUSALS = (
-    ("mysql", "ratio / (ratio / (ratio / ratio))", "float_division_not_admitted"),
+    ("mysql", "ratio / None", "float_division_not_admitted"),
     # S15 opens a MySQL `%` over fields only as a whole SELECT item.
     (
         "mysql",

@@ -11,6 +11,13 @@ import _pietto_cli_public as cli_public
 
 import pietto.cli as cli
 
+# MySQL's product of two Float values stands under its underflow guard.
+WEIGHTED = (
+    "(CASE WHEN (`score` * `weight`) = 0 AND `score` <> 0 AND `weight` <> 0"
+    " THEN CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED)"
+    " ELSE `score` * `weight` END)"
+)
+
 BASE_SHAPE = (
     "shape Order:\n"
     "    status: Text\n"
@@ -34,7 +41,7 @@ BASE_SHAPE = (
         (
             "weighted = avg(score * weight)",
             'SUM(("score" * "weight") + 0.0) / COUNT(("score" * "weight"))',
-            "CASE WHEN ABS(SUM((`score` * `weight`))) < 1e300 THEN SUM((`score` * `weight`)) + 0e0 ELSE SUM((`score` * `weight`) * 0.5e0) * 2e0 END / COUNT((`score` * `weight`))",
+            f"CASE WHEN ABS(SUM({WEIGHTED})) < 1e300 THEN SUM({WEIGHTED}) + 0e0 ELSE SUM({WEIGHTED} * 0.5e0) * 2e0 END / COUNT({WEIGHTED})",
         ),
         (
             "decimal_total = sum(price + price)",
@@ -118,7 +125,7 @@ def test_direct_renderers_render_supported_expression_argument_aggregates(
             "mysql",
             "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
             "    SUM((`amount` + `tax`)) AS `total`,\n"
-            "    CASE WHEN ABS(SUM((`score` * `weight`))) < 1e300 THEN SUM((`score` * `weight`)) + 0e0 ELSE SUM((`score` * `weight`) * 0.5e0) * 2e0 END / COUNT((`score` * `weight`)) AS `weighted`,\n"
+            f"    CASE WHEN ABS(SUM({WEIGHTED})) < 1e300 THEN SUM({WEIGHTED}) + 0e0 ELSE SUM({WEIGHTED} * 0.5e0) * 2e0 END / COUNT({WEIGHTED}) AS `weighted`,\n"
             "    SUM((`price` + `price`)) AS `decimal_total`,\n"
             "    AVG((`price` - `price`)) AS `decimal_average`,\n"
             f"    COUNT(DISTINCT {mysql_lower('`status`')}) AS `normalized`\n"

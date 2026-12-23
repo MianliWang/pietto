@@ -313,7 +313,6 @@ fn rows_carrier_laws_match_the_oracle() {
             floats.as_ref(),
             flag(&a[9]),
             flag(&a[10]),
-            flag(&a[12]),
         ))
     };
     let (mut cases, mut failures) = (0, Vec::new());
@@ -653,10 +652,9 @@ fn rows_carrier_laws_match_the_oracle() {
                 )
                 .as_deref(),
             ),
-            "float_sign" => encode(
-                rows::float_sign(&text(&a[0]), &real(&a[1]), &nullable(&a[2]), flag(&a[3]))
-                    .as_deref(),
-            ),
+            "float_sign" => {
+                encode(rows::float_sign(&text(&a[0]), &real(&a[1]), &nullable(&a[2])).as_deref())
+            }
             "_interval" => {
                 let pair = |v: &Value| (int(&items(v)[0]) as i64, int(&items(v)[1]) as i64);
                 let (low, high) = rows::_interval(&text(&a[0]), &pair(&a[1]), &pair(&a[2]));

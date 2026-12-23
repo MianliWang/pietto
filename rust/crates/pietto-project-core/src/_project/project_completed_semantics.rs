@@ -4329,8 +4329,8 @@ fn compiled_repeatable_operands(
 }
 
 /// Whether MySQL's Float `round` may write this value again: it reads no
-/// header parameter and no other relation, and `copies`, the Float quotients
-/// and computed Float `round` calls above it, stays below two.
+/// header parameter and no other relation, and `copies`, the computed Float
+/// `round` calls above it, stays below two.
 fn compiled_repeatable(
     records: &_CompiledRecords,
     address: &Address,
@@ -4357,7 +4357,7 @@ fn compiled_repeatable(
         [operand] => operand.kind == "operation" && !_compiled_float_literal(records, operand)?,
         _ => false,
     };
-    let copying = token == "/" || role == "scalar_call" && token == "round" && computed;
+    let copying = role == "scalar_call" && token == "round" && computed;
     let float = copying && _declared(record.get("logical")?)?.resolved_type.name == "Float";
     let copies = copies + usize::from(float);
     if copies == 2 {
@@ -6440,15 +6440,11 @@ pub fn derive_compiled_semantics(
     }
     let ranked = _ranked_values(port, records, query, family)?;
     let single_inputs = single_input_values(records)?;
-    let (mysql_checked, mysql_sums, mysql_remainders, mut mysql_floats) = if family == "mysql" {
+    let (mysql_checked, mysql_sums, mysql_remainders) = if family == "mysql" {
         port.mysql_compiled_cells(records, query)?
     } else {
         Default::default()
     };
-    if family == "mysql" {
-        mysql_floats.extend(port.mysql_compiled_float_statement(records, query)?);
-        mysql_floats.extend(port.mysql_compiled_float_join_statement(records, query)?);
-    }
     let mysql_s03 = if family == "mysql" {
         port.mysql_s03_compiled(records, query)?
     } else {
@@ -7697,7 +7693,6 @@ pub fn derive_compiled_semantics(
                             float_values.as_ref(),
                             mysql_checked.contains(&*r),
                             mysql_remainders.contains(&*r),
-                            mysql_floats.contains(&*r),
                         )
                     } else if role == "comparison" {
                         if token == "like" || token == "not like" {
@@ -7752,7 +7747,7 @@ pub fn derive_compiled_semantics(
                             None,
                         )))
                     } else if tag == "Float" {
-                        port.float_sign(family, &inputs[0], &nullable, mysql_floats.contains(&*r))
+                        port.float_sign(family, &inputs[0], &nullable)
                             .ok_or(("", ""))
                     } else {
                         let inner = &inputs[0];
@@ -8241,15 +8236,11 @@ pub fn verify_compiled_semantics(
     )?;
     let ranked = _ranked_values(port, records, query, family)?;
     let single_inputs = single_input_values(records)?;
-    let (mysql_checked, mysql_sums, mysql_remainders, mut mysql_floats) = if family == "mysql" {
+    let (mysql_checked, mysql_sums, mysql_remainders) = if family == "mysql" {
         port.mysql_compiled_cells(records, query)?
     } else {
         Default::default()
     };
-    if family == "mysql" {
-        mysql_floats.extend(port.mysql_compiled_float_statement(records, query)?);
-        mysql_floats.extend(port.mysql_compiled_float_join_statement(records, query)?);
-    }
     let mysql_s03 = if family == "mysql" {
         port.mysql_s03_compiled(records, query)?
     } else {
@@ -9625,7 +9616,6 @@ pub fn verify_compiled_semantics(
                                 float_cell.as_ref(),
                                 mysql_checked.contains(&current),
                                 mysql_remainders.contains(&current),
-                                mysql_floats.contains(&current),
                             )
                             .map_err(_raised)?,
                         )
@@ -9910,9 +9900,10 @@ mod tests {
             compiled_repeatable_operands(&records, token, tag, &operand).unwrap()
         };
         let rounds = |position| repeatable("round", "Float", position);
-        assert!(rounds(0) && rounds(3) && rounds(5) && rounds(6));
+        // A quotient stands without its guard in the later copies, so it is no level of its own.
+        assert!(rounds(0) && rounds(3) && rounds(5) && rounds(6) && rounds(8));
         // A header parameter, a third level of copies and another relation.
-        assert!(!rounds(2) && !rounds(7) && !rounds(8) && !rounds(10));
+        assert!(!rounds(2) && !rounds(7) && !rounds(10));
         assert!(!repeatable("lpad", "Float", 0) && !repeatable("round", "Decimal", 0));
         // `records[address]` of a missing record is Python's KeyError.
         assert!(_compiled_reads_row(&records, &address("operation", 9)).is_err());

@@ -1962,100 +1962,12 @@ pub fn mysql_remainder_cells(
 /// py: `_project/project_sql_emission_rows.py:1563`
 pub const E4_OPERATORS: &[(&str, &[&str])] = &[("binary", &["+", "-", "*"]), ("unary", &["-"])];
 
-/// py: `_project/project_sql_emission_rows.py:1566`
-/// An E4 literal operand: a finite Float literal token, or one `-` over one; never a slot, a
-/// header parameter, a field or another sign.
-pub fn mysql_float_literal(ast: &Ast, value: &RowValue) -> bool {
-    let _frame = crate::frames::enter("mysql_float_literal");
-    use pietto_plan::_project::project_sql_emission_parameters::{ValueNode, tag_of, value_nodes};
-    // `parameters.value_nodes` raises ValueError for any other node.
-    let Some(constant) = constant_of(value) else {
-        return false;
-    };
-    let nodes = value_nodes(&constant);
-    let signs = &nodes[..nodes.len().saturating_sub(2)];
-    let literal = matches!(nodes.last(), Some(leaf @ ValueNode::SQLLiteral(_))
-        if tag_of(ast, leaf.original()) == Some("Float"));
-    // `sign.original.expression.operator` raises AttributeError for an original without one.
-    let Some(signed) = signs
-        .iter()
-        .map(|sign| {
-            sign.original()
-                .operator(ast)
-                .map(|operator| operator == "-")
-        })
-        .collect::<Option<Vec<bool>>>()
-    else {
-        return false;
-    };
-    literal
-        && signed.iter().all(|minus| *minus)
-        && signs.len() <= 1
-        && _float_literal_value(ast, value).is_some()
-}
-
 /// py: `_project/project_sql_emission_rows.py:1587`
 pub fn mysql_float_operands(values: &[std::sync::Arc<Realization>]) -> bool {
     !values.is_empty()
         && values
             .iter()
             .all(|value| float_carrier(value, Some("mysql"), false) && !value.binding)
-}
-
-/// py: `_project/project_sql_emission_rows.py:1595`
-/// E4: a MySQL Float `+`, `-` or `*` of a source field and a Float literal, or a unary `-`
-/// of a field, as the whole value of a SELECT item of a mysql_checked_query with
-/// mysql_float_select's items; E4B: an operation of mysql_float_statement's over such
-/// operands or its own operations.
-pub fn mysql_float_arithmetic_cell(
-    ast: &Ast,
-    plan: &ProjectSQLPlan,
-    expression: &PlanExpr,
-    values: &[RowValue],
-) -> bool {
-    #[cfg(feature = "forge-hooks")]
-    if let Some(replaced) = crate::_project::forge_hooks::hook::<
-        fn(&Ast, &ProjectSQLPlan, &PlanExpr, &[RowValue]) -> bool,
-    >("rows.mysql_float_arithmetic_cell")
-    {
-        return replaced(ast, plan, expression, values);
-    }
-    let _frame = crate::frames::enter("mysql_float_arithmetic_cell");
-    let Some(kind) = e4_kind(Some(expression)) else {
-        return false;
-    };
-    if !e4_operator(ast, expression, kind) || values.len() != if kind == "binary" { 2 } else { 1 } {
-        return false;
-    }
-    let selected = match expression.site() {
-        ProjectSQLSite::ProjectSQLExpressionSite(site) => {
-            site.role == Role::Select
-                && occurrence_expression(ast, &site.occurrence).raw() == expression.node()
-        }
-        _ => false,
-    };
-    if crate::frames::genexpr(|| values.iter().filter(|value| mysql_field(value)).count()) == 1
-        && crate::frames::genexpr(|| {
-            values
-                .iter()
-                .all(|value| mysql_field(value) || mysql_float_literal(ast, value))
-        })
-        && selected
-        && mysql_checked_query(ast, plan, false, false, false, false, false, false, false)
-        && mysql_float_select(ast, plan)
-    {
-        return true;
-    }
-    let cells = mysql_float_statement(ast, plan);
-    cells.contains(expression.r#ref())
-        && crate::frames::genexpr(|| {
-            values.iter().all(|value| {
-                mysql_field(value)
-                    || mysql_float_literal(ast, value)
-                    || matches!(value, RowValue::SQLOperation(operation) if cells.contains(operation.original.r#ref()))
-                    || matches!(value, RowValue::SQLParameterRead(read) if read.realization.tag == "Float")
-            })
-        })
 }
 
 /// `plan.stage_ports[position].key` of a direct read whose port is that stage port (the E4
@@ -2140,42 +2052,6 @@ fn same_expression(left: Option<&PlanExpr>, right: Option<&PlanExpr>) -> bool {
         (None, None) => true,
         _ => false,
     }
-}
-
-/// py: `_project/project_sql_emission_rows.py:1638`
-/// MC E4 (lead ruling C13-R1): every SELECT item of a cell's query is a direct read of a
-/// source field or a Float operation of the cell's form. (Python keeps the last plan's
-/// answer in an `lru_cache`; it is recomputed here.)
-pub fn mysql_float_select(ast: &Ast, plan: &ProjectSQLPlan) -> bool {
-    #[cfg(feature = "forge-hooks")]
-    if let Some(replaced) = crate::_project::forge_hooks::hook::<fn(&Ast, &ProjectSQLPlan) -> bool>(
-        "rows.mysql_float_select",
-    ) {
-        return replaced(ast, plan);
-    }
-    let field = |expression: Option<&PlanExpr>| read_field(plan, expression);
-    let operation = |expression: &PlanExpr| -> bool {
-        if value_tag(expression).as_deref() != Some("Float") {
-            return false;
-        }
-        match expression {
-            PlanExpr::ProjectSQLUnary(unary) => {
-                ast.get(unary.expression).operator == "-" && field(_planned(plan, &unary.operand))
-            }
-            PlanExpr::ProjectSQLBinary(binary) if e4_operator(ast, expression, "binary") => {
-                let pair = [_planned(plan, &binary.left), _planned(plan, &binary.right)];
-                pair.iter().filter(|o| field(**o)).count() == 1
-                    && pair
-                        .iter()
-                        .all(|o| field(*o) || float_literal(ast, plan, *o))
-            }
-            _ => false,
-        }
-    };
-    plan.projections.iter().all(|item| {
-        let expression = _planned(plan, &item.expression);
-        field(expression) || operation(expression.expect("a projection's value is planned"))
-    })
 }
 
 /// py: `_project/project_sql_emission_rows.py:1711`
@@ -2690,23 +2566,29 @@ fn mysql_float_statement_cells<'p>(ast: &Ast, plan: &'p ProjectSQLPlan) -> PlanC
     cells.values().map(|cell| cell.r#ref().clone()).collect()
 }
 
+/// One token of a MySQL guard: the operand written before it, its role and its text. A guard
+/// computes its operation first, so an operand fails there, in PostgreSQL's order, and only
+/// there holds guards of its own: a chain of operations does not multiply its SQL.
+pub type GuardToken = (Option<usize>, &'static str, &'static str);
+
 /// py: `_project/project_sql_emission_rows.py:2055`
-pub const MYSQL_PRODUCT_GUARD: &[&[&str]] = &[
-    &["product_guard_open", "CASE WHEN ("],
-    &["arithmetic_operator", " * "],
-    &["product_guard_zero", ") = 0 AND "],
-    &["product_guard_and", " <> 0 AND "],
-    &[
+pub const MYSQL_PRODUCT_GUARD: [GuardToken; 7] = [
+    (None, "product_guard_open", "CASE WHEN ("),
+    (Some(0), "arithmetic_operator", " * "),
+    (Some(1), "product_guard_zero", ") = 0 AND "),
+    (Some(0), "product_guard_and", " <> 0 AND "),
+    (
+        Some(1),
         "product_guard_then",
         " <> 0 THEN CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED) ELSE (",
-    ],
-    &["arithmetic_operator", " * "],
-    &["product_guard_close", ") END"],
+    ),
+    (Some(0), "arithmetic_operator", " * "),
+    (Some(1), "product_guard_close", ") END"),
 ];
 
 /// py: `_project/project_sql_emission_rows.py:2069`
 /// Whether one realized operation renders MYSQL_PRODUCT_GUARD: a MySQL Float `*` that no
-/// literal fold proves, which only an E4 cell admits.
+/// literal fold proves.
 pub fn mysql_guarded_product(ast: &Ast, family: &str, operation: &SQLOperation) -> bool {
     family == "mysql"
         && operation.kind == "arithmetic"
@@ -2718,25 +2600,26 @@ pub fn mysql_guarded_product(ast: &Ast, family: &str, operation: &SQLOperation) 
             .any(|o| _float_literal_value(ast, o).is_none())
 }
 
-/// The (role, text) tokens around the operands x, y, x, y, x, x, y of a MySQL Float `/`.
 /// MySQL's own `/` gives NULL for a zero divisor and 0.0 for a non-zero quotient that rounds to
 /// zero, where PostgreSQL's fails; it fails a quotient outside binary64 itself (1690). Only this
 /// guard writes the addend 4, by which a route names the zero divisor.
-pub const MYSQL_QUOTIENT_GUARD: [(&str, &str); 8] = [
-    ("quotient_guard_open", "CASE WHEN "),
-    ("quotient_guard_present", " IS NOT NULL AND "),
+pub const MYSQL_QUOTIENT_GUARD: [GuardToken; 8] = [
+    (None, "quotient_guard_open", "CASE WHEN ("),
+    (Some(0), "arithmetic_operator", " / "),
+    (Some(1), "quotient_guard_and", ") = 0 AND "),
     (
-        "quotient_guard_zero",
-        " = 0 THEN CAST(9223372036854775807 AS SIGNED) + CAST(4 AS SIGNED) WHEN (",
-    ),
-    ("arithmetic_operator", " / "),
-    ("quotient_guard_and", ") = 0 AND "),
-    (
+        Some(0),
         "quotient_guard_underflow",
-        " <> 0 THEN CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED) ELSE (",
+        " <> 0 THEN CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED) WHEN ",
     ),
-    ("arithmetic_operator", " / "),
-    ("quotient_guard_close", ") END"),
+    (Some(0), "quotient_guard_present", " IS NOT NULL AND "),
+    (
+        Some(1),
+        "quotient_guard_zero",
+        " = 0 THEN CAST(9223372036854775807 AS SIGNED) + CAST(4 AS SIGNED) ELSE (",
+    ),
+    (Some(0), "arithmetic_operator", " / "),
+    (Some(1), "quotient_guard_close", ") END"),
 ];
 
 /// Whether one realized operation renders MYSQL_QUOTIENT_GUARD: every MySQL Float `/`.
@@ -2756,10 +2639,10 @@ fn computed_round(operation: &SQLOperation) -> bool {
         && matches!(operation.operands[..], [RowValue::SQLOperation(_)])
 }
 
-/// Whether MYSQL_QUOTIENT_GUARD or a Float `round` may repeat these operands: they read no
-/// parameter, whose `?` is one read, and no other relation, and no quotient or computed `round`
-/// of theirs holds another, which would multiply the SQL at each level.
-fn mysql_quotient_operands(ast: &Ast, values: &[RowValue], quotients: usize) -> bool {
+/// Whether a MySQL Float `round` may repeat these operands: they read no parameter, whose `?` is
+/// one read, and no other relation, and no computed `round` of theirs holds another, which would
+/// multiply the SQL at each level.
+fn mysql_round_operands(values: &[RowValue], rounds: usize) -> bool {
     use pietto_plan::_project::project_sql_emission_parameters::{ValueNode, value_nodes};
     values.iter().all(|value| match value {
         RowValue::SQLStageReference(_) | RowValue::SQLCapturedReference(_) => true,
@@ -2771,12 +2654,47 @@ fn mysql_quotient_operands(ast: &Ast, values: &[RowValue], quotients: usize) -> 
                 )
             }),
         RowValue::SQLOperation(operation) => {
-            let repeats =
-                mysql_guarded_quotient(ast, "mysql", operation) || computed_round(operation);
-            let quotients = quotients + usize::from(repeats);
-            quotients < 2 && mysql_quotient_operands(ast, &operation.operands, quotients)
+            let rounds = rounds + usize::from(computed_round(operation));
+            rounds < 2 && mysql_round_operands(&operation.operands, rounds)
         }
         _ => false,
+    })
+}
+
+/// The refusal of an operand that a MySQL guard may not write again: one that reads a parameter,
+/// whose `?` is one read, or another relation, but for a scalar of a named one.
+fn mysql_unrepeatable_operand(values: &[RowValue]) -> Option<&'static str> {
+    #[cfg(feature = "forge-hooks")]
+    if let Some(replaced) = crate::_project::forge_hooks::hook::<
+        fn(&[RowValue]) -> Option<&'static str>,
+    >("rows.mysql_unrepeatable_operand")
+    {
+        return replaced(values);
+    }
+    use crate::_project::project_sql_emission_ast::Producer;
+    use pietto_plan::_project::project_sql_emission_parameters::{ValueNode, value_nodes};
+    values.iter().find_map(|value| {
+        let (admitted, detail) = match value {
+            RowValue::SQLStageReference(_) | RowValue::SQLCapturedReference(_) => return None,
+            RowValue::SQLOperation(operation) => {
+                return mysql_unrepeatable_operand(&operation.operands);
+            }
+            RowValue::SQLBlockRead(read) => (
+                read.kind == "scalar"
+                    && matches!(&read.target.producer, Producer::Unit(unit) if unit.symbol().is_some()),
+                "float_operand_relation_not_admitted",
+            ),
+            _ => (
+                constant_of(value).is_some_and(|constant| {
+                    !matches!(
+                        value_nodes(&constant).last(),
+                        Some(ValueNode::SQLParameter(_))
+                    )
+                }),
+                "float_operand_parameter_not_admitted",
+            ),
+        };
+        (!admitted).then_some(detail)
     })
 }
 
@@ -2925,7 +2843,7 @@ pub const MYSQL_COUNTED_OPERATION: [(&str, &str); 2] = [
 
 /// py: `_project/project_sql_emission_rows.py:2089`
 /// Whether one aggregate column renders MYSQL_COUNTED_OPERATION: a MySQL `count` of a Float
-/// `+`, `-`, `*` or sign, which only E4B's P6 admits.
+/// operation or sign.
 pub fn mysql_counted_operation(
     family: &str,
     column: &crate::_project::project_sql_emission_aggregation::AggregateValueColumn,
@@ -2994,13 +2912,8 @@ use pietto_project_base::_project::project_compiled_schema::{
 use pietto_project_core::_project::project_completed_semantics::{_Compiled, _CompiledRecords};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-/// The four cell sets of [`mysql_compiled_cells`]: checked, sums, remainders, floats.
-pub type CompiledCells = (
-    BTreeSet<Address>,
-    BTreeSet<Address>,
-    BTreeSet<Address>,
-    BTreeSet<Address>,
-);
+/// The three cell sets of [`mysql_compiled_cells`]: checked, sums, remainders.
+pub type CompiledCells = (BTreeSet<Address>, BTreeSet<Address>, BTreeSet<Address>);
 
 /// `records[value]`: a `KeyError` unless `value` is the address of a record.
 pub(crate) fn rec<'a>(records: &'a _CompiledRecords, value: &Value) -> _Compiled<&'a Record> {
@@ -3734,44 +3647,11 @@ impl<'a> CellWalk<'a> {
                 .then_some(tag)
         }))
     }
-
-    /// E4: a read of a marked port of a `my_double` Float field, the port a source port or a
-    /// WHERE row's port that reads one.
-    fn double(&self, address: &Value) -> _Compiled<bool> {
-        if !self.field(address)? {
-            return Ok(false);
-        }
-        let mut source = self.at(self.at(address)?.get("port")?)?.get("source")?;
-        if !source.is_none() && kind_eq(source, "read")? {
-            source = self.at(self.at(source)?.get("port")?)?.get("source")?;
-        }
-        if source.is_none() || !kind_eq(source, "field")? {
-            return Ok(false);
-        }
-        Ok(rec(self.records, source)
-            .ok()
-            .and_then(field_storage)
-            .is_some_and(|(tag, storage)| {
-                text_is(tag, "Float") && json_dict_is(&storage, &[("kind", "my_double")])
-            }))
-    }
-
-    /// E4: a Float literal record, or a `-` operation over one.
-    fn float_literal(&self, address: &'a Value) -> _Compiled<bool> {
-        let record = self.at(address)?;
-        let mut address = address;
-        if kind_eq(address, "operation")?
-            && record.get("operator")?.is_pair("unary", "-")
-            && items(record.get("operands")?)?.len() == 1
-        {
-            address = item(record.get("operands")?, 0)?;
-        }
-        Ok(kind_eq(address, "literal")? && text_is(self.at(address)?.get("tag")?, "Float"))
-    }
 }
+
 /// py: `_project/project_sql_emission_rows.py:2138`
-/// Compiled replay's S01 operations, S02 aggregate values, S15 `%` and MC E4 Float
-/// operations in their cells, from the records alone (see the Python docstring). A malformed
+/// Compiled replay's S01 operations, S02 aggregate values and S15 `%`
+/// in their cells, from the records alone (see the Python docstring). A malformed
 /// record graph raises as Python does (`Err`).
 pub fn mysql_compiled_cells(
     records: &_CompiledRecords,
@@ -4067,7 +3947,7 @@ pub fn mysql_compiled_cells(
                 sums.extend(address_set([value]));
             }
         }
-        return Ok((BTreeSet::new(), sums, BTreeSet::new(), BTreeSet::new()));
+        return Ok((BTreeSet::new(), sums, BTreeSet::new()));
     }
     if !walk.parameters.is_empty() {
         return empty();
@@ -4118,48 +3998,6 @@ pub fn mysql_compiled_cells(
             remainders.push(value);
         }
     }
-    let mut floats: Vec<&Value> = vec![];
-    for value in terminal_values {
-        let Some(operation) = (if kind_eq(value, "operation")? {
-            Some(walk.at(value)?)
-        } else {
-            None
-        }) else {
-            continue;
-        };
-        let operator = operation.get("operator")?;
-        let operands = operation.get("operands")?;
-        if !alone(value) || !text_is(item(operation.get("logical")?, 0)?, "Float") {
-            continue;
-        }
-        let Some((_, arity)) = _E4_COMPILED.iter().find(|(name, _)| {
-            operator
-                .tuple()
-                .is_some_and(|o| o.len() == 2 && text_is(&o[0], name[0]) && text_is(&o[1], name[1]))
-        }) else {
-            continue;
-        };
-        if items(operands)?.len() as i64 != *arity {
-            continue;
-        }
-        let mut doubles = 0;
-        for operand in items(operands)? {
-            doubles += usize::from(walk.double(operand)?);
-        }
-        if doubles == 1
-            && try_all(items(operands)?, |operand| {
-                Ok(walk.double(operand)? || walk.float_literal(operand)?)
-            })?
-        {
-            floats.push(value);
-        }
-    }
-    // MC E4 (C13-R1, mysql_float_select): beside field reads and E4 operations only.
-    if !try_all(terminal_values, |value| {
-        Ok(floats.contains(&value) || walk.field(value)?)
-    })? {
-        floats.clear();
-    }
     let mut checked: Vec<&Value> = vec![];
     for value in terminal_values {
         if !alone(value) {
@@ -4182,7 +4020,6 @@ pub fn mysql_compiled_cells(
         address_set(checked),
         BTreeSet::new(),
         address_set(remainders),
-        address_set(floats),
     ))
 }
 
@@ -10524,9 +10361,7 @@ pub fn build_row_value(
                 return Ok(operation(expression, "sign", vec![operand], realization));
             }
             if tag == "Float" {
-                let mysql = family == "mysql"
-                    && mysql_float_arithmetic_cell(ast, &plan, expression, operands);
-                let checked = float_sign(family, &inner, &nullable, mysql)
+                let checked = float_sign(family, &inner, &nullable)
                     .ok_or(("PIE-B1003", "sign_operand_type_mismatch"))?;
                 return Ok(operation(expression, "sign", vec![operand], checked));
             }
@@ -11023,7 +10858,7 @@ pub fn target_checked(
 /// py: `_project/project_sql_emission_rows.py:7497`
 /// The evidence of each way one realized operation can fail its statement: a checked bigint
 /// range, a MySQL `lpad` past the server's packet, a zero divisor, or a Float `+`, `-` or `*`
-/// that no literal fold proves finite (E4; on MySQL only in an MC E4 cell).
+/// that no literal fold proves finite (E4).
 pub fn checked_evidence(ast: &Ast, family: &str, operation: &SQLOperation) -> Vec<&'static str> {
     if target_checked(ast, family, operation) {
         return vec![TARGET_CHECKED_SIGNED64];
@@ -11116,10 +10951,11 @@ pub fn float_sign(
     family: &str,
     inner: &std::sync::Arc<Realization>,
     nullable: &crate::py::BoolOrStr,
-    mysql_float: bool,
 ) -> Option<std::sync::Arc<Realization>> {
     if !(family == "postgres" && float_carrier(inner, Some(family), true)
-        || family == "mysql" && mysql_float && mysql_float_operands(std::slice::from_ref(inner)))
+        || family == "mysql"
+            && extended_expressions(family)
+            && mysql_float_operands(std::slice::from_ref(inner)))
     {
         return None;
     }
@@ -11520,7 +11356,6 @@ pub fn _binary(
         float_values.as_ref(),
         family == "mysql" && mysql_checked_cell(ast, &plan, expression, &values),
         cell,
-        family == "mysql" && mysql_float_arithmetic_cell(ast, &plan, expression, &values),
     )?;
     if family == "mysql"
         && matches!(operator, "/" | "%")
@@ -11530,11 +11365,11 @@ pub fn _binary(
         return Err(("PIE-B1003", "binary_operator_not_admitted"));
     }
     if family == "mysql"
-        && operator == "/"
         && tag == "Float"
-        && !mysql_quotient_operands(ast, &values, 0)
+        && (operator == "/" || operator == "*" && float_values.is_none())
+        && let Some(detail) = mysql_unrepeatable_operand(&values)
     {
-        return Err(("PIE-B1003", "float_division_not_admitted"));
+        return Err(("PIE-B1003", detail));
     }
     let kind = if LOGICAL.contains(&operator) {
         "logical"
@@ -11558,7 +11393,6 @@ pub fn resolved_binary_realization(
     float_values: Option<&(f64, f64)>,
     mysql_checked: bool,
     mysql_remainder: bool,
-    mysql_float: bool,
 ) -> Resolved {
     let _frame = crate::frames::enter("resolved_binary_realization");
     // Test seam: installed, Python's `_folding(law)` (every pair of Float literals as 1.0 * 1.0).
@@ -11722,7 +11556,7 @@ pub fn resolved_binary_realization(
                 return Err(("PIE-B1002", "float_result_out_of_range"));
             }
         } else if !(postgres_carriers
-            || family == "mysql" && mysql_float && mysql_float_operands(&pair))
+            || family == "mysql" && extended_expressions(family) && mysql_float_operands(&pair))
         {
             return Err(("PIE-B1003", "float_operand_not_admitted"));
         }
@@ -13563,7 +13397,7 @@ pub fn _scalar_call(
         rows_both_sides,
         float_cell.as_ref(),
         repeatable_scalar_operands(ast, &values)
-            || symbol.name == "round" && mysql_quotient_operands(ast, &values, 0),
+            || symbol.name == "round" && mysql_round_operands(&values, 0),
         family == "mysql" && mysql_checked_cell(ast, &plan, expression, &values),
     )?;
     Ok(operation(expression, "scalar_call", values, checked))
@@ -13936,7 +13770,7 @@ pub fn _static_literal_value(ast: &Ast, value: &RowValue) -> StaticValue {
 
 /// MySQL Float rounding repeats its operand. Limit it to a leaf or one
 /// sign over a finite inline Float. Rounding also takes what
-/// `mysql_quotient_operands` admits.
+/// `mysql_round_operands` admits.
 pub(super) fn repeatable_scalar_operands(ast: &Ast, values: &[RowValue]) -> bool {
     use pietto_plan::py::{SQLAnchorOrSQLUnary, SQLLiteralOrSQLParameter};
     if let [value @ RowValue::SQLUnary(unary)] = values {

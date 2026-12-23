@@ -156,7 +156,6 @@ fn binary(
         options.floats.as_ref(),
         false,
         false,
-        false,
     )
 }
 
@@ -183,7 +182,6 @@ fn verified(
         options.floats,
         options.rows_both_sides,
         None,
-        false,
         false,
         false,
     )
@@ -436,11 +434,7 @@ fn test_finite_float_literal_carriers_are_reconstructed_and_overflow_refused() {
                 &[&left, &right],
                 &Options::default(),
             );
-            if family == "postgres" {
-                assert_eq!(fields.expect("postgres").domain, left.domain);
-            } else {
-                assert_refused(fields, "float literal operands");
-            }
+            assert_eq!(fields.expect("finite operands").domain, left.domain);
         }
     }
 }

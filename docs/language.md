@@ -591,22 +591,29 @@ or PIE-B1005 for the windows of one SELECT.
 
 A server does not keep most relations apart. It writes their computed columns
 into each read of them, so a value that each step of a chain reads twice
-doubles at every step. After 15 tables that each select
-`v = coalesce(v, v)` the value has 65,535 nodes, and a 16th is refused. The
-SQL of `round` of a Float holds its operand five times, so a chain of
-`v = round(v * 1.5)` stops after six. MySQL's `lower` and `upper` in a single
-file hold theirs seven times, so a chain of `v = lower(v)` stops after five and
-one of `v = lower(upper(v))` after two; in a project `upper` of a column holds
-the column four times, and `v = upper(v)` stops after six. That of
-`add_months(d, n)` counts as about 30 nodes and `d` once, but `n` three times on
-PostgreSQL and five times on MySQL, so a chain of `v = month(add_months(d, v))`
-stops after seven on PostgreSQL and after five on MySQL. A subquery that such a value
-holds counts as 100 nodes on PostgreSQL. In a project each `let` that computes a
-value, and each `where`, is a step like a table of its own. PostgreSQL also
-copies the value that `a <= v <= b` tests, and that of `v in (a, b)` once for
-each option that reads a column and once for all the others, so
-`v = 1 if 0 <= v <= 10 else 2` doubles at each step there. MySQL computes the
-first argument of `nullif` twice, the guard of a
+doubles at every step. After 15 tables that each select `v = coalesce(v, v)`
+the value has 65,535 nodes, and a 16th is refused. The SQL of `round` of a
+Float holds its operand five times, so a chain of `v = round(v * 1.5)` stops
+after six, and after five in a MySQL project. MySQL SQL reads each operand of a
+Float `*` or `/` that has [a guard](#mysql-float-arithmetic-cell) three or four
+times, so there a chain of `v = v * w` stops after eight steps, one of
+`v = v / w` after seven, one of `v = v * w * w` after five and one of
+`v = v * w * w * w` after four, as one of `v = round(v * w)` does. Such a chain
+grows least as one expression, which emits with some 50 operations in a project
+and 180 in a single file; there it can also be `let`s of one relation, of which
+70 and more emit, but only five that round. MySQL's `lower` and `upper` in a
+single file hold theirs seven times, so a chain of `v = lower(v)` stops after
+five and one of `v = lower(upper(v))` after two; in a project `upper` of a
+column holds the column four times, and `v = upper(v)` stops after six. That of
+`add_months(d, n)` counts as about 30 nodes and `d` once, but `n` three times
+on PostgreSQL and five times on MySQL, so a chain of
+`v = month(add_months(d, v))` stops after seven on PostgreSQL and after five on
+MySQL. A subquery that such a value holds counts as 100 nodes on PostgreSQL. In
+a project each `let` that computes a value, and each `where`, is a step like a
+table of its own. PostgreSQL also copies the value that `a <= v <= b` tests,
+and that of `v in (a, b)` once for each option that reads a column and once for
+all the others, so `v = 1 if 0 <= v <= 10 else 2` doubles at each step there.
+MySQL computes the first argument of `nullif` twice, the guard of a
 [`Float` `/`](#float-division) holds its dividend four times, and a single file
 writes the text of a MySQL `lpad` three times, or four where the width is no
 literal of at most 256.
@@ -629,8 +636,8 @@ under no operation but `and` and `or` (not under `not`, `==` or `in`),
 `t` and unsigned number or text literals, and an `or` with `t.v is None` as an
 operand. On MySQL: `t.v is None` that no `not` takes, `coalesce`, `nullif`,
 `same_value`, `a if c else b` and the functions and operators whose SQL is a
-CASE: `lpad`, `round` of a Float, `upper`, in a single file `lower`, `/` of a
-Float, and `/` and `%` of an Int whose divisor is tested for 0. PostgreSQL also
+CASE: `lpad`, `round` of a Float, `upper`, in a single file `lower`, a guarded `*`
+and `/` of a Float, and `/` and `%` of an Int whose divisor is tested for 0. PostgreSQL also
 keeps a relation apart that the statement reads more than once. MySQL writes it
 again for each read, so its SELECTs double where each step joins the one before
 to itself, or reads it in a FULL JOIN, whose SQL holds both inputs twice.
@@ -1414,10 +1421,10 @@ value.
   a `let` that no output reads or of a WHERE condition beside another, need
   not fail it. SQLite SQL of a project or a single file [checks each
   result](spec/sqlite-project-v1.md#checked-float-results) and fails the
-  same statements. Project SQL on MySQL fails the same statements in
-  [E4's cell](#mysql-float-arithmetic-cell) and
-  [E4B's cells](#mysql-float-wider-cells), with error 1690 (SQLSTATE
-  22003). It never returns an infinity or a wrong value. Project SQL folds
+  same statements. SQL for MySQL, a project's and a single file's, fails the same
+  statements with error 1690 (SQLSTATE 22003), `*` under
+  [a guard](#mysql-float-arithmetic-cell). It never returns an infinity or a
+  wrong value. Project SQL folds
   `+`, `-` or `*` of two Float literals when it is emitted, on both targets
   and under both literal policies, and a folded result outside binary64, or
   a folded product of two non-zero literals that rounds to zero, is BLOCKED
@@ -1474,10 +1481,11 @@ followed by `and` one `==` of a NOT NULL binary `Text` key of width 64 or
 1000 on each side. The query holds nothing else: no other expression,
 clause, JOIN or upstream query, no header parameter, no `let` (a relation
 alias such as `let i = items` included, read or not), no named window and no
-`def` call, outside the whole SELECT items of `Float` arithmetic that MC E4B
-admits over its JOIN forms ([E4B's cells](#mysql-float-wider-cells)). Its
-other SELECT items read a non-null `Int` (BIGINT) field, and
-beside a WHERE or a JOIN also a nullable Float field. Its sources have,
+`def` call, but for whole SELECT items over its JOIN forms that are each one
+`Float` `+`, `-` or `*` of a field and a literal, one `+` or `*` of two
+fields, or one `-` of a field; those hold at most nine expressions beyond one
+for each item. Its other SELECT items read a non-null `Int` (BIGINT) field,
+and beside a WHERE or a JOIN also a nullable Float field. Its sources have,
 selected or not (the CTE of a WHERE or a JOIN writes them all), exactly the
 fields of the qualification's tables in their order: a non-null `Int`
 (BIGINT) and two nullable Floats for a same-row form; a non-null `Int`
@@ -1525,9 +1533,11 @@ both non-null or both nullable and `k` is a NOT NULL binary `Text` field of
 width 64. The statement holds nothing else: no other select item,
 aggregate, clause, JOIN or upstream query, no header parameter, no `let` (a
 relation alias included, read or not), no named window and no `def` call;
-fields it does not read and the source's unique keys do not matter. MC E4B
-also emits one or two `let` keys of a narrow operation that stand for such
-fields ([E4B's cells](#mysql-float-wider-cells)). Every other Float key
+fields it does not read and the source's unique keys do not matter. One or
+two of the Float keys may each be a `let` over one `+`, `-` or `*` of that
+field and a literal, or over its `-` (`let k = w * 2.0`, `group by k`), with
+no other `let`: the statement with each such key replaced by its field must
+be one of these forms. Every other Float key
 keeps PIE-B1003
 `group_key_type_not_admitted`: a wider, narrower or
 nullable `Text` key, other keys or key orders, another select item or
@@ -1537,154 +1547,84 @@ field. A composite key containing a Float and a Float window key stay
 refused. A statement of these forms that emission refuses for another reason reports the blockers it has
 without the forms, this PIE-B1003 included.
 
-<a id="mysql-float-arithmetic-cell"></a>A MySQL project emits `Float` `+`,
-`-` and `*` of a field and a literal, and unary `-` of a field, in one MC E4
-cell only (MC.04). One operand is a nullable or non-null `DOUBLE` field of a
-source declared in the query's own module, read by name (`x` or `rows.x`),
-and the other, for `+`, `-` and `*`, a `Float` literal under one `-` at
-most, in either order (`x * 2.0`, `-2.0 * x`, `y + -0.0`). Each operand and
-the whole operation may also be written in parentheses (`(x) * (2.0)`,
-`y * -(2.0)`) or through a `def` call that inlines to it, a literal argument
-included (`x * two()`, `mul(x, 2.0)`, `same(-x)`); the cell is judged on
-what they inline to. The operation is the whole value of a SELECT item of
-the `query` or `table` that `emit-sql --project` emits; its other SELECT
-items are direct reads of fields, of any type, or other operations of this
-cell, as in the qualification's forms. The query reads its source
-through one WHERE at most and, as written, holds no `let`, window, JOIN,
-GROUP BY or aggregate, HAVING, DISTINCT, ORDER BY, LIMIT, header parameter
-(read or not), set operand or read of another relation, and no bind-safe
-`?`: under `bind_safe_literals` a statement with a literal, a WHERE's
-included, stays refused. The SQL writes `+` and `-` as `(a + b)`, unary
-`-` as `(-a)`, a literal as `CAST(2.0e0 AS DOUBLE)`, and `*` under an
-underflow guard,
-`CASE WHEN (x * y) = 0 AND x <> 0 AND y <> 0 THEN
-CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED) ELSE (x * y) END`,
-with `x` and `y` the two operands in their written order. MySQL's `DOUBLE`
-operators raise error 1690 (SQLSTATE 22003) where a result leaves binary64,
-and the guard's `BIGINT` branch raises it where a product of two non-zero
-values rounds to zero, which MySQL alone would return as `0.0`; PostgreSQL
-raises 22003 in both cases. The result is a `my_double` `finite_float` of
-the nullability PostgreSQL gives it, and each `+`, `-` and `*` carries the
-binary64 evidence of PostgreSQL's (a sign carries none). A `Float` `/` needs
-no cell. Every other MySQL `Float` arithmetic keeps its refusal outside
-[E4B's cells](#mysql-float-wider-cells): two fields (`x + y`, `x - x`), a
-nested operation (`(x * 2.0) + 1.0`, `-(-x)`), unary `+`, an `Int` literal,
-a literal under `+` or two signs, an operand that is a
-[quotient](#float-division), `%`, `abs` of the operation, a header
-parameter, the same operation in a `let`, a WHERE, an ORDER BY key or an
-aggregate argument, and a cell's operation in a query that holds any of the
-clauses above or beside any other SELECT item, such as an `lpad`, `now()` or
-`date_of(now())` call, an `Int` operation, a comparison, a literal or
-another expression; a statement still refused reports exactly the blockers
-it has without this cell.
+<a id="mysql-float-arithmetic-cell"></a><a id="mysql-float-wider-cells"></a>MySQL
+emits `Float` `+`, `-`, `*` and the signs wherever PostgreSQL does, in a project
+and in a single file: in a SELECT item, a `let`, a WHERE, a JOIN's `on`, an
+ORDER BY key, a `qualify`, a function or aggregate argument or a
+`def`, over any relation, nested in one another and beside any other form
+(`x + y`, `-(x * y) - 1.0`, `let t = x * 2.0`, `where t + y > 0.0`). In an
+earlier release a project admitted a list of statements only. What MySQL
+refuses of any computed `Float` stays refused by its own rule, whatever the
+value is made of: a GROUP BY, DISTINCT or window key and an `==` outside the
+forms above.
 
-<a id="mysql-float-wider-cells"></a>MC E4B widens E4's cell on MySQL
-(PL.58 (4), E4B's own ledger). An E4B operation is a `Float` `+`, `-` or `*`
-with an operand that is a nullable or non-null `DOUBLE` field of the source,
-read by name, or one level deep an inner such operation, and beside it such
-a field or a `Float` literal under one `-` at most, in either order; a unary
-`-` takes such a field or an inner operation. It is narrow with one field
-and one literal (`x * 2.0`) or as the `-` of a field (`-x`), and wide with
-two fields (`x + w`, `x - x`) or a nesting (`(x * 2.0) + 1.0`,
-`x * (w + 1.0)`, `-(-x)`); two levels of nesting, two inner operations, an
-operation without a field and a `let` name as an operand stay refused. The
-statement is a `query` or `table` that reads one source of its own module,
-with no JOIN, window, HAVING, DISTINCT, LIMIT, header parameter other than
-the operands below, upstream query, relation alias, unread window or
-bind-safe `?`, and its clauses make one of these shapes:
+MySQL's own `+`, `-` and `*` raise error 1690 (SQLSTATE 22003) where a result
+leaves binary64, as PostgreSQL raises 22003. Where a product of two non-zero
+values rounds to zero MySQL alone returns `0.0`, so `x * y` stands under a
+guard whose `BIGINT` branch raises error 1690:
 
-- an operation as a whole SELECT item with no WHERE (`r = x + w`), wide
-  ones included;
-- one `let` value of an operation, narrow or wide, or two `let` values of
-  narrow ones, read by the select list (`let t = x * 2.0`, `r = t`);
-- a WHERE that is one whole comparison (`<`, `<=`, `>`, `>=`, `==` or `!=`),
-  or its `not`, of an operation with a `Float` literal on either side, with
-  no `let` (`where x * 2.0 > 1.0`, `where x + w > 0.0`), and narrow E4 cell
-  items beside a narrow one or not;
-- the same WHERE over the one `let` of a narrow operation instead
-  (`let t = -x`, `where t <= 0.0`);
-- ORDER BY keys that are `let` names, selected or not: one key over one
-  `let`, narrow or wide, one over a narrow `let` under such a WHERE over
-  it, or two keys over two narrow `let`s (`order by t, u desc`);
-- `count` of an operation, narrow or wide, of a nullable value or not,
-  ungrouped or beside GROUP BY keys that are fields, with no WHERE or under
-  the WHERE above over a narrow operation (`n = count(-x)`,
-  `n = count(y * 2.0)`, `group by g`, `n = count(x * w)`,
-  `n = count((x * 2.0) + 1.0)`, `where x * 2.0 > 1.0`, `n = count(x - w)`);
-- one or two `let` values of narrow operations as GROUP BY keys in an S07
-  form (`let k = w * 2.0`, `group by k`, `k`, `n = count()`), with no WHERE
-  and no other `let`: each key stands for its operation's field, and the
-  statement with each key replaced by that field must be one of the S07
-  forms that [Float values](#float-values) lists, so the fields differ and
-  give the carriers of an S07 key set.
+```sql
+CASE WHEN (x * y) = 0 AND x <> 0 AND y <> 0
+     THEN CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED)
+     ELSE (x * y) END
+```
+
+`+`, `-` and a sign need none: a sum or difference is `0.0` only when it is
+exactly zero. A [quotient](#float-division) has a guard of the same shape. Where
+an operand is itself a product or a quotient, its guard stands once, in the
+operation that the outer guard computes first, and the outer guard's later reads
+of the operand are the bare operation. So n products and quotients nested in one
+another have n guards, and fifty in one chain are a statement of some 40 KB. A
+function whose SQL writes its argument several times, such as `min` or `max`, may
+write the guard more than once: a project does so in each copy but those of `round`,
+while a single file leaves it out of a copy that `round`, `min`, `max` or a
+conditional reads after the server has computed the guarded one. When two
+operations of one row fail for different reasons, either may be the one that the
+error names.
+
+A single file writes the guard around a product that PostgreSQL and MySQL both
+compute as a `DOUBLE`, but not where one factor is written as a number of 1 or more
+(`price * 1.1`), which cannot round to zero. A product that is exact on PostgreSQL
+cannot fail there and has none: one of MySQL DECIMALs, as in `amount * 1.0`, or one
+of an `Int` field and a number, as in `quantity * 0.00001`.
+
+The guard reads each operand several times, so in a project two kinds of operand
+of `*`, at any depth, are refused:
+
+- PIE-B1003 `float_operand_parameter_not_admitted`: one that reads a header
+  parameter or a bind-safe `?`, which is one read. Name it in a `let`, which the
+  guard can read again: `let r = p`, then `x * r`. A JOIN's `on`, a `qualify` and a
+  relation `let` with `capture` lines read no such `let`. There select it as a column
+  of a relation `let`, `let w:` with `from t` and `select id, x, r = p`, and read `w`
+  in place of `t`; a literal can also be a column of a table. `+`, `-` and a sign take
+  a parameter as it stands.
+- PIE-B1003 `float_operand_relation_not_admitted`: one that reads another relation
+  by `in`, `any`, `exists` or a `scalar` that reads the row outside it. Select that
+  read as a column of a table or a relation `let` first and multiply the column.
+  Neither can hold the read of a relation with `capture` lines that reads a header
+  parameter: write the product in each branch, `x * 0.5 if exists r else x`, or that
+  of a `scalar` inside the relation.
+
+A `scalar r.field` that reads no row outside it may stand as an operand, and then
+each read of the guard reads `r`. Where MySQL stores `r`, as it does a grouped,
+DISTINCT, limited or windowed relation or one with an `any(...)` in an output, that
+is more often than [a statement may](#mysql-relations-that-a-statement-reads-twice):
+PIE-B1003 `relation_read_limit_exceeded`. Select the `scalar` as a column of a
+table or a relation `let` first there too.
 
 MySQL may count a row without computing an argument that it types
 non-nullable, as over a non-null field's column or a `NOT NULL` column that
 a nullable declaration describes, which the contract allows, while
 PostgreSQL computes the argument and fails the statement where it
-overflows. So MySQL SQL writes the argument of each such `count` as
-`CASE WHEN TRUE THEN e END`, which MySQL types nullable and computes on
-every row it counts whatever the column's nullability:
+overflows. So MySQL project SQL writes the argument of a `count` of a `Float`
+operation as `CASE WHEN TRUE THEN e END`, which MySQL types nullable and
+computes on every row it counts whatever the column's nullability:
 `n = count(x - 2.0)` is `COUNT(CASE WHEN TRUE THEN (x - CAST(2.0e0 AS
 DOUBLE)) END)` on MySQL and `COUNT((x - CAST('2.0' AS pg_catalog.float8)))`
 on PostgreSQL, and both fail the statement where the argument overflows on
-a row it counts.
-
-An operand beside the field may also be a `Float` header parameter
-(`query result(p: Float | None)`, `r = p + x`, `let t = x - p`,
-`where x + p > 1.0`) of `+`, `-` or a nesting under `-`, in the shapes that
-take a wide operation. It is the statement's one header parameter, read once
-and nowhere else, and a value nullable only through a nullable parameter
-(`p + y`) stays refused, since no field has its nullability. A parameter
-beside an inner operation (`(x * 2.0) + p`), an operation with one under
-anything but a `-` (`(x + p) + 1.0`), a second header parameter, read or
-not, and a second read stay refused, and so does a `*` beside a parameter:
-the guard would render the parameter's one read three times.
-
-Every `let` is read, and every one by the WHERE when there is one; the
-select list reads fields, those `let`s, or the GROUP BY keys and `count`s.
-The SQL is PostgreSQL's in MySQL's spelling: a `let` value is computed for
-every source row in the first CTE, a WHERE filters in its own CTE, `count`
-counts in the aggregate CTE over it, its argument under the `CASE` above,
-and each `*` stands under E4's guard,
-an inner operation written inside it as its own SQL. Values, failures,
-evidence and nullability are E4's. Every other statement keeps the blockers
-it has without this paragraph, among them a `let` nothing reads or that a
-WHERE beside it does not read, a WHERE with another condition or comparing
-with a field or another operation, a `let` name as an operand, a `let` or
-ORDER BY key beside an operation item, an ORDER BY key that reads a field
-beside a `let` key,
-three `let`s, a wide operation in any other shape, a WHERE over one beside
-a `count` among them, `count` beside an aggregate other than such a
-`count` (`count()`, `max(y)`) or ordered,
-a computed key under a WHERE, beside another `let`, of a wide operation or
-standing for a field another key reads, a parameter beside a computed key
-or a `count`, and any clause above.
-
-On a JOIN row an E4B operation stands only as a whole SELECT item: a narrow
-one, or with no WHERE a `+` or `*` of two fields, over the row of one INNER
-or LEFT JOIN of two sources of the query's own module, with no `let`, header
-parameter, GROUP BY, ORDER BY, DISTINCT or LIMIT, and no `Float` arithmetic
-in the `on` or the WHERE (`inner join f6i on f6i.id == f6o.id`, `r = f6o.v *
-f6i.v`). The JOIN is computed first and the item above it, so a row the
-JOIN or the WHERE drops is never computed. The `on` is one `==` of an `Int`
-field of each source or of a `Text` field of each, under a WHERE with no
-`Float` operation and no `any` or none, or with no WHERE one of the S06
-`Float`-keyed JOIN forms of [Float values](#float-values); with each item
-replaced by its first field of the item's nullability the statement must
-be one MySQL emits. S06's cell also bounds the statement itself to nine
-expressions beyond one per SELECT item, so over `not (!=)` beside a `Text`
-key the items may hold one sign of a field at most, and over `==` beside a
-`Text` key one `+`, `-` or `*` of two fields or over an unsigned literal,
-or two signs; a statement over that bound keeps its blocker. Every other
-JOIN keeps its blockers: a nesting or a `-` of two fields on its row, two
-fields under a WHERE, another SELECT item that is neither a field nor such
-an item (`c = 2.0`), a `Float` operation in the `on` (PL.68) or the WHERE,
-an `any` in the WHERE, any other `on`, such as a `Float` or `Text` ordering
-comparison (`on f6i.v < f6o.v`), a comparison with a literal, an `or`, a
-second condition beside an `Int` or `Text` key or a `not` over one, a WHERE
-beside a `Float`-keyed JOIN, a `let`, a header parameter, a RIGHT JOIN and
-any clause above.
+a row it counts. A `count` of a `let` over the operation, as a `count` of an
+`Int` operation, needs only to know whether the value is None: MySQL may not
+compute it, and then does not fail.
 
 ## Data rules
 
@@ -3045,6 +2985,10 @@ their plan, and 1,063 statements took 1.00 to 1.03 times as long with the hint
 in the median, 1.07 to 1.16 times at the 90th percentile and 1.84 times at
 most. Keep the hint when you run the SQL yourself.
 
+The other switches stay the session's. With `subquery_to_derived=on`, which is off
+by default, MySQL 8.4.12 took over a minute for a chain of 15 relations that each
+multiply a Float by a `scalar`, and less than a second without it.
+
 A statement with a window that adds DOUBLE values, a `sum` or `avg` of a `Float`
 or an `avg` of an `Int`, sets a third variable in the same comment, also when
 the window is in a relation that it reads:
@@ -3188,8 +3132,11 @@ in what it reads, whose two copies could pick different rows: PIE-B1003
 the relation with the relation's declaration as a related location, or at that
 declaration when no JOIN reads it; PIE-B1000 in a single file. A relation of
 at most one row, an aggregate without `group by` or an empty `values`, is read
-by name. Read the relation at most twice, or emit the statement for
-PostgreSQL. A relation that has only Pietto's own LIMIT (above) reports
+by name. MySQL SQL writes some operands several times, such as those of a
+[Float `*` or `/`](#mysql-float-arithmetic-cell), and each copy of a `scalar` there
+reads its relation. Read the relation at most twice, for such an operand by
+selecting the `scalar` as a column of a table or a relation `let` first, or emit the
+statement for PostgreSQL. A relation that has only Pietto's own LIMIT (above) reports
 `outer_relation_read_limit_exceeded`: select its key as well, so that the
 JOIN tests that column instead. One whose
 [JOINs](#mysql-relations-with-an-outer-join-and-another-join) need the LIMIT
@@ -4828,6 +4775,7 @@ zero divisor, test it first:
 
 ```pietto
 shape Sample:
+    id: Int
     y: Float
     z: Float
 
@@ -4844,16 +4792,16 @@ the zero divisor, else 22003). MySQL's `/` gives NULL for a zero divisor and
 project and in a single file:
 
 ```sql
-CASE WHEN a IS NOT NULL AND b = 0
-     THEN CAST(9223372036854775807 AS SIGNED) + CAST(4 AS SIGNED)
-     WHEN (a / b) = 0 AND a <> 0
+CASE WHEN (a / b) = 0 AND a <> 0
      THEN CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED)
+     WHEN a IS NOT NULL AND b = 0
+     THEN CAST(9223372036854775807 AS SIGNED) + CAST(4 AS SIGNED)
      ELSE (a / b) END
 ```
 
 Each sum leaves `BIGINT`, which raises error 1690 (SQLSTATE 22003), as MySQL's
 own `/` does for a quotient outside binary64. A single file has no contract
-that says how a column is stored, so its second test reads `(a * 1e0 / b) = 0`:
+that says how a column is stored, so its first test reads `(a * 1e0 / b) = 0`:
 where MySQL computes the quotient as a DECIMAL, as in `amount * 1.0 /
 quantity`, the test still computes in DOUBLE and the quotient keeps the digits
 that MySQL gives it, also where those are all zero. DuckDB project SQL writes
@@ -4863,28 +4811,13 @@ results](spec/sqlite-project-v1.md#checked-float-results)).
 Which rows a target computes stays its choice, as for a
 [Float product](#float-values).
 
-A guard repeats its operands, but its tests read their quotients bare, so a
-chain of quotients in one relation, through `let` names, calls, signs and
-conditionals too, adds one guard a step. MySQL SQL admits about 110 steps, but
-only 4 to 10 where each step reads the last value more than once, as `round`
-and MySQL's own `NULLIF` do. MySQL merges a relation into the one that reads
-it, and a guard writes its dividend four times and its divisor three times. A
-chain of relations that each divide the last one's column once therefore grows
-fourfold at each: a single file admits six to eight such relations, but four
-where each step also calls `nullif` and three where it rounds. It admits fewer
-where a step divides more than once: four that select `x / p / q`, and two that
-select `round(x / p / q)`. A longer chain is
-[too large for the server](#statements-too-large-for-the-server) and refused
-with PIE-B1000; divide through `let` names in one relation instead.
-
-A MySQL project emits such a `/` of two finite `DOUBLE` values (fields,
-`Float` literals, `Float(n)`, another `/`) wherever the value may stand. The
-guard writes each operand again, so an operand that reads a header parameter,
-a bind-safe `?` or another relation is refused with PIE-B1003
-`float_division_not_admitted`, and so is one with quotients nested two deep
-(`a / (b / (c / d))`, `a / b / c / d`, also through `abs` or `coalesce`). Give
-such an operand a name, as the suggestion says. In a SELECT item, a `where` or
-another `let`, a `let` names it, also where it holds `any(...)`:
+A MySQL project emits such a `/` of two finite `DOUBLE` values wherever the value
+may stand, and nested as [a product](#mysql-float-arithmetic-cell) is. An operand
+that a product's guard cannot read again is refused here too, with the same
+PIE-B1003 words. A quotient stays refused where MySQL admits no computed
+`Float`, such as a GROUP BY or window key or an `==` of two fields. Give an
+operand that is refused a name. In a SELECT item, a `where` or another `let`, a
+`let` names it, also where it holds `any(...)`:
 
 ```pietto PIE-S2346
 query scaled(rate: Float):
@@ -4917,26 +4850,22 @@ read or join that block, as
 query leading(rate: Float):
     let rated:
         from samples
-        select y, divisor = rate
+        select id, y, divisor = rate
     from rated
     select:
-        y
-        n = row_number() window(order by y desc)
+        id
+        n = row_number() window(order by id)
     qualify n <= 10 and y / divisor > 1.0
 ```
 
-An `order by` key names the whole quotient: `let share = y / divisor`, then
-`order by share`.
+The query's `order by` key names the whole quotient: `let share = y / divisor`,
+then `order by share`.
 
-A `let` or a relation that divides the last one's quotient multiplies the
-expression that MySQL makes of the statement by four. A project that chains
-more than seven, or six that each test the divisor first, is BLOCKED with
-PIE-B1007 `merged_expression_limit_exceeded`; PostgreSQL and DuckDB have
-no such limit there. A `Float` `+`, `-` or
-`*` around a quotient, or beside one in the same select list, is outside
-[E4's cell](#mysql-float-arithmetic-cell) and stays refused, and so does a
-quotient where MySQL admits no computed `Float`, such as a GROUP BY or window
-key, `round` or an `==` of two fields.
+A chain of relations that each divide the last one's quotient is limited as
+[a chain of products](#statements-too-large-for-the-server) is: MySQL merges a
+relation into the one that reads it. A project counts a computed `let` as a
+relation there. PostgreSQL and DuckDB have no such limit. Write the chain as
+one expression instead.
 
 <a id="int-division"></a>An `Int` `/` or `%` fails the statement where the
 divisor is zero and the dividend is not `None`, and `/` also where the
@@ -6110,9 +6039,8 @@ exact. MySQL project SQL accepts a Float field, a literal with at most one
 leading sign, and a computed Float such as `round(coalesce(x, y))` or
 `round(x / y)`. The literal in `round(-2.5)` stays inline under either
 literal policy. Because the formula writes the operand five times, an operand
-that holds a read of another relation, or two quotients or computed `round`
-calls inside each other, is refused (PIE-B1003). Both targets must round the
-same
+that holds a read of another relation, or a computed `round` call inside
+another, is refused (PIE-B1003). Both targets must round the same
 value, so single-file
 MySQL refuses (PIE-B1000) a
 Float `+`, `-`, `*` or `/` without a DOUBLE operand anywhere in the argument.
@@ -7688,13 +7616,9 @@ columns, `count_distinct(x)` for one``, also as the JSON `suggestion`.
 In project SQL an admitted expression argument (`sum(qty * 2)`,
 `count(lower(label))`) is emitted inside the aggregate by the same rules as a
 `let` in the ordinary case. For example, `sum(qty * 2)` has the same
-admission and blockers as `let t = qty * 2` with `sum(t)`. On MySQL,
-[E4B's count cell](#mysql-float-wider-cells) emits `count(-x)`,
-`count(x * 2.0)` or `count(x * w)` over `Float` fields when the operation is
-written inside the count.
-`let t = -x` with `count(t)` keeps `sign_operand_type_mismatch`, and
-so does `let t = x` with `count(-t)`, whose `let` a project keeps as a
-column of its row stage. PostgreSQL and MySQL both allow a scalar call in
+admission and blockers as `let t = qty * 2` with `sum(t)`. A MySQL `count` of
+a `Float` operation computes it on
+[every row that it counts](#mysql-float-arithmetic-cell). PostgreSQL and MySQL both allow a scalar call in
 an aggregate argument over JOIN rows. For example, `count(lower(r.label))`
 counts the non-null results of the call, and so does a joined
 `let t = lower(r.label)` with `count(t)`. MySQL checks signed integer
@@ -8683,8 +8607,7 @@ as a field key: Int keys use the LET site's proven range, Decimal keys keep the
 value's exact precision and scale, Bool and Text keys keep their comparison
 domains, and Float keys compare by Float equality, so a key may show a zero
 sign some of its members do not have. Project emission emits a Float key on
-PostgreSQL; MySQL keeps it refused outside the computed keys of
-[E4B's cells](#mysql-float-wider-cells). Grouped result ordering may name the
+PostgreSQL, and on MySQL in the forms of [Float values](#float-values). Grouped result ordering may name the
 key's selected output; without JOIN inputs a `having` reference to that
 output keeps its existing rejection. With JOIN inputs the key records every JOIN
 side its value reads, including both sides of `agg.rid > r.rid`, but it never

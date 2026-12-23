@@ -1,6 +1,8 @@
 """Closed project-SQL witnesses for the adopted scalar expression surface."""
 
 import json
+import re
+from pathlib import Path
 
 import _pietto_sql_emission as probe
 import _pietto_sql_emission_public as emission_public
@@ -375,7 +377,8 @@ def test_mysql_float_round_reuses_one_literal_site(tmp_path, policy):
         ("round(ratio)", "preserve_literals", 5),
         ("coalesce(ratio, 2.0)", "preserve_literals", 5),
         ("round(coalesce(ratio, 2.0))", "preserve_literals", 25),
-        ("ratio / 2.0", "preserve_literals", 5),
+        ("ratio / 2.0", "preserve_literals", 6),
+        ("ratio * ratio / ratio / 2.0", "preserve_literals", 15),
         ("round(round(coalesce(ratio, 2.0)))", "preserve_literals", None),
         ("coalesce(ratio, 2.0)", "bind_safe_literals", 5),
     ],
@@ -396,10 +399,9 @@ def test_a_mysql_float_round_writes_no_slot_and_no_deeper_round(
         return
     assert document["status"] == "VERIFIED", document["blockers"]
     assert "?" not in document["sql"]
+    # The first copy of a quotient holds its guard, which divides twice.
     calls = document["sql"].count("COALESCE(") + document["sql"].count(" / ")
-    assert calls == (
-        0 if value == "round(ratio)" else copies * (2 if "/" in value else 1)
-    )
+    assert calls == (0 if value == "round(ratio)" else copies)
 
 
 def _arithmetic_evidence(document):
@@ -412,8 +414,33 @@ def _arithmetic_evidence(document):
     ]
 
 
-def test_a_mysql_float_quotient_fails_as_postgresqls_does(tmp_path):
-    body = "query result:\n    from rows\n    select id, r = ratio / Float(id)\n"
+RAISES = "CAST(9223372036854775807 AS SIGNED) + CAST({} AS SIGNED)"
+
+
+@pytest.mark.parametrize(
+    ("operator", "guard", "evidence"),
+    [
+        (
+            "*",
+            f"CASE WHEN ({{0}}) = 0 AND {{x}} <> 0 AND {{y}} <> 0 THEN "
+            f"{RAISES.format(1)} ELSE ({{0}}) END",
+            ["overflow", "underflow"],
+        ),
+        (
+            "/",
+            f"CASE WHEN ({{0}}) = 0 AND {{x}} <> 0 THEN {RAISES.format(1)} "
+            f"WHEN {{x}} IS NOT NULL AND {{y}} = 0 THEN {RAISES.format(4)} "
+            f"ELSE ({{0}}) END",
+            ["overflow", "underflow", "division_by_zero"],
+        ),
+    ],
+)
+def test_a_mysql_float_product_or_quotient_fails_as_postgresqls_does(
+    tmp_path, operator, guard, evidence
+):
+    body = (
+        f"query result:\n    from rows\n    select id, r = ratio {operator} Float(id)\n"
+    )
     documents = {}
     for target in TARGETS:
         directory = tmp_path / target
@@ -422,88 +449,367 @@ def test_a_mysql_float_quotient_fails_as_postgresqls_does(tmp_path):
         documents[target] = emission_public.decode_public(data)
         assert documents[target]["status"] == "VERIFIED"
     x, y = "`s0`.`ratio value`", "CAST(`s0`.`order.id` AS DOUBLE)"
-    raises = "CAST(9223372036854775807 AS SIGNED) + CAST({} AS SIGNED)"
-    assert (
-        f"CASE WHEN {x} IS NOT NULL AND {y} = 0 THEN {raises.format(4)} "
-        f"WHEN ({x} / {y}) = 0 AND {x} <> 0 THEN {raises.format(1)} "
-        f"ELSE ({x} / {y}) END"
-    ) in documents["mysql"]["sql"]
+    assert guard.format(f"{x} {operator} {y}", x=x, y=y) in documents["mysql"]["sql"]
     postgres, mysql = (_arithmetic_evidence(documents[t]) for t in TARGETS)
-    assert postgres == mysql == [["overflow", "underflow", "division_by_zero"]]
+    assert postgres == mysql == [evidence]
+
+
+FLOAT_VALUES = (
+    "ratio + 0.1",
+    "ratio - ratio",
+    "ratio * ratio",
+    "-ratio",
+    "+ratio",
+    "-(ratio * 2.0) - ratio",
+    "ratio / ratio",
+)
 
 
 @pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("value", FLOAT_VALUES)
 @pytest.mark.parametrize(
     "body",
     [
-        "    select r = ratio / ratio if ratio != 0.0 else None",
-        "    let half = ratio / 2.0\n    where half > 1.0\n    select half",
-        "    let r = ratio / (1.0 / 3.0)\n    select id, r\n    order by r, id",
-        "    let r = 1.0 / ratio\n    group by id\n    select id, most = max(r)",
-        "    select r = coalesce(ratio, 2.0) / Float(id)",
+        "    select r = {} if ratio != 0.0 else None",
+        "    let v = {}\n    let w = v * v\n    where v > 1.0 and w < 9.0\n    select v, w",
+        "    let v = {}\n    select id, v\n    order by v desc, id\n    limit 3",
+        "    let v = {}\n    group by id\n    select id, n = count(v), most = max(v)\n"
+        "    having most > 0.5",
+        "    select r = coalesce({0}, 2.0) / Float(id), s = abs({0}), t = ({0}) is None",
+        "    where {0} in (0.5, 1.5) or 0.0 <= {0} <= 2.0\n    select id",
+        "    let k = id\n    let v = ratio\n    group by id\n"
+        "    select k, n = count({}), m = count(-v)",
+        "    select r = {0} * scalar tops.h, s = scalar tops.h / {0}",
+        "    let o = rows\n    left join o on o.id == rows.id and o.{} > 0.5\n"
+        "    select id = rows.id, other = o.id",
     ],
 )
-def test_a_float_quotient_verifies_wherever_a_value_is_read(tmp_path, target, body):
-    _, data = emit(tmp_path, target, f"query result:\n    from rows\n{body}\n")
-    result = emission_public.decode_public(data)
-    assert result["status"] == "VERIFIED"
-    if target == "mysql":
-        assert result["sql"].count(" / ") == 2 * result["sql"].count(
-            "CAST(4 AS SIGNED)"
+def test_float_arithmetic_verifies_wherever_a_value_is_read(
+    tmp_path, target, value, body
+):
+    if "/" in value and "group by" in body:
+        pytest.skip("check takes no quotient as an aggregate argument")
+    if "o.{}" in body:
+        body = body.replace(
+            "o.{}", value.replace("ratio", "o.ratio").replace("id", "o.id")
         )
+    text = f"query result:\n    from rows\n{body.format(f'({value})')}\n"
+    tops = "table tops:\n    from rows\n    select h = max(ratio)\n"
+    _, data = emit(tmp_path, target, tops + text)
+    # The decoder reads statements over one scan.
+    decode = json.loads if "scalar" in body else emission_public.decode_public
+    assert decode(data)["status"] == "VERIFIED"
+
+
+PARAMETER_OPERAND = "float_operand_parameter_not_admitted"
+RELATION_OPERAND = "float_operand_relation_not_admitted"
+
+
+BIND = "bind_safe_literals"
+
+
+def _refusal(tmp_path, name, body, policy="preserve_literals"):
+    """(detail, suggestion) of a MySQL statement's one blocker, None where it emits;
+    PostgreSQL emits each."""
+    documents = {}
+    for target in TARGETS:
+        directory = tmp_path / f"{name}-{target}"
+        directory.mkdir()
+        documents[target] = json.loads(emit(directory, target, body, policy)[1])
+    assert documents["postgres"]["status"] == "VERIFIED", name
+    document = documents["mysql"]
+    if document["status"] == "VERIFIED":
+        return None
+    (blocker,) = document["blockers"]
+    assert blocker["code"] == "PIE-B1003"
+    return blocker["subject"]["detail"], blocker["suggestion"]
 
 
 @pytest.mark.parametrize(
-    ("header", "value", "named", "policy"),
+    ("header", "value"),
     [
-        ("query result(z: Float)", "ratio / {}", "z", "bind_safe_literals"),
-        ("query result(z: Float)", "{} / ratio", "z", "bind_safe_literals"),
-        ("query result", "ratio / {}", "2.0", "bind_safe_literals"),
-        ("query result", "ratio / ({})", "ratio / (ratio / 2.0)", "preserve_literals"),
-        ("query result", "{} / 2.0", "ratio / ratio / ratio", "preserve_literals"),
-        (
-            "query result",
-            "abs({}) / 2.0",
-            "abs(ratio / ratio) / ratio",
-            "preserve_literals",
-        ),
-        (
-            "query result",
-            "ratio / ({})",
-            "1.0 if any(e.id == rows.id for e in rows) else 2.0",
-            "preserve_literals",
-        ),
+        ("(z: Float)", "ratio / z"),
+        ("", "ratio / 2.0"),
+        ("(z: Float)", "ratio * z"),
+        ("(z: Float)", "(ratio - z) * ratio"),
+        ("", "ratio * 2.0"),
     ],
 )
-def test_a_mysql_float_quotient_that_repeats_too_much_names_the_let_that_works(
-    tmp_path, header, value, named, policy
+def test_a_mysql_float_guard_repeats_no_slot(tmp_path, header, value):
+    """MySQL's guard writes each operand again, and a `?` is one read; a `let` binds
+    it once."""
+    body = "query result{}:\n    from rows\n{}    select id, r = {}\n"
+    slot = "z" if header else "2.0"
+    refused = _refusal(tmp_path, "slot", body.format(header, "", value), BIND)
+    assert refused is not None
+    assert refused[0] == PARAMETER_OPERAND
+    assert "name it in a `let` first" in refused[1]
+    named = body.format(header, f"    let s = {slot}\n", value.replace(slot, "s"))
+    assert _refusal(tmp_path, "let", named, BIND) is None
+
+
+OTHER = "table other:\n    from rows\n    select id, ratio\n\n"
+JOIN_ON = """    from rows
+    {} join {{0}} on {{0}}.id == rows.id and {{1}}
+    select id = rows.id
+"""
+
+
+@pytest.mark.parametrize("operator", ("*", "/"))
+@pytest.mark.parametrize(
+    "body",
+    [
+        JOIN_ON.format("left"),
+        JOIN_ON.format("inner"),
+        "    from {0}\n    select:\n        id\n"
+        "        k = row_number() window(order by id)\n    qualify {1}\n",
+        "    let top:\n        capture rows\n        from {0}\n"
+        "        where {0}.id == rows.id and {1}\n        select h = {0}.id\n"
+        "    from rows\n    where exists top\n    select id\n",
+    ],
+    ids=("left join", "inner join", "qualify", "capture"),
+)
+def test_a_mysql_float_guard_reads_a_parameter_through_a_relation_let(
+    tmp_path, operator, body
 ):
-    """MySQL's guard writes each operand again: a `?` is one read, and quotients
-    nested three deep would multiply the statement. A `let` names the operand."""
+    """These places read no row `let`; the way that the refusal names, a column of a
+    relation `let`, emits."""
+    head = f"{OTHER}query result(z: Float):\n"
+    written = body.format("other", f"other.ratio {operator} z > 0.5")
+    refused = _refusal(tmp_path, "written", head + written, BIND)
+    assert refused is not None
+    assert refused[0] == PARAMETER_OPERAND
+    assert "A JOIN `on`, a `qualify` and a relation `let` with `capture`" in refused[1]
+    assert "select it there as a column of a relation `let`" in refused[1]
+    way = "    let w:\n        from other\n        select id, ratio, r = z\n"
+    way += body.format("w", f"w.ratio {operator} w.r > 0.5")
+    assert _refusal(tmp_path, "way", head + way, BIND) is None
 
-    def document(name, target, body):
-        directory = tmp_path / name
+
+def test_the_page_s_ways_to_divide_by_a_parameter_emit_on_mysql(tmp_path):
+    page = (Path(__file__).parents[1] / "docs/language.md").read_text(encoding="utf-8")
+    section = page.partition('<a id="float-division"></a>')[2]
+    section = section.partition('<a id="int-division"></a>')[0]
+    examples = re.findall(r"```pietto PIE[^\n]*\n(query \w+(.*?))```", section, re.S)
+    assert len(examples) == 2
+    for number, (_, rest) in enumerate(examples):
+        body = re.sub(r"\by\b", "ratio", rest).replace("samples", "rows")
+        assert _refusal(tmp_path, str(number), f"query result{body}", BIND) is None
+
+
+@pytest.mark.parametrize("operator", ("*", "/"))
+@pytest.mark.parametrize(
+    ("written", "way"),
+    [
+        ("other.ratio {} 2.0 > 0.5", "two.ratio {} two.s > 0.5"),
+        (
+            "any(e.ratio {} 2.0 > 0.5 for e in other)",
+            "any(e.ratio {} e.s > 0.5 for e in two)",
+        ),
+    ],
+    ids=("on", "any"),
+)
+def test_a_mysql_float_guard_in_an_on_reads_a_literal_from_a_table(
+    tmp_path, operator, written, way
+):
+    two = "table two:\n    from rows\n    select id, ratio, s = 2.0\n\n"
+    head = f"{OTHER}{two}query result:\n"
+    body = JOIN_ON.format("left").format("other", written.format(operator))
+    refused = _refusal(tmp_path, "written", head + body, BIND)
+    assert refused is not None
+    assert refused[0] == PARAMETER_OPERAND
+    assert "A literal can also be a column of a table" in refused[1]
+    body = JOIN_ON.format("left").format("two", way.format(operator))
+    assert _refusal(tmp_path, "way", head + body, BIND) is None
+
+
+SELECTED = "{} {}:\n    from rows\n"
+CAPTURED = """{} {}:
+    let top:
+        capture rows
+        from other
+        where other.id == rows.id
+        select h = ratio
+    from rows
+"""
+
+
+@pytest.mark.parametrize("operator", ("*", "/"))
+@pytest.mark.parametrize(
+    ("read", "head"),
+    [
+        ("2.0 if id in ids else 1.0", SELECTED),
+        ("2.0 if any(e.id > rows.id for e in other) else 1.0", SELECTED),
+        ("scalar top.h", CAPTURED),
+        ("2.0 if exists top else 1.0", CAPTURED),
+    ],
+)
+def test_a_mysql_float_guard_repeats_no_test_of_a_relation(
+    tmp_path, operator, read, head
+):
+    """The way that the refusal names, the read as a column of a table, emits."""
+    ids = "table ids:\n    from rows\n    select k = id\n\n"
+    ids += "table other:\n    from rows\n    group by id\n"
+    ids += "    select id, ratio = max(ratio)\n\n"
+    query = head.format("query", "result")
+    for name, value in (
+        ("right", f"ratio {operator} ({read})"),
+        ("left", f"({read}) {operator} ratio"),
+    ):
+        body = f"{ids}{query}    select id, r = {value}\n"
+        refused = _refusal(tmp_path, name, body)
+        assert refused is not None
+        assert refused[0] == RELATION_OPERAND
+        assert (
+            "select the read as a column of a table or a relation `let`" in refused[1]
+        )
+    table = f"{head.format('table', 'w')}    select id, ratio, k = {read}\n\n"
+    over = f"query result:\n    from w\n    select id, r = ratio {operator} k\n"
+    assert _refusal(tmp_path, "table", f"{ids}{table}{over}") is None
+
+
+@pytest.mark.parametrize("operator", ("*", "/"))
+@pytest.mark.parametrize(
+    "relation",
+    [
+        "    select h = ratio\n    order by id\n    limit 1\n",
+        "    where id == 1\n    select distinct:\n        h = id\n",
+        "    where id == 1\n    group by id\n    select id, h = max(ratio)\n",
+    ],
+    ids=("limit", "distinct", "grouped"),
+)
+def test_a_mysql_float_guard_reads_a_stored_scalar_through_a_table(
+    tmp_path, operator, relation
+):
+    """MySQL keeps such a relation in one temporary table, which a statement may read
+    once or twice; the guard reads its operand three or four times."""
+    read = "scalar tops.h" if "ratio" in relation else "Float(scalar tops.h)"
+    tops = f"table tops:\n    from rows\n{relation}\n"
+    query = "query result:\n    from {}\n    select id, r = ratio {} {}\n"
+    refused = _refusal(tmp_path, "guard", tops + query.format("rows", operator, read))
+    assert refused is not None
+    assert refused[0] == "relation_read_limit_exceeded"
+    assert (
+        "select the `scalar` as a column of a table or a relation `let`" in refused[1]
+    )
+    table = f"table w:\n    from rows\n    select id, ratio, k = {read}\n\n"
+    over = query.format("w", operator, "k")
+    assert _refusal(tmp_path, "table", tops + table + over) is None
+
+
+@pytest.mark.parametrize("operator", ("*", "/"))
+@pytest.mark.parametrize(
+    ("relation", "written", "way", "detail"),
+    [
+        (
+            "    let top:\n        from other\n        where ratio > z\n"
+            "        select k = id\n",
+            "ratio {} (ratio if id in top else Float(id))",
+            "ratio if id in top else Float(id)",
+            RELATION_OPERAND,
+        ),
+        (
+            "    let top:\n        from other\n        where ratio > z\n"
+            "        select h = ratio\n        order by id\n        limit 1\n",
+            "ratio {} scalar top.h",
+            "scalar top.h",
+            "relation_read_limit_exceeded",
+        ),
+        (
+            "    let top:\n        capture rows\n        from other\n"
+            "        where other.id == rows.id and other.ratio > z\n"
+            "        select h = other.ratio\n",
+            "ratio {} (ratio if exists top else Float(id))",
+            None,
+            RELATION_OPERAND,
+        ),
+    ],
+    ids=("in", "stored scalar", "capture"),
+)
+def test_a_mysql_float_guard_and_a_relation_that_reads_a_parameter(
+    tmp_path, operator, relation, written, way, detail
+):
+    """A table reads no parameter: a relation `let` holds the read, and beside a
+    relation with `capture` lines each branch holds the operation."""
+    head = f"{OTHER}query result(z: Float):\n{relation}"
+    body = f"    from rows\n    select id, r = {written.format(operator)}\n"
+    refused = _refusal(tmp_path, "written", head + body, BIND)
+    assert refused is not None
+    assert refused[0] == detail
+    if way is None:
+        assert "write the operation in each branch" in refused[1]
+        value = f"ratio {operator} ratio if exists top else ratio {operator} Float(id)"
+        body = f"    from rows\n    select id, r = {value}\n"
+        assert _refusal(tmp_path, "branches", head + body, BIND) is None
+        assert "that of a `scalar` inside the relation" in refused[1]
+        inside = head.replace(
+            "h = other.ratio", f"h = rows.ratio {operator} other.ratio"
+        )
+        body = "    from rows\n    select id, r = scalar top.h\n"
+        assert _refusal(tmp_path, "inside", inside + body, BIND) is None
+        return
+    assert "of a table or a relation `let` first" in refused[1]
+    body = (
+        f"    let w:\n        from rows\n        select id, ratio, k = {way}\n"
+        f"    from w\n    select id, r = ratio {operator} k\n"
+    )
+    assert _refusal(tmp_path, "way", head + body, BIND) is None
+
+
+def test_a_float_carrier_refusal_does_not_speak_of_the_mysql_guard(tmp_path):
+    """MySQL refuses arithmetic over a stored window distribution for its carrier,
+    which no `let` changes; PostgreSQL computes with it."""
+    ranked = (
+        "table ranked:\n    from rows\n    select:\n        id\n"
+        "        f = percent_rank() window(order by id)\n\n"
+        "query result:\n    from ranked\n    select id, r = {}\n"
+    )
+    for name, value, detail in (
+        ("sum", "f + 1.0", "float_operand_not_admitted"),
+        ("product", "f * 2.0", "float_operand_not_admitted"),
+        ("quotient", "f / 2.0", "float_division_not_admitted"),
+    ):
+        results = {}
+        for target in TARGETS:
+            directory = tmp_path / f"{name}-{target}"
+            directory.mkdir()
+            results[target] = json.loads(
+                emit(directory, target, ranked.format(value))[1]
+            )
+        assert results["postgres"]["status"] == "VERIFIED"
+        (blocker,) = results["mysql"]["blockers"]
+        assert blocker["subject"]["detail"] == detail
+        assert blocker["suggestion"].startswith("Use an already supported scalar form")
+
+
+@pytest.mark.parametrize("operator", ("*", "/"))
+def test_a_chain_of_mysql_float_operations_grows_by_one_guard_a_step(
+    tmp_path, operator
+):
+    """A guard computes its operation first, where an inner operation has its own
+    guard; the operands that it repeats stand bare."""
+    lengths = []
+    for steps in (25, 50):
+        directory = tmp_path / str(steps)
         directory.mkdir()
-        body = f"{header}:\n    from rows\n{body}"
-        return json.loads(emit(directory, target, body, policy)[1])
-
-    direct = f"    select id, r = {value.format(named)}\n"
-    through = f"    let part = {named}\n    select id, r = {value.format('part')}\n"
-    assert document("postgres", "postgres", direct)["status"] == "VERIFIED"
-    assert document("named", "mysql", through)["status"] == "VERIFIED"
-    refused = document("mysql", "mysql", direct)
-    assert refused["status"] == "BLOCKED"
-    (blocker,) = refused["blockers"]
-    assert blocker["subject"]["detail"] == "float_division_not_admitted"
-    assert "a `let` names it too" in blocker["suggestion"]
+        chain = "ratio" + f" {operator} ratio" * steps
+        _, data = emit(
+            directory,
+            "mysql",
+            f"query result:\n    from rows\n    select r = {chain}\n",
+        )
+        result = emission_public.decode_public(data)
+        assert result["status"] == "VERIFIED"
+        assert result["sql"].count("CASE WHEN") == steps
+        lengths.append(len(result["sql"]))
+    assert lengths[1] < 4 * lengths[0]
 
 
 @pytest.mark.parametrize("joined", (False, True))
 @pytest.mark.parametrize(
     ("detail", "header", "dividend", "operand"),
     [
-        ("float_division_not_admitted", "low: Float", "ratio", "low"),
-        ("float_division_not_admitted", "", "ratio", "ratio / (ratio / 2.0)"),
+        (PARAMETER_OPERAND, "low: Float", "ratio", "low"),
         ("binary_operator_not_admitted", "low: Int", "id", "id if id > low else None"),
     ],
 )
@@ -540,11 +846,10 @@ def test_a_mysql_quotient_where_no_let_names_its_operand_reads_an_earlier_query(
     assert document("direct", "postgres", direct, "rows")["status"] == "VERIFIED"
     (blocker,) = document("direct", "mysql", direct, "rows")["blockers"]
     assert blocker["subject"]["detail"] == detail
-    if detail.startswith("float"):
+    if detail == PARAMETER_OPERAND:
         assert (
-            "Select it as a column of an earlier query, or of a `let` block where it reads"
-            " a header parameter, and write that column in its place."
-        ) in blocker["suggestion"]
+            "select it there as a column of a relation `let`" in blocker["suggestion"]
+        )
     order = f"{lets}    let share = $.{dividend} / part\n"
     order = f"{tail.format(order)}    order by share, $.id\n"
     capture = f"""    let r:
@@ -590,7 +895,8 @@ def test_a_mysql_float_quotient_over_a_relation_read_names_the_earlier_query(
     tmp_path, read
 ):
     """No row `let` takes a `scalar`, `exists` or `in` read, so the hint sends such an
-    operand to a column of an earlier query, or of a `let` block."""
+    operand to a column of an earlier query, or of a `let` block. A `scalar` of a
+    named relation needs neither."""
     value, code = _READS[read]
     query = "query result:\n    from {}\n{}"
     items = "    select id, r = ratio / {}\n"
@@ -610,12 +916,15 @@ def test_a_mysql_float_quotient_over_a_relation_read_names_the_earlier_query(
     for place, body in {"select": items, "where": test}.items():
         direct = query.format("rows", body.format(f"({value})"))
         assert document(f"{place} pg", "postgres", direct)["status"] == "VERIFIED"
-        (blocker,) = document(place, "mysql", direct)["blockers"]
-        assert blocker["subject"]["detail"] == "float_division_not_admitted"
-        assert (
-            "a `let` names it too, unless it reads a relation by `scalar`, `exists` or"
-            " `in`: `let rate = b`, then `y / rate`."
-        ) in blocker["suggestion"]
+        written = document(place, "mysql", direct)
+        if read == "scalar":
+            assert written["status"] == "VERIFIED"
+        else:
+            (blocker,) = written["blockers"]
+            assert blocker["subject"]["detail"] == RELATION_OPERAND
+            assert (
+                "select the read as a column of a table or a relation `let` first"
+            ) in blocker["suggestion"]
         named = query.format("rows", f"    let rate = {value}\n{body.format('rate')}")
         (refused,) = document(f"{place} let", "mysql", named)["diagnostics"]
         assert refused["code"] == code
@@ -672,64 +981,6 @@ def test_a_key_that_names_a_computed_output_names_the_ways_that_emit(
     earlier = query.format(f"{select}\n").replace("query result", "table t")
     body = "query result:\n    from t\n    select k, out\n    order by out, k\n"
     assert document("earlier", earlier + body)["status"] == "VERIFIED"
-
-
-def test_a_mysql_float_quotient_in_a_join_on_names_the_ways_without_a_let(tmp_path):
-    """A JOIN `on` reads no `let` name: a table that the JOIN reads computes the
-    operand, and `where`, after an INNER JOIN, reads the `let`. No table takes a query
-    parameter: a `let` block of the query gives the operand that reads one."""
-
-    def document(name, body):
-        directory = tmp_path / name
-        directory.mkdir()
-        # The contract of `bind_safe_literals` admits a query parameter.
-        policy = ("preserve_literals", "bind_safe_literals")["(rate:" in body]
-        return json.loads(emit(directory, "mysql", body, policy)[1])
-
-    join = "    inner join o on o.id == rows.id"
-    query = "query result:\n    from rows\n    let o = {}\n{}    select id = rows.id\n"
-    part = "ratio / (ratio / 2.0)"
-    halves = f"table halves:\n    from rows\n    select id, part = {part}\n"
-    nested = "o.ratio / (o.ratio / 2.0)"
-    refused = document(
-        "direct", query.format("rows", f"{join} and rows.ratio / ({nested}) > 1.0\n")
-    )
-    (blocker,) = refused["blockers"]
-    assert blocker["subject"]["detail"] == "float_division_not_admitted"
-    assert (
-        "After an INNER JOIN, a `where` can test the quotient that its `on` refuses."
-    ) in blocker["suggestion"]
-    named = f"    let part = {nested}\n"
-    (unknown,) = document(
-        "let", query.format("rows", f"{join} and rows.ratio / part > 1.0\n{named}")
-    )["diagnostics"]
-    assert unknown["code"] == "PIE-S2335"
-    for name, body in {
-        "table": halves
-        + query.format("halves", f"{join} and rows.ratio / o.part > 1.0\n"),
-        "where": query.format(
-            "rows", f"{join}\n{named}    where rows.ratio / part > 1.0\n"
-        ),
-        "rate": query.format(
-            "rows",
-            f"{join}\n    let part = rate\n    where rows.ratio / part > 1.0\n",
-        ).replace("result:", "result(rate: Float):"),
-    }.items():
-        assert document(name, body)["status"] == "VERIFIED"
-    for kind in ("left", "right"):
-        body = query.format("rows", f"{join} and rows.ratio / rate > 1.0\n")
-        body = body.replace("inner", kind).replace("result:", "result(rate: Float):")
-        (blocker,) = document(kind, body)["blockers"]
-        assert blocker["subject"]["detail"] == "float_division_not_admitted"
-        block = "    let parts:\n        from rows\n        select id, part = rate\n"
-        body = body.replace("o = rows", "o = parts").replace("/ rate", "/ o.part")
-        body = body.replace("    from rows\n", f"{block}    from rows\n", 1)
-        assert document(f"{kind} block", body)["status"] == "VERIFIED"
-    body = f"table halves(rate: Float):\n    from rows\n    select id, part = {part}\n"
-    (refused,) = document("parameter", body + query.format("halves", f"{join}\n"))[
-        "diagnostics"
-    ]
-    assert refused["code"] == "PIE-P1000"
 
 
 MYSQL_INT_ZERO = "CAST(9223372036854775807 AS SIGNED) + CAST(5 AS SIGNED)"

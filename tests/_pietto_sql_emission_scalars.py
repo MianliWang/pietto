@@ -114,6 +114,14 @@ MYSQL_CASE_OPENINGS = {
 MYSQL_CASE_COPIED = " AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_0900_bin)"
 
 
+def _read_once(node):
+    """A read operand without its repetition marks and its operations' guards."""
+    if type(node) is dict:
+        marks = {"duplicate", "guarded"}
+        return {k: _read_once(v) for k, v in node.items() if k not in marks}
+    return [_read_once(item) for item in node] if type(node) is list else node
+
+
 class _Scalars(_State):
     def expression_ref(self, positional, allow_seen=False):
         """The expression a token declares.
@@ -742,7 +750,9 @@ class _Scalars(_State):
         if expression is None and node["kind"] == "constant":
             expression = node["value"]["expression"]
         if expression is not None:
-            key = encoded([expression, self.in_guard_test])
+            # A guard's later reads of an operand stand without the guards that
+            # its first read holds.
+            key = encoded([expression, self.in_guard_test, self.guard_repeats])
             current = (encoded(block), start, self.cursor)
             previous = self.parsed_occurrences.setdefault(key, current)
             if previous != current:
@@ -899,9 +909,11 @@ class _Scalars(_State):
             # MC.05: a MySQL Float `*` under its underflow guard, or a `/` under
             # its zero-divisor and underflow guard, which reads its operands x
             # and y again and again, x first; their expressions and literal
-            # sites are seen again at each round.
+            # sites are seen again at each round. Only the first round, which
+            # the guard computes first, holds the operands' own guards.
             guard, sides, guarded_operator = MYSQL_FLOAT_GUARDS[role]
             _need(self.family == "mysql", "guarded Float operation family")
+            _need(not self.guard_repeats, "guarded Float operation read again")
             unseen, unsited = set(self.seen_expressions), set(self.seen_sites)
             reads: list[Any] = []
             closed, _ = self.take("syntax", *guard[0], original)
@@ -910,19 +922,16 @@ class _Scalars(_State):
                     self.seen_expressions.intersection_update(unseen)
                     for site in set(self.seen_sites) - unsited:
                         del self.seen_sites[site]
-                reads.append(self.row_parse(block, port_kind, repeated=len(reads) > 1))
+                self.guard_repeats = len(reads) > 1
+                reads.append(
+                    self.row_parse(block, port_kind, repeated=self.guard_repeats)
+                )
+                self.guard_repeats = False
                 closed, _ = self.take("syntax", guard_role, text, original)
-
-            def read(item):
-                """A read without its repetition marks."""
-                value = item.get("value")
-                if item["kind"] == "constant" and type(value) is dict:
-                    item = dict(item, value=dict(value, duplicate=None))
-                return encoded(dict(item, duplicate=None))
 
             _need(
                 all(
-                    read(item) == read(reads[side])
+                    encoded(_read_once(item)) == encoded(_read_once(reads[side]))
                     for side, item in zip(sides, reads, strict=True)
                 ),
                 "guarded Float operands",
@@ -934,7 +943,7 @@ class _Scalars(_State):
                 "operator": guarded_operator,
                 "operands": reads[:2],
                 "widened": False,
-                "null_casts": [None, None],
+                "null_casts": [False, False],
                 "guarded": True,
             }
         if role in {"division_guard_open", "division_guard_coalesce"}:
@@ -1143,6 +1152,9 @@ class _Scalars(_State):
                         " < 0 THEN -1.0 ELSE 1.0 END ELSE TRUNCATE(",
                     )
                 )
+                # MySQL's first copy alone holds the guards of its Float operations.
+                outer = self.guard_repeats
+                self.guard_repeats = outer or self.family == "mysql"
                 for separator in separators:
                     self.take("syntax", "scalar_call_separator", separator, original)
                     repeated = self.row_parse(block, port_kind, repeated=True)
@@ -1152,6 +1164,7 @@ class _Scalars(_State):
                         == self.node_expression(operands[0]),
                         "Float round repeated operand",
                     )
+                self.guard_repeats = outer
                 name = "round"
                 close = " ) END)" if self.family == "postgres" else ", 0) END)"
             elif opening in MYSQL_CASE_OPENINGS and self.family == "mysql":
@@ -2833,13 +2846,10 @@ class _Scalars(_State):
                     "domain": {"kind": "finite_float", "format": "binary64"},
                 }
                 if source is None:
-                    # E4: a PostgreSQL float8 sign over a finite field value
-                    # flips or keeps its sign bit exactly, and so does a MySQL
-                    # DOUBLE `-` (MC E4; the readers under test derive its
-                    # cell).
+                    # E4: a float8 or DOUBLE sign over a finite value flips or
+                    # keeps its sign bit exactly.
                     _need(
-                        (self.family == "postgres" or node["operator"] == "-")
-                        and operands[0]["storage"]
+                        operands[0]["storage"]
                         == {
                             "kind": "pg_float8"
                             if self.family == "postgres"
@@ -3001,11 +3011,8 @@ class _Scalars(_State):
                 elif None in values or node["operator"] == " / ":
                     # E4: no literal fold proves the result finite; PostgreSQL's
                     # checked float8 operator refuses an infinity (22003), and
-                    # so does MySQL's DOUBLE `+`, `-` and `*` over one literal,
-                    # or over two values in E4B (MC E4, E4B; the readers under
-                    # test derive its cell, and E4B's operand law, which this
-                    # decoder does not restate), and `/` over any two values. A
-                    # MySQL `*` or `/` stands only under its guard.
+                    # so does MySQL's DOUBLE operator. A MySQL `*` or `/` stands
+                    # only under its guard.
                     _need(
                         self.family == "postgres"
                         or node["operator"] in {" + ", " - "}

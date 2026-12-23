@@ -227,19 +227,13 @@ pub trait CompletionPort: Send + Sync {
         family: &str,
         inner: &Arc<Realization>,
         nullable: &BoolOrStr,
-        mysql_float: bool,
     ) -> Option<Arc<Realization>>;
-    /// `pietto._project.project_sql_emission_rows.mysql_compiled_cells` (called from `project_completed_semantics:3584`, `project_completed_semantics:4996`): checked, sums, remainders, floats
+    /// `pietto._project.project_sql_emission_rows.mysql_compiled_cells` (called from `project_completed_semantics:3584`, `project_completed_semantics:4996`): checked, sums, remainders
     fn mysql_compiled_cells(
         &self,
         records: &_CompiledRecords,
         entry: &Record,
-    ) -> _Compiled<(
-        BTreeSet<Address>,
-        BTreeSet<Address>,
-        BTreeSet<Address>,
-        BTreeSet<Address>,
-    )>;
+    ) -> _Compiled<(BTreeSet<Address>, BTreeSet<Address>, BTreeSet<Address>)>;
     /// `pietto._project.project_sql_emission_rows.mysql_compiled_float_join_statement` (called from `project_completed_semantics:2785`, `project_completed_semantics:3584`, `project_completed_semantics:4996`, `project_completed_semantics:6199`, `project_completed_semantics:6240`, `project_completed_semantics:6257`, `project_completed_semantics:6280`, `project_completed_semantics:6295`, `project_completed_semantics:6310`, `project_completed_semantics:6344`)
     fn mysql_compiled_float_join_statement(
         &self,
@@ -315,7 +309,6 @@ pub trait CompletionPort: Send + Sync {
         float_values: Option<&(f64, f64)>,
         mysql_checked: bool,
         mysql_remainder: bool,
-        mysql_float: bool,
     ) -> RowResolved;
     /// `pietto._project.project_sql_emission_rows.resolved_cast_realization` (called from `project_completed_semantics:3584`, `project_completed_semantics:4996`)
     fn resolved_cast_realization(
@@ -437,7 +430,6 @@ pub trait CompletionPort: Send + Sync {
         float_cell: Option<&Cell>,
         mysql_checked: bool,
         mysql_remainder: bool,
-        mysql_float: bool,
     ) -> Result<Arc<Realization>, &'static str>;
     /// `pietto._project.project_sql_emission_verification.resolved_set_column_realization` (called from `project_completed_semantics:5735`); `reads` are the input facts' realizations
     fn resolved_set_column_realization(

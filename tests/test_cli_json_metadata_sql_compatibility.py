@@ -9,6 +9,13 @@ import pytest
 from _pietto_sql_mysql_case import mysql_lower
 import pietto.cli as cli
 
+# MySQL's product of two Float values stands under its underflow guard.
+WEIGHTED = (
+    "(CASE WHEN (`score` * `weight`) = 0 AND `score` <> 0 AND `weight` <> 0"
+    " THEN CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED)"
+    " ELSE `score` * `weight` END)"
+)
+
 SOURCE_PREFIX = (
     "shape Order:\n"
     "    id: Int\n"
@@ -151,7 +158,7 @@ def test_combined_phase43_check_json_and_explain_shapes_remain_stable(
             MYSQL_SOURCE_PREFIX,
             (
                 "SUM((`amount` + `tax`)) AS `total_amounts`",
-                "CASE WHEN ABS(SUM((`score` * `weight`))) < 1e300 THEN SUM((`score` * `weight`)) + 0e0 ELSE SUM((`score` * `weight`) * 0.5e0) * 2e0 END / COUNT((`score` * `weight`)) AS `average_score`",
+                f"CASE WHEN ABS(SUM({WEIGHTED})) < 1e300 THEN SUM({WEIGHTED}) + 0e0 ELSE SUM({WEIGHTED} * 0.5e0) * 2e0 END / COUNT({WEIGHTED}) AS `average_score`",
                 "COUNT((`amount` + `tax`)) AS `known_rows`",
                 f"COUNT(DISTINCT {mysql_lower('TRIM(`status`)')}) AS `unique_labels`",
                 "GROUP BY\n    `orders`.`status`",

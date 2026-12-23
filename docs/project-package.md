@@ -1903,13 +1903,9 @@ expression (`sum(qty * 2)`, `count(lower(label))`) is lowered by the same rules
 as a `let` in the ordinary case. For example, `sum(qty * 2)` has the same
 admission as `let t = qty * 2` with `sum(t)`. An argument that reads a `let`
 name inside it, such as `sum(t + 1)`, reads that `let`'s column of the row
-stage, as `sum(t)` does (PL.48 (1)). On MySQL,
-[E4B's count cell](language.md#mysql-float-wider-cells) emits `count(-x)`,
-`count(x * 2.0)` or `count(x * w)` over `Float` fields when written directly.
-`let t = -x` with
-`count(t)` keeps `sign_operand_type_mismatch`, and so does `let t = x`
-with `count(-t)`, whose `let` the project keeps as a column of its row
-stage. Over JOIN rows both PostgreSQL and MySQL emit an
+stage, as `sum(t)` does (PL.48 (1)). A MySQL `count` of a `Float` operation
+computes it on [every row that it counts](language.md#mysql-float-arithmetic-cell).
+Over JOIN rows both PostgreSQL and MySQL emit an
 aggregate argument that holds a scalar call such as `lower`, `trim` or `len`
 (`count(lower(r.label))`), written there or read from a joined `let`. MySQL
 emits the same `count`, `count_distinct`, `min` and `max` forms, with a
@@ -2096,11 +2092,9 @@ SQLite refuses `matches(...)`, `/` of two `Int` values, `%` and a `Decimal`
 field with `PIE-B1000`. DuckDB has no single file.
 
 On MySQL `emit-sql --project` also reports BLOCKED the `Float` forms that
-PostgreSQL emits (above): arithmetic and a sign on a `Float`
-field (`price * 2.0`, `-price`) outside the
-[E4 cell](language.md#mysql-float-arithmetic-cell) and
-[E4B's cells](language.md#mysql-float-wider-cells), a `Float` window
-`partition by` or `order by` key, and `group by`, `order by` and
+PostgreSQL emits (above): a `*` or `/` with an
+[operand that its guard cannot read again](language.md#mysql-float-arithmetic-cell),
+a `Float` window `partition by` or `order by` key, and `group by`, `order by` and
 `select distinct:` over a window `percent_rank` or `cume_dist` result. MySQL has no project `string_agg`.
 A [project FULL JOIN](language.md#mysql-project-full-join) needs comparable
 direct keys and excludes Float equality. MySQL also reports

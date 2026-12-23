@@ -48,7 +48,9 @@ BASE_SHAPE = (
         (
             "weighted = count(score * weight)",
             'COUNT(("score" * "weight"))',
-            "COUNT((`score` * `weight`))",
+            "COUNT((CASE WHEN (`score` * `weight`) = 0 AND `score` <> 0"
+            " AND `weight` <> 0 THEN CAST(9223372036854775807 AS SIGNED)"
+            " + CAST(1 AS SIGNED) ELSE `score` * `weight` END))",
         ),
         (
             "lowered = count(lower(status))",

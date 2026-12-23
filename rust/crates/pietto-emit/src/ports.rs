@@ -253,20 +253,14 @@ impl pietto_project_core::ports::CompletionPort for CompletionPortImpl {
         family: &str,
         inner: &Arc<Realization>,
         nullable: &BoolOrStr,
-        mysql_float: bool,
     ) -> Option<Arc<Realization>> {
-        crate::_project::project_sql_emission_rows::float_sign(family, inner, nullable, mysql_float)
+        crate::_project::project_sql_emission_rows::float_sign(family, inner, nullable)
     }
     fn mysql_compiled_cells(
         &self,
         records: &_CompiledRecords,
         entry: &Record,
-    ) -> _Compiled<(
-        BTreeSet<Address>,
-        BTreeSet<Address>,
-        BTreeSet<Address>,
-        BTreeSet<Address>,
-    )> {
+    ) -> _Compiled<(BTreeSet<Address>, BTreeSet<Address>, BTreeSet<Address>)> {
         crate::_project::project_sql_emission_rows::mysql_compiled_cells(records, entry)
     }
     fn mysql_compiled_float_join_statement(
@@ -379,7 +373,6 @@ impl pietto_project_core::ports::CompletionPort for CompletionPortImpl {
         float_values: Option<&(f64, f64)>,
         mysql_checked: bool,
         mysql_remainder: bool,
-        mysql_float: bool,
     ) -> RowResolved {
         crate::_project::project_sql_emission_rows::resolved_binary_realization(
             family,
@@ -393,7 +386,6 @@ impl pietto_project_core::ports::CompletionPort for CompletionPortImpl {
             float_values,
             mysql_checked,
             mysql_remainder,
-            mysql_float,
         )
     }
     fn resolved_cast_realization(
@@ -592,7 +584,6 @@ impl pietto_project_core::ports::CompletionPort for CompletionPortImpl {
         float_cell: Option<&pietto_project_core::ports::Cell>,
         mysql_checked: bool,
         mysql_remainder: bool,
-        mysql_float: bool,
     ) -> Result<Arc<Realization>, &'static str> {
         // An input fact without a realization: Python's AttributeError on its `.tag`.
         let operands = operands
@@ -619,7 +610,6 @@ impl pietto_project_core::ports::CompletionPort for CompletionPortImpl {
             float_cell,
             mysql_checked,
             mysql_remainder,
-            mysql_float,
         )
         .map(Arc::new)
     }

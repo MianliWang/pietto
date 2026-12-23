@@ -443,19 +443,50 @@ def test_binary_ir_renders_approved_operators(
     )
 
 
-def test_a_float_quotient_fails_where_postgresql_does(tmp_path: Path) -> None:
-    # MySQL's `/` gives NULL for a zero divisor and 0 for a DOUBLE quotient that
-    # rounds to it. A column may be a DECIMAL, whose quotient keeps the digits
-    # that MySQL computes: `* 1e0` tests the quotient in DOUBLE.
+def test_a_float_product_or_quotient_fails_where_postgresql_does(
+    tmp_path: Path,
+) -> None:
+    # MySQL gives 0 for a DOUBLE product or quotient that rounds to it, and NULL
+    # for a zero divisor. A product with a number of 1 or more cannot round to 0.
+    # A column may be a DECIMAL, whose quotient keeps the digits that MySQL
+    # computes: `* 1e0` tests the quotient in DOUBLE.
     zero = "THEN CAST(9223372036854775807 AS SIGNED) + CAST(4 AS SIGNED)"
     small = "THEN CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED)"
-    for value in ("ratio", "age * 1.0"):
-        x = "`ratio`" if value == "ratio" else "(`age` * 1.0)"
-        assert _selected(tmp_path, f"a = {value} / ratio") == (
-            f"SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    CASE WHEN {x} IS NOT NULL AND `ratio` = 0 {zero} "
-            f"WHEN ({x} * 1e0 / `ratio`) = 0 AND {x} <> 0 {small} "
-            f"ELSE {x} / `ratio` END AS `a`\nFROM `t`"
-        )
+    for expression, expected in (
+        (
+            "ratio * ratio",
+            f"CASE WHEN (`ratio` * `ratio`) = 0 AND `ratio` <> 0 AND `ratio` <> 0 "
+            f"{small} ELSE `ratio` * `ratio` END",
+        ),
+        (
+            "ratio / ratio",
+            f"CASE WHEN (`ratio` * 1e0 / `ratio`) = 0 AND `ratio` <> 0 {small} "
+            f"WHEN `ratio` IS NOT NULL AND `ratio` = 0 {zero} "
+            "ELSE `ratio` / `ratio` END",
+        ),
+        ("ratio * 1.5", "`ratio` * 1.5"),
+        ("2 * (ratio * 1.5)", "2 * (`ratio` * 1.5)"),
+        (
+            "ratio * 0.5",
+            f"CASE WHEN (`ratio` * 0.5) = 0 AND `ratio` <> 0 AND 0.5 <> 0 {small} "
+            "ELSE `ratio` * 0.5 END",
+        ),
+        ("0.5 * 0.5", "0.5 * 0.5"),
+        (
+            "0.5 / 0.5",
+            f"CASE WHEN (0.5 * 1e0 / 0.5) = 0 AND 0.5 <> 0 {small} "
+            f"WHEN 0.5 IS NOT NULL AND 0.5 = 0 {zero} ELSE 0.5 / 0.5 END",
+        ),
+        (
+            "age * 1.0 / ratio",
+            f"CASE WHEN ((`age` * 1.0) * 1e0 / `ratio`) = 0 AND (`age` * 1.0) <> 0 "
+            f"{small} WHEN (`age` * 1.0) IS NOT NULL AND `ratio` = 0 {zero} "
+            "ELSE (`age` * 1.0) / `ratio` END",
+        ),
+        ("-ratio + ratio - 0.5", "((-`ratio`) + `ratio`) - 0.5"),
+    ):
+        selected = _selected(tmp_path, f"a = {expression}")
+        assert selected.endswith(f"\n    {expected} AS `a`\nFROM `t`"), selected
 
 
 INT_ZERO = "THEN CAST(9223372036854775807 AS SIGNED) + CAST(5 AS SIGNED)"
@@ -524,6 +555,48 @@ def test_a_chain_of_int_quotients_grows_by_one_guard_a_step(tmp_path: Path) -> N
     ]
     assert [sql.count("CASE WHEN") for sql in chains] == [1, 2, 3, 4, 5, 6]
     assert "AND (`age` DIV CAST(`age` AS DECIMAL(65, 0))) IS NOT NULL THEN" in chains[1]
+
+
+@pytest.mark.parametrize("operator", ("*", "/"))
+def test_a_chain_of_float_operations_grows_by_one_guard_a_step(
+    operator: str, tmp_path: Path
+) -> None:
+    # A guard computes its operation first, where an inner operation has its own
+    # guard; the operands that it repeats stand bare.
+    chains = [
+        _selected(tmp_path, "a = ratio" + f" {operator} ratio" * length)
+        for length in range(1, 7)
+    ]
+    assert [sql.count("CASE WHEN") for sql in chains] == [1, 2, 3, 4, 5, 6]
+    tested = "* 1e0 /" if operator == "/" else operator
+    assert (
+        f"END) {tested} `ratio`) = 0 AND (`ratio` {operator} `ratio`) <> 0"
+        in (chains[1])
+    )
+
+
+@pytest.mark.parametrize(
+    ("value", "guards", "bare"),
+    (
+        ("round({0})", 1, 4),
+        ("min({0}, 2.5)", 1, 1),
+        ("min({0}, ratio)", 1, 1),
+        ("max(ratio, {0})", 2, 2),
+        ("{0} if ratio < {0} else 1.0", 1, 1),
+        ("1.0 if ratio > {0} else {0}", 2, 0),
+        ("{0} if {0} is not None else 1.0", 2, 0),
+        ("{0} if ratio > 1.0 else {0}", 2, 0),
+    ),
+)
+def test_a_copy_of_a_float_operation_stands_bare_once_it_is_computed(
+    value: str, guards: int, bare: int, tmp_path: Path
+) -> None:
+    # The copy that is computed first raises. MySQL may not compute the second value
+    # of a comparison whose first is NULL, nor one that it knows is not NULL.
+    selected = _selected(tmp_path, f"a = {value.format('(ratio * 0.5)')}")
+    product = "`ratio` * 0.5"
+    assert selected.count(f"CASE WHEN ({product}) = 0") == guards, selected
+    assert selected.count(product) == 2 * guards + bare, selected
 
 
 @pytest.mark.parametrize(

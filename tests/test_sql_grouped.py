@@ -271,28 +271,6 @@ RENAMED_KEY_BESIDE_MYSQL_CELLS = {
         ("group by k", "select:", "    g = k", "    s = sum(c)"),
         ("PIE-B1004", "sum_range_proof_missing"),
     ),
-    "e4b_count_of_a_sign": (
-        "e4bc_world",
-        "csrc",
-        ("let h = g", "group by g", "select:", "    h", "    n = count(-x)"),
-        ("group by g", "select:", "    h = g", "    n = count(-x)"),
-        ("PIE-B1003", "sign_operand_type_mismatch"),
-    ),
-    # 78-11: P09's `let` name inside the count's sign beside the renamed key.
-    "e4b_count_of_a_let_sign": (
-        "e4bc_world",
-        "csrc",
-        (
-            "let h = g",
-            "let t = x",
-            "group by g",
-            "select:",
-            "    h",
-            "    n = count(-t)",
-        ),
-        ("group by g", "select:", "    h = g", "    n = count(-x)"),
-        ("PIE-B1003", "sign_operand_type_mismatch"),
-    ),
     "s07_float_key": (
         "e4bc_world",
         "csrc",
@@ -307,10 +285,9 @@ RENAMED_KEY_BESIDE_MYSQL_CELLS = {
 def test_a_let_that_renames_a_key_keeps_a_mysql_cell_blocker(tmp_path, cell):
     """H3 (4) on MySQL: the plan keeps a `let` that renames a key field as a
     column of the row stage, so a MySQL cell that admits no other `let`, MC
-    G1's guarded `sum` of an `Int`, E4B's `count` of a sign and S07's `Float`
-    key, keeps its blocker beside it, where the field-spelled twin emits,
-    and beside P09's `count(-t)` of a `let t = x` it is the one blocker
-    (78-11); PostgreSQL emits each form and its twin."""
+    G1's guarded `sum` of an `Int` and S07's `Float` key, keeps its blocker
+    beside it, where the field-spelled twin emits; PostgreSQL emits each form
+    and its twin."""
     world, source, form, twin, blocker = RENAMED_KEY_BESIDE_MYSQL_CELLS[cell]
     build = getattr(emission_worlds, world)
     _, outcome = build(tmp_path / "mysql", "mysql", _query(source, *form))

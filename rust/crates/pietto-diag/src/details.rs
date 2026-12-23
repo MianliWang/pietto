@@ -313,6 +313,8 @@ pub const WORDS: &[Word] = &[
     word("float_division_not_admitted", &["PIE-B1003"], &[]),
     word("float_field_storage_missing", &["PIE-B1004"], &[]),
     word("float_operand_not_admitted", &["PIE-B1003"], &[]),
+    word("float_operand_parameter_not_admitted", &["PIE-B1003"], &[]),
+    word("float_operand_relation_not_admitted", &["PIE-B1003"], &[]),
     word("float_overflow", &[], &["PIE-R3003"]),
     word("float_remainder_not_admitted", &["PIE-B1003"], &[]),
     word("float_result_out_of_range", &["PIE-B1002"], &[]),

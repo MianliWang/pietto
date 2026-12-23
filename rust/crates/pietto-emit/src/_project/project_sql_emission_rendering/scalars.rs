@@ -548,26 +548,11 @@ impl<'a> _Writer<'a> {
             self.enclose("binary", &reference, start);
             return Ok(());
         }
-        if rows::mysql_guarded_product(ast, family, value) {
-            // MC.05: the operands x, y, x, y, x, y between the guard's tokens.
-            for (position, pair) in rows::MYSQL_PRODUCT_GUARD.iter().enumerate() {
-                if position > 0 {
-                    self.operand(value, (position - 1) % 2, alias)?;
-                }
-                self.syntax(pair[1], pair[0], &reference)?;
-            }
-            self.enclose("binary", &reference, start);
-            return Ok(());
+        if !self.repeating && rows::mysql_guarded_product(ast, family, value) {
+            return self.guard(value, alias, start, &rows::MYSQL_PRODUCT_GUARD);
         }
-        if rows::mysql_guarded_quotient(ast, family, value) {
-            let [(open_role, open), rest @ ..] = rows::MYSQL_QUOTIENT_GUARD;
-            self.syntax(open, open_role, &reference)?;
-            for (position, (role, text)) in [0, 1, 0, 1, 0, 0, 1].into_iter().zip(rest) {
-                self.operand(value, position, alias)?;
-                self.syntax(text, role, &reference)?;
-            }
-            self.enclose("binary", &reference, start);
-            return Ok(());
+        if !self.repeating && rows::mysql_guarded_quotient(ast, family, value) {
+            return self.guard(value, alias, start, &rows::MYSQL_QUOTIENT_GUARD);
         }
         if rows::mysql_guarded_division(ast, family, value) {
             return self.division(value, alias, start);
@@ -677,6 +662,27 @@ impl<'a> _Writer<'a> {
         self.testing = true;
         self.operand(value, position, alias)?;
         self.testing = false;
+        Ok(())
+    }
+
+    /// A MySQL Float operation under its guard, whose first two operands hold their own guards.
+    fn guard(
+        &mut self,
+        value: &SQLOperation,
+        alias: &str,
+        start: i64,
+        tokens: &[rows::GuardToken],
+    ) -> Raises<()> {
+        let reference = Subject::from(value.original.original_ref());
+        for (index, (operand, role, text)) in tokens.iter().enumerate() {
+            if let Some(position) = operand {
+                self.repeating = index > 2;
+                self.operand(value, *position, alias)?;
+                self.repeating = false;
+            }
+            self.syntax(text, role, &reference)?;
+        }
+        self.enclose("binary", &reference, start);
         Ok(())
     }
 }

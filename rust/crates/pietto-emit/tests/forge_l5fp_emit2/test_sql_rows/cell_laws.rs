@@ -388,7 +388,6 @@ fn test_the_mysql_checked_operand_law_refuses_each_edited_carrier() {
             None,
             mysql_checked,
             false,
-            false,
         )
     };
     for legacy in [true, false] {
@@ -901,33 +900,29 @@ fn test_the_mysql_float_arithmetic_laws_refuse_each_edited_carrier() {
         finite.clone(),
         None,
     ));
-    let verify = |kind: &str,
-                  operator: &str,
-                  nullable: &BoolOrStr,
-                  operands: &[&Arc<Realization>],
-                  mysql_float: bool| {
-        let operands: Vec<&Realization> = operands.iter().map(|operand| &***operand).collect();
-        resolved_row_realization(
-            "mysql",
-            kind,
-            Some(operator),
-            "Float",
-            nullable,
-            &operands,
-            false,
-            None,
-            None,
-            None,
-            None,
-            false,
-            false,
-            mysql_float,
-        )
-    };
-    let quotient = |left: &Arc<Realization>, right: &Arc<Realization>| {
+    let verify =
+        |kind: &str, operator: &str, nullable: &BoolOrStr, operands: &[&Arc<Realization>]| {
+            let operands: Vec<&Realization> = operands.iter().map(|operand| &***operand).collect();
+            resolved_row_realization(
+                "mysql",
+                kind,
+                Some(operator),
+                "Float",
+                nullable,
+                &operands,
+                false,
+                None,
+                None,
+                None,
+                None,
+                false,
+                false,
+            )
+        };
+    let binary = |operator: &str, left: &Arc<Realization>, right: &Arc<Realization>| {
         rows::resolved_binary_realization(
             "mysql",
-            "/",
+            operator,
             "Float",
             &unknown(),
             left,
@@ -935,7 +930,6 @@ fn test_the_mysql_float_arithmetic_laws_refuse_each_edited_carrier() {
             false,
             None,
             None,
-            false,
             false,
             false,
         )
@@ -962,92 +956,57 @@ fn test_the_mysql_float_arithmetic_laws_refuse_each_edited_carrier() {
             "{name}"
         );
         assert!(
-            rows::float_sign("mysql", &edited, &TRUE, true).is_none(),
+            rows::float_sign("mysql", &edited, &TRUE).is_none(),
             "{name}"
         );
         if name == "tag" {
             continue;
         }
-        // Plain verification's own carrier law refuses it alone, in a marked cell, as either
-        // operand of `+`, `-` or `*` and under unary `-`.
-        for operator in ["+", "-", "*"] {
-            for operands in [[&edited, &double], [&double, &edited]] {
-                let refused = verify("binary", operator, &unknown(), &operands, true);
+        // Plain verification's own carrier law refuses it alone, as either operand and under a
+        // sign.
+        for (operator, detail, message) in [
+            ("+", "float_operand_not_admitted", "float literal operands"),
+            ("-", "float_operand_not_admitted", "float literal operands"),
+            ("*", "float_operand_not_admitted", "float literal operands"),
+            (
+                "/",
+                "float_division_not_admitted",
+                "float division or remainder",
+            ),
+        ] {
+            for (left, right) in [(&edited, &double), (&double, &edited)] {
                 assert_eq!(
-                    refused.expect_err("refused"),
-                    "float literal operands",
+                    binary(operator, left, right).expect_err("refused"),
+                    ("PIE-B1003", detail),
                     "{name}"
                 );
+                let refused = verify("binary", operator, &unknown(), &[left, right]);
+                assert_eq!(refused.expect_err("refused"), message, "{name}");
             }
         }
-        for (left, right) in [(&edited, &double), (&double, &edited)] {
-            assert_eq!(
-                quotient(left, right).expect_err("refused"),
-                ("PIE-B1003", "float_division_not_admitted"),
-                "{name}"
-            );
-            let refused = verify("binary", "/", &unknown(), &[left, right], false);
+        for operator in ["-", "+"] {
+            let refused = verify("unary", operator, &TRUE, &[&edited]);
             assert_eq!(
                 refused.expect_err("refused"),
-                "float division or remainder",
+                "float literal operands",
                 "{name}"
             );
         }
-        let refused = verify("unary", "-", &TRUE, &[&edited], true);
-        assert_eq!(
-            refused.expect_err("refused"),
-            "float literal operands",
-            "{name}"
-        );
     }
-    for operator in ["+", "-", "*"] {
-        let binary = |mysql_float: bool| {
-            rows::resolved_binary_realization(
-                "mysql",
-                operator,
-                "Float",
-                &unknown(),
-                &double,
-                &double,
-                false,
-                None,
-                None,
-                false,
-                false,
-                mysql_float,
-            )
-        };
-        assert_eq!(
-            binary(false).expect_err("unmarked"),
-            ("PIE-B1003", "float_operand_not_admitted")
-        );
-        let realized = binary(true).expect("a marked cell");
-        assert_eq!(realized.storage, kind("my_double"));
-        let verified = verify("binary", operator, &unknown(), &[&double, &double], true);
-        assert_eq!(verified.expect("a marked cell").domain, finite);
-        let refused = verify("binary", operator, &unknown(), &[&double, &double], false);
-        assert_eq!(refused.expect_err("unmarked"), "float literal operands");
+    for operator in ["+", "-", "*", "/"] {
+        let realized = binary(operator, &double, &double).expect("an operation");
+        let verified = verify("binary", operator, &unknown(), &[&double, &double]);
+        for found in [&*realized, &verified.expect("an operation")] {
+            assert_eq!(
+                (&found.storage, &found.domain),
+                (&kind("my_double"), &finite)
+            );
+        }
     }
-    // A quotient stands under its own guard, so it needs no marked cell.
-    let realized = quotient(&double, &double).expect("a quotient");
-    let verified = verify("binary", "/", &unknown(), &[&double, &double], false);
-    let verified = verified.expect("a quotient");
-    assert_eq!(
-        (&realized.storage, &realized.domain),
-        (&kind("my_double"), &finite)
-    );
-    assert_eq!(
-        (&verified.storage, &verified.domain),
-        (&kind("my_double"), &finite)
-    );
-    assert!(rows::float_sign("mysql", &double, &TRUE, false).is_none());
-    let signed = rows::float_sign("mysql", &double, &TRUE, true).expect("a marked sign");
+    let signed = rows::float_sign("mysql", &double, &TRUE).expect("a sign");
     assert_eq!(signed.storage, kind("my_double"));
-    let sign = verify("unary", "-", &TRUE, &[&double], true).expect("a marked sign");
-    assert_eq!(sign.storage, kind("my_double"));
-    let refused = verify("unary", "+", &TRUE, &[&double], true);
-    assert_eq!(
-        refused.expect_err("no unary plus"),
-        "float literal operands"
-    );
+    for operator in ["-", "+"] {
+        let sign = verify("unary", operator, &TRUE, &[&double]).expect("a sign");
+        assert_eq!(sign.storage, kind("my_double"));
+    }
 }

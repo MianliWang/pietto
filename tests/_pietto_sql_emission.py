@@ -5849,8 +5849,7 @@ PER_TARGET_STATUS = {
 }
 
 
-# E4: PostgreSQL emits Float field arithmetic; MC E4B's P4 also emits two
-# fields as a whole SELECT item on MySQL (`ratio + ratio`).
+# E4: both targets emit Float field arithmetic (`ratio + ratio`).
 PER_TARGET_STATUS["V_row_blocked", "float_arithmetic"] = {
     "postgres": "VERIFIED",
     "mysql": "VERIFIED",

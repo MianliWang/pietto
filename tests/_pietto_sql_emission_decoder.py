@@ -286,6 +286,7 @@ class _FixedDecoder(
         )
         self.bodies, self.ctes, self.field_uses = [], {}, []
         self.seen_expressions: set[int] = set()
+        self.guard_repeats = False
 
         self.used = 0
         self.scalar_nodes = 0

@@ -154,10 +154,17 @@ EXPRESSION_ARGUMENT_POSTGRES_NO_GROUP_SQL = (
     'FROM "orders"'
 )
 
+# MySQL's product of two Float values stands under its underflow guard.
+WEIGHTED = (
+    "(CASE WHEN (`score` * `weight`) = 0 AND `score` <> 0 AND `weight` <> 0"
+    " THEN CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED)"
+    " ELSE `score` * `weight` END)"
+)
+
 EXPRESSION_ARGUMENT_MYSQL_NO_GROUP_SQL = (
     "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
     "    SUM((`amount` + `tax`)) AS `total`,\n"
-    "    CASE WHEN ABS(SUM((`score` * `weight`))) < 1e300 THEN SUM((`score` * `weight`)) + 0e0 ELSE SUM((`score` * `weight`) * 0.5e0) * 2e0 END / COUNT((`score` * `weight`)) AS `weighted`,\n"
+    f"    CASE WHEN ABS(SUM({WEIGHTED})) < 1e300 THEN SUM({WEIGHTED}) + 0e0 ELSE SUM({WEIGHTED} * 0.5e0) * 2e0 END / COUNT({WEIGHTED}) AS `weighted`,\n"
     f"    COUNT(DISTINCT {mysql_lower('`status`')}) AS `normalized`,\n"
     f"    COUNT(DISTINCT {mysql_lower('TRIM(`status`)')}) AS `normalized_trimmed`\n"
     "FROM `orders`"

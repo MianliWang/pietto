@@ -395,7 +395,7 @@ pub fn _row_realization(
                     || symbol.name == "round"
                         && operand_values
                             .iter()
-                            .all(|value| _repeatable(ast, value, 0)),
+                            .all(|value| _round_repeatable(value, 0)),
                 mysql,
             )
         }
@@ -444,26 +444,14 @@ pub fn _row_realization(
                 .iter()
                 .map(|value| _decimal_operand_origin(ast, value, family).map(str::to_owned))
                 .collect();
-            let mysql_float = mysql && {
-                let plan = request.plan().map_err(|_| "ValueError")?;
-                rows::mysql_float_arithmetic_cell(ast, &plan, expression, operand_values)
-                    && _mysql_float_shape(ast, operand_values, false)
-                    // E4B P7: `*` beside a header parameter stays refused (MC.05's guard would
-                    // repeat its one read).
-                    && !(operator == Some("*")
-                        && operand_values
-                            .iter()
-                            .any(|value| matches!(value, RowValue::SQLParameterRead(_))))
-                    // E4B P9: the JOIN, its inputs and `on`, and the operation's place.
-                    && _mysql_float_join(ast, &plan, expression)
-            };
+            // The guard of a `*` or `/` writes each operand again.
             if mysql
                 && binary
-                && operator == Some("/")
                 && tag == "Float"
-                && !(operand_values.iter()).all(|value| _repeatable(ast, value, 0))
+                && (operator == Some("/") || operator == Some("*") && float_values.is_none())
+                && !operand_values.iter().all(_repeatable)
             {
-                return Err("float division operands");
+                return Err("float guard operands");
             }
             if mysql && binary && matches!(operator, Some("/" | "%")) && tag == "Int" {
                 let plan = request.plan().map_err(|_| "ValueError")?;
@@ -504,7 +492,6 @@ pub fn _row_realization(
                 // arithmetic and a Float `%` only in their cells.
                 mysql && matches!(kind, "unary" | "binary"),
                 mysql && binary,
-                mysql_float,
             )
             .map(Arc::new);
         }
@@ -644,19 +631,16 @@ pub(super) fn chain_of(value: &RowValue) -> Option<Chain> {
     }
 }
 
-/// Whether the quotient guard or MySQL's Float `round` may write this operand again: no `?`, no
-/// read of another relation and at most one quotient or `round` of an operation above any of its
-/// leaves.
-fn _repeatable(ast: &Ast, value: &RowValue, copying: usize) -> bool {
+/// Whether MySQL's Float `round` may write this operand again: no `?`, no read of another relation
+/// and at most one `round` of an operation above any of its leaves.
+fn _round_repeatable(value: &RowValue, rounds: usize) -> bool {
     if let RowValue::SQLOperation(operation) = value {
-        let divides =
-            operation.kind == "arithmetic" && operator(ast, &operation.original) == Some("/");
-        let rounds = operation.original.callee_name() == Some("round")
+        let copies = operation.realization.tag == "Float"
+            && operation.original.callee_name() == Some("round")
             && matches!(operation.operands.first(), Some(RowValue::SQLOperation(_)));
-        let copies = operation.realization.tag == "Float" && (divides || rounds);
-        return !(copies && copying > 0)
+        return !(copies && rounds > 0)
             && (operation.operands.iter())
-                .all(|operand| _repeatable(ast, operand, copying + usize::from(copies)));
+                .all(|operand| _round_repeatable(operand, rounds + usize::from(copies)));
     }
     if let Some(chain) = chain_of(value) {
         let nodes = parameters::value_nodes(&chain);
@@ -668,168 +652,27 @@ fn _repeatable(ast: &Ast, value: &RowValue, copying: usize) -> bool {
     )
 }
 
-/// py: `_project/project_sql_emission_verification.py:1541`
-/// Independent E4 and E4B operand shape: a source field read, or one level deep a Float `+`,
-/// `-`, `*` or `-` sign of this shape, and beside it a field read, one literal chain of at most
-/// one sign over a Float literal or, beside a field read only, a Float header parameter read.
-pub fn _mysql_float_shape(ast: &Ast, values: &[RowValue], inner: bool) -> bool {
+/// Whether a guard may write this operand again: it reads no `?` and no other relation but a
+/// scalar of a named one.
+fn _repeatable(value: &RowValue) -> bool {
     #[cfg(feature = "forge-hooks")]
-    if let Some(replaced) = crate::_project::forge_hooks::hook::<fn(&Ast, &[RowValue], bool) -> bool>(
-        "verification._mysql_float_shape",
-    ) {
-        return replaced(ast, values, inner);
-    }
-    let field = |value: &RowValue| {
-        matches!(value, RowValue::SQLStageReference(read)
-            if read.column.field.is_some() && read.column.source_port.is_some())
-    };
-    let literal = |value: &RowValue| {
-        _float_literal_value(ast, value).is_some()
-            && chain_of(value).is_some_and(|chain| {
-                let nodes = parameters::value_nodes(&chain);
-                let signs: Vec<Option<&str>> = nodes[..nodes.len().saturating_sub(2)]
-                    .iter()
-                    .map(|node| node.original().operator(ast))
-                    .collect();
-                signs.is_empty() || signs == [Some("-")]
-            })
-    };
-    let float_parameter = |value: &RowValue| matches!(value, RowValue::SQLParameterRead(read) if read.realization.tag == "Float");
-    // shortcut: an operation without an operator reads as not nested (Python raises
-    // AttributeError there); an E4 cell's operations are all arithmetic or signs.
-    let nested: Vec<&Arc<rows::SQLOperation>> = values
-        .iter()
-        .filter_map(|value| match value {
-            RowValue::SQLOperation(operation)
-                if !inner
-                    && operation.realization.tag == "Float"
-                    && matches!(
-                        (operation.kind.as_str(), operator(ast, &operation.original)),
-                        ("arithmetic", Some("+" | "-" | "*")) | ("sign", Some("-"))
-                    )
-                    && _mysql_float_shape(ast, &operation.operands, true) =>
-            {
-                Some(operation)
-            }
-            _ => None,
-        })
-        .collect();
-    let others: Vec<&RowValue> = values
-        .iter()
-        .filter(|value| {
-            !field(value)
-                && !matches!(value, RowValue::SQLOperation(operation)
-                    if nested.iter().any(|item| Arc::ptr_eq(item, operation)))
-        })
-        .collect();
-    let parameter = others
-        .iter()
-        .any(|value| matches!(value, RowValue::SQLParameterRead(_)));
-    nested.len() + values.iter().filter(|value| field(value)).count() > 0
-        && nested.len() <= 1
-        && others
-            .iter()
-            .all(|value| literal(value) || float_parameter(value))
-        && !(values.len() == 1 && !others.is_empty())
-        // P7: a parameter stands beside a field, its operation under a sign.
-        && !(parameter && !nested.is_empty())
-        && !(values.len() == 2
-            && nested.iter().any(|value| {
-                value
-                    .operands
-                    .iter()
-                    .any(|item| matches!(item, RowValue::SQLParameterRead(_)))
-            }))
-}
-
-/// py: `_project/project_sql_emission_verification.py:1606`
-/// Independent E4B P9 law: no JOIN, or one INNER or LEFT JOIN of two inputs that each read a
-/// source binding of the plan directly, every binding of the query's own module, in a body
-/// with no `let` and no block read, where `operation` is the whole value of a SELECT item; its
-/// `on` is one `==` of an Int or a Text field of each input, or, with no WHERE, S06's tree.
-pub fn _mysql_float_join(
-    ast: &Ast,
-    plan: &ProjectSQLPlan,
-    operation: &ProjectSQLExpression,
-) -> bool {
-    #[cfg(feature = "forge-hooks")]
-    if let Some(replaced) = crate::_project::forge_hooks::hook::<
-        fn(&Ast, &ProjectSQLPlan, &ProjectSQLExpression) -> bool,
-    >("verification._mysql_float_join")
+    if let Some(replaced) =
+        crate::_project::forge_hooks::hook::<fn(&RowValue) -> bool>("verification._repeatable")
     {
-        return replaced(ast, plan, operation);
+        return replaced(value);
     }
-    use pietto_ast::ast_nodes::AuthoredJoinKind;
-    use pietto_project_core::_project::module_catalog::authored_definitions;
-    let Some(join) = plan.joins.first() else {
-        return true;
-    };
-    let owner = &plan.scope.selected_owner;
-    let module = &plan.scope.completed.semantic_result.modules[owner.module_position as usize];
-    let authored = authored_definitions(ast, module)[owner.declaration_position as usize];
-    if plan.joins.len() != 1
-        || !matches!(join.kind, AuthoredJoinKind::Inner | AuthoredJoinKind::Left)
-        || !plan.join_inputs.iter().all(|item| {
-            item.producer
-                .as_ref()
-                .is_some_and(|producer| plan.sources.iter().any(|binding| Arc::ptr_eq(&binding.r#ref, producer)))
-        })
-        || plan
-            .sources
-            .iter()
-            .any(|binding| !Arc::ptr_eq(&binding.module, module))
-        // `getattr(authored, "naming_declarations", None) != ()`.
-        || rows::authored_body(ast, authored)
-            .is_none_or(|body| !body.naming_declarations.is_empty())
-        || !plan.expression_block_uses.is_empty()
-        || plan
-            .projections
-            .iter()
-            .all(|item| !Arc::ptr_eq(&item.expression, operation.r#ref()))
-    {
-        return false;
+    match value {
+        RowValue::SQLStageReference(_) | RowValue::SQLCapturedReference(_) => true,
+        RowValue::SQLOperation(operation) => operation.operands.iter().all(_repeatable),
+        RowValue::SQLBlockRead(read) => {
+            read.kind == "scalar"
+                && matches!(&read.target.producer, Producer::Unit(unit) if !_inline_body(unit))
+        }
+        _ => chain_of(value).is_some_and(|chain| {
+            let nodes = parameters::value_nodes(&chain);
+            !matches!(nodes.last(), Some(ValueNode::SQLParameter(_)))
+        }),
     }
-    let inner = join.kind == AuthoredJoinKind::Inner;
-    let at = |reference: &Arc<Ref>| rows::_planned(plan, reference);
-    let pair = |expression: Option<&E>, wanted: &str, tags: &[&str]| -> bool {
-        let Some(E::ProjectSQLComparison(comparison)) = expression else {
-            return false;
-        };
-        if ast.get(comparison.expression).operator != wanted {
-            return false;
-        }
-        let sides = [at(&comparison.left), at(&comparison.right)];
-        let inputs: Vec<&Arc<Ref>> = sides
-            .iter()
-            .filter_map(|side| match side {
-                Some(E::ProjectSQLMatchReference(side)) => plan
-                    .join_ports
-                    .iter()
-                    .find(|port| Arc::ptr_eq(&port.r#ref, &side.port))
-                    .and_then(|port| port.input.as_ref()),
-                _ => None,
-            })
-            .collect();
-        let tag = |side: Option<&E>| side.and_then(rows::value_tag);
-        inputs.len() == 2
-            && !Arc::ptr_eq(inputs[0], inputs[1])
-            && tag(sides[0]) == tag(sides[1])
-            && tag(sides[0]).is_some_and(|tag| tags.contains(&tag.as_str()))
-    };
-    let float_key = |expression: Option<&E>| match expression {
-        Some(E::ProjectSQLUnary(unary)) if ast.get(unary.expression).operator == "not" => {
-            inner && pair(at(&unary.operand), "!=", &["Float"])
-        }
-        other => pair(other, "==", &["Float"]),
-    };
-    let on = join.on.as_ref().and_then(at);
-    pair(on, "==", &["Int", "Text"])
-        || plan.filters.is_empty()
-            && (float_key(on)
-                || matches!(on, Some(E::ProjectSQLBinary(binary))
-                    if ast.get(binary.expression).operator == "and"
-                        && float_key(at(&binary.left))
-                        && pair(at(&binary.right), "==", &["Text"])))
 }
 
 /// py: `_project/project_sql_emission_verification.py:1693`
@@ -858,7 +701,7 @@ pub fn _mysql_remainder_operands(tag: &str, operands: &[&Realization]) -> bool {
 ///
 /// A comparison requires `rows_both_sides` and takes `float_cell` (see the shared comparison
 /// law). The former S01 flag is ignored: the operands supply the signed check.
-/// `mysql_remainder` marks an S15 cell and `mysql_float` an MC E4 one, which its caller derives.
+/// `mysql_remainder` marks an S15 cell, which its caller derives.
 /// `Err` is the raised exception: a `ValueError`'s message (a comparison's problem detail), or
 /// the name of another one.
 pub fn resolved_row_realization(
@@ -875,7 +718,6 @@ pub fn resolved_row_realization(
     float_cell: Option<&rows::Cell>,
     _mysql_checked: bool,
     mysql_remainder: bool,
-    mysql_float: bool,
 ) -> Result<Realization, &'static str> {
     // Test seam: installed, Python's `_folding(law)` (every pair of Float literals as 1.0 * 1.0).
     #[cfg(feature = "forge-hooks")]
@@ -1179,30 +1021,16 @@ pub fn resolved_row_realization(
                 }
             }
             _ => {
-                // E4: PostgreSQL's float8 sign is exact and its checked +, - and * refuse a
-                // non-finite result (SQLSTATE 22003); in an MC E4 cell so do MySQL's DOUBLE `-`
-                // and +, - and * (`*` guarded).
-                let unary = kind == "unary";
-                let postgres = family == "postgres"
-                    && (if unary {
-                        matches!(operator, Some("+" | "-"))
-                    } else {
-                        matches!(operator, Some("+" | "-" | "*"))
+                // E4: the target's float8 or DOUBLE sign is exact, and its checked +, - and *
+                // (MySQL's `*` under its guard) refuse a non-finite result (SQLSTATE 22003).
+                let checked = matches!(operator, Some("+" | "-"))
+                    || kind == "binary" && operator == Some("*");
+                if !checked
+                    || !(operands.iter()).all(|item| {
+                        _float_carrier(item, Some(family), family == "postgres")
+                            && (family == "postgres" || family == "mysql" && !item.binding)
                     })
-                    && operands
-                        .iter()
-                        .all(|item| _float_carrier(item, Some("postgres"), true));
-                let mysql = family == "mysql"
-                    && mysql_float
-                    && (if unary {
-                        operator == Some("-")
-                    } else {
-                        matches!(operator, Some("+" | "-" | "*"))
-                    })
-                    && operands
-                        .iter()
-                        .all(|item| _float_carrier(item, Some("mysql"), false) && !item.binding);
-                if !(postgres || mysql) {
+                {
                     return Err("float literal operands");
                 }
             }

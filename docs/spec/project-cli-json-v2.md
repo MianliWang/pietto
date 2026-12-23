@@ -678,23 +678,20 @@ and then `{"division_by_zero": "target_checked_binary64_division"}`, for a
 zero divisor (SQLSTATE 22012 on PostgreSQL); a PostgreSQL `Float` `%` carries
 the last alone. A sign on a `Float` (`-price`, requirement kind
 `arithmetic` with the operator `-`) and arithmetic of two `Float` literals,
-which the compiler folds, carry none, and no MySQL document carries it
-outside the MC E4 and E4B cells and the `Float` `/` below. A consumer that
+which the compiler folds, carry none. MySQL's `+`, `-`, `*` and `/` carry the same
+evidence as PostgreSQL's, and its `%` carries none. A consumer that
 requires a statically proved
 finite result refuses a document with this evidence. The emission
 observation lists each token in that requirement's `evidence`.
 
-In MySQL's MC E4 cell, which the
-[language page](../language.md#mysql-float-arithmetic-cell)
-states, a `Float` `+`, `-` or `*` of a `DOUBLE` field and a `Float` literal
-carries the same evidence, since MySQL's `DOUBLE` operator raises error 1690
-(SQLSTATE 22003) where its result leaves binary64; the unary `-` of such a
-field carries none. Its result's storage is `my_double` with the domain
-`finite_float` `binary64`. `+` and `-` are written uncast, `(x + 2.0)` with
-each operand in its own spelling, and `*` is written `CASE WHEN (x * y) = 0
-AND x <> 0 AND y <> 0 THEN CAST(9223372036854775807 AS SIGNED) + CAST(1 AS
-SIGNED) ELSE (x * y) END`, `x` and `y` the operands in their written order,
-whose `BIGINT` branch raises 1690 where a product of two non-zero values
+A MySQL `Float` `+`, `-`, `*` or sign, which the
+[language page](../language.md#mysql-float-arithmetic-cell) states, has the
+storage `my_double` with the domain `finite_float` `binary64`. `+` and `-` are
+written uncast, `(x + 2.0)` with each operand in its own spelling, and raise
+error 1690 (SQLSTATE 22003) where a result leaves binary64. `*` is written `CASE
+WHEN (x * y) = 0 AND x <> 0 AND y <> 0 THEN CAST(9223372036854775807 AS SIGNED) +
+CAST(1 AS SIGNED) ELSE (x * y) END`, `x` and `y` the operands in their written
+order, whose `BIGINT` branch raises 1690 where a product of two non-zero values
 rounds to zero. Its additive `ranges` roles are the `syntax` roles
 `product_guard_open` (`CASE WHEN (`), `product_guard_zero` (`) = 0 AND `),
 `product_guard_and` (` <> 0 AND `), `product_guard_then` (` <> 0 THEN
@@ -702,39 +699,31 @@ CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED) ELSE (`) and
 `product_guard_close` (`) END`), which open and close its `binary` range in
 place of `binary_open` and `binary_close`, with the operands read between
 them in the order `x`, `y`, `x`, `y`, `x`, `y` and each `x * y` written with
-the `arithmetic_operator` role (` * `). The same operations in MC E4B's
-cells, which the [language page](../language.md#mysql-float-wider-cells)
-states, of two fields or one level of nesting included, as a whole item, a
-`let` value, a side of a WHERE comparison, an ORDER BY key, a `count`
-argument, a computed `let` GROUP BY key or a whole item on a JOIN row,
-carry the same evidence,
-storage, domain and spelling, `*` under the same guard and roles with an
-inner operation read as its own SQL in place of `x` or `y`; a `Float`
-header parameter operand beside a field is read as `CAST(? AS DOUBLE)`, as
-a `Float` header parameter is read elsewhere. A MySQL `count` of such an
-operation writes its argument as `CASE WHEN TRUE THEN e END`, which MySQL
-types nullable and so computes on every row it counts whatever a column's
-nullability, between the `syntax` roles `aggregate_evaluate_open` (`CASE
-WHEN TRUE THEN `) and `aggregate_evaluate_close` (` END`) inside its
-`aggregate` range. No other role or field is added.
+the `arithmetic_operator` role (` * `). An operand that is itself a `*` or a `/`
+has its own guard in the first two of those reads only; in the later ones it is
+the bare operation, its `binary` range opened and closed by `binary_open` and
+`binary_close`. A MySQL `count` of a `Float` operation writes its argument as
+`CASE WHEN TRUE THEN e END`, which MySQL types nullable and so computes on every
+row it counts whatever a column's nullability, between the `syntax` roles
+`aggregate_evaluate_open` (`CASE WHEN TRUE THEN `) and `aggregate_evaluate_close`
+(` END`) inside its `aggregate` range. No other role or field is added.
 
 A MySQL `Float` `/` of two finite `my_double` operands, which the
 [language page](../language.md#float-division) states, has the storage
 `my_double`, the domain `finite_float` `binary64` and the evidence above. It
-is written `CASE WHEN x IS NOT NULL AND y = 0 THEN CAST(9223372036854775807 AS
-SIGNED) + CAST(4 AS SIGNED) WHEN (x / y) = 0 AND x <> 0 THEN
-CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED) ELSE (x / y) END`,
-whose `BIGINT` sums raise error 1690: the first, whose addend 4 no other
-guard writes, for a zero divisor and the second for a quotient that rounds to
-zero. Its additive `ranges` roles are the `syntax` roles `quotient_guard_open`
-(`CASE WHEN `), `quotient_guard_present` (` IS NOT NULL AND `),
-`quotient_guard_zero` (` = 0 THEN CAST(9223372036854775807 AS SIGNED) + CAST(4
-AS SIGNED) WHEN (`), `quotient_guard_and` (`) = 0 AND `),
-`quotient_guard_underflow` (` <> 0 THEN CAST(9223372036854775807 AS SIGNED) +
-CAST(1 AS SIGNED) ELSE (`) and `quotient_guard_close` (`) END`), which open and
-close its `binary` range, with the operands read between them in the order
-`x`, `y`, `x`, `y`, `x`, `x`, `y` and each `x / y` written with the
-`arithmetic_operator` role (` / `).
+is written `CASE WHEN (x / y) = 0 AND x <> 0 THEN CAST(9223372036854775807 AS
+SIGNED) + CAST(1 AS SIGNED) WHEN x IS NOT NULL AND y = 0 THEN
+CAST(9223372036854775807 AS SIGNED) + CAST(4 AS SIGNED) ELSE (x / y) END`,
+whose `BIGINT` sums raise error 1690: the first for a quotient that rounds to
+zero and the second, whose addend 4 no other guard writes, for a zero divisor. Its additive `ranges` roles are the `syntax` roles `quotient_guard_open`
+(`CASE WHEN (`), `quotient_guard_and` (`) = 0 AND `), `quotient_guard_underflow`
+(` <> 0 THEN CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED) WHEN `),
+`quotient_guard_present` (` IS NOT NULL AND `), `quotient_guard_zero` (` = 0 THEN
+CAST(9223372036854775807 AS SIGNED) + CAST(4 AS SIGNED) ELSE (`) and
+`quotient_guard_close` (`) END`), which open and close its `binary` range, with
+the operands read between them in the order `x`, `y`, `x`, `x`, `y`, `x`, `y`,
+each `x / y` written with the `arithmetic_operator` role (` / `) and a guarded
+operand as in a `*`.
 
 A MySQL `Int` `/` or `%`, which the
 [language page](../language.md#int-division) states, has the storage
@@ -783,20 +772,30 @@ After `0.1.10`, a project `Float / Float` or `Float % Float` that is not
 emitted is BLOCKED with the additive PIE-B1003 detail
 `float_division_not_admitted` or `float_remainder_not_admitted`,
 located as `binary_operator_not_admitted` is and with its suggestion: a MySQL
-one (a `Float %` outside the `0.1.12` (Phase77 S15) cell, and a `Float /` whose
-guard cannot write an operand again, that the
-[language page](../language.md#float-division) states; the suggestion of this
-`/` names the operand in a `let` or in an earlier query), and a PostgreSQL one
-with an operand whose carrier is not the reviewed finite `pg_float8` carrier,
-such as `None`. (PostgreSQL emits one over a `percent_rank` or `cume_dist` result
-read from another relation, a finite value from 0 to 1.) On either target, one with an operand refused on its own reports
-that operand's refusal instead, as the operand alone reports it: PIE-B1003
-`sign_operand_type_mismatch` for MySQL `-ratio / ratio` and
-`-ratio % ratio`.
+one (a `Float %` outside the `0.1.12` (Phase77 S15) cell that the
+[language page](../language.md#float-division) states), a MySQL `Float /` with an
+operand whose carrier is not the reviewed finite `my_double` carrier, such as a
+`percent_rank` or `cume_dist` result read from another relation, whose window
+distribution carrier MySQL admits for comparisons but not for arithmetic, and a
+PostgreSQL one with an operand whose carrier is not the reviewed finite `pg_float8`
+carrier, such as `None`. (PostgreSQL emits one over such a result, a finite value
+from 0 to 1.) On either target, one with an operand
+refused on its own reports that operand's refusal instead, as the operand
+alone reports it, such as PIE-B1003 `float_operand_not_admitted` for MySQL
+`(f * 2.0) / 2.0` over such a result `f`.
 Both literal policies refuse it alike. In `0.1.10` such a `/` was BLOCKED with
 `binary_operator_not_admitted`, and a `Float %` failed `check --project` with
 PIE-S2105, which the BLOCKED `emit-sql --project` document carried as a
 diagnostic without a blocker; `check --project` now accepts both forms.
+
+A MySQL `Float` `*` or `/` whose guard cannot write an operand again is BLOCKED at
+the location of `binary_operator_not_admitted` with one of two additive PIE-B1003
+details: `float_operand_parameter_not_admitted` for an operand that reads a header
+parameter or a bind-safe `?`, so `price * 2.0` is refused with `bind-safe` and emitted
+with `preserve`, or `float_operand_relation_not_admitted` for one that reads another
+relation other than by a `scalar r.field` that reads no row outside it. Each has a
+suggestion of its own that names the
+[ways to write it](../language.md#mysql-float-arithmetic-cell).
 
 A PostgreSQL `median` or `quantile` aggregate column has the `spelling`
 `PERCENTILE_CONT`, the `argument_cast` `pg_catalog.float8` and no

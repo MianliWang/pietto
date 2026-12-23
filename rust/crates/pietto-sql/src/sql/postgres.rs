@@ -8,6 +8,7 @@ use pietto_ir::ir::model::{
     DefinitionIR, FileRelationsIR, RelationIR, ScriptIR, SourceIR, SourceSpan, SymbolId,
 };
 
+use crate::sql::failures::{MYSQL_FLOAT_UNDERFLOW, mysql_raise};
 use crate::sql::model::{SqlArtifact, SqlArtifactKind, SqlResult};
 use crate::sql::relations::render_file_relation;
 use crate::sql::render::SqlErrorKind;
@@ -77,7 +78,16 @@ pub fn over_server_limit(
 ) -> Option<Arc<Diagnostic>> {
     let reason = match excess(sql.as_bytes(), backend == "MySQL")? {
         Excess::Nodes => format!(
-            "Its SQL has more than {MAX_NODES} expression nodes in one SELECT once {backend} merges the relations that it reads, as a value read twice at each step doubles; read the repeated value once, aggregate between the steps, or split the query"
+            "Its SQL has more than {MAX_NODES} expression nodes in one SELECT once {backend} merges the relations that it reads, as a value read twice at each step doubles; read the repeated value once, aggregate between the steps, or split the query{}",
+            // What only the guard of a Float operation writes.
+            if sql.contains(&format!(
+                " <> 0 THEN {}",
+                mysql_raise(MYSQL_FLOAT_UNDERFLOW)
+            )) {
+                ". MySQL SQL also writes each operand of a Float `*` or `/` three or four times: a chain of them grows least as one expression"
+            } else {
+                ""
+            }
         ),
         Excess::Nesting => format!(
             "Its SQL nests more than {MAX_NESTING} SELECTs, the most that {backend} takes, and each relation read through another nests one more; read fewer of them through one another, or split the query"

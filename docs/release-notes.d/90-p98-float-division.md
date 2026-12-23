@@ -4,8 +4,8 @@
 fails: for a zero divisor, for which MySQL alone gives NULL, and for a quotient
 of a non-zero value that rounds to zero, which MySQL alone gives as `0.0`.
 MySQL SQL, in a project and in a single file, writes the quotient under a guard
-whose first test raises error 1690 for the zero divisor and whose second does
-for the rounded quotient ([`Float` division](../language.md#float-division)).
+whose first test raises error 1690 for the rounded quotient and whose second does
+for the zero divisor ([`Float` division](../language.md#float-division)).
 To get `None` instead, test the divisor:
 
 ```pietto
@@ -22,25 +22,16 @@ query ratios:
 
 A single-file `Float` `/` that MySQL computes as a DECIMAL, such as
 `amount * 1.0 / quantity`, keeps its digits. `Decimal` division is unchanged.
-The guard writes its operands again, so single-file MySQL SQL with a
-`Float` `/` is longer, and a long chain of quotients now passes the limit of
-100,000 expression nodes and is refused with PIE-B1000: more than about 110 in
-one relation, or 4 to 10 where each step reads the last value more than once,
-as `round` and MySQL's own `NULLIF` do. MySQL merges relations, so a chain of
-relations that each divide the last one's column once is refused after six to
-eight of them, or after four where each step also calls `nullif` and three where
-it rounds. Steps that divide twice leave fewer: four of `x / p / q` and two of
-`round(x / p / q)`. Divide through `let` names in one relation instead.
+MySQL reads the guard's operands several times and merges relations, so single-file
+SQL of a chain of relations that each divide the last one's column is
+[too large](../language.md#statements-too-large-for-the-server) after seven, or after
+four where each step divides twice or rounds, and refused with PIE-B1000.
 
 MySQL projects now emit a `Float` `/` of two finite `DOUBLE` values wherever a
 value may stand; they were BLOCKED with PIE-B1003 `float_division_not_admitted`.
-That refusal remains for an operand that reads a header parameter, a bind-safe
-`?` or another relation, since the guard writes each operand again, and for
-quotients nested three deep. Its suggestion now gives the way that works: select
-the operand as a column of an earlier query, or of a `let` block where it reads a
-header parameter, and write that column in its place. In a SELECT item, a `where`
-or another `let`, a `let` can name the operand too, unless it reads a relation by
-`scalar`, `exists` or `in`. An `order by` key names the whole quotient in a `let`.
+An operand that reads a header parameter, a bind-safe `?` or another relation other
+than by `scalar r.field` stays refused, since the guard writes each operand again,
+as the entry on `Float` arithmetic states, and so does one whose relation MySQL stores.
 
 A `Float` operation that fails at run time is still `PIE-R3003`, and its
 `detail` now names what failed on `postgres_rows`, `postgres_adbc`,
