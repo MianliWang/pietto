@@ -3955,6 +3955,101 @@ reproducer = "tests/test_sql_mysql_expressions.py::test_lower_and_upper_return_t
 reason = "MySQL 8.4.12's LOWER and UPPER end a text, without a warning, at a letter whose case pair is longer in UTF-8 (2 letters for LOWER, 17 for UPPER) under its utf8mb4_0900 and unicode_520 collations (90-q15). MySQL SQL now replaces those letters first in projects, and in single files asks the function again with room for them where it returned fewer characters; elsewhere the function reads a copy, as it writes over the text that other reads of a merged column share. With each new form written back as LOWER(x) or UPPER(x), 72 cells equal the outcome of the tree before byte for byte; 12 cells of project/Q_query_parameters differ from it only in byte offsets and digests, and their two bundle cells also in the producer identity. Every cell has the statement hint of RG-P95-1 too, and 13 the difference of RG-P90-P85-1."
 
 [[row]]
+id = "RG-P90-Q30-1"
+category = "R-OPEN"
+between = "anchor~current"
+cells = [
+    "api.compiler::compile-all-sql::project/F_float_values/fg_signed_let/mysql::E0",
+    "api.compiler::compile-all-sql::project/F_float_values/fg_widened/mysql::E0",
+    "api.compiler::compile-all-sql::project/F_float_values/fh_key/mysql::E0",
+    "api.compiler::compile-sql::project/F_float_values/fg_signed_let/mysql::E0",
+    "api.compiler::compile-sql::project/F_float_values/fg_widened/mysql::E0",
+    "api.compiler::compile-sql::project/F_float_values/fh_key/mysql::E0",
+    "project.emit.bundle::compile-query-export::project/F_float_values/fg_signed_let/mysql::E0",
+    "project.emit.bundle::compile-query-export::project/F_float_values/fg_widened/mysql::E0",
+    "project.emit.bundle::compile-query-export::project/F_float_values/fh_key/mysql::E0",
+    "project.emit.mysql::all-json::project/F_float_values/fg_signed_let/mysql::E0",
+    "project.emit.mysql::all-json::project/F_float_values/fg_widened/mysql::E0",
+    "project.emit.mysql::all-json::project/F_float_values/fh_key/mysql::E0",
+    "project.emit.mysql::all-output::project/F_float_values/fg_signed_let/mysql::E0",
+    "project.emit.mysql::all-output::project/F_float_values/fg_widened/mysql::E0",
+    "project.emit.mysql::all-output::project/F_float_values/fh_key/mysql::E0",
+    "project.emit.mysql::json::project/F_float_values/fg_signed_let/mysql::E0",
+    "project.emit.mysql::json::project/F_float_values/fg_widened/mysql::E0",
+    "project.emit.mysql::json::project/F_float_values/fh_key/mysql::E0",
+    "project.emit.mysql::text::project/F_float_values/fg_signed_let/mysql::E0",
+    "project.emit.mysql::text::project/F_float_values/fg_widened/mysql::E0",
+    "project.emit.mysql::text::project/F_float_values/fh_key/mysql::E0",
+]
+match = { count = 21, ids_sha256 = "e2412d39506d9750990b986bf914da06c7516d7361ff6a8754f35d7d4cc599d8" }
+approved = { by = "lead", record = "c1 landing dispatch traint1 2026-12-23: approved for the integration tree (lane fkeys4, b-fkeys4/register-rows.toml, unchanged since round 2; sheet v4 Q30, Q31; reasons in the lead's note of 06:42Z)" }
+authority = "sheet v4 Q30, Q31 and the general rule on the canonical zero (owner, 2026-12-21 Toronto); docs/decisions.md#mysql-float-keys-with-one-zero-2026-12-21"
+reproducer = "tests/test_sql_grouped.py::test_a_mysql_float_key_has_one_zero"
+reason = "A MySQL project groups by a Float beside any key and any aggregate: `GROUP BY x + 0e0`, with the key read by ANY_VALUE(x). 0.2.3 admitted only a few forms with one source. These cells group by `Float(id)`, by a conditional of the two zeros, and by a field that `having` tests; they were BLOCKED with PIE-B1003 group_key_type_outside_reviewed_comparison_domain and now emit. A form that is still refused has the detail word group_key_type_not_admitted (RG-Q12-1)."
+
+[[row]]
+id = "RG-P90-Q30-2"
+category = "KNOWN_DIFFERENCE"
+between = "anchor~current"
+cells = [
+    "api.compiler::compile-all-sql::project/F_float_values/fd_negative/mysql::E0",
+    "api.compiler::compile-all-sql::project/F_float_values/fd_positive/mysql::E0",
+    "api.compiler::compile-all-sql::project/F_float_values/fd_rows/mysql::E0",
+    "api.compiler::compile-all-sql::project/F_float_values/fg_ratio/mysql::E0",
+    "api.compiler::compile-all-sql::project/F_float_values/fv_distinct/mysql::E0",
+    "api.compiler::compile-all-sql::project/V_aggregate_blocked/float_key/mysql::E0",
+    "api.compiler::compile-all-sql::project/V_result_blocked/float_distinct/mysql::E0",
+    "api.compiler::compile-sql::project/F_float_values/fd_negative/mysql::E0",
+    "api.compiler::compile-sql::project/F_float_values/fd_positive/mysql::E0",
+    "api.compiler::compile-sql::project/F_float_values/fd_rows/mysql::E0",
+    "api.compiler::compile-sql::project/F_float_values/fg_ratio/mysql::E0",
+    "api.compiler::compile-sql::project/F_float_values/fv_distinct/mysql::E0",
+    "api.compiler::compile-sql::project/V_aggregate_blocked/float_key/mysql::E0",
+    "api.compiler::compile-sql::project/V_result_blocked/float_distinct/mysql::E0",
+    "file.emit-sql.mysql::json::harvest-file/05b6ce27c05f1d02.pietto::E0",
+    "file.emit-sql.mysql::json::harvest-file/3e9be4946fa55b9c.pietto::E0",
+    "project.emit.bundle::compile-query-export::project/F_float_values/fd_negative/mysql::E0",
+    "project.emit.bundle::compile-query-export::project/F_float_values/fd_positive/mysql::E0",
+    "project.emit.bundle::compile-query-export::project/F_float_values/fd_rows/mysql::E0",
+    "project.emit.bundle::compile-query-export::project/F_float_values/fg_ratio/mysql::E0",
+    "project.emit.bundle::compile-query-export::project/F_float_values/fv_distinct/mysql::E0",
+    "project.emit.bundle::compile-query-export::project/V_aggregate_blocked/float_key/mysql::E0",
+    "project.emit.bundle::compile-query-export::project/V_result_blocked/float_distinct/mysql::E0",
+    "project.emit.mysql::all-json::project/F_float_values/fd_negative/mysql::E0",
+    "project.emit.mysql::all-json::project/F_float_values/fd_positive/mysql::E0",
+    "project.emit.mysql::all-json::project/F_float_values/fd_rows/mysql::E0",
+    "project.emit.mysql::all-json::project/F_float_values/fg_ratio/mysql::E0",
+    "project.emit.mysql::all-json::project/F_float_values/fv_distinct/mysql::E0",
+    "project.emit.mysql::all-json::project/V_aggregate_blocked/float_key/mysql::E0",
+    "project.emit.mysql::all-json::project/V_result_blocked/float_distinct/mysql::E0",
+    "project.emit.mysql::all-output::project/F_float_values/fd_negative/mysql::E0",
+    "project.emit.mysql::all-output::project/F_float_values/fd_positive/mysql::E0",
+    "project.emit.mysql::all-output::project/F_float_values/fd_rows/mysql::E0",
+    "project.emit.mysql::all-output::project/F_float_values/fg_ratio/mysql::E0",
+    "project.emit.mysql::all-output::project/F_float_values/fv_distinct/mysql::E0",
+    "project.emit.mysql::all-output::project/V_aggregate_blocked/float_key/mysql::E0",
+    "project.emit.mysql::all-output::project/V_result_blocked/float_distinct/mysql::E0",
+    "project.emit.mysql::json::project/F_float_values/fd_negative/mysql::E0",
+    "project.emit.mysql::json::project/F_float_values/fd_positive/mysql::E0",
+    "project.emit.mysql::json::project/F_float_values/fd_rows/mysql::E0",
+    "project.emit.mysql::json::project/F_float_values/fg_ratio/mysql::E0",
+    "project.emit.mysql::json::project/F_float_values/fv_distinct/mysql::E0",
+    "project.emit.mysql::json::project/V_aggregate_blocked/float_key/mysql::E0",
+    "project.emit.mysql::json::project/V_result_blocked/float_distinct/mysql::E0",
+    "project.emit.mysql::text::project/F_float_values/fd_negative/mysql::E0",
+    "project.emit.mysql::text::project/F_float_values/fd_positive/mysql::E0",
+    "project.emit.mysql::text::project/F_float_values/fd_rows/mysql::E0",
+    "project.emit.mysql::text::project/F_float_values/fg_ratio/mysql::E0",
+    "project.emit.mysql::text::project/F_float_values/fv_distinct/mysql::E0",
+    "project.emit.mysql::text::project/V_aggregate_blocked/float_key/mysql::E0",
+    "project.emit.mysql::text::project/V_result_blocked/float_distinct/mysql::E0",
+]
+match = { count = 51, ids_sha256 = "77575267ab059e6c00f0d3653f75e17e18c67ae9af3855cc9f5a583d706ccdc4" }
+approved = { by = "lead", record = "c1 landing dispatch traint1 2026-12-23: approved for the integration tree (lane fkeys4, b-fkeys4/register-rows.toml, unchanged since round 2; sheet v4 Q30, Q31; reasons in the lead's note of 06:42Z)" }
+reproducer = "tests/test_sql_mysql_relations.py::test_mysql_gives_a_float_key_one_zero"
+reason = "The MySQL SQL of a Float key of GROUP BY and DISTINCT is `x + 0e0`, and the key is read by ANY_VALUE(x). MySQL then keeps one row for -0.0 and 0.0 in every temporary table; with internal_tmp_mem_storage_engine=MEMORY the SQL of 0.2.3 gave two. A project DISTINCT with a Float is written as the GROUP BY of its columns, and `count_distinct(a, b)` of a single file counts `b + 0e0`. 16 cells emitted before, and their SQL changes so. The other 35 select distinct Float values; 0.2.3 refused them with PIE-B1003 and they emit now. The other differences of these cells, such as the optimizer hint of RG-P95-1, are those of the other rows that hold them."
+
+[[row]]
 id = "RG-P90-Q30-3"
 category = "R-OPEN"
 between = "anchor~current"

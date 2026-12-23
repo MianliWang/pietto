@@ -8180,6 +8180,8 @@ pub fn _hidden_no_join_window(
     );
     let bare_value_types = scope.bare_value_types();
     let global = mode == ProjectJoinedAggregationMode::Global;
+    let call = ast.get(expression).call;
+    let output_reads = scope.qualified_output_reads(ast, call, &qualifier);
     let outcome = pietto_semantic::semantic::window_analysis::analyze_window_computation(
         ast,
         expression,
@@ -8251,6 +8253,11 @@ pub fn _hidden_no_join_window(
         if diagnostics.is_empty() {
             analysis = unsupported("window input reads a nested relation field");
         }
+    } else if matches!(analysis, Analysis::AggregateWindowComputation(_))
+        && !output_reads.is_empty()
+    {
+        diagnostics.extend(output_reads);
+        analysis = unsupported("window argument names an output as a field");
     } else {
         let wide = match &analysis {
             Analysis::WindowComputationAnalysis(item) => Some(

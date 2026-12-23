@@ -1752,22 +1752,17 @@ fn test_a_retained_order_with_a_hidden_key_is_refused() {
 mod semantic_verifier {
     use std::sync::Arc;
 
-    use pietto_compiled::_project::project_compiled_verification::{
-        Guard, verify_compiled_emission,
-    };
     use pietto_emit::_project::forge_hooks::original;
     use pietto_emit::_project::project_sql_emission_aggregation::{
         AggregateStage, CompiledAggregateArgument, build_compiled_stage,
     };
     use pietto_emit::_project::project_sql_emission_ast::RowColumn;
-    use pietto_emit::_project::project_sql_emission_rows::Cell;
     use pietto_plan::_project::project_sql_plan::CompiledSQLPlan;
     use pietto_project_base::_project::project_compiled_schema::{Address, Record, Value};
     use pietto_project_core::_project::project_completed_semantics::{_Compiled, _CompiledRecords};
     use pietto_project_core::ports::CompletionPort;
     use pyvalue::json::Value as Json;
 
-    use crate::common::Exec;
     use crate::forge_l5fp_plan1::hooks::{emission, hooked, none, semantics};
 
     /// The address of the grouped Decimal MAX renamed SUM.
@@ -1840,35 +1835,6 @@ mod semantic_verifier {
             "test_the_compiled_semantic_verifier_keeps_the_argument_law_on_its_own",
             &none,
         );
-    }
-
-    /// tests/test_execution_compiled_families.py::test_a_compiled_mysql_float_key_outside_its_cell_is_refused
-    #[test]
-    fn test_a_compiled_mysql_float_key_outside_its_cell_is_refused() {
-        type KeyCell = fn(&dyn CompletionPort, &_CompiledRecords) -> _Compiled<Option<Cell>>;
-        let key: KeyCell = |_, _| {
-            Ok(Some(Cell::Tuple(vec![
-                Cell::s("group"),
-                Cell::strs(&["H"]),
-            ])))
-        };
-        let counts = hooked(
-            "test_a_compiled_mysql_float_key_outside_its_cell_is_refused",
-            &|_, name| {
-                (name == "project_completed_semantics._compiled_float_key_cell")
-                    .then(|| semantics("semantics._compiled_float_key_cell", key))
-            },
-        );
-        // `verify_compiled_emission(candidate, candidate.request)` of each forged replay.
-        assert_eq!(counts.emitted.len(), counts.cases);
-        for candidate in &counts.emitted {
-            let verified =
-                verify_compiled_emission(candidate, &candidate.request, None::<Guard<'_, Exec>>);
-            assert!(
-                matches!(&verified, Err(e) if format!("{e:?}").contains("COMPILED_EMISSION_GROUP_KEY")),
-                "{verified:?}"
-            );
-        }
     }
 
     /// `lambda *_: unchecked`: a Bool of unknown nullability, no problem.

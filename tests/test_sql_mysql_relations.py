@@ -37,6 +37,81 @@ def test_matches_relation_uses_case_sensitive_native_regexp(tmp_path: Path) -> N
     assert "WHERE REGEXP_LIKE(`email`, '@', 'c')" in artifact["sql"]
 
 
+READINGS = (
+    "shape Reading:\n    id: Int\n    x: Float\n    y: Float\n    k: Text\n"
+    'source readings: Reading = mysql.table("app.readings")\n'
+    "query result:\n    from readings\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("body", "written"),
+    [
+        pytest.param(
+            "    group by x, k\n    select k, shown = x, n = count()\n"
+            "    having shown > 0.5\n    order by shown desc, k\n",
+            [
+                "ANY_VALUE(`x`) AS `shown`",
+                "GROUP BY\n    `x` + 0e0,\n    `k`\n",
+                "HAVING\n    MIN(`x`) > 0.5\n",
+                "ORDER BY\n    ANY_VALUE(`x`) DESC,\n    `k` ASC",
+            ],
+            id="group by",
+        ),
+        pytest.param(
+            "    let by_x = window(partition by x order by k)\n    group by x, k\n"
+            "    select:\n        x\n        k\n        r = row_number() window by_x\n"
+            "        p = lag(x) window(partition by k order by x)\n"
+            "        m = max(x) window(partition by x)\n        n = count()\n",
+            [
+                "LAG(ANY_VALUE(`x`)) OVER (PARTITION BY `k` ORDER BY ANY_VALUE(`x`) ASC)",
+                "MAX(ANY_VALUE(`x`)) OVER (PARTITION BY ANY_VALUE(`x`) + 0e0)",
+                "GROUP BY\n    `x` + 0e0,\n    `k`\n",
+                "`by_x` AS (PARTITION BY ANY_VALUE(`x`) + 0e0 ORDER BY `k` ASC)",
+            ],
+            id="windows over groups",
+        ),
+        pytest.param(
+            "    select distinct x, k\n    order by x, k\n    limit 5\n",
+            [
+                "    ANY_VALUE(`x`) AS `x`,\n    `k` AS `k`\n",
+                "GROUP BY\n    `x` + 0e0,\n    `k`\n",
+                "ORDER BY\n    ANY_VALUE(`readings`.`x`) ASC,\n    `k` ASC\nLIMIT 5",
+            ],
+            id="distinct",
+        ),
+        pytest.param(
+            # The bare key `k` is the name of an output too, which MySQL warns of (1052).
+            "    select distinct:\n        k = x\n        K = k\n",
+            ["GROUP BY\n    `x` + 0e0,\n    `readings`.`k`"],
+            id="distinct under names that differ in case",
+        ),
+        pytest.param(
+            "    select:\n        id\n"
+            "        r = rank() window(partition by x, k order by y desc)\n",
+            ["OVER (PARTITION BY `x` + 0e0, `k` ORDER BY `y` DESC)"],
+            id="partition by",
+        ),
+        pytest.param(
+            "    select n = count_distinct(x, id), one = count_distinct(x)\n",
+            ["COUNT(DISTINCT `x` + 0e0, `id`) AS `n`", "COUNT(DISTINCT `x`) AS `one`"],
+            id="count_distinct",
+        ),
+    ],
+)
+def test_mysql_gives_a_float_key_one_zero(
+    tmp_path: Path, body: str, written: list[str]
+) -> None:
+    """MySQL can keep -0.0 and 0.0 apart in a temporary table, so no Float key reaches one as
+    it is; the key is shown by a value of its group."""
+    run = cli_public.emit_sql(tmp_path, READINGS + body, "mysql", "--format", "json")
+    assert run.code == 0, run.json
+    (artifact,) = run.json["artifacts"]
+    for part in written:
+        assert part in artifact["sql"]
+    assert "DISTINCT\n" not in artifact["sql"]
+
+
 LOUD = """table loud:
     from users
     select:
@@ -56,12 +131,108 @@ MARKED = """table marked:
         low = lower(email)
         label = Text(age)
         half = -1.5
+        plain = 1.5
+        shout = lower("A")
         score = Float(age)
 """
 # A user without an email finds no row of `marked`.
 MARKS = (
     "    from users\n    let m = marked\n    left join m on users.email == m.email\n"
 )
+# Two DOUBLE constants of relations that a LEFT JOIN each may find no row in.
+HALVES = "".join(
+    f"table {name}:\n    from users\n    select:\n        age\n        email\n        half = Float(1)\n"
+    for name in ("one", "other")
+)
+HALVED = (
+    "    from users\n    let m = one\n    left join m on users.email == m.email\n"
+    "    let o = other\n    left join o on users.age == o.age\n    select:\n"
+)
+# A relation that shows one such constant.
+LATER = f"""{HALVES}table later:
+    from users
+    let m = one
+    left join m on users.email == m.email
+    select:
+        age = users.age
+        email = users.email
+        a = m.half
+"""
+# A key computed from the key of a window, whose column a LEFT JOIN may find no row for.
+RAISED = """table scored:
+    from users
+    select:
+        email
+        score = coalesce(Float(age), 1.5)
+table joined:
+    from users
+    left join scored on users.email == scored.email
+    select:
+        score = scored.score
+        k = count() window(partition by scored.score)
+table raised:
+    from joined
+    let up = score + 1.0
+    let again = score + 1.0
+    select:
+        k
+        up
+        n = count() window(partition by {})
+"""
+UP = "    from users\n    {} for r in raised)\n    select email\n"
+# A value that a relation computes from a constant which its JOIN may find no row for.
+BETWEEN = """table one:
+    from users
+    select:
+        email
+        half = 1.5
+table later:
+    from users
+    let m = one
+    {join} join m on users.email == m.email
+    select:
+        age = users.age
+        a = {value}
+"""
+OTHERWISE = "coalesce(m.half, Float(users.age))"
+# The place, the reading query and its SQL.
+KNOWN = (
+    "is not None",
+    "    from later\n    where a is not None\n    select age\n",
+    "WHERE `a` IS NOT NULL",
+)
+LOW = ("<=", "    from later\n    where a <= 1.0\n    select age\n", "WHERE `a` <= 1.0")
+SHOWN = (
+    "an output",
+    "    from later\n    select a, known = a is not None\n",
+    "`a` IS NOT NULL AS `known`",
+)
+KNOWN_IN_ANY = (
+    "is not None in an any",
+    "    from users\n    where any(r.a is not None for r in later)\n    select age\n",
+    "`a` IS NOT NULL",
+)
+EQUAL_IN_ANY = (
+    "== in an any",
+    "    from users\n    where any(r.a == Float(users.age) for r in later)\n    select age\n",
+    "`a` AS DOUBLE) = ((CAST(`users`.`age` AS DOUBLE)) + 0.0)",
+)
+# A Float default that three LEFT JOINs of one relation may find no row for.
+SCORED = """table scored:
+    from users
+    select:
+        age
+        email
+        score = coalesce(Float(age), 1.5)
+"""
+SCORED_THRICE = """    from users
+    let m = scored
+    let o = scored
+    let l = scored
+    left join m on users.email == m.email
+    left join o on users.age == o.age
+    left join l on users.email == l.email
+"""
 STAMPED = """table stamped:
     from users
     select:
@@ -457,12 +628,86 @@ def without_copies(sql: str) -> str:
             "`g`.`gone` IS NULL AS `none`",
             id="unchanged: a Timestamp column as it is or under is None",
         ),
+        # MySQL computes the first value of these once and, but for the COALESCE, takes the
+        # `nullif` of it and a DOUBLE for NULL.
+        *(
+            pytest.param(MARKED, body, [], written, id=f"nullif: {id}")
+            for id, body, written in (
+                (
+                    "a computed constant",
+                    "    from marked\n    where nullif(half, score) is None\n    select age\n",
+                    "WHERE COALESCE(NULLIF(CAST(`half` AS DOUBLE), `score`)) IS NULL",
+                ),
+                (
+                    "an expression over constants",
+                    "    from marked\n    where nullif(-plain + one, score) is None\n    select age\n",
+                    "WHERE COALESCE(NULLIF(CAST(((-`plain`) + `one`) AS DOUBLE), `score`)) IS NULL",
+                ),
+                (
+                    "a computed constant in an any",
+                    "    from users\n    where any(nullif(r.half, r.score) is not None for r in marked)\n"
+                    "    select age\n",
+                    "`half` AS DOUBLE), `_pietto_value_1`.`score`)) IS NOT NULL",
+                ),
+                (
+                    "an expression in an any",
+                    "    from users\n    where any(nullif(abs(r.plain), r.score) is None for r in marked)\n"
+                    "    select age\n",
+                    "COALESCE(NULLIF(CAST(ABS(`_pietto_value_1`.`plain`) AS DOUBLE), ",
+                ),
+                (
+                    "a constant behind a JOIN",
+                    "    from users\n    let m = marked\n    inner join m on users.email == m.email\n"
+                    "    where nullif(m.half, Float(users.age)) is None\n    select age = users.age\n",
+                    "WHERE COALESCE(NULLIF(CAST(`m`.`half` AS DOUBLE), (CAST(`users`.`age` AS DOUBLE)))) IS NULL",
+                ),
+                (
+                    "within the second value of another",
+                    "    from marked\n    select z = nullif(score, nullif(half, nullif(-plain, score)))\n",
+                    "NULLIF(`score`, COALESCE(NULLIF(CAST(`half` AS DOUBLE), COALESCE(NULLIF(CAST((-`plain`) AS DOUBLE), `score`)))))",
+                ),
+                (
+                    "a GROUP BY key and its output",
+                    "    from marked\n    let z = nullif(-one, age)\n    group by z\n    select z, n = count()\n",
+                    "GROUP BY\n    COALESCE(NULLIF((CAST(0 AS SIGNED) - `one`), `age`))",
+                ),
+                (
+                    "unchanged: a literal of the relation below",
+                    "    from marked\n    where nullif(plain, score) is None\n    select age\n",
+                    "WHERE NULLIF(CAST(`plain` AS DOUBLE), `score`) IS NULL",
+                ),
+                (
+                    "unchanged: a column beside a constant",
+                    "    from marked\n    where nullif(score + half, score) is None\n    select age\n",
+                    "WHERE NULLIF((`score` + `half`), `score`) IS NULL",
+                ),
+                (
+                    "unchanged: a Text constant",
+                    "    from marked\n    where nullif(shout, email) is None\n    select age\n",
+                    "WHERE NULLIF(`shout`, `email`) IS NULL",
+                ),
+            )
+        ),
+        *(
+            pytest.param(
+                f"table fixed:\n    from users\n    select email, k = {value}\n"
+                "table totals:\n    from users\n    group by email\n    select email, t = sum(age)\n",
+                "    from fixed\n    let w = totals\n    inner join w on fixed.email == w.email\n"
+                "    where nullif(fixed.k, w.t) is None\n    select email = fixed.email\n",
+                [],
+                "WHERE COALESCE(NULLIF(`fixed`.`k`, `w`.`t`)) IS NULL",
+                id=f"nullif: {value} beside a sum of an Int",
+            )
+            for value in ("-2", "1 + 1", 'len("ab")')
+        ),
         pytest.param(
-            MARKED,
-            "    from marked\n    where nullif(half, score) is None\n    select:\n        age\n",
-            ["marked"],
-            "WHERE NULLIF(CAST(`half` AS DOUBLE), `score`) IS NULL",
-            id="a computed Float constant in a nullif",
+            MARKED
+            + "table later:\n    from marked\n    select age, a = nullif(half, score)\n"
+            + "table known:\n    from later\n    select age, z = a is None\n",
+            "    from known\n    where z\n    select age\n",
+            [],
+            "COALESCE(NULLIF(CAST(`half` AS DOUBLE), `score`)) AS `a`",
+            id="nullif: tested one relation further",
         ),
         # MySQL takes no hash index for a sorted one.
         pytest.param(
@@ -538,6 +783,239 @@ def without_copies(sql: str) -> str:
             [],
             "WHERE `c`.`n` > 1\nGROUP BY\n    `known`.`age`",
             id="unchanged: other keys and a range of constants",
+        ),
+        # A Float key is a sum, which MySQL takes for another sum of the same value.
+        pytest.param(
+            HALVES,
+            HALVED.replace("    select:\n", "")
+            + "    group by:\n        m.half\n        o.half\n"
+            "    select:\n        a = m.half\n        b = o.half\n        n = count()\n",
+            ["other"],
+            "GROUP BY\n    `m`.`half` + 0e0,\n    `o`.`half` + 0e0",
+            id="groups over two Float constants",
+        ),
+        pytest.param(
+            HALVES,
+            HALVED + "        a = count() window(partition by m.half)\n"
+            "        b = count() window(partition by o.half)\n",
+            ["other"],
+            "COUNT(*) OVER (PARTITION BY `m`.`half` + 0e0) AS `a`,\n"
+            "    COUNT(*) OVER (PARTITION BY `o`.`half` + 0e0) AS `b`",
+            id="two windows over Float constants",
+        ),
+        pytest.param(
+            HALVES,
+            HALVED.replace("let o = other", "let o = one")
+            + "        a = count() window(partition by m.half)\n"
+            "        b = count() window(partition by o.half)\n",
+            ["one"],
+            "COUNT(*) OVER (PARTITION BY `o`.`half` + 0e0) AS `b`",
+            id="two windows over a Float constant of one relation joined twice",
+        ),
+        pytest.param(
+            HALVES.replace(
+                "table other:\n    from users", "table other:\n    from one"
+            ),
+            HALVED + "        a = count() window(partition by m.half)\n"
+            "    qualify count() window(partition by o.half) > 2\n",
+            ["other"],
+            "(PARTITION BY `m`.`half` + 0e0)",
+            id="a QUALIFY beside such a window, through another relation",
+        ),
+        pytest.param(
+            HALVES
+            + f"table later:\n{HALVED}        email = users.email\n        a = m.half\n        b = o.half\n",
+            "    from later\n    let by_a = window(partition by a)\n"
+            "    let by_b = window(partition by b)\n"
+            "    select:\n        email\n        n = count() window by_a\n"
+            "        m = count() window by_b\n",
+            ["later"],
+            "    `by_a` AS (PARTITION BY `a` + 0e0),\n    `by_b` AS (PARTITION BY `b` + 0e0)",
+            id="named windows over two such columns of one relation",
+        ),
+        pytest.param(
+            HALVES,
+            HALVED + "        a = users.age\n        b = o.half\n"
+            "        n = count() window(partition by users.age order by m.half)\n",
+            [],
+            "OVER (PARTITION BY `users`.`age` ORDER BY `m`.`half` ASC",
+            id="unchanged: such a constant as an ORDER BY key of a window",
+        ),
+        pytest.param(
+            HALVES,
+            HALVED.replace("left", "inner")
+            + "        a = count() window(partition by m.half)\n"
+            "        b = count() window(partition by o.half)\n",
+            [],
+            "COUNT(*) OVER (PARTITION BY `o`.`half` + 0e0) AS `b`",
+            id="unchanged: such windows where no row is left out",
+        ),
+        # MySQL holds 1.5 as a DECIMAL, which has one zero: the key is the column.
+        pytest.param(
+            HALVES.replace("Float(1)", "1.5"),
+            HALVED.replace("    select:\n", "")
+            + "    group by:\n        m.half\n        o.half\n"
+            "    select:\n        a = m.half\n        b = o.half\n        n = count()\n",
+            ["other"],
+            "GROUP BY\n    `m`.`half`,\n    `o`.`half`",
+            id="groups over two exact constants",
+        ),
+        pytest.param(
+            HALVES.replace("Float(1)", "1.5"),
+            HALVED + "        a = count() window(partition by m.half)\n"
+            "        b = count() window(partition by o.half)\n",
+            [],
+            "COUNT(*) OVER (PARTITION BY `o`.`half`) AS `b`",
+            id="unchanged: two windows over exact constants",
+        ),
+        pytest.param(
+            HALVES,
+            HALVED + "        a = count() window(partition by m.half)\n"
+            "        b = sum(users.age) window(partition by m.half, users.age)\n"
+            "        c = o.half\n",
+            [],
+            "OVER (PARTITION BY `m`.`half` + 0e0, `users`.`age`)",
+            id="unchanged: one such constant as the key of two windows",
+        ),
+        # One such column is one key wherever the query names it.
+        pytest.param(
+            LATER,
+            "    from later\n    select:\n        email\n"
+            "        n = count() window(partition by a)\n"
+            "        m = max(age) window(partition by later.a)\n",
+            [],
+            "MAX(`age`) OVER (PARTITION BY `later`.`a` + 0e0)",
+            id="unchanged: two windows over one such column of a relation",
+        ),
+        pytest.param(
+            LATER,
+            "    from later\n    group by a\n    select:\n        shown = a\n"
+            "        n = count()\n        m = max(n) window(partition by shown)\n",
+            [],
+            "OVER (PARTITION BY ANY_VALUE(`a`) + 0e0) AS `m`",
+            id="unchanged: groups and a window over one such column",
+        ),
+        pytest.param(
+            LATER,
+            SCORED_THRICE.replace("scored", "later")
+            + "    select:\n        b = o.a\n        c = l.a\n"
+            "        n = count() window(partition by m.a)\n"
+            "        r = max(users.age) window(partition by m.a)\n",
+            [],
+            "MAX(`users`.`age`) OVER (PARTITION BY `m`.`a` + 0e0)",
+            id="unchanged: two such windows of a query that reads the relation three times",
+        ),
+        *(
+            pytest.param(
+                RAISED.format(key),
+                "    from raised\n    where up > 1.0 or up is None\n    select k, n\n",
+                ["joined"],
+                f"COUNT(*) OVER (PARTITION BY ({field} + 1.0) + 0e0) AS `n`",
+                id=f"a test of a window key that is spelled {key}",
+            )
+            for key, field in (
+                ("up", "`score`"),
+                ("again", "`score`"),
+                ("score + 1.0", "`score`"),
+                ("joined.score + 1.0", "`joined`.`score`"),
+            )
+        ),
+        # MySQL 8.4.12 returned other rows for this form without the LIMIT.
+        pytest.param(
+            RAISED.format("again")
+            .replace("coalesce(Float(age), 1.5)", "coalesce(age, 7)")
+            .replace("score + 1.0", "coalesce(score, 0)"),
+            "    from raised\n    where up > 1\n    select k, n\n",
+            ["joined"],
+            "COUNT(*) OVER (PARTITION BY COALESCE(`score`, 0)) AS `n`",
+            id="a test of an Int window key that is spelled again",
+        ),
+        # Such a key that an `any` tests.
+        *(
+            pytest.param(
+                RAISED.format("up")
+                .replace("coalesce(Float(age), 1.5)", "coalesce(age, 7)")
+                .replace("score + 1.0", "coalesce(score, 0)"),
+                body,
+                ["joined"],
+                "EXISTS (SELECT 1 FROM `raised` AS ",
+                id=f"a test of an Int window key in {place}",
+            )
+            for place, body in (
+                ("an any", UP.format("where any(r.up == 0")),
+                (
+                    "a not any",
+                    UP.format("where not any(r.up == 0 and r.k == users.age"),
+                ),
+                (
+                    "the any of an output",
+                    "    from users\n    select up = any(r.up == 0 for r in raised)\n",
+                ),
+                (
+                    "the any of a JOIN",
+                    "    from users\n    let m = users\n    left join m on users.age == m.age"
+                    " and any(r.up == 0 for r in raised)\n    select email = m.email\n",
+                ),
+            )
+        ),
+        # A relation between computes a value from a constant that its JOIN may find no row for,
+        # or an `any` reads it.
+        *(
+            pytest.param(
+                BETWEEN.format(join=join, value=value).replace("1.5", half),
+                body,
+                kept,
+                written,
+                id=("" if kept else "unchanged: ")
+                + f"{half}, {join}, {value}, {place}",
+            )
+            for half, join, value, place, body, written, kept in (
+                ("-1.5", "left", OTHERWISE, *KNOWN, ["later"]),
+                ("1.0 + 0.5", "left", "m.half + Float(users.age)", *KNOWN, ["later"]),
+                ("-1.5", "left", OTHERWISE, *LOW, ["later"]),
+                ("-1.5", "left", OTHERWISE, *KNOWN_IN_ANY, ["later"]),
+                ("-1.5", "left", "m.half", *KNOWN_IN_ANY, ["later"]),
+                ("1.5", "left", "m.half", *EQUAL_IN_ANY, ["later"]),
+                (
+                    "-1.5",
+                    "inner",
+                    "nullif(m.half, Float(users.age))",
+                    *KNOWN[:2],
+                    "COALESCE(NULLIF(CAST(`m`.`half` AS DOUBLE), (CAST(`users`.`age` AS DOUBLE)))) AS `a`",
+                    [],
+                ),
+                ("1.5", "left", OTHERWISE, *KNOWN, []),
+                ("1.5", "left", "m.half", *KNOWN_IN_ANY, []),
+                ("-1.5", "left", OTHERWISE, *SHOWN, []),
+                ("-1.5", "inner", OTHERWISE, *KNOWN, []),
+            )
+        ),
+        pytest.param(
+            STAMPED
+            + "table again:\n"
+            + STAMPS
+            + "    select:\n        email = users.email\n        gone = g.gone\n",
+            "    from users\n    where any(r.gone >= cut for r in again)\n    select email\n",
+            ["stamped"],
+            "`gone` >= TIMESTAMP '2020-03-01 10:00:00.000000'",
+            id="a Timestamp column that an any compares",
+        ),
+        # A relation that ends with the LIMIT cannot be read three times.
+        pytest.param(
+            SCORED,
+            SCORED_THRICE + "    select:\n        b = o.score\n        c = l.score\n"
+            "        n = count() window(partition by m.score)\n",
+            [],
+            "OVER (PARTITION BY `m`.`score` + 0e0) AS `n`",
+            id="unchanged: a window over a Float default of a relation read three times",
+        ),
+        pytest.param(
+            SCORED,
+            SCORED_THRICE + "    group by m.score\n    select:\n        a = m.score\n"
+            "        b = max(o.score)\n        c = max(l.score)\n        n = count()\n",
+            [],
+            "GROUP BY\n    `m`.`score` + 0e0",
+            id="unchanged: groups over a Float default of a relation read three times",
         ),
         pytest.param(
             "",

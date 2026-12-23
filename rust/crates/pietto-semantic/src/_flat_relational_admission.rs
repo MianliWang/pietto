@@ -232,14 +232,11 @@ pub fn single_file_distinct(
     for &item in items {
         let item = ast.get(item);
         let field = _resolve_input_field(ast, &owner, item.expression, schema)?;
-        // A MySQL file has no storage contract to exclude wide text keys
-        // beside a Float, where opposite zero signs may form separate groups.
         let comparable = match field.resolved_type.name.as_str() {
-            "Bool" | "Int" | "Text" => matches!(
+            "Bool" | "Int" | "Text" | "Float" => matches!(
                 connector.as_str(),
                 _POSTGRES_TABLE | _MYSQL_TABLE | _SQLITE_TABLE
             ),
-            "Float" => matches!(connector.as_str(), _POSTGRES_TABLE | _SQLITE_TABLE),
             "Decimal" | "Date" | "Timestamp" | "UUID" => {
                 matches!(connector.as_str(), _POSTGRES_TABLE | _MYSQL_TABLE)
             }

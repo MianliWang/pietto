@@ -183,7 +183,6 @@ pub trait CompletionPort: Send + Sync {
     fn same_value(&self, left: &PyValue, right: &PyValue) -> _Compiled<bool>;
     /// `pietto._project.project_sql_emission_parameters.value_valid` (called from `project_completed_semantics:3594`, `project_completed_semantics:4999`)
     fn value_valid(&self, tag: &str, value: &PyValue, family: &str) -> bool;
-    // `pietto._project.project_sql_emission_rows.MYSQL_FLOAT_KEY_CELLS` (a value; called from `project_completed_semantics:3069`)
     // `pietto._project.project_sql_emission_rows.NULLABILITY` (a value; called from `project_completed_semantics:3584`, `project_completed_semantics:5004`)
     // `pietto._project.project_sql_emission_rows.SIGNED64` (a value; called from `project_completed_semantics:3584`)
     /// `pietto._project.project_sql_emission_rows._bool` (called from `project_completed_semantics:3584`, `project_completed_semantics:4996`)
@@ -240,16 +239,6 @@ pub trait CompletionPort: Send + Sync {
     ) -> crate::_project::project_completed_semantics::_Compiled<
         std::collections::BTreeSet<pietto_project_base::_project::project_compiled_schema::Address>,
     >;
-    /// `pietto._project.project_sql_emission_rows.mysql_compiled_float_statement` (called from `project_completed_semantics:3069`, `project_completed_semantics:3584`, `project_completed_semantics:4996`, `project_completed_semantics:6199`, `project_completed_semantics:6240`, `project_completed_semantics:6257`, `project_completed_semantics:6280`, `project_completed_semantics:6295`, `project_completed_semantics:6310`, `project_completed_semantics:6344`)
-    fn mysql_compiled_float_statement(
-        &self,
-        records: &crate::_project::project_completed_semantics::_CompiledRecords,
-        entry: &pietto_project_base::_project::project_compiled_schema::Record,
-    ) -> crate::_project::project_completed_semantics::_Compiled<
-        std::collections::BTreeSet<pietto_project_base::_project::project_compiled_schema::Address>,
-    >;
-    /// `pietto._project.project_sql_emission_rows.mysql_float_key_carrier` (called from `project_completed_semantics:3069`)
-    fn mysql_float_key_carrier(&self, tag: &str, representation: &str) -> Option<String>;
     /// `pietto._project.project_sql_emission_rows.mysql_s03_compiled` (called from `project_completed_semantics:3584`, `project_completed_semantics:4996`)
     fn mysql_s03_compiled(
         &self,
@@ -473,8 +462,6 @@ pub trait CompletionPort: Send + Sync {
     ) -> (Option<Arc<Realization>>, Option<(String, String)>);
     /// `pietto._project.project_sql_emission_aggregation.FILTERED_FUNCTIONS`
     fn filtered_functions(&self) -> &'static [&'static str];
-    /// `cell in pietto._project.project_sql_emission_rows.MYSQL_FLOAT_KEY_CELLS`
-    fn mysql_float_key_cell(&self, cell: &Cell) -> bool;
     /// `pietto._project.project_sql_plan_joins.compiled_join_rejections` (called from `project_completed_semantics:4140`, `project_completed_semantics:5645`): (use, port) address pairs
     fn compiled_join_rejections(
         &self,

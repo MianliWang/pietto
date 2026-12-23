@@ -146,6 +146,13 @@ fn admitted_mysql(id: &str) -> Option<Value> {
             "b27bf81440fd0c2d44ae750e527a1ed1be697955771c7abb4786c691ca9dd69f",
             "",
         ),
+        "project/F_float_values/fg_widened/mysql" => (
+            "query",
+            33671,
+            "c26d21161c96cf20203fbcce51419b9e690c94c2ec1935b88f216ad99097d61f",
+            "3a8666dea3e6c2944854b0f67a001d968de6f1be3c36d7ac5dc9a7a5f532031f",
+            "",
+        ),
         _ => return None,
     };
     let json = format!(

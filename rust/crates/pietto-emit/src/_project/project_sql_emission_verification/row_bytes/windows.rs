@@ -94,6 +94,9 @@ impl RowBytes<'_> {
                 self.syn("window_partition_qualifier", reference, ".")?;
                 self.ident("window_partition_column", &terminal, &read.name)?;
                 self.char_close(read.char_source(), reference)?;
+                if self.float_key(read) {
+                    self.syn("float_key_zero", reference, " + 0e0")?;
+                }
             }
         }
         if !specification.orders.is_empty() {

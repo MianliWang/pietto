@@ -246,10 +246,6 @@ def test_single_file_distinct_requires_visible_order_fields(mode: str) -> None:
         _DISTINCT + "    select distinct k = count()\n",
         _DISTINCT + "    let k = id\n    select distinct k\n",
         _DISTINCT + "    select id\nquery r:\n    from q\n    select distinct id\n",
-        _DISTINCT.replace("postgres.table", "mysql.table").replace(
-            "id: Int", "id: Float"
-        )
-        + "    select distinct id, label\n",
         _DISTINCT.replace("postgres.table", "sqlite.table").replace(
             "id: Int", "id: Date"
         )

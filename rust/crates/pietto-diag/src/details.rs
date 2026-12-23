@@ -692,6 +692,7 @@ pub const WORDS: &[Word] = &[
     word("values_type_mismatch", &[], &["PIE-R1002"]),
     word("variance_argument_type_not_admitted", &["PIE-B1003"], &[]),
     word("variance_int_not_admitted", &["PIE-B1003"], &[]),
+    word("variance_key_not_admitted", &["PIE-B1003"], &[]),
     word("view_call_not_admitted", &[], &["PIE-R2007"]),
     word("view_computed_column_not_admitted", &[], &["PIE-R2007"]),
     word("view_cycle_found", &[], &["PIE-R2007", "PIE-R3999"]),

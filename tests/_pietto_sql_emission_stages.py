@@ -7,6 +7,7 @@ from typing import Any
 
 from _pietto_sql_emission import (
     _float_key,
+    _mysql_float_key,
     _need,
     CARRIED_KINDS,
     CARRIER_ROLES,
@@ -371,7 +372,15 @@ class _Stages(_State):
                 if self.peek() != "separator":
                     break
                 continue
+            shown = (
+                self.take("syntax", "float_key_open", "ANY_VALUE(")[0]
+                if self.peek() == "float_key_open"
+                else None
+            )
             carrier = CARRIER_ROLES.get(self.peek() or "")
+            _need(
+                shown is None or self.peek() == "group_key_scope", "a shown Float key"
+            )
             if carrier is not None:
                 kind, scope_role, qualifier_role, column_role = carrier
                 port = self.lexical[self.cursor][0]["subject"]
@@ -387,6 +396,10 @@ class _Stages(_State):
                     "alias": carry_alias,
                     "qualifier": qualifier["subject"],
                 }
+                if shown is not None:
+                    _need(shown["subject"] == node["qualifier"], "a shown Float key")
+                    self.take("syntax", "float_key_close", ")", shown["subject"])
+                node["shown"] = shown is not None
                 self.row_stage_ports.add(encoded(port).decode())
             elif self.lexical[self.cursor][0]["subject"]["kind"] == "window" and (
                 self.peek()
@@ -636,15 +649,18 @@ class _Stages(_State):
                 key = qualifier["subject"]
                 _need(key["kind"] == "group_key", "grouping determinant kind")
                 column_token, name = self.take("identifier", "grouping_column")
-                self.expected_ranges.append(
-                    ("grouping", key, start, column_token["end"])
-                )
+                end = column_token["end"]
+                zero = self.peek() == "float_key_zero"
+                if zero:
+                    end = self.take("syntax", "float_key_zero", " + 0e0", key)[0]["end"]
+                self.expected_ranges.append(("grouping", key, start, end))
                 determinants.append(
                     {
                         "key": key,
                         "port": port,
                         "name": name,
                         "terminal": column_token["subject"],
+                        "zero": zero,
                     }
                 )
                 if self.peek() != "group_separator":
@@ -962,6 +978,10 @@ class _Stages(_State):
                         and bound["name"] == node["name"]
                         and bound["terminal"] == node["terminal"],
                         "GROUP BY must bind this determinant's own input value",
+                    )
+                    _need(
+                        bound["zero"] == node["shown"] == _mysql_float_key(realization),
+                        "a MySQL Float key has one zero",
                     )
                     _need(
                         realization["tag"] in GROUPING_TAGS
@@ -1346,11 +1366,14 @@ class _Stages(_State):
                     )
                     return matched[0]
 
-                for binding in (
-                    *specification["partitions"],
-                    *specification["orders"],
-                ):
+                for binding in specification["orders"]:
                     window_input(binding)
+                for binding in specification["partitions"]:
+                    _need(
+                        binding["zero"]
+                        == _mysql_float_key(window_input(binding)["realization"]),
+                        "a MySQL Float partition key has one zero",
+                    )
                 if offsets and frame is not None and frame["unit"] == "range":
                     _need(
                         len(specification["orders"]) == 1,

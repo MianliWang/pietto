@@ -28,7 +28,7 @@ use pietto_project_core::_project::project_completed_semantics::{
     derive_compiled_semantics, verify_compiled_semantics,
 };
 use pietto_project_core::ports::{
-    Cell, CompletionPort, DescriptionCheck, PyValue, Realization, RealizationDict, RowResolved,
+    CompletionPort, DescriptionCheck, PyValue, Realization, RealizationDict, RowResolved,
     WindowStatic,
 };
 use pietto_project_core::py::BoolOrStr;
@@ -282,18 +282,6 @@ impl CompletionPort for Stub {
         std::collections::BTreeSet<pietto_project_base::_project::project_compiled_schema::Address>,
     > {
         Ok(BTreeSet::new())
-    }
-    fn mysql_compiled_float_statement(
-        &self,
-        records: &pietto_project_core::_project::project_completed_semantics::_CompiledRecords,
-        entry: &pietto_project_base::_project::project_compiled_schema::Record,
-    ) -> pietto_project_core::_project::project_completed_semantics::_Compiled<
-        std::collections::BTreeSet<pietto_project_base::_project::project_compiled_schema::Address>,
-    > {
-        Ok(BTreeSet::new())
-    }
-    fn mysql_float_key_carrier(&self, tag: &str, representation: &str) -> Option<String> {
-        None
     }
     fn mysql_s03_compiled(
         &self,
@@ -561,9 +549,6 @@ impl CompletionPort for Stub {
     }
     fn filtered_functions(&self) -> &'static [&'static str] {
         &["filtered_count", "filtered_sum", "group_any", "group_all"]
-    }
-    fn mysql_float_key_cell(&self, cell: &Cell) -> bool {
-        false
     }
     fn compiled_join_rejections(
         &self,

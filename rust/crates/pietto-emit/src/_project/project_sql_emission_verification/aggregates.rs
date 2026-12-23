@@ -534,12 +534,7 @@ pub fn _verify_aggregate_body(
             || !Arc::ptr_eq(&column.export, export)
             || !_same_read(&column.read, read)
             || (realization.tag.clone(), realization.nullable.clone()) != retained
-            || grouping::group_key_problem(
-                realization,
-                true,
-                rows::mysql_float_key_admitted(ast, request, realization),
-            )
-            .is_some()
+            || grouping::group_key_problem(realization, true).is_some()
             || column.label != label
             || column.symbol.position != at + 1
             || !column.symbol.binding.is(&export.r#ref)

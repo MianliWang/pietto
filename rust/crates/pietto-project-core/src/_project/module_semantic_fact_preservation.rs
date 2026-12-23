@@ -2739,10 +2739,20 @@ pub fn _grouped_window_dependency_target(
     let readiness = relation.aggregate_grouped_clause_readiness.as_ref()?;
     let base_schema =
         (readiness.finalization.state.schema.as_ref()).filter(|schema| !schema.is_unknown)?;
-    let NameExprOrDottedNameExpr::NameExpr(name_expression) = source else {
-        return None;
+    let qualifier = {
+        let from = ast.get(clauses.from_clause);
+        from.binding_name
+            .clone()
+            .unwrap_or_else(|| from.source_name.clone())
     };
-    let source_name = &ast.get(name_expression).name;
+    // A qualified name is a key's, by its field's name.
+    let (source_name, bare) = match source {
+        NameExprOrDottedNameExpr::NameExpr(id) => (ast.get(id).name.clone(), Some(id)),
+        NameExprOrDottedNameExpr::DottedNameExpr(id) => (
+            _direct_field_identity(ast, Expr::DottedNameExpr(id), &qualifier)?,
+            None,
+        ),
+    };
     let output_names: Vec<Option<String>> = (clauses.select_items.iter())
         .map(|item| _projection_output_name(ast, *item))
         .collect();
@@ -2759,27 +2769,22 @@ pub fn _grouped_window_dependency_target(
     let direct: Vec<_> = (clauses.select_items.iter())
         .filter(|item| {
             not_window(item)
-                && _projection_output_name(ast, **item).as_ref() == Some(source_name)
-                && count(source_name) == 1
-                && base_schema.fields.get(source_name).is_some_and(|field| {
+                && _projection_output_name(ast, **item).as_ref() == Some(&source_name)
+                && count(&source_name) == 1
+                && base_schema.fields.get(&source_name).is_some_and(|field| {
                     scalar(field)
-                        && matches!(field.result_role, Role::GroupKey | Role::AggregateResult)
+                        && (field.result_role == Role::GroupKey
+                            || bare.is_some() && field.result_role == Role::AggregateResult)
                 })
         })
         .collect();
     if direct.len() > 1 {
         return None;
     }
-    let qualifier = {
-        let from = ast.get(clauses.from_clause);
-        from.binding_name
-            .clone()
-            .unwrap_or_else(|| from.source_name.clone())
-    };
     let mut target_name: Option<String> = None;
     if let [item] = direct.as_slice() {
         target_name = _projection_output_name(ast, **item);
-    } else if let Some(scope) = &relation.let_scope_facts
+    } else if let (Some(scope), Some(name_expression)) = (&relation.let_scope_facts, bare)
         && scope.status == ProjectLetScopeFactsStatus::Concrete
     {
         let effective = |name: Id<pietto_ast::ast_nodes::NameExpr>| {

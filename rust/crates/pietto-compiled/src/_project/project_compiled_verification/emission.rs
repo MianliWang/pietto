@@ -49,7 +49,7 @@ use pietto_project_base::_project::project_compiled_schema::{
     unit_position,
 };
 use pietto_project_core::_project::project_completed_semantics::{
-    CompiledScalarFact, civil_literals, compiled_float_key_admitted,
+    CompiledScalarFact, civil_literals,
 };
 use pietto_project_core::moved::_project::project_query_block_ir::CompiledIRReference;
 
@@ -2061,14 +2061,8 @@ impl<'a> Emission<'a> {
                     )?;
                     if let RowColumn::AggregateKey(column) = column {
                         let realization = read.realization.as_ref();
-                        let port_impl = pietto_emit::ports::CompletionPortImpl;
-                        let float_key = compiled_float_key_admitted(
-                            &port_impl,
-                            &cx.plan.ir.completed.root.records,
-                            realization.map(|r| &**r),
-                        )?;
                         let key_problem = match realization {
-                            Some(r) => grouping::group_key_problem(r, true, float_key).is_some(),
+                            Some(r) => grouping::group_key_problem(r, true).is_some(),
                             None => return raise("AttributeError"),
                         };
                         need(

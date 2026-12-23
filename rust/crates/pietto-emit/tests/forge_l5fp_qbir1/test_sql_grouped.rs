@@ -5,25 +5,18 @@
 //! each test's pure-boundary and `probe.decode_public` halves (test-side readers) retire with
 //! their helpers (L3-RULINGS 09:18Z harness-helper class).
 
-use std::cell::RefCell;
 use std::sync::Arc;
 
 use pietto_ast::ast_nodes::Ast;
 use pietto_emit::_project::forge_hooks::patch;
-use pietto_emit::_project::project_sql_emission::EmissionArtifact;
 use pietto_emit::_project::project_sql_emission_aggregation::{
     AggregateStage, AggregateValueColumn,
 };
-use pietto_emit::_project::project_sql_emission_ast::{
-    RowBody, RowColumn, Unit, emission_blockers,
-};
-use pietto_emit::_project::project_sql_emission_contract::{Blocker, PreparedEmission};
+use pietto_emit::_project::project_sql_emission_ast::{RowBody, RowColumn, Unit};
+use pietto_emit::_project::project_sql_emission_contract::PreparedEmission;
 use pietto_emit::_project::project_sql_emission_rendering::render_row_sql;
 use pietto_emit::_project::project_sql_emission_results::RowResultUse;
-use pietto_emit::_project::project_sql_emission_rows::Cell;
-use pietto_emit::_project::project_sql_emission_verification::{
-    verify_project_sql_emission, verify_row_bytes,
-};
+use pietto_emit::_project::project_sql_emission_verification::verify_row_bytes;
 use pietto_emit::ports::GuardPort;
 use pietto_emit::py::SQLRowQueryOrCompiledSQLQuery;
 use pietto_emit::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery as Query;
@@ -37,66 +30,28 @@ use crate::forge_l5fp_qbir1::FIXTURE;
 
 const FILE: &str = "test_sql_grouped";
 
-type Blockers =
-    fn(&Ast, &Arc<PreparedEmission>, Option<&dyn Fn(&PreparedEmission)>) -> Vec<Arc<Blocker>>;
 type RowQueryCheck = fn(&Ast, &Arc<PreparedEmission>, &Query, Option<&dyn GuardPort>) -> bool;
 
-/// The live verifier's issues over a built case's artifact.
-fn live_issues(case: &Case) -> Vec<String> {
-    let artifact: Arc<dyn EmissionArtifact> = case.outcome.artifact.clone().expect("an artifact");
-    verify_project_sql_emission(&artifact, &case.artifact().request).issues
-}
-
-fn int(value: &Value) -> Option<i64> {
+fn int(value: &Value) -> i64 {
     match value {
-        Value::Null => None,
-        Value::Int(value) => Some(value.decimal_unlimited().parse().expect("an int")),
+        Value::Int(value) => value.decimal_unlimited().parse().expect("an int"),
         other => panic!("not an int: {other:?}"),
     }
 }
 
-/// One public blocker: (code, detail, suggestion, line, column).
-type Refusal = (String, String, String, Option<i64>, Option<i64>);
-
-/// `_pietto_sql_float_cells.refusals(outcome, body)`: the published blockers with each line
-/// counted in `body` (`offset` lines of probe header precede it).
-fn refusals(case: &Case, offset: i64) -> Vec<Refusal> {
+/// `_s03_blockers(outcome)`: each published blocker's code, detail, line and column.
+fn located(case: &Case) -> Vec<(String, String, i64, i64)> {
     let Value::Array(blockers) = field(&document(case), "blockers").clone() else {
         panic!("blockers")
     };
     (blockers.iter())
         .map(|blocker| {
-            let (line, column) = match field(blocker, "location") {
-                Value::Null => (None, None),
-                location => (
-                    int(field(location, "line")).map(|line| line - offset),
-                    int(field(location, "column")),
-                ),
-            };
+            let location = field(blocker, "location");
             (
                 text(field(blocker, "code")),
                 text(field(field(blocker, "subject"), "detail")),
-                text(field(blocker, "suggestion")),
-                line,
-                column,
-            )
-        })
-        .collect()
-}
-
-fn refusal(row: (&str, &str, &str, Option<i64>, Option<i64>)) -> Refusal {
-    (row.0.into(), row.1.into(), row.2.into(), row.3, row.4)
-}
-
-/// `_s03_blockers(outcome)` / `_numeric_blockers(outcome)` over located blockers.
-fn located(case: &Case) -> Vec<(String, String, i64, i64)> {
-    (refusals(case, 0).into_iter())
-        .map(|(code, detail, _, line, column)| {
-            (
-                code,
-                detail,
-                line.expect("a line"),
-                column.expect("a column"),
+                int(field(location, "line")),
+                int(field(location, "column")),
             )
         })
         .collect()
@@ -309,101 +264,4 @@ fn test_a_refused_s03_statement_reports_main_blockers_from_a_later_check() {
             9
         )]
     );
-}
-
-thread_local! {
-    static SEEN: RefCell<Vec<Vec<Arc<Blocker>>>> = const { RefCell::new(Vec::new()) };
-}
-
-/// The spy on `emission.emission_blockers`: the real derivation, recorded.
-fn seen_blockers(
-    ast: &Ast,
-    request: &Arc<PreparedEmission>,
-    guarded: Option<&dyn Fn(&PreparedEmission)>,
-) -> Vec<Arc<Blocker>> {
-    let found = emission_blockers(ast, request, guarded);
-    SEEN.with(|seen| seen.borrow_mut().push(found.clone()));
-    found
-}
-
-/// `_pietto_sql_float_cells._RELEASE` and `KEY_FORM_REFUSAL["group.h"]`, and the probe header's
-/// line count before group.h's body (`stage2/prep/l5fp-qbir1/grouped_tables.py`).
-const RELEASE: (&str, &str, &str, Option<i64>, Option<i64>) = (
-    "PIE-B1003",
-    "target_release_mismatch",
-    "the reviewed mysql release is \"8.4.12\"",
-    None,
-    None,
-);
-const MAIN: (&str, &str, &str, Option<i64>, Option<i64>) = (
-    "PIE-B1003",
-    "group_key_type_not_admitted",
-    "Use a reviewed direct projection or grouping/order/set form with matching carriers, or keep \
-     this declaration in check/plan; do not widen equality or coerce operands to force emission.",
-    Some(4),
-    Some(9),
-);
-const OFFSET: i64 = 65;
-
-/// tests/test_sql_grouped.py::test_a_refused_mysql_float_group_key_cell_reports_main_blockers
-#[test]
-fn test_a_refused_mysql_float_group_key_cell_reports_main_blockers() {
-    let all = cases(
-        FIXTURE,
-        FILE,
-        "test_a_refused_mysql_float_group_key_cell_reports_main_blockers",
-    );
-    let calls = &all[0].1;
-    assert_eq!(calls.len(), 2);
-    assert!(calls[0].contract.contains(r#""release":"8.4.11""#));
-    let _spy = patch::<Blockers>("emission.emission_blockers", seen_blockers);
-    let release = build_case(&calls[0]);
-    let first: Vec<(String, String)> = SEEN.with(|seen| {
-        (seen.borrow()[0].iter())
-            .map(|b| (b.code.clone(), b.detail.clone()))
-            .collect()
-    });
-    assert_eq!(
-        first,
-        [
-            (RELEASE.0.to_owned(), RELEASE.1.to_owned()),
-            (MAIN.0.to_owned(), MAIN.1.to_owned())
-        ]
-    );
-    assert_eq!(
-        refusals(&release, OFFSET),
-        [refusal(RELEASE), refusal(MAIN)]
-    );
-    let _late = patch::<RowQueryCheck>("emission.verify_row_query", |_, _, _, _| false);
-    assert_eq!(refusals(&build_case(&calls[1]), OFFSET), [refusal(MAIN)]);
-}
-
-/// tests/test_sql_grouped.py::test_a_mysql_float_group_key_forged_past_its_cell_is_refused
-///
-/// `forged_key_artifact`: built while `rows.mysql_float_key_cell` answers `("group", ("H",))`;
-/// the live verifier, unpatched, refuses it from its plan.
-#[test]
-fn test_a_mysql_float_group_key_forged_past_its_cell_is_refused() {
-    let all = cases(
-        FIXTURE,
-        FILE,
-        "test_a_mysql_float_group_key_forged_past_its_cell_is_refused",
-    );
-    assert_eq!(all.len(), 8);
-    for (id, calls) in all {
-        let case = {
-            let _cell = patch::<fn(&Ast, &PreparedEmission) -> Option<Cell>>(
-                "rows.mysql_float_key_cell",
-                |_, _| {
-                    Some(Cell::Tuple(vec![
-                        Cell::s("group"),
-                        Cell::Tuple(vec![Cell::s("H")]),
-                    ]))
-                },
-            );
-            build_case(&calls[0])
-        };
-        assert_eq!(case.outcome.status, "VERIFIED", "{id}");
-        assert_eq!(live_issues(&case), ["plan_ast_correspondence"], "{id}");
-    }
 }

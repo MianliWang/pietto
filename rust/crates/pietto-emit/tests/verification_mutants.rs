@@ -1465,6 +1465,31 @@ fn row_verifier_refuses_a_mysql_extreme_that_a_char_index_answers() {
     }
 }
 
+/// Beside a wide key or in its MEMORY engine MySQL keeps -0.0 and 0.0 as two keys: a Float key
+/// without the sum that is 0.0 for both does not verify, in any clause that compares keys.
+#[test]
+fn row_verifier_refuses_a_mysql_float_key_with_two_zeros() {
+    let ranked = "table w:\n    from rows\n    select:\n        id\n        p = percent_rank() window(order by id)\nquery result:\n    from w\n";
+    for (clause, body) in [
+        (
+            "group",
+            "    group by p\n    select:\n        p\n        n = count()\n",
+        ),
+        ("distinct", "    select distinct p, id\n"),
+        (
+            "partition",
+            "    select:\n        id\n        r = row_number() window(partition by p order by id)\n",
+        ),
+    ] {
+        refuses_rewritten_tokens(
+            "mysql",
+            &format!("verification_float_key_{clause}"),
+            &format!("{ranked}{body}"),
+            &[("float_key_zero", Some(" + 0e0"), "")],
+        );
+    }
+}
+
 /// Phase88 88A (J3): the emission verifier's rewritten-site role over the rows with
 /// `"role": "rewritten_site"` (kept by hand): the owner's statement emitted again from its
 /// request carrying each rewrite of `cases`: no records, and R1's own certificates (its form at

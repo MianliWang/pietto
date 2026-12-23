@@ -274,19 +274,6 @@ impl pietto_project_core::ports::CompletionPort for CompletionPortImpl {
             records, entry,
         )
     }
-    fn mysql_compiled_float_statement(
-        &self,
-        records: &pietto_project_core::_project::project_completed_semantics::_CompiledRecords,
-        entry: &pietto_project_base::_project::project_compiled_schema::Record,
-    ) -> pietto_project_core::_project::project_completed_semantics::_Compiled<
-        std::collections::BTreeSet<pietto_project_base::_project::project_compiled_schema::Address>,
-    > {
-        crate::_project::project_sql_emission_rows::mysql_compiled_float_statement(records, entry)
-    }
-    fn mysql_float_key_carrier(&self, tag: &str, representation: &str) -> Option<String> {
-        crate::_project::project_sql_emission_rows::mysql_float_key_carrier(tag, representation)
-            .map(str::to_owned)
-    }
     fn mysql_s03_compiled(
         &self,
         records: &_CompiledRecords,
@@ -692,9 +679,6 @@ impl pietto_project_core::ports::CompletionPort for CompletionPortImpl {
     }
     fn filtered_functions(&self) -> &'static [&'static str] {
         crate::_project::project_sql_emission_aggregation::FILTERED_FUNCTIONS
-    }
-    fn mysql_float_key_cell(&self, cell: &pietto_project_core::ports::Cell) -> bool {
-        crate::_project::project_sql_emission_rows::MYSQL_FLOAT_KEY_CELLS.contains(cell)
     }
     fn aggregate_spelling(&self) -> &'static [(&'static str, &'static str)] {
         crate::_project::project_sql_emission_aggregation::SPELLING

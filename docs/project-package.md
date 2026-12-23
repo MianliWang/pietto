@@ -1880,12 +1880,14 @@ zero, is `PIE-B1002` `float_result_out_of_range`, and a typed `None` operand kee
 admitted inside an aggregate argument (`sum(price * 2.0)`) and a `let`, so a
 computed `Float` `let` may be a GROUP BY key.
 
-PostgreSQL project SQL also takes a `Float` as a window `partition by` or
-`order by` key, as a `string_agg` order key and in a FULL JOIN equality
-(alone or in its AND tree beside `Int` equalities), and takes a window
-`percent_rank` or `cume_dist` result read from another relation as a
-`group by` key, a `select distinct:` column, a relation `order by` key, a
-window key and a column of every set form. Each compares by Float equality
+Project SQL on both targets also takes a `Float` as a window `partition by` or
+`order by` key, and takes a window `percent_rank` or `cume_dist` result read
+from another relation as a `group by` key, a `select distinct:` column and a
+window key ([MySQL's `Float` keys](language.md#mysql-float-keys) are written
+`x + 0e0`). PostgreSQL project SQL also takes a `Float` as a `string_agg` order
+key and in a FULL JOIN equality
+(alone or in its AND tree beside `Int` equalities), and takes such a window
+result as a relation `order by` key. Each compares by Float equality
 (`-0.0 == 0.0`) and orders by real value, as the
 [Float values](language.md#float-values) contract states: `-0.0` and `0.0`
 are one partition and peers of a window order, a FULL JOIN matches them, and
@@ -1924,8 +1926,8 @@ emits the same `count`, `count_distinct`, `min` and `max` forms, with a
 non-null `my_bigint` count and the argument's own nullable carrier for an
 extreme, and row expression arguments such as `count(lower(label))`
 and `sum(qty * 2)`. MySQL supports `count_distinct` on a
-[single finite DOUBLE](language.md#float-values). A wider distinct key
-can separate `-0.0` from `0.0`. A direct `sum` of an `Int`
+[single finite DOUBLE](language.md#float-values). A
+`count_distinct(x, y)` with a `Float` stays refused. A direct `sum` of an `Int`
 stays BLOCKED (`sum_range_proof_missing`) outside the
 `0.1.12` (Phase77 S02) cell of a direct nullable `BIGINT` field, as `0.2.2`
 (MC G1) widens it to a `BIGINT` or `INT` field, nullable or not, or a value
@@ -1966,6 +1968,10 @@ multiple statistics. The functions `STDDEV_SAMP`, `VAR_SAMP`, `VAR_POP` and
 (`my_double`, `finite_float`). The same R13 evidence
 `{"overflow": "target_checked_binary64_overflow"}` applies. MySQL fails
 an overflowing sum of squares with SQLSTATE 22003 (error 1690).
+As a key of GROUP BY, a DISTINCT of several columns or a window, or as a column
+of a UNION DISTINCT, INTERSECT or EXCEPT, such a result is BLOCKED on MySQL with
+`PIE-B1003` `variance_key_not_admitted`
+([MySQL's `Float` keys](language.md#mysql-float-keys)).
 A composition over one, such as `coalesce(stddev(x), 0.0)`, is emitted where
 the target admits the function itself.
 
@@ -2110,21 +2116,17 @@ field with `PIE-B1000`. DuckDB has no single file.
 On MySQL `emit-sql --project` also reports BLOCKED the `Float` forms that
 PostgreSQL emits (above): a `*` or `/` with an
 [operand that its guard cannot read again](language.md#mysql-float-arithmetic-cell),
-a `Float` window `partition by` or `order by` key, and `group by`, `order by` and
-`select distinct:` over a window `percent_rank` or `cume_dist` result. MySQL has no project `string_agg`.
+and a relation `order by` over a window `percent_rank` or `cume_dist` result. MySQL has no project `string_agg`.
 A [project FULL JOIN](language.md#mysql-project-full-join) needs comparable
-direct keys. MySQL also reports
-BLOCKED `group by` over a `Float` outside the one-source forms that
-[Float values](language.md#float-values) lists (since `0.1.12`),
-a composite `select distinct:` key containing a `Float`;
-PostgreSQL emits them. Every comparison, `in` and `not in` of `Float` values
+direct keys. Every comparison, `in` and `not in` of `Float` values
 emits on both dialects; MySQL compares the sums of its operands with zero where
 it may look one of them up in a temporary table, and the column otherwise
 ([Float values](language.md#mysql-float-equality)).
 On MySQL 8.4.12, DISTINCT, GROUP BY and UNION DISTINCT kept
 `-0.0` and `0.0` apart beside a `VARCHAR(1000)` or wider key, and INTERSECT and
 EXCEPT compared them as different values. So a Float
-[set](language.md#mysql-float-sets) is emitted as groups by `x + 0e0`, one key
+[key](language.md#mysql-float-keys) and a Float
+[set](language.md#mysql-float-sets) are grouped by `x + 0e0`, one key
 for both zeros. A relation
 `order by` over a `Float` is emitted on both dialects: MySQL's sort key writes
 `-0.0` and `0.0` alike, so they tie, as the Float order law says.

@@ -271,13 +271,6 @@ RENAMED_KEY_BESIDE_MYSQL_CELLS = {
         ("group by k", "select:", "    g = k", "    s = sum(c)"),
         ("PIE-B1004", "sum_range_proof_missing"),
     ),
-    "s07_float_key": (
-        "e4bc_world",
-        "csrc",
-        ("let z = u", "group by u", "select:", "    z", "    n = count()"),
-        ("group by u", "select:", "    z = u", "    n = count()"),
-        ("PIE-B1003", "group_key_type_not_admitted"),
-    ),
 }
 
 
@@ -285,9 +278,8 @@ RENAMED_KEY_BESIDE_MYSQL_CELLS = {
 def test_a_let_that_renames_a_key_keeps_a_mysql_cell_blocker(tmp_path, cell):
     """H3 (4) on MySQL: the plan keeps a `let` that renames a key field as a
     column of the row stage, so a MySQL cell that admits no other `let`, MC
-    G1's guarded `sum` of an `Int` and S07's `Float` key, keeps its blocker
-    beside it, where the field-spelled twin emits; PostgreSQL emits each form
-    and its twin."""
+    G1's guarded `sum` of an `Int`, keeps its blocker beside it, where the
+    field-spelled twin emits; PostgreSQL emits each form and its twin."""
     world, source, form, twin, blocker = RENAMED_KEY_BESIDE_MYSQL_CELLS[cell]
     build = getattr(emission_worlds, world)
     _, outcome = build(tmp_path / "mysql", "mysql", _query(source, *form))
@@ -1139,6 +1131,26 @@ def test_mysql_reads_the_argument_of_an_ordered_extremum_through_coalesce(tmp_pa
         public(probe.encoded(result))
 
 
+@pytest.mark.parametrize("target", TARGETS)
+def test_an_aggregate_window_reads_a_key_by_either_name(tmp_path, target):
+    """`agg.key` is the key `key` of the groups, for a selected and a hidden window."""
+    body = """query result:
+    from agg
+    group by agg.key
+    select:
+        key = agg.key
+        n = count()
+        last = max({0}) window(order by key)
+    qualify count({0}) window(order by key) > 1
+"""
+    bare, qualified = (
+        document(emit_source(tmp_path / str(n), target, body.format(name)))
+        for n, name in enumerate(("key", "agg.key"))
+    )
+    assert bare["status"] == "VERIFIED", bare
+    assert qualified["sql"] == bare["sql"]
+
+
 def test_postgres_numeric_window_sum_uses_the_grouped_result_type(tmp_path):
     body = """query result:
     from agg
@@ -1162,20 +1174,295 @@ def test_postgres_numeric_window_sum_uses_the_grouped_result_type(tmp_path):
         }
 
 
-def test_mysql_double_distinct_requires_a_single_key(tmp_path):
-    for variant in ("numeric_count", "numeric_distinct"):
-        source, contract = probe.mysql_analytics(variant)
-        _, data = probe.compile_case(
-            tmp_path / variant, source, probe.encoded(contract)
+def test_mysql_counts_a_double_as_it_is(tmp_path):
+    source, contract = probe.mysql_analytics("numeric_count")
+    _, data = probe.compile_case(tmp_path, source, probe.encoded(contract))
+    result = public(data)
+    assert result["status"] == "VERIFIED", result
+    assert "COUNT(DISTINCT " in result["sql"]
+    assert "0e0" not in result["sql"]
+
+
+# Each program with the number of keys that MySQL compares with one zero.
+MYSQL_FLOAT_KEYS = {
+    "group": (
+        "    group by label, ratio\n"
+        "    select ratio, label, n = count(), top = max(amount)\n"
+        "    having ratio > 0.5\n    order by ratio desc, label\n",
+        1,
+    ),
+    "hidden group": ("    group by ratio, key\n    select key, n = count()\n", 1),
+    "distinct": (
+        "    select distinct ratio, label\n    order by ratio, label\n    limit 5\n",
+        1,
+    ),
+    "partition": (
+        "    select:\n        rid\n"
+        "        n = row_number() window(partition by ratio, key order by rid)\n",
+        1,
+    ),
+    "named partition": (
+        "    let by_ratio = window(partition by ratio)\n"
+        "    select:\n        rid\n        n = row_number() window by_ratio(order by rid)\n",
+        1,
+    ),
+    "window order": (
+        "    select:\n        rid\n"
+        "        n = rank() window(partition by key order by ratio desc)\n",
+        0,
+    ),
+    "window result": (
+        "    select:\n        rid\n        share = percent_rank() window(order by ratio)\n"
+        "query result:\n    from shares\n    group by share\n"
+        "    select share, n = count()\n",
+        1,
+    ),
+}
+
+
+@pytest.mark.parametrize("form", MYSQL_FLOAT_KEYS)
+def test_a_mysql_float_key_has_one_zero(tmp_path, form):
+    body, zeros = MYSQL_FLOAT_KEYS[form]
+    first = "shares" if "query result:" in body else "result"
+    body = f"query {first}:\n    from agg\n{body}"
+    postgres = public(emit_source(tmp_path / "postgres", "postgres", body))
+    assert postgres["status"] == "VERIFIED"
+    assert "0e0" not in postgres["sql"] and "ANY_VALUE" not in postgres["sql"]
+    result = public(emit_source(tmp_path / "mysql", "mysql", body))
+    assert result["status"] == "VERIFIED", result["blockers"]
+    sql = result["sql"]
+    assert sql.count(" + 0e0") == zeros
+    assert "SELECT DISTINCT" not in sql
+    roles = [item["role"] for item in result["ranges"]]
+    assert roles.count("float_key_zero") == zeros
+    assert roles.count("float_key_open") == sql.count("ANY_VALUE(")
+    # The independent reader takes no other sum for the key, nor a key without one.
+    for wrong in (" + 1e0", " - 0e0") if zeros else ():
+        with pytest.raises(ValueError):
+            public(probe.encoded(result | {"sql": sql.replace(" + 0e0", wrong)}))
+
+
+@pytest.mark.parametrize(
+    "lines, floats",
+    (
+        # Beside keys of other types, in any order, with keys that no output shows.
+        (
+            (
+                "let twice = ratio * 2.0",
+                "group by flag, amount, twice, key",
+                "select n = count(), twice",
+            ),
+            1,
+        ),
+        # Two operations over one field, beside the field itself.
+        (
+            (
+                "let less = -ratio",
+                "let more = ratio + 1.0",
+                "group by more, ratio, label, less",
+                "select less, ratio, more, n = count()",
+            ),
+            3,
+        ),
+        # No key among the outputs.
+        (
+            (
+                "let less = ratio - 1.0",
+                "group by less",
+                "select n = count(), m = count()",
+            ),
+            1,
+        ),
+    ),
+)
+def test_mysql_groups_computed_float_keys_beside_any_field(tmp_path, lines, floats):
+    body = _query("agg", *lines)
+    for target, zeros in (("postgres", 0), ("mysql", floats)):
+        result = public(emit_source(tmp_path / target, target, body))
+        assert result["status"] == "VERIFIED", result["blockers"]
+        assert result["sql"].count(" + 0e0") == zeros
+
+
+SPREADS = """table spreads:
+    from agg
+    group by key
+    select key, v = {function}(ratio), low = min(rid)
+"""
+# Each program that reads a deviation as a key, after `spreads`, with the text of the key that is refused.
+SPREAD_KEYS = {
+    "group": ("    from spreads\n    group by v\n    select v, n = count()\n", "v"),
+    "coalesce": (
+        "    from spreads\n    let w = coalesce(v, 0.0)\n    group by w\n"
+        "    select w, n = count()\n",
+        "w",
+    ),
+    "quotient": (
+        "    from spreads\n    let w = v / 2.0\n    group by w\n    select w, n = count()\n",
+        "w",
+    ),
+    "branch": (
+        "    from spreads\n    let w = v if low > 1 else 0.0\n    group by w\n"
+        "    select w, n = count()\n",
+        "w",
+    ),
+    "test": (
+        "    from spreads\n    let w = 1.0 if v > 0.5 else 0.0\n    group by w\n"
+        "    select w, n = count()\n",
+        "w",
+    ),
+    "Float of a test": (
+        "    from spreads\n    let w = 1 if v > 0.5 else 0\n    select low, w\n"
+        "query result:\n    from inner\n    let m = Float(w)\n    group by m\n"
+        "    select m, n = count()\n",
+        "m",
+    ),
+    "in a relation": (
+        "    from spreads\n    select v\n"
+        "table all_rows:\n    from agg\n    select rid, m = 1.0 if ratio in inner else 0.0\n"
+        "query result:\n    from all_rows\n    group by m\n    select m, n = count()\n",
+        "m",
+    ),
+    "any": (
+        "    from agg\n    select:\n        rid\n"
+        "        m = 1.0 if any(s.v > 0.5 for s in spreads) else 0.0\n"
+        "query result:\n    from inner\n    group by m\n    select m, n = count()\n",
+        "m",
+    ),
+    "capture": (
+        "    let one:\n        capture spreads\n        from agg\n"
+        "        where agg.rid == spreads.low\n        select:\n            m = spreads.v\n"
+        "    from spreads\n    let o = one\n    cross join o\n    group by o.m\n"
+        "    select m = o.m, n = count()\n",
+        "o.m",
+    ),
+    "greatest": (
+        "    from spreads\n    group by low\n    select low, m = max(v)\n"
+        "query result:\n    from inner\n    group by m\n    select m, n = count()\n",
+        "m",
+    ),
+    "earlier row": (
+        "    from spreads\n    select:\n        low\n        m = lag(v) window(order by low)\n"
+        "query result:\n    from inner\n    group by m\n    select m, n = count()\n",
+        "m",
+    ),
+    "rank by a test": (
+        "    from spreads\n    let wide = v > 0.5\n    select:\n        low\n"
+        "        m = percent_rank() window(order by wide)\n"
+        "query result:\n    from inner\n    group by m\n    select m, n = count()\n",
+        "m",
+    ),
+    "rank beside a test": (
+        "    from spreads\n    let wide = 1 if v > 0.5 else 0\n    select:\n        low\n"
+        "        m = row_number() window(partition by wide order by low)\n"
+        "query result:\n    from inner\n    let f = Float(m)\n    group by f\n"
+        "    select f, n = count()\n",
+        "f",
+    ),
+    "scalar relation": (
+        "    from agg\n    select v = stddev(ratio)\n"
+        "table all_rows:\n    from agg\n    select rid, m = scalar inner.v\n"
+        "query result:\n    from all_rows\n    group by m\n    select m, n = count()\n",
+        "m",
+    ),
+    "join": (
+        "    from agg\n    left join spreads on agg.key == spreads.key\n"
+        "    group by spreads.v\n    select v = spreads.v, n = count()\n",
+        "spreads.v",
+    ),
+    "union all": (
+        "    from agg\n    group by key\n    select key, v = max(ratio), low = min(rid)\n"
+        "table both:\n    union all inner, spreads\n"
+        "query result:\n    from both\n    select distinct v, low\n",
+        "v",
+    ),
+    "distinct": ("    from spreads\n    select distinct low, v\n", "v"),
+    "partition": (
+        "    from spreads\n    select:\n        low\n"
+        "        n = row_number() window(partition by v order by low)\n",
+        "v",
+    ),
+    "named partition": (
+        "    from spreads\n    let w = window(partition by v)\n    select:\n        low\n"
+        "        n = row_number() window w(order by low)\n",
+        "v",
+    ),
+    "window order": (
+        "    from spreads\n    select:\n        low\n        n = rank() window(order by v)\n",
+        "v",
+    ),
+    "qualify": (
+        "    from spreads\n    select low, v\n"
+        "    qualify row_number() window(partition by v order by low) == 1\n",
+        "v",
+    ),
+    "same query": (
+        "    from agg\n    group by key\n    select:\n        key\n"
+        "        v = stddev(ratio)\n        n = rank() window(order by v)\n",
+        "v",
+    ),
+    **{
+        form: (
+            f"    {form}:\n        from spreads\n        from spreads\n",
+            f"{form}:",
         )
-        result = public(data)
-        assert result["status"] == "VERIFIED", result
-        assert "DISTINCT " in result["sql"]
-    body = "query result:\n    from agg\n    select distinct ratio, label\n"
-    refused = document(emit_source(tmp_path / "wide", "mysql", body))
-    assert [b["subject"]["detail"] for b in refused["blockers"]] == [
-        "distinct_field_not_admitted"
-    ]
+        for form in (
+            "union distinct",
+            "intersect distinct",
+            "intersect all",
+            "except distinct",
+            "except all",
+        )
+    },
+}
+
+
+@pytest.mark.parametrize("form", SPREAD_KEYS)
+def test_a_deviation_is_no_mysql_key(tmp_path, form):
+    """The two databases sum the squares in their own ways, so a key computed from a deviation
+    or variance could join two rows on one of them only."""
+    body, key = SPREAD_KEYS[form]
+    first = "table inner" if "query result:" in body else "query result"
+    for function in ("stddev", "variance", "pvariance", "pstdev"):
+        text = SPREADS.format(function=function) + f"{first}:\n" + body
+        postgres = document(emit_source(tmp_path / function / "pg", "postgres", text))
+        assert postgres["status"] == "VERIFIED", postgres["blockers"]
+        result = document(emit_source(tmp_path / function / "my", "mysql", text))
+        assert result["status"] == "BLOCKED"
+        (blocker,) = result["blockers"]
+        assert (blocker["code"], blocker["subject"]["detail"]) == (
+            "PIE-B1003",
+            "variance_key_not_admitted",
+        )
+        assert "GROUP BY key of the relation that computes it" in blocker["suggestion"]
+        location = blocker["location"]
+        line = (probe.AGGREGATE_HEADER.format(target="mysql") + text).split("\n")[
+            location["line"] - 1
+        ]
+        assert line[location["column"] - 1 :].startswith(key), (line, location)
+
+
+@pytest.mark.parametrize(
+    "body",
+    (
+        # The key of the relation that computes the deviation.
+        "    from spreads\n    group by key\n    select key, m = max(v)\n",
+        "    from spreads\n    group by low\n    select low, n = count(v)\n",
+        # A test of the deviation is a Bool.
+        "    from spreads\n    let wide = v > 0.5\n    group by wide\n    select wide, n = count()\n",
+        "    from spreads\n    let wide = 1 if v > 0.5 else 0\n    group by wide\n"
+        "    select wide, n = count()\n",
+        "    from spreads\n    select key, v\n    order by v, key\n",
+        "    from spreads\n    select:\n        low\n        m = lag(v) window(order by low)\n",
+        # Each emitted before the other keys did, and does still.
+        "    from spreads\n    select distinct v\n",
+        "    from spreads\n    select n = count_distinct(v)\n",
+        "    union all:\n        from spreads\n        from spreads\n",
+    ),
+)
+def test_mysql_reads_a_deviation_elsewhere(tmp_path, body):
+    text = SPREADS.format(function="stddev") + "query result:\n" + body
+    result = public(emit_source(tmp_path, "mysql", text))
+    assert result["status"] == "VERIFIED", result["blockers"]
 
 
 def test_mysql_sum_checks_the_same_expression_as_the_result(tmp_path):

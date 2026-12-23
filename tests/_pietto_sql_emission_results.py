@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 
 from _pietto_sql_emission import (
+    _float_key,
+    _mysql_float_key,
     _need,
     _pg_float_key,
     encoded,
@@ -52,6 +54,9 @@ class _Results(_State):
                 ):
                     break
                 continue
+            shown = None
+            if self.peek() == "float_key_open":
+                shown, _ = self.take("syntax", "float_key_open", "ANY_VALUE(")
             scope_token, carry_alias = self.take("identifier", "result_carry_scope")
             projection_port = scope_token["subject"]
             _need(projection_port["kind"] == "result_port", "result carry port kind")
@@ -63,6 +68,9 @@ class _Results(_State):
                 column_token["subject"] == projection_port,
                 "a result column reads exactly its own projection port",
             )
+            if shown is not None:
+                _need(shown["subject"] == export, "a shown Float key")
+                self.take("syntax", "float_key_close", ")", export)
             alias_token, _ = self.take("syntax", "alias", " AS ")
             _need(alias_token["subject"] == export, "result column alias subject")
             _, label = self.take("identifier", "label", None, export)
@@ -75,6 +83,7 @@ class _Results(_State):
                     "name": name,
                     "label": label,
                     "alias": carry_alias,
+                    "shown": shown is not None,
                 }
             )
             if self.peek() != "separator" or self.following(
@@ -135,6 +144,34 @@ class _Results(_State):
             ),
             "the result tuple is exactly the visible projection, in order",
         )
+        grouped = self.peek() == "distinct_group_by"
+        if grouped:
+            # MySQL groups a DISTINCT with a Float by all of its columns.
+            _need(distinct is None, "one DISTINCT")
+            token, _ = self.take("syntax", "distinct_group_by", " GROUP BY ")
+            distinct = token["subject"]
+            _need(distinct["kind"] == "distinct", "DISTINCT subject kind")
+            for position, item in enumerate(parsed):
+                export = item["export"]
+                if position:
+                    self.take("syntax", "distinct_separator", ", ", export)
+                self.take("identifier", "distinct_scope", alias, item["port"])
+                self.take("syntax", "distinct_qualifier", ".", export)
+                self.take("identifier", "distinct_column", item["name"], item["port"])
+                if _mysql_float_key(visible[position]["realization"]):
+                    self.take("syntax", "float_key_zero", " + 0e0", export)
+        floats = [
+            column.get("group") is None and _mysql_float_key(column["realization"])
+            for column in visible
+        ]
+        _need(
+            grouped == (distinct is not None and any(floats))
+            and all(
+                item.get("shown", False) == (grouped and is_float)
+                for item, is_float in zip(parsed, floats, strict=True)
+            ),
+            "a MySQL DISTINCT with a Float has one zero",
+        )
         _need(
             distinct is None or all(c.get("group") is None for c in visible),
             "a DISTINCT body never compares a nested group",
@@ -158,6 +195,9 @@ class _Results(_State):
                     if self.peek() == "order_math_open"
                     else None
                 )
+                shown = None
+                if self.peek() == "float_key_open":
+                    shown, _ = self.take("syntax", "float_key_open", "ANY_VALUE(")
                 scope_token, scope_alias = self.take("identifier", "order_scope")
                 port = scope_token["subject"]
                 _need(
@@ -181,6 +221,18 @@ class _Results(_State):
                 ]
                 _need(len(matches) == 1, "an ORDER key is one established column")
                 read = matches[0]
+                if shown is not None:
+                    _need(shown["subject"] == item, "a shown Float key")
+                    self.take("syntax", "float_key_close", ")", item)
+                _need(
+                    (shown is not None)
+                    == (
+                        grouped
+                        and read.get("group") is None
+                        and _mysql_float_key(read["realization"])
+                    ),
+                    "an ORDER key of a grouped DISTINCT",
+                )
                 _need(
                     read.get("group") is None
                     and (
@@ -376,12 +428,7 @@ class _Results(_State):
                     column["realization"]["tag"] in GROUPING_TAGS
                     and (
                         column["realization"]["tag"] != "Float"
-                        or self.family == "postgres"
-                        and _pg_float_key(column["realization"])
-                        or self.family == "mysql"
-                        and len(visible) == 1
-                        and column["realization"]["storage"] == {"kind": "my_double"}
-                        and column["realization"]["domain"] == FINITE_FLOAT
+                        or _float_key(column["realization"])
                     )
                     for column in visible
                 ),

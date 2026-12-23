@@ -492,8 +492,7 @@ pub fn _verify_result_body(
                         _ => {
                             let read = &reads.get(&by(&inputs[i].r#ref)).ok_or("KeyError")?.1;
                             let realization = read.realization.as_ref().ok_or("AttributeError")?;
-                            resulting::distinct_key_problem(family, realization, fields.len())
-                                .is_some()
+                            resulting::distinct_problem(family, realization).is_some()
                         }
                     };
                     if refused {
@@ -671,12 +670,13 @@ pub fn _verify_result_body(
                             .is_some_and(|authored| authored != direction)
                         || realized.nulls.is_some()
                         || realized.carrier != carrier
-                        || !(_order_key(realization, family)
-                            || _float_carrier(realization, Some(family), false))
-                        // A Float orders by real value on both targets, where MySQL still
-                        // refuses its DISTINCT.
-                        || realization.tag != "Float"
-                            && resulting::distinct_problem(family, realization).is_some()
+                        // MySQL still refuses a relation ordered by a distribution result.
+                        || !(if realization.tag == "Float" {
+                            _float_carrier(realization, Some(family), family == "postgres")
+                        } else {
+                            _order_key(realization, family)
+                                && resulting::distinct_problem(family, realization).is_none()
+                        })
                         || tag != Some(realization.tag.as_str())
                     {
                         return Err("order item binding");

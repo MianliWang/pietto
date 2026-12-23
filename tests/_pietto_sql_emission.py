@@ -355,7 +355,10 @@ FLOAT_ON_BOTH_TARGETS = frozenset(
         "fo_ascending",
         "fo_descending",
         "fo_limit",
-        # Single-column DISTINCT has no wider key beside the DOUBLE.
+        # A MySQL Float key has one zero.
+        "fh_key",
+        "fg_signed_let",
+        "fg_widened",
         "fd_rows",
         "fd_negative",
         "fd_positive",
@@ -370,7 +373,6 @@ FLOAT_ON_BOTH_TARGETS = frozenset(
         "fe_all",
         "fe_rows_all",
         "fv_union",
-        # Phase77 S07: the GROUP BY of one Float field is a cell.
         "fg_ratio",
     }
 )
@@ -588,8 +590,7 @@ FINITE_FLOAT = {"kind": "finite_float", "format": "binary64"}
 
 
 def _pg_finite_float(realization) -> bool:
-    """A Float groups, deduplicates, orders and sets by equality only on
-    PostgreSQL, over its finite binary64 carrier (MySQL stays refused)."""
+    """PostgreSQL's finite binary64 carrier."""
     return (
         realization["tag"] == "Float"
         and realization["storage"] == {"kind": "pg_float8"}
@@ -607,10 +608,10 @@ def _pg_float_key(realization) -> bool:
     )
 
 
-def _float_set_key(realization) -> bool:
-    """A Float that a set operation compares: PostgreSQL's (_pg_float_key) or
-    MySQL's DOUBLE of either domain, which MySQL groups by `x + 0e0`."""
-    return _pg_float_key(realization) or (
+def _mysql_float_key(realization) -> bool:
+    """A Float key that MySQL compares with ` + 0e0`, for one zero, and shows
+    by ANY_VALUE."""
+    return (
         realization["tag"] == "Float"
         and realization["storage"] == {"kind": "my_double"}
         and realization["domain"] in (FINITE_FLOAT, {"kind": "float64"})
@@ -618,14 +619,8 @@ def _float_set_key(realization) -> bool:
 
 
 def _float_key(realization) -> bool:
-    """A GROUP BY key carrier: PostgreSQL's (_pg_float_key) or, since Phase77
-    S07, MySQL's finite binary64 DOUBLE, which the product readers admit only
-    in their S07 cells."""
-    return _pg_float_key(realization) or (
-        realization["tag"] == "Float"
-        and realization["storage"] == {"kind": "my_double"}
-        and realization["domain"] == FINITE_FLOAT
-    )
+    """A Float key of GROUP BY, DISTINCT, a set operation or a window."""
+    return _pg_float_key(realization) or _mysql_float_key(realization)
 
 
 COUNT_STORAGE = {"postgres": "pg_int8", "mysql": "my_bigint"}
@@ -5752,7 +5747,6 @@ def source_files(source):
 # These retained inputs now emit independently checked queries. Their
 # historical names describe the original fixture, not the expected outcome.
 MIGRATED_TO_SUCCESS = (
-    # Phase77 S07: the GROUP BY of one Float field is a cell.
     ("V_aggregate_blocked", "float_key"),
     ("V_set_blocked", "float_intersect_all"),
     ("V_result_blocked", "float_distinct"),
@@ -5867,20 +5861,6 @@ PER_TARGET_STATUS = {
     **{
         ("L_relation_collect", variant): {"postgres": "VERIFIED", "mysql": "BLOCKED"}
         for variant in COLLECT_VARIANTS
-    },
-    # Phase72 Lane E (Branch B): MySQL keeps Float GROUP BY refused (it kept
-    # -0.0 and 0.0 apart beside a wide key) outside the Phase77 S07 cells.
-    # PostgreSQL emits each of these programs (relation ORDER is open on
-    # both, FLOAT_ON_BOTH_TARGETS).
-    **{
-        key: {"postgres": "VERIFIED", "mysql": "BLOCKED"}
-        for key in (
-            *(
-                (FLOAT_CASE, variant)
-                for variant in VARIANTS[FLOAT_CASE]
-                if variant not in FLOAT_ON_BOTH_TARGETS
-            ),
-        )
     },
 }
 

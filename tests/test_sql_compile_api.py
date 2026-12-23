@@ -928,6 +928,7 @@ BOTH = ("postgres", "mysql")
 RANKED = "table ranked:\n    from rows\n    select:\n        id\n        part = percent_rank() window(order by id)\n\n"
 RUNNING = "sum(part) window(order by id)"
 FIRST = "first_value(1) window(order by id)"
+SPREAD = "table spread:\n    from rows\n    group by cid\n    select cid, dev = stddev(price)\n\n"
 LAG = "lag(rows.price, 1, rows.price) window(order by rows.id)"
 READ = "query a:\n    from rows\n    inner join others on others.id is None\n"
 SIDES = "".join(
@@ -1061,10 +1062,10 @@ PLACES: tuple[tuple[tuple[str, ...], str, str, str, str | None], ...] = (
     ),
     (
         ("mysql",),
-        f"{ROWS}    select distinct price, id\n",
-        "distinct_field_not_admitted",
-        "`cume_dist` included | the SELECT item |",
-        "price",
+        f"{SPREAD}query result:\n    from spread\n    select distinct dev, cid\n",
+        "variance_key_not_admitted",
+        "| the key, or the set operation |",
+        "dev",
     ),
 )
 

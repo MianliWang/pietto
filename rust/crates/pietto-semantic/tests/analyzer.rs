@@ -388,13 +388,18 @@ fn distinct_diagnostics(dump: &str, cell: &str, lines: &[&str]) -> Option<Vec<St
     const HIDDEN: &str = "project/V_result_blocked/hidden_strict_fd/mysql/main.pietto.ast.json";
     let line = match dump {
         "inline/6a20d5214e21764e.pietto.ast.json" | "inline/b8c6799645b4a7d4.pietto.ast.json" => 7,
-        "project/F_float_values/fd_rows/postgres/main.pietto.ast.json"
+        "project/F_float_values/fd_rows/mysql/main.pietto.ast.json"
+        | "project/F_float_values/fd_rows/postgres/main.pietto.ast.json"
         | "project/O_result_distinct/visible_int/mysql/main.pietto.ast.json"
         | "project/S_set_boundaries/distinct_operand/mysql/main.pietto.ast.json"
+        | "project/V_result_blocked/float_distinct/mysql/main.pietto.ast.json"
         | "project/V_result_blocked/float_distinct/postgres/main.pietto.ast.json" => 10,
-        "project/F_float_values/fd_negative/postgres/main.pietto.ast.json" | HIDDEN => 11,
+        "project/F_float_values/fd_negative/mysql/main.pietto.ast.json"
+        | "project/F_float_values/fd_negative/postgres/main.pietto.ast.json"
+        | HIDDEN => 11,
         "project/O_result_distinct/null_duplicates/mysql/main.pietto.ast.json" => 13,
-        "project/F_float_values/fd_positive/postgres/main.pietto.ast.json" => 20,
+        "project/F_float_values/fd_positive/mysql/main.pietto.ast.json"
+        | "project/F_float_values/fd_positive/postgres/main.pietto.ast.json" => 20,
         _ => return None,
     };
     let (index, path) = if dump.starts_with("inline/") {

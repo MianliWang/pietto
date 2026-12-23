@@ -342,6 +342,12 @@ fn mysql_aggregate_expected(
     };
     let float =
         |index: &Value| *index != Value::Null && get(index).is_some_and(|r| r.tag == "Float");
+    // Each MySQL Float is a key now, by its canonical zero.
+    let float_key = |index: usize, distribution| {
+        let value = args.get(index).and_then(get);
+        value.is_some_and(|value| rows::float_carrier(value, Some("mysql"), distribution))
+    };
+    let refused_key = *old == blocked("group_key_type_not_admitted");
     match law {
         // MySQL groups the rows of a set with a Float column by one key of both zeros.
         "set_column_realization" => {
@@ -426,6 +432,13 @@ fn mysql_aggregate_expected(
             let output = Realization::new(&carrier.tag, storage, nullable, domain, proven);
             Some(Value::Array(vec![encode(Some(&output)), Value::Null]))
         }
+        "group_key_problem" if float_key(0, flag(&args[1])) => Some(Value::Null),
+        "resolved_argument_problem" if refused_key && float_key(2, false) => Some(Value::Null),
+        "order_key_admitted" | "partition_key_admitted"
+            if args[1] == s("mysql") && float_key(0, true) =>
+        {
+            Some(Value::Bool(true))
+        }
         "window_aggregate_argument_problem"
             if args[0] == s("postgres")
                 && matches!(
@@ -445,7 +458,7 @@ fn mysql_aggregate_expected(
             let value = get(index)?;
             // A window counts a Text or Bool as the grouped count does since the dump.
             if args[1] == s("count") && matches!(value.tag.as_str(), "Text" | "Bool") {
-                return Some(problem(agg::group_key_problem(value, false, false)));
+                return Some(problem(agg::group_key_problem(value, false)));
             }
             let pg = args[0] == s("postgres")
                 && value.tag == "Float"
@@ -774,7 +787,6 @@ fn aggregation_laws_match_the_oracle() {
             "group_key_problem" => problem(agg::group_key_problem(
                 real(&args[0]).unwrap(),
                 flag(&args[1]),
-                flag(&args[2]),
             )),
             "float_carrier" => Value::Bool(rows::float_carrier(
                 real(&args[0]).unwrap(),

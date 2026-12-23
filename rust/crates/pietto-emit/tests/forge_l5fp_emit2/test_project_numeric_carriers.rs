@@ -745,20 +745,20 @@ fn test_float_equivalence_admits_postgres_keys_and_order_each_finite() {
     ];
     for (name, kind, domain) in carriers {
         let value = realization("Float", storage(kind), domain, None);
-        let admitted = matches!(name, "pg" | "pg_distribution");
+        let admitted = !name.ends_with("_unreviewed");
         assert_eq!(
-            aggregation::group_key_problem(&value, true, false).is_none(),
+            aggregation::group_key_problem(&value, true).is_none(),
             admitted,
             "{name}"
         );
         assert_eq!(
-            aggregation::group_key_problem(&value, false, false).is_none(),
-            name == "pg",
+            aggregation::group_key_problem(&value, false).is_none(),
+            matches!(name, "pg" | "my"),
             "{name}"
         );
         for family in FAMILIES {
-            let keyed = admitted && family == "postgres";
             let own = if family == "postgres" { "pg" } else { "my" };
+            let keyed = admitted && name.starts_with(own);
             assert_eq!(
                 results::distinct_problem(family, &value).is_none(),
                 keyed,
@@ -766,7 +766,7 @@ fn test_float_equivalence_admits_postgres_keys_and_order_each_finite() {
             );
             assert_eq!(
                 results::order_admitted(family, &value),
-                name == own || keyed,
+                name == own || name == "pg_distribution" && family == "postgres",
                 "{name}"
             );
             assert_eq!(
@@ -804,7 +804,8 @@ fn test_float_equivalence_admits_postgres_keys_and_order_each_finite() {
             realization: rows::_bool("postgres", &NOT_NULL),
         }));
         let admissible = |family| joins::full_admissible(&case.ast, &[], Some(&full), family);
-        assert_eq!(admissible("postgres").is_none(), admitted, "{name}");
+        let pg = admitted && name.starts_with("pg");
+        assert_eq!(admissible("postgres").is_none(), pg, "{name}");
         let refused = Some(("PIE-B1003", "full_join_not_admitted"));
         assert_eq!(
             admissible("mysql"),
@@ -822,9 +823,7 @@ fn test_float_equivalence_admits_postgres_keys_and_order_each_finite() {
             (Kind::Intersect, Quantifier::All),
             (Kind::Except, Quantifier::Distinct),
         ] {
-            let expected = admitted
-                || matches!(name, "my" | "my_distribution")
-                || (kind, quantifier) == (Kind::Union, Quantifier::All);
+            let expected = admitted || (kind, quantifier) == (Kind::Union, Quantifier::All);
             let built = setting::resolved_column_realization(
                 kind,
                 quantifier,

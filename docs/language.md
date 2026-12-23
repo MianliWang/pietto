@@ -417,10 +417,11 @@ therefore says what a single file refuses: a source that reads an imported
 name, or has one of the project-only forms above, has no such way.
 
 A single-file table or query can use `select distinct` on direct columns
-of one typed source. PostgreSQL, MySQL and SQLite admit `Int`, `Bool` and
-`Text`. PostgreSQL and SQLite also admit `Float`. PostgreSQL and MySQL
-also admit `Decimal`, `Date`, `Timestamp` and `UUID`. On MySQL a wide text
-key can split the two signs of zero, so a `Float` column is still refused.
+of one typed source. PostgreSQL, MySQL and SQLite admit `Int`, `Bool`,
+`Text` and `Float`. PostgreSQL and MySQL
+also admit `Decimal`, `Date`, `Timestamp` and `UUID`. MySQL SQL writes a
+`select distinct` with a `Float` column as a GROUP BY of its columns
+([MySQL's `Float` keys](#mysql-float-keys)).
 Use the source's comparison rules, including its text collation.
 
 The columns may be nullable, qualified or renamed. For example, after `from orders`,
@@ -683,9 +684,9 @@ the plain SQL:
   would compute for a row that an outer JOIN may leave out, where the column is
   `None`. Such a column is a constant, such as `seen = True` or `-1`, or has a
   value where its fields are `None`, such as `coalesce(v, 0)`. A relation that
-  reads it, at once or through relations that MySQL merges, keeps the plain SQL
-  only where it reads it in one of the ways that MySQL 8.4.12 was seen to read
-  right:
+  reads it, at once or through relations that MySQL merges, or in an `any` over
+  such a relation, keeps the plain SQL only where it reads it in one of the ways
+  that MySQL 8.4.12 was seen to read right:
   - as a whole output, GROUP BY, ORDER BY or window key, or condition;
   - under `is None` or `is not None`, as the argument of an aggregate, but for
     `min` and `max` of a `Date` or `Timestamp`, or of a window function other
@@ -699,15 +700,20 @@ the plain SQL:
   Any other read ends the relation with the line, among them a computed key,
   such as `x.one + 0` or an aggregate, a `min` or `max` window, which MySQL may
   take from the first row of the window where its ORDER BY key is the same
-  expression, a constant within an `any`, and a constant over other constants,
-  such as `-1`, in a condition. So does one of two GROUP BY or ORDER BY keys
+  expression, a constant within an `any`, and in a condition, also that of an
+  `any`, a constant over other constants, such as `-1`, or a column that a
+  relation between computes from one, such as `coalesce(m.low, 0)` for
+  `low = -1`. So does one of two GROUP BY or ORDER BY keys
   that MySQL takes for one, as they are the same constant or the same
   expression after the merges, where the outer JOINs may leave out the row of
   one and not that of the other: `one` and `two` after
   `one = coalesce(s.email, "none")` and `two = s.mail`, where `s` computes
-  `mail` as `coalesce(email, "none")`. A column of the second kind as a key of
+  `mail` as `coalesce(email, "none")`. Two different `Float` keys of PARTITION
+  BY, of one window or of two, count as such keys too, as the SQL
+  [writes them as sums](#mysql-float-keys). A column of the second kind as a key of
   a grouped or windowed relation, or an expression over it as such a key, whose
-  reader tests it gets the line at the end of that relation, or of the derived
+  reader tests it, in a condition of its own or in that of an `any`, gets the
+  line at the end of that relation, or of the derived
   table of its QUALIFY or FULL JOIN, where MySQL would push the test. A
   relation whose outputs with an `any` read no column of its row but constants,
   such as a column `one = 1` of the relation that it reads, counts as one that
@@ -730,13 +736,12 @@ the plain SQL:
   together, such as `p.city != "x" or p.code != "y"` where the relation joins
   the table of `code` to that of `city`. A reader's conjunct does so only for the
   reader's own reads: a read in the relation itself, and the test of a key that
-  MySQL would push into a grouped relation, keep the line. The same line ends a
-  relation whose computed `Float` constant, such as `-1.5`, is the first value
-  of a `nullif` that a reader tests for `None`, which MySQL would take for
-  `None` against a number. It also comes in two places where MySQL reads right:
-  for a constant compared with a column by `!=` or under `not`, and for two
-  keys that are the same expression of two rows of one relation, such as two
-  JOINs of it.
+  MySQL would push into a grouped relation, keep the line. It also comes in
+  places where MySQL reads right, among them a constant
+  compared with a column by `!=` or under `not`, a test of a column that a
+  relation computes from `-1` where MySQL finds the same answer for the row that
+  is left out, and two keys that are the same expression of two rows of one
+  relation, such as two JOINs of it.
 - **`COALESCE(key, key)`**, which is the key, where a statement reads a relation
   that MySQL keeps, such as one with grouping, a limit or windows, more than once
   and compares that column by equality. MySQL would take the hash index that it
@@ -962,7 +967,7 @@ and [DuckDB projects](spec/duckdb-arrow-route-v1.md#admission).
 | `quarter`, `weekday`, `day_of_year`, `iso_year`, `iso_week`, `second`, `microsecond`, `months_between`, `add_months` of a `Timestamp`, `date_trunc` units `quarter`, `week` and `second` ([Expressions](#expressions)) | refused (PIE-B1000) | refused (PIE-B1000) | refused (PIE-B1003 `call_signature_not_admitted`; a unit `date_trunc_unit_not_admitted`; an ORDER BY key `order_expression_not_admitted`) | as PostgreSQL project |
 | `now()` ([Expressions](#expressions)) | `(statement_timestamp() AT TIME ZONE 'UTC')`, in SELECT items and WHERE | `UTC_TIMESTAMP(6)`, in SELECT items and WHERE | emitted, compiled and bound as a template | `UTC_TIMESTAMP(6)` in SELECT items and WHERE, including `date_of(now())` |
 | Always-null numbers, D-12 ([Expressions](#expressions)) | typed NULL casts | typed NULL casts | `Int` arithmetic with `None`; `Float` and `Decimal` refused | as PostgreSQL |
-| `Float` equality ([Float values](#float-values)) | comparisons, GROUP BY and direct-column DISTINCT on one source, set forms in projects only | comparisons and GROUP BY. GROUP BY beside a wide `Text` key may split `-0.0` and `0.0` | comparisons, GROUP BY, DISTINCT, ORDER BY, every set form, window `partition by` and `order by`, `string_agg` order keys and FULL JOIN equalities, also over a window `percent_rank` or `cume_dist` result | comparisons, `same_value`, `in` and `not in`, `nullif`, relation ORDER BY, FULL JOIN equalities, single-column DISTINCT on a finite DOUBLE and every set form, that one also over a window `percent_rank` or `cume_dist` result; GROUP BY of one to three keys in the qualified one-source forms of [Float values](#float-values); the other forms refused (PIE-B1003) |
+| `Float` equality ([Float values](#float-values)) | comparisons, GROUP BY and direct-column DISTINCT on one source, set forms in projects only | comparisons, GROUP BY, direct-column DISTINCT on one source and window keys, with [MySQL's `Float` keys](#mysql-float-keys) | comparisons, GROUP BY, DISTINCT, ORDER BY, every set form, window `partition by` and `order by`, `string_agg` order keys and FULL JOIN equalities, also over a window `percent_rank` or `cume_dist` result | comparisons, `same_value`, `in` and `not in`, `nullif`, relation ORDER BY, FULL JOIN equalities, GROUP BY, DISTINCT, window `partition by` and `order by` and every set form, also over a window `percent_rank` or `cume_dist` result (its relation ORDER BY excepted), with [MySQL's `Float` keys](#mysql-float-keys), but no key, and no set but `union all`, over a value that comes from a `stddev`, `variance`, `pvariance` or `pstdev` result (PIE-B1003) |
 | JOIN aggregates without fan-out ([Aggregates](#aggregates-and-grouping)) | accepted | accepted | accepted | accepted; `sum(Int)` stays PIE-B1004 outside the guarded `SUM` of the [MySQL project sum(Int) forms](#mysql-project-sumint-forms), the S03 JOIN and two-level forms and MC's JOIN families among them |
 | Top-level constants and `--set` ([Top-level constants](#top-level-constants)) | literals; `DATE '...'`, `TIMESTAMP '...'` | as PostgreSQL; a `Timestamp` always with six fractional digits, a `DATETIME(6)` | literals; `CAST('...' AS pg_catalog.date)`, `CAST('...' AS pg_catalog.timestamp)` ([Constants in projects](#constants-in-projects)) | literals; `CAST('...' AS DATE)`, `CAST('...' AS DATETIME(6))` |
 | Project aggregate arguments ([Aggregates](#aggregates-and-grouping)): `count`/`count_distinct` of `Text`, `Bool`, `Float`, `Decimal`; `min`/`max` of `Float`, `Decimal`; `sum`/`avg` of `Float`; a row expression argument (`sum(qty * 2)`) | emitted (unchanged) | emitted (unchanged) | emitted, also an argument holding a scalar call over JOIN rows (`count(lower(r.label))`); direct `sum(Decimal(p, s))` emits as checked `numeric(p + 19, s)` only for `p + 19 <= 65`; Decimal `avg` and other Decimal sum shapes stay PIE-B1004 | as PostgreSQL for a single finite DOUBLE in `count_distinct` and for signed integer arithmetic such as `sum(qty * 2)`. Float `sum` and `avg` of a column are [Float totals](#float-totals). Decimal `sum` requires a single whole-source sum, a non-null unique `Int` key and `p <= 43`. A direct `sum(Int)` needs a [guarded form](#mysql-project-sumint-forms) |
@@ -1459,19 +1464,34 @@ value.
   `-0.0` and `0.0` are different literals and different bindings, which
   compare equal.
 
-Single-file GROUP BY over a Float keeps the target's own GROUP BY, which puts
-`-0.0` and `0.0` in one group and shows one member's sign as the key. On
-MySQL a single-file GROUP BY that groups a Float together with a wide Text key
-can put `-0.0` and `0.0` in different groups (observed on MySQL 8.4.12 beside
-a `VARCHAR(1000)` or wider key; a `VARCHAR(64)` key merged them). Project
-emission refuses those MySQL forms instead (see
-[project SQL emission](project-package.md#project-sql-emission)). In both
-modes a MySQL session that sets `internal_tmp_mem_storage_engine` to `MEMORY`,
-which is not the default, keeps `-0.0` and `0.0` apart in GROUP BY and
-DISTINCT, and a GROUP BY, DISTINCT or UNION over a `DOUBLE` column that holds both
-can end with error 1062 (`Duplicate entry`) once its table goes to disk, where one
-unique key takes them for one value.
+GROUP BY, DISTINCT and PARTITION BY over a Float keep the target's own clause
+on PostgreSQL, DuckDB and SQLite, which puts `-0.0` and `0.0` in one group and
+shows one member's sign as the key.
 
+<a id="mysql-float-keys"></a>**MySQL's `Float` keys.** MySQL 8.4.12 can keep
+`-0.0` and `0.0` apart in an internal temporary table: beside a
+`VARCHAR(1000)` or wider key, and in a session that sets
+`internal_tmp_mem_storage_engine` to `MEMORY`, which is not the default. So the
+MySQL SQL of both modes gives such a table one zero:
+
+- a GROUP BY or PARTITION BY key `x` is written `x + 0e0`, which turns `-0.0`
+  into `0.0` and keeps every other value. A `Float` that MySQL holds as a
+  `DECIMAL`, such as a column `half = 1.5` of a relation of the file, has one
+  zero and stays a plain key;
+- an output that shows the GROUP BY key is `ANY_VALUE(x)`, the value of some
+  row of the group, so a group whose rows are all `-0.0` shows `-0.0`; a
+  single-file `having` reads the key as `MIN(x)`;
+- a `select distinct` with a Float column is the GROUP BY of all its columns,
+  written the same way, and so is a Float in a single-file
+  `count_distinct(a, b)`;
+- ORDER BY keys, of a relation and of a window, get no `+ 0e0`, as MySQL's
+  sort key writes both zeros alike. In a statement that groups by `x`, a
+  `select distinct` included, an ORDER BY, that of a window too, reads
+  `ANY_VALUE(x)`; elsewhere it reads `x`.
+
+MySQL cannot read the groups of `x + 0e0` from an index on `x`. In a
+measurement of 200,000 rows a GROUP BY of an indexed column took 54 ms in place
+of 24 ms, and one of a column without an index 64 ms in place of 63 ms.
 <a id="mysql-float-equality"></a>MySQL compares two Float columns by value, but
 it finds a Float in a temporary table in `MEMORY` by its bits, where `-0.0` and
 `0.0` differ, and a semijoin that it stores in one beside a `VARCHAR(1000)` key
@@ -1519,30 +1539,34 @@ of the row outside before the `any`: `a.x == 0.0 and any(o.id == a.id for o in b
 keeps its column. Any other ordering comparison finds nothing by its bits and
 keeps the column.
 
-MySQL deduplicates GROUP BY rows in an internal temporary table, which kept
-`-0.0` and `0.0` apart beside a `VARCHAR(1000)` key. MySQL project emission
-therefore emits a Float GROUP BY key only in the forms its native
-qualification matched under this contract (since `0.1.12`, Phase77 S07): a
-query over one source that groups by the keys and selects exactly those keys in
-that order and then `count()`. The keys are different fields read
-directly, as `x`, `x, y` or `x, k, y`, where `x` and `y` are Float fields
-both non-null or both nullable and `k` is a NOT NULL binary `Text` field of
-width 64. The statement holds nothing else: no other select item,
-aggregate, clause, JOIN or upstream query, no header parameter, no `let` (a
-relation alias included, read or not), no named window and no `def` call;
-fields it does not read and the source's unique keys do not matter. One or
-two of the Float keys may each be a `let` over one `+`, `-` or `*` of that
-field and a literal, or over its `-` (`let k = w * 2.0`, `group by k`), with
-no other `let`: the statement with each such key replaced by its field must
-be one of these forms. Every other Float key
-keeps PIE-B1003
-`group_key_type_not_admitted`: a wider, narrower or
-nullable `Text` key, other keys or key orders, another select item or
-clause, and a window `percent_rank` or `cume_dist` result. MySQL emits
-DISTINCT over a single finite DOUBLE and `count_distinct(x)` over such a
-field. A composite key containing a Float and a Float window key stay
-refused. A statement of these forms that emission refuses for another reason reports the blockers it has
-without the forms, this PIE-B1003 included.
+MySQL project emission emits a Float key of GROUP BY, `select distinct`,
+`partition by` and a window's `order by` wherever PostgreSQL project emission
+does, but for the keys of the next paragraph, with the
+[keys above](#mysql-float-keys): beside any other key, in any
+order, under JOINs, HAVING, QUALIFY and named windows, over an upstream query,
+and for a window `percent_rank` or `cume_dist` result. The forms matched
+PostgreSQL 18.6 on MySQL 8.4.12 under 30 settings, `MEMORY` tables and tables
+forced to disk among them. What the program holds beside the key keeps its own
+rules, those of its [arithmetic](#mysql-float-arithmetic-cell) among them. A key over a Float `sum` or `avg` can
+group rows on one database that differ in the last digits on the other, as
+[rounding follows the order of the rows](#float-totals). `count_distinct(x)`
+reads one Float field. A project `count_distinct(x, y)` with a Float and a
+relation ORDER BY of a `percent_rank` or `cume_dist` result stay refused.
+
+A `Float` key that comes from a `stddev`, `variance`, `pvariance` or `pstdev`
+result is refused in a MySQL project, PIE-B1003 `variance_key_not_admitted` at
+the key: read as it is, through other relations, JOINs, UNION ALL or a `scalar`
+read, or within a computed `Float`, such as `coalesce(v, 0.0)`, `v / 2.0`,
+`max(v)`, `lag(v)` or `1.0 if v > 0.5 else 0.0`, whose test reads it, or a
+window whose PARTITION BY or ORDER BY does. So is a
+UNION DISTINCT, INTERSECT or EXCEPT with such a `Float` column. Each
+database sums the squares in its own way. Ten rows of `0.1` have the deviation
+`0` on MySQL and about `9e-18` on PostgreSQL, so two groups that are equal on
+one can differ on the other. Take the GROUP BY key of the relation that
+computes the deviation instead. A `select distinct` of the one column,
+`count_distinct(v)`, a relation's ORDER BY and a key of another type, such as
+the test `v > 0.5` itself, emit as before, and so does a single file; their
+rows can differ between the databases in the same way.
 
 <a id="mysql-float-arithmetic-cell"></a><a id="mysql-float-wider-cells"></a>MySQL
 emits `Float` `+`, `-`, `*` and the signs wherever PostgreSQL does, in a project
@@ -1550,9 +1574,8 @@ and in a single file: in a SELECT item, a `let`, a WHERE, a JOIN's `on`, an
 ORDER BY key (in a project, one that names a `let`), a `qualify`, a function or
 aggregate argument or a `def`, over any relation, nested in one another and beside any
 other form (`x + y`, `-(x * y) - 1.0`, `let t = x * 2.0`, `where t + y > 0.0`). In an
-earlier release a project admitted a list of statements only. What MySQL refuses of any
-computed `Float` stays refused by its own rule, whatever the value is made of: a
-window key, and a GROUP BY or DISTINCT key beside another key.
+earlier release a project admitted a list of statements only. So does a
+[key](#mysql-float-keys) of GROUP BY, DISTINCT or a window that such an operation computes.
 
 MySQL's own `+`, `-` and `*` raise error 1690 (SQLSTATE 22003) where a result
 leaves binary64, as PostgreSQL raises 22003. Where a product of two non-zero
@@ -2543,7 +2566,9 @@ copies of each row with `ROW_NUMBER() OVER (PARTITION BY x + 0e0, k) AS n` and
 group by `n` too. A Float column shows the value of some member of its group,
 as on PostgreSQL, so a class of `-0.0` and `0.0` can show either. Such a set
 needs no copy behind a LIMIT, and a filter on a column that is no Float goes
-into each operand.
+into each operand. A set whose Float column
+[comes from a deviation](#float-values) stays refused, PIE-B1003
+`variance_key_not_admitted`.
 Project emission keeps an `Int` set column only when its operands have
 one physical width, and refuses one whose operands differ with PIE-B1002
 `set_column_storage_mismatch`, with one MySQL exception: a
@@ -2593,11 +2618,10 @@ missing or unpropagated Decimal parameters fail closed. Any, Bytes and Json are
 unsupported. Float, resolved Float aliases, finite Float literals and computed,
 aggregate and window Float results compare by Float equality: each DISTINCT
 class merges `-0.0` with `0.0` and shows one member's value
-([Float values](#float-values)). PostgreSQL emits Float DISTINCT. MySQL admits it
-for one column with a finite DOUBLE representation. A second column can
-change the result, as MySQL has kept signed zeros apart beside a wide key.
-A distribution window result has a different representation and stays
-refused. Both targets also support Float `min`, `max` and single-field
+([Float values](#float-values)). Both targets emit Float DISTINCT, over a
+distribution window result too; MySQL writes it as a GROUP BY
+([MySQL's `Float` keys](#mysql-float-keys)).
+Both targets also support Float `min`, `max` and single-field
 `count_distinct` under the same equality law. Other Float
 operations retain existing behavior.
 
@@ -5067,10 +5091,8 @@ Which rows a target computes stays its choice, as for a
 A MySQL project emits such a `/` of two finite `DOUBLE` values wherever the value
 may stand, and nested as [a product](#mysql-float-arithmetic-cell) is. An operand
 that a product's guard cannot read again is refused here too, with the same
-PIE-B1003 words. A quotient stays refused where MySQL admits no computed
-`Float`, such as a GROUP BY or window key. Give an operand that is refused a
-name. In a SELECT item, a `where` or another `let`, a `let` names it, also where
-it holds `any(...)`:
+PIE-B1003 words. Give an operand that is refused a name. In a SELECT item, a
+`where` or another `let`, a `let` names it, also where it holds `any(...)`:
 
 ```pietto PIE-S2346
 query scaled(rate: Float):
@@ -6370,9 +6392,11 @@ of a `NULLIF` takes a first value so computed for NULL when the second is a
 number of another MySQL type. A single file therefore writes a `nullif` whose
 first value is a number computed from constants, such as `-1.5` or `len("ab")`,
 as `COALESCE(NULLIF(a, b))`, which is the same value. A project needs no such
-form, as it casts both values to one type. A single file does not yet repair a
-first value that reads such a constant through a field of an earlier table, as
-in `k = -1.5`: MySQL merges that table into the query.
+form, as it casts both values to one type. MySQL
+[merges a table](#relations-of-a-file-on-mysql) without groups, a limit or
+windows into the query that reads it, so its column `k = -1.5` is such a
+constant there too, also through further tables and in an `any`: `nullif(k, x)`
+gets the form, and so does `nullif(k + 1.0, x)`, also for `k = 1.5`.
 
 `in`/`not in`, `not`,
 conditional expressions, `like`/`not like` with `ESCAPE '!'`, and inclusive comparison chains
@@ -7799,7 +7823,8 @@ also emits `count` and `count_distinct` of a `Text`, `Bool`, `Float` or
 `Decimal` value and `min` and `max` of a `Float` or `Decimal` value, under the
 GROUP BY key law (`-0.0` and `0.0` are one distinct value; an extreme of equal
 values may be either member). MySQL requires a single finite DOUBLE for a
-Float distinct count. A Float in a composite DISTINCT key remains unsupported.
+Float distinct count, so a project `count_distinct(x, y)` with a Float remains
+unsupported there.
 The [window rules](#windows) specify which direct fields also support `count`,
 `min` and `max` in a frame.
 
@@ -7879,9 +7904,10 @@ R13 law of `count_distinct(x)`: on PostgreSQL also `Text`, `Bool`, `Float`
 and `Decimal` fields under the GROUP BY key law), also over JOIN rows.
 Without the `CASE`, `COUNT(DISTINCT (a, b))` would count a row such as
 `(NULL, 'x')`, which MySQL skips. Single-file MySQL emits MySQL's own
-`COUNT(DISTINCT a, b)`, which skips a row in which any field is NULL and
-counts `-0.0` and `0.0` as one value, as a two-database differential
-measured. MySQL projects emit `COUNT(DISTINCT a, b)` for direct signed
+`COUNT(DISTINCT a, b)`, which skips a row in which any field is NULL, and
+writes a `Float` field `x` as `x + 0e0`, so that `-0.0` and `0.0` count as one
+value ([MySQL's `Float` keys](#mysql-float-keys)). MySQL projects emit
+`COUNT(DISTINCT a, b)` for direct signed
 `Int`, `Bool` and `Text` fields. Each text field must be a `VARCHAR` or `CHAR`
 column in `utf8mb4_0900_bin` and NO PAD, so `'ab'` and `'ab '` count as two in a
 `VARCHAR` column; a `CHAR` column holds [no text that ends in a space](#text-values).
@@ -8906,8 +8932,8 @@ and never supplies source-row grain. It passes the same comparison-domain check
 as a field key: Int keys use the LET site's proven range, Decimal keys keep the
 value's exact precision and scale, Bool and Text keys keep their comparison
 domains, and Float keys compare by Float equality, so a key may show a zero
-sign some of its members do not have. Project emission emits a Float key on
-PostgreSQL, and on MySQL in the forms of [Float values](#float-values). Grouped result ordering may name the
+sign some of its members do not have. Project emission emits a computed Float
+key where it emits the computation ([Float values](#float-values)). Grouped result ordering may name the
 key's selected output; without JOIN inputs a `having` reference to that
 output keeps its existing rejection. With JOIN inputs the key records every JOIN
 side its value reads, including both sides of `agg.rid > r.rid`, but it never
@@ -9383,9 +9409,15 @@ selected window of the query reads and cannot consume a selected window
 result: under GROUP BY, the selected keys and aggregates by their output
 names. A name that such an output shares with an input field whose value it
 is not, such as `cat` for `cat = max(price)` grouped by `cat`, is ambiguous
-there too (PIE-S2102), in a hidden or a selected window. Over JOIN rows a name
-that several inputs have is PIE-S2335 there, whatever the output holds; give the
-output another name. In an EXPLICIT_MODULES project, the existing query-block rule remains:
+there too (PIE-S2102), in a hidden or a selected window. An aggregate window
+without a JOIN also reads a key that is selected under its field's name by the
+qualified name, as `max(items.price)` does for `price`; that of another output,
+such as `items.n` for `n = count()`, is PIE-S2102 (`Unknown field: items.n`).
+In a query without a JOIN a project reads all these names as a single file
+does. Over a JOIN whose inputs share the field's name it is PIE-S2335 with the
+qualified names, such as `Ambiguous field: cat; write a.cat or b.cat`, also
+where the output is one of those fields; give the output another name. In an
+EXPLICIT_MODULES project, the existing query-block rule remains:
 only selected window results form QUALIFY's selected namespace. A hidden
 window in a project query with aggregates and no GROUP BY, also over JOIN
 rows, is the same PIE-S2103 as in a single file (`a query with aggregates and

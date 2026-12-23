@@ -34,6 +34,11 @@ pub(super) fn column_label(column: &RowColumn) -> Check<&str> {
 }
 
 impl RowBytes<'_> {
+    /// Whether MySQL compares this key as a Float: with ` + 0e0`, and shown by ANY_VALUE.
+    pub(super) fn float_key(&self, read: &rows::StageColumn) -> bool {
+        self.family == "mysql" && (read.realization.as_ref()).is_some_and(|r| r.tag == "Float")
+    }
+
     pub(super) fn select(&mut self, body: &RowBody) -> Check<()> {
         let _frame = crate::frames::enter("select");
         let scan = &body.scan;
@@ -106,11 +111,19 @@ impl RowBytes<'_> {
             };
             match (carried, column) {
                 (Some((roles, input_port, read)), _) => {
+                    let float =
+                        matches!(column, RowColumn::AggregateKey(_)) && self.float_key(read);
+                    if float {
+                        self.syn("float_key_open", &export, "ANY_VALUE(")?;
+                    }
                     self.char_open(read.char_source(), &export)?;
                     self.ident(roles[0], &input_port, alias)?;
                     self.syn(roles[1], &export, ".")?;
                     self.ident(roles[2], &sub(&read.terminal), &read.name)?;
                     self.char_close(read.char_source(), &export)?;
+                    if float {
+                        self.syn("float_key_close", &export, ")")?;
+                    }
                 }
                 (None, RowColumn::AggregateValue(c)) => {
                     if let Some((_, layout)) = &ranked {
@@ -265,6 +278,9 @@ impl RowBytes<'_> {
                             self.syn("grouping_qualifier", &key, ".")?;
                             self.ident("grouping_column", &sub(&read.terminal), &read.name)?;
                             self.char_close(read.char_source(), &key)?;
+                            if self.float_key(read) {
+                                self.syn("float_key_zero", &key, " + 0e0")?;
+                            }
                             self.span("grouping", &key, start);
                         }
                     }

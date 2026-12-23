@@ -140,11 +140,14 @@ pub fn distinct_problem(
     family: &str,
     realization: &crate::_project::project_sql_emission_rows::Realization,
 ) -> Option<&'static str> {
-    use crate::_project::project_sql_emission_rows::{dict, dict_eq, float_carrier, microseconds};
+    use crate::_project::project_sql_emission_rows::{
+        dict, dict_eq, extended_expressions, float_carrier, microseconds,
+    };
     let postgres = family == "postgres";
     let tag = realization.tag.as_str();
     if !DISTINCT_TAGS.contains(&tag)
-        || tag == "Float" && !(postgres && float_carrier(realization, Some(family), true))
+        || tag == "Float"
+            && !(extended_expressions(family) && float_carrier(realization, Some(family), true))
     {
         return Some("distinct_field_not_admitted");
     }
@@ -184,24 +187,6 @@ pub fn distinct_problem(
         }
         _ => None,
     }
-}
-
-/// MySQL can split signed zeros when a wide sibling forces a temporary
-/// table hash. Compare a finite DOUBLE only as the entire DISTINCT key.
-pub(super) fn distinct_key_problem(
-    family: &str,
-    realization: &crate::_project::project_sql_emission_rows::Realization,
-    width: usize,
-) -> Option<&'static str> {
-    use crate::_project::project_sql_emission_rows as rows;
-    if width == 1
-        && family == "mysql"
-        && rows::extended_expressions(family)
-        && rows::float_carrier(realization, Some(family), false)
-    {
-        return None;
-    }
-    distinct_problem(family, realization)
 }
 
 /// A plan port a result column or a carried group names (`export`, `projection_port`,
@@ -1376,8 +1361,7 @@ pub fn build_result_body(
                     // A nested DISTINCT field (D73.05): PostgreSQL compares its count and
                     // arrays by their decoded elements.
                     if group_of(read).is_none()
-                        && let Some(detail) =
-                            distinct_key_problem(&request.family, read.realization(), fields.len())
+                        && let Some(detail) = distinct_problem(&request.family, read.realization())
                     {
                         return problem("PIE-B1003", detail, &field.r#ref, location);
                     }
@@ -2184,9 +2168,7 @@ pub fn build_compiled_result_body(
             // whole (`nested_result`).
             let refused = match &column.column().realization {
                 None => request.family != "postgres",
-                Some(realization) => {
-                    distinct_key_problem(&request.family, realization, columns.len()).is_some()
-                }
+                Some(realization) => distinct_problem(&request.family, realization).is_some(),
             };
             if refused {
                 return fail("COMPILED_DISTINCT_DOMAIN");

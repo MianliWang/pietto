@@ -2,7 +2,9 @@
 
 A MySQL project now emits `union distinct`, `intersect` and `except`, with
 `distinct` or `all`, over rows that hold a `Float`, a `percent_rank` or
-`cume_dist` result included. PostgreSQL emitted them before; MySQL refused
+`cume_dist` result included, but not one that comes from a `stddev`,
+`variance`, `pvariance` or `pstdev` result (PIE-B1003
+`variance_key_not_admitted`). PostgreSQL emitted them before; MySQL refused
 them (PIE-B1003 `set_row_types_not_admitted`).
 
 ```pietto

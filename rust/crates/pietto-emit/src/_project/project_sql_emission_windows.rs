@@ -205,7 +205,8 @@ pub const ORDER_TAGS: &[&str] = &["Int", "Bool", "Text", "Decimal", "Timestamp",
 /// py: `_project/project_sql_emission_windows.py:134`
 pub fn order_key_admitted(realization: &Realization, family: &str) -> bool {
     if realization.tag == "Float" {
-        return family == "postgres" && rows::float_carrier(realization, Some(family), true);
+        return rows::extended_expressions(family)
+            && rows::float_carrier(realization, Some(family), true);
     }
     if realization.tag == "UUID" {
         return grouping::grouping_problem(realization).is_none();
@@ -218,7 +219,8 @@ pub fn order_key_admitted(realization: &Realization, family: &str) -> bool {
 /// py: `_project/project_sql_emission_windows.py:150`
 pub fn partition_key_admitted(realization: &Realization, family: &str) -> bool {
     if realization.tag == "Float" {
-        return family == "postgres" && rows::float_carrier(realization, Some(family), true);
+        return rows::extended_expressions(family)
+            && rows::float_carrier(realization, Some(family), true);
     }
     ORDER_TAGS.contains(&realization.tag.as_str())
         && !rows::TEMPORAL.contains(&realization.tag.as_str())

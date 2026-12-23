@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use indexmap::IndexMap;
-use pietto_ast::ast_nodes::Ast;
+use pietto_ast::ast_nodes::{Ast, Span};
 use pietto_plan::_project::project_sql_plan::{
     ProjectSQLDefinition, ProjectSQLPlan, ProjectSQLPlanRef as Ref, ProjectSQLPort,
     ProjectSQLSelectBlock, entry_owner,
@@ -34,6 +34,8 @@ use pietto_plan::_project::project_sql_plan_expressions::{
 
 use crate::_project::project_sql_emission_ast::{OrCompiled, SQLSymbol};
 use crate::_project::project_sql_emission_rows::{self as rows, Realization};
+use crate::_project::project_sql_emission_scopes as scopes;
+use crate::_project::project_sql_emission_sets as sets;
 use crate::py::BoolOrStr;
 use pietto_plan::_project::project_sql_plan::CompiledSQLPort;
 use pietto_project_base::_project::project_compiled_schema::{Address, Record, SchemaError, Value};
@@ -574,20 +576,207 @@ pub fn grouping_problem(realization: &Realization) -> Problem {
 }
 
 /// py: `_project/project_sql_emission_aggregation.py:434`
-pub fn group_key_problem(
-    realization: &Realization,
-    distribution: bool,
-    float_key_cell: bool,
-) -> Problem {
+pub fn group_key_problem(realization: &Realization, distribution: bool) -> Problem {
     if realization.tag != "Float" {
         return grouping_problem(realization);
     }
-    if rows::float_carrier(realization, Some("postgres"), distribution)
-        || (float_key_cell && rows::float_carrier(realization, Some("mysql"), false))
-    {
+    if (["postgres", "mysql"].iter()).any(|family| {
+        rows::extended_expressions(family)
+            && rows::float_carrier(realization, Some(family), distribution)
+    }) {
         return None;
     }
     problem("PIE-B1003", "group_key_type_not_admitted")
+}
+
+/// Where a GROUP BY key stands.
+fn group_key_span(ast: &Ast, key: &ProjectSQLGroupKey) -> Span {
+    use pietto_plan::_project::project_sql_plan_aggregation::GroupKey as K;
+    let item = match &key.source {
+        K::ProjectGroupKeyFact(f) => f.item,
+        K::ProjectComputedGroupKeyFact(f) => f.item,
+        K::ProjectJoinedGroupKeyOccurrence(f) => f.item,
+        K::ProjectJoinedComputedGroupKeyOccurrence(f) => f.item,
+    };
+    ast.get(item).span.clone()
+}
+
+/// Whether a GROUP BY key is a Float.
+fn is_float_key(key: &ProjectSQLGroupKey) -> bool {
+    use pietto_plan::_project::project_sql_plan_aggregation::GroupKey as K;
+    let name = match &key.source {
+        K::ProjectGroupKeyFact(f) => &f.input_field.resolved_type.name,
+        K::ProjectComputedGroupKeyFact(f) => &f.value_type.resolved_type.name,
+        K::ProjectJoinedGroupKeyOccurrence(f) => &f.value_type.resolved_type.name,
+        K::ProjectJoinedComputedGroupKeyOccurrence(f) => &f.value_type.resolved_type.name,
+    };
+    name == "Float"
+}
+
+/// The Float keys of GROUP BY, DISTINCT and windows of a MySQL statement, and the Float columns of
+/// its set operations but UNION ALL, that are computed from a deviation or variance, also by a test
+/// of one, each with its place. PostgreSQL and MySQL sum the squares in their own ways: ten rows of
+/// 0.1 have the deviation 0 on MySQL and about 1e-17 on PostgreSQL, so the two would put other rows
+/// into one group. A DISTINCT of one column and a key of another type emitted before these keys and
+/// do still.
+pub fn mysql_variance_keys<'p>(ast: &Ast, plan: &'p ProjectSQLPlan) -> Vec<(&'p Arc<Ref>, Span)> {
+    use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression as E;
+    use pietto_project_core::_project::window_semantics::WindowDependencyRole as Role;
+    use pietto_project_core::py::ProjectCompletedOutputFieldOrProjectRowEquivalenceInput as Selected;
+    let mut pending: Vec<&Arc<Ref>> = (plan.aggregates.iter())
+        .filter(|value| {
+            function_name(ast, &value.source)
+                .is_some_and(|name| SPREAD_FUNCTIONS.contains(&name.as_str()))
+        })
+        .map(|value| &value.r#ref)
+        .collect();
+    if pending.is_empty() {
+        return Vec::new();
+    }
+    // Each (value, what reads it). The ports of a query's results read the projections themselves.
+    let mut reads: Vec<(&Arc<Ref>, &Arc<Ref>)> = Vec::new();
+    reads.extend(
+        plan.stage_ports
+            .iter()
+            .map(|port| (&port.source, &port.r#ref)),
+    );
+    reads.extend(
+        plan.join_ports
+            .iter()
+            .map(|port| (&port.source, &port.r#ref)),
+    );
+    reads.extend(
+        plan.result_ports
+            .iter()
+            .map(|port| (&port.source, &port.r#ref)),
+    );
+    reads.extend(
+        (plan.input_ports.iter())
+            .filter_map(|port| Some((port.producer_port.as_ref()?, &port.r#ref))),
+    );
+    reads
+        .extend((plan.result_exports.iter()).map(|export| (&export.port, &export.canonical.r#ref)));
+    reads.extend(
+        (plan.projections.iter())
+            .flat_map(|item| [(&item.expression, &item.r#ref), (&item.r#ref, &item.export)]),
+    );
+    reads.extend(
+        (plan.aggregate_projections.iter())
+            .flat_map(|item| [(&item.input, &item.r#ref), (&item.r#ref, &item.export)]),
+    );
+    reads.extend(
+        (plan.window_projections.iter())
+            .flat_map(|item| [(&item.input, &item.r#ref), (&item.r#ref, &item.export)]),
+    );
+    reads.extend(
+        plan.let_values
+            .iter()
+            .map(|value| (&value.expression, &value.r#ref)),
+    );
+    reads.extend(plan.group_keys.iter().map(|key| (&key.input, &key.r#ref)));
+    reads.extend((plan.set_inputs.iter()).map(|input| (&input.binding.r#ref, &input.r#ref)));
+    reads.extend((plan.set_columns.iter()).flat_map(|column| {
+        column
+            .value_inputs
+            .iter()
+            .map(|input| (input, &column.output))
+    }));
+    for value in &plan.aggregates {
+        reads.extend(
+            value
+                .arguments
+                .iter()
+                .map(|argument| (argument, &value.r#ref)),
+        );
+    }
+    // A window's keys decide its value as its arguments do.
+    reads.extend(
+        (plan.window_uses.iter()).filter_map(|item| Some((item.input.as_ref()?, &item.window))),
+    );
+    for expression in &plan.expressions {
+        if let Some(port) = scopes::expression_port(expression) {
+            reads.push((port, expression.r#ref()));
+        }
+        // The column of another relation that a `scalar`, an `in` or a field within an `any` reads.
+        let (block, position) = match expression {
+            E::ProjectSQLRelationScalar(scalar) => (Some(&scalar.r#use), None),
+            E::ProjectSQLRelationMembership(test) => (Some(&test.r#use), None),
+            E::ProjectSQLAnyReference(field) => (field.r#use.as_ref(), field.position),
+            _ => (None, None),
+        };
+        if let Some(block) = block
+            && let Some(item) =
+                (plan.expression_block_uses.iter()).find(|item| Arc::ptr_eq(&item.r#ref, block))
+            && let Some(column) = position.or(item.edge.column)
+        {
+            let exports = &plan.bindings.definitions[item.producer.position as usize].exports;
+            reads.push((&exports[column as usize].r#ref, expression.r#ref()));
+        }
+        // The field of an outer row that a let with `capture` lines reads.
+        if let E::ProjectSQLCapturedField(field) = expression {
+            for capture in plan.captures.iter() {
+                let fields = capture.edge.fields.iter().zip(&capture.ports);
+                reads.extend(
+                    fields
+                        .filter(|(position, _)| {
+                            Arc::ptr_eq(&capture.r#ref, &field.capture)
+                                && **position == field.position
+                        })
+                        .map(|(_, port)| (port, &field.r#ref)),
+                );
+            }
+        }
+    }
+    reads.extend((plan.operands.iter()).map(|operand| (&operand.child, &operand.parent)));
+    let mut readers: HashMap<&Arc<Ref>, Vec<&Arc<Ref>>> = HashMap::new();
+    for (value, reader) in reads {
+        readers.entry(value).or_default().push(reader);
+    }
+    let mut found: HashSet<&Arc<Ref>> = HashSet::new();
+    while let Some(value) = pending.pop() {
+        if found.insert(value) {
+            pending.extend(readers.get(value).into_iter().flatten());
+        }
+    }
+    let mut keys: Vec<_> = (plan.group_keys.iter())
+        .filter(|key| is_float_key(key) && found.contains(&key.input))
+        .map(|key| (&key.r#ref, group_key_span(ast, key)))
+        .collect();
+    for field in plan
+        .quotient_fields
+        .iter()
+        .filter(|field| found.contains(&field.input))
+    {
+        let width = plan.distincts[field.distinct.position as usize]
+            .fields
+            .len();
+        if let Selected::ProjectCompletedOutputField(selected) = &field.equivalence.selected
+            && width > 1
+            && selected.field.resolved_type.name == "Float"
+        {
+            keys.push((&field.r#ref, ast.get(selected.item).span.clone()));
+        }
+    }
+    for column in &plan.set_columns {
+        let body = &plan.set_bodies[column.body.position as usize];
+        if body.requires_equivalence
+            && column.source.resolved_type.name == "Float"
+            && column.inputs.iter().any(|input| found.contains(input))
+            && let Some(span) = sets::set_body_span(ast, body)
+        {
+            keys.push((&column.r#ref, span));
+        }
+    }
+    for item in &plan.window_uses {
+        if let (Role::WindowPartition | Role::WindowOrder, Some(input)) = (item.role, &item.input)
+            && found.contains(input)
+            && (item.value_type.iter()).any(|value| value.resolved_type.name == "Float")
+            && let Some(span) = ast.node(item.expression.raw()).span()
+        {
+            keys.push((&item.window, span.clone()));
+        }
+    }
+    keys
 }
 
 /// py: `_project/project_sql_emission_aggregation.py:455`
@@ -1628,7 +1817,7 @@ pub fn resolved_argument_problem(
         if family == "mysql" && tag == "Float" {
             return mysql_float_argument_problem(function, realization);
         }
-        return group_key_problem(realization, false, false);
+        return group_key_problem(realization, false);
     }
     if COUNTING_FUNCTIONS.contains(&function) && matches!(tag, "Timestamp" | "Date" | "UUID") {
         return grouping_problem(realization);
@@ -2843,12 +3032,7 @@ pub fn build_compiled_stage(
                 }
                 _ => return fail("COMPILED_GROUP_KEY"),
             };
-            let float_key_cell = pietto_project_core::_project::project_completed_semantics::compiled_float_key_admitted(
-                &crate::ports::CompletionPortImpl,
-                records,
-                Some(&key.realization),
-            )?;
-            if group_key_problem(&key.realization, true, float_key_cell).is_some() {
+            if group_key_problem(&key.realization, true).is_some() {
                 return fail("COMPILED_GROUP_KEY");
             }
             let read = key.column.clone();
@@ -2911,7 +3095,7 @@ pub fn build_compiled_stage(
                 || string_agg_argument_problem(&realized(argument, "postgres")).is_some()
                 || string_agg_argument_problem(&realized(&delimiters[0], "postgres")).is_some()
                 || order_by.iter().any(|order| {
-                    group_key_problem(&realized(&order.value, "postgres"), true, false).is_some()
+                    group_key_problem(&realized(&order.value, "postgres"), true).is_some()
                         || !directed(order)
                 })
         } else if FILTERED_FUNCTIONS.contains(&function) {
@@ -3180,7 +3364,7 @@ pub fn result_value(source: &Aggregate) -> Option<(String, BoolOrStr)> {
 /// `first` or `last` key orders like a relation ORDER BY key (R19).
 pub fn order_key_problem(function: &str, family: &str, realization: &Realization) -> Problem {
     if function == "string_agg" {
-        return group_key_problem(realization, true, false);
+        return group_key_problem(realization, true);
     }
     if family == "mysql" {
         // Only the keys the S13 qualification ordered by (`ranked_key`).
@@ -3401,16 +3585,6 @@ pub fn build_stage(
     // in its cell, or (MC G8) a chain of levels, whose every sum is, asked once.
     let mysql_s03 = family == "mysql"
         && (rows::mysql_s03_statement(ast, request) || rows::mysql_g8_statement(ast, request));
-    let key_span = |key: &ProjectSQLGroupKey| {
-        use pietto_plan::_project::project_sql_plan_aggregation::GroupKey as K;
-        let item = match &key.source {
-            K::ProjectGroupKeyFact(f) => f.item,
-            K::ProjectComputedGroupKeyFact(f) => f.item,
-            K::ProjectJoinedGroupKeyOccurrence(f) => f.item,
-            K::ProjectJoinedComputedGroupKeyOccurrence(f) => f.item,
-        };
-        Some(ast.get(item).span.clone())
-    };
     for (index, key) in keys.iter().enumerate() {
         let export = &exports[index];
         let Some(read) = available.get(&key.input) else {
@@ -3438,7 +3612,7 @@ pub fn build_stage(
                         "PIE-B1003",
                         "group_key_type_not_admitted",
                         &key.r#ref,
-                        key_span(key),
+                        Some(group_key_span(ast, key)),
                     );
                 }
                 let port = PortObject::Stage(export.clone());
@@ -3468,9 +3642,8 @@ pub fn build_stage(
                 None,
             );
         }
-        let float_key_cell = rows::mysql_float_key_admitted(ast, request, realization);
-        if let Some((code, detail)) = group_key_problem(realization, true, float_key_cell) {
-            return refuse(&code, &detail, &key.r#ref, key_span(key));
+        if let Some((code, detail)) = group_key_problem(realization, true) {
+            return refuse(&code, &detail, &key.r#ref, Some(group_key_span(ast, key)));
         }
         let label = format!("c{index}");
         let mut column = (*read).clone();

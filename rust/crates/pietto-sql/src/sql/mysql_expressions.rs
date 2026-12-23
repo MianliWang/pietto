@@ -842,7 +842,7 @@ fn compares_as_double(arguments: &[ExpressionIR], argument: &ExpressionIR) -> bo
     };
     let is_first = node_id(argument) == node_id(first);
     !is_literal(argument)
-        && !is_computed_once(argument)
+        && !is_computed_once(argument, &|_| false)
         && compared(argument) != Some(Operand::Double)
         && is_mysql_double(if is_first { second } else { first })
         && (is_first || pair("==", first, second) == PairTest::Double)
@@ -1201,7 +1201,7 @@ pub fn render_mysql_window_components(
     if !partition_by.is_empty() {
         let partitions = partition_by
             .iter()
-            .map(|partition| _render_mysql_expression(partition, true));
+            .map(|key| Ok(canonical_key(key, _render_mysql_expression(key, true)?)));
         clauses.push(format!(
             "PARTITION BY {}",
             partitions.collect::<SqlResultOf<Vec<_>>>()?.join(", ")
@@ -1376,6 +1376,14 @@ pub fn _render_aggregate_call(
                 format!("MIN({sql})")
             });
         }
+        // A Float GROUP BY key as an output shows it (`mysql_relations::read_group_keys`): the
+        // statement groups by another value (`canonical_key`).
+        "any_value" => {
+            return Ok(format!(
+                "ANY_VALUE({})",
+                _render_mysql_expression(&expression.arguments[0], false)?
+            ));
+        }
         // A window in a derived table is the planned MySQL route.
         "first" | "last" => {
             return Err(mysql_error(
@@ -1508,7 +1516,10 @@ pub fn _render_count_distinct_tuple_aggregate(expression: &AggregateCallIR) -> S
     let arguments = expression
         .arguments
         .iter()
-        .map(|argument| _render_mysql_expression(argument, true))
+        .map(|argument| {
+            let sql = _render_mysql_expression(argument, true)?;
+            Ok(canonical_key(argument, sql))
+        })
         .collect::<SqlResultOf<Vec<_>>>()?;
     Ok(format!("COUNT(DISTINCT {})", arguments.join(", ")))
 }
@@ -1850,7 +1861,8 @@ pub fn _render_call(expression: &Arc<CallIR>) -> SqlResultOf<String> {
         )));
     }
     if matches!(callee, "coalesce" | "concat") {
-        if expression.arguments.len() < 2 {
+        // `Ctes` reads a `nullif` through a COALESCE of it alone.
+        if expression.arguments.len() < 1 + usize::from(callee == "concat") {
             return Err(mysql_error(format!(
                 "MySQL function {callee} expects at least 2 argument(s)"
             )));
@@ -1932,7 +1944,7 @@ pub fn _render_call(expression: &Arc<CallIR>) -> SqlResultOf<String> {
                 Some("Date") => format!("CAST(CAST(NULLIF({first}, {second}) AS CHAR) AS DATE)"),
                 // Where the numbers have two MySQL types, `IS NULL` of this NULLIF takes a constant
                 // that MySQL computes once for NULL. COALESCE reads the value instead.
-                Some("Int" | "Float") if is_computed_once(&expression.arguments[0]) => {
+                Some("Int" | "Float") if is_computed_once(&expression.arguments[0], &|_| false) => {
                     format!("COALESCE(NULLIF({first}, {second}))")
                 }
                 _ => format!("NULLIF({first}, {second})"),
@@ -2134,19 +2146,20 @@ pub fn is_choice(expression: &ExpressionIR) -> bool {
     }
 }
 
-/// Whether MySQL computes an expression once for all rows: it reads none, and is no bare literal.
-fn is_computed_once(expression: &ExpressionIR) -> bool {
+/// Whether MySQL computes an expression once for all rows: it reads only columns that are
+/// `constant` and is no bare literal.
+pub fn is_computed_once(
+    expression: &ExpressionIR,
+    constant: &dyn Fn(&ExpressionIR) -> bool,
+) -> bool {
     !matches!(expression, ExpressionIR::LiteralIR(_))
-        && !_ir_nodes(vec![expression.clone()]).iter().any(|node| {
-            matches!(
-                node,
-                ExpressionIR::FieldRefIR(_)
-                    | ExpressionIR::AnyFieldIR(_)
-                    | ExpressionIR::ExistsIR(_)
-                    | ExpressionIR::AggregateCallIR(_)
-                    | ExpressionIR::AggregateWindowCallIR(_)
-                    | ExpressionIR::WindowCallIR(_)
-            )
+        && (_ir_nodes(vec![expression.clone()]).iter()).all(|node| match node {
+            ExpressionIR::FieldRefIR(_) | ExpressionIR::AnyFieldIR(_) => constant(node),
+            ExpressionIR::ExistsIR(_)
+            | ExpressionIR::AggregateCallIR(_)
+            | ExpressionIR::AggregateWindowCallIR(_)
+            | ExpressionIR::WindowCallIR(_) => false,
+            _ => true,
         })
 }
 
@@ -2260,6 +2273,17 @@ pub fn has_inexact_float_arithmetic(expression: &ExpressionIR) -> bool {
 /// a DOUBLE.
 pub fn is_mysql_double(expression: &ExpressionIR) -> bool {
     _is_mysql_double(expression, true, &mut HashMap::new())
+}
+
+/// native: a key of GROUP BY, PARTITION BY or a COUNT(DISTINCT a, b) as MySQL compares it. MySQL
+/// 8.4 keeps -0.0 apart from 0.0 in some of its temporary tables, beside a wide key and in the
+/// MEMORY engine; the sum is 0.0 for both. A COUNT(DISTINCT a) alone never told them apart.
+pub fn canonical_key(key: &ExpressionIR, sql: String) -> String {
+    if is_mysql_double(key) {
+        format!("{sql} + 0e0")
+    } else {
+        sql
+    }
 }
 
 /// py: `sql/mysql_expressions.py:1220`: `is_mysql_double`, recording each node it decides in

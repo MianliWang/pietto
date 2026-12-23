@@ -1708,20 +1708,31 @@ pub fn _analyze_site(
             reason: reason.to_owned(),
         })
     };
-    let ambiguous = _ambiguous_group_reads(ast, namespace, &resolutions);
-    if !ambiguous.is_empty() {
-        diagnostics.retain(|item| {
-            item.code == "PIE-S2102" && ambiguous.iter().all(|read| read.location != item.location)
-        });
-        diagnostics.extend(ambiguous);
+    let collisions = _ambiguous_group_reads(ast, namespace, &resolutions);
+    // The error of a shared name stands for that of the unknown field that it is without it.
+    diagnostics.retain(|item| {
+        item.code != "PIE-S2102" || collisions.iter().all(|read| read.location != item.location)
+    });
+    let shared = "an output and an input field share a name";
+    // As in a single file, the name of one input's field hides the window's other errors, and
+    // that of several stands beside them.
+    if collisions.iter().any(|item| item.code == "PIE-S2102") {
         return non_concrete(
             ProjectWindowComputationNonConcreteReason::SemanticNonConcrete,
             resolutions,
             None,
-            Some(unsupported("window reads an ambiguous name")),
-            diagnostics,
+            Some(unsupported(shared)),
+            collisions,
         );
     }
+    let is_shared = !collisions.is_empty();
+    let beside = |mut errors: Vec<Arc<Diagnostic>>| {
+        if is_shared {
+            errors.extend(collisions);
+            errors.sort_by_key(|item| (item.location.line, item.location.column));
+        }
+        errors
+    };
     if !nested.is_empty() {
         // A nested field read is its own error; what the kernel makes of its
         // unknown value is not reported beside it, and what it refuses before
@@ -1749,7 +1760,7 @@ pub fn _analyze_site(
             resolutions,
             None,
             Some(failure),
-            with_nested_references(&own, &nested),
+            beside(with_nested_references(&own, &nested)),
         );
     }
     let analysis = match semantic {
@@ -1759,7 +1770,7 @@ pub fn _analyze_site(
                 resolutions,
                 None,
                 Some(refused),
-                diagnostics,
+                beside(diagnostics),
             );
         }
         Semantic::WindowComputationAnalysis(analysis) => {
@@ -1787,7 +1798,16 @@ pub fn _analyze_site(
             Some(unsupported(
                 "window frame offset or count that no target emits",
             )),
-            diagnostics,
+            beside(diagnostics),
+        );
+    }
+    if is_shared {
+        return non_concrete(
+            ProjectWindowComputationNonConcreteReason::SemanticNonConcrete,
+            resolutions,
+            None,
+            Some(unsupported(shared)),
+            beside(diagnostics),
         );
     }
     let dependencies = _dependencies(ast, site, namespace, &resolutions, &analysis);

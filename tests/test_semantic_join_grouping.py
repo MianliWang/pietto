@@ -725,6 +725,107 @@ def test_a_joined_computed_key_output_orders_but_stays_outside_windows(
     ] == expected
 
 
+_NAMED_WINDOW = """shape Row:
+    id: Int
+    b: Int
+source t: Row = postgres.table("app.t")
+source u: Row = postgres.table("app.u")
+table half:
+    from u
+    select id, h = b
+query q:
+    from t
+    left join {join} on t.id == {join}.id
+{let}    group by {keys}
+    select:
+        {output}
+        c = count()
+{tail}"""
+_BOTH = "Ambiguous field: h is both the input field half.h and a SELECT output; give the output another name"
+_TWO = "Ambiguous field: b; write t.b or u.b"
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    (
+        (("u", "", "u.b, u.id", "b = u.b", "partition by b"), ("PIE-S2335", _TWO)),
+        (("u", "", "u.id", "b = max(t.b)", "order by b"), ("PIE-S2335", _TWO)),
+        (
+            ("half", "", "half.h, t.b", "h = t.b", "partition by h"),
+            ("PIE-S2102", _BOTH),
+        ),
+        (("half", "", "half.h", "h = max(t.b)", "order by h"), ("PIE-S2102", _BOTH)),
+        (("half", "", "half.h", "h = half.h", "partition by h"), None),
+        (("half", "    let v = half.h\n", "v", "h = v", "partition by h"), None),
+        (("u", "", "u.b, t.b", "z = u.b", "partition by z"), None),
+    ),
+    ids=(
+        "a key of two inputs' name",
+        "an aggregate of two inputs' name",
+        "a key of another field's name",
+        "an aggregate of a field's name",
+        "the field itself",
+        "the field through a let",
+        "a name of no input",
+    ),
+)
+@pytest.mark.parametrize("use", ("selected", "named", "hidden"))
+def test_a_window_over_joined_groups_reads_no_output_that_shares_an_input_name(
+    tmp_path: Path,
+    query: tuple[str, str, str, str, str],
+    expected: tuple[str, str] | None,
+    use: str,
+) -> None:
+    """A project refuses the name in the check, as a single file does: no output or field wins it,
+    but where the output is that field."""
+    join, let, keys, output, window = query
+    tail = {
+        "selected": f"        w = count() window({window})\n",
+        "named": "        w = count() window win\n        x = max(c) window win\n",
+        "hidden": f"    qualify count() window({window}) == 1\n",
+    }[use]
+    if use == "named":
+        let += f"    let win = window({window})\n"
+    text = _NAMED_WINDOW.format(join=join, let=let, keys=keys, output=output, tail=tail)
+    root = project(tmp_path / "project", {"main.pietto": text})
+    found = [
+        (d.code, d.message, d.location.line, d.location.column)
+        for d in _project_check(root).diagnostics
+    ]
+    assert found == _single_file_check(text)
+    assert [item[:2] for item in found] == ([expected] if expected else [])
+
+
+def test_a_shared_name_in_a_window_over_joined_groups_hides_no_other_error(
+    tmp_path: Path,
+) -> None:
+    """Beside the PIE-S2335 of a name of two inputs a project gives the window's other errors, in
+    the order of the source, as a single file does."""
+    text = _NAMED_WINDOW.format(
+        join="u",
+        let="",
+        keys="u.b",
+        output="b = u.b",
+        tail="        w = count() window(partition by b order by nope)\n"
+        "        x = rank() window(partition by b)\n"
+        "        y = sum(c) window(order by b rows between 0 preceding and 9223372036854775808 following)\n",
+    )
+    root = project(tmp_path / "project", {"main.pietto": text})
+    found = [
+        (d.code, d.message, d.location.line, d.location.column)
+        for d in _project_check(root).diagnostics
+    ]
+    assert found == _single_file_check(text)
+    assert [item[0] for item in found] == [
+        "PIE-S2335",
+        "PIE-S2102",
+        "PIE-S2103",
+        "PIE-S2335",
+        "PIE-S2104",
+        "PIE-S2335",
+    ]
+
+
 def test_pure_grouping_and_non_grouped_projection_keep_current_diagnostics(
     by_query: dict[str, list[tuple[str, str]]],
 ) -> None:

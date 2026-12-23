@@ -3848,3 +3848,32 @@ were right.
 - An `Int` literal counts its own digits only where the operation writes it. A
   number read by a name counts 19, so that neither inlining nor `--set` changes
   a type.
+
+## MySQL `Float` keys with one zero, 2026-12-21
+
+The owner approved the recommendations of decision sheet v4 on the evening of
+2026-12-21 in Toronto (recorded 2026-12-22T03:54Z): "approve all your
+recommendations". This entry covers its questions Q30 and Q31 and the
+GROUP BY, DISTINCT and PARTITION BY part of its general rule on a canonical
+zero.
+
+- MySQL SQL of both modes writes `x + 0e0` as the key of GROUP BY, DISTINCT and
+  PARTITION BY for a `Float` `x`, and shows `ANY_VALUE(x)`. ORDER BY keys get
+  no `+ 0e0`, and a statement that groups by `x` orders by `ANY_VALUE(x)`.
+  PostgreSQL, DuckDB and SQLite do not change
+  ([MySQL's `Float` keys](language.md#mysql-float-keys)).
+- Open on MySQL every GROUP BY and DISTINCT over a `Float` that PostgreSQL
+  admits, and `Float` keys of windows, once a preregistered differential on
+  PostgreSQL and MySQL finds no difference, tables forced to disk included.
+  A shape that differs stays refused and names why: a key, or a column of a
+  UNION DISTINCT, INTERSECT or EXCEPT, that comes from a `stddev`, `variance`,
+  `pvariance` or `pstdev` result, or from a test of one, whose last digits the
+  two databases compute differently, is `variance_key_not_admitted`. A `let` value
+  of `Float` arithmetic is such a key too, without the three fixed key lists
+  that S07's forms gave E4B's narrow operations.
+- The extra cost was stated and accepted: a GROUP BY of an indexed `Float` no
+  longer reads its groups from the index.
+
+It replaces D77.08 for these three clauses; of D77.29, the GROUP BY and
+DISTINCT shapes of (R16); and of D77.39, the window forms. Their text stays as
+it was written. The set operations of (R16) are decided apart.

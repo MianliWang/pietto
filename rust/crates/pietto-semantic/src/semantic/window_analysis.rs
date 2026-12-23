@@ -772,6 +772,11 @@ pub fn _analyze_recognized_window_expression(
         .is_some_and(|name| _WINDOW_AGGREGATE_NAMES.contains(&name.as_str()))
         && allow_aggregate_windows
     {
+        let output_reads = (input_scope.iter().filter(|_| admission.is_none()))
+            .flat_map(|scope| scope.qualified_output_reads(ast, source_call, field_qualifier))
+            .collect::<Vec<_>>();
+        let reads_output = !output_reads.is_empty();
+        diagnostics.extend(output_reads);
         let aggregate_analysis = _analyze_aggregate_window_computation(
             ast,
             source_expression,
@@ -804,6 +809,15 @@ pub fn _analyze_recognized_window_expression(
                 &refused.identity,
                 &refused.reason,
             ),
+            AggregateOutcome::AggregateWindowComputation(_) if reads_output => {
+                expression_unsupported(
+                    ast,
+                    &occurrence,
+                    source_expression,
+                    &source_identity,
+                    "window argument names an output as a field",
+                )
+            }
             AggregateOutcome::AggregateWindowComputation(computation) => {
                 ExpressionOutcome::AggregateWindowAnalysis(_aggregate_window_analysis(
                     ast,

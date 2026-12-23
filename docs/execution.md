@@ -2572,7 +2572,7 @@ or a successful semantic check alone establishes none of those premises.
   `0.1.11` refused, including a header parameter in a place or of a type
   that `0.1.11` did not admit, a predicate or projection that requires
   the direct `Int` lower bound, the forms that Phase77 opens in `0.1.12`, each
-  `same_value` in a JOIN `on`, a
+  `same_value` in a JOIN `on`, a `Float` key of GROUP BY, DISTINCT or a window, a
   [set of `Float` rows](language.md#mysql-float-sets) other than `union all`, the
   `Float` [`+`, `-`, `*`, `/` and signs](language.md#mysql-float-arithmetic-cell),
   and values computed from aggregates, such as `count() + 1`, with
@@ -2580,9 +2580,9 @@ or a successful semantic check alone establishes none of those premises.
   connection: no native qualification has run R2's refined statement of any
   of them. It is the last R2 check, so a query that another one refuses
   keeps that refusal: a paired form (`recovery_paired_form_not_admitted`), a
-  query that reads `now()` (`recovery_statement_time_not_admitted`), an
-  [S07](release-notes-archive.md#float-group-by-keys-in-mysql-projects) `Float` GROUP BY key
-  form, a computed `Float` ORDER BY key or a `distinct` set of `Float` rows
+  query that reads `now()` (`recovery_statement_time_not_admitted`), a
+  [`Float` key](language.md#mysql-float-keys) of GROUP BY or DISTINCT,
+  a computed `Float` ORDER BY key or a `distinct` set of `Float` rows
   (`refinement_comparison_not_admitted`)
   when they prepare it, and, when its
   values and parameters bind, an

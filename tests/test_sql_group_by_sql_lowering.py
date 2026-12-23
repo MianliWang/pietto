@@ -360,7 +360,8 @@ def test_single_file_float_group_by_and_zero_literal_keep_their_bytes(
     connector: str, dialect: str, q: str, tmp_path: Path
 ) -> None:
     """B3: single-file Float GROUP BY is the target's own GROUP BY, which puts
-    -0.0 and 0.0 in one group; a single-file `-0.0` stays bare SQL text."""
+    -0.0 and 0.0 in one group, on MySQL of a key with one zero; a single-file
+    `-0.0` stays bare SQL text."""
     result = _emit(
         tmp_path,
         "shape M:\n    price: Float\n"
@@ -373,13 +374,17 @@ def test_single_file_float_group_by_and_zero_literal_keep_their_bytes(
     assert result["diagnostics"] == []
     grouped, zero = (artifact["sql"] for artifact in result["artifacts"])
     select = f"SELECT {MYSQL_HINT}" if dialect == "mysql" else "SELECT"
+    shown, key = (
+        ("ANY_VALUE(`price`)", "`price` + 0e0")
+        if dialect == "mysql"
+        else ('"price"', '"price"')
+    )
     assert grouped == (
         f"{select}\n"
-        f"    {q}price{q} AS {q}price{q},\n"
+        f"    {shown} AS {q}price{q},\n"
         f"    COUNT(*) AS {q}n{q}\n"
         f"FROM {q}m{q}\n"
-        "GROUP BY\n"
-        f"    {q}price{q}"
+        f"GROUP BY\n    {key}"
     )
     assert zero == f"{select}\n    -0.0 AS {q}z{q}\nFROM {q}m{q}"
 

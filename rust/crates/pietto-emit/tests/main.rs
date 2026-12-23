@@ -82,8 +82,6 @@ mod rewrites;
 mod rewrites_distinct;
 #[path = "rows_carriers.rs"]
 mod rows_carriers;
-#[path = "rows_tables.rs"]
-mod rows_tables;
 #[path = "serialize_integrity.rs"]
 mod serialize_integrity;
 #[path = "sqlite_emission.rs"]

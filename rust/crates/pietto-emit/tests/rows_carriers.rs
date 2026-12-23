@@ -328,6 +328,7 @@ fn rows_carrier_laws_match_the_oracle() {
                 | "mysql_float_cell_carrier"
                 | "mysql_float_cell_items"
                 | "MYSQL_FLOAT_ROW_CELLS"
+                | "mysql_float_key_carrier"
         ) {
             continue;
         }
@@ -355,6 +356,12 @@ fn rows_carrier_laws_match_the_oracle() {
             ) {
             updated = law(Ok(Arc::new(result)));
             &updated
+        } else if name == "results.distinct_problem"
+            && text(&a[0]) == "mysql"
+            && rows::float_carrier(&real(&a[1]), Some("mysql"), true)
+        {
+            // MySQL's DISTINCT groups by a Float's canonical zero.
+            &Value::Null
         } else if name == "resolved_comparison_realization"
             && let Some(result) = comparison_bool(
                 &text(&a[0]),
@@ -673,9 +680,6 @@ fn rows_carrier_laws_match_the_oracle() {
                         Value::Object(vec![(Key::Str(PyStr::from("raise")), s("ValueError"))])
                     }
                 }
-            }
-            "mysql_float_key_carrier" => {
-                rows::mysql_float_key_carrier(&text(&a[0]), &text(&a[1])).map_or(Value::Null, s)
             }
             "null_cast_close" => s(&rows::null_cast_close(&text(&a[0]))),
             "resolved_binary_realization" => binary(a, &real(&a[4]), &real(&a[5])),

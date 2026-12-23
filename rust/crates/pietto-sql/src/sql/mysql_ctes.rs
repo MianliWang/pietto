@@ -21,12 +21,14 @@ use std::sync::Arc;
 use pietto_ir::ir::model::{
     _field_refs, BinaryIR, CallIR, ComparisonIR, ExistsIR, ExpressionIR, FieldId, FieldRefIR,
     FieldRefRewrite, JoinIR, JoinKindIR, LiteralIR, NamedWindowLocalSpecIR, NullabilityIR,
-    RelationIR, StaticValue, SymbolId, SymbolNamespace, TypeKindIR, rewrite_local_spec,
+    RelationIR, StaticValue, SymbolId, SymbolNamespace, TypeKindIR, TypeRefIR, field_rewrite,
+    rewrite_local_spec,
 };
 
 use crate::sql::joins::{_exists_keyword, ConditionOf, full_join_key, joined_tests, rowless};
 use crate::sql::mysql_expressions::{
-    _FUNCTION_ARITIES, is_choice, is_mysql_double, render_mysql_expression, with_reader,
+    _FUNCTION_ARITIES, is_choice, is_computed_once, is_mysql_double, render_mysql_expression,
+    with_reader,
 };
 use crate::sql::mysql_laterals::{Select, kept_apart};
 use crate::sql::mysql_relations::{_join_aliases, _relation_input_sql};
@@ -35,6 +37,7 @@ use crate::sql::relations::{
     is_window, relation_expressions, source_order,
 };
 use crate::sql::render::statement;
+use crate::sql::window_strategy::{_runtime_semantic_value, window_spec_of};
 
 /// What MySQL makes of the relations of an emission's statements, decided once for each.
 #[derive(Debug, Default)]
@@ -148,6 +151,8 @@ pub struct Column {
     /// For a computed column that reads no other, a digest of its SQL and whether that is a plain
     /// constant.
     constant: Option<(u64, bool)>,
+    /// Whether it is computed from a computed constant that an outer JOIN below may leave out.
+    holds_lost: bool,
     /// A digest of its SQL after MySQL merges the CTEs below it, with each stored column known by
     /// the alias of its table where a CTE reads it; None after a FULL JOIN.
     merged: Option<u64>,
@@ -183,6 +188,11 @@ impl Column {
 
     fn is_lost(&self) -> bool {
         !self.lost.is_empty()
+    }
+
+    /// Whether it is, or `holds_lost`, a constant that MySQL computes, such as `-1`.
+    fn is_computed_constant(&self) -> bool {
+        self.holds_lost || matches!(self.constant, Some((_, false)))
     }
 
     /// Whether MySQL forgets that it is NULL for such a row when it pushes a condition on it
@@ -254,6 +264,8 @@ impl Ctes {
             Ok((_, name)) if !_relation_uses_qualified_fields(relation) => name,
             _ => relation.source.name.clone(),
         };
+        let relation = &grouped_distinct(relation);
+        let relation = &self.reader(relation, &from(relation)).nullifs_coalesced();
         let mut written = match self.reader(relation, &from(relation)).names_apart() {
             Some(apart) => Arc::new(apart),
             None => relation.clone(),
@@ -676,7 +688,9 @@ impl Ctes {
                 let key = coalesced(key);
                 if top {
                     Arc::make_mut(&mut apart.order_by[position]).expression = key;
-                } else if !apart.group_keys.contains(&key) {
+                } else if !(apart.group_keys.iter())
+                    .any(|known| placeless(known) == placeless(&key))
+                {
                     apart.group_keys.push(key);
                 }
             }
@@ -1067,7 +1081,7 @@ impl Reader<'_> {
     /// Whether an expression is a GROUP BY key of the relation or a PARTITION BY key of one of
     /// its windows.
     pub fn is_key(&self, expression: &ExpressionIR) -> bool {
-        (self.keys.get_or_init(|| grouping_keys(self.relation))).contains(expression)
+        (self.keys.get_or_init(|| grouping_keys(self.relation))).contains(&placeless(expression))
     }
 
     /// An output that is no field, as a column of a relation that MySQL merges.
@@ -1078,6 +1092,7 @@ impl Reader<'_> {
         // Its SQL with the digest of what a field reads in place of the field.
         let shape = output.rewrite_field_refs(&mut |field| {
             let read = self.column(field, joins);
+            column.holds_lost |= read.is_lost() && read.is_computed_constant();
             column.lost.extend(read.lost);
             column.lost_by.extend(read.lost_by);
             column.limited.extend(read.limited);
@@ -1105,6 +1120,52 @@ impl Reader<'_> {
             column.nulls = nulls;
         }
         column
+    }
+
+    /// The relation with each `nullif` of numbers read through COALESCE, as
+    /// `render_mysql_expression` writes one of a constant, where MySQL computes its first value
+    /// once after it merges the CTEs below. A FULL JOIN's derived table needs none and may get
+    /// it, which is the same value.
+    fn nullifs_coalesced(&self) -> Arc<RelationIR> {
+        let mut written = self.relation.clone();
+        let mut rewrite = |item: &ExpressionIR| self.nullif_coalesced(item);
+        for place in places(&mut written) {
+            match place {
+                Place::Expression(item) | Place::Condition(item, _) => {
+                    *item = item.rewrite(&mut rewrite);
+                }
+                Place::Window(item) => *item = rewrite_local_spec(item, &mut rewrite),
+                Place::Field(_) => {}
+            }
+        }
+        Arc::new(written)
+    }
+
+    fn nullif_coalesced(&self, item: &ExpressionIR) -> Option<ExpressionIR> {
+        let ExpressionIR::CallIR(call) = item else {
+            return None;
+        };
+        let first = (call.arguments.first()).filter(|_| call.callee == "nullif")?;
+        let constant = |item: &ExpressionIR| match item {
+            ExpressionIR::FieldRefIR(field) => self.column(field, 0).constant,
+            ExpressionIR::AnyFieldIR(field) => {
+                (self.ctes.column(&field.relation, &field.name, "")).constant
+            }
+            _ => None,
+        };
+        let computed = match first {
+            ExpressionIR::FieldRefIR(_) | ExpressionIR::AnyFieldIR(_) => {
+                matches!(constant(first), Some((_, false)))
+            }
+            _ => {
+                reads_column(first) && is_computed_once(first, &|column| constant(column).is_some())
+            }
+        };
+        (computed && is_type(&call.value_type, &["Int", "Float"])).then(|| {
+            coalesce(vec![item.map_expression_fields(|part| {
+                part.rewrite(&mut |part| self.nullif_coalesced(part))
+            })])
+        })
     }
 
     /// The relation with its keys written so that MySQL takes no output for one, or None when
@@ -1263,6 +1324,15 @@ impl Reader<'_> {
                 }
             }
         }
+        // MySQL pushes the condition of an `any` down as well.
+        let mut windows = Vec::new();
+        for item in source_order(relation_expressions(relation)) {
+            if let ExpressionIR::AnyFieldIR(field) = &item {
+                limited.extend(self.ctes.column(&field.relation, &field.name, "").limited);
+            } else if is_window(&item) {
+                windows.push(item);
+            }
+        }
         for (before, join) in relation.joins.iter().enumerate() {
             // The emulation of a FULL JOIN asks whether its key is NULL.
             if join.kind == JoinKindIR::Full
@@ -1273,7 +1343,14 @@ impl Reader<'_> {
             }
         }
         self.reads_apart(&mut kept);
-        self.alike(&relation.group_keys.iter().collect::<Vec<_>>(), &mut kept);
+        // A Float key of PARTITION BY is a sum in the SQL, as one of GROUP BY is (`canonical_key`),
+        // and MySQL takes a sum for another of the same value.
+        let partitions = (windows.iter())
+            .flat_map(|window| &window_spec_of(window).partition_by)
+            .map(|key| self.named(key))
+            .filter(|key| is_mysql_double(key));
+        let keys: Vec<_> = relation.group_keys.iter().chain(partitions).collect();
+        self.alike(&keys, &mut kept);
         if relation.qualify.is_none() {
             let order = relation
                 .order_by
@@ -1300,8 +1377,7 @@ impl Reader<'_> {
     }
 
     /// Keep apart the CTEs whose lost columns the relation reads otherwise than `reads_right`
-    /// admits. A computed `Float` constant as the first value of a `nullif` that a test for NULL
-    /// reads keeps its CTE too, as MySQL then takes the `nullif` for NULL against a number.
+    /// admits.
     fn reads_apart(&self, kept: &mut HashSet<Arc<SymbolId>>) {
         let relation = self.relation;
         let all = relation.joins.len();
@@ -1391,7 +1467,6 @@ impl Reader<'_> {
                     pending.extend([(&node.left, at), (&node.right, at)]);
                 }
                 ExpressionIR::IsNullIR(test) => {
-                    self.nullif(&test.value, at.joins, kept);
                     pending.push((&test.value, with(Read::NullTest)));
                 }
                 ExpressionIR::ComparisonIR(node) => {
@@ -1421,7 +1496,6 @@ impl Reader<'_> {
                 }
                 ExpressionIR::CallIR(call) if call.callee == "same_value" => {
                     for argument in &call.arguments {
-                        self.nullif(argument, at.joins, kept);
                         pending.push((argument, with(Read::SameValue)));
                     }
                 }
@@ -1489,7 +1563,15 @@ impl Reader<'_> {
                     let parts = item.expression_fields().into_iter();
                     pending.extend(parts.map(|part| (part, with(Read::Within))));
                 }
-                ExpressionIR::LiteralIR(_) | ExpressionIR::AnyFieldIR(_) => {}
+                // The row of an `any` is one of the relation that it reads.
+                ExpressionIR::AnyFieldIR(field) => check_column(
+                    self.ctes.column(&field.relation, &field.name, ""),
+                    &field.relation,
+                    &field.value_type,
+                    Use { any: false, ..at },
+                    kept,
+                ),
+                ExpressionIR::LiteralIR(_) => {}
                 // A kind of expression that `reads_right` does not know reads no column right.
                 ExpressionIR::ExpressionIRBase(_) => {
                     let parts = item.nested_expressions().into_iter();
@@ -1503,27 +1585,13 @@ impl Reader<'_> {
     /// admit the read.
     fn check(&self, field: &FieldRefIR, at: Use, kept: &mut HashSet<Arc<SymbolId>>) {
         let column = self.column(field, at.joins);
-        let temporal = is_type(field, &["Date", "Timestamp"]);
-        if column.is_lost() && !reads_right(&column, at, temporal) {
-            if temporal {
-                kept.extend(column.lost_by);
-            } else {
-                kept.insert(input_of(field, self.relation).clone());
-            }
-        }
-    }
-
-    /// Keep the CTE of a computed `Float` constant that `value` takes as the first value of a
-    /// `nullif`, which a test for NULL reads.
-    fn nullif(&self, value: &ExpressionIR, joins: usize, kept: &mut HashSet<Arc<SymbolId>>) {
-        if let ExpressionIR::CallIR(call) = value
-            && call.callee == "nullif"
-            && let Some(ExpressionIR::FieldRefIR(first)) = call.arguments.first()
-            && let Some((_, false)) = self.column(first, joins).constant
-            && is_type(first, &["Float"])
-        {
-            kept.insert(input_of(first, self.relation).clone());
-        }
+        check_column(
+            column,
+            input_of(field, self.relation),
+            &field.value_type,
+            at,
+            kept,
+        );
     }
 
     /// Keep apart two of `keys` that MySQL takes for one, as they are one expression after its
@@ -1555,6 +1623,10 @@ impl Reader<'_> {
                 forms.insert(form, key);
                 continue;
             };
+            // One column, whatever each of its places in the source calls it.
+            if first.field.is_some() && first.field == key.field {
+                continue;
+            }
             let first_lost = self.column(first, joins).is_lost();
             if column.is_lost() && first_lost && together(first, key) {
                 continue;
@@ -1729,7 +1801,7 @@ struct Use {
     read: Read,
     /// The JOINs before the read.
     joins: usize,
-    /// Whether an `any` reads it.
+    /// Whether an `any` reads it from its outer row.
     any: bool,
     /// Whether a bare name may name an output there.
     names: bool,
@@ -1779,7 +1851,7 @@ enum Read {
 /// gets the LIMIT.
 fn reads_right(column: &Column, at: Use, temporal: bool) -> bool {
     let constant = column.constant.is_some();
-    let computed = matches!(column.constant, Some((_, false)));
+    let computed = column.is_computed_constant();
     // MySQL takes a computed key for another key of the same expression, and computes a
     // constant within an `any`, or a computed one in a condition, for the left-out row.
     if at.clause == Clause::Key && at.read != Read::Whole
@@ -1817,6 +1889,25 @@ fn reads_right(column: &Column, at: Use, temporal: bool) -> bool {
         // Probes of plain constants against columns.
         Read::Options | Read::SameValue => true,
         Read::Other => false,
+    }
+}
+
+/// Keep `cte`, whose lost `column` a relation reads `at`, or for a `Date` or `Timestamp` the CTEs
+/// that lose it, where `reads_right` does not admit the read.
+fn check_column(
+    column: Column,
+    cte: &Arc<SymbolId>,
+    value_type: &TypeRefIR,
+    at: Use,
+    kept: &mut HashSet<Arc<SymbolId>>,
+) {
+    let temporal = is_type(value_type, &["Date", "Timestamp"]);
+    if column.is_lost() && !reads_right(&column, at, temporal) {
+        if temporal {
+            kept.extend(column.lost_by);
+        } else {
+            kept.insert(cte.clone());
+        }
     }
 }
 
@@ -1881,9 +1972,8 @@ fn is_null(expression: &ExpressionIR, choices: bool, null: &dyn Fn(&FieldRefIR) 
     }
 }
 
-/// Whether a field reads one of the builtin types `names`.
-fn is_type(field: &FieldRefIR, names: &[&str]) -> bool {
-    let kind = &field.value_type;
+/// Whether a type is one of the builtin types `names`.
+fn is_type(kind: &TypeRefIR, names: &[&str]) -> bool {
     kind.canonical_kind == TypeKindIR::Builtin && names.contains(&kind.canonical_name.as_str())
 }
 
@@ -1896,9 +1986,35 @@ fn is_single(relation: &RelationIR) -> bool {
                 .any(|item| matches!(item, ExpressionIR::AggregateCallIR(_)))
 }
 
-/// The GROUP BY keys of a relation and the PARTITION BY keys of the windows in its outputs.
+/// native: a DISTINCT with a Float has its outputs as GROUP BY keys too, and its SQL is that GROUP
+/// BY, which gives the Float one zero.
+fn grouped_distinct(relation: &Arc<RelationIR>) -> Arc<RelationIR> {
+    let outputs = || relation.projections.iter().map(|item| &item.expression);
+    if relation.distinct.is_none() || !outputs().any(is_mysql_double) {
+        return relation.clone();
+    }
+    let mut grouped = (**relation).clone();
+    grouped.group_keys = outputs().cloned().collect();
+    Arc::new(grouped)
+}
+
+/// An expression without its places in the source and with each field by its identity alone. Two
+/// spellings of one key have the same.
+fn placeless(expression: &ExpressionIR) -> ExpressionIR {
+    _runtime_semantic_value(&expression.rewrite_field_refs(&mut |field| {
+        field.field.is_some().then(|| {
+            Arc::new(FieldRefIR {
+                qualifier: Vec::new(),
+                ..(**field).clone()
+            })
+        })
+    }))
+}
+
+/// The GROUP BY keys of a relation and the PARTITION BY keys of the windows in its outputs, each
+/// `placeless`.
 fn grouping_keys(relation: &RelationIR) -> HashSet<ExpressionIR> {
-    let mut found: HashSet<_> = relation.group_keys.iter().cloned().collect();
+    let mut found: HashSet<_> = relation.group_keys.iter().map(placeless).collect();
     let outputs = relation.projections.iter().map(|item| &item.expression);
     for item in source_order(outputs.cloned().collect()) {
         let spec = match &item {
@@ -1906,7 +2022,7 @@ fn grouping_keys(relation: &RelationIR) -> HashSet<ExpressionIR> {
             ExpressionIR::AggregateWindowCallIR(call) => &call.spec,
             _ => continue,
         };
-        found.extend(spec.partition_by.iter().cloned());
+        found.extend(spec.partition_by.iter().map(placeless));
     }
     found
 }
@@ -1984,16 +2100,21 @@ fn counts_by_index(relation: &RelationIR) -> bool {
 
 /// `COALESCE(x, x)`, which is `x` but to MySQL no column of an index.
 fn coalesced(value: &ExpressionIR) -> ExpressionIR {
+    coalesce(vec![value.clone(), value.clone()])
+}
+
+/// The COALESCE of one or more values of one type.
+fn coalesce(arguments: Vec<ExpressionIR>) -> ExpressionIR {
     let callee = "coalesce".to_owned();
     ExpressionIR::CallIR(Arc::new(CallIR {
-        span: value.span().clone(),
-        value_type: value.value_type().clone(),
+        span: arguments[0].span().clone(),
+        value_type: arguments[0].value_type().clone(),
         callee_symbol: Some(Arc::new(SymbolId {
             namespace: SymbolNamespace::Callable,
             name: callee.clone(),
         })),
         callee,
-        arguments: vec![value.clone(), value.clone()],
+        arguments,
     }))
 }
 
@@ -2302,7 +2423,9 @@ pub fn map_fields(relation: &RelationIR, rewrite: &mut FieldRefRewrite) -> Relat
                 *item = item.rewrite_field_refs(rewrite);
             }
             Place::Field(item) => *item = rewrite(item).unwrap_or_else(|| item.clone()),
-            Place::Window(item) => *item = rewrite_local_spec(item, rewrite),
+            Place::Window(item) => {
+                *item = rewrite_local_spec(item, &mut field_rewrite(rewrite));
+            }
         }
     }
     mapped

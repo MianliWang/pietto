@@ -1693,14 +1693,13 @@ A finite Float compares, groups, deduplicates, orders and joins by Float
 equality (`-0.0 == 0.0`) on PostgreSQL, in every set form included; after
 `0.1.10` it is also a window partition and order key, a `string_agg` order
 key and a FULL JOIN equality there. On MySQL, comparisons, `in` and `not in`,
-`nullif`, FULL JOIN equalities, relation
-ORDER BY and every set form emit, and, since `0.1.12`, so does a Float GROUP BY key in
-the one-source forms that
-[Float values](../language.md#float-values) lists; every other Float GROUP
-BY and DISTINCT is BLOCKED with `PIE-B1003`. A window
-`percent_rank`/`cume_dist` result compares on both targets; both
-take it in every set form; after `0.1.10` PostgreSQL also takes it as a
-DISTINCT, GROUP BY, ORDER and window key, which MySQL keeps BLOCKED. A merged row shows
+`nullif`, FULL JOIN equalities, relation ORDER BY, GROUP BY, DISTINCT, window
+partition and order keys and every set form emit; a key or a UNION DISTINCT,
+INTERSECT or EXCEPT column that
+[comes from a deviation](../language.md#float-values) is BLOCKED with `PIE-B1003`. A window
+`percent_rank`/`cume_dist` result compares on both targets and is a DISTINCT,
+GROUP BY and window key and a column of every set form on both; after `0.1.10`
+PostgreSQL also takes it as an ORDER key, which MySQL keeps BLOCKED. A merged row shows
 the value of some member of its class.
 
 Where MySQL may look one side of a Float `==`, `!=`, `same_value`, `in` or
@@ -1711,3 +1710,14 @@ the `syntax` role `float_comparison_zero` (` + 0e0`), whose subject is that of
 the comparison; it stands after each operand, a constant and the bounds of a
 range among them, and, in a relation read `x in r`, after `x` and after the
 column of `r`.
+
+A MySQL [Float key](../language.md#mysql-float-keys) is written `x + 0e0` in
+GROUP BY and PARTITION BY, and `ANY_VALUE(x)` where its statement shows it. The
+additive `ranges` roles are the `syntax` roles `float_key_zero` (` + 0e0`),
+`float_key_open` (`ANY_VALUE(`) and `float_key_close` (`)`), whose subject is
+that of the column between or before them. A MySQL DISTINCT with a Float has no
+`DISTINCT` token: after its FROM stand the `syntax` role `distinct_group_by`
+(` GROUP BY `, with the subject that the `DISTINCT` token has) and one column
+for each output, with the `syntax` roles `distinct_separator` (`, `) and
+`distinct_qualifier` (`.`) and the `identifier` roles `distinct_scope` and
+`distinct_column`.

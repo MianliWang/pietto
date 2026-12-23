@@ -702,7 +702,7 @@ pub fn named_use_of(
     }
 }
 
-fn window_spec_of(
+pub(super) fn window_spec_of(
     expression: &ExpressionIR,
 ) -> &std::sync::Arc<pietto_ir::ir::model::WindowSpecIR> {
     match expression {

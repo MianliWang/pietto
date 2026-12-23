@@ -24,13 +24,21 @@ impl RowBytes<'_> {
         self.syn("select", &sub(&first.r#ref()), "SELECT ")?;
         // Phase88 88A R3's form: an R3 site's DISTINCT over input already distinct is a
         // plain SELECT.
-        if let Some(distinct) = &body.distinct
-            && !(distinct.distinct.as_project()).is_some_and(|d| {
-                self.rewrite
-                    .is_some_and(|rewrite| rewrite.rewrites(ProjectSQLRewriteRule::R3, &d.r#ref))
+        let distinct = (body.distinct.as_ref())
+            .filter(|distinct| {
+                !(distinct.distinct.as_project()).is_some_and(|d| {
+                    self.rewrite.is_some_and(|rewrite| {
+                        rewrite.rewrites(ProjectSQLRewriteRule::R3, &d.r#ref)
+                    })
+                })
             })
-        {
-            self.syn("distinct", &sub(&distinct.distinct.r#ref()), "DISTINCT ")?;
+            .map(|distinct| sub(&distinct.distinct.r#ref()));
+        // MySQL groups a DISTINCT with a Float by all of its columns.
+        let grouped = distinct.is_some()
+            && (body.columns.iter())
+                .any(|column| matches!(column, R::ResultColumn(c) if self.float_key(&c.read)));
+        if let Some(distinct) = distinct.as_ref().filter(|_| !grouped) {
+            self.syn("distinct", distinct, "DISTINCT ")?;
         }
         for (position, column) in body.columns.iter().enumerate() {
             match column {
@@ -50,9 +58,16 @@ impl RowBytes<'_> {
                         self.syn("separator", &export, ", ")?;
                     }
                     let projection_port = sub(&c.projection_port.plan_ref());
+                    let float = grouped && self.float_key(&c.read);
+                    if float {
+                        self.syn("float_key_open", &export, "ANY_VALUE(")?;
+                    }
                     self.ident("result_carry_scope", &projection_port, alias)?;
                     self.syn("result_carry_qualifier", &export, ".")?;
                     self.ident("result_carry_column", &sub(&c.read.terminal), &c.read.name)?;
+                    if float {
+                        self.syn("float_key_close", &export, ")")?;
+                    }
                     self.syn("alias", &export, " AS ")?;
                     self.ident("label", &export, &c.label)?;
                 }
@@ -87,6 +102,24 @@ impl RowBytes<'_> {
         self.syn("alias", &boundary, " AS ")?;
         self.ident("result_scope", &boundary, alias)?;
         self.copy_columns(&unit, copied)?;
+        if let Some(distinct) = distinct.as_ref().filter(|_| grouped) {
+            self.syn("distinct_group_by", distinct, " GROUP BY ")?;
+            for (position, column) in body.columns.iter().enumerate() {
+                let R::ResultColumn(c) = column else {
+                    return Err("ValueError: DISTINCT over a nested group");
+                };
+                let export = sub(&c.export.plan_ref());
+                if position > 0 {
+                    self.syn("distinct_separator", &export, ", ")?;
+                }
+                self.ident("distinct_scope", &sub(&c.projection_port.plan_ref()), alias)?;
+                self.syn("distinct_qualifier", &export, ".")?;
+                self.ident("distinct_column", &sub(&c.read.terminal), &c.read.name)?;
+                if self.float_key(&c.read) {
+                    self.syn("float_key_zero", &export, " + 0e0")?;
+                }
+            }
+        }
         if let Some(order) = &body.order {
             self.syn("order_by", &sub(&order.order.r#ref()), " ORDER BY ")?;
             for item in &order.items {
@@ -103,9 +136,16 @@ impl RowBytes<'_> {
                 if let Some((before, _, _)) = &operation {
                     self.syn("order_math_open", &reference, before)?;
                 }
+                let float = grouped && self.float_key(&item.read);
+                if float {
+                    self.syn("float_key_open", &reference, "ANY_VALUE(")?;
+                }
                 self.ident("order_scope", &sub(&item.port.plan_ref()), alias)?;
                 self.syn("order_qualifier", &reference, ".")?;
                 self.ident("order_column", &sub(&item.read.terminal), &item.read.name)?;
+                if float {
+                    self.syn("float_key_close", &reference, ")")?;
+                }
                 if let Some((_, literal, after)) = operation {
                     if let Some((operator, amount)) = literal {
                         self.syn("order_math_operator", &reference, &operator)?;

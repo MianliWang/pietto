@@ -475,6 +475,55 @@ def test_a_project_admits_the_aggregate_windows_a_single_file_admits(tmp_path):
     assert project == single_file == (0, [])
 
 
+def test_an_aggregate_window_over_groups_reads_a_key_by_its_qualified_name(tmp_path):
+    """`rows.amount` is the key `amount` for a selected and a hidden aggregate
+    window, also where a `let` names it. An output that is no key has no such name,
+    nor has a field that is no key; the window's other errors stay beside it."""
+
+    keyed = "    select:\n        amount = {}\n        n = count()\n"
+    selected = "        last = max({}) window(order by {})\n"
+    grouped = "    from rows\n    group by rows.amount\n" + keyed.format("rows.amount")
+    source = _PROJECT_HEADER + (
+        "query selected:\n"
+        + grouped
+        + selected.format("rows.amount", "amount")
+        + "query bound:\n    from rows\n    let kind = amount\n    group by kind\n"
+        + keyed.format("kind")
+        + selected.format("rows.amount", "amount")
+        + "query hidden:\n"
+        + grouped
+        + "    qualify:\n        count(rows.amount) window(order by amount) > 1\n"
+    )
+    project, single_file = _project_and_single_file_check(tmp_path, source)
+    assert project == single_file == (0, [])
+
+    source = _PROJECT_HEADER + (
+        "query selected:\n"
+        + grouped
+        + selected.format("rows.n", "nothing")
+        + "query unkeyed:\n"
+        + grouped
+        + selected.format("rows.id", "amount")
+        + "query hidden:\n"
+        + grouped
+        + "    qualify:\n        max(rows.n) window(order by amount) > 1\n"
+    )
+    project, single_file = _project_and_single_file_check(tmp_path, source)
+    assert (
+        project
+        == single_file
+        == (
+            1,
+            [
+                ("PIE-S2102", "Unknown field: rows.n", 13, 20),
+                ("PIE-S2102", "Unknown field: nothing", 13, 44),
+                ("PIE-S2102", "Unknown field: rows.id", 20, 20),
+                ("PIE-S2102", "Unknown field: rows.n", 28, 13),
+            ],
+        )
+    )
+
+
 def test_a_project_aggregate_window_reads_only_direct_fields(tmp_path):
     """A project's aggregate window reads each argument as one input column,
     so a computed argument, also through a computed `let:` name, is PIE-S2103

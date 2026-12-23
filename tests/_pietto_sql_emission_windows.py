@@ -32,8 +32,16 @@ class _Windows(_State):
                 _, alias = self.take("identifier", "window_partition_scope")
                 self.take("syntax", "window_partition_qualifier", ".", subject)
                 token, name = self.take("identifier", "window_partition_column")
+                zero = self.peek() == "float_key_zero"
+                if zero:
+                    self.take("syntax", "float_key_zero", " + 0e0", subject)
                 partitions.append(
-                    {"alias": alias, "name": name, "terminal": token["subject"]}
+                    {
+                        "alias": alias,
+                        "name": name,
+                        "terminal": token["subject"],
+                        "zero": zero,
+                    }
                 )
                 if self.peek() != "window_partition_separator":
                     break

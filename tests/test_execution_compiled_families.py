@@ -945,6 +945,55 @@ def test_a_mysql_set_of_float_rows_loads_and_is_not_recovered(tmp_path, form, po
     )
 
 
+@pytest.mark.parametrize("policy", ("preserve", "bind-safe"))
+@pytest.mark.parametrize(
+    "body,detail",
+    (
+        (
+            "    group by ratio, label\n    select ratio, label, n = count()\n"
+            "    having ratio > 0.5\n    order by ratio\n",
+            "refinement_comparison_not_admitted",
+        ),
+        (
+            "    select distinct ratio, label\n    order by ratio desc, label\n",
+            "refinement_comparison_not_admitted",
+        ),
+        (
+            "    select:\n        rid\n"
+            "        n = count() window(partition by ratio, key)\n",
+            "internal_refinement_window_function",
+        ),
+        (
+            "    select:\n        rid\n        n = rank() window(order by ratio desc)\n",
+            "recovery_form_not_admitted",
+        ),
+    ),
+)
+def test_a_mysql_float_key_loads_and_is_not_recovered(tmp_path, policy, body, detail):
+    import _pietto_sql_emission as probe
+
+    item = probe.aggregate_fixture("mysql", "X_aggregate_grouped", "hidden")
+    probe.write_case(
+        tmp_path,
+        probe.AGGREGATE_HEADER.format(target="mysql")
+        + f"query result:\n    from agg\n{body}",
+    )
+    contract = json.loads(item["contract"])
+    if policy == "bind-safe":
+        contract["environment"].append(
+            {
+                "key": "parameter_protocol",
+                "scope": "statement",
+                "value": "mysql_prepared",
+            }
+        )
+    (tmp_path / "contract.json").write_bytes(probe.encoded(contract))
+    query, bundle = _assert_replays(tmp_path, "query", "result", policy)
+    _assert_order_unqualified(
+        tmp_path, query, bundle, contract["sources"][0], word=detail
+    )
+
+
 @pytest.mark.parametrize("target", ("postgres", "mysql"))
 def test_an_ordered_correlated_read_is_not_recovered(tmp_path, target):
     """R2 has no key for the rows that such a read keeps."""

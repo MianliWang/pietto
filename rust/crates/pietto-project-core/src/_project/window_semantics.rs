@@ -395,11 +395,7 @@ impl WindowDependencyOccurrence {
             .unwrap_or(&from.source_name);
         let source_name = match expression {
             Expr::NameExpr(id) => ast.get(id).name.as_str(),
-            Expr::DottedNameExpr(id)
-                if scope.allows_qualified_fields
-                    && ast.get(id).parts.len() == 2
-                    && ast.get(id).parts[0] == qualifier =>
-            {
+            Expr::DottedNameExpr(id) if scope.resolve(ast, expression, qualifier).is_some() => {
                 ast.get(id).parts[1].as_str()
             }
             _ => {

@@ -58,9 +58,12 @@ class _Mysql(_State):
             elif role == "full_union":
                 unit["kind"] = "FULL"
                 unit["whole"].add(0)
-            elif role in {"group_by", "distinct", "limit"} or role.startswith(
-                ("aggregate_", "window_", "set_", "values")
-            ):
+            elif role in {
+                "group_by",
+                "distinct",
+                "distinct_group_by",
+                "limit",
+            } or role.startswith(("aggregate_", "window_", "set_", "values")):
                 unit["whole"].add(unit["side"])
         pending = []
         for unit in units.values():

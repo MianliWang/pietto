@@ -9,7 +9,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use indexmap::{IndexMap, IndexSet};
-use pietto_ast::ast_nodes::{Ast, Expr, Id, NameOrDotted, SelectItem, TypeExpr};
+use pietto_ast::ast_nodes::{Ast, CallExpr, Expr, Id, NameOrDotted, SelectItem, TypeExpr};
+use pietto_diag::errors::Diagnostic;
 use pyvalue::PyError;
 
 use crate::semantic::aggregates::{
@@ -18,7 +19,7 @@ use crate::semantic::aggregates::{
     semantic_aggregate_call_name, semantic_projection_aggregate_result_value_type,
 };
 use crate::semantic::capability_facts::value_error;
-use crate::semantic::expressions::infer_row_expression;
+use crate::semantic::expressions::{_unknown_field_diagnostic, infer_row_expression};
 pub use crate::semantic::group_by::DerivedRelation;
 use crate::semantic::group_by::{composed_aggregate_output_field, project_grouped_schema};
 use crate::semantic::model::{
@@ -140,24 +141,53 @@ impl WindowInputScope {
     ) -> Option<Arc<WindowInputBinding>> {
         #[cfg(feature = "forge-counters")]
         crate::forge_counters::hit("semantic.window_input_analysis.WindowInputScope.resolve");
-        let name = match expression {
-            Expr::NameExpr(id) => &ast.get(id).name,
-            Expr::DottedNameExpr(id) => {
-                let parts = &ast.get(id).parts;
-                if !(self.allows_qualified_fields
-                    && parts.len() == 2
-                    && parts[0] == field_qualifier)
-                {
-                    return None;
-                }
-                &parts[1]
-            }
+        let (name, qualified) = match expression {
+            Expr::NameExpr(id) => (&ast.get(id).name, false),
+            Expr::DottedNameExpr(id) => match ast.get(id).parts.as_slice() {
+                [qualifier, name] if qualifier == field_qualifier => (name, true),
+                _ => return None,
+            },
             _ => return None,
         };
-        self.bindings
-            .iter()
-            .find(|item| item.name == *name)
+        // Over groups only a key has a qualified name, that of its field.
+        let is_field = |item: &WindowInputBinding| {
+            self.allows_qualified_fields
+                || item.origin == WindowInputOriginKind::GroupKey
+                    && item.source_field_name.as_ref() == Some(name)
+        };
+        (self.bindings.iter())
+            .find(|item| item.name == *name && (!qualified || is_field(item)))
             .cloned()
+    }
+
+    /// The errors of an aggregate's arguments that read an output of groups by a qualified name
+    /// which no field has, such as `u.n` for `n = count()`.
+    pub fn qualified_output_reads(
+        &self,
+        ast: &Ast,
+        call: Id<CallExpr>,
+        field_qualifier: &str,
+    ) -> Vec<Arc<Diagnostic>> {
+        let is_output = |expression: Expr| {
+            let Expr::DottedNameExpr(id) = expression else {
+                return false;
+            };
+            qualified_field(&self.row_schema, &ast.get(id).parts, field_qualifier).is_some()
+                && self.resolve(ast, expression, field_qualifier).is_none()
+        };
+        if self.allows_qualified_fields {
+            return Vec::new();
+        }
+        let mut pending = ast.get(call).arguments.clone();
+        pending.reverse();
+        let mut found = Vec::new();
+        while let Some(node) = pending.pop() {
+            if is_output(node) {
+                found.push(_unknown_field_diagnostic(ast, node));
+            }
+            pending.extend(child_expressions(ast, node).into_iter().rev());
+        }
+        found
     }
 }
 

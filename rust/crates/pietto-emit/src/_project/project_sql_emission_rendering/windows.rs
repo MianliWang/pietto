@@ -22,6 +22,7 @@ pub fn _window_specification(
             w.syntax(".", "window_partition_qualifier", reference)?;
             w.identifier(&read.name, "window_partition_column", &terminal)?;
             w.char_close(read.char_source(), reference)?;
+            w.key_zero(read, reference)?;
         }
     }
     if !specification.orders.is_empty() {

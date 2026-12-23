@@ -1577,7 +1577,11 @@ pub fn emission_blockers(
     let _frame = crate::frames::enter("emission_blockers");
     rows::as_main_if_refused(
         request,
-        || _emission_blockers(ast, request, guarded),
+        || {
+            let mut blockers = _emission_blockers(ast, request, guarded);
+            blockers.extend(_variance_key_blockers(ast, request));
+            blockers
+        },
         |blockers| {
             blockers
                 .iter()
@@ -1612,6 +1616,27 @@ fn node_span(ast: &Ast, raw: pietto_ast::ast_nodes::NodeId) -> Span {
         .span()
         .cloned()
         .expect("a plan node names a node with a span")
+}
+
+/// Each MySQL key that `grouping::mysql_variance_keys` finds, at its own place in source order.
+fn _variance_key_blockers(ast: &Ast, request: &PreparedEmission) -> Vec<Arc<Blocker>> {
+    if request.family != "mysql" {
+        return Vec::new();
+    }
+    let plan = request_plan(request);
+    let mut items = grouping::mysql_variance_keys(ast, &plan);
+    items.sort_by_key(|(_, span)| source_order(span));
+    items
+        .into_iter()
+        .map(|(subject, span)| {
+            problem(
+                "PIE-B1003",
+                "variance_key_not_admitted",
+                subject,
+                Some(span),
+            )
+        })
+        .collect()
 }
 
 /// A blocker of the selected plan or another subject without a kind and position

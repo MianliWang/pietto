@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from _pietto_sql_emission import _float_set_key, _need, encoded
+from _pietto_sql_emission import _float_key, _need, encoded
 from _pietto_sql_emission_state import _State
 
 
@@ -28,7 +28,7 @@ class _Sets(_State):
         _need(
             tag in {"Int", "Bool", "Text", "Decimal"}
             or (union_all and tag == "Float")
-            or (tag == "Float" and all(_float_set_key(r["realization"]) for r in reads))
+            or (tag == "Float" and all(_float_key(r["realization"]) for r in reads))
             or (kind == "union" and tag == "Timestamp"),
             "SET comparison domain",
         )

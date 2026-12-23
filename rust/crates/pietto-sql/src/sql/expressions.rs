@@ -638,7 +638,9 @@ pub fn _is_always_null(expression: &ExpressionIR) -> bool {
             call.arguments.iter().all(_is_always_null)
         }
         // A computed GROUP BY key (`mysql_relations::read_group_keys`).
-        ExpressionIR::AggregateCallIR(call) if call.function == "group_key" => {
+        ExpressionIR::AggregateCallIR(call)
+            if matches!(call.function.as_str(), "group_key" | "any_value") =>
+        {
             call.arguments.iter().all(_is_always_null)
         }
         _ => expression.is_null_literal(),

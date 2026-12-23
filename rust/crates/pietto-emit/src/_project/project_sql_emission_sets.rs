@@ -510,7 +510,7 @@ pub fn resolved_column_realization(
 }
 
 /// `getattr(body.operation.owner.definition.body, "span", None)`: the SET body's span.
-fn set_body_span(ast: &Ast, body: &ProjectSQLSetBody) -> Option<Span> {
+pub(super) fn set_body_span(ast: &Ast, body: &ProjectSQLSetBody) -> Option<Span> {
     use pietto_ast::ast_nodes::Definition as D;
     use pietto_project_core::py::DefinitionOrValuesRelationDefEtcab6652 as OccDef;
     match &body.operation.owner.definition {

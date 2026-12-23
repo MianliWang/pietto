@@ -466,6 +466,33 @@ impl<'a> _Writer<'a> {
         Ok(())
     }
 
+    /// A key's column, `read`, as a statement that groups by it shows it: a MySQL Float by
+    /// ANY_VALUE, as the statement groups by another value (`key_zero`).
+    fn shown_key(
+        &mut self,
+        column: &rows::StageColumn,
+        subject: &Subject,
+        read: impl FnOnce(&mut Self) -> Raises<()>,
+    ) -> Raises<()> {
+        let float = rows::mysql_float_key(self.family(), column);
+        if float {
+            self.syntax("ANY_VALUE(", "float_key_open", subject)?;
+        }
+        read(self)?;
+        if float {
+            self.syntax(")", "float_key_close", subject)?;
+        }
+        Ok(())
+    }
+
+    /// After a key's column: what a MySQL Float adds to it.
+    fn key_zero(&mut self, column: &rows::StageColumn, subject: &Subject) -> Raises<()> {
+        if rows::mysql_float_key(self.family(), column) {
+            self.syntax(rows::MYSQL_KEY_ZERO, "float_key_zero", subject)?;
+        }
+        Ok(())
+    }
+
     /// py: line 298
     pub fn identifier(&mut self, value: &str, role: &str, subject: &Subject) -> Raises<()> {
         let quote = self.quote;

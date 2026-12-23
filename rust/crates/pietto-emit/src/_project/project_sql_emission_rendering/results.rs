@@ -19,17 +19,24 @@ pub fn _result_select(w: &mut _Writer<'_>, body: &RowResultBody) -> Raises<()> {
     w.syntax("SELECT ", "select", &reference)?;
     // Phase88 88A R3 (`docs/language.md`, Rewrite rules): a DISTINCT over input already
     // distinct, the site of an R3 record of the request's checked rewrite, is a plain SELECT.
-    if let Some(distinct) = &body.distinct
-        && !w.rewritten(
-            pietto_plan::_project::project_sql_plan_rewrites::ProjectSQLRewriteRule::R3,
-            distinct.distinct.as_project().map(|d| &d.r#ref),
-        )
+    let distinct = (body.distinct.as_ref())
+        .filter(|distinct| {
+            !w.rewritten(
+                pietto_plan::_project::project_sql_plan_rewrites::ProjectSQLRewriteRule::R3,
+                distinct.distinct.as_project().map(|d| &d.r#ref),
+            )
+        })
+        .map(|distinct| Subject::from(&distinct.distinct.r#ref()));
+    // A MySQL DISTINCT with a Float groups by its columns, as GROUP BY does.
+    let family = w.family();
+    let grouped = (distinct.as_ref()).filter(|_| {
+        (body.columns.iter())
+            .any(|c| matches!(c, R::ResultColumn(c) if rows::mysql_float_key(family, &c.read)))
+    });
+    if let Some(distinct) = &distinct
+        && grouped.is_none()
     {
-        w.syntax(
-            "DISTINCT ",
-            "distinct",
-            &Subject::from(&distinct.distinct.r#ref()),
-        )?;
+        w.syntax("DISTINCT ", "distinct", distinct)?;
     }
     for (position, column) in body.columns.iter().enumerate() {
         let (export, projection_port) = match column {
@@ -55,13 +62,19 @@ pub fn _result_select(w: &mut _Writer<'_>, body: &RowResultBody) -> Raises<()> {
             }
             R::ResultColumn(c) => c,
         };
-        w.identifier(alias, "result_carry_scope", &projection_port)?;
-        w.syntax(".", "result_carry_qualifier", &export)?;
-        w.identifier(
-            &c.read.name,
-            "result_carry_column",
-            &Subject::from(&c.read.terminal),
-        )?;
+        let read = |w: &mut _Writer<'_>| {
+            w.identifier(alias, "result_carry_scope", &projection_port)?;
+            w.syntax(".", "result_carry_qualifier", &export)?;
+            w.identifier(
+                &c.read.name,
+                "result_carry_column",
+                &Subject::from(&c.read.terminal),
+            )
+        };
+        match grouped {
+            Some(_) => w.shown_key(&c.read, &export, read)?,
+            None => read(w)?,
+        }
         w.syntax(" AS ", "alias", &export)?;
         w.identifier(&c.label, "label", &export)?;
     }
@@ -88,6 +101,27 @@ pub fn _result_select(w: &mut _Writer<'_>, body: &RowResultBody) -> Raises<()> {
     w.syntax(" AS ", "alias", &boundary)?;
     w.identifier(alias, "result_scope", &boundary)?;
     w.copy_columns(&unit)?;
+    if let Some(distinct) = grouped {
+        w.syntax(" GROUP BY ", "distinct_group_by", distinct)?;
+        for (position, column) in body.columns.iter().enumerate() {
+            let R::ResultColumn(c) = column else {
+                return Err(unrenderable("grouped nested column"));
+            };
+            let export = Subject::from(&c.export.plan_ref());
+            if position > 0 {
+                w.syntax(", ", "distinct_separator", &export)?;
+            }
+            let port = Subject::from(&c.projection_port.plan_ref());
+            w.identifier(alias, "distinct_scope", &port)?;
+            w.syntax(".", "distinct_qualifier", &export)?;
+            w.identifier(
+                &c.read.name,
+                "distinct_column",
+                &Subject::from(&c.read.terminal),
+            )?;
+            w.key_zero(&c.read, &export)?;
+        }
+    }
     if let Some(order) = &body.order {
         w.syntax(
             " ORDER BY ",
@@ -106,13 +140,19 @@ pub fn _result_select(w: &mut _Writer<'_>, body: &RowResultBody) -> Raises<()> {
             if let Some((before, _, _)) = &operation {
                 w.syntax(before, "order_math_open", &reference)?;
             }
-            w.identifier(alias, "order_scope", &Subject::from(&item.port.plan_ref()))?;
-            w.syntax(".", "order_qualifier", &reference)?;
-            w.identifier(
-                &item.read.name,
-                "order_column",
-                &Subject::from(&item.read.terminal),
-            )?;
+            let read = |w: &mut _Writer<'_>| {
+                w.identifier(alias, "order_scope", &Subject::from(&item.port.plan_ref()))?;
+                w.syntax(".", "order_qualifier", &reference)?;
+                w.identifier(
+                    &item.read.name,
+                    "order_column",
+                    &Subject::from(&item.read.terminal),
+                )
+            };
+            match grouped {
+                Some(_) => w.shown_key(&item.read, &reference, read)?,
+                None => read(w)?,
+            }
             if let Some((_, literal, after)) = operation {
                 if let Some((operator, amount)) = literal {
                     w.syntax(&operator, "order_math_operator", &reference)?;

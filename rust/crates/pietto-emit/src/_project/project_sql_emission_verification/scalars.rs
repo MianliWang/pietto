@@ -1152,12 +1152,14 @@ pub fn resolved_row_realization(
 /// py: `_project/project_sql_emission_verification.py:2108`
 /// Independent R14/R19 order-key domain: exact Int/Bool/Text/Decimal, one Timestamp/Date
 /// carrier of its reviewed representation, or a UUID, which orders by its 16 bytes as
-/// unsigned big-endian values (a partition key too). A PostgreSQL Float, a window
-/// distribution result too, compares by Float equality and orders by real value (E6).
+/// unsigned big-endian values (a partition key too). A Float, a window distribution result
+/// too, compares by Float equality and orders by real value (E6).
 pub fn _order_key(realization: &Realization, family: &str) -> bool {
     match realization.tag.as_str() {
         "Int" | "Bool" | "Text" | "Decimal" => true,
-        "Float" => family == "postgres" && _float_carrier(realization, Some(family), true),
+        "Float" => {
+            rows::extended_expressions(family) && _float_carrier(realization, Some(family), true)
+        }
         "UUID" => _uuid_carrier(realization, family),
         _ => _temporal_carrier(realization),
     }

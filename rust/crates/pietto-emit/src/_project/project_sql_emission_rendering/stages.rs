@@ -85,7 +85,7 @@ pub fn _row_select(w: &mut _Writer<'_>, body: &RowBody) -> Raises<()> {
                 )?;
                 w.char_close(c.read.char_source(), &export)?;
             }
-            RowColumn::AggregateKey(c) => {
+            RowColumn::AggregateKey(c) => w.shown_key(&c.read, &export, |w| {
                 w.char_open(c.read.char_source(), &export)?;
                 w.identifier(alias, "group_key_scope", &Subject::from(&c.input_port))?;
                 w.syntax(".", "group_key_qualifier", &export)?;
@@ -94,8 +94,8 @@ pub fn _row_select(w: &mut _Writer<'_>, body: &RowBody) -> Raises<()> {
                     "group_key_column",
                     &Subject::from(&c.read.terminal),
                 )?;
-                w.char_close(c.read.char_source(), &export)?;
-            }
+                w.char_close(c.read.char_source(), &export)
+            })?,
             RowColumn::AggregateProjection(c) => {
                 w.identifier(alias, "result_scope", &Subject::from(&c.input_port))?;
                 w.syntax(".", "result_qualifier", &export)?;
@@ -272,6 +272,7 @@ fn group_by(w: &mut _Writer<'_>, stage: &AggregateStage, alias: &str) -> Raises<
             &Subject::from(&key.read.terminal),
         )?;
         w.char_close(key.read.char_source(), &subject)?;
+        w.key_zero(&key.read, &subject)?;
         w.enclose("grouping", &subject, start);
     }
     Ok(())

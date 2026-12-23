@@ -1699,6 +1699,10 @@ pub fn aggregate_call_contract(
                         && _aggregate_window_is_count_distinct_argument(argument)
                 });
         }
+        // A GROUP BY key that MySQL SQL shows by ANY_VALUE; only that emitter makes it.
+        "any_value" => {
+            return arguments.len() == 1 && value_type == arguments[0].value_type();
+        }
         _ => {}
     }
     if (function == "sum" || function == "avg") && arguments.len() == 1 {
@@ -2828,15 +2832,30 @@ impl ExpressionIR {
 pub type FieldRefRewrite<'a> =
     dyn FnMut(&std::sync::Arc<FieldRefIR>) -> Option<std::sync::Arc<FieldRefIR>> + 'a;
 
+/// A rewrite of any expression: its replacement, or None to go on with the parts of it.
+pub type ExpressionRewrite<'a> = dyn FnMut(&ExpressionIR) -> Option<ExpressionIR> + 'a;
+
+/// `f` as a rewrite of expressions.
+pub fn field_rewrite<'a>(
+    f: &'a mut FieldRefRewrite<'_>,
+) -> impl FnMut(&ExpressionIR) -> Option<ExpressionIR> + 'a {
+    |item| match item {
+        ExpressionIR::FieldRefIR(reference) => {
+            Some(f(reference).map_or_else(|| item.clone(), ExpressionIR::FieldRefIR))
+        }
+        _ => None,
+    }
+}
+
 fn rewrite_window_order(
     items: &[std::sync::Arc<WindowOrderItemIR>],
-    f: &mut FieldRefRewrite,
+    f: &mut ExpressionRewrite,
 ) -> Vec<std::sync::Arc<WindowOrderItemIR>> {
     items
         .iter()
         .map(|item| {
             std::sync::Arc::new(WindowOrderItemIR {
-                expression: item.expression.rewrite_field_refs(f),
+                expression: item.expression.rewrite(f),
                 ..(**item).clone()
             })
         })
@@ -2845,16 +2864,13 @@ fn rewrite_window_order(
 
 fn rewrite_frame(
     frame: &Option<std::sync::Arc<WindowFrameIR>>,
-    f: &mut FieldRefRewrite,
+    f: &mut ExpressionRewrite,
 ) -> Option<std::sync::Arc<WindowFrameIR>> {
     let frame = frame.as_ref()?;
     let mut bound = |bound: &std::sync::Arc<WindowFrameBoundIR>| {
         std::sync::Arc::new(WindowFrameBoundIR {
             kind: bound.kind,
-            offset: bound
-                .offset
-                .as_ref()
-                .map(|offset| offset.rewrite_field_refs(f)),
+            offset: bound.offset.as_ref().map(|offset| offset.rewrite(f)),
         })
     };
     let start = bound(&frame.start);
@@ -2865,15 +2881,15 @@ fn rewrite_frame(
     }))
 }
 
-/// A named window's local specification with each field reference rewritten.
+/// A named window's local specification with each expression rewritten.
 pub fn rewrite_local_spec(
     spec: &std::sync::Arc<NamedWindowLocalSpecIR>,
-    f: &mut FieldRefRewrite,
+    f: &mut ExpressionRewrite,
 ) -> std::sync::Arc<NamedWindowLocalSpecIR> {
     let partition_by = spec
         .partition_by
         .iter()
-        .map(|item| item.rewrite_field_refs(f))
+        .map(|item| item.rewrite(f))
         .collect();
     let order_by = rewrite_window_order(&spec.order_by, f);
     std::sync::Arc::new(NamedWindowLocalSpecIR {
@@ -2887,7 +2903,7 @@ pub fn rewrite_local_spec(
 fn rewrite_window_parts(
     spec: &std::sync::Arc<WindowSpecIR>,
     named_use: &Option<std::sync::Arc<NamedWindowUseIR>>,
-    f: &mut FieldRefRewrite,
+    f: &mut ExpressionRewrite,
 ) -> (
     std::sync::Arc<WindowSpecIR>,
     Option<std::sync::Arc<NamedWindowUseIR>>,
@@ -2895,7 +2911,7 @@ fn rewrite_window_parts(
     let partition_by = spec
         .partition_by
         .iter()
-        .map(|item| item.rewrite_field_refs(f))
+        .map(|item| item.rewrite(f))
         .collect();
     let order_by = rewrite_window_order(&spec.order_by, f);
     let spec = std::sync::Arc::new(WindowSpecIR {
@@ -2918,23 +2934,24 @@ impl ExpressionIR {
     /// uses and aggregate ORDER BY included), passed through `f` in pre-order, as a generic
     /// `dataclasses.replace` walk over every field rebuilds it.
     pub fn rewrite_field_refs(&self, f: &mut FieldRefRewrite) -> ExpressionIR {
+        self.rewrite(&mut field_rewrite(f))
+    }
+
+    /// As `rewrite_field_refs`, for every expression.
+    pub fn rewrite(&self, f: &mut ExpressionRewrite) -> ExpressionIR {
         use std::sync::Arc;
+        if let Some(rewritten) = f(self) {
+            return rewritten;
+        }
         match self {
-            Self::FieldRefIR(reference) => {
-                f(reference).map_or_else(|| self.clone(), Self::FieldRefIR)
-            }
             Self::AggregateCallIR(node) => {
-                let arguments = node
-                    .arguments
-                    .iter()
-                    .map(|item| item.rewrite_field_refs(f))
-                    .collect();
+                let arguments = node.arguments.iter().map(|item| item.rewrite(f)).collect();
                 let order_by = node
                     .order_by
                     .iter()
                     .map(|item| {
                         Arc::new(OrderItemIR {
-                            expression: item.expression.rewrite_field_refs(f),
+                            expression: item.expression.rewrite(f),
                             ..(**item).clone()
                         })
                     })
@@ -2946,11 +2963,7 @@ impl ExpressionIR {
                 }))
             }
             Self::WindowCallIR(node) => {
-                let arguments = node
-                    .arguments
-                    .iter()
-                    .map(|item| item.rewrite_field_refs(f))
-                    .collect();
+                let arguments = node.arguments.iter().map(|item| item.rewrite(f)).collect();
                 let (spec, named_use) = rewrite_window_parts(&node.spec, &node.named_use, f);
                 Self::WindowCallIR(Arc::new(WindowCallIR {
                     arguments,
@@ -2960,11 +2973,7 @@ impl ExpressionIR {
                 }))
             }
             Self::AggregateWindowCallIR(node) => {
-                let arguments = node
-                    .arguments
-                    .iter()
-                    .map(|item| item.rewrite_field_refs(f))
-                    .collect();
+                let arguments = node.arguments.iter().map(|item| item.rewrite(f)).collect();
                 let (spec, named_use) = rewrite_window_parts(&node.spec, &node.named_use, f);
                 Self::AggregateWindowCallIR(Arc::new(AggregateWindowCallIR {
                     arguments,
@@ -2973,7 +2982,7 @@ impl ExpressionIR {
                     ..(**node).clone()
                 }))
             }
-            _ => self.map_expression_fields(|item| item.rewrite_field_refs(&mut *f)),
+            _ => self.map_expression_fields(|item| item.rewrite(&mut *f)),
         }
     }
 }

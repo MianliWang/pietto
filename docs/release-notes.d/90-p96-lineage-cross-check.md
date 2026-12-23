@@ -26,11 +26,9 @@ PostgreSQL, MySQL, DuckDB and SQLite alike. No statement of the conformance
 corpus or of the emission tests is refused by it
 ([column lineage](../spec/lineage-v1.md#check-in-project-emission)).
 
-`check` now refuses a window over the groups of a JOIN that reads a bare name which
-is both an output and a field of the inputs, in a project as in a single file:
-PIE-S2335 where several inputs have the field, and PIE-S2102 where one has it and the
-output is not that field. `0.2.7` read the output in a project. Give the output
-another name:
+A window over the groups of a JOIN that reads a name which is both an output and a
+field of the inputs is an error of `check --project` now, as the entry on MySQL's
+`Float` keys says. Give the output another name:
 
 ```pietto
 query ranked:

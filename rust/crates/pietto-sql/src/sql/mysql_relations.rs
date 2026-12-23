@@ -11,9 +11,9 @@ use std::sync::Arc;
 use indexmap::IndexMap;
 use pietto_ir::ir::model::{
     _field_refs, AggregateCallIR, AggregateWindowCallIR, ExpressionIR, FieldId, FieldRefIR, JoinIR,
-    JoinKindIR, NamedWindowDeclarationIR, RelationIR, RelationInputIR, RelationInputRoleIR,
-    RelationSourceIR, SourceIR, StaticValue, SymbolId, SymbolNamespace, TypeKindIR,
-    WindowUseKindIR,
+    JoinKindIR, NamedWindowDeclarationIR, NamedWindowLocalSpecIR, RelationIR, RelationInputIR,
+    RelationInputRoleIR, RelationSourceIR, SourceIR, StaticValue, SymbolId, SymbolNamespace,
+    TypeKindIR, WindowOrderItemIR, WindowUseKindIR,
 };
 use pietto_semantic::_generated_names::generated_name;
 use pietto_semantic::semantic::model::DeclaredDigits;
@@ -25,9 +25,10 @@ use crate::sql::joins::{
 };
 use crate::sql::mysql_ctes::{Ctes, map_fields};
 use crate::sql::mysql_expressions::{
-    _is_integer_division, has_inexact_float_arithmetic, hold_numbers, is_mysql_double,
-    mysql_float_fields, mysql_rounded_float_fields, output_sql, render_mysql_aggregate_window_call,
-    render_mysql_expression, render_mysql_window_call, render_mysql_window_components, with_reader,
+    _is_integer_division, canonical_key, has_inexact_float_arithmetic, hold_numbers,
+    is_mysql_double, mysql_float_fields, mysql_rounded_float_fields, output_sql,
+    render_mysql_aggregate_window_call, render_mysql_expression, render_mysql_window_call,
+    render_mysql_window_components, with_reader,
 };
 use crate::sql::mysql_laterals::COPIES;
 use crate::sql::mysql_render::{
@@ -531,16 +532,18 @@ fn relation_sql(
         return Err(mysql_error("MySQL result predicate requires GROUP BY"));
     }
     validate_window_clause_boundaries(relation, &MYSQL)?;
-    if !relation.group_keys.is_empty() {
+    let grouped = !relation.group_keys.is_empty();
+    // The keys of a DISTINCT are `mysql_ctes::grouped_distinct`'s.
+    if grouped && relation.distinct.is_none() {
         validate_grouped_relation(relation, &MYSQL)?;
     }
-    let named_decision = decide_named_window_lowering(relation, WindowTargetDialect::Mysql)?;
+    let mut relation = read_group_keys(relation, emission);
+    let named_decision = decide_named_window_lowering(&relation, WindowTargetDialect::Mysql)?;
     if let Some(decision) = &named_decision
         && decision.strategy == NamedWindowLoweringStrategy::NotLowerable
     {
         return Err(mysql_error(decision.reason.clone().unwrap_or_default()));
     }
-    let mut relation = read_group_keys(relation, emission);
     let mut alias = None;
     if relation.joins.is_empty() {
         // A qualified field already aliases the input with its Pietto name; else a captured
@@ -568,7 +571,12 @@ fn relation_sql(
         ))
     });
     let projection_sql = projections.collect::<SqlResultOf<Vec<_>>>()?.join(",\n");
-    let mut lines = vec![select_keyword(&relation).to_owned(), projection_sql];
+    let select = if grouped {
+        "SELECT"
+    } else {
+        select_keyword(&relation)
+    };
+    let mut lines = vec![select.to_owned(), projection_sql];
     if join_lines.is_empty() {
         lines.push(format!(
             "FROM {}",
@@ -588,11 +596,14 @@ fn relation_sql(
     if !conjuncts.is_empty() {
         lines.push(format!("WHERE {}", render_conjunction_sql(&conjuncts)));
     }
-    if !relation.group_keys.is_empty() {
+    if grouped {
         let keys = relation
             .group_keys
             .iter()
-            .map(|key| Ok(format!("    {}", render_group_key(key, &MYSQL)?)))
+            .map(|key| {
+                let sql = render_group_key(key, &MYSQL)?;
+                Ok(format!("    {}", canonical_key(key, sql)))
+            })
             .collect::<SqlResultOf<Vec<_>>>()?;
         lines.extend(["GROUP BY".to_owned(), keys.join(",\n")]);
     }
@@ -643,23 +654,27 @@ fn relation_sql(
     )
 }
 
-/// native: the relation with each computed GROUP BY key read by MIN where MySQL does not know it.
-/// MySQL knows such a key only as a whole SELECT or ORDER BY item, and one with `any(...)` not even
-/// there: else it misses the fields that the key reads (errors 1055 and 1054), unless each is a key
-/// too. Every row of a group has the same key, so MIN is that key.
+/// native: the relation with each GROUP BY key read by a function where MySQL does not know it.
+/// MySQL knows a computed key only as a whole SELECT, window or ORDER BY item, and one with
+/// `any(...)` not even there: else it misses the fields that the key reads (errors 1055 and 1054),
+/// unless each is a key too. Every row of a group has the same key, so MIN is that key. A Float key
+/// is a sum in the GROUP BY (`canonical_key`), which MySQL knows nowhere: ANY_VALUE shows the zero
+/// of a row of the group, but a HAVING reads only a selected column so, and has MIN too.
 fn read_group_keys(relation: &Arc<RelationIR>, emission: &MySqlEmission) -> Arc<RelationIR> {
     let is_key = |field: &Arc<FieldRefIR>| {
-        (relation.group_keys.iter())
-            .any(|key| matches!(key, ExpressionIR::FieldRefIR(key) if key.field == field.field))
+        (relation.group_keys.iter()).any(|key| {
+            matches!(key, ExpressionIR::FieldRefIR(known) if known.field == field.field)
+                && !is_mysql_double(key)
+        })
     };
     let keys: Vec<&ExpressionIR> = (relation.group_keys.iter())
-        .filter(|key| !_field_refs(&[key]).iter().all(is_key))
+        .filter(|key| is_mysql_double(key) || !_field_refs(&[key]).iter().all(is_key))
         .collect();
     let having = (relation.result_predicate.as_ref())
-        .map(|item| read_keys(&item.expression, &keys))
+        .map(|item| read_keys(&item.expression, &keys, true))
         .map(|item| {
             if emission.facts.reader(relation, "").misreads(&item) {
-                read_keys(&item, &relation.group_keys.iter().collect::<Vec<_>>())
+                read_keys(&item, &relation.group_keys.iter().collect::<Vec<_>>(), true)
             } else {
                 item
             }
@@ -677,21 +692,52 @@ fn read_group_keys(relation: &Arc<RelationIR>, emission: &MySqlEmission) -> Arc<
         source_order(vec![key.clone()]).any(|item| matches!(item, ExpressionIR::ExistsIR(_)))
     };
     let item = |expression: &ExpressionIR| {
-        if keys.contains(&expression) && !has_any(expression) {
+        if keys.contains(&expression) && !has_any(expression) && !is_mysql_double(expression) {
             expression.clone()
         } else {
-            read_keys(expression, &keys)
+            read_keys(expression, &keys, false)
         }
+    };
+    let window_keys = |keys: &mut [ExpressionIR], order: &mut [Arc<WindowOrderItemIR>]| {
+        keys.iter_mut().for_each(|key| *key = item(key));
+        for key in order {
+            let read = item(&key.expression);
+            Arc::make_mut(key).expression = read;
+        }
+    };
+    let named_keys = |spec: &mut Arc<NamedWindowLocalSpecIR>| {
+        let spec = Arc::make_mut(spec);
+        window_keys(&mut spec.partition_by, &mut spec.order_by);
     };
     let mut read = (**relation).clone();
     for projection in &mut read.projections {
         // An output that is converted is no longer the whole key.
         let output = &projection.expression;
         let output = match decimals::output_type(output) {
-            Some(_) => read_keys(output, &keys),
+            Some(_) => read_keys(output, &keys, false),
             None => item(output),
         };
-        Arc::make_mut(projection).expression = output;
+        let expression = &mut Arc::make_mut(projection).expression;
+        *expression = output;
+        let (spec, named) = match expression {
+            ExpressionIR::WindowCallIR(call) => {
+                let call = Arc::make_mut(call);
+                (&mut call.spec, &mut call.named_use)
+            }
+            ExpressionIR::AggregateWindowCallIR(call) => {
+                let call = Arc::make_mut(call);
+                (&mut call.spec, &mut call.named_use)
+            }
+            _ => continue,
+        };
+        let spec = Arc::make_mut(spec);
+        window_keys(&mut spec.partition_by, &mut spec.order_by);
+        if let Some(named) = named {
+            named_keys(&mut Arc::make_mut(named).local_spec);
+        }
+    }
+    for window in &mut read.named_windows {
+        named_keys(&mut Arc::make_mut(window).local_spec);
     }
     if let (Some(predicate), Some(having)) = (&mut read.result_predicate, having) {
         Arc::make_mut(predicate).expression = having;
@@ -702,8 +748,9 @@ fn read_group_keys(relation: &Arc<RelationIR>, emission: &MySqlEmission) -> Arc<
     Arc::new(read)
 }
 
-/// An expression over groups with each of `keys` in it read by MIN.
-fn read_keys(expression: &ExpressionIR, keys: &[&ExpressionIR]) -> ExpressionIR {
+/// An expression over groups with each of `keys` in it read by MIN, or a Float outside a HAVING
+/// by ANY_VALUE.
+fn read_keys(expression: &ExpressionIR, keys: &[&ExpressionIR], having: bool) -> ExpressionIR {
     let is_key = keys.iter().any(|key| match (key, expression) {
         (ExpressionIR::FieldRefIR(key), ExpressionIR::FieldRefIR(field)) => {
             key.field == field.field
@@ -711,17 +758,18 @@ fn read_keys(expression: &ExpressionIR, keys: &[&ExpressionIR]) -> ExpressionIR 
         _ => *key == expression,
     });
     if is_key {
+        let shown = !having && is_mysql_double(expression);
         return ExpressionIR::AggregateCallIR(Arc::new(AggregateCallIR {
             span: expression.span().clone(),
             value_type: expression.value_type().clone(),
-            function: "group_key".to_owned(),
+            function: if shown { "any_value" } else { "group_key" }.to_owned(),
             arguments: vec![expression.clone()],
             order_by: Vec::new(),
         }));
     }
     match expression {
         ExpressionIR::AggregateCallIR(_) => expression.clone(),
-        _ => expression.map_expression_fields(|item| read_keys(item, keys)),
+        _ => expression.map_expression_fields(|item| read_keys(item, keys, having)),
     }
 }
 
