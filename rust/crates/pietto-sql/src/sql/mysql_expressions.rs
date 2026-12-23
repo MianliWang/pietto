@@ -1105,9 +1105,10 @@ pub fn _render_numeric_aggregate(
 /// A Float total that fails instead of being wrong. MySQL 8.4.12 raises no error when a DOUBLE
 /// SUM overflows: it gives the client 0.0, and a temporary table or a window keeps the largest
 /// DOUBLE. The sum of the halves is in range when the sum is; doubled, it is that sum, or error
-/// 1690 past the largest DOUBLE, whatever stored it. A sum below 1e300, which no overflow
-/// gives, is read as it is: halves lose the last bit of a subnormal value, and a file's column
-/// may hold DECIMAL or BIGINT values, whose own sum is exact. `+ 0e0` drops the sign that a
+/// 1690 past the largest DOUBLE, whatever stored it. A sum below 1e300, which no DOUBLE
+/// overflow gives, is read as it is: halves lose the last bit of a subnormal value, and a file's
+/// column may hold DECIMAL or BIGINT values, whose own sum is exact within 65 digits (a grouped
+/// or window DECIMAL sum past them is cut to 65 nines in silence). `+ 0e0` drops the sign that a
 /// temporary table keeps of a sum of negative zeros. A window's sums read one named window,
 /// as MySQL computes each OVER clause that repeats a window's text apart.
 fn float_total(function: &str, argument: &str, over: &str) -> String {

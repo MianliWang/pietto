@@ -19,7 +19,7 @@ What this changes for you:
   query's module imports, also those the query does not read. Give it only to
   those who may read these modules.
 - **Bundles are smaller.** Those of the documentation's example are about 2 KB.
-- **A load takes about as long as a compile**, and an export up to twice as
+- **A load takes about as long as a compile**, and an export up to three times as
   long, because it loads its own bytes and compares the SQL, the slots with their
   values and the parameters with the query's own. Keep a loaded query to run it
   more than once.

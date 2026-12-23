@@ -631,11 +631,14 @@ draft and contract check](contract-snapshot-v1.md), and the layer `lineage` a
 `reason` of an `unknown` read in the [lineage document](lineage-v1.md); neither
 has a code. Under "Located at", the clause is the SELECT item,
 `let`, `where`, JOIN `on`, `having` or `qualify`; a blocker without a location
-names its object in `subject`. A window in a relation with a JOIN is an
-exception to that column: on PostgreSQL and MySQL its blocker has no location,
-and on SQLite it stands at the declaration of the selected query or table.
+names its object in `subject`. A window in a relation with a JOIN, or written in
+a `qualify`, is an exception to that column: on PostgreSQL and MySQL its blocker
+has no location, and on SQLite it stands at the declaration of the selected
+query or table.
 Under "Fix", the contract is the [emission
-contract](../project-package.md#emission-contract-values).
+contract](../project-package.md#emission-contract-values). A single file is a way
+only for a source that uses nothing that only a project takes, such as a query
+parameter, a set operation or `in` a relation.
 
 | Word | Layer | Codes | Meaning | Located at | Fix |
 | --- | --- | --- | --- | --- | --- |
@@ -915,7 +918,7 @@ contract](../project-package.md#emission-contract-values).
 | `register_operation_mismatch` | run | `PIE-R1002` | `register_operation` is neither `None` nor a `str` | the `register_operation` argument | pass `None`, or an identity from `new_operation()` |
 | `relation_copy_limit_exceeded` | compile | `PIE-B1007` | The SQL has more than 30000 SELECTs, a JOIN counting as ten, as MySQL writes a relation again for each read of it ([why](../language.md#statements-too-large-for-the-server)) | none; the statement | read each relation once at each step, or split the query |
 | `relation_field_unrepresentable` | lineage | none | The read names no known output, since the relation reads a source without a shape | the read that names the reason | declare the shape of the source |
-| `relation_read_limit_exceeded` | compile | `PIE-B1003` | A MySQL statement reads more than twice a relation that MySQL keeps in one temporary table, or twice one of these whose copies could differ or repeat a parameter: an `intersect` or `except`, one whose SQL holds a parameter, or one that picks among tied rows by a `limit`, a `row_number`, `ntile`, `lag`, `lead`, `first_value`, `last_value` or `nth_value` window or a `rows` frame. MySQL 8.4.12 loses rows of a second read once that table leaves memory. [The language page](../language.md#mysql-relations-that-a-statement-reads-twice) says which relations it keeps and how reads count; it is reported only when nothing else but a stage without columns refuses the statement | the first JOIN that reads the relation, with its declaration as the related location, or that declaration | read the relation once, or emit for PostgreSQL |
+| `relation_read_limit_exceeded` | compile | `PIE-B1003` | A MySQL statement reads more than twice a relation that MySQL keeps in one temporary table, or twice one of these whose copies could differ or repeat a parameter: an `intersect` or `except` whose rows hold no `Float`, one whose SQL holds a parameter, or one that picks among tied rows by a `limit`, a `row_number`, `ntile`, `lag`, `lead`, `first_value`, `last_value` or `nth_value` window or a `rows` frame. MySQL 8.4.12 loses rows of a second read once that table leaves memory. [The language page](../language.md#mysql-relations-that-a-statement-reads-twice) says which relations it keeps and how reads count; it is reported only when nothing else but a stage without columns refuses the statement | the first JOIN that reads the relation, with its declaration as the related location, or that declaration | read the relation once, or emit for PostgreSQL |
 | `relationship_unproven` | contract | none | The foreign key of a relationship does not hold for every row, or leaves the module | the item's `source`, `relation`, `field` and `column` | confirm the relationship against the data, or remove it |
 | `relay_collection_not_admitted` | run | `PIE-R1004` | A relay got a query that returns a collection | a SELECT item of the query | execute the query on `postgres_rows`, or use `save` |
 | `request_not_admitted` | run | `PIE-R1002` | The attempt got an artifact that is not one whole compiled query | the `query` argument | pass the object that `compile_query` or `load_bundle` returned |
@@ -942,7 +945,7 @@ contract](../project-package.md#emission-contract-values).
 | `scalar_read_type_mismatch` | compile | `PIE-B1002` | A `scalar` read does not have the type of the column that it reads | the clause that holds the expression | read a column of the type that the expression needs |
 | `seconds_missing` | run | `PIE-R1001` | The call has no `seconds` | the `seconds` argument | pass a whole number of seconds from 1 to 86,400 |
 | `seconds_out_of_range` | run | `PIE-R1002`, `PIE-R1009` | The `seconds` of an acceptance are not from 1 to 86,400 | the `seconds` argument | pass a whole number of seconds from 1 to 86,400 |
-| `select_expression_not_admitted` | compile | `PIE-B1003` | The target has no rule for the expression of a SELECT item, such as on DuckDB a value outside those that the route projects and on SQLite an expression in a relation that aggregates | the SELECT item; on DuckDB also the refused part of a `let`; on DuckDB and SQLite the declaration for an item that holds a window | select a field, or a value that the rules of [DuckDB](duckdb-arrow-route-v1.md#compile-refusals) or [SQLite](sqlite-project-v1.md#compile-refusals) list, or compute it in a query of its own |
+| `select_expression_not_admitted` | compile | `PIE-B1003` | The target has no rule for the expression of a SELECT item, such as on DuckDB a value outside those that the route projects and on SQLite an expression in a relation that aggregates | the SELECT item; on DuckDB also the refused part of a `let`; on DuckDB and SQLite the declaration for an item that holds a window, and on DuckDB for a set operation that is also refused with `query_shape_not_admitted` | select a field, or a value that the rules of [DuckDB](duckdb-arrow-route-v1.md#compile-refusals) or [SQLite](sqlite-project-v1.md#compile-refusals) list, or compute it in a query of its own |
 | `select_nesting_limit_exceeded` | compile | `PIE-B1007` | The SQL nests more than 64 SELECTs, the most that MySQL takes ([why](../language.md#statements-too-large-for-the-server)) | none; the statement | put several `let` into one expression, read fewer relations through one another, or split the query |
 | `semantic_check_failed` | compile | `PIE-B1003` | `check --project` refuses the declaration | the declaration | repair what `check --project` reports |
 | `server_version_mismatch` | run | `PIE-R2005`, `PIE-R3999` | The server is not PostgreSQL 18.6 or MySQL 8.4.12 | the server | connect to a server of the pinned version |

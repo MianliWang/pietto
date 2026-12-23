@@ -1,7 +1,7 @@
-//! Q17: a compiled query is a function of its `CompileInputs`. The in-memory emission of the
-//! canonical text of the query's import closure gives the disk emission's document but for the
-//! positions and digests of the sources, whatever modules, comments and layout the project has
-//! beside it.
+//! Q17: a compiled query is a function of its `CompileInputs`. For a query that a project emits,
+//! the in-memory emission of the canonical text of its import closure gives the disk emission's
+//! document but for the positions and digests of the sources and the diagnostics of modules
+//! outside that closure.
 
 use std::path::{Path, PathBuf};
 
@@ -215,7 +215,7 @@ fn a_multi_module_project_emits_alike_from_its_canonical_closure() {
             .iter()
             .sum()
     });
-    assert!(compared > 0);
+    assert!(compared >= 90, "{compared}");
 }
 
 /// `docs/payments`: a report over the module and contract of each target.

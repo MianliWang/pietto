@@ -27,9 +27,10 @@ unchanged. The guard writes its operands again, so single-file MySQL SQL with a
 100,000 expression nodes and is refused with PIE-B1000: more than about 110 in
 one relation, or 4 to 10 where each step reads the last value more than once,
 as `round` and MySQL's own `NULLIF` do. MySQL merges relations, so a chain of
-relations that each divide the last one's column is refused after six to eight
-of them, or after four where each step also calls `nullif` and three where it
-rounds. Divide through `let` names in one relation instead.
+relations that each divide the last one's column once is refused after six to
+eight of them, or after four where each step also calls `nullif` and three where
+it rounds. Steps that divide twice leave fewer: four of `x / p / q` and two of
+`round(x / p / q)`. Divide through `let` names in one relation instead.
 
 MySQL projects now emit a `Float` `/` of two finite `DOUBLE` values wherever a
 value may stand; they were BLOCKED with PIE-B1003 `float_division_not_admitted`.
@@ -37,7 +38,9 @@ That refusal remains for an operand that reads a header parameter, a bind-safe
 `?` or another relation, since the guard writes each operand again, and for
 quotients nested three deep. Its suggestion now gives the way that works: name
 the operand in a `let` and divide by the name, or, in a JOIN `on`, which reads
-no `let`, compute the operand in a table or test the quotient in `where`.
+no `let`, compute the operand in a table or, after an INNER JOIN, test the
+quotient in `where`. A table takes no header parameter: an operand that reads one
+stands in a `let` block of the query, which the JOIN reads.
 
 A `Float` operation that fails at run time is still `PIE-R3003`, and its
 `detail` now names what failed on `postgres_rows`, `postgres_adbc`,

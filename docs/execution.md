@@ -1369,10 +1369,10 @@ example is about 2 KB.
 accepted_compatibility)` returns a `CompiledQuery` with `origin` `"bundle"`
 that runs exactly like the query it was exported from: the same SQL, the same
 slots and, for `values=None`, the same values. It reads no project file. A
-load takes about as long as the compile of the query, and an export up to twice
-as long, because it loads its own bytes to check them. Each load is a new query,
-and nothing about an accepted bundle is remembered, so keep the loaded query to
-run it more than once. A query that declares parameters has the same `parameters`
+load takes about as long as the compile of the query, and an export up to three
+times as long, because it loads its own bytes to check them. Each load is a new
+query, and nothing about an accepted bundle is remembered, so keep the loaded query
+to run it more than once. A query that declares parameters has the same `parameters`
 after the load; each `execute()` binds them anew. The bundles of earlier
 releases (`pietto.compiled-execution.v1` and `.v2`) are not read: export the
 query again.

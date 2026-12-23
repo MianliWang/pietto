@@ -1944,6 +1944,15 @@ def test_typed_literals_are_cast_to_their_types(tmp_path: Path, case: str) -> No
     assert (status, document["sql"]) == ("VERIFIED", TYPED_SELECT + sql)
 
 
+INLINED = {
+    "def": "def cheap(c: Decimal | None) -> Bool | None:\n    return c < {1}\n\n"
+    "def low(c: Decimal | None) -> Bool | None:\n    return cheap(c)\n\n"
+    "table result:\n    from orders\n    where low({0})\n    select:\n        id\n",
+    "relationship": "relationship cheap(o: Event): o.{0} < {1}\n\n"
+    "table result:\n    from orders\n    where cheap(orders)\n    select:\n        id\n",
+}
+
+
 @pytest.mark.parametrize(
     "literal,cast",
     (
@@ -1953,18 +1962,27 @@ def test_typed_literals_are_cast_to_their_types(tmp_path: Path, case: str) -> No
         ("-0.120", "CAST('-0.120' AS DECIMAL(3,3))"),
     ),
 )
-def test_a_literal_of_an_inlined_def_keeps_its_digits_beside_a_decimal(
-    tmp_path: Path, literal: str, cast: str
+@pytest.mark.parametrize("form", INLINED)
+def test_a_literal_of_an_inlined_body_keeps_its_digits_beside_a_decimal(
+    tmp_path: Path, form: str, literal: str, cast: str
 ) -> None:
-    """The inlined copy has the call's span, and still the digits of the def body."""
-    body = (
-        f"def cheap(c: Decimal | None) -> Bool | None:\n    return c < {literal}\n\n"
-        "def low(c: Decimal | None) -> Bool | None:\n    return cheap(c)\n\n"
-        "table result:\n    from orders\n    where low(cost)\n"
-        "    select:\n        id\n"
-    )
+    """The inlined copy has the call's span, and still the digits of the body."""
+    body = INLINED[form].format("cost", literal)
     status, document = emit(_typed(tmp_path / "p", body), body)
     assert (status, document["sql"]) == ("VERIFIED", f'{TYPED_SELECT}"c3" < {cast}')
+
+
+@pytest.mark.parametrize(
+    "literal", ("99999999999999999999999999999.0000000001", "0.00000000001")
+)
+@pytest.mark.parametrize("form", INLINED)
+def test_a_literal_of_an_inlined_body_past_38_digits_is_refused(
+    tmp_path: Path, form: str, literal: str
+) -> None:
+    """Beside `Decimal(38, 10)`, as the same literal written in the `where`."""
+    body = INLINED[form].format("big", literal)
+    status, document = emit(_typed(tmp_path / "p", body), body)
+    assert (status, blockers(document)) == ("BLOCKED", FILTER)
 
 
 def test_typed_parameters_are_cast_to_their_types(tmp_path: Path) -> None:

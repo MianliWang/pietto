@@ -133,8 +133,9 @@ fn named_way(code: &str, detail: &str, family: Option<&str>) -> Option<String> {
             "float_division_not_admitted" if mysql => "A MySQL project writes each operand of a Float `/` more \
                  than once. Where an operand reads a query parameter, a bind-safe literal or another relation, or \
                  nests two quotients, name it in a `let` and divide by the name: `let rate = b`, then `y / rate`. \
-                 A JOIN `on` reads no `let`: compute the operand in a table that the JOIN reads, or test the \
-                 quotient in `where` after an INNER JOIN. Keep any other such quotient in check/plan."
+                 A JOIN `on` reads no such name: compute the operand in a table that the JOIN reads, or, where \
+                 it reads a query parameter, in a `let` block of the query; or, after an INNER JOIN, test the \
+                 quotient in `where`. Keep any other such quotient in check/plan."
                 .to_owned(),
             "comparison_types_not_admitted" => format!(
                 "Compare two values of one type and carrier. In place of a Text or number literal beside a \

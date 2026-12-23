@@ -53,10 +53,10 @@ On both a call counts as about 30 expression nodes toward the
 counted as 2. Only a value that each step's SQL reads more than once comes near it.
 With each `let` reading the one before, `let next = add_months(last, 1) if n > 0
 else last` is refused from the 12th on, not from the 14th, and `let next =
-month(add_months(due, last))` from the 6th on, where 28 compiled before: the check
-reads the months about five times. A chain of 191 `let`s that each shift the date
-before now exceeds MySQL's thread stack (error 1436), and one of 400 tables
-PostgreSQL's `max_stack_depth`.
+month(add_months(due, last))` from the 6th on, or the 8th in a PostgreSQL project,
+where 28 compiled before: the check reads the months about five times. A chain of
+191 `let`s that each shift the date before now exceeds MySQL's thread stack (error
+1436), and one of 400 tables PostgreSQL's `max_stack_depth`.
 
 `add_months` of a `Timestamp` still checks and emits no SQL.
 
@@ -64,7 +64,7 @@ PostgreSQL's `max_stack_depth`.
 | --- | --- | --- |
 | `add_months` past 9999-12-31, PostgreSQL and DuckDB | a later date | the statement fails, `date_out_of_range` |
 | `add_months` past 9999-12-31, MySQL | NULL in SQL that you run yourself; on `mysql_rows` `PIE-R3999` with the `detail` `MYSQL_PROTOCOL_STATUS` | the statement fails with error 1690, `date_out_of_range` |
-| `add_months` in a `select` with `order by` and `limit`, where only a row beyond the limit leaves the range | the rows | the statement fails on DuckDB, and can in a parallel PostgreSQL plan and in MySQL's for an `order by` on a joined table's column |
+| `add_months` in a `select` with `order by` and `limit`, where only a row beyond the limit leaves the range | the rows | the statement fails on DuckDB, and can on PostgreSQL and MySQL |
 | `add_months` before 1000-01-01, every target | an earlier date, and on MySQL as above before the year 0 | the statement fails, `date_out_of_range` |
 | An `n` that is no 32-bit number, PostgreSQL and DuckDB | an unnamed conversion error, `failure.detail` `None` | `date_out_of_range` |
 | `emit-sql` text of an `add_months`, PostgreSQL, MySQL and DuckDB | the sum alone | the sum with its check |

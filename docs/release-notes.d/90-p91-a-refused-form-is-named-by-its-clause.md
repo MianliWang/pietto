@@ -18,7 +18,8 @@ beside blockers of the SELECT items and of the JOIN that only followed from it.
   `qualify_predicate_not_admitted` name a refused form in those clauses, and
   `group_test_not_admitted` also names one in a `having`. No current query is
   refused at these places: they take the forms, but for a `having`, where `check`
-  refuses every form but a chained comparison (PIE-S2327).
+  refuses every form but a chain with a strict comparison, such as `1 < n < 3`
+  (PIE-S2327).
 - `aggregate_function_not_admitted` and `aggregate_result_not_admitted`, such as
   for `string_agg` on MySQL, are located at the aggregate call, no longer at the
   whole SELECT item.

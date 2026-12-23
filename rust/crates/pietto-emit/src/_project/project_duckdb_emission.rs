@@ -2167,7 +2167,7 @@ fn copy_negate(value: &PyDecimal) -> PyDecimal {
 }
 
 /// py: `_project/project_duckdb_emission.py:961`
-/// Rules 1-29, with 3a, 7a, 7b, 7c, 8a and 8b keyed 3.1, 7.1, 7.2, 7.3, 8.1 and 8.2: at most one
+/// Rules 1-29, with 3a, 7a, 7b, 8a and 8b keyed 3.1, 7.1, 7.2, 8.1 and 8.2: at most one
 /// blocker per rule, at its first failing site. Keys are tenths of a rule (7.1 is 71).
 pub struct _Rules<'a> {
     pub ast: &'a Ast,

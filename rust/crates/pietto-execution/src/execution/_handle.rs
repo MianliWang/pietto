@@ -151,8 +151,8 @@ pub fn _end(
 }
 
 /// py: `execution/_handle.py:137`. `record` is the owner's primary failure record
-/// `(phase, sqlstate when it is a str, kind)` and `limit` its word for a read past `max_bytes`,
-/// which is PIE-R3004 in any phase.
+/// `(phase, sqlstate when it is a str, kind)` and `limit` its word for a read past `max_rows` or
+/// `max_bytes`, which is PIE-R3004 in any phase.
 pub fn _primary(
     record: Option<(Option<&str>, Option<&str>, Option<&str>)>,
     limit: Option<&str>,

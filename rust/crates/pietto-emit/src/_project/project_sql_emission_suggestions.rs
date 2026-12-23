@@ -475,7 +475,7 @@ pub const _ACTIONS: &[(&str, &str)] = &[
     ),
     (
         "relation_read_limit_exceeded",
-        "Read this relation at most twice in the statement, and once a relation that picks among tied rows (a limit, a row_number, ntile, lag, lead, first_value, last_value or nth_value window, or a rows frame), an INTERSECT or EXCEPT or a relation whose SQL holds a parameter, or emit it for PostgreSQL: MySQL 8.4.12 keeps a grouped, DISTINCT, windowed or limited relation, a set operation, VALUES, a FULL JOIN or a relation with a subquery output in one temporary table for the whole statement and loses rows of a second read once that table leaves memory, so Pietto gives each of two reads its own copy of the relation; a third copy would cost more than twice the time, and two copies of a relation that picks among tied rows could differ.",
+        "Read this relation at most twice in the statement, and once a relation that picks among tied rows (a limit, a row_number, ntile, lag, lead, first_value, last_value or nth_value window, or a rows frame), an INTERSECT or EXCEPT whose rows hold no Float, or a relation whose SQL holds a parameter, or emit it for PostgreSQL: MySQL 8.4.12 keeps a grouped, DISTINCT, windowed or limited relation, a set operation, VALUES, a FULL JOIN or a relation with a subquery output in one temporary table for the whole statement and loses rows of a second read once that table leaves memory, so Pietto gives each of two reads its own copy of the relation; a third copy would cost more than twice the time, and two copies of a relation that picks among tied rows could differ.",
     ),
     (
         "outer_relation_read_limit_exceeded",
@@ -563,8 +563,9 @@ pub(crate) fn named_way(code: &str, detail: &str, family: &str) -> Option<String
         "float_division_not_admitted" if family == "mysql" => "A MySQL project writes each operand of a Float `/` more than once. \
              Where an operand reads a query parameter, a bind-safe literal or another relation, or nests two \
              quotients, name it in a `let` and divide by the name: `let rate = b`, then `y / rate`. A JOIN \
-             `on` reads no `let`: compute the operand in a table that the JOIN reads, or test the quotient \
-             in `where` after an INNER JOIN. Keep any other such quotient in check/plan."
+             `on` reads no such name: compute the operand in a table that the JOIN reads, or, where it reads a \
+             query parameter, in a `let` block of the query; or, after an INNER JOIN, test the quotient in \
+             `where`. Keep any other such quotient in check/plan."
             .to_owned(),
         // PostgreSQL emits every Int sum, and a MySQL single file no conditional one.
         "sum_range_proof_missing" if family == "mysql" => format!(

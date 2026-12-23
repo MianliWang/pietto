@@ -979,8 +979,8 @@ pub struct ExecutionFailureBase {
     pub phase: String,
     pub kind: String,
     pub sqlstate: Option<String>,
-    /// `EXECUTION_RESOURCE_LIMIT` for a read past `max_bytes`, the budget's refusal (PIE-R3004)
-    /// in any phase; no other failure has a word here.
+    /// `EXECUTION_RESOURCE_LIMIT` for a read past `max_rows` or `max_bytes`, the budget's refusal
+    /// (PIE-R3004) in any phase; no other failure has a word here.
     pub detail: Option<&'static str>,
 }
 

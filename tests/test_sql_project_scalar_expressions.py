@@ -497,13 +497,16 @@ def test_a_mysql_float_quotient_that_repeats_too_much_names_the_let_that_works(
 
 
 def test_a_mysql_float_quotient_in_a_join_on_names_the_ways_without_a_let(tmp_path):
-    """A JOIN `on` reads no `let`: a table that the JOIN reads computes the operand,
-    and `where`, after an INNER JOIN, reads the `let`."""
+    """A JOIN `on` reads no `let` name: a table that the JOIN reads computes the
+    operand, and `where`, after an INNER JOIN, reads the `let`. No table takes a query
+    parameter: a `let` block of the query gives the operand that reads one."""
 
     def document(name, body):
         directory = tmp_path / name
         directory.mkdir()
-        return json.loads(emit(directory, "mysql", body)[1])
+        # The contract of `bind_safe_literals` admits a query parameter.
+        policy = ("preserve_literals", "bind_safe_literals")["(rate:" in body]
+        return json.loads(emit(directory, "mysql", body, policy)[1])
 
     join = "    inner join o on o.id == rows.id"
     query = "query result:\n    from rows\n    let o = {}\n{}    select id = rows.id\n"
@@ -516,8 +519,9 @@ def test_a_mysql_float_quotient_in_a_join_on_names_the_ways_without_a_let(tmp_pa
     (blocker,) = refused["blockers"]
     assert blocker["subject"]["detail"] == "float_division_not_admitted"
     assert (
-        "A JOIN `on` reads no `let`: compute the operand in a table that the JOIN reads,"
-        " or test the quotient in `where` after an INNER JOIN."
+        "A JOIN `on` reads no such name: compute the operand in a table that the JOIN"
+        " reads, or, where it reads a query parameter, in a `let` block of the query; or,"
+        " after an INNER JOIN, test the quotient in `where`."
     ) in blocker["suggestion"]
     named = f"    let part = {nested}\n"
     (unknown,) = document(
@@ -530,8 +534,26 @@ def test_a_mysql_float_quotient_in_a_join_on_names_the_ways_without_a_let(tmp_pa
         "where": query.format(
             "rows", f"{join}\n{named}    where rows.ratio / part > 1.0\n"
         ),
+        "rate": query.format(
+            "rows",
+            f"{join}\n    let part = rate\n    where rows.ratio / part > 1.0\n",
+        ).replace("result:", "result(rate: Float):"),
     }.items():
         assert document(name, body)["status"] == "VERIFIED"
+    for kind in ("left", "right"):
+        body = query.format("rows", f"{join} and rows.ratio / rate > 1.0\n")
+        body = body.replace("inner", kind).replace("result:", "result(rate: Float):")
+        (blocker,) = document(kind, body)["blockers"]
+        assert blocker["subject"]["detail"] == "float_division_not_admitted"
+        block = "    let parts:\n        from rows\n        select id, part = rate\n"
+        body = body.replace("o = rows", "o = parts").replace("/ rate", "/ o.part")
+        body = body.replace("    from rows\n", f"{block}    from rows\n", 1)
+        assert document(f"{kind} block", body)["status"] == "VERIFIED"
+    body = f"table halves(rate: Float):\n    from rows\n    select id, part = {part}\n"
+    (refused,) = document("parameter", body + query.format("halves", f"{join}\n"))[
+        "diagnostics"
+    ]
+    assert refused["code"] == "PIE-P1000"
 
 
 TEXT_GROWTH_BODY = """table result:

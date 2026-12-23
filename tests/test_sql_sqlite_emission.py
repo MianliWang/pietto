@@ -385,6 +385,16 @@ def test_a_nested_operation_checks_each_operand_once(
     assert sizes[4] < 5 * sizes[2] and sizes[5] < 5 * sizes[3]
 
 
+def test_the_minus_of_a_float_counts_as_the_one_level_that_its_sql_takes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """383 are the most that the expansion of `let` names takes, in 0.2.7 too."""
+    lets = "".join(f"    let v{n} = -v{n - 1}\n" for n in range(1, 384))
+    body = f"query q:\n    from items\n    let v0 = f\n{lets}    select v = v383\n"
+    sql, reason = _emit(tmp_path, capsys, body)
+    assert (reason, sql.count("-1.0 * ")) == ("", 383)
+
+
 def test_bindings_that_sqlite_reads_as_one_name_are_renamed(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

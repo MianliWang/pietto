@@ -744,6 +744,8 @@ def test_mysql_copies_a_stored_relation_that_a_statement_reads_twice(
     detail, table = expected
     (blocker,) = doc["blockers"]
     assert (blocker["code"], blocker["subject"]["detail"]) == ("PIE-B1003", detail)
+    # `float intersect` above: a set whose rows hold a Float has its copy.
+    assert "an INTERSECT or EXCEPT whose rows hold no Float," in blocker["suggestion"]
     lines = probe.join_witness(target, body)["source"].splitlines()
     declared = lines.index(f"table {table}:") + 1
     related = [item["line"] for item in blocker["related"] if item is not None]

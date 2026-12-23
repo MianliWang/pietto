@@ -83,7 +83,12 @@ fn levels(expression: &ExpressionIR) -> usize {
         ExpressionIR::BinaryIR(node) if lookup(_CONNECTIVES, &node.operator).is_none() => 3,
         ExpressionIR::BinaryIR(node) if checked(&node.right) => 2,
         ExpressionIR::BetweenIR(range) if checked(&range.upper) => 2,
-        ExpressionIR::UnaryIR(node) if node.operator == "-" => 3,
+        // A `Float` one is `-1.0 * x`, one level.
+        ExpressionIR::UnaryIR(node)
+            if node.operator == "-" && node.value_type.canonical_name != "Float" =>
+        {
+            3
+        }
         ExpressionIR::CallIR(call) if call.callee == "concat" => {
             let n = call.arguments.len();
             n.min(n.max(1).ilog2() as usize + 2)

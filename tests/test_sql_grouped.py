@@ -515,7 +515,8 @@ def test_mysql_decimal_sum_keeps_native_precision_and_scale(tmp_path, precision,
         "mixed",
         "avg",
         "44",
-        "55",
+        "46",
+        "47",
     ],
 )
 def test_mysql_decimal_sum_requires_a_bounded_global_input(tmp_path, case):

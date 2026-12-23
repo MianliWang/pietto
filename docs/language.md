@@ -596,9 +596,10 @@ doubles at every step. After 15 tables that each select
 SQL of `round` of a Float holds its operand five times, so a chain of
 `v = round(v * 1.5)` stops after six. That of `add_months(d, n)` counts as
 about 30 nodes and `d` once, but `n` about five times, so a chain of
-`v = month(add_months(d, v))` stops after five on PostgreSQL and MySQL. A
-subquery that such a value holds counts as 100 nodes on PostgreSQL. In a project each `let` that computes a
-value, and each `where`, is a step like a table of its own. PostgreSQL also
+`v = month(add_months(d, v))` stops after five on MySQL and after seven on
+PostgreSQL, or five where the steps are `let`s of a single file. A subquery that
+such a value holds counts as 100 nodes on PostgreSQL. In a project each `let` that
+computes a value, and each `where`, is a step like a table of its own. PostgreSQL also
 copies the value that `a <= v <= b` tests, and that of `v in (a, b)` once for
 each option that reads a column and once for all the others, so
 `v = 1 if 0 <= v <= 10 else 2` doubles at each step there. MySQL computes the
@@ -859,8 +860,8 @@ follow the [SQLite aggregate rules](spec/sqlite-project-v1.md#aggregate-inputs-a
 `select distinct` accepts direct fields, with only visible ORDER keys.
 `count_distinct` takes any of these four field types, and `sum`, `avg`,
 `min` and `max` an `Int` or `Float` field or `+`, `-` and `*` of such fields
-and literals, as `check` refuses one
-of a `Text` or `Bool` field on every target
+and literals, but after a JOIN `min` and `max` take a field only (PIE-S2315 at
+`check`). `check` refuses all four of a `Text` or `Bool` field on every target
 ([Aggregates](#aggregates-and-grouping)). A GROUP BY or ORDER BY key is a
 field, and in a relation with an aggregate an ORDER BY key is a selected
 GROUP BY key or aggregate. A `having` condition reads selected GROUP BY keys
@@ -1315,7 +1316,11 @@ emission refuses those MySQL forms instead (see
 [project SQL emission](project-package.md#project-sql-emission)). In both
 modes a MySQL session that sets `internal_tmp_mem_storage_engine` to `MEMORY`,
 which is not the default, keeps `-0.0` and `0.0` apart in GROUP BY, DISTINCT
-and tests such as `x in r`.
+and tests such as `x in r`. There a test that a `Float` equals a value, such as
+`x == 0.0`, `x in (0.0)` or `0.0 <= x <= 0.0`, can also lose rows that hold either
+zero, in every clause that filters or joins rows: `where`, `having`, `qualify`, a
+JOIN's `on` and `any`. Under a `not any` or a `not in`, the query then keeps rows
+that it should drop. Run Pietto's SQL in a session with the default, `TempTable`.
 
 MySQL plans its own joins and semijoins for a Float `==` whose two operands
 read rows, and a materialized semijoin beside a `VARCHAR(1000)` key returned
@@ -2370,10 +2375,12 @@ INTERSECT ALL and EXCEPT ALL once the set outgrows
 `set_operations_buffer_size`, 256 KiB by default. So MySQL SQL numbers the
 copies of each row in each operand with `ROW_NUMBER() OVER (PARTITION BY`
 every column`)`, compares the numbered rows with INTERSECT DISTINCT or EXCEPT
-DISTINCT, and reads the set from a derived table, a final one too; the numbers
-cost a sort of each operand, and five or more text columns of 8,000 characters
-overflow the default `sort_buffer_size` of that sort with error 1038 until it
-is raised. An INTERSECT or EXCEPT over a text that can pass 16,383
+DISTINCT, and reads the set from a derived table, a final one too. The numbers
+cost a sort of each operand, with a Float column too. That sort can fail with
+error 1038 once the texts of one row together take more than a fifteenth of
+`sort_buffer_size`: about 17 KB at the default of 256 KiB, as 8,000 characters of
+three bytes do. It fails for some numbers of rows and not for others, so raise the
+variable for such rows. An INTERSECT or EXCEPT over a text that can pass 16,383
 characters is refused on MySQL with PIE-B1003 `set_text_width_limit_exceeded`:
 MySQL ended one with error 1037 where its rows just filled
 `set_operations_buffer_size`. UNION takes such a text.
@@ -2527,11 +2534,13 @@ JOIN relation.
 
 ### Single-file JOINs
 
-Single-file `check` and PostgreSQL `emit-sql` accept INNER, LEFT, RIGHT, FULL
-and CROSS JOINs, and `any` or `not any` filters before a later JOIN, over
-sources, tables and queries of the same file whose row fields are known. Name
-each JOIN input with `let`, then join it by that name: `let customer =
-customers` followed by `inner join customer on ...`. Each JOIN introduces a
+Single-file `check` and PostgreSQL and MySQL `emit-sql` accept INNER, LEFT,
+RIGHT, FULL and CROSS JOINs, and `any` or `not any` filters before a later JOIN,
+over sources, tables and queries of the same file whose row fields are known.
+SQLite `emit-sql` writes these JOINs [between sources](#sqlite-single-files),
+without such filters. Name each JOIN input with `let`, then join it by that
+name: `let customer = customers` followed by
+`inner join customer on ...`. Each JOIN introduces a
 distinct input occurrence, even when it reads the same relation as another
 input, as `let peer = customers` does beside `from customers`. The FROM
 input's name is the name written after `from`: a relation's own name, or a
@@ -2756,7 +2765,7 @@ PostgreSQL keeps apart, and so give other duplicates and NULL-extended rows.
 
 FULL JOIN requires every condition leaf, after splitting AND, to be
 an equality between a field of an earlier input and a field of its own input,
-both of builtin Int type after alias expansion; otherwise both targets report
+both of builtin Int type after alias expansion; otherwise every target reports
 PIE-B1000. A FULL JOIN with a pending `any` or `not any` filter is also
 PIE-B1000: a RIGHT JOIN must come between that filter and FULL to consume it.
 These refusals are once per relation; other artifacts remain and the command
@@ -4699,9 +4708,11 @@ conditionals too, adds one guard a step. MySQL SQL admits about 110 steps, but
 only 4 to 10 where each step reads the last value more than once, as `round`
 and MySQL's own `NULLIF` do. MySQL merges a relation into the one that reads
 it, and a guard writes its dividend four times and its divisor three times. A
-chain of relations that each divide the last one's column therefore grows
+chain of relations that each divide the last one's column once therefore grows
 fourfold at each: a single file admits six to eight such relations, but four
-where each step also calls `nullif` and three where it rounds. A longer chain is
+where each step also calls `nullif` and three where it rounds. It admits fewer
+where a step divides more than once: four that select `x / p / q`, and two that
+select `round(x / p / q)`. A longer chain is
 [too large for the server](#statements-too-large-for-the-server) and refused
 with PIE-B1000; divide through `let` names in one relation instead.
 
@@ -4720,8 +4731,11 @@ query scaled(rate: Float):
     select scaled = y / divisor
 ```
 
-A JOIN `on` reads no `let`. Compute such an operand in a table that the JOIN
-reads, or test the quotient in `where` after an INNER JOIN.
+A JOIN `on` reads no such name. Compute such an operand in a table that the JOIN
+reads, or test the quotient in `where` after an INNER JOIN. A table takes no
+header parameter, and no JOIN reads a query that has one (PIE-S2356), so compute an
+operand that reads one in a `let` block of the query and join that block, as
+[the project page](project-package.md#queries-for-what-a-project-refuses) shows.
 
 A `let` or a relation that divides the last one's quotient multiplies the
 expression that MySQL makes of the statement by four. A project that chains
@@ -5487,15 +5501,19 @@ query late:
 So on MySQL a later test of a shifted column needs it too, in a `where` and not in
 an `on`: `where (moved < limit_on) if year(due) < 9999 else False`.
 
-Over a DuckDB source, a query that reads the source itself, as this one does,
-refuses the conditional and `year(due) < 9999` (PIE-B1003
-`filter_predicate_not_admitted`). Put a table between them that selects the source's
-fields, or write `where due < "9999-01-01"` for a shift in `select`, which such a
-query admits and PostgreSQL and MySQL projects refuse.
+Over a DuckDB source, a query that reads the source itself and has no `let`, as
+this one, refuses the conditional and `year(due) < 9999` (PIE-B1003
+`filter_predicate_not_admitted`). Put a table between them that selects the
+source's fields, or write `where due < "9999-01-01"` for a shift in `select`, which
+such a query admits and PostgreSQL and MySQL projects refuse. A `let` makes the
+query compile, but do not name the shifted date in it: DuckDB can compute a `let`
+for every row before the `where`, and then the conditional does not hold.
 
-A row beyond a `limit` can reach the call too. DuckDB shifts the date of every
-row before it sorts them. So can MySQL, as for an `order by` on a joined table's
-column, and each worker of a parallel PostgreSQL plan shifts as many rows as the
+A row beyond a `limit` can reach the call too, since a database may compute the
+column for more rows than it returns. DuckDB shifts the date of every row before it
+sorts them. PostgreSQL and MySQL do so for a `select distinct`, PostgreSQL for a
+table that the statement reads twice, and MySQL for an `order by` on a joined
+table's column. Each worker of a parallel PostgreSQL plan shifts as many rows as the
 `limit`. Sort and take the rows in one table and shift in the next, which holds
 on all three:
 
@@ -8368,8 +8386,11 @@ Both are NULL where no row has a value.
   one. PostgreSQL's `SUM` of a `real` column adds in `real`, where 40 million
   rows of `1.0` give 16777216; `x + 0.0` is a double precision value there, so
   the total and the mean are right. The total of a `numeric`, `DECIMAL` or
-  `BIGINT` column is added exactly on both servers, on MySQL within its 65 digits
-  and then rounded to a DOUBLE.
+  `BIGINT` column is added exactly on both servers. MySQL then rounds it to a
+  DOUBLE, and it adds within 65 digits, those after the point included: a grouped
+  or window total past them becomes the largest number of 65 digits, without an
+  error. Only `DECIMAL` values of more than 46 digits can reach that: a column that
+  wide, or a computed value, such as a product of two narrower columns.
 
 MySQL would compute every repeated `OVER (...)` again, so a window total there
 reads its window by name from the `WINDOW` clause, where Pietto adds it as
@@ -8430,8 +8451,8 @@ frame or a RANGE frame without an offset, gives its result column no read to
 stand on, so PostgreSQL and MySQL project SQL refuse it with PIE-B1004
 (`window_key_missing`), while `count(x)` or `sum(x)` there stands
 on its argument and emits, and a single file emits it, unframed as
-`COUNT(*) OVER ()`. With no order key project PostgreSQL SQL refuses a RANGE
-offset first, for `count(x)` and `sum(x)` too, with PIE-B1003
+`COUNT(*) OVER ()`. With no order key PostgreSQL and MySQL project SQL refuse a
+RANGE offset first, for `count(x)` and `sum(x)` too, with PIE-B1003
 (`range_frame_key_count_mismatch`), and a GROUPS frame is
 PIE-S2104 at `check`. A SQLite project writes a keyless `count()` window in
 the default frame only ([SQLite projects](#sqlite-projects)).

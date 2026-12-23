@@ -939,6 +939,8 @@ The `syntax` roles `set_member_open` (`ANY_VALUE(`) and `set_member_close`
 operand of an INTERSECT and EXCEPT ends with the `syntax` role `set_tag_open`
 (`, 1 AS `) and the `identifier` role `set_tag_label` (`s`): the operands of an
 INTERSECT have the tags 1, 2, ..., and those of an EXCEPT 1 and then 2. In an
+EXCEPT ALL of three or more operands the SELECT that numbers the later operands
+together has the one tag 2 (subject `set_body`), and they have none. In an
 INTERSECT ALL or EXCEPT ALL the number has a name, the `syntax` role `alias`
 (` AS `) and the `identifier` role `set_number_label` (`n`). The GROUP BY has the
 `syntax` roles `set_group_open` (` GROUP BY `) and `set_group_qualifier` (`.`) and

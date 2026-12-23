@@ -2911,7 +2911,7 @@ cells = []
 match = { count = 0 }
 approved = { by = "lead", record = "c1 landing dispatch traina1 2026-12-22: approved for the integration tree (lane numeric n03, b-n03 register-draft.toml, rounds 1-3 and the last check)" }
 reproducer = "tests/test_sql_mysql_expressions.py::test_a_float_quotient_fails_where_postgresql_does"
-reason = "The single-file MySQL SQL of a Float `/` gains the same guard: NULL for a zero divisor and 0.0 for a DOUBLE quotient that rounds to zero become error 1690. The second test computes in DOUBLE, so a DECIMAL quotient whose digits are all zero stays 0. A chain of more than about 110 quotients in one relation (4 to 10 where each step reads the last value more than once, as `nullif` and `round` do), or of more than six to eight relations that each divide the last one's column (four with `nullif`, three with `round`), passes the limit of 100,000 expression nodes and is refused with PIE-B1000."
+reason = "The single-file MySQL SQL of a Float `/` gains the same guard: NULL for a zero divisor and 0.0 for a DOUBLE quotient that rounds to zero become error 1690. The second test computes in DOUBLE, so a DECIMAL quotient whose digits are all zero stays 0. A chain of more than about 110 quotients in one relation (4 to 10 where each step reads the last value more than once, as `nullif` and `round` do), or of more than six to eight relations that each divide the last one's column once (four with `nullif`, three with `round`; four of `x / p / q`, two of `round(x / p / q)`), passes the limit of 100,000 expression nodes and is refused with PIE-B1000."
 
 [[row]]
 id = "RG-N03-4"

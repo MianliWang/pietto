@@ -823,8 +823,10 @@ LAG = "lag(rows.price, 1, rows.price) window(order by rows.id)"
 READ = "query a:\n    from rows\n    inner join others on others.id is None\n"
 WINDOW = "the item that holds the window |"
 UNPLACED = "its blocker has no location"
-# targets, relations, word, a phrase of the word's row (or, for a window over a
-# JOIN, of the text above the table), the source text where the blocker stands
+DECLARED = "on SQLite it stands at the declaration of the selected query"
+IN_QUALIFY = "or written in a `qualify`, is an exception to that column"
+# targets, relations, word, a phrase of the word's row (or one of the last three,
+# of the text above the table), the source text where the blocker stands
 PLACES: tuple[tuple[tuple[str, ...], str, str, str, str | None], ...] = (
     (
         BOTH,
@@ -858,7 +860,21 @@ PLACES: tuple[tuple[tuple[str, ...], str, str, str, str | None], ...] = (
         ("sqlite",),
         f"{JOINED}\n    select n = {LAG}\n",
         "window_not_admitted",
-        "on SQLite it stands at the declaration of the selected query",
+        DECLARED,
+        "query result:",
+    ),
+    (
+        BOTH,
+        f"{ROWS}    select id\n    qualify count() window() > 1\n",
+        "window_key_missing",
+        IN_QUALIFY,
+        None,
+    ),
+    (
+        ("sqlite",),
+        f"{ROWS}    select id\n    qualify sum(price) window(order by id) > 1.0\n",
+        "window_not_admitted",
+        IN_QUALIFY,
         "query result:",
     ),
     (
@@ -955,7 +971,7 @@ def test_a_blocker_stands_where_the_detail_words_table_says(
     section = page.read_text(encoding="utf-8").split("\n## Detail words\n")[1]
     above = " ".join(section.split("\n| ")[0].split())
     row = detail_row(word)
-    assert said in (above if f"{JOINED}\n" in relations else row)
+    assert said in (above if said in (UNPLACED, DECLARED, IN_QUALIFY) else row)
     assert "defect" not in row
 
 
