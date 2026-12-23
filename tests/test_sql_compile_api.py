@@ -860,7 +860,7 @@ PLACES: tuple[tuple[tuple[str, ...], str, str, str, str | None], ...] = (
         ("sqlite",),
         f"{ROWS}    where id > 1 and price > 1\n    select id\n",
         "expression_not_admitted",
-        "on SQLite the expression |",
+        "right after a `-` | the expression |",
         "price > 1",
     ),
     (
@@ -895,15 +895,15 @@ PLACES: tuple[tuple[tuple[str, ...], str, str, str, str | None], ...] = (
         BOTH,
         f"{JOINED} and coalesce(False, True)\n    select rows.id\n",
         "join_on_expression_not_admitted",
-        "| the JOIN's `on` |",
-        "on others.id == rows.cid and coalesce(False, True)",
+        "| the refused expression |",
+        "coalesce(False, True)",
     ),
     (
         BOTH,
         f"{JOINED} and others.mood in (rows.mood, rows.mood)\n    select rows.id\n",
         "join_on_field_type_missing",
-        "such as one typed by an enum, which `check --project` accepts | the JOIN's",
-        "on others.id == rows.cid and others.mood in (rows.mood, rows.mood)",
+        "such as one typed by an enum, which `check --project` accepts | the field in",
+        "others.mood",
     ),
     (
         BOTH,

@@ -148,7 +148,6 @@
 {"code": "PIE-B1001", "detail": "logical_type_missing", "family": null, "ok": "Keep this expression in check/plan, or select a direct field with a reviewed carrier: the compiler lacks the required proof. Do not invent a range, meaning or bound in the contract."}
 {"code": "PIE-B1001", "detail": "lpad_result_bound_missing", "family": null, "ok": "Keep this expression in check/plan, or select a direct field with a reviewed carrier: the compiler lacks the required proof. Do not invent a range, meaning or bound in the contract."}
 {"code": "PIE-B1001", "detail": "lpad_width_out_of_range", "family": null, "ok": "Use an expression whose result fits its actual source carrier, logical type and nullability. Keep unsupported expressions in check/plan; changing the contract or forcing a cast does not establish that proof."}
-{"code": "PIE-B1001", "detail": "join_on_operator_not_admitted", "family": null, "ok": "Use the documented JOIN kind and direct equality domain for this target, or keep this JOIN in check/plan. Arbitrary ON expressions and MySQL FULL JOIN are not admitted."}
 {"code": "PIE-B1001", "detail": "join_on_evidence_missing", "family": null, "ok": "Keep this expression in check/plan, or select a direct field with a reviewed carrier: the compiler lacks the required proof. Do not invent a range, meaning or bound in the contract."}
 {"code": "PIE-B1001", "detail": "join_on_expression_not_admitted", "family": null, "ok": "Use the documented JOIN kind and direct equality domain for this target, or keep this JOIN in check/plan. Arbitrary ON expressions and MySQL FULL JOIN are not admitted."}
 {"code": "PIE-B1001", "detail": "internal_match_condition_root_not_bool", "family": null, "ok": "Use a value within the reviewed logical and physical domain for this operation. Keep unsupported arguments in check/plan; do not change the contract to claim a different carrier."}
@@ -514,7 +513,6 @@
 {"code": "PIE-B1001", "detail": "logical_type_missing", "family": "postgres", "ok": "Keep this expression in check/plan, or select a direct field with a reviewed carrier: the compiler lacks the required proof. Do not invent a range, meaning or bound in the contract."}
 {"code": "PIE-B1001", "detail": "lpad_result_bound_missing", "family": "postgres", "ok": "Keep this expression in check/plan, or select a direct field with a reviewed carrier: the compiler lacks the required proof. Do not invent a range, meaning or bound in the contract."}
 {"code": "PIE-B1001", "detail": "lpad_width_out_of_range", "family": "postgres", "ok": "Use an expression whose result fits its actual source carrier, logical type and nullability. Keep unsupported expressions in check/plan; changing the contract or forcing a cast does not establish that proof."}
-{"code": "PIE-B1001", "detail": "join_on_operator_not_admitted", "family": "postgres", "ok": "Use the documented JOIN kind and direct equality domain for this target, or keep this JOIN in check/plan. Arbitrary ON expressions and MySQL FULL JOIN are not admitted."}
 {"code": "PIE-B1001", "detail": "join_on_evidence_missing", "family": "postgres", "ok": "Keep this expression in check/plan, or select a direct field with a reviewed carrier: the compiler lacks the required proof. Do not invent a range, meaning or bound in the contract."}
 {"code": "PIE-B1001", "detail": "join_on_expression_not_admitted", "family": "postgres", "ok": "Use the documented JOIN kind and direct equality domain for this target, or keep this JOIN in check/plan. Arbitrary ON expressions and MySQL FULL JOIN are not admitted."}
 {"code": "PIE-B1001", "detail": "internal_match_condition_root_not_bool", "family": "postgres", "ok": "Use a value within the reviewed logical and physical domain for this operation. Keep unsupported arguments in check/plan; do not change the contract to claim a different carrier."}
@@ -880,7 +878,6 @@
 {"code": "PIE-B1001", "detail": "logical_type_missing", "family": "mysql", "ok": "Keep this expression in check/plan, or select a direct field with a reviewed carrier: the compiler lacks the required proof. Do not invent a range, meaning or bound in the contract."}
 {"code": "PIE-B1001", "detail": "lpad_result_bound_missing", "family": "mysql", "ok": "Keep this expression in check/plan, or select a direct field with a reviewed carrier: the compiler lacks the required proof. Do not invent a range, meaning or bound in the contract."}
 {"code": "PIE-B1001", "detail": "lpad_width_out_of_range", "family": "mysql", "ok": "Use an expression whose result fits its actual source carrier, logical type and nullability. Keep unsupported expressions in check/plan; changing the contract or forcing a cast does not establish that proof."}
-{"code": "PIE-B1001", "detail": "join_on_operator_not_admitted", "family": "mysql", "ok": "Use the documented JOIN kind and direct equality domain for this target, or keep this JOIN in check/plan. Arbitrary ON expressions and MySQL FULL JOIN are not admitted."}
 {"code": "PIE-B1001", "detail": "join_on_evidence_missing", "family": "mysql", "ok": "Keep this expression in check/plan, or select a direct field with a reviewed carrier: the compiler lacks the required proof. Do not invent a range, meaning or bound in the contract."}
 {"code": "PIE-B1001", "detail": "join_on_expression_not_admitted", "family": "mysql", "ok": "Use the documented JOIN kind and direct equality domain for this target, or keep this JOIN in check/plan. Arbitrary ON expressions and MySQL FULL JOIN are not admitted."}
 {"code": "PIE-B1001", "detail": "internal_match_condition_root_not_bool", "family": "mysql", "ok": "Use a value within the reviewed logical and physical domain for this operation. Keep unsupported arguments in check/plan; do not change the contract to claim a different carrier."}
@@ -1246,7 +1243,6 @@
 {"code": "PIE-B1001", "detail": "logical_type_missing", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B1001", "detail": "lpad_result_bound_missing", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B1001", "detail": "lpad_width_out_of_range", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
-{"code": "PIE-B1001", "detail": "join_on_operator_not_admitted", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B1001", "detail": "join_on_evidence_missing", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B1001", "detail": "join_on_expression_not_admitted", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B1001", "detail": "internal_match_condition_root_not_bool", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
@@ -1612,7 +1608,6 @@
 {"code": "PIE-B1008", "detail": "logical_type_missing", "family": null, "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "lpad_result_bound_missing", "family": null, "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "lpad_width_out_of_range", "family": null, "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
-{"code": "PIE-B1008", "detail": "join_on_operator_not_admitted", "family": null, "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "join_on_evidence_missing", "family": null, "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "join_on_expression_not_admitted", "family": null, "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "internal_match_condition_root_not_bool", "family": null, "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
@@ -1978,7 +1973,6 @@
 {"code": "PIE-B1008", "detail": "logical_type_missing", "family": "postgres", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "lpad_result_bound_missing", "family": "postgres", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "lpad_width_out_of_range", "family": "postgres", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
-{"code": "PIE-B1008", "detail": "join_on_operator_not_admitted", "family": "postgres", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "join_on_evidence_missing", "family": "postgres", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "join_on_expression_not_admitted", "family": "postgres", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "internal_match_condition_root_not_bool", "family": "postgres", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
@@ -2344,7 +2338,6 @@
 {"code": "PIE-B1008", "detail": "logical_type_missing", "family": "mysql", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "lpad_result_bound_missing", "family": "mysql", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "lpad_width_out_of_range", "family": "mysql", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
-{"code": "PIE-B1008", "detail": "join_on_operator_not_admitted", "family": "mysql", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "join_on_evidence_missing", "family": "mysql", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "join_on_expression_not_admitted", "family": "mysql", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "internal_match_condition_root_not_bool", "family": "mysql", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
@@ -2710,7 +2703,6 @@
 {"code": "PIE-B1008", "detail": "logical_type_missing", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B1008", "detail": "lpad_result_bound_missing", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B1008", "detail": "lpad_width_out_of_range", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
-{"code": "PIE-B1008", "detail": "join_on_operator_not_admitted", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B1008", "detail": "join_on_evidence_missing", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B1008", "detail": "join_on_expression_not_admitted", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B1008", "detail": "internal_match_condition_root_not_bool", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
@@ -3076,7 +3068,6 @@
 {"code": "PIE-B9999", "detail": "logical_type_missing", "error": "ValueError", "family": null, "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "lpad_result_bound_missing", "error": "ValueError", "family": null, "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "lpad_width_out_of_range", "error": "ValueError", "family": null, "message": "invalid blocker suggestion context"}
-{"code": "PIE-B9999", "detail": "join_on_operator_not_admitted", "error": "ValueError", "family": null, "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "join_on_evidence_missing", "error": "ValueError", "family": null, "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "join_on_expression_not_admitted", "error": "ValueError", "family": null, "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "internal_match_condition_root_not_bool", "error": "ValueError", "family": null, "message": "invalid blocker suggestion context"}
@@ -3442,7 +3433,6 @@
 {"code": "PIE-B9999", "detail": "logical_type_missing", "error": "ValueError", "family": "postgres", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "lpad_result_bound_missing", "error": "ValueError", "family": "postgres", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "lpad_width_out_of_range", "error": "ValueError", "family": "postgres", "message": "invalid blocker suggestion context"}
-{"code": "PIE-B9999", "detail": "join_on_operator_not_admitted", "error": "ValueError", "family": "postgres", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "join_on_evidence_missing", "error": "ValueError", "family": "postgres", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "join_on_expression_not_admitted", "error": "ValueError", "family": "postgres", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "internal_match_condition_root_not_bool", "error": "ValueError", "family": "postgres", "message": "invalid blocker suggestion context"}
@@ -3808,7 +3798,6 @@
 {"code": "PIE-B9999", "detail": "logical_type_missing", "error": "ValueError", "family": "mysql", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "lpad_result_bound_missing", "error": "ValueError", "family": "mysql", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "lpad_width_out_of_range", "error": "ValueError", "family": "mysql", "message": "invalid blocker suggestion context"}
-{"code": "PIE-B9999", "detail": "join_on_operator_not_admitted", "error": "ValueError", "family": "mysql", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "join_on_evidence_missing", "error": "ValueError", "family": "mysql", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "join_on_expression_not_admitted", "error": "ValueError", "family": "mysql", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "internal_match_condition_root_not_bool", "error": "ValueError", "family": "mysql", "message": "invalid blocker suggestion context"}
@@ -4174,7 +4163,6 @@
 {"code": "PIE-B9999", "detail": "logical_type_missing", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "lpad_result_bound_missing", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "lpad_width_out_of_range", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
-{"code": "PIE-B9999", "detail": "join_on_operator_not_admitted", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "join_on_evidence_missing", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "join_on_expression_not_admitted", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "internal_match_condition_root_not_bool", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}

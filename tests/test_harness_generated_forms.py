@@ -24,7 +24,7 @@ from pathlib import Path
 import _pietto_harness_generated_forms as forms
 import pytest
 
-from pietto import cli
+from pietto import _native, cli
 from pietto.compiler import compile_sql
 from pietto.execution import compile_query, export_bundle
 
@@ -151,6 +151,33 @@ def test_generated_case_matches_the_oracle_on_every_route(
         + forms.module_text(case, "postgres")
         + "\n".join(problems)
     )
+
+
+def test_each_refused_mysql_project_names_a_registered_word_at_a_place(
+    tmp_path: Path,
+) -> None:
+    """MySQL projects do not take every broad form; each blocker says which and where."""
+    words = _native._detail_words()
+    refused = 0
+    for seed in forms.SEEDS:
+        files = forms.project_files(forms.generate(seed, "broad"), "mysql")
+        emission = compile_sql(
+            _write(tmp_path / str(seed), files),
+            module="main.pietto",
+            kind="query",
+            name="q",
+            dialect="mysql",
+            emission_contract="contract.json",
+        )
+        if emission.status == "VERIFIED":
+            continue
+        refused += 1
+        blockers = json.loads(emission.document)["blockers"]
+        assert blockers, seed
+        for blocker in blockers:
+            assert blocker["subject"]["detail"] in words, (seed, blocker)
+            assert blocker["location"] is not None, (seed, blocker)
+    assert refused
 
 
 def test_registered_corpus_is_the_same_on_every_python() -> None:

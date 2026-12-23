@@ -10591,7 +10591,10 @@ pub fn build_row_value(
         PlanExpr::ProjectSQLElementReference(element) => {
             _element_reference(columns, expression, element, tag, &nullable)
         }
-        _ => Err(("PIE-B1003", "expression_not_admitted")),
+        _ => Err((
+            "PIE-B1003",
+            crate::_project::project_sql_emission_joins::site_word(expression),
+        )),
     }
 }
 
@@ -14318,8 +14321,9 @@ pub fn demand_rule(
 }
 
 /// py: `_project/project_sql_emission_rows.py:10198`
-/// Check retained ON trees against the same scalar domain; never build JOIN SQL. Each problem
-/// is `(code, detail, expression ref, ON clause span)`.
+/// Check the field reads of the retained ON trees; never build JOIN SQL. Each problem is
+/// `(code, detail, expression ref, span of the read)`. A form that a statement refuses in an
+/// `on` is `joined_expression_refused`'s.
 pub fn match_applicability(
     ast: &Ast,
     request: &PreparedEmission,
@@ -14376,64 +14380,49 @@ pub fn match_applicability(
         let ProjectSQLSite::ProjectSQLMatchSite(site) = site else {
             unreachable!("a match site's ref names a match site")
         };
-        if let Some((code, detail)) = _match_node(ast, &plan, expression) {
-            problems.push((
-                code,
-                detail,
-                expression.r#ref().clone(),
-                ast.get(site.occurrence).span.clone(),
-            ));
+        if let Some((code, detail)) = _match_node(&plan, expression) {
+            let span = (ast.node(expression.node()).span())
+                .unwrap_or(&ast.get(site.occurrence).span)
+                .clone();
+            problems.push((code, detail, expression.r#ref().clone(), span));
         }
     }
     problems
 }
 
 /// py: `_project/project_sql_emission_rows.py:10230`
-/// One ON tree node's refusal, or None.
+/// One ON field read's refusal, or None.
 pub fn _match_node(
-    ast: &Ast,
     plan: &ProjectSQLPlan,
     expression: &PlanExpr,
 ) -> Option<(&'static str, &'static str)> {
-    match expression {
-        PlanExpr::ProjectSQLAny(_) | PlanExpr::ProjectSQLAnyReference(_) => None,
-        PlanExpr::ProjectSQLMatchReference(reference) => {
-            let block = match &reference.site {
-                ProjectSQLSite::ProjectSQLMatchSite(site) => Some(&site.block),
-                _ => None,
-            };
-            // `{port.ref: port for port in plan.join_ports}` keeps the last of one ref.
-            let port = plan
-                .join_ports
-                .iter()
-                .rfind(|port| std::sync::Arc::ptr_eq(&port.r#ref, &reference.port));
-            if !port.is_some_and(|port| {
-                std::sync::Arc::ptr_eq(
-                    &port.block,
-                    block.expect("AttributeError: this site has no attribute 'block'"),
-                )
-            }) {
-                return Some((
-                    "PIE-B1001",
-                    "internal_match_reference_outside_pre_match_scope",
-                ));
-            }
-            if value_tag(expression).is_none() {
-                return Some(("PIE-B1004", "join_on_field_type_missing"));
-            }
-            None
-        }
-        PlanExpr::ProjectSQLComparison(comparison) => {
-            let operator = ast.get(comparison.expression).operator.as_str();
-            (!COMPARISONS.iter().any(|(name, _)| *name == operator))
-                .then_some(("PIE-B1003", "join_on_operator_not_admitted"))
-        }
-        PlanExpr::ProjectSQLBinary(_) => (!LOGICAL
-            .contains(&original_operator(ast, expression).expect("binary")))
-        .then_some(("PIE-B1003", "join_on_operator_not_admitted")),
-        PlanExpr::ProjectSQLIsNull(_) | PlanExpr::ProjectSQLLiteral(_) => None,
-        _ => Some(("PIE-B1003", "join_on_expression_not_admitted")),
+    let PlanExpr::ProjectSQLMatchReference(reference) = expression else {
+        return None;
+    };
+    let block = match &reference.site {
+        ProjectSQLSite::ProjectSQLMatchSite(site) => Some(&site.block),
+        _ => None,
+    };
+    // `{port.ref: port for port in plan.join_ports}` keeps the last of one ref.
+    let port = plan
+        .join_ports
+        .iter()
+        .rfind(|port| std::sync::Arc::ptr_eq(&port.r#ref, &reference.port));
+    if !port.is_some_and(|port| {
+        std::sync::Arc::ptr_eq(
+            &port.block,
+            block.expect("AttributeError: this site has no attribute 'block'"),
+        )
+    }) {
+        return Some((
+            "PIE-B1001",
+            "internal_match_reference_outside_pre_match_scope",
+        ));
     }
+    if value_tag(expression).is_none() {
+        return Some(("PIE-B1004", "join_on_field_type_missing"));
+    }
+    None
 }
 
 /// A Realization's `storage` or `domain` dict (Python `dict[str, Any]` of JSON scalars).

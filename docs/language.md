@@ -4077,11 +4077,13 @@ before it is assessed; one whose statement has a table-function input (such
 as a read of a `generate_series` query), a Collect read, an Unnest or an
 outer aggregate composition (`aggregate_composition_not_admitted`,
 such as `n = count() + 1`); one refused with
-`field_meaning_not_admitted`; and one whose shape emission does
-not write (`query_clause_not_admitted`,
-`select_expression_not_admitted`, `set_operand_not_admitted`,
-`join_shape_not_admitted` or `query_shape_not_admitted`),
-as for a JOIN whose `on` calls `coalesce`.
+`field_meaning_not_admitted`; one whose shape emission does
+not write (`query_clause_not_admitted`, `set_operand_not_admitted`,
+`join_shape_not_admitted` or `query_shape_not_admitted`); and one with a
+JOIN that uses a form of expression where such a statement does not take
+it, whose word names the clause: `join_on_expression_not_admitted` for a
+JOIN whose `on` calls `coalesce`, `join_where_predicate_not_admitted` for
+an `in` list in its `where`.
 
 DuckDB project SQL writes a `Decimal(p, s)`, `Date` or `Timestamp` read as
 `CAST($n AS DECIMAL(p,s))`, `CAST($n AS DATE)` or `CAST($n AS TIMESTAMP)`.
@@ -4764,7 +4766,7 @@ column) is not refused; it was not run on a database. MySQL returns
 `<=>` grouped or deduplicated as a 4-byte `INT`, not the declared
 `my_signed_bool`. PostgreSQL emits both. A WHERE after a JOIN
 admits no built-in call yet, so there `same_value` is PIE-B1003
-`join_shape_not_admitted` at the call, as `contains` is.
+`join_where_predicate_not_admitted` at the call, as `contains` is.
 
 In a JOIN `on`, a project emits `same_value` (since `0.1.12`,
 [its note](release-notes-archive.md#null-safe-same_value-in-a-project-join-on)) only in the
@@ -4818,8 +4820,8 @@ neighbours (D77.77).
 `==` in a JOIN `on` also admits literal and computed operands, but
 `same_value` there admits one field of each side only, an exception to
 `same_value` being admitted where `==` is. Every other `same_value` in an
-`on` keeps its `0.1.11` refusal, PIE-B1003 `join_on_expression_not_admitted`
-beside `join_shape_not_admitted` at the call: a FULL JOIN, `any(...)` before a later
+`on` stays refused, with PIE-B1003 `join_on_expression_not_admitted` at
+the call: a FULL JOIN, `any(...)` before a later
 JOIN, a literal, computed or same-side operand, a `Bool`, an operand
 declared non-null, another width, precision or type on either side, a
 source with another field or a declared key, any other SELECT, and every

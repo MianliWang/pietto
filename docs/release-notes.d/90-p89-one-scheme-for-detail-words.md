@@ -11,7 +11,8 @@ release `target_release_mismatch`. The
 the place and the way past each word.
 
 The codes, reasons, order, locations, exit codes, JSON members and
-the SQL are unchanged. **A script that compares a detail word must use the new
+the SQL are unchanged, but for the refusals of "A refused form is named by its
+clause" below. **A script that compares a detail word must use the new
 one; the old words have no alias.** `pietto capabilities` still gives
 `unsupported` only for a FULL JOIN that MySQL has no rule for. The details of
 execution errors (`PIE-R`) keep their words.
@@ -125,7 +126,7 @@ execution errors (`PIE-R`) keep their words.
 | `join_input_field_representation_missing` | `join_input_storage_missing` |
 | `join_input_source_field_not_bound` | `contract_field_missing` |
 | `join_port_logical_type_evidence_missing` | `join_field_type_missing` |
-| `join_shape_not_admitted_in_slice7` | `join_shape_not_admitted` |
+| `join_shape_not_admitted_in_slice7` | the word of the clause that holds the refused form, such as `join_where_predicate_not_admitted`; else `join_shape_not_admitted` |
 | `like_text_domain_not_admitted` | `like_collation_not_admitted` |
 | `limit` | `limit_evidence_missing` |
 | `limit_static_evidence_missing` | `limit_static_value_missing` |
@@ -138,8 +139,8 @@ execution errors (`PIE-R`) keep their words.
 | `logical_temporal_or_uuid_meaning_missing` | `field_meaning_missing` |
 | `logical_type_evidence_missing` | `logical_type_missing` |
 | `lpad_width_outside_physical_range` | `lpad_width_out_of_range` |
-| `match_binary_operator_not_admitted` | `join_on_operator_not_admitted` |
-| `match_comparison_operator_not_admitted` | `join_on_operator_not_admitted` |
+| `match_binary_operator_not_admitted` | none: such an operator is admitted, and a refused form beside it has its own word |
+| `match_comparison_operator_not_admitted` | none, as the row above |
 | `match_condition_evidence_missing` | `join_on_evidence_missing` |
 | `match_condition_not_in_row_domain` | `join_on_expression_not_admitted` |
 | `match_reference_logical_type_missing` | `join_on_field_type_missing` |
@@ -163,7 +164,7 @@ execution errors (`PIE-R`) keep their words.
 | `operator_environment_declaration_mismatch` | `operator_environment_premise_mismatch` |
 | `operator_environment_declaration_missing` | `operator_environment_premise_missing` |
 | `operator_environment_mismatch` | `operator_environment_premise_mismatch` |
-| `operator_not_implemented_in_slice6` | `query_clause_not_admitted` |
+| `operator_not_implemented_in_slice6` | the word of the clause that holds the refused form, such as `join_where_predicate_not_admitted`; else `query_clause_not_admitted` |
 | `order` | `order_by_evidence_missing` |
 | `order_carrier_not_recognized` | `order_key_storage_not_admitted` |
 | `order_comparison_domain_unsupported` | `order_key_not_admitted` |
@@ -195,12 +196,12 @@ execution errors (`PIE-R`) keep their words.
 | `round_result_outside_physical_range` | `round_result_out_of_range` |
 | `round_scale_not_a_static_supported_int` | `round_digits_not_admitted` |
 | `row_domain_matches_declaration_required` | `row_domain_premise_missing` |
-| `row_expression_not_admitted_in_slice6` | `expression_not_admitted` |
+| `row_expression_not_admitted_in_slice6` | the word of the clause, such as `where_predicate_not_admitted` |
 | `satisfying` | `group_test_evidence_missing` |
 | `scalar_call_signature_not_admitted` | `call_signature_not_admitted` |
 | `scalar_expression_not_in_literal_sign_domain` | `sign_operand_not_admitted` |
 | `scalar_meaning_requires_field_projection` | `field_meaning_not_admitted` |
-| `scalar_projection_requires_later_slice` | `select_expression_not_admitted` |
+| `scalar_projection_requires_later_slice` | the word of the clause that holds the refused form, such as `join_where_predicate_not_admitted` |
 | `semantic_result_unsuccessful` | `semantic_check_failed` |
 | `set_body_shape_not_admitted` | `set_operand_not_admitted` |
 | `set_column_decimal_parameter_mismatch` | `set_column_decimal_parameters_mismatch` |

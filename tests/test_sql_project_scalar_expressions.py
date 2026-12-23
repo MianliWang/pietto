@@ -154,9 +154,14 @@ def test_joined_string_agg_preserves_delimiters_and_order_keys(
     doc = json.loads(data)
     if target == "mysql":
         assert doc["status"] == "BLOCKED" and "sql" not in doc
-        assert [(b["code"], b["subject"]["detail"]) for b in doc["blockers"]] == [
-            ("PIE-B1003", "aggregate_function_not_admitted")
-        ] * 2
+        # Each refusal is at its call, not at the item that names it.
+        assert [
+            (b["code"], b["subject"]["detail"], b["location"]["column"])
+            for b in doc["blockers"]
+        ] == [
+            ("PIE-B1003", "aggregate_function_not_admitted", 18),
+            ("PIE-B1003", "aggregate_function_not_admitted", 17),
+        ]
         return
     assert doc["status"] == "VERIFIED"
     # Rows and c each contribute five fields. The first value comes from
