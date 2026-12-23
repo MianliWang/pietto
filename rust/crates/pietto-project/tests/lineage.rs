@@ -13,7 +13,7 @@ use pietto_ast::codec::decode_document;
 use pietto_diag::errors::{Severity, StrOrPath};
 use pietto_ir::ir::model::{DefinitionIR, ExpressionIR};
 use pietto_metadata::_metadata::lineage::{
-    FileFacts, HopKind, Leaf, LineageBuilder, Place, Relation, Role, Target, Transform,
+    FileFacts, HopKind, Leaf, LineageBuilder, Place, Relation, Role, Row, Target, Transform,
     file_relations,
 };
 use pietto_metadata::_metadata::lineage_document::{Body, Reader, lineage_json, lineage_text};
@@ -729,24 +729,69 @@ fn every_hop_is_reachable_through_the_output_it_names() {
     follow(&relations, ("u4", "id"), None, &mut seen, &mut ends);
     assert_eq!(seen.len(), 5);
     assert_eq!(ends, BTreeSet::from(["u0".to_owned()]));
-    let both = relation(&relations, "both");
-    let rows: Vec<(String, Vec<Option<String>>)> = both
-        .rows
-        .iter()
-        .map(|row| {
-            (
-                format!("{} {}", row.role.value(), row.leaf.field),
-                row.hops.iter().map(|hop| hop.output.clone()).collect(),
-            )
-        })
-        .collect();
+    let named = |rows: &[Row]| -> Vec<(String, Vec<Option<String>>)> {
+        rows.iter()
+            .map(|row| {
+                (
+                    format!("{} {}", row.role.value(), row.leaf.field),
+                    row.hops.iter().map(|hop| hop.output.clone()).collect(),
+                )
+            })
+            .collect()
+    };
     let operand = || {
         (
             "set_branch id".to_owned(),
             vec![Some("id".to_owned()), Some("key".to_owned())],
         )
     };
-    assert_eq!(rows, [operand(), operand()]);
+    assert_eq!(
+        named(&relation(&relations, "both").rows),
+        [operand(), operand()]
+    );
+    // A row that an output of the entered relation holds itself, here the window order of `s`,
+    // goes on at that output: its hop names `s`, for w's own rows hold no such row.
+    let text = format!(
+        "{ORDERS}\nquery w:\n    from orders\n    select:\n        id\n        s = sum(amount) window(order by id)\n\
+query u:\n    union all:\n        from w\n        from w\n\
+query down:\n    from w\n    where s > 1\n    select:\n        id\n"
+    );
+    let relations = project_relations("rows-follow", &text);
+    let w = relation(&relations, "w");
+    assert_eq!(named(&w.rows), []);
+    assert_eq!(
+        named(&w.outputs[1].rows),
+        [("window_order id".to_owned(), vec![])]
+    );
+    let through_s = |row: &str| (row.to_owned(), vec![Some("s".to_owned())]);
+    assert_eq!(
+        named(&relation(&relations, "u").outputs[1].rows),
+        [through_s("window_order id"), through_s("window_order id")]
+    );
+    assert_eq!(
+        named(&relation(&relations, "down").rows),
+        [through_s("filter amount"), through_s("filter id")]
+    );
+}
+
+#[test]
+fn the_text_form_writes_hops_that_differ_only_in_their_output_once() {
+    // An operand's two outputs over one leaf are two hops of its set_branch row and one in the
+    // text, which names no output; two reads of `pair` stay two.
+    let text = format!(
+        "{ORDERS}\ntable pair:\n    from orders\n    select:\n        id\n        key = id\n\
+query both:\n    union all:\n        from pair\n        from pair\n\
+query twice:\n    let x:\n        from pair\n        select:\n            s = id + key\n    from x\n    select:\n        s\n"
+    );
+    let relations = project_relations("text-once", &text);
+    assert_eq!(relation(&relations, "both").rows[0].hops.len(), 2);
+    let text = summary(&relations);
+    for line in [
+        "  rows: set_branch: orders.id via upstream pair; set_branch: orders.id via upstream pair",
+        "  s <- computed: orders.id via relation_let x, upstream pair, upstream pair",
+    ] {
+        assert!(text.lines().any(|found| found == line), "{line}\n{text}");
+    }
 }
 
 #[test]

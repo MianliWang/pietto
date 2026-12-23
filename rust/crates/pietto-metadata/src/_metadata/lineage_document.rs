@@ -2,7 +2,7 @@
 //! column lineage facet, and the readers of one source field (`--uses`).
 #![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -398,12 +398,20 @@ fn listed(entries: &[String]) -> String {
     entries.join("; ")
 }
 
+/// The hops of an entry. The text names no hop's output, so hops that differ only there are one.
 fn via(hops: &[Hop]) -> String {
     if hops.is_empty() {
         return String::new();
     }
+    let mut seen = HashSet::new();
     let parts: Vec<String> = hops
         .iter()
+        .filter(|hop| {
+            seen.insert(Hop {
+                output: None,
+                ..(*hop).clone()
+            })
+        })
         .map(|hop| format!("{} {}", hop.kind.value(), hop.name))
         .collect();
     format!(" via {}", parts.join(", "))

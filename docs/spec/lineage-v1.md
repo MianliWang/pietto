@@ -155,16 +155,17 @@ A leaf is `{module, package, source, field}`.
 A hop is `{hop, name, module, package, location, read, output}`, from the
 output towards the leaf; the leaf's own read adds no hop. `hops` lists the
 hops of the value's paths in the relation's own text, the value lets and
-relation lets they pass, and last the table or query they enter, which ends
-the list: the path inside another table or query is that relation's own (its
-object in the document, or with `--module`). The hop into it names in
-`output` the output of that relation the path reads, by its name there, and
-the path goes on at that output's `values` or `rows` with the same leaf: a
-reader follows every hop, relation by relation, to the leaf, while the
-document grows with the program. `output` is `null` for a row role that the
-entered relation's own `rows` hold, where the path goes on, and on a `let` or
-`relation_let` hop, whose path goes on in the same list. Where several paths
-lead from one read to one leaf, each of their hops is listed once.
+relation lets they pass and the tables and queries they enter; each path's hop
+into a table or query is its last: the path inside another table or query is
+that relation's own (its object in the document, or with `--module`). The hop
+into it names in `output` the output of that relation the path reads, by its
+name there, and the path goes on at that output's `values` or `rows` with the
+same leaf: a reader follows every hop, relation by relation, to the leaf,
+while the document grows with the program. `output` is `null` for a row role
+that the entered relation's own `rows` hold, where the path goes on, and on a
+`let` or `relation_let` hop, whose path goes on in the same list. Where
+several paths lead from one read to one leaf, each of their hops is listed
+once.
 
 | `hop` | Enters |
 | --- | --- |
@@ -242,9 +243,11 @@ One block per relation: `[module] kind name`, then one line per output,
 `name <- transform[(function)]: source.field via hop name, ...; ...` (a
 value without a leaf is `transform[(function)] via ...`), and one
 `rows:` line, `role: source.field via ...; ...` (`join kind relationship:`
-for a JOIN); an empty list is `none`. A leaf of another module is written
-`module/source.field`. With `--uses`: the line `uses source.field`, then one
-line per reader, `[module] kind name[.output] transform-or-role line:column`.
+for a JOIN); an empty list is `none`. The text names no hop's `output`: hops
+of one list that differ only in it are written once. A leaf of another module
+is written `module/source.field`. With `--uses`: the line `uses source.field`,
+then one line per reader,
+`[module] kind name[.output] transform-or-role line:column`.
 Diagnostics and errors go to stderr, as `check` writes them.
 
 ## OpenLineage form

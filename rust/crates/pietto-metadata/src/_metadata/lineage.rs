@@ -2726,8 +2726,8 @@ fn frame_reads(
 
 /// The hops of a path that passes `entry` and then `hops`. The path inside another table or
 /// query is that relation's own, at the output the hop names ([`at_output`]), so the hop into
-/// one ends the list. A relation the check generated (a recursive let's layers; only generated
-/// names hold `$`) is no hop: the path passes it to the let the author wrote.
+/// one is the path's last. A relation the check generated (a recursive let's layers; only
+/// generated names hold `$`) is no hop: the path passes it to the let the author wrote.
 fn prepend(entry: &Hop, hops: &[Hop]) -> Vec<Hop> {
     match entry.kind {
         HopKind::Upstream | HopKind::Import | HopKind::Package => vec![entry.clone()],
