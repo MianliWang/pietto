@@ -17,7 +17,9 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 use pietto_ast::ast_nodes::{Ast, AuthoredJoinKind, LiteralValue, Span};
-use pietto_plan::_project::project_sql_plan::{ProjectSQLPlan, ProjectSQLPlanRef as Ref};
+use pietto_plan::_project::project_sql_plan::{
+    _nested_port, ProjectSQLDefinition, ProjectSQLPlan, ProjectSQLPlanRef as Ref, entry_owner,
+};
 use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression as E;
 use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression;
 use pietto_plan::_project::project_sql_plan_joins::{
@@ -661,18 +663,22 @@ pub fn refused_form_way(
         E::ProjectSQLCast(_) => "this cast",
         _ => "this scalar call",
     };
-    // A `let` with `capture` lines reads an input of the query itself, over rows that no JOIN made,
-    // and the LEFT JOIN that brings this input back is a JOIN beside the later clauses.
-    let captured = (plan.captures.iter()).any(|c| Arc::ptr_eq(&c.edge.capture.outer, site.owner()));
-    let back = if captured {
-        " Where that replaces the input that a `capture` line names, `left join` this input back by \
-         its unique key."
+    // A query selects the nested field of an earlier one only beside a JOIN, and `collect` reads an
+    // input over rows that no JOIN made. The LEFT JOIN that brings this input back is a JOIN beside
+    // the later clauses.
+    let nested =
+        definition_of(plan, site.owner()).is_some_and(|own| own.exports.iter().any(_nested_port));
+    let back = if nested {
+        " Where that replaces the input of a nested field or of a `collect`, `left join` this input \
+         back by its unique key."
     } else {
         ""
     };
-    const JOINED: &str = "select the joined rows, with it as a column such as `ok = lower(name) == \
-         \"x\"`, in one query or `let` block, then write every later clause in a query that reads that one \
-         with `from`.";
+    let stage = helper_query(plan);
+    let joined = format!(
+        "select the joined rows, with it as a column such as `ok = lower(name) == \"x\"`, in {stage}, then \
+         write every later clause in a query that reads that one with `from`."
+    );
     let mut rewritten: Option<&ProjectSQLJoin> = None;
     let way = match &site {
         Site::ProjectSQLMatchSite(_) => {
@@ -689,43 +695,48 @@ pub fn refused_form_way(
             };
             format!(
                 "A project statement with a JOIN does not admit {form} in a JOIN `on` or a filter before a \
-                 JOIN: select it as a column, such as `low = lower(name)`, in a query or `let` block that \
-                 this one reads in place of its input, and match the column.{back} {PAGE} shows a form over \
-                 both sides or over earlier JOINs.{filter}"
+                 JOIN: select it as a column, such as `low = lower(name)`, in {stage} that this one reads \
+                 in place of its input, and match the column.{back} {PAGE} shows a form over both sides or \
+                 over earlier JOINs.{filter}"
             )
         }
         Site::ProjectSQLJoinedSite(on) if matches!(on.role, Role::Where | Role::Let) => {
             const PLACE: &str = "only directly in a SELECT item, not in its `where` or `let`";
-            if captured {
+            if nested {
                 format!(
-                    "A project query with a JOIN admits {form} {PLACE}: {JOINED}{back} {PAGE} shows it."
+                    "A project query with a JOIN admits {form} {PLACE}: {joined}{back} {PAGE} shows it."
                 )
             } else {
                 format!(
                     "A project query with a JOIN admits {form} {PLACE}: select the joined rows and the \
-                     columns it reads in one query or `let` block, then write it and every later clause in \
-                     a query that reads that one with `from`."
+                     columns it reads in {stage}, then write it and every later clause in a query that \
+                     reads that one with `from`."
                 )
             }
         }
         Site::ProjectSQLAggregateSite(_) => format!(
             "A project statement with a JOIN admits {form} inside an aggregate only as a column: select it \
-             under a name in one query or `let` block, such as `hi = v in (1, 2)`, then aggregate the \
-             column in a query that reads that one with `from`, such as `sum(1 for x in group if x.hi)`."
+             under a name in {stage}, such as `hi = v in (1, 2)`, then aggregate the column in a query \
+             that reads that one with `from`, such as `sum(1 for x in group if x.hi)`."
         ),
-        Site::ProjectSQLQualifySite(_) if !captured => format!(
+        Site::ProjectSQLQualifySite(_) if !nested => format!(
             "A project statement with a JOIN does not admit {form} in `qualify`: select the window and the \
-             columns the form reads in one query or `let` block, then write the form as a `where`, and any \
-             `distinct`, order and limit, in a query that reads that one with `from`."
+             columns the form reads in {stage}, then write the form as a `where`, and any `distinct`, \
+             order and limit, in a query that reads that one with `from`."
         ),
         Site::ProjectSQLQualifySite(_) => format!(
-            "A project statement with a JOIN does not admit {form} in `qualify`: {JOINED}{back} {PAGE} \
+            "A project statement with a JOIN does not admit {form} in `qualify`: {joined}{back} {PAGE} \
              shows a form over a window."
         ),
         // `sited_admitted` admits them everywhere else.
         _ => return None,
     };
-    let beside = beside_any(plan, site.owner(), rewritten);
+    let beside = if plan.parameters.is_empty() && join.is_none() && captured(plan, site.owner()) {
+        " What a `let` with `capture` lines gives is a column of that earlier query too, such as `found = \
+         exists seen`."
+    } else {
+        beside_blocks(plan, site.owner(), rewritten)
+    };
     let sums = staged_sum(ast, plan, family);
     // Such as a conditional over Decimals of two scales.
     Some(format!(
@@ -734,12 +745,11 @@ pub fn refused_form_way(
 }
 
 /// The rows of a refused FULL JOIN from the queries that a project emits.
-pub fn full_as_union(ast: &Ast, plan: &ProjectSQLPlan, join: &ProjectSQLJoin) -> String {
+pub fn full_as_union(ast: &Ast, join: &ProjectSQLJoin) -> String {
     let name = &ast.get(join.source.source.r#use.clause).target_binding_name;
-    let beside = (join.site.as_ref()).map_or("", |on| beside_any(plan, &on.owner, None));
     format!(
         "as a `union all` of a `left join` on its condition and of the rows of `{name}` without a match; \
-         docs/project-package.md#a-full-join-as-a-union-all shows it.{beside}"
+         docs/project-package.md#a-full-join-as-a-union-all shows it."
     )
 }
 
@@ -760,25 +770,39 @@ pub fn refused_full_way(
     let rest = if !typed {
         format!(
             "Write any other FULL JOIN {}{}",
-            full_as_union(ast, plan, join),
+            full_as_union(ast, join),
             staged_sum(ast, plan, family)
         )
     } else {
-        let parameter = if family == "mysql" {
-            ""
+        // PostgreSQL compares two Float fields.
+        let (project, parameter) = if family == "mysql" {
+            ("MySQL project", "")
         } else {
-            " in place of a literal beside a Date or Decimal field, read a header parameter of the field's \
-             type in the key; otherwise,"
+            (
+                "project",
+                " in place of a literal beside a Date or Decimal field, read a header parameter of the \
+                 field's type in the key, in a `let` block; otherwise,",
+            )
         };
         format!(
-            "No project compares these types:{parameter} {SINGLE_FILE}; \
+            "No {project} compares these types:{parameter} {SINGLE_FILE}; \
              docs/project-package.md#a-full-join-as-a-union-all shows its FULL JOIN."
         )
     };
+    let stage = helper_query(plan);
+    let beside = (join.site.as_ref()).map_or("", |on| beside_blocks(plan, &on.owner, None));
+    // A MySQL FULL JOIN reads each side twice, and a copy of a JOIN chain holds no parameter
+    // (`outer_join_chain_read_limit_exceeded`).
+    let copied = if family == "mysql" && !plan.parameters.is_empty() {
+        " Where JOINs make the rows of that block, the FULL JOIN reads one more block, which only selects \
+         its columns."
+    } else {
+        ""
+    };
     format!(
         "A FULL JOIN `on` takes only equalities, joined by `and`, between {fields}. Put a test over one \
-         side in the key of that side, in a query or `let` block that the JOIN reads, such as `k = id if region == 3 \
-         else None`. {rest}"
+         side in the key of that side, in {stage} that the JOIN reads, such as `k = id if region == 3 \
+         else None`.{copied}{beside} {rest}"
     )
 }
 
@@ -798,10 +822,36 @@ pub fn parameter_filter_way(filter: &ProjectSQLJoin) -> String {
     )
 }
 
+/// The definition of the query of `owner`.
+fn definition_of<'a>(
+    plan: &'a ProjectSQLPlan,
+    owner: &Arc<ProjectDeclarationOccurrence>,
+) -> Option<&'a Arc<ProjectSQLDefinition>> {
+    (plan.bindings.definitions.iter()).find(|d| Arc::ptr_eq(&entry_owner(&d.entry), owner))
+}
+
+/// Where a way puts its helper query: only a `let` block reads a header parameter.
+fn helper_query(plan: &ProjectSQLPlan) -> &'static str {
+    if plan.parameters.is_empty() {
+        "an earlier query"
+    } else {
+        "a `let` block"
+    }
+}
+
+/// Whether the query of `owner` reads a `let` with `capture` lines other than by `collect`.
+fn captured(plan: &ProjectSQLPlan, owner: &Arc<ProjectDeclarationOccurrence>) -> bool {
+    plan.captures.iter().any(|c| {
+        Arc::ptr_eq(&c.edge.capture.outer, owner)
+            && !(plan.collects.iter()).any(|read| read.captures.contains(&c.r#ref))
+    })
+}
+
 /// What a way through a `let` block, which only a header parameter needs, asks of the query of `owner`
-/// where this has an `any(...)` or an asof JOIN, whose `on` holds a `not any(...)`, beside the filter
-/// that the way has `rewritten`: no `let` block stands beside either (PIE-S2334, PIE-S2336).
-pub fn beside_any(
+/// where this has something that no such block holds: an `any(...)` beside the filter that the way has
+/// `rewritten`, an asof JOIN, whose `on` holds a `not any(...)`, an Unnest or a `let` with `capture`
+/// lines (PIE-S2334, PIE-S2336, PIE-S2807, PIE-S2366). One that `collect` reads stays beside the block.
+pub fn beside_blocks(
     plan: &ProjectSQLPlan,
     owner: &Arc<ProjectDeclarationOccurrence>,
     rewritten: Option<&ProjectSQLJoin>,
@@ -809,17 +859,19 @@ pub fn beside_any(
     if plan.parameters.is_empty() {
         return "";
     }
-    let filters = plan.joins.iter().any(|join| {
-        MEMBERSHIP(join.kind).is_some()
-            && rewritten.is_none_or(|own| !std::ptr::eq(own, join.as_ref()))
-            && (join.site.as_ref()).is_some_and(|on| Arc::ptr_eq(&on.owner, owner))
+    let own = definition_of(plan, owner);
+    let joins = plan.joins.iter().any(|join| {
+        own.is_some_and(|own| Arc::ptr_eq(&join.definition, &own.r#ref))
+            && (MEMBERSHIP(join.kind).is_some()
+                && rewritten.is_none_or(|filter| !std::ptr::eq(filter, join.as_ref()))
+                || (plan.unnests.iter()).any(|unnest| Arc::ptr_eq(&unnest.join, &join.r#ref)))
     });
     let tests = (plan.expressions.iter())
         .any(|e| matches!(e, E::ProjectSQLAny(_)) && Arc::ptr_eq(e.site().owner(), owner));
-    if filters || tests {
-        " A `let` block stands beside neither `any(...)` nor an asof JOIN: where a header parameter needs \
-         one, first write these in an earlier query, and an `any(...)` that depends on a parameter as \
-         docs/project-package.md#a-filter-that-reads-a-header-parameter shows."
+    if joins || tests || captured(plan, owner) {
+        " No `let` block holds `any(...)`, an asof JOIN, an Unnest or a `let` with `capture` lines: first \
+         write these, with the JOINs before them, in an earlier query. Where these or those JOINs read a \
+         header parameter, docs/project-package.md#what-no-let-block-holds shows the way."
     } else {
         ""
     }

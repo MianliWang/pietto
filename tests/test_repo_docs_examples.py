@@ -296,15 +296,16 @@ def test_the_queries_for_what_a_project_refuses_emit(
     section = page.split("\n### Queries for what a project refuses\n")[1]
     section = section.split("\n## ")[0]
     titles = re.findall(r"^#### (.*)$", section, re.MULTILINE)
-    assert [title.lower().replace(" ", "-") for title in titles] == [
+    assert [title.lower().replace(" ", "-").replace("`", "") for title in titles] == [
+        "what-no-let-block-holds",
         "a-full-join-as-a-union-all",
         "a-filter-that-reads-a-header-parameter",
         "a-form-beside-a-join",
     ]
     emitted = []
-    for number, (_, codes, source) in enumerate(release_notes.examples(section)):
+    for number, (_, _, source) in enumerate(release_notes.examples(section)):
         source = source.replace("postgres.table", f"{dialect}.table")
-        if not codes:
+        if "# In a single file" in source:
             # The one way outside the project, a single file.
             emitted += [n for n in single_file.sql(source, dialect) if "_over_" in n]
             continue
@@ -356,12 +357,13 @@ def test_the_queries_for_what_a_project_refuses_emit(
             assert json.loads(emission.document)["status"] == "VERIFIED", name
             emitted.append(name)
     assert emitted == [
+        "seen_by_level",
+        "best_visits",
         "orders_and_customers",
         "orders_over_credit",
         "visited_orders",
         "unvisited_orders",
         "orders_with_hits",
-        "seen_orders",
     ]
 
 

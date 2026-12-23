@@ -20,12 +20,12 @@ SINGLE_FILE = (
     "emit from a single file, unless the source uses a form that it refuses, such as"
     " an imported name, a header parameter or a set operation"
 )
-# What a hint adds for a query with header parameters beside `any(...)` or an asof JOIN.
-BESIDE_ANY = (
-    " A `let` block stands beside neither `any(...)` nor an asof JOIN: where a header"
-    " parameter needs one, first write these in an earlier query, and an `any(...)` that"
-    " depends on a parameter as"
-    " docs/project-package.md#a-filter-that-reads-a-header-parameter shows."
+# What a hint adds for a query with header parameters and something that no `let` block holds.
+BESIDE_BLOCKS = (
+    " No `let` block holds `any(...)`, an asof JOIN, an Unnest or a `let` with `capture`"
+    " lines: first write these, with the JOINs before them, in an earlier query. Where these"
+    " or those JOINs read a header parameter,"
+    " docs/project-package.md#what-no-let-block-holds shows the way."
 )
 COLLECT_VARIANTS = (
     "closed",

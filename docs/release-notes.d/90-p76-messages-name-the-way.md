@@ -75,8 +75,10 @@ blockers of a JOIN and the INNER JOIN below; the message, the JSON `suggestion`
   without the `query_clause_not_admitted` and `select_expression_not_admitted`
   blockers that only followed from it. Its suggestion names the way for the
   place of the form: comparisons for a chain, a list or `same_value` that reads
-  no relation; otherwise an earlier query or `let` block; and the single file for
-  the types that a project takes in no such form.
+  no relation; otherwise an earlier query, or in a query with header parameters a
+  `let` block, after the parts that no such block holds (`any(...)`, an asof JOIN,
+  an Unnest and a `let` with `capture` lines); and the single file for the types
+  that a project takes in no such form.
 - Each refusal of a FULL JOIN `on` says which equalities of fields the target
   takes, and names a key that is `None` where a test over one side fails and,
   for any other condition, a `union all`. For two types, which no project
@@ -88,10 +90,11 @@ blockers of a JOIN and the INNER JOIN below; the message, the JSON `suggestion`
 - PIE-B1003 `field_meaning_not_admitted` is located at the FULL or
   CROSS JOIN, or the `where any(...)` or `not any(...)` filter before a JOIN,
   that it refuses, says that the statement reads a `Date`, `Timestamp` or `UUID`
-  column through a JOIN, and names a way that the project emits: for
-  `cross join x`, `inner join x on True`; for the filter, the `where` after the
-  last JOIN, or an earlier query before a RIGHT or FULL JOIN, or a JOIN in a
-  `let` block where it reads a header parameter; for a FULL JOIN, a `union all`.
+  column through a JOIN, or a `let` captures an input that has one, and names a
+  way that the project emits: for `cross join x`, `inner join x on True`; for the
+  filter, the `where` after the last JOIN, or an earlier query before a RIGHT or
+  FULL JOIN, or a JOIN in a `let` block where it reads a header parameter; for a
+  FULL JOIN, a `union all`.
 - A new section of the project page writes these ways out, with an example of
   each: "Queries for what a project refuses".
 - PIE-B1004 `decimal_aggregate_range_proof_missing` and

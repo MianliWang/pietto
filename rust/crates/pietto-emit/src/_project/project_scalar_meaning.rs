@@ -666,15 +666,18 @@ pub fn refused_join_way(
     use pietto_ast::ast_nodes::AuthoredJoinKind as Kind;
     use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLSite as Site;
     let name = &ast.get(join.source.source.r#use.clause).target_binding_name;
+    let beside = |rewritten| {
+        (join.site.as_ref()).map_or("", |on| joining::beside_blocks(plan, &on.owner, rewritten))
+    };
     let (refused, way) = match join.kind {
         Kind::Cross => (
             "CROSS JOIN",
             format!("Write `inner join {name} on True`, which gives the same rows."),
         ),
-        Kind::Full => (
-            "FULL JOIN",
-            format!("Write it {}", joining::full_as_union(ast, plan, join)),
-        ),
+        Kind::Full => {
+            let way = joining::full_as_union(ast, join);
+            ("FULL JOIN", format!("Write it {way}{}", beside(None)))
+        }
         _ => {
             // A row that a later RIGHT or FULL JOIN adds never met the filter.
             let outer_follows = plan.joins.iter().any(|later| {
@@ -695,9 +698,7 @@ pub fn refused_join_way(
             });
             let sums = joining::staged_sum(ast, plan, family);
             let way = if reads_parameter {
-                let beside = (join.site.as_ref())
-                    .map_or("", |on| joining::beside_any(plan, &on.owner, Some(join)));
-                joining::parameter_filter_way(join) + beside + &sums
+                joining::parameter_filter_way(join) + beside(Some(join)) + &sums
             } else if outer_follows {
                 "Move it, with any JOIN before it, to an earlier query that this one reads with `from`."
                     .to_owned()
@@ -708,9 +709,15 @@ pub fn refused_join_way(
             ("filter before a JOIN", way)
         }
     };
+    // A `capture` line reads every column of its input.
+    let captured = if plan.captures.is_empty() {
+        ""
+    } else {
+        ", or a `let` captures an input that has one"
+    };
     format!(
         "This {refused} is refused because the statement reads a Date, Timestamp or UUID column \
-         through a JOIN. {way}"
+         through a JOIN{captured}. {way}"
     )
 }
 

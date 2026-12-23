@@ -3299,7 +3299,7 @@ pub fn build_stage(
     let _frame = crate::frames::enter("build_stage");
     use crate::_project::project_sql_emission_ast::{RowColumn, hinted_problem, problem};
     use crate::_project::project_sql_emission_contract::Blocker;
-    use crate::_project::project_sql_emission_joins::beside_any;
+    use crate::_project::project_sql_emission_joins::beside_blocks;
     use crate::_project::project_sql_emission_results::PortObject;
     use crate::_project::project_sql_emission_suggestions::named_way;
     use crate::py::StageColumnOrNestedRead as Read;
@@ -3483,7 +3483,7 @@ pub fn build_stage(
                 .zip(value.arguments.first())
                 .map(|(way, argument)| {
                     let at = usize::try_from(argument.position).expect("a position");
-                    way + beside_any(&plan, plan.expressions[at].site().owner(), None)
+                    way + beside_blocks(&plan, plan.expressions[at].site().owner(), None)
                 });
             let place = location.clone();
             Err(hinted_problem(code, detail, &value.r#ref, place, way))

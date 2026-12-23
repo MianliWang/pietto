@@ -2455,8 +2455,8 @@ def test_a_refused_form_is_named_at_its_place_with_the_way_past_it(
                 "58:11",
                 "A project query with a JOIN admits this scalar call only directly in a"
                 " SELECT item, not in its `where` or `let`: select the joined rows and the"
-                " columns it reads in one query or `let` block, then write it and every"
-                f" later clause in a query that reads that one with `from`.{other}",
+                " columns it reads in an earlier query, then write it and every later"
+                f" clause in a query that reads that one with `from`.{other}",
             ),
         ),
         (
@@ -2466,8 +2466,8 @@ def test_a_refused_form_is_named_at_its_place_with_the_way_past_it(
                 "64:49",
                 "A project statement with a JOIN does not admit this scalar call in a"
                 " JOIN `on` or a filter before a JOIN: select it as a column, such as"
-                " `low = lower(name)`, in a query or `let` block that this one reads"
-                " in place of its input, and match the column."
+                " `low = lower(name)`, in an earlier query that this one reads in place"
+                " of its input, and match the column."
                 f" {page}#a-form-beside-a-join shows a form over both sides or over"
                 f" earlier JOINs.{other}",
             ),
@@ -2478,9 +2478,9 @@ def test_a_refused_form_is_named_at_its_place_with_the_way_past_it(
                 "aggregate_argument_not_admitted",
                 "76:44",
                 "A project statement with a JOIN admits this conditional inside an"
-                " aggregate only as a column: select it under a name in one query or `let`"
-                " block, such as `hi = v in (1, 2)`, then aggregate the column in a query"
-                " that reads that one with `from`, such as `sum(1 for x in group if x.hi)`."
+                " aggregate only as a column: select it under a name in an earlier query,"
+                " such as `hi = v in (1, 2)`, then aggregate the column in a query that"
+                " reads that one with `from`, such as `sum(1 for x in group if x.hi)`."
                 + other,
             ),
         ),
@@ -2491,8 +2491,8 @@ def test_a_refused_form_is_named_at_its_place_with_the_way_past_it(
                 "81:49",
                 "A FULL JOIN `on` takes only equalities, joined by `and`, between Int or"
                 " Float fields of its two sides that have one stored type. Put a test"
-                " over one side in the key of that side, in a query or `let` block"
-                " that the JOIN reads, such as `k = id if region == 3 else None`."
+                " over one side in the key of that side, in an earlier query that the"
+                " JOIN reads, such as `k = id if region == 3 else None`."
                 " Write any other FULL JOIN as a `union all` of a `left join` on its"
                 " condition and of the rows of `other` without a match;"
                 f" {page}#a-full-join-as-a-union-all shows it. If a project refuses"
@@ -2506,9 +2506,9 @@ def test_a_refused_form_is_named_at_its_place_with_the_way_past_it(
                 "qualify_predicate_not_admitted",
                 "91:13",
                 "A project statement with a JOIN does not admit this scalar call in"
-                " `qualify`: select the window and the columns the form reads in one query"
-                " or `let` block, then write the form as a `where`, and any `distinct`,"
-                f" order and limit, in a query that reads that one with `from`.{other}",
+                " `qualify`: select the window and the columns the form reads in an earlier"
+                " query, then write the form as a `where`, and any `distinct`, order and"
+                f" limit, in a query that reads that one with `from`.{other}",
             ),
         ),
     ):
@@ -2520,8 +2520,8 @@ def test_blockers_name_their_own_reason_place_and_remedy(tmp_path: Path) -> None
     decimal_hint = (
         "  hint: A PostgreSQL project emits a Decimal sum only of a field read"
         " directly with a precision of at most 46, and no Decimal avg. Select a"
-        " computed argument as a column of an earlier query or `let` block and sum"
-        " that column where its precision is at most 46; otherwise,"
+        " computed argument as a column of an earlier query (a `let` block for a header"
+        " parameter) and sum that column where its precision is at most 46; otherwise,"
         f" {probe.SINGLE_FILE}. Do not invent a range in the contract.\n"
     )
     contract = _reasons_contract()

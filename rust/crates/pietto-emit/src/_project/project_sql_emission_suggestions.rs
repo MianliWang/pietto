@@ -499,7 +499,7 @@ pub const _ACTIONS: &[(&str, &str)] = &[
 pub const _MYSQL_SUM_INT: &str = "On MySQL, the project sum(Int) forms that emit are listed in docs/language.md#mysql-project-sumint-forms.";
 
 /// The conditional sum that MySQL has no range proof for, in the queries that it checks at run time.
-pub const MYSQL_CONDITIONAL_SUM: &str = "`sum(x.qty for x in group if test)` in three queries or `let` blocks: select `v = qty if test else None`, then `total = sum(v * 1)`, then `coalesce(total, 0)`";
+pub const MYSQL_CONDITIONAL_SUM: &str = "`sum(x.qty for x in group if test)` in three queries (`let` blocks for a header parameter): select `v = qty if test else None`, then `total = sum(v * 1)`, then `coalesce(total, 0)`";
 
 /// The way past a B1003, B1004 or B1005 refusal of a project, in user words, and past a storage or
 /// domain (B1002) that is not one of the field's type, which only the contract repairs. Another code
@@ -556,9 +556,9 @@ pub(crate) fn named_way(code: &str, detail: &str, family: &str) -> Option<String
         // `decimal_sum_parameters` adds 19 digits to the field's own, within 65.
         "decimal_aggregate_range_proof_missing" => format!(
             "A PostgreSQL project emits a Decimal sum only of a field read directly with a precision of at \
-             most 46, and no Decimal avg. Select a computed argument as a column of an earlier query or \
-             `let` block and sum that column where its precision is at most 46; otherwise, {SINGLE_FILE}. \
-             Do not invent a range in the contract."
+             most 46, and no Decimal avg. Select a computed argument as a column of an earlier query (a \
+             `let` block for a header parameter) and sum that column where its precision is at most 46; \
+             otherwise, {SINGLE_FILE}. Do not invent a range in the contract."
         ),
         "float_division_not_admitted" if family == "mysql" => "A MySQL project writes each operand of a Float `/` more than once. \
              Where an operand reads a query parameter, a bind-safe literal or another relation, or nests two \

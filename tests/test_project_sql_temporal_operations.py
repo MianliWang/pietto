@@ -479,7 +479,7 @@ def test_a_second_full_join_reads_the_first_as_numbered_rows(tmp_path):
         **own,
     )
     assert public["blockers"][0]["suggestion"] == (
-        REFUSED_JOIN.format("FULL JOIN", AS_UNION) + probe.BESIDE_ANY
+        REFUSED_JOIN.format("FULL JOIN", AS_UNION) + probe.BESIDE_BLOCKS
     )
     tables, body = _union("seen", "rows", first, ("id", "ts", "ok"), ("id", "ts"))
     blocks = re.sub(r"(?m)^", "    ", tables).replace("    table ", "    let ")
@@ -579,13 +579,14 @@ PROJECT_ONLY = {
         "select b = r.ts",
         {},
     ),
+    # The statement reads no Timestamp column but as one of the captured input.
     "capture": (
         "table later:\n    from rows\n    select id, ts\nquery result:\n"
         "    let recent:\n        capture rows\n        from later\n"
-        "        where later.id == rows.id\n        select ts",
+        "        where later.id == rows.id\n        select id",
         "recent",
         "",
-        "select b = r.ts",
+        "select b = r.id",
         {},
     ),
     "relation read": (
@@ -656,9 +657,12 @@ def test_a_refused_join_beside_a_project_only_form_gets_a_way_in_the_project(
                 name,
                 kind,
             )
-            assert public["blockers"][0]["suggestion"] == REFUSED_JOIN.format(
-                refused, way
-            ), (name, kind)
+            hint = REFUSED_JOIN.format(refused, way)
+            if name == "capture":
+                hint = hint.replace(
+                    "JOIN. ", "JOIN, or a `let` captures an input that has one. ", 1
+                )
+            assert public["blockers"][0]["suggestion"] == hint, (name, kind)
             assert not _file_emits(root, target), (name, kind)
             if kind == "full":
                 tables, body = _union("rows", r, "{}.id == {}." + key, right_read=read)
@@ -760,7 +764,7 @@ def test_a_refused_filter_that_reads_a_header_parameter_becomes_a_join(
         "",
         f"{head}    where any({test.format('rows')} for o in s) and {seen}\n"
         f"    left {on}\n{tail}",
-    ) == (ways[""] + probe.BESIDE_ANY)
+    ) == (ways[""] + probe.BESIDE_BLOCKS)
     public = _emitted(
         tmp_path / "two filters way",
         target,

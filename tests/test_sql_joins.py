@@ -1288,10 +1288,21 @@ _HINT_SEEN = (
     "    let seen:\n        capture {0}\n        from rhs\n"
     "        where key == {0}.id{1}\n        select id\n"
 )
-_HINT_BACK = "    from joined\n    let l = lhs\n    left join l on l.id == joined.a\n"
+_HINT_NEAR = f"{_HINT_SEEN.format('lhs', '')}    from lhs\n    let o = seen\n"
+_HINT_NEAR_JOIN = "    left join o on True\n"
+# The rows that such a `let` gives, for the queries with the parameter.
+_HINT_FIRST = (
+    f"table first:\n{_HINT_NEAR}{_HINT_NEAR_JOIN}"
+    "    select a = lhs.id, key = lhs.key, v = o.id\nquery result(low: Int):\n"
+)
+_HINT_LISTED = (
+    f"table listed:\n{_HINT_SEEN.format('lhs', '')}        order by id\n"
+    "    from lhs\n    select id, key, ids = collect seen\n"
+)
+_HINT_BACK = "    from joined\n    let l = {}\n    left join l on l.id == joined.a\n"
 _HINT_BACK_TEXT = (
-    " Where that replaces the input that a `capture` line names, `left join` this input"
-    " back by its unique key."
+    " Where that replaces the input of a nested field or of a `collect`, `left join` this"
+    " input back by its unique key."
 )
 _HINT_BACK_SHOWN = (
     f"{_HINT_BACK_TEXT} docs/project-package.md#a-form-beside-a-join shows it."
@@ -1467,7 +1478,7 @@ _FORM_HINTS = {
         f"{_HINT_KEPT}query result(low: Int):\n    let tested:\n        from rhs\n"
         "        select id, c = coalesce(key, low)\n    from kept\n    let r = tested\n"
         "    left join r on kept.id == r.id and r.c == 1\n    select a = kept.id\n",
-        probe.BESIDE_ANY,
+        probe.BESIDE_BLOCKS,
     ),
     "where, parameter in on, any": (
         "query result(low: Int):\n    from lhs\n    let r = rhs\n    let s = rhs\n"
@@ -1477,7 +1488,7 @@ _FORM_HINTS = {
         "        let r = rhs\n        left join r on kept.id == r.id and r.key > low\n"
         "        select a = kept.id, key = r.key\n"
         "    from joined\n    where coalesce(key, 0) == 1\n    select a\n",
-        probe.BESIDE_ANY,
+        probe.BESIDE_BLOCKS,
     ),
     # No earlier query has the rows of a JOIN on a parameter, which this `any(...)` reads.
     "where, any over a parameter's JOIN": (
@@ -1489,33 +1500,81 @@ _FORM_HINTS = {
         "        let s = rhs\n        left join r on lhs.id == r.id and r.key > low\n"
         "        inner join s on s.id == r.key\n        select distinct a = lhs.id, key = r.key\n"
         "    from kept\n    where coalesce(key, 0) == 1\n    select a\n",
-        probe.BESIDE_ANY,
+        probe.BESIDE_BLOCKS,
     ),
-    # A `let` with `capture` lines is read over an input of the query itself: with the header
-    # parameter in it, in the `where` beside the form or in `qualify`, and as a list.
+    # A `let` with `capture` lines stands in no `let` block either, so its rows go first.
     "where, captured": (
+        f"query result(low: Int):\n{_HINT_NEAR}{_HINT_NEAR_JOIN}"
+        "    where coalesce(o.id, low) == 1\n    select a = lhs.id\n",
+        f"{_HINT_FIRST}    from first\n    where coalesce(v, low) == 1\n    select a\n",
+        probe.BESIDE_BLOCKS,
+    ),
+    "where, captured, no parameter": (
+        f"query result:\n{_HINT_NEAR}{_HINT_NEAR_JOIN}"
+        "    where coalesce(o.id, 0) == 1\n    select a = lhs.id\n",
+        f"{_HINT_FIRST.replace('(low: Int)', '')}    from first\n"
+        "    where coalesce(v, 0) == 1\n    select a\n",
+        " What a `let` with `capture` lines gives is a column of that earlier query too, such"
+        " as `found = exists seen`.",
+    ),
+    "let, captured, parameter in a JOIN": (
+        f"query result(low: Int):\n{_HINT_NEAR}    let r = rhs\n"
+        f"    left join r on r.id == lhs.key and r.key > low\n{_HINT_NEAR_JOIN}"
+        "    let c = coalesce(o.id, 0)\n    where c == 1\n    select a = lhs.id, b = r.id\n",
+        f"{_HINT_FIRST}    let joined:\n        from first\n        let r = rhs\n"
+        "        left join r on r.id == first.key and r.key > low\n"
+        "        select a = first.a, b = r.id, v = first.v\n"
+        "    from joined\n    let c = coalesce(v, 0)\n    where c == 1\n    select a, b\n",
+        probe.BESIDE_BLOCKS,
+    ),
+    "on, captured": (
+        f"query result(low: Int):\n{_HINT_NEAR}    let r = rhs\n{_HINT_NEAR_JOIN}"
+        "    left join r on r.id == coalesce(o.id, low)\n    select a = lhs.id, b = r.id\n",
+        f"{_HINT_FIRST}    let keyed:\n        from first\n        select a, k = coalesce(v, low)\n"
+        "    from keyed\n    let r = rhs\n    left join r on r.id == keyed.k\n"
+        "    select a = keyed.a, b = r.id\n",
+        probe.BESIDE_BLOCKS,
+    ),
+    "qualify, captured": (
+        f"query result(low: Int):\n{_HINT_NEAR}{_HINT_NEAR_JOIN}"
+        "    select:\n        a = lhs.id\n        n = lag(o.id) window(order by lhs.id)\n"
+        "    qualify coalesce(n, low) == 1\n",
+        f"{_HINT_FIRST}    let numbered:\n        from first\n        select:\n"
+        "            a\n            n = lag(v) window(order by a)\n"
+        "    from numbered\n    where coalesce(n, low) == 1\n    select a, n\n",
+        probe.BESIDE_BLOCKS,
+    ),
+    # One that reads the parameter becomes a JOIN on its `where`.
+    "where, captured with the parameter": (
         "query result(low: Int):\n"
         + _HINT_SEEN.format("lhs", " and id > low")
         + _HINT_ROWS
         + "    where coalesce(r.key, 0) == 1 and exists seen\n    select a = lhs.id\n",
-        f"{_HINT_BLOCK}        select a = lhs.id, ok = coalesce(r.key, 0) == 1\n"
-        + _HINT_SEEN.format("l", " and id > low")
-        + f"{_HINT_BACK}    where joined.ok and exists seen\n    select a = l.id\n",
-        _HINT_BACK_SHOWN,
+        _HINT_BLOCK.replace("rhs\n", "rhs\n        let s = rhs\n", 1)
+        + "        inner join s on s.key == lhs.id and s.id > low\n"
+        "        select distinct a = lhs.id, b = r.id, key = r.key\n"
+        "    from joined\n    where coalesce(key, 0) == 1\n    select a\n",
+        probe.BESIDE_BLOCKS,
     ),
-    "qualify, captured": (
-        "query result(low: Int):\n"
-        + _HINT_SEEN.format("lhs", " and id > low")
-        + _HINT_ROWS
-        + f"    where exists seen\n{_HINT_WINDOW}"
-        "    qualify n == 1 and coalesce(r.key, 0) == 1\n",
-        f"{_HINT_BLOCK}        select a = lhs.id, key = r.key, ok = coalesce(r.key, 0) == 1\n"
-        + _HINT_SEEN.format("l", " and id > low")
-        + f"{_HINT_BACK}    where exists seen\n"
-        + _HINT_WINDOW.replace("lhs", "l").replace("r.key", "joined.key")
-        + "    qualify n == 1 and joined.ok\n",
-        f"{_HINT_BACK_TEXT} docs/project-package.md#a-form-beside-a-join shows a form over"
-        " a window.",
+    "where, unnest": (
+        f"{_HINT_LISTED}query result(low: Int):\n    from listed\n"
+        f"    let o = unnest(listed.ids)\n{_HINT_NEAR_JOIN}"
+        "    where coalesce(o.id, low) == 1\n    select a = listed.id\n",
+        f"{_HINT_LISTED}table first:\n    from listed\n"
+        f"    let o = unnest(listed.ids)\n{_HINT_NEAR_JOIN}    select a = listed.id, v = o.id\n"
+        "query result(low: Int):\n    from first\n    where coalesce(v, low) == 1\n    select a\n",
+        probe.BESIDE_BLOCKS,
+    ),
+    # A nested field passes only through a query with a JOIN, and `collect` reads an input.
+    "where, nested field": (
+        f"{_HINT_LISTED}query result(low: Int):\n"
+        + _HINT_ROWS.replace("lhs", "listed")
+        + "    where coalesce(r.key, low) == 1\n    select a = listed.id, ids = listed.ids\n",
+        _HINT_LISTED
+        + _HINT_BLOCK.replace("lhs", "listed")
+        + "        select a = listed.id, ok = coalesce(r.key, low) == 1\n"
+        f"{_HINT_BACK.format('listed')}    where joined.ok\n    select a = l.id, ids = l.ids\n",
+        _HINT_BACK_SHOWN,
     ),
     "where, collected": (
         "query result:\n"
@@ -1526,7 +1585,8 @@ _FORM_HINTS = {
         f"table joined:\n{_HINT_ROWS}    select a = lhs.id, ok = coalesce(r.key, 0) == 1\n"
         "query result:\n"
         + _HINT_SEEN.format("l", "")
-        + f"        order by id\n{_HINT_BACK}    where joined.ok\n    select a = l.id, ids = collect seen\n",
+        + f"        order by id\n{_HINT_BACK.format('lhs')}    where joined.ok\n"
+        "    select a = l.id, ids = collect seen\n",
         _HINT_BACK_SHOWN,
     ),
 }
@@ -1585,13 +1645,13 @@ def test_a_form_that_a_join_statement_refuses_emits_by_the_named_way(tmp_path, t
 
     for place, (refused, way, last) in _FORM_HINTS.items():
         # MySQL emits no `collect`.
-        if (target, place) == ("mysql", "where, collected"):
+        if target == "mysql" and "collect " in refused:
             continue
         (blocker,) = emitted(place, refused)["blockers"]
         assert blocker["subject"]["detail"] == _FORM_WORDS[re.split("[ ,]", place)[0]]
         hint = blocker["suggestion"]
         last = last[target] if type(last) is dict else last
-        for text in (_HINT_BACK_TEXT, _HINT_SUM_TEXT, probe.BESIDE_ANY):
+        for text in (_HINT_BACK_TEXT, _HINT_SUM_TEXT, probe.BESIDE_BLOCKS):
             assert (text in hint) == (text in last), (place, hint)
         last += _HINT_FULL_ELSE if place.startswith("full") else _HINT_ELSE
         assert hint.endswith(last), (place, hint)
@@ -1779,7 +1839,7 @@ def test_an_asof_join_beside_a_header_parameter_goes_to_an_earlier_query(
     )
     (blocker,) = doc["blockers"]
     assert blocker["suggestion"].endswith(
-        f" with `from`.{probe.BESIDE_ANY}{_HINT_ELSE}"
+        f" with `from`.{probe.BESIDE_BLOCKS}{_HINT_ELSE}"
     )
     doc, _ = _typed(
         tmp_path / "way",
@@ -1790,6 +1850,18 @@ def test_an_asof_join_beside_a_header_parameter_goes_to_an_earlier_query(
         "        let r = rhs\n        left join r on kept.id == r.id and r.qty > low\n"
         "        select a = kept.id, b = kept.day, qty = r.qty\n"
         "    from joined\n    where coalesce(qty, 0) == 1\n    select a, b\n",
+    )
+    assert doc["status"] == "VERIFIED", (doc["blockers"], doc["diagnostics"])
+    # An asof JOIN that matches the rows of the JOIN on the parameter stays with it in the block.
+    doc, _ = _typed(
+        tmp_path / "after the parameter",
+        target,
+        "query result(low: Int):\n    let ranked:\n        from lhs\n        let r = rhs\n"
+        "        let s = rhs\n        left join r on lhs.id == r.id and r.qty > low\n"
+        "        left join s on r.id == s.id and lhs.day >= s.day\n"
+        "        select a = lhs.id, b = s.day, qty = r.qty\n        qualify row_number()"
+        " window(partition by lhs.id order by s.day desc) == 1\n"
+        "    from ranked\n    where coalesce(qty, 0) == 1\n    select a, b\n",
     )
     assert doc["status"] == "VERIFIED", (doc["blockers"], doc["diagnostics"])
 
@@ -1839,8 +1911,8 @@ def test_a_full_join_on_another_condition_emits_as_a_union(tmp_path, target):
         )
         assert {blocker["suggestion"] for blocker in blockers} == {
             f"A FULL JOIN `on` takes only equalities, joined by `and`, between {fields}. Put a"
-            f" test over one side in {key}, in a query or `let` block that the JOIN reads, such"
-            " as `k = id if region == 3 else None`. Write any other FULL JOIN as a `union all`"
+            f" test over one side in {key}, in an earlier query that the JOIN reads, such as"
+            " `k = id if region == 3 else None`. Write any other FULL JOIN as a `union all`"
             " of a `left join` on its condition and of the rows of `r` without a match;"
             " docs/project-package.md#a-full-join-as-a-union-all shows it."
             + (_HINT_FULL_ELSE if detail == form else "")
@@ -1856,6 +1928,54 @@ def test_a_full_join_on_another_condition_emits_as_a_union(tmp_path, target):
             "query result:\n    union all matched, unmatched\n",
         )
         assert way["status"] == "VERIFIED", (name, way["blockers"])
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_a_full_join_key_on_a_parameter_over_joined_rows_takes_one_more_block(
+    tmp_path, target
+):
+    """A MySQL FULL JOIN reads each side twice, and a copy of a relation with an outer JOIN
+    and another JOIN holds no parameter."""
+
+    def emitted(name, body):
+        source = {"main.pietto": _PROVED_HEADER.format(target=target) + body}
+        # The bind-safe witness declares the protocol that a header parameter needs.
+        return public(
+            emit(tmp_path / name, target, source, policy="bind_safe_literals")
+        )
+
+    query = "query result(low: Int):\n"
+    joins = (
+        "    from lhs\n    let r = rhs\n    let s = rhs\n"
+        "    left join r on lhs.id == r.key\n    inner join s on lhs.key == s.id\n"
+    )
+    (blocker,) = emitted(
+        "refused",
+        f"{query}{joins}    let t = rhs\n    full join t on lhs.id == t.id and lhs.key > low\n"
+        "    select a = lhs.id, b = t.id\n",
+    )["blockers"]
+    more = (
+        "such as `k = id if region == 3 else None`. Where JOINs make the rows of that block, the"
+        " FULL JOIN reads one more block, which only selects its columns. Write any other"
+    )
+    assert (more in blocker["suggestion"]) == (target == "mysql")
+    block = (
+        f"{query}    let keyed:\n"
+        + "".join(f"    {line}\n" for line in joins.splitlines())
+        + "        select a = lhs.id, k = lhs.id if lhs.key > low else None\n"
+    )
+    full = (
+        "    from {0}\n    let t = rhs\n    full join t on {0}.k == t.id\n"
+        "    select a = {0}.a, b = t.id\n"
+    )
+    one = emitted("one block", block + full.format("keyed"))
+    if target == "mysql":
+        (blocker,) = one["blockers"]
+        word = "outer_join_chain_read_limit_exceeded"
+        assert blocker["subject"]["detail"] == word
+        columns = "    let columns:\n        from keyed\n        select a, k\n"
+        one = emitted("two blocks", block + columns + full.format("columns"))
+    assert one["status"] == "VERIFIED", one["blockers"]
 
 
 def test_a_mysql_full_join_on_a_text_column_emits_as_a_union(tmp_path):
@@ -1898,15 +2018,18 @@ def test_a_full_join_on_two_types_emits_from_a_single_file(tmp_path, target):
     """A single file takes a FULL JOIN on Int fields of its two sides alone, so the test
     goes into the key of its side, or with both sides into the pairs of their keys."""
     fields, key = _FULL_FIELDS[target]
-    parameter = {
-        "postgres": " in place of a literal beside a Date or Decimal field, read a header"
-        " parameter of the field's type in the key; otherwise,",
-        "mysql": "",
+    project, parameter = {
+        "postgres": (
+            "project",
+            " in place of a literal beside a Date or Decimal field, read a header parameter"
+            " of the field's type in the key, in a `let` block; otherwise,",
+        ),
+        "mysql": ("MySQL project", ""),
     }[target]
     hint = (
         f"A FULL JOIN `on` takes only equalities, joined by `and`, between {fields}. Put a"
-        f" test over one side in {key}, in a query or `let` block that the JOIN reads, such"
-        " as `k = id if region == 3 else None`. No project compares these types:"
+        f" test over one side in {key}, in an earlier query that the JOIN reads, such as"
+        f" `k = id if region == 3 else None`. No {project} compares these types:"
         f"{parameter} {probe.SINGLE_FILE};"
         " docs/project-package.md#a-full-join-as-a-union-all shows its FULL JOIN."
     )

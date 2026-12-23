@@ -153,16 +153,16 @@ fn named_way(code: &str, detail: &str, family: Option<&str>) -> Option<String> {
             ),
             "decimal_aggregate_range_proof_missing" => format!(
                 "A PostgreSQL project emits a Decimal sum only of a field read directly with a precision of at \
-                 most 46, and no Decimal avg. Select a computed argument as a column of an earlier query or `let` \
-                 block and sum that column where its precision is at most 46; otherwise, {SINGLE_FILE}. Do not \
-                 invent a range in the contract."
+                 most 46, and no Decimal avg. Select a computed argument as a column of an earlier query (a `let` \
+                 block for a header parameter) and sum that column where its precision is at most 46; otherwise, \
+                 {SINGLE_FILE}. Do not invent a range in the contract."
             ),
             "sum_range_proof_missing" if mysql => "The compiler cannot prove that this Int total \
                 fits a signed 64-bit result. Write `sum(qty)` as `sum(qty * 1)`, which MySQL checks at run time, \
-                and `sum(x.qty for x in group if test)` in three queries or `let` blocks: select `v = qty if test \
-                else None`, then `total = sum(v * 1)`, then `coalesce(total, 0)`. The test may read a header \
-                parameter; a summed value such as `qty + low` may not. Do not invent a range in the contract. On \
-                MySQL, the project sum(Int) forms that emit are listed in \
+                and `sum(x.qty for x in group if test)` in three queries (`let` blocks for a header parameter): \
+                select `v = qty if test else None`, then `total = sum(v * 1)`, then `coalesce(total, 0)`. The \
+                test may read a header parameter; a summed value such as `qty + low` may not. Do not invent a \
+                range in the contract. On MySQL, the project sum(Int) forms that emit are listed in \
                 docs/language.md#mysql-project-sumint-forms."
                 .to_owned(),
             _ => return None,
