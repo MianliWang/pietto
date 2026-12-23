@@ -1108,7 +1108,13 @@ impl Builder<'_> {
             return None;
         }
         let name = w.function.name.as_str();
-        let (tag, nullable) = _logical(&w.value_type)?;
+        // A lag or lead over a computed column may be null only where one of its operands is.
+        let mut value_type = (*w.value_type).clone();
+        let by_operands = value_type.nullability == EffectiveNullability::Unknown;
+        if by_operands {
+            value_type.nullability = EffectiveNullability::NonNull;
+        }
+        let (tag, nullable) = _logical(&value_type)?;
         if !TYPES.contains(&tag.as_str()) {
             return None;
         }
@@ -1193,6 +1199,7 @@ impl Builder<'_> {
             if data_column(&shape.tag) {
                 return None;
             }
+            result.nullable |= by_operands && shape.nullable;
             if name == "avg" {
                 if !matches!(shape.tag.as_str(), "Int" | "Float") {
                     return None;

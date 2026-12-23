@@ -207,13 +207,6 @@ fn test_window_result_availability_malformed_matrix_fails_closed() {
                 None,
             ),
         ),
-        (
-            "concrete_unknown_nullability",
-            concrete(
-                Some(value_type(Nullability::Unknown, ValueTypeKind::Known)),
-                None,
-            ),
-        ),
         ("concrete_reason", concrete(known(), Some("not allowed"))),
     ];
     for (scenario, kind) in [

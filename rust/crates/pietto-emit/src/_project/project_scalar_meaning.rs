@@ -620,21 +620,19 @@ pub fn refused_join_of<'a>(
 
 /// The first JOIN whose rows `operations_admitted` refuses: a CROSS JOIN (but that of an
 /// Unnest), a FULL JOIN of a MySQL recovery, or the SEMI or ANTI JOIN of a
-/// `where any(...)` or `not any(...)` filter before a JOIN, in a statement that reads a Date,
+/// `where any(...)` or `not any(...)` filter before a JOIN, in a statement that reads a
 /// Timestamp or UUID through a JOIN.
 fn refused_join<'a>(
     plan: &'a pietto_plan::_project::project_sql_plan::ProjectSQLPlan,
     family: &str,
 ) -> Option<&'a Arc<pietto_plan::_project::project_sql_plan_joins::ProjectSQLJoin>> {
     use pietto_ast::ast_nodes::AuthoredJoinKind as Kind;
-    // D76.02 E1: a port the relation never reads does not close a FULL or CROSS JOIN.
+    // D76.02 E1: a port the relation never reads does not close a FULL or CROSS JOIN. The rule
+    // names Timestamp and UUID, the types with a source meaning; a Date has none to carry.
     let read = _read_refs(plan);
     let temporal_join_ports = plan.join_ports.iter().any(|port| {
         read.contains(&port.r#ref)
-            && matches!(
-                join_field_evidence(&port.field).resolved_type.name.as_str(),
-                "Timestamp" | "Date" | "UUID"
-            )
+            && is_meaning_builtin(&join_field_evidence(&port.field).resolved_type)
     });
     if !temporal_join_ports {
         return None;
@@ -708,15 +706,9 @@ pub fn refused_join_way(
             ("filter before a JOIN", way)
         }
     };
-    // A `capture` line reads every column of its input.
-    let captured = if plan.captures.is_empty() {
-        ""
-    } else {
-        ", or a `let` captures an input that has one"
-    };
     format!(
-        "This {refused} is refused because the statement reads a Date, Timestamp or UUID column \
-         through a JOIN{captured}. {way}"
+        "This {refused} is refused because the statement reads a Timestamp or UUID column through \
+         a JOIN. {way}"
     )
 }
 
@@ -1206,7 +1198,22 @@ fn record_refs(plan: &ProjectSQLPlan, pending: &mut Vec<Arc<Ref>>) {
         pending.push(record.outer.clone());
         pending.push(record.read.clone());
         pending.push(record.block.clone());
-        pending.extend(record.ports.iter().cloned());
+        // The fields that the block reads, not every column of the captured row.
+        let read: HashSet<i64> = (plan.expressions.iter())
+            .filter_map(|item| match item {
+                ProjectSQLExpression::ProjectSQLCapturedField(field)
+                    if field.capture == record.r#ref =>
+                {
+                    Some(field.position)
+                }
+                _ => None,
+            })
+            .collect();
+        pending.extend(
+            (record.edge.fields.iter().zip(&record.ports))
+                .filter(|(position, _)| read.contains(position))
+                .map(|(_, port)| port.clone()),
+        );
     }
     for record in &plan.expression_sites {
         match record {

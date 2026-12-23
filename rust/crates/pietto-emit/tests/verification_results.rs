@@ -195,6 +195,12 @@ fn run(variable: &str, name: &str) {
             panic!("call")
         };
         let args = items(args);
+        let kept = (text(name) == "resolved_window_value_result").then(|| &args[4]);
+        let mut expected = expected.clone();
+        if let Some(kept) = kept {
+            crate::aggregation_oracle::keep_open_nullability(&mut expected, kept);
+        }
+        let expected = &expected;
         let r = |value: &Value| &catalog[usize::try_from(int(value)).unwrap()];
         let retained = |value: &Value| {
             let pair = items(value);
@@ -368,8 +374,10 @@ fn run(variable: &str, name: &str) {
                     .map_or(BoolOrStr::Bool(true), |kept| retained(kept).1),
             )
         {
-            let answer = if text(name) == "resolved_window_value_result" {
-                encode(&result)
+            let answer = if let Some(kept) = kept {
+                let mut answer = encode(&result);
+                crate::aggregation_oracle::keep_open_nullability(&mut answer, kept);
+                answer
             } else {
                 Value::Array(vec![
                     dict_value(&result.storage),

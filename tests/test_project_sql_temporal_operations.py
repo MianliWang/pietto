@@ -478,9 +478,9 @@ JOIN_READS = {
         "cross join r",
         "    where r.u == rows.u\n    select:\n        a = rows.id\n",
     ),
-    "group_date": (
+    "group_timestamp": (
         "full join r on rows.id == r.id",
-        "    group by r.d\n    select:\n        k = r.d\n        n = count()\n",
+        "    group by r.ts\n    select:\n        k = r.ts\n        n = count()\n",
     ),
     "window_timestamp": (
         "cross join r",
@@ -514,7 +514,7 @@ JOIN_READS = {
 }
 LETS = "    let r = rows\n    let s = rows\n"
 REFUSED_JOIN = (
-    "This {} is refused because the statement reads a Date, Timestamp or UUID column"
+    "This {} is refused because the statement reads a Timestamp or UUID column"
     " through a JOIN. {}"
 )
 WRITE_LAST = "Write it in the `where` after the last JOIN, which gives the same rows."
@@ -639,6 +639,58 @@ def test_full_and_cross_joins_admit_unread_temporal_and_uuid_fields(tmp_path, ta
         entry="query result:",
     )
     assert public["status"] == "VERIFIED", public["blockers"]
+
+
+# Clauses that read a Date, one of each kind.
+DATE_READS = {
+    "select": "    select a = rows.d, b = r.d2\n",
+    "where": "    where r.d >= rows.d\n    select a = rows.id\n",
+    "group": "    group by r.d\n    select k = r.d, n = count()\n",
+    "distinct": "    select distinct a = rows.d2, b = r.d\n",
+    "aggregate": "    select a = max(r.d), b = count_distinct(rows.d)\n",
+    "order": "    select a = rows.id\n    order by r.d, rows.id\n",
+    "window": "    select:\n        a = rows.id\n"
+    "        n = lag(r.d) window(partition by rows.d2 order by r.d, r.id)\n",
+}
+DATE_JOINS = {
+    "full": "full join r on rows.id == r.id",
+    "cross": "cross join r",
+    "any": "where any(o.id == rows.id and o.d == rows.d for o in r)\n"
+    "    inner join r on rows.id == r.id",
+    "not any": "where not any(o.d > rows.d for o in r)\n    left join r on rows.id == r.id",
+    # A `let` with `capture` lines reads the fields that it names, and no other.
+    "capture": "cross join r\n    where exists same_day",
+}
+DATE_FIELDS = tuple(f for f in probe.TEMPORAL_FIELDS if f[1] in ("Int", "Date"))
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+@pytest.mark.parametrize("join", DATE_JOINS)
+def test_a_date_reads_through_every_join_beside_an_unread_timestamp(
+    tmp_path, target, join
+):
+    """The answer is the same whether or not the shape has a Timestamp or UUID field."""
+    entry = "query result:"
+    if join == "capture":
+        entry += (
+            "\n    let same_day:\n        capture rows\n        from other\n"
+            "        where other.d == rows.d\n        select id"
+        )
+    for name, tail in DATE_READS.items():
+        body = f"    from rows\n    let r = rows\n    {DATE_JOINS[join]}\n{tail}"
+        body = body.replace("same_day\n    where ", "same_day and ")
+        columns = []
+        for fields in (DATE_FIELDS, probe.TEMPORAL_FIELDS):
+            public = _emitted(
+                tmp_path / f"{name}_{len(fields)}",
+                target,
+                body,
+                "table other:\n    from rows\n    select id, d\n" + entry,
+                fields=fields,
+            )
+            assert public["status"] == "VERIFIED", (name, fields, public["blockers"])
+            columns.append([(c["label"], c["nullable"]) for c in public["columns"]])
+        assert columns[0] == columns[1], name
 
 
 TWICE = "table few:\n    from rows\n    select id, ts\ntable both:\n    union all few, few\n"
@@ -794,11 +846,11 @@ PROJECT_ONLY = {
         "select b = r.ts",
         {},
     ),
-    # The statement reads no Timestamp column but as one of the captured input.
+    # Only the `let` reads a Timestamp column, one of the captured input.
     "capture": (
         "table later:\n    from rows\n    select id, ts\nquery result:\n"
         "    let recent:\n        capture rows\n        from later\n"
-        "        where later.id == rows.id\n        select id",
+        "        where later.id == rows.id and later.ts == rows.ts\n        select id",
         "recent",
         "",
         "select b = r.id",
@@ -878,12 +930,7 @@ def test_a_refused_join_beside_a_project_only_form_gets_a_way_in_the_project(
             if kind == "full":
                 assert hint.endswith(way), (name, kind)
             else:
-                said = REFUSED_JOIN.format(refused, way)
-                if name == "capture":
-                    said = said.replace(
-                        "JOIN. ", "JOIN, or a `let` captures an input that has one. ", 1
-                    )
-                assert hint == said, (name, kind)
+                assert hint == REFUSED_JOIN.format(refused, way), (name, kind)
             assert not _file_emits(root, target), (name, kind)
             if kind == "full":
                 tables, body = _union("rows", r, on.format(key), right_read=read)

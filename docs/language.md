@@ -3782,8 +3782,8 @@ qualified name keep naming the let's own input, so a captured input is never
 found by a bare name and adding a field to an outer input never changes what a
 bare name inside the let means. Only FROM and JOIN row fields are captured,
 never an outer row `let` value, SELECT output, aggregate or window result. A
-captured field has the outer input field's type and is nullable when that field
-is or when an outer LEFT, RIGHT or FULL JOIN may null-extend its binding: a
+captured field has the outer input field's type and nullability, and is nullable
+when an outer LEFT, RIGHT or FULL JOIN may null-extend its binding: a
 null-extended outer row is read as such. An outer JOIN ON condition does not
 narrow a captured field. The columns of a set, an authored JOIN, a typed VALUES
 body, a table function, a relation reading one of them and a relation whose own
@@ -8924,16 +8924,15 @@ or of the `lag`/`lead` default when the value is `None`, an enum's included,
 so in a single file a later relation may combine the column with a field of
 that enum, as in `coalesce(previous, status)`. The value or default may have
 an unknown nullability, as an earlier relation's computed column such as
-`v = m + 1` has, where the result's nullability does not depend on it:
-always for `first_value`, `last_value` and `nth_value`, whose result may be
-null; for a `lag` or `lead` value at an offset other than the literal 0
-without a default or with a nullable or `None` one; and for a default when the
-value is nullable or `None`, or at offset 0. Otherwise, as in `lag(v, 0)` or
-`lag(v, 1, 0)`, the call reports PIE-S2104 (`value type must be concrete`, or
-`default type must be concrete` for the default). PostgreSQL types a string
-literal value, such as `lag("b")`, only from a default, so without one
-PostgreSQL emission writes it as `CAST('b' AS text)`. Single-file `check`
-applies the same admitted-window checks to QUALIFY windows. RANGE offsets retain
+`v = m + 1` has. The result of `first_value`, `last_value` and `nth_value` may
+be null all the same, and so may that of `lag` and `lead` at an offset other
+than the literal 0 without a default or with a nullable or `None` one. In
+`lag(v, 0)` or `lag(v, 1, 0)` the result is null only where such a value is,
+so its nullability is unknown too, and `explain` and the columns of `emit-sql`
+call it `unknown`, as they call that of `v`; those columns for a DuckDB project
+say true or false for both. PostgreSQL types a string literal value, such as `lag("b")`, only from a
+default, so without one PostgreSQL emission writes it as `CAST('b' AS text)`.
+Single-file `check` applies the same admitted-window checks to QUALIFY windows. RANGE offsets retain
 unresolved Phase 64 type/arithmetic requirements. GROUPS uses canonical peer
 groups; EXCLUDE is a removal-only membership filter after base-frame clipping.
 

@@ -1362,18 +1362,23 @@ class _Stages(_State):
                     if item["kind"] == "port"
                 ]
                 value = ports[0] if ports else None
-                default = literal = None
-                if (
-                    function in WINDOW_NAVIGATION_FUNCTIONS
-                    and len(node["arguments"]) == 3
-                ):
-                    third = node["arguments"][2]
-                    if third["kind"] == "port":
-                        default = window_input(third)["realization"]["nullable"]
-                    else:
-                        # A NULL default is itself returned for a missing row.
-                        literal = third["value"]
-                        default = literal == "NULL"
+                # Whether a row that is not there makes the result NULL, and the
+                # columns whose own nullability the result has.
+                missing, literal = True, None
+                deciding: list[Any] = [value]
+                if function in WINDOW_NAVIGATION_FUNCTIONS:
+                    navigated = node["arguments"][1:]
+                    if len(navigated) == 2:
+                        if navigated[1]["kind"] == "port":
+                            deciding.append(window_input(navigated[1]))
+                            missing = False
+                        else:
+                            # A NULL default is itself returned for a missing row.
+                            literal = navigated[1]["value"]
+                            missing = literal == "NULL"
+                    if navigated and navigated[0].get("value") == "0":
+                        # The row at offset 0 is always there.
+                        missing, deciding = False, [value]
                 if function in WINDOW_NUMERIC_AGGREGATES:
                     _need(
                         value is not None and len(node["arguments"]) == 1,
@@ -1411,9 +1416,26 @@ class _Stages(_State):
                         )
                 else:
                     realization = self.window_realization(
-                        function, value, default, literal
+                        function, value, literal, missing, deciding
                     )
                 read, field, literal, root = None, None, None, None
+                if realization["nullable"] is None:
+                    # Non-null only where the computed values it reads are proved so.
+                    proved = all(
+                        item["realization"]["nullable"] is False
+                        or item.get("proof", False)
+                        for item in deciding
+                    )
+                    root = {
+                        "strict": proved,
+                        "proof": proved,
+                        "derived": self.widest(
+                            item.get("derived")
+                            if item["realization"]["nullable"] is None
+                            else item["realization"]["nullable"]
+                            for item in deciding
+                        ),
+                    }
                 origin = {
                     "role": "window_result",
                     "function": function,

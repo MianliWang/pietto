@@ -1535,19 +1535,27 @@ def test_a_form_over_a_relation_read_emits_after_a_join(tmp_path, target, test):
 @pytest.mark.parametrize("target", TARGETS)
 def test_an_inner_join_on_a_computed_test_proves_its_column(tmp_path, target):
     """No row of an INNER JOIN has `None` in a column that its `on` tests, whatever test
-    an earlier query computes there."""
-    for name, test in {
+    or number an earlier query computes there."""
+    tests = {
         "comparison": "key > 1",
         "and": "key > 1 and id < 5",
         "or": "key > 1 or key < 0",
         "chain": "1 <= key <= 3",
         "matches": 'matches(label, "a")',
         "conditional": "(key > 1) if id > 2 else (key < 0)",
-    }.items():
+    }
+    numbers = {
+        "sum": "key + 1",
+        "product": "key * id",
+        "negation": "-key",
+        "conditional number": "key if id > 2 else -key",
+    }
+    for name, value in (tests | numbers).items():
+        on = "r.ok" if name in tests else "lhs.id < r.ok"
         body = (
-            f"table tested:\n    from rhs\n    select id, ok = {test}\n"
+            f"table tested:\n    from rhs\n    select id, ok = {value}\n"
             "query result:\n    from lhs\n    let r = tested\n"
-            "    inner join r on lhs.id == r.id and r.ok\n    select a = lhs.id, b = r.ok\n"
+            f"    inner join r on lhs.id == r.id and {on}\n    select a = lhs.id, b = r.ok\n"
         )
         item = probe.labelled_join_witness(target, body)
         _, outcome = probe.compile_case(
@@ -1638,6 +1646,34 @@ def test_a_let_captures_a_computed_column_that_an_inner_join_proves(
             emission_contract="contract.json",
         )
         assert query.emission == outcome, name
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    "read", ("exists seen", "not exists seen", "tested.id in seen")
+)
+def test_a_captured_computed_column_meets_an_inner_join_on_it(tmp_path, target, read):
+    """The `on` proves the column non-null, and the `let` that captures it still reads one
+    of unknown nullability."""
+    for name, value, on in (
+        ("sum", "key + 1", "rhs.key == tested.v"),
+        ("test", "key > 1", "rhs.id == tested.id and tested.v"),
+    ):
+        inner = "rhs.key == tested.v" if name == "sum" else "tested.v"
+        item = probe.labelled_join_witness(
+            target,
+            f"table tested:\n    from lhs\n    select id, v = {value}\n"
+            "query result:\n    let seen:\n        capture tested\n        from rhs\n"
+            f"        where {inner}\n        select id\n"
+            f"    from tested\n    inner join rhs on {on}\n    where {read}\n"
+            "    select a = tested.id, b = tested.v\n",
+        )
+        _, outcome = probe.compile_case(
+            tmp_path / name, item["source"], item["contract"], item["policy"]
+        )
+        doc = public(outcome)
+        assert doc["status"] == "VERIFIED", (name, doc["blockers"])
+        assert doc["columns"][1]["nullable"] is False, name
 
 
 _TYPED_FIELDS = (

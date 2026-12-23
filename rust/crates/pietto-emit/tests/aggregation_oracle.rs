@@ -284,6 +284,19 @@ pub(crate) fn opened_window_value(
     Some(result)
 }
 
+/// The recorded result of `lag`, `lead` and the other value functions turned an open nullability
+/// into nullable. The result keeps it, as every read of a computed column does.
+pub(crate) fn keep_open_nullability(result: &mut Value, retained: &Value) {
+    if items(retained)[1] == s("unknown")
+        && let Value::Object(pairs) = result
+        && let Some((_, nullable)) = pairs
+            .iter_mut()
+            .find(|(k, _)| matches!(k, Key::Str(k) if k.as_str() == Some("nullable")))
+    {
+        *nullable = s("unknown");
+    }
+}
+
 // The historical oracle supplied a whole-query pairing bit even for invalid
 // low-level inputs. Re-evaluate the affected domains independently of that bit.
 fn mysql_aggregate_expected(
@@ -693,7 +706,19 @@ fn aggregation_laws_match_the_oracle() {
             want
         };
         let revised = mysql_aggregate_expected(&name, args, &catalog, want);
-        let want = revised.as_ref().unwrap_or(want);
+        let mut want = revised.as_ref().unwrap_or(want).clone();
+        let retained = match name.as_str() {
+            "resolved_value_result" => Some(&args[4]),
+            "window_result_realization" => match text(&args[1]).as_str() {
+                "count" | "sum" | "avg" | "min" | "max" | "ntile" => None,
+                "row_number" | "rank" | "dense_rank" | "percent_rank" | "cume_dist" => None,
+                _ => Some(&args[3]),
+            },
+            _ => None,
+        };
+        if let (Some(retained), Value::Array(answer)) = (retained, &mut want) {
+            keep_open_nullability(&mut answer[0], retained);
+        }
         let quiet = crate::thread_hook::thread_panic_hook(|_| {});
         let got = catch_unwind(AssertUnwindSafe(|| match name.as_str() {
             "grouping_problem" => problem(agg::grouping_problem(real(&args[0]).unwrap())),
@@ -981,9 +1006,9 @@ fn aggregation_laws_match_the_oracle() {
             other => panic!("unknown fn {other}"),
         }));
         drop(quiet);
-        let raised = matches!(want, Value::Object(pairs) if pairs.len() == 1 && matches!(&pairs[0].0, Key::Str(k) if k.as_str() == Some("raise")));
+        let raised = matches!(&want, Value::Object(pairs) if pairs.len() == 1 && matches!(&pairs[0].0, Key::Str(k) if k.as_str() == Some("raise")));
         match got {
-            Ok(got) => assert!(!raised && got == *want, "{raw}\n got {got:?}"),
+            Ok(got) => assert!(!raised && got == want, "{raw}\n got {got:?}"),
             Err(_) => assert!(raised, "{raw}\n panicked"),
         }
         cases += 1;

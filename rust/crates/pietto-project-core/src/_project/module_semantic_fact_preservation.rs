@@ -132,10 +132,6 @@ pub enum _WindowAnalysis {
     ),
 }
 
-/// py: `_project/module_semantic_fact_preservation.py:314`
-pub const _NAMED_WINDOW_DIAGNOSTIC_CODES: &[&str] =
-    &["PIE-S2110", "PIE-S2111", "PIE-S2112", "PIE-S2113"];
-
 /// py: `_project/module_semantic_fact_preservation.py:319`
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProjectModuleFactOccurrenceRole {
@@ -1154,18 +1150,9 @@ impl ProjectModuleWindowOutputFact {
                     "Unsupported window evidence must retain analyzer diagnostics.",
                 ));
             }
-            // An aggregate window's ordinary argument rules: PIE-S2311 and PIE-S2315.
-            const CODES: [&str; 5] = [
-                "PIE-S2102",
-                "PIE-S2103",
-                "PIE-S2104",
-                "PIE-S2311",
-                "PIE-S2315",
-            ];
+            // Any rule of the argument's expression may refuse it, so no list of codes is kept.
             if self.diagnostics.iter().any(|diagnostic| {
                 diagnostic.severity != Severity::Error
-                    || !(_NAMED_WINDOW_DIAGNOSTIC_CODES.iter().chain(&CODES))
-                        .any(|code| *code == diagnostic.code)
                     || !_window_diagnostic_location_is_owned(ast, diagnostic, expression, &derived)
             }) {
                 return Err(value_error(
@@ -4060,7 +4047,7 @@ pub fn _capture_environment(
                     Expr::CapturedFieldExpr(read),
                     &definition,
                     None,
-                    false,
+                    owner.let_position.is_some(),
                 ))
             } else {
                 ValueTypeOrDiagnostic::ValueType(project_row_field_to_semantic_value_type(
@@ -5453,6 +5440,24 @@ pub fn _build_derived_relation_facts(
             );
         }
     }
+    let nested_references = nested_reference_facts(
+        ast,
+        &definition,
+        Some(&input_schema),
+        &let_scope,
+        owner.let_position.is_some(),
+    );
+    if owner.let_position.is_some()
+        && readiness.is_some()
+        && !nested_references.projection.is_empty()
+        && base_state.status == ProjectRelationRowSchemaStatus::Concrete
+    {
+        // The grouping admits a collected list as a key, as in a table or query. A relation
+        // let does not, so it is refused.
+        base_state = _unknown_window_state(
+            ProjectRelationRowSchemaReason::UnavailableAggregateOrGroupedFact,
+        );
+    }
     let let_bindings = _let_binding_facts(
         ast,
         owner,
@@ -5538,13 +5543,6 @@ pub fn _build_derived_relation_facts(
         &let_scope,
         Some(&read_types),
         captures,
-    );
-    let nested_references = nested_reference_facts(
-        ast,
-        &definition,
-        Some(&input_schema),
-        &let_scope,
-        owner.let_position.is_some(),
     );
     let facts = Facts {
         resolution: Some(Arc::clone(resolution)),

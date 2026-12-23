@@ -596,11 +596,6 @@ _LEGACY_FLAT_JOIN_REFUSALS = {
                 ),
                 (
                     "PIE-S2104",
-                    ("main.pietto", 27, 14, 27, 27),
-                    "Invalid arguments for function lag: value type must be concrete",
-                ),
-                (
-                    "PIE-S2104",
                     ("main.pietto", 32, 13, 32, 25),
                     "Invalid arguments for function lag: "
                     "value and default must have the same exact type",

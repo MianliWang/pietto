@@ -91,6 +91,20 @@ fn is_known_bool(value_type: &ValueType) -> bool {
 pub fn _definition(
     stage: &crate::_project::project_joined_windows::ProjectJoinedWindowStageResult,
 ) -> crate::py::TableDefOrQueryDef {
+    match &_owner(stage).definition {
+        DefinitionOrValuesRelationDefEtcab6652::Definition(
+            pietto_ast::ast_nodes::Definition::TableDef(id),
+        ) => TableDefOrQueryDef::TableDef(*id),
+        DefinitionOrValuesRelationDefEtcab6652::Definition(
+            pietto_ast::ast_nodes::Definition::QueryDef(id),
+        ) => TableDefOrQueryDef::QueryDef(*id),
+        _ => panic!("TypeError: Joined QUALIFY requires a table or query owner."),
+    }
+}
+
+fn _owner(
+    stage: &crate::_project::project_joined_windows::ProjectJoinedWindowStageResult,
+) -> Arc<crate::_project::module_catalog::ProjectDeclarationOccurrence> {
     let entry = match stage {
         ProjectJoinedWindowStageResult::ProjectConcreteJoinedWindowStage(stage) => {
             Arc::clone(&stage.input_aggregation.input_filter.entry)
@@ -113,15 +127,7 @@ pub fn _definition(
             }
         }
     };
-    match &entry.owner.definition {
-        DefinitionOrValuesRelationDefEtcab6652::Definition(
-            pietto_ast::ast_nodes::Definition::TableDef(id),
-        ) => TableDefOrQueryDef::TableDef(*id),
-        DefinitionOrValuesRelationDefEtcab6652::Definition(
-            pietto_ast::ast_nodes::Definition::QueryDef(id),
-        ) => TableDefOrQueryDef::QueryDef(*id),
-        _ => panic!("TypeError: Joined QUALIFY requires a table or query owner."),
-    }
+    entry.owner.clone()
 }
 
 fn concrete_stage(stage: &Arc<ProjectConcreteJoinedWindowStage>) -> ProjectJoinedWindowStageResult {
@@ -1302,6 +1308,7 @@ pub fn build_project_joined_qualify(
     // A collected relation has no value to test (PIE-S2805), each in its
     // source place.
     let definition = _definition(window_stage);
+    let relation_let = _owner(window_stage).let_position.is_some();
     let nested: Vec<Arc<Diagnostic>> = references
         .iter()
         .filter(|resolution| {
@@ -1319,7 +1326,7 @@ pub fn build_project_joined_qualify(
                 leaf_expr(&resolution.expression),
                 &definition,
                 None,
-                false,
+                relation_let,
             )
         })
         .collect();

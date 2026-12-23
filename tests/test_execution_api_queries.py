@@ -132,6 +132,27 @@ def test_public_compile_and_bundle_accept_a_joined_computed_key(tmp_path):
     assert facts(loaded) == facts(query)
 
 
+def test_public_compile_and_bundle_accept_a_captured_computed_column(tmp_path):
+    """A `let` reads and returns a captured computed column, of unknown nullability, that the
+    INNER JOIN beside it proves non-null, and one that a LEFT JOIN extends with nulls."""
+    for kind, key in (("inner", "base.v"), ("left", "bumped.v")):
+        project, _ = project_with(
+            tmp_path / kind,
+            "table base:\n    from items\n    select id, v = id + 1\n"
+            "table active_items:\n    let seen:\n"
+            f"        capture {key[:-2]}\n        from items\n"
+            f"        where items.id == {key}\n        select x = {key}\n"
+            "    from base\n    let bumped = base\n"
+            f"    {kind} join bumped on bumped.id == base.v\n"
+            "    where base.id not in seen\n    select a = base.id, b = bumped.v\n",
+        )
+        query = compiled(project)
+        loaded = load(execution.export_bundle(query))
+
+        assert query.origin == "live" and loaded.origin == "bundle"
+        assert facts(loaded) == facts(query)
+
+
 def test_a_mysql_bundle_loads_the_spaced_text_it_was_compiled_with(tmp_path):
     """The spaces that keep MySQL from binding one value for another are part
     of the compiled text: loading the bundle renders and checks it again."""

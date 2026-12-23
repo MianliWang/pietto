@@ -1249,6 +1249,139 @@ def test_a_mysql_window_over_a_computed_int_keeps_its_default_and_storage():
     assert _decodes(forged) is not None
 
 
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    "call", ("lag(bumped, 1, 0)", "lag(bumped, 0)", "lead(bumped, 2, 7)")
+)
+def test_a_window_default_meets_a_computed_int(target, call):
+    """The type of a computed column is known where its nullability is not."""
+    body = COMPUTED.replace("first_value(bumped)", call)
+    for value, nullable in (
+        ("rid + 1", "unknown"),
+        ("-s", True),
+        ("abs(s) * 2", "unknown"),
+    ):
+        item = _widths_item(target, body.replace("rid + 1", value))
+        outcome = _build(item)
+        assert outcome["status"] == "VERIFIED", (value, _refusal(outcome))
+        assert _representations(outcome)["w"]["nullable"] == nullable, value
+        assert probe.file_emits(item["source"], target), value
+
+
+_WINDOWED = """table w:
+    from base
+    select:
+        id
+        z = {call} window(order by id)
+"""
+_FROM_W = "table result:\n    from w\n"
+_BESIDE_W = "table result:\n    from rows\n    {} join w on w.id == rows.id\n"
+_SEEN_W = """table result:
+    let seen:
+        capture w
+        from rows
+        where rows.id == w.id and w.z is not None
+        select id = rows.id
+"""
+# Each place that reads the window result `z`, and the nullability it publishes there.
+WINDOW_RESULT_READS = {
+    "select": (_WINDOWED + _FROM_W + "    select id, z\n", "unknown"),
+    "distinct": (_WINDOWED + _FROM_W + "    select distinct z\n", "unknown"),
+    "group key": (
+        _WINDOWED + _FROM_W + "    group by z\n    select z, n = count()\n",
+        "unknown",
+    ),
+    "set operation": (
+        _WINDOWED
+        + "table read:\n    from w\n    select id, z\n"
+        + "table other:\n    from rows\n    select id, z = {value}\n"
+        + "table result:\n    union all read, other\n",
+        "unknown",
+    ),
+    "unread beside a JOIN": (
+        _WINDOWED + _BESIDE_W.format("inner") + "    select id = rows.id\n",
+        None,
+    ),
+    "read beside a JOIN": (
+        _WINDOWED + _BESIDE_W.format("inner") + "    select z = w.z\n",
+        "unknown",
+    ),
+    "null-extended": (
+        _WINDOWED + _BESIDE_W.format("left") + "    select z = w.z\n",
+        True,
+    ),
+    "captured": (
+        _WINDOWED + _SEEN_W + "    from w\n    where exists seen\n    select w.id\n",
+        None,
+    ),
+    "captured beside a JOIN": (
+        _WINDOWED
+        + _SEEN_W
+        + "    from rows\n    inner join w on w.id == rows.id\n"
+        + "    where exists seen\n    select rows.id\n",
+        None,
+    ),
+    "qualify": (
+        _WINDOWED.replace("table w:", "table result:") + "    qualify z is not None\n",
+        "unknown",
+    ),
+    "hidden qualify": (
+        "table result:\n    from base\n    select id\n"
+        "    qualify {call} window(order by id) is not None\n",
+        None,
+    ),
+    "of a relation with qualify": (
+        _WINDOWED + "    qualify z is not None\n" + _FROM_W + "    select id, z\n",
+        "unknown",
+    ),
+    "of a relation with a JOIN": (
+        "table w:\n    from base\n    inner join rows on rows.id == base.id\n"
+        "    select:\n        id = base.id\n"
+        "        z = {joined} window(order by base.id)\n"
+        + _FROM_W
+        + "    group by z\n    select z, n = count()\n",
+        "unknown",
+    ),
+}
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("read", sorted(WINDOW_RESULT_READS))
+def test_a_window_result_of_unknown_nullability_is_one_column(tmp_path, target, read):
+    """`lag(v, 0)` and `lag(v, 1, 0)` over a computed column may be null only where the
+    column is, which no relation knows: every place that reads the result agrees."""
+    body, nullable = WINDOW_RESULT_READS[read]
+    for case, (value, call) in {
+        "int": ("key + 1", "lag(v, 1, 0)"),
+        "int, itself": ("key + 1", "lead(v, 0)"),
+        "float": ("Float(key) / 2.0", "lag(v, 0)"),
+        "decimal": ("price * 2", "lag(v, 0)"),
+        "bool": ("key > 1", "lag(v, 0)"),
+    }.items():
+        if target == "mysql" and case == "float" and "group by" in body:
+            continue  # MySQL groups by no computed Float.
+        if case == "decimal" and read in ("distinct", "set operation"):
+            continue  # These compare no Decimal without a declared precision.
+        _, document = probe.temporal_case(
+            tmp_path / case.replace(", ", "-"),
+            target,
+            f"    from rows\n    select id, v = {value}\n"
+            + body.format(value=value, call=call, joined=call.replace("v", "base.v")),
+            fields=(
+                ("id", "Int", False),
+                ("key", "Int", False),
+                ("price", "Decimal(9, 2)", False),
+            ),
+            entry="table base:",
+        )
+        outcome = json.loads(document)
+        assert outcome["status"] == "VERIFIED", (case, _refusal(outcome))
+        published = _representations(outcome)
+        assert ("z" in published) is (nullable is not None)
+        if nullable is not None:
+            assert published["z"]["nullable"] == nullable, case
+
+
 BOOL_CALLS = (
     ("first_value(flag)", ROWS1),
     ("last_value(flag)", ROWS1),

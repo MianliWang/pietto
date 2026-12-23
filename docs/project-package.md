@@ -1698,15 +1698,15 @@ PostgreSQL `uuid_cmp`, of MySQL `BINARY(16)` comparison and of Python
 direct equality keys of type Date, Timestamp and UUID.
 A PostgreSQL FULL JOIN matches `Int` fields of any two widths and carries every
 Timestamp, Date and UUID field of its inputs, but takes none as its key.
-A CROSS JOIN carries a Timestamp or UUID field,
-unchanged and never output, in a statement that reads no Timestamp, Date or
-UUID field. A statement with such a JOIN (on PostgreSQL not the CROSS JOIN of
-an `unnest` let), or with a `where any(...)` or `not any(...)` filter before a
-JOIN (a SEMI or ANTI JOIN), that reads a Timestamp, Date or UUID field of any
-input through any of its JOINs, while a source it reads, directly or through a
-query it reads, has a Timestamp or UUID field, is BLOCKED (`PIE-B1003`
-`field_meaning_not_admitted`, at the first such JOIN or filter),
-and its hint names the way that keeps the rows:
+Either target's CROSS JOIN and a `where any(...)` or `not any(...)` filter
+before a JOIN (a SEMI or ANTI JOIN) carry a Timestamp or UUID field that the
+statement does not read, unchanged and never output, and a Date field, read or
+not. A statement with such a JOIN (on PostgreSQL not the CROSS JOIN of an
+`unnest` let) or filter that reads a Timestamp or UUID field of any input
+through any of its JOINs is BLOCKED (`PIE-B1003` `field_meaning_not_admitted`,
+at the first such JOIN or filter). A `let` with `capture` lines reads the fields
+of the captured input that it names, and no other. The hint names the way that
+keeps the rows:
 
 - `cross join x` is written `inner join x on True`. Under `--literal-policy
   bind-safe` that literal needs `parameter_protocol` in the contract.

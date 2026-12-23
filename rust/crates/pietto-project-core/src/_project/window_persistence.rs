@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use indexmap::{IndexMap, IndexSet};
 use pietto_ast::ast_nodes::{Ast, Expr, Id, SelectItem};
-use pietto_semantic::semantic::model::{EffectiveNullability, TypeKind, ValueTypeKind};
+use pietto_semantic::semantic::model::{TypeKind, ValueTypeKind};
 use pietto_semantic::semantic::window_semantics::WindowResultAvailabilityKind;
 
 /// py: `_project/window_persistence.py:70`
@@ -29,7 +29,7 @@ use crate::_project::let_scope_facts::ProjectLetScopeFactsStatus;
 use crate::_project::model::{
     ProjectAnyAggregateResultFact, ProjectRelationRowSchemaReason, ProjectRelationRowSchemaState,
     ProjectRelationRowSchemaStatus, ProjectResolvedType, ProjectResolvedTypeKind, ProjectRowField,
-    ProjectRowFieldNullability, ProjectRowResultRole, ProjectRowSchema,
+    ProjectRowResultRole, ProjectRowSchema,
 };
 use crate::_project::project_values::expression_span;
 use crate::_project::row_dependency_graph::{
@@ -37,6 +37,7 @@ use crate::_project::row_dependency_graph::{
     ProjectRowDependencyEdgeKind, ProjectRowDependencyGraphStatus, ProjectRowDependencyNode,
     ProjectRowDependencyNodeKind,
 };
+use crate::_project::row_expression_schema::_project_nullability;
 use crate::_project::row_lineage::{
     ProjectRelationRowLineage, ProjectRowLineageReason, ProjectRowLineageStatus,
     build_project_relation_row_lineage,
@@ -375,10 +376,6 @@ pub fn _window_fact_matches_source(
     if availability.kind != WindowResultAvailabilityKind::Concrete
         || value_type.kind != ValueTypeKind::Known
         || _window_result_type(value_type, declared_types).is_none()
-        || !matches!(
-            value_type.nullability,
-            EffectiveNullability::NonNull | EffectiveNullability::Nullable
-        )
     {
         return false;
     }
@@ -558,11 +555,7 @@ pub fn _final_schema(
         let field = Arc::new(ProjectRowField {
             name: output_name.clone(),
             resolved_type,
-            nullability: if value_type.nullability == EffectiveNullability::NonNull {
-                ProjectRowFieldNullability::NonNull
-            } else {
-                ProjectRowFieldNullability::Nullable
-            },
+            nullability: _project_nullability(value_type.nullability),
             field_def: None,
             provenance: Some(fact.provenance.clone()),
             result_role: ProjectRowResultRole::WindowResult,

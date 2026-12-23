@@ -81,51 +81,51 @@ def test_a_computed_column_of_an_earlier_relation_is_a_window_value(
 ) -> None:
     """A computed column such as `v = m + 1` has a known type and an unknown
     nullability; a later relation's `lag`, `lead`, `first_value`,
-    `last_value` and `nth_value` of it give a nullable column of that type.
-    `lag(v, 0)` and `lag(v, 1, 0)`, whose result would have the column's
-    unknown nullability, stay PIE-S2104. Before, every one was PIE-S2104
-    `value type must be concrete`."""
+    `last_value` and `nth_value` of it give a column of that type, nullable but
+    where the result is null only if the column, or a default, is: `lag(v, 0)`,
+    `lag(v, 1, 0)` and `lag(m, 1, v)`, whose nullability stays unknown. Before,
+    these three were PIE-S2104 `value type must be concrete`."""
     window = "window(\n            order by\n                id)\n"
+    calls = {
+        "previous": ("lag(v)", "nullable"),
+        "following": ("lead(v, 2)", "nullable"),
+        "absent": ("lag(v, 1, None)", "nullable"),
+        "first": ("first_value(v)", "nullable"),
+        "last": ("last_value(v)", "nullable"),
+        "nth": ("nth_value(v, 2)", "nullable"),
+        "same": ("lag(v, 0)", "unknown"),
+        "defaulted": ("lag(v, 1, 0)", "unknown"),
+        "ahead": ("lead(v, 1, m)", "unknown"),
+        "by_default": ("lag(m, 1, v)", "unknown"),
+    }
     source = (
         "shape Row:\n    id: Int\n    m: Int\n"
         'source rows: Row = postgres.table("rows")\n'
-        "table computed:\n    from rows\n    select:\n        id\n        v = m + 1\n"
+        "table computed:\n    from rows\n    select:\n        id\n        m\n"
+        "        v = m + 1\n"
         "query later:\n    from computed\n    select:\n        id\n"
-        f"        previous = lag(v) {window}"
-        f"        following = lead(v, 2) {window}"
-        f"        first = first_value(v) {window}"
-        f"        last = last_value(v) {window}"
-        f"        nth = nth_value(v, 2) {window}"
-        "query refused:\n    from computed\n    select:\n        id\n"
-        f"        same = lag(v, 0) {window}"
-        f"        defaulted = lag(v, 1, 0) {window}"
+        + "".join(
+            f"        {name} = {call} {window}" for name, (call, _) in calls.items()
+        )
+        + "query grouped:\n    from computed\n    group by v\n    select:\n        v\n"
+        "        n = count()\n        before = lag(v, 1, 0) window(order by v)\n"
+        "    order by before, v\n"
     )
-    lines = source.splitlines()
 
-    assert _located(check(tmp_path, source)) == [
-        (
-            "PIE-S2104",
-            "Invalid arguments for function lag: value type must be concrete",
-            lines.index("        same = lag(v, 0) window(") + 1,
-            16,
-        ),
-        (
-            "PIE-S2104",
-            "Invalid arguments for function lag: value type must be concrete",
-            lines.index("        defaulted = lag(v, 1, 0) window(") + 1,
-            21,
-        ),
-    ]
-    # explain gives no metadata for a file with errors: the accepted part alone.
-    accepted = source[: source.index("query refused:")]
-    assert _located(check(tmp_path, accepted)) == []
+    assert _located(check(tmp_path, source)) == []
     assert _explained_types(tmp_path)["later"] == {
         "id": ("Int", "builtin", "non_null"),
-        **{
-            name: ("Int", "builtin", "nullable")
-            for name in ("previous", "following", "first", "last", "nth")
-        },
+        **{name: ("Int", "builtin", kind) for name, (_, kind) in calls.items()},
     }
+    # The type still has to be that of the default.
+    wrong = source.replace("lag(v, 1, 0)", 'lag(v, 1, "a")', 1)
+    assert [item[:2] for item in _located(check(tmp_path, wrong))] == [
+        (
+            "PIE-S2104",
+            "Invalid arguments for function lag: value and default must have the same "
+            "exact type",
+        )
+    ]
 
 
 # Phase 53 Slice 13 reader migration.

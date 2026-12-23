@@ -663,24 +663,6 @@ pub fn analyze_navigation_computation_arguments(
     else {
         panic!("AssertionError: navigation nullability formula must evaluate");
     };
-    if nullability_result.value == EffectiveNullability::Unknown {
-        // A value or default of unknown nullability, such as a computed column,
-        // is read only where the result's nullability does not depend on it.
-        if !value_always_null && value_type.nullability == EffectiveNullability::Unknown {
-            return after_inference(
-                diagnostics,
-                value_before,
-                "navigation value type must be concrete",
-                &format!("Invalid arguments for function {name}: value type must be concrete"),
-            );
-        }
-        return after_inference(
-            diagnostics,
-            default_before,
-            "navigation default type must be concrete",
-            &format!("Invalid arguments for function {name}: default type must be concrete"),
-        );
-    }
 
     // The type T is bound to, an enum's declaration included, as for first_value.
     let bound_type = if value_always_null {

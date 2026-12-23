@@ -144,10 +144,7 @@ pub fn resolved_window_value_result(
     default: Option<&str>,
     retained: &(String, BoolOrStr),
 ) -> Result<Realization, &'static str> {
-    let (tag, nullable) = (
-        retained.0.as_str(),
-        BoolOrStr::Bool(rows::truthy(&retained.1)),
-    );
+    let (tag, nullable) = (retained.0.as_str(), retained.1.clone());
     if tag != carrier.tag {
         return Err("window value result logical type");
     }

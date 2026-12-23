@@ -558,10 +558,6 @@ pub fn project_grouped_schema(
             let concrete = value_type.filter(|value_type| {
                 value_type.kind == ValueTypeKind::Known
                     && value_type.resolved_type.kind != TypeKind::Unknown
-                    && matches!(
-                        value_type.nullability,
-                        EffectiveNullability::NonNull | EffectiveNullability::Nullable
-                    )
             });
             if let Some(name) = &output_name {
                 outputs.insert(name.clone(), order_output(concrete.is_some(), None, None));

@@ -46,8 +46,8 @@ A PostgreSQL project FULL JOIN matches two `Int` fields of different widths, suc
 as an `int4` and an `int8` (before, PIE-B1003
 `full_join_equality_outside_reviewed_int_domain`), and a query with one may read a
 `Date`, `Timestamp` or `UUID` field of its inputs (before, PIE-B1003
-`scalar_meaning_requires_field_projection`), as on MySQL. A CROSS JOIN beside such
-a read, and a FULL JOIN whose key is such a field on PostgreSQL, stay refused.
+`scalar_meaning_requires_field_projection`), as on MySQL. A CROSS JOIN beside a
+read `Timestamp` or `UUID`, and a FULL JOIN whose key is such a field on PostgreSQL, stay refused.
 
 ### Grouping over VALUES, sets, series and graph walks
 

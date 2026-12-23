@@ -4586,14 +4586,6 @@ impl WindowResultAvailability {
                     "CONCRETE availability requires a known value type",
                 ));
             }
-            if !matches!(
-                value_type.nullability,
-                EffectiveNullability::NonNull | EffectiveNullability::Nullable
-            ) {
-                return Err(value_error(
-                    "CONCRETE availability requires known effective nullability",
-                ));
-            }
             if self.reason.is_some() {
                 return Err(value_error("CONCRETE availability forbids a reason"));
             }
@@ -5532,7 +5524,7 @@ impl NavigationDefaultFact {
             }
             return Ok(());
         }
-        // Its nullability may be unknown where the result's does not read it.
+        // Its nullability may be unknown, as a computed column's is.
         if !concrete_value(value_type) {
             return Err(value_error("non-NULL default value type must be concrete"));
         }

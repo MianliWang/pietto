@@ -3093,6 +3093,37 @@ table result:
     assert average["representation"]["storage"]["kind"] == "arrow_float64"
 
 
+def test_a_window_default_meets_a_computed_int(tmp_path: Path) -> None:
+    """`lag` and `lead` with a default over a computed column, whose type is known and
+    whose nullability is not, may be null only where the column or the default is."""
+    cases = (
+        ("id + 1", "lag(v, 1, 0)", False),
+        ("id + 1", "lag(v, 0)", False),
+        ("id + 1", "lag(v)", True),
+        ("len(note) + 1", "lag(v, 1, 0)", True),
+        ("len(note) + 1", "lead(id, 2, v)", True),
+    )
+    for number, (value, call, nullable) in enumerate(cases):
+        body = (
+            f"table base:\n    from orders\n    select id, v = {value}\n\n"
+            "table result:\n    from base\n    select:\n        id\n"
+            f"        w = {call} window(order by id)\n"
+        )
+        status, doc = emit(write(tmp_path / str(number), body, contract()), body)
+        assert status == "VERIFIED", (value, call, doc)
+        assert doc["columns"][1]["nullable"] is nullable, (value, call)
+    # A later query reads the result of a relation that also has a QUALIFY.
+    body = (
+        "table base:\n    from orders\n    select id, v = id + 1\n\n"
+        "table ranked:\n    from base\n    select:\n        id\n"
+        "        w = lag(v, 1, 0) window(order by id)\n    qualify w > 1\n\n"
+        "table result:\n    from ranked\n    select id, w\n"
+    )
+    status, doc = emit(write(tmp_path / "qualify", body, contract()), body)
+    assert status == "VERIFIED", doc
+    assert doc["columns"][1]["nullable"] is False
+
+
 _TOP = "table top:\n    from orders\n"
 _FROM_TOP = "    limit 2\n\ntable result:\n    from top\n    select id\n"
 # Staged statements whose CTE fences and columns follow their reads: a stage

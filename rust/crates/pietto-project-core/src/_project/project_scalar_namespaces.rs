@@ -1229,7 +1229,7 @@ pub fn analyze_project_joined_namespace_expression(
                 _name_expr(&resolution.reference.expression),
                 &definition,
                 Some(expression),
-                false,
+                owner.let_position.is_some(),
             )
         })
         .collect();
@@ -1866,7 +1866,7 @@ pub fn build_project_joined_let_namespaces(
                                 expression,
                                 &definition,
                                 None,
-                                false,
+                                binding_environment.ledger.owner.let_position.is_some(),
                             ));
                         }
                     }

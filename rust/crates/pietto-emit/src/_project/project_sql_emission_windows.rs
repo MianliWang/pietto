@@ -2022,7 +2022,7 @@ pub fn resolved_value_result(
     default: Option<&str>,
     retained: &(String, BoolOrStr),
 ) -> (Option<Arc<Realization>>, grouping::Problem) {
-    let (tag, nullable) = (retained.0.as_str(), truthy(&retained.1));
+    let (tag, nullable) = (retained.0.as_str(), &retained.1);
     let refuse = |code: &str, detail: &str| (None, Some((code.to_owned(), detail.to_owned())));
     if tag != carrier.tag {
         return refuse("PIE-B1002", "internal_window_result_logical_type_drift");
@@ -2032,7 +2032,7 @@ pub fn resolved_value_result(
             return refuse("PIE-B1002", "window_bool_result_not_admitted");
         }
         // MySQL returns the value of a TINYINT(1) or a computed Bool as an integer of its own.
-        return (Some(rows::_bool(family, &BoolOrStr::Bool(nullable))), None);
+        return (Some(rows::_bool(family, nullable)), None);
     }
     if tag == "Text" {
         let width = text_default_width(default, family);
@@ -2069,7 +2069,7 @@ pub fn resolved_value_result(
             Some(Arc::new(Realization::new(
                 tag,
                 storage,
-                BoolOrStr::Bool(nullable),
+                nullable.clone(),
                 domain,
                 None,
             ))),
@@ -2081,7 +2081,7 @@ pub fn resolved_value_result(
             Some(Arc::new(Realization::new(
                 tag,
                 carrier.storage.clone(),
-                BoolOrStr::Bool(nullable),
+                nullable.clone(),
                 carrier.domain.clone(),
                 None,
             ))),
@@ -2101,7 +2101,7 @@ pub fn resolved_value_result(
         Some(Arc::new(Realization::new(
             "Int",
             storage,
-            BoolOrStr::Bool(nullable),
+            nullable.clone(),
             domain,
             Some(proof),
         ))),

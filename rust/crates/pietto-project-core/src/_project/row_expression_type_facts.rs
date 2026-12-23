@@ -477,9 +477,6 @@ pub fn _contains_window(ast: &Ast, expression: Expr) -> bool {
 }
 
 /// py: `_project/row_expression_type_facts.py:390`
-///
-/// # Panics
-/// Python's `ValueError` for a name selected as itself that may be carried.
 pub fn nested_reference_diagnostic(
     ast: &Ast,
     leaf: Expr,
@@ -514,10 +511,6 @@ pub fn nested_reference_diagnostic(
                 suggestion,
             );
         }
-        assert!(
-            !is_name_or_dotted(leaf),
-            "A carried nested field has no PIE-S2805."
-        );
         return _error(
             ast,
             "PIE-S2805",

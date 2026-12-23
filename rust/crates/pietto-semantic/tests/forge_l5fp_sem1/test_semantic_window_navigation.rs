@@ -599,10 +599,11 @@ fn test_value_nonconcrete_type_and_type_alias_fail_closed() {
     }
 }
 
-/// tests/test_semantic_window_navigation.py::test_an_unknown_nullability_is_read_only_where_the_result_does_not_read_it
+/// A value or default of unknown nullability, as a computed column has, gives the result its
+/// own only where nothing else decides it.
 #[test]
-fn test_an_unknown_nullability_is_read_only_where_the_result_does_not_read_it() {
-    use EffectiveNullability::{NonNull, Nullable};
+fn test_an_unknown_nullability_reaches_the_result_only_where_nothing_else_decides_it() {
+    use EffectiveNullability::{NonNull, Nullable, Unknown};
     let accepted = [
         ("lag(unknown_nullability)", Nullable),
         ("lead(unknown_nullability, 2)", Nullable),
@@ -613,20 +614,11 @@ fn test_an_unknown_nullability_is_read_only_where_the_result_does_not_read_it() 
         ("first_value(unknown_nullability)", Nullable),
         ("last_value(unknown_nullability)", Nullable),
         ("nth_value(unknown_nullability, 2)", Nullable),
+        ("lag(unknown_nullability, 0)", Unknown),
+        ("lead(unknown_nullability, 1, id)", Unknown),
+        ("lag(id, 1, unknown_nullability)", Unknown),
     ];
     let refused = [
-        (
-            "lag(unknown_nullability, 0)",
-            "lag: value type must be concrete",
-        ),
-        (
-            "lead(unknown_nullability, 1, id)",
-            "lead: value type must be concrete",
-        ),
-        (
-            "lag(id, 1, unknown_nullability)",
-            "lag: default type must be concrete",
-        ),
         (
             "lead(unknown_nullability, -1)",
             "lead: offset must be a nonnegative integer literal",

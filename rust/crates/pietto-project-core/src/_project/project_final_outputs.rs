@@ -325,7 +325,7 @@ impl ProjectDistinctUnsupported {
                         expression,
                         &_table_or_query(&_derived_definition(&selected.owner)),
                         None,
-                        false,
+                        selected.owner.let_position.is_some(),
                     ),
                 });
                 continue;

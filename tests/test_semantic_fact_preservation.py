@@ -1863,9 +1863,9 @@ def test_a_window_of_a_join_relation_computed_column_completes(tmp_path: Path) -
     """A JOIN relation's computed column, `v4 = o.m + 1` or `v2 = k2 + 1` with
     `k2 = o.m`, has a known type and an unknown nullability. A later
     relation's `last_value` or `lag` of it completes with a nullable column of
-    that type, as without the JOIN; `lag(v4, 1, 0)`, whose result would have
-    the column's unknown nullability, stays PIE-S2104. Before, each window
-    was PIE-S2104 `value type must be concrete`."""
+    that type, as without the JOIN, and `lag(v4, 1, 0)` with one of the
+    column's unknown nullability. Before, each window was PIE-S2104 `value type
+    must be concrete`."""
     # Public check --project and explain --project of the 1 project(s) it writes.
     assert _public(
         tmp_path / "p0",
@@ -1903,7 +1903,7 @@ def test_a_window_of_a_join_relation_computed_column_completes(tmp_path: Path) -
             "        r1 = lag(v4) window(\n"
             "            order by\n"
             "                id)\n"
-            "query refused:\n"
+            "query defaulted:\n"
             "    from t1\n"
             "    select:\n"
             "        id\n"
@@ -1913,17 +1913,42 @@ def test_a_window_of_a_join_relation_computed_column_completes(tmp_path: Path) -
         },
     ) == (
         (
-            1,
+            0,
+            [],
             [
                 (
                     "main.pietto",
-                    38,
-                    14,
-                    "PIE-S2104",
-                    "Invalid arguments for function lag: value type must be concrete",
-                )
+                    "table",
+                    "t1",
+                    [
+                        ("id", "Int", "non_null"),
+                        ("v2", "Int", "unknown"),
+                        ("v4", "Int", "unknown"),
+                    ],
+                ),
+                (
+                    "main.pietto",
+                    "query",
+                    "q2",
+                    [("id", "Int", "non_null"), ("r0", "Int", "nullable")],
+                ),
+                (
+                    "main.pietto",
+                    "query",
+                    "q4",
+                    [
+                        ("id", "Int", "non_null"),
+                        ("r0", "Int", "nullable"),
+                        ("r1", "Int", "nullable"),
+                    ],
+                ),
+                (
+                    "main.pietto",
+                    "query",
+                    "defaulted",
+                    [("id", "Int", "non_null"), ("r0", "Int", "unknown")],
+                ),
             ],
-            None,
         )
     )
 

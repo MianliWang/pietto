@@ -1613,12 +1613,13 @@ pub fn _analyze_site(
                     && is_nested_relation_field(Some(&joined_field.scalar_field.evidence))
                 {
                     // A collected relation has no value to order or partition by.
+                    let input = site.input_aggregation();
                     nested.push(nested_reference_diagnostic(
                         ast,
                         leaf_expr(&resolution.expression),
-                        &_definition(&site.input_aggregation()),
+                        &_definition(&input),
                         Some(Expr::from(expression)),
-                        false,
+                        input.input_filter.entry.owner.let_position.is_some(),
                     ));
                 }
             }

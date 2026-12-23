@@ -2395,3 +2395,93 @@ def test_a_second_collection_layer_names_the_one_layer_per_query(
         0,
         [],
     )
+
+
+@pytest.mark.parametrize("join", ("left", "inner", "cross"))
+def test_a_collected_list_in_a_let_block_with_a_join_names_its_way(
+    tmp_path: Path, join: str
+) -> None:
+    """The list of a row that a `let` block joins is refused at the item, as in a block
+    without a JOIN; before, the project compiler ended with a panic."""
+    collected = TWO_LAYERS[: TWO_LAYERS.index("query outer:")]
+    on = "" if join == "cross" else " on inner.key == r.id"
+    joined = f"        let r = rhs\n        {join} join r{on}\n"
+    item = "        select id = inner.id, kids = inner.kids\n"
+    source = (
+        f"{collected}query outer:\n    let block:\n        from inner\n{joined}{item}"
+        "    from block\n    select id, kids\n"
+    )
+
+    code, found = _check(tmp_path, source)
+    assert (code, found[0]) == (
+        1,
+        (
+            "PIE-S2805",
+            "Nested relation field inner.kids cannot be selected in a relation let: "
+            "select it in the table or query itself.",
+            (HEAD + source).splitlines().index(item.rstrip()) + 1,
+            item.index("inner.kids") + 1,
+        ),
+    )
+    # The way it names: the query joins, and selects the list itself.
+    way = (joined + item).replace("        ", "    ")
+    assert _check(tmp_path, f"{collected}query outer:\n    from inner\n{way}") == (
+        0,
+        [],
+    )
+
+
+@pytest.mark.parametrize("keys", ("inner.kids", "inner.key, inner.kids"))
+@pytest.mark.parametrize("having", ("", "        having n > 1\n"))
+def test_a_collected_list_is_no_group_key_of_a_relation_let(
+    tmp_path: Path, keys: str, having: str
+) -> None:
+    """A table or query groups by a list, a relation let does not and says so at the key;
+    before, the project compiler ended with a panic."""
+    head = (
+        "shape Keyed:\n    id: Int\n    key: Int | None\n    by_id = unique(id)\n"
+        'source keyed: Keyed = postgres.table("keyed")\n'
+        + TWO_LAYERS[: TWO_LAYERS.index("query outer:")].replace("rhs", "keyed")
+    )
+    group = f"        group by {keys}\n"
+    body = f"        from inner\n{group}        select n = count()\n{having}"
+    source = (
+        f"{head}query outer:\n    let block:\n{body}"
+        "    from block\n    select x = block.n\n"
+    )
+
+    assert _check(tmp_path, source) == (
+        1,
+        [
+            (
+                "PIE-S2805",
+                "Nested relation field inner.kids cannot be read in GROUP BY: a collected "
+                "relation has no comparison, ordering, grouping or scalar value.",
+                (HEAD + source).splitlines().index(group.rstrip()) + 1,
+                group.index("inner.kids") + 1,
+            )
+        ],
+    )
+    way = body.replace("        ", "    ")
+    assert _check(tmp_path, f"{head}query outer:\n{way}") == (0, [])
+
+
+@pytest.mark.parametrize(
+    ("call", "found"),
+    (
+        ("max(any(o.id for o in inner.kids))", ["PIE-S2202", "PIE-S2805"]),
+        ("count(inner.kids == None)", ["PIE-S2105", "PIE-S2805"]),
+    ),
+)
+def test_a_window_argument_over_a_collected_list_names_every_rule_it_breaks(
+    tmp_path: Path, call: str, found: list[str]
+) -> None:
+    """The argument's own diagnostic beside the list's; before, the project compiler ended
+    with a panic."""
+    collected = TWO_LAYERS[: TWO_LAYERS.index("query outer:")]
+    source = (
+        f"{collected}query outer:\n    from inner\n    select:\n        id\n"
+        f"        n = {call} window(partition by key)\n"
+    )
+    code, diagnostics = _check(tmp_path, source)
+    assert (code, [item[0] for item in diagnostics]) == (1, found)

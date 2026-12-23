@@ -210,7 +210,13 @@ class _Windows(_State):
         )
         return definitions
 
-    def window_realization(self, function, value, default=None, literal=None):
+    @staticmethod
+    def widest(states):
+        """The nullability of a value that may be any of these; None: not known here."""
+        found = list(states)
+        return next(s for s in (True, None, "unknown", False) if s in found)
+
+    def window_realization(self, function, value, literal, missing, deciding):
         """This window result's own domain, derived here and not read back.
 
         A ranking or bucket result is the target's own signed64; a distribution
@@ -254,13 +260,13 @@ class _Windows(_State):
             storage, domain, proof = self.window_integer(value, literal)
         # A navigation offset or a frame position may address no row at all, so
         # this result gains NULL over a non-null source column unless the
-        # occurrence names its own default for that missing row.
+        # occurrence names its own default for that missing row. That of a
+        # computed value is open here, and so is that of its result.
         result = {
             "tag": tag,
             "storage": storage,
-            "nullable": True
-            if default is None
-            else bool(value["realization"]["nullable"] or default),
+            "nullable": missing
+            or self.widest(item["realization"]["nullable"] for item in deciding),
             "domain": domain,
         }
         if proof is not None:

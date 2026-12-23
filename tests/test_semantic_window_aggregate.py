@@ -518,7 +518,8 @@ def test_a_project_refuses_what_a_single_file_refuses_at_the_call(tmp_path):
     """A QUALIFY window of a query with aggregates and no GROUP BY, also over
     JOIN rows, is PIE-S2103 at the call in a project as in a single file, and
     an argument the ordinary aggregate rules refuse keeps their PIE-S2104,
-    PIE-S2311 or PIE-S2315, also over JOIN rows."""
+    PIE-S2311 or PIE-S2315, also over JOIN rows. A comparison with None beside a JOIN
+    ended the project compiler with a panic."""
 
     source = _PROJECT_HEADER + (
         "query hidden:\n    from rows\n    select:\n        total = sum(amount)\n"
@@ -539,6 +540,10 @@ def test_a_project_refuses_what_a_single_file_refuses_at_the_call(tmp_path):
         "    inner join other on rows.id == other.id\n"
         "    select:\n        id = rows.id\n"
         "        n = max(other.amount + sum(other.amount)) window(order by rows.id)\n"
+        "query joined_null:\n    from rows\n    let other = rows\n"
+        "    inner join other on rows.id == other.id\n"
+        "    select:\n        id = rows.id\n"
+        "        n = max(other.amount == None) window(order by rows.id)\n"
     )
     hidden = (
         "Unsupported window computation for function {}: a query with "
@@ -558,6 +563,7 @@ def test_a_project_refuses_what_a_single_file_refuses_at_the_call(tmp_path):
                 ("PIE-S2311", "Nested aggregate count() is not supported", 36, 17),
                 ("PIE-S2315", aggregate_argument("sum", ""), 41, 13),
                 ("PIE-S2311", "Nested aggregate sum() is not supported", 48, 32),
+                ("PIE-S2315", aggregate_argument("max", ""), 55, 13),
             ],
         )
     )

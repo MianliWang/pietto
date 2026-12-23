@@ -393,7 +393,7 @@ pub fn _nested_field_reads(
                 _name_expr(&leaf),
                 &definition,
                 Some(expression),
-                false,
+                input_filter.entry.owner.let_position.is_some(),
             )
         })
         .collect())
@@ -1073,8 +1073,13 @@ pub fn _build_group_keys(
         };
         if is_nested_relation_field(Some(&field_semantics.scalar_field.evidence)) {
             // A collected relation has no equality to group by.
-            let diagnostic =
-                nested_reference_diagnostic(ast, _name_expr(&key), &definition, None, false);
+            let diagnostic = nested_reference_diagnostic(
+                ast,
+                _name_expr(&key),
+                &definition,
+                None,
+                input_filter.entry.owner.let_position.is_some(),
+            );
             built.push(_group_key_issue(
                 ast,
                 input_filter,

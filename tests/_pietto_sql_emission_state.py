@@ -266,6 +266,7 @@ class _State:
     verify_having_bridges: Any
     visited: Any
     widened_operand: Any
+    widest: Any
     window_clause_parse: Any
     window_demands: Any
     window_integer: Any
