@@ -201,7 +201,7 @@ abstraction needs a current caller or invariant.
 - Database campaigns may run up to six PostgreSQL and six MySQL containers at
   the same time on the integration host; each campaign owns at most one
   container per engine and holds one of that engine's six slot locks.
-  Development campaigns may also run on the owner's cluster, with up to 24
+  Development campaigns may also run on the owner's cluster, with up to 48
   servers of each engine there; they are never Gate 2 or CI evidence.
 - A phase keeps only its route, its decisions and its completion audit, which
   ends with the next-phase handoff. The roadmap lists only future work;

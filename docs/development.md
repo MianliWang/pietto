@@ -261,7 +261,7 @@ container per engine (PL.14, raised from three on 2026-12-22). Slot 1 is `flock`
 add `-slot2` to `-slot6` before `.lock`. A campaign never holds two slots of
 one engine, and one that needs both engines takes the PostgreSQL lock first.
 These locks replace the single `pietto-docker-campaign.lock`.
-Development campaigns may also run on the owner's cluster, with up to 24
+Development campaigns may also run on the owner's cluster, with up to 48
 servers of each engine there, of the same pinned versions. Their results are
 development evidence only: Gate 2 runs its databases on the integration host.
 

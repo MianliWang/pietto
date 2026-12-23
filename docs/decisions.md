@@ -3164,6 +3164,8 @@ contracts name the text columns that ordinary schemas use. The
   evidence only, never Gate 2 or CI.
 - On 2026-12-23 at 04:44Z the owner raised the cluster's number to 24 of each
   engine, on 24 nodes.
+- On 2026-12-23 at about 09:34Z the owner raised it to 48 of each engine, on
+  the same nodes.
 
 ## One outer-JOIN proof for single files and projects, 2026-12-21
 
