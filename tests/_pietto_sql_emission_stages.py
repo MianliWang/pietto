@@ -1601,7 +1601,9 @@ class _Stages(_State):
             outer_having = self.having_context[0]
             self.having_context[0] = (predicate, owner) if satisfying else None
             predicate_start = self.lexical[self.cursor][0]["start"]
-            parsed_predicate = self.condition_parse(block)
+            parsed_predicate = self.condition_parse(
+                block, place="rerun" if inline else "once"
+            )
             if satisfying:
                 root_reference = self.node_expression(parsed_predicate)
                 if root_reference is not None and not self.within(

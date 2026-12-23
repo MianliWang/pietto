@@ -77,6 +77,160 @@ class _Mysql(_State):
                 pending += [*units[name]["reads"][0], *units[name]["reads"][1]]
         return found
 
+    def rule_compared(self, tests, nullable, place):
+        """The tests of a condition that compare with 1, so that MySQL joins them not: all
+        of them inside an outer JOIN; a semijoin that reads no row, but in a test; and an
+        antijoin beside another semijoin in SQL that MySQL may run once per outer row."""
+        if self.family != "mysql":
+            return []
+        alone = [
+            test
+            for test, semijoin in tests
+            if semijoin and place != "test" and test in self.rowless_tests
+        ]
+        beside = place != "once" and any(
+            semijoin and test not in alone for test, semijoin in tests
+        )
+        return [
+            test
+            for test, semijoin in tests
+            if nullable or (test in alone if semijoin else beside)
+        ]
+
+    def rerun_ctes(self):
+        """The CTEs that MySQL would run once per row of an outer JOIN, a test or a let that
+        reads them while their SQL holds an outer JOIN and another JOIN, semijoins among
+        them, or an antijoin and a JOIN, once MySQL has merged each CTE that it can and
+        that keeps no LIMIT: MySQL 8.4.12 returns wrong rows there. In the order of the
+        WITH list; the JOINs of one that is found run once, so they count in no later
+        one."""
+
+        def key(subject):
+            return subject["kind"], subject["position"]
+
+        def block(at):
+            new = {"reads": ([], []), "tests": [], "kind": None, "whole": False}
+            return blocks.setdefault(at, new)
+
+        blocks: dict[Any, dict[str, Any]] = {}
+        stack: list[Any] = [None]
+        copy = None
+        for interval, text in self.lexical:
+            role = interval["role"]
+            if copy is not None:
+                copy = (
+                    None
+                    if (role, interval["subject"]) == ("copy_close", copy)
+                    else copy
+                )
+                continue
+            top = block(stack[-1])
+            if role in {"cte_name", "with_body"}:
+                stack = [text if role == "cte_name" else None]
+            elif role in {"exists_open", "in_open", "membership_open", "lateral_open"}:
+                at = key(interval["subject"])
+                if at not in top["tests"]:
+                    top["tests"].append(at)
+                stack.append(at)
+            elif role in {
+                "exists_close",
+                "in_close",
+                "membership_close",
+                "lateral_close",
+            }:
+                stack.pop()
+            elif role == "join_kind" and top["kind"] != "FULL":
+                top["kind"] = text.split()[0]
+            elif role == "full_union":
+                top["kind"], top["whole"] = "FULL", True
+            elif role == "copy_open" or role.endswith("_reference"):
+                if role == "copy_open":
+                    copy = interval["subject"]
+                    text = next(c[1] for c in self.cte_copies if c[0] == copy)
+                top["reads"][top["kind"] is not None].append(text)
+            elif role in {"group_by", "distinct", "limit"} or (
+                role.startswith(("aggregate_", "window_", "set_", "values"))
+            ):
+                top["whole"] = True
+            elif role == "every_row":
+                # That of a CTE needs a reason (below).
+                top["whole"] |= isinstance(stack[-1], tuple)
+        # The tests that MySQL joins, each with whether it makes a semijoin of it or an
+        # antijoin. JOINs count as outer ones, all but the antijoins, and antijoins.
+        joined = {
+            key(test): semijoin
+            for tests, compared, *_ in self.conditions
+            for test, semijoin in tests
+            if test not in compared
+        }
+
+        def total(*parts):
+            return tuple(sum(kind) for kind in zip(*parts, strict=True))
+
+        def misruns(outer, other, anti):
+            return (outer and other > 1) or (anti and other)
+
+        def level(at):
+            """A block with those of its semijoins, which MySQL runs as one, and the
+            antijoins in them, whose SQL is the build input of each."""
+            parts, anti = [at], []
+            for test in blocks[at]["tests"]:
+                if test in joined and joined[test]:
+                    for known, more in zip((parts, anti), level(test), strict=True):
+                        known += more
+                elif test in joined:
+                    anti.append(test)
+            return parts, anti
+
+        reruns: dict[str, list[tuple[int, int, int]]] = {}
+        rowless = {key(test) for test in self.rowless_tests}
+        pending = [
+            (at, 0) for at in blocks if isinstance(at, tuple) and at not in rowless
+        ]
+        for at, built in pending:
+            parts, anti = level(at)
+            pending += [(test, 1) for test in anti]
+            for name in (name for p in parts for name in sum(blocks[p]["reads"], [])):
+                reruns.setdefault(name, []).append(
+                    (0, len(parts) - 1 + built, len(anti))
+                )
+        for item in blocks.values():
+            left, right = item["reads"]
+            for name in left if item["kind"] in {"RIGHT", "FULL"} else []:
+                reruns.setdefault(name, []).append((0, 0, 0))
+            for name in right if item["kind"] in {"LEFT", "FULL"} else []:
+                reruns.setdefault(name, []).append((0, 0, 0))
+        counts, found = {}, []
+
+        def joins(at):
+            """The JOINs of a block's merged SQL."""
+            item = blocks[at]
+            if item["whole"]:
+                return 0, 0, 0
+            outer = int(item["kind"] in {"LEFT", "RIGHT"})
+            parts = [(outer, int(item["kind"] is not None), 0)]
+            parts += [counts[name] for name in sum(item["reads"], [])]
+            for test in item["tests"]:
+                if test[0] == "join_input":
+                    parts.append(joins(test))
+                elif test in joined and joined[test]:
+                    parts += [(0, 1, 0), joins(test)]
+                elif test in joined:
+                    built = bool(misruns(*total((0, 1, 0), joins(test))))
+                    parts.append((0, int(built), 1))
+            return total(*parts)
+
+        for name in self.row_ctes:
+            # A LIMIT that another cause asks for has left its `every_row` at None.
+            blocks[name]["whole"] |= self.row_ctes[name].get("every_row", "") is None
+            counts[name] = joins(name)
+            if any(counts[name]) and any(
+                misruns(*total(counts[name], beside)) for beside in reruns.get(name, ())
+            ):
+                found.append(name)
+                counts[name] = 0, 0, 0
+        return found
+
     def repeated_tokens(self, tokens, ranges, *, right_join=None):
         """Check one repeated SQL fragment and all nested byte ranges."""
         bounds = {}

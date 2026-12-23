@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use pietto_ast::ast_nodes::Ast;
 use pietto_emit::_project::project_sql_emission::{EmissionArtifact, EmissionOutcome};
 use pietto_emit::_project::project_sql_emission_ast::GeneratedRequirement;
 use pietto_emit::_project::project_sql_emission_cli::{_emit_owner, _prepare_emission_context};
@@ -464,7 +465,7 @@ fn row_verifier_refuses_a_stored_relation_read_twice() {
     use pietto_emit::_project::project_sql_emission_rendering::_Writer;
     use std::collections::HashSet;
     type Repeated =
-        fn(&[Unit], &RenderedSQL) -> Option<(Unit, &'static str, Option<Arc<JoinBody>>)>;
+        fn(&Ast, &[Unit], &RenderedSQL) -> Option<(Unit, &'static str, Option<Arc<JoinBody>>)>;
     type Copies = for<'b> fn(&[Unit], &_Writer<'b>) -> HashSet<Unit>;
     let body = |joins: &str| {
         format!(
@@ -506,19 +507,27 @@ fn row_verifier_refuses_a_stored_relation_read_twice() {
         (read.status.as_str(), details(&read)),
         ("BLOCKED", vec![refusal])
     );
-    let none: Repeated = |_, _| None;
+    let none: Repeated = |_, _, _| None;
     let _patch = patch("emission.mysql_repeated_read", none);
-    let unverified = |directory: &str, joins: &str| {
-        let outcome = mysql_artifact(directory, &body(joins));
+    let unverified = |directory: &str, body: &str| {
+        let outcome = mysql_artifact(directory, body);
         outcome.status == "BLOCKED"
             && details(&outcome)
                 .iter()
                 .all(|(code, _)| code == "PIE-B1008")
     };
-    assert!(unverified("verification_read_thrice_unrefused", &thrice));
+    assert!(unverified(
+        "verification_read_thrice_unrefused",
+        &body(&thrice)
+    ));
     let shared: Copies = |_, _| HashSet::new();
     let shared = patch("emission.mysql_copies", shared);
-    assert!(unverified("verification_read_twice_shared", twice));
+    assert!(unverified("verification_read_twice_shared", &body(twice)));
+    // Nor does one that MySQL computes once only for its JOINs.
+    assert!(unverified(
+        "verification_joins_read_twice_shared",
+        "table chained:\n    from rows\n    let x = rows\n    left join x on rows.id == 3\n    let o = others\n    inner join o on o.id == rows.id\n    select id = rows.id, xid = x.id\nquery result:\n    from rows\n    let c = chained\n    left join c on c.id == rows.key\n    let d = chained\n    left join d on d.id == rows.id\n    select id = rows.id, c = c.xid, d = d.xid\n"
+    ));
     drop(shared);
     let grouped: Copies = |units, _| {
         (units.iter())
@@ -527,7 +536,7 @@ fn row_verifier_refuses_a_stored_relation_read_twice() {
             .collect()
     };
     let _forced = patch("emission.mysql_copies", grouped);
-    assert!(unverified("verification_read_once_copied", once));
+    assert!(unverified("verification_read_once_copied", &body(once)));
 }
 
 /// A value that a MySQL outer JOIN NULL-extends verifies only as the renderer writes it: NULL by
@@ -577,6 +586,43 @@ fn row_verifier_reads_the_values_of_a_stored_relation_as_they_are() {
         "{sql}"
     );
     assert!(!sql.contains("IF("), "{sql}");
+}
+
+/// A relation with an outer JOIN or a `not any` filter beside another JOIN ends in the LIMIT where
+/// MySQL would run its SQL once per outer row, in each place that reads it; one with the outer JOIN
+/// or the filter alone ends in none.
+#[test]
+fn row_verifier_refuses_a_relation_that_mysql_would_run_again() {
+    let program = |inner: &str, read: &str| {
+        format!(
+            "table chained:\n    from rows\n    let x = rows\n    left join x on rows.id == 3\n{inner}    select id = rows.id, xid = x.id\nquery result:\n{read}"
+        )
+    };
+    let inner = "    let o = others\n    inner join o on o.id == rows.id\n";
+    let reads = [
+        "    from rows\n    let c = chained\n    left join c on c.id == rows.key\n    select id = rows.id, x = c.xid\n",
+        "    from rows\n    where not any(c.id == rows.key for c in chained)\n    select id\n",
+        "    let c:\n        capture rows\n        from chained\n        where chained.id == rows.key\n        select id\n    from rows\n    cross join c\n    select id = rows.id, x = c.id\n",
+    ];
+    let filtered = |inner: &str| {
+        format!(
+            "table chained:\n    from rows\n{inner}    where not any(k.id == rows.key for k in others)\n    select id = rows.id\nquery result:\n    from rows\n    where any(c.id == rows.key for c in chained)\n    select id\n"
+        )
+    };
+    let programs = (reads.into_iter())
+        .map(|read| (program(inner, read), program("", read)))
+        .chain([(filtered(inner), filtered(""))]);
+    for (at, (again, once)) in programs.enumerate() {
+        let name = format!("verification_run_again_{at}");
+        refuses_rewritten_tokens("mysql", &name, &again, &[("every_row", None, "")]);
+        let name = format!("verification_run_once_{at}");
+        refuses_rewritten_tokens(
+            "mysql",
+            &name,
+            &once,
+            &[("cte_body_close", None, " LIMIT 18446744073709551615)")],
+        );
+    }
 }
 
 /// The statement of `result` (see `artifact_of`) verifies as the renderer writes it, and
@@ -787,6 +833,14 @@ fn row_verifier_refuses_a_mysql_value_without_its_type() {
 fn row_verifier_refuses_a_bare_existence_test_without_an_outer_row() {
     let body = "table keys:\n    from others\n    where id > 1\n    select id\nquery result:\n    from rows\n    where any(e.id > 2 for e in others) and rows.id in keys\n    select id = rows.id\n";
     refuses_rewritten_tokens("mysql", "verification_rowless_existence", body, BARE);
+}
+
+/// MySQL misruns the antijoin of a `not any` beside a semijoin where it runs both once per outer
+/// row: the condition of a test with the bare `not any` does not verify.
+#[test]
+fn row_verifier_refuses_a_bare_antijoin_beside_a_semijoin_in_a_test() {
+    let body = "query result:\n    from rows\n    where any(o.id == rows.key and not any(k.key == o.id for k in rows) and any(m.id == o.id for m in rows) for o in others)\n    select id\n";
+    refuses_rewritten_tokens("mysql", "verification_nested_antijoin", body, BARE);
 }
 
 /// MySQL loses copies of a row in an INTERSECT ALL that outgrows its buffer: the set without

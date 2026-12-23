@@ -181,7 +181,7 @@ class _Joins(_State):
         self.join_aliases.add(alias)
         return {"input": producer, "alias": alias, "columns": columns, **record}
 
-    def join_condition(self, inputs, join_ref, owner):
+    def join_condition(self, inputs, join_ref, owner, place="once"):
         """Every emitted condition component, in its own role and order."""
         scopes = {item["alias"]: item for item in inputs}
         equalities, predicate = [], None
@@ -223,9 +223,9 @@ class _Joins(_State):
         if equalities:
             if self.peek() == "condition_separator":
                 self.take("syntax", "condition_separator", " AND ")
-                predicate = self.condition_parse(owner, "join_port")
+                predicate = self.condition_parse(owner, "join_port", place)
         else:
-            predicate = self.condition_parse(owner, "join_port")
+            predicate = self.condition_parse(owner, "join_port", place)
         _need(
             bool(equalities) or predicate is not None,
             "an emitted JOIN condition needs one component",
@@ -517,7 +517,13 @@ class _Joins(_State):
             kind = "semi" if membership == "exists" else "anti"
             tests = [(join_ref, membership == "exists")]
             self.conditions.append(
-                (tests, [join_ref] if compared else [], self.condition_cte[0], False)
+                (
+                    tests,
+                    [join_ref] if compared else [],
+                    self.condition_cte[0],
+                    False,
+                    "once",
+                )
             )
             # The condition of the test stands in its subquery.
             cte, self.condition_cte[0] = self.condition_cte[0], None
@@ -528,7 +534,7 @@ class _Joins(_State):
             right = self.join_relation("right")
             self.take("syntax", "correlation", " WHERE ", join_ref)
             equalities, predicate, scopes = self.join_condition(
-                (left, right), join_ref, join_ref
+                (left, right), join_ref, join_ref, "rerun"
             )
             # A test that reads no column of the left input, as MySQL compares it.
             if not equalities and not any(

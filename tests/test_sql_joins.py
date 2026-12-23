@@ -754,6 +754,363 @@ def test_mysql_copies_a_stored_relation_that_a_statement_reads_twice(
         assert (blocker["location"]["line"], related) == (joined, [declared])
 
 
+_CHAINED = """table outer:
+    from lhs
+    let x = lhs
+    left join x on lhs.id == 3
+    select id = lhs.id, xid = x.id
+table joined:
+    from lhs
+    let r = rhs
+    inner join r on lhs.id == r.id
+    select id = lhs.id, xid = r.id
+table chained:
+    from lhs
+    let x = lhs
+    left join x on lhs.id == 3
+    let r = rhs
+    inner join r on lhs.id == r.id
+    select id = lhs.id, xid = x.id
+table ids:
+    from chained
+    select id
+table both:
+    from rhs
+    select id
+table asked:
+    from lhs
+    let x = lhs
+    left join x on lhs.id == 3
+    let r = rhs
+    inner join r on lhs.id == r.id
+    select id = lhs.id, xid = x.id, seen = exists both
+table tested:
+    from lhs
+    let x = lhs
+    left join x on lhs.id == 3
+    where any(r.id == lhs.id for r in rhs)
+    select id = lhs.id, xid = x.id
+table above:
+    from lhs
+    let c = chained
+    left join c on c.id == lhs.id
+    select id = lhs.id, xid = c.xid
+table filtered:
+    from lhs
+    let r = rhs
+    inner join r on lhs.id == r.id
+    where not any(z.id == lhs.key for z in rhs)
+    select id = lhs.id, xid = r.id
+table without:
+    from lhs
+    where not any(o.id == lhs.id for o in outer)
+    select id = lhs.id, xid = lhs.key
+table neither:
+    from lhs
+    where not any(j.id == lhs.id for j in joined) and lhs.key not in both
+    select id = lhs.id, xid = lhs.key
+table matched:
+    from lhs
+    let r = rhs
+    inner join r on lhs.id == r.id and any(o.id == lhs.id for o in outer)
+    select id = lhs.id, xid = r.id
+table unmarked:
+    from lhs
+    let x = lhs
+    left join x on lhs.id == 3
+    let r = rhs
+    inner join r on lhs.id == r.id
+    select xid = x.id, seven = 7
+table asking:
+    from lhs
+    where any(o.id == lhs.id for o in outer)
+    let r = rhs
+    inner join r on lhs.id == r.id
+    select id = lhs.id, xid = r.id
+"""
+_LEFT = "from lhs\n    let c = {}\n    left join c on c.id == lhs.key\n"
+_READ = "    select a = lhs.id, b = c.xid"
+_ANY = "from lhs\n    where {}any({} for c in {})\n    select id"
+_LET = (
+    """let c:
+        capture lhs
+        from outer
+        where outer.id == lhs.key and {}
+        select xid
+    from lhs
+    cross join c
+"""
+    + _READ
+)
+# A query that reads a relation, and how many of its SQL's relations end in MySQL's largest
+# LIMIT, a copy for each of two reads among them, or the relation that it refuses.
+_RERUN = {
+    "left": (_LEFT.format("chained") + _READ, 1),
+    "right": (
+        "from chained\n    let c = lhs\n    right join c on c.key == chained.id\n"
+        "    select a = c.id, b = chained.xid",
+        1,
+    ),
+    "full": (_LEFT.format("chained").replace("left", "full") + _READ, 3),
+    "any": (_ANY.format("", "c.id == lhs.key", "chained"), 1),
+    "not any": (_ANY.format("not ", "c.id == lhs.key", "chained"), 1),
+    # MySQL may make an EXISTS of it that reads the outer row.
+    "in": ("from lhs\n    where lhs.key in ids\n    select id", 1),
+    "let": (
+        _LET.replace(" and {}", "").replace("outer", "chained"),
+        1,
+    ),
+    # MySQL merges a relation whose output is a subquery that reads no column of its row.
+    "subquery output": (_LEFT.format("asked") + _READ, 1),
+    "chain of outer joins": (_LEFT.format("above") + _READ, 1),
+    # A test inside the reader's own test is the other JOIN, and one in the relation's WHERE;
+    # inside an outer JOIN each compares with 1 and is none.
+    "nested any": (
+        _ANY.format(
+            "not ", "c.id == lhs.key and any(r.key == c.id for r in rhs)", "outer"
+        ),
+        1,
+    ),
+    "tested any": (_ANY.format("", "c.id == lhs.key", "tested"), 1),
+    "tested left": (_LEFT.format("tested") + _READ, 0),
+    "tested in on": (_ANY.format("not ", "c.id == lhs.key", "matched"), 1),
+    "tested before a join": (_ANY.format("not ", "c.id == lhs.key", "asking"), 1),
+    "tested in a let": (_LET.format("outer.id in both"), 1),
+    # A `not any` is an antijoin: it needs a JOIN beside it, or an outer JOIN in what it reads.
+    "filtered any": (_ANY.format("", "c.id == lhs.key", "filtered"), 1),
+    "filtered left": (_LEFT.format("filtered") + _READ, 0),
+    "without any": (_ANY.format("", "c.id == lhs.key", "without"), 1),
+    "two not any": (_ANY.format("", "c.id == lhs.key", "neither"), 0),
+    "nested not any": (
+        _ANY.format(
+            "", "c.id == lhs.key and not any(d.xid == c.id for d in outer)", "outer"
+        ),
+        3,
+    ),
+    "nested not any beside a join": (
+        _ANY.format(
+            "", "c.id == lhs.key and not any(r.key == c.id for r in rhs)", "joined"
+        ),
+        1,
+    ),
+    "nested not in": (
+        _ANY.format("", "c.id == lhs.key and c.xid not in both", "outer"),
+        1,
+    ),
+    "nested not any over a join": (
+        _ANY.format(
+            "", "c.id == lhs.key and not any(d.xid == c.id for d in joined)", "both"
+        ),
+        0,
+    ),
+    "inner": (_LEFT.format("chained").replace("left", "inner") + _READ, 0),
+    "no outer row": (_ANY.format("", "c.id == 1", "chained"), 0),
+    "outer join alone": (_LEFT.format("outer") + _READ, 0),
+    "inner join alone": (_LEFT.format("joined") + _READ, 0),
+    "twice": (
+        _LEFT.format("chained")
+        + "    where any(e.id == lhs.id for e in chained)\n"
+        + _READ,
+        3,
+    ),
+    "three joins": (
+        _LEFT.format("chained")
+        + "    let d = chained\n    left join d on d.id == lhs.id\n"
+        "    let e = chained\n    left join e on e.id == lhs.id\n" + _READ,
+        "chained",
+    ),
+    # MySQL stores this one without the LIMIT too, so its refusal keeps its reason.
+    "three joins of a subquery output": (
+        _LEFT.format("asked") + "    let d = asked\n    left join d on d.id == lhs.id\n"
+        "    let e = asked\n    left join e on e.id == lhs.id\n" + _READ,
+        "asked",
+    ),
+    # It needs the LIMIT for its constant too, but its key would not help here.
+    "three joins of a constant": (
+        "from lhs\n    let c = unmarked\n    left join c on lhs.key > 1\n"
+        "    let d = unmarked\n    left join d on lhs.key > 1\n"
+        "    let e = unmarked\n    left join e on lhs.key > 1\n"
+        "    select a = c.seven, b = d.seven, c = e.seven",
+        "unmarked",
+    ),
+    "three tests": (
+        _ANY.format("", "c.id == lhs.key", "chained").replace(
+            "\n    select",
+            " or any(d.id == lhs.id for d in chained)"
+            " or any(e.xid == lhs.id for e in chained)\n    select",
+        ),
+        "chained",
+    ),
+}
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("shape", _RERUN)
+def test_mysql_computes_once_a_relation_that_it_would_run_again(
+    tmp_path, target, shape
+):
+    """MySQL 8.4.12 can return wrong rows where it runs the SQL of a relation with an
+    outer JOIN or a `not any` filter beside another JOIN once per row of an outer JOIN, a
+    test or a let that reads it: such a relation ends in a LIMIT that keeps every row, so
+    MySQL computes it once.
+    Two reads read copies of it, and a third is refused at the first JOIN that reads it,
+    or at the relation's declaration."""
+    query, expected = _RERUN[shape]
+    body = f"{_VALUES}{_CHAINED}query result:\n    {query}\n"
+    doc = public(emit(tmp_path, target, body))
+    if target == "postgres" or isinstance(expected, int):
+        assert doc["status"] == "VERIFIED", doc["blockers"]
+        limits = expected if target == "mysql" else 0
+        assert doc["sql"].count(" LIMIT 18446744073709551615") == limits
+        return
+    assert doc["status"] == "BLOCKED"
+    (blocker,) = doc["blockers"]
+    assert (blocker["code"], blocker["subject"]["detail"]) == (
+        "PIE-B1003",
+        "relation_read_limit_exceeded"
+        if expected == "asked"
+        else "outer_join_chain_read_limit_exceeded",
+    )
+    if expected != "asked":
+        assert "MySQL compute the relation once" in blocker["suggestion"]
+    lines = probe.join_witness(target, body)["source"].splitlines()
+    declared = lines.index(f"table {expected}:") + 1
+    related = [item["line"] for item in blocker["related"] if item is not None]
+    if shape == "three tests":
+        assert (blocker["location"]["line"], related) == (declared, [])
+    else:
+        joined = lines.index(query.split("\n")[2]) + 1
+        assert (blocker["location"]["line"], related) == (joined, [declared])
+
+
+# A relation read a third time, and a FULL JOIN after a JOIN whose ON holds a parameter, as
+# written and as the refusal advises.
+_THREE = _RERUN["three joins"][0]
+_FULL = """from lhs
+    let x = lhs
+    left join x on lhs.id == x.key
+    let r = rhs
+    inner join r on lhs.id == r.id and r.key == 5
+    let z = rhs
+    full join z on z.id == lhs.key
+    select a = lhs.id, b = x.id, c = z.id"""
+_ADVICE = {
+    "three reads": (_THREE, _THREE.replace("let e = chained", "let e = again"), 4),
+    "full join": (
+        _FULL,
+        "let picked:\n        from rhs\n        where rhs.key == 5\n"
+        "        select id\n    "
+        + _FULL.replace("r = rhs", "r = picked").replace(" and r.key == 5", ""),
+        3,
+    ),
+}
+
+
+@pytest.mark.parametrize("name", _ADVICE)
+def test_mysql_takes_the_advice_of_a_refused_read_of_a_joined_relation(tmp_path, name):
+    """Each way that the refusal of a further read names is one that MySQL emission takes:
+    a second declaration of the relation, or the parameter in a let that the JOIN reads."""
+    refused, advised, limits = _ADVICE[name]
+    chained = _CHAINED.split("table chained:")[1].split("table ids:")[0]
+
+    def result(directory, query):
+        body = f"{_CHAINED}table again:{chained}query result:\n    {query}\n"
+        (tmp_path / directory).mkdir()
+        return public(
+            emit(
+                tmp_path / directory,
+                "mysql",
+                body,
+                policy="bind_safe_literals"
+                if name == "full join"
+                else "preserve_literals",
+            )
+        )
+
+    (blocker,) = result("refused", refused)["blockers"]
+    assert blocker["subject"]["detail"] == "outer_join_chain_read_limit_exceeded"
+    for part in (
+        "a FULL JOIN reads each of its inputs twice",
+        "Declare it again under another name",
+        "filter by the parameter in a let that the JOIN reads",
+    ):
+        assert part in blocker["suggestion"]
+    doc = result("advised", advised)
+    assert doc["status"] == "VERIFIED", doc["blockers"]
+    assert doc["sql"].count(" LIMIT 18446744073709551615") == limits
+
+
+_BESIDE = "c.id == lhs.key and not any(r.key == c.id for r in rhs)"
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    ("query", "compared"),
+    [
+        pytest.param(
+            _ANY.format("", f"{_BESIDE} and any(l.id == c.id for l in lhs)", "rhs"),
+            1,
+            id="any",
+        ),
+        pytest.param(
+            _ANY.format(
+                "not ",
+                "c.id == lhs.key and c.key not in both and c.id in both",
+                "rhs",
+            ),
+            1,
+            id="in",
+        ),
+        pytest.param(
+            _ANY.format(
+                "", f"{_BESIDE} and any(l.id == c.id for l in lhs)", "rhs"
+            ).replace(
+                "    select id", "    let j = rhs\n    inner join j on j.id == lhs.id"
+            )
+            + "\n    select id = lhs.id",
+            1,
+            id="before a join",
+        ),
+        pytest.param(
+            _LET.replace("from outer", "from rhs")
+            .replace("outer.", "rhs.")
+            .replace("xid", "id")
+            .format("rhs.id not in both and rhs.key in both"),
+            1,
+            id="let",
+        ),
+        pytest.param(_ANY.format("", _BESIDE, "rhs"), 0, id="alone"),
+        pytest.param(
+            _ANY.format("", f"{_BESIDE} and c.key not in both", "rhs"),
+            0,
+            id="two not any",
+        ),
+        pytest.param(
+            _ANY.format("", "c.id == lhs.id", "rhs"),
+            0,
+            id="any alone",
+        ),
+        pytest.param(
+            "from lhs\n    where not any(r.key == lhs.id for r in rhs)"
+            " and any(l.id == lhs.id for l in rhs)\n    select id",
+            0,
+            id="the statement's where",
+        ),
+    ],
+)
+def test_mysql_compares_a_not_any_beside_an_any_that_it_may_run_again(
+    tmp_path, target, query, compared
+):
+    """MySQL 8.4.12 also returns wrong rows where it runs the antijoin of a `not any` beside
+    the semijoin of an `any` once per outer row. No relation holds the JOINs of a test's own
+    condition, or of a let's WHERE, so the `not any` compares with 1 there and is no JOIN."""
+    doc = public(emit(tmp_path, target, f"{_CHAINED}query result:\n    {query}\n"))
+    assert doc["status"] == "VERIFIED", (doc["blockers"], doc["diagnostics"])
+    expected = compared if target == "mysql" else 0
+    assert len(re.findall(r"\) = 1\)", doc["sql"])) == expected
+    assert " LIMIT 18446744073709551615" not in doc["sql"]
+
+
 _UNMATCHED_HEADER = """shape Row:
     id: Int
     key: Int | None

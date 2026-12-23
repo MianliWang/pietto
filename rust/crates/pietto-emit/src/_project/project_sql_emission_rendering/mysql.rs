@@ -42,35 +42,334 @@ pub(super) fn nullable_units(units: &[Unit]) -> HashSet<Unit> {
         let Producer::Unit(unit) = producer else {
             continue;
         };
-        let inputs = match &unit {
-            Unit::Row(body) if body.aggregation.is_none() && body.window.is_none() => {
-                match &body.scan {
-                    Scan::Named(scan) => vec![Producer::Unit(scan.body.clone())],
-                    Scan::Stage(scan) => vec![Producer::Unit(Unit::Row(scan.body.clone()))],
-                    Scan::Join(scan) => vec![Producer::Unit(Unit::Join(scan.body.clone()))],
-                    Scan::Result(scan) => vec![Producer::Unit(Unit::Row(scan.body.clone()))],
-                    Scan::Source(_) => Vec::new(),
-                }
-            }
-            Unit::Result(body) if body.distinct.is_none() && body.limit.is_none() => {
-                vec![Producer::Unit(Unit::Row(body.scan.body.clone()))]
-            }
-            Unit::Join(join) if join.kind() != AuthoredJoinKind::Full => {
-                let (left, right) = &join.inputs;
-                let mut inputs = vec![left.producer.clone()];
-                // The right input of a semi JOIN stands in its subquery.
-                if join.membership.is_none() {
-                    inputs.push(right.producer.clone());
-                }
-                inputs
-            }
-            _ => continue,
-        };
-        if found.insert(unit) {
+        if let Some(inputs) = merged_inputs(&unit)
+            && found.insert(unit)
+        {
             pending.extend(inputs);
         }
     }
     found
+}
+
+/// The inputs of a unit that MySQL may merge into its reader, None for one that it never merges:
+/// a UNION ALL, grouping, window, DISTINCT or LIMIT.
+fn merged_inputs(unit: &Unit) -> Option<Vec<Producer>> {
+    match unit {
+        Unit::Row(body) if body.aggregation.is_none() && body.window.is_none() => {
+            Some(scanned(body).map(Producer::Unit).into_iter().collect())
+        }
+        Unit::Result(body) if body.distinct.is_none() && body.limit.is_none() => {
+            Some(vec![Producer::Unit(Unit::Row(body.scan.body.clone()))])
+        }
+        Unit::Join(join) if join.kind() != AuthoredJoinKind::Full => {
+            let (left, right) = &join.inputs;
+            let mut inputs = vec![left.producer.clone()];
+            // The right input of a semi JOIN stands in its subquery.
+            if join.membership.is_none() {
+                inputs.push(right.producer.clone());
+            }
+            Some(inputs)
+        }
+        _ => None,
+    }
+}
+
+/// The unit that a row body reads, None for a table.
+fn scanned(body: &RowBody) -> Option<Unit> {
+    match &body.scan {
+        Scan::Named(scan) => Some(scan.body.clone()),
+        Scan::Stage(scan) => Some(Unit::Row(scan.body.clone())),
+        Scan::Join(scan) => Some(Unit::Join(scan.body.clone())),
+        Scan::Result(scan) => Some(Unit::Row(scan.body.clone())),
+        Scan::Source(_) => None,
+    }
+}
+
+/// The JOINs of the SQL that MySQL runs as one once it has merged each CTE that it can: the outer
+/// ones, all of them with the semijoins, and the antijoins. Two of each are enough to know.
+type Joins = [usize; 3];
+
+const NO_JOINS: Joins = [0; 3];
+
+fn both(one: Joins, other: Joins) -> Joins {
+    std::array::from_fn(|kind| (one[kind] + other[kind]).min(2))
+}
+
+/// Whether MySQL 8.4.12 can return wrong rows where it runs these JOINs once per outer row. When
+/// it runs a hash join again whose build input is an outer hash join or a hash antijoin, that
+/// input's first row is the last one of the run before, so rows are lost or repeated
+/// (b-myd/REPORT.md 1.3, b-en14/PREP.md 3). Antijoins alone build on the tables that they test.
+fn misruns([outer, joins, anti]: Joins) -> bool {
+    outer > 0 && joins > 1 || anti > 0 && joins > 0
+}
+
+/// Counts the `Joins` of a statement's units in the order of their definitions.
+struct JoinCount<'a> {
+    ast: &'a Ast,
+    nullable: &'a HashSet<Unit>,
+    /// The units that end in a LIMIT, whose JOINs run apart from their readers'.
+    stored: &'a HashSet<Unit>,
+    counted: HashMap<Unit, Joins>,
+}
+
+impl JoinCount<'_> {
+    fn unit(&self, unit: &Unit) -> Joins {
+        if let Some(joins) = self.counted.get(unit) {
+            return *joins;
+        }
+        // A relation with a subquery output counts as merged: MySQL merges it where the output
+        // reads no column of the row, or only constants.
+        let inputs = merged_inputs(unit).filter(|_| !self.stored.contains(unit));
+        let Some(inputs) = inputs else {
+            return NO_JOINS;
+        };
+        let read = (inputs.iter()).fold(NO_JOINS, |joins, input| both(joins, self.producer(input)));
+        // Inside an outer JOIN each test compares with 1, so MySQL makes no JOIN of it.
+        let bare = !self.nullable.contains(unit);
+        let own = match unit {
+            Unit::Join(join) if join.membership.is_none() => {
+                use AuthoredJoinKind::{Left, Right};
+                if matches!(join.kind(), Left | Right) {
+                    [1, 1, 0]
+                } else {
+                    let on = join.predicate.as_ref().filter(|_| bare);
+                    both([0, 1, 0], self.tests(on, Place::Once))
+                }
+            }
+            Unit::Join(join) if bare => {
+                let semijoin = join.membership == Some("exists");
+                if semijoin && rowless(join) {
+                    NO_JOINS
+                } else {
+                    let right = &join.inputs.1.producer;
+                    self.test(right, join.predicate.as_ref(), Place::Rerun, semijoin)
+                }
+            }
+            Unit::Row(body) if bare => {
+                self.tests(body.predicate.as_ref().map(|p| &p.value), where_place(body))
+            }
+            _ => NO_JOINS,
+        };
+        both(read, own)
+    }
+
+    fn producer(&self, producer: &Producer) -> Joins {
+        match producer {
+            Producer::Unit(unit) => self.unit(unit),
+            _ => NO_JOINS,
+        }
+    }
+
+    /// The JOINs that a test of `producer` on `condition` adds: those of a semijoin's SQL stand
+    /// beside its reader's, but an antijoin's SQL is its build input.
+    fn test(
+        &self,
+        producer: &Producer,
+        condition: Option<&RowValue>,
+        place: Place,
+        semijoin: bool,
+    ) -> Joins {
+        let inside = both(self.producer(producer), self.tests(condition, place));
+        if semijoin {
+            both(tested(true), inside)
+        } else if misruns(both(BUILT, inside)) {
+            both(tested(false), BUILT)
+        } else {
+            tested(false)
+        }
+    }
+
+    fn tests(&self, condition: Option<&RowValue>, place: Place) -> Joins {
+        let (_, tests) = split_tests(self.ast, condition, place);
+        (tests.into_iter()).fold(NO_JOINS, |joins, (read, semijoin)| {
+            let (target, condition) = (&read.target.producer, read.predicate.as_ref());
+            both(joins, self.test(target, condition, Place::Test, semijoin))
+        })
+    }
+}
+
+/// Tests, each with whether MySQL makes a semijoin of it, or else an antijoin.
+type Tests = Vec<(Arc<SQLBlockRead>, bool)>;
+
+/// The JOIN that MySQL makes of a test.
+fn tested(semijoin: bool) -> Joins {
+    if semijoin { [0, 1, 0] } else { [0, 0, 1] }
+}
+
+/// What SQL that is the build input of an antijoin runs beside: the antijoin.
+const BUILT: Joins = [0, 1, 0];
+
+/// Where a condition outside an outer JOIN stands: in an ON or a WHERE that MySQL runs once, in a
+/// test (its own condition), or in the ON of a semi or anti JOIN or the WHERE of a let that
+/// captures a row, which MySQL may run once per outer row as it may a test.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Place {
+    Once,
+    Test,
+    Rerun,
+}
+
+/// The place of the WHERE of a row body: the body of a let that captures a row has no name.
+pub(super) fn where_place(body: &RowBody) -> Place {
+    if body.symbol.is_none() && !body.r#final {
+        Place::Rerun
+    } else {
+        Place::Once
+    }
+}
+
+/// The tests of a condition that MySQL would make semijoins or antijoins, as `semijoins` gives
+/// them: those that compare with 1, so that it makes none, and the others. Beside a semijoin of a
+/// test that reads no outer row, MySQL 8.4 loses the conditions of other semijoins; and where it
+/// runs an antijoin beside a semijoin once per outer row, it `misruns` them.
+pub(super) fn split_tests(
+    ast: &Ast,
+    condition: Option<&RowValue>,
+    place: Place,
+) -> (Vec<Arc<SQLBlockRead>>, Tests) {
+    let (mut compared, mut joined) = (Vec::new(), Vec::new());
+    for (read, semijoin) in condition.map_or(Vec::new(), |item| semijoins(ast, item, false)) {
+        if semijoin && place != Place::Test && uncorrelated(&read) {
+            compared.push(read);
+        } else {
+            joined.push((read, semijoin));
+        }
+    }
+    if place != Place::Once && joined.iter().any(|(_, semijoin)| *semijoin) {
+        joined.retain(|(read, semijoin)| {
+            if !semijoin {
+                compared.push(read.clone());
+            }
+            *semijoin
+        });
+    }
+    (compared, joined)
+}
+
+/// The relations that MySQL would run once per outer row with JOINs in their SQL that it
+/// `misruns`, the tests beside them included. Each ends in a LIMIT, so MySQL computes it once.
+/// They are found in the order of their definitions, as the JOINs of one that is stored count no
+/// more in its readers. `stored` are the relations that end in a LIMIT anyway.
+fn rerun_relations(
+    ast: &Ast,
+    units: &[Unit],
+    nullable: &HashSet<Unit>,
+    stored: &HashSet<Unit>,
+) -> HashSet<Unit> {
+    // Each relation that SQL reads which MySQL may run once per outer row, and the tests that MySQL
+    // joins beside it there.
+    let mut read: HashMap<Unit, Joins> = HashMap::new();
+    let mut rerun = |producer: &Producer, condition: Option<&RowValue>, place: Place| {
+        let (_, tests) = split_tests(ast, condition, place);
+        // The SQL of an antijoin, as its build input, runs apart from the rest.
+        let mut inputs = vec![(NO_JOINS, vec![(producer.clone(), tests)])];
+        while let Some((mut beside, mut pending)) = inputs.pop() {
+            let mut relations = Vec::new();
+            while let Some((producer, mut tests)) = pending.pop() {
+                if let Producer::Unit(body) = &producer
+                    && inline_body(body)
+                    && !nullable.contains(body)
+                {
+                    for level in inline_chain(body) {
+                        if let Unit::Row(level) = &level {
+                            let condition = level.predicate.as_ref().map(|p| &p.value);
+                            tests.extend(split_tests(ast, condition, Place::Rerun).1);
+                        }
+                    }
+                }
+                for (test, semijoin) in tests {
+                    beside = both(beside, tested(semijoin));
+                    let (_, inside) = split_tests(ast, test.predicate.as_ref(), Place::Test);
+                    let inside = (test.target.producer.clone(), inside);
+                    if semijoin {
+                        pending.push(inside);
+                    } else {
+                        inputs.push((BUILT, vec![inside]));
+                    }
+                }
+                relations.extend(relation_read(&producer));
+            }
+            for relation in relations {
+                let known = read.entry(relation).or_default();
+                *known = std::array::from_fn(|kind| beside[kind].max(known[kind]));
+            }
+        }
+    };
+    for unit in units {
+        let Unit::Join(join) = unit else { continue };
+        for (input, extended, _) in join_sides(join) {
+            if extended {
+                rerun(&input.producer, None, Place::Once);
+            }
+        }
+        let right = &join.inputs.1.producer;
+        if join.membership.is_some() && !rowless(join) {
+            let condition = join.predicate.as_ref();
+            rerun(
+                right,
+                condition.filter(|_| !nullable.contains(unit)),
+                Place::Rerun,
+            );
+        } else if lateral_body(join).is_some() {
+            rerun(right, None, Place::Once);
+        }
+    }
+    for root in row_value_roots(units) {
+        let ValueRoot::Value(value) = root else {
+            continue;
+        };
+        for node in spliced_value_nodes(&[value]) {
+            // MySQL may also run an `in` whose relation reads no outer row once per outer row, as
+            // the EXISTS that it makes of it: b-en14/runs/r2/uncorrelated_in.sql.
+            if let RowValue::SQLBlockRead(read) = &node
+                && !uncorrelated(read)
+            {
+                rerun(&read.target.producer, read.predicate.as_ref(), Place::Test);
+            }
+        }
+    }
+    let mut count = JoinCount {
+        ast,
+        nullable,
+        stored,
+        counted: HashMap::new(),
+    };
+    let mut found = HashSet::new();
+    for unit in units {
+        let mut joins = count.unit(unit);
+        if joins != NO_JOINS
+            && read
+                .get(unit)
+                .is_some_and(|&beside| misruns(both(joins, beside)))
+        {
+            found.insert(unit.clone());
+            joins = NO_JOINS;
+        }
+        count.counted.insert(unit.clone(), joins);
+    }
+    found
+}
+
+/// The relation that a read names, or that the body of the let that it reads names.
+fn relation_read(producer: &Producer) -> Option<Unit> {
+    let Producer::Unit(unit) = producer else {
+        return None;
+    };
+    if !inline_body(unit) {
+        return Some(unit.clone());
+    }
+    match inline_chain(unit).first() {
+        Some(Unit::Row(body)) => scanned(body),
+        _ => None,
+    }
+}
+
+/// Whether a semi or anti JOIN reads no column of its left input.
+pub(super) fn rowless(join: &JoinBody) -> bool {
+    let right = &join.inputs.1;
+    join.equalities.is_empty()
+        && !captures(&right.producer)
+        && reads_only(&right.symbol, join.predicate.iter())
 }
 
 /// The LATERAL bodies without LIMIT that MySQL does not merge into their JOIN, as a column reads
@@ -120,6 +419,7 @@ pub(super) fn limited(unit: &Unit) -> bool {
 /// Blocker details of `mysql_repeated_read`.
 pub const MYSQL_STORED_READ_TWICE: &str = "relation_read_limit_exceeded";
 pub const MYSQL_EVERY_ROW_READ_TWICE: &str = "outer_relation_read_limit_exceeded";
+pub const MYSQL_JOIN_CHAIN_READ_LIMIT: &str = "outer_join_chain_read_limit_exceeded";
 
 /// Whether MySQL stores a CTE unit in a temporary table instead of merging it into its readers:
 /// None when it merges it, else whether the table can hold more than one row. `limited` is a
@@ -307,8 +607,10 @@ pub(super) fn mysql_copies(units: &[Unit], w: &_Writer<'_>) -> HashSet<Unit> {
 /// other CTEs into their readers (a read through a merged CTE counts once for each read of it),
 /// with the blocker detail and the JOIN that reads it. Once that table leaves memory, MySQL
 /// 8.4.12 loses rows of such reads or fails (r4-memmin2.out, r4-corpus-*.jsonl, REPORT.md). A
-/// copy is a read where it stands, and a CTE that copies stand for is read nowhere else.
+/// copy is a read where it stands, and a CTE that copies stand for is read nowhere else. A CTE
+/// that only `rerun_relations` keeps from a merge comes after the others.
 pub fn mysql_repeated_read(
+    ast: &Ast,
     units: &[Unit],
     rendered: &RenderedSQL,
 ) -> Option<(Unit, &'static str, Option<Arc<JoinBody>>)> {
@@ -330,8 +632,24 @@ pub fn mysql_repeated_read(
             times[read] = (times[read] + each).min(2);
         }
     }
-    let twice = (0..ctes.len())
-        .find(|&i| times[i] > 1 && stored(i) == Some(true) && !found.copied.contains(&i))?;
+    let repeated: Vec<usize> = (0..ctes.len())
+        .filter(|&i| times[i] > 1 && stored(i) == Some(true) && !found.copied.contains(&i))
+        .collect();
+    let first = *repeated.first()?;
+    let nullable = nullable_units(units);
+    let mut kept = kept_apart(ast, units, &nullable);
+    let rerun = rerun_relations(ast, units, &nullable, &kept);
+    // A CTE that needs the LIMIT for its JOINs needs it with a column that marks its rows too.
+    let mut only_rerun = |i: usize| {
+        let limited = kept.remove(&ctes[i]);
+        let found = rerun_relations(ast, units, &nullable, &kept).contains(&ctes[i]);
+        if limited {
+            kept.insert(ctes[i].clone());
+        }
+        found && mysql_stored(&ctes[i], false) != Some(true)
+    };
+    let other = repeated.iter().find(|&&i| !only_rerun(i));
+    let twice = *other.unwrap_or(&first);
     // The first JOIN that reads it, at once or through merged CTEs.
     let reaches = |reader: usize| {
         let mut pending = found.reads[reader].clone();
@@ -349,7 +667,9 @@ pub fn mysql_repeated_read(
         Unit::Join(join) if reaches(i) => Some(join.clone()),
         _ => None,
     });
-    let detail = if found.limited.contains(&twice) {
+    let detail = if other.is_none() {
+        MYSQL_JOIN_CHAIN_READ_LIMIT
+    } else if found.limited.contains(&twice) && !rerun.contains(&ctes[twice]) {
         MYSQL_EVERY_ROW_READ_TWICE
     } else {
         MYSQL_STORED_READ_TWICE
@@ -362,17 +682,24 @@ pub fn mysql_repeated_read(
 /// once for the whole statement. The map gives the port of each published value a column of the same
 /// input that is NULL only for a missing row; the set holds the relations without such a column.
 /// Such a relation ends in a LIMIT, so MySQL stores it, and the map takes its outputs as stored,
-/// as it takes those of the LATERAL bodies that end in the same LIMIT (`unmerged_lets`), which
-/// the set holds too.
+/// as it takes those of the other units that end in the same LIMIT (`unmerged_lets`,
+/// `rerun_relations`), which the set holds too.
 pub(super) fn null_extensions(
     ast: &Ast,
     units: &[Unit],
     merged: &HashSet<Unit>,
 ) -> (HashMap<PlanRef, Arc<StageColumn>>, HashSet<Unit>) {
-    let (_, mut stored) = extension_pass(ast, units, merged, &HashSet::new());
-    stored.extend(unmerged_lets(units));
+    let mut stored = kept_apart(ast, units, merged);
+    stored.extend(rerun_relations(ast, units, merged, &stored));
     let (markers, _) = extension_pass(ast, units, merged, &stored);
     (markers, stored)
+}
+
+/// The units that a LIMIT keeps MySQL from merging for their values: `null_extensions`.
+fn kept_apart(ast: &Ast, units: &[Unit], merged: &HashSet<Unit>) -> HashSet<Unit> {
+    let (_, mut stored) = extension_pass(ast, units, merged, &HashSet::new());
+    stored.extend(unmerged_lets(units));
+    stored
 }
 
 /// `null_extensions` with the outputs of the `limited` relations taken as stored.

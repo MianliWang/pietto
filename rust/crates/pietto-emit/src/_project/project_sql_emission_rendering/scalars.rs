@@ -284,15 +284,14 @@ impl<'a> _Writer<'a> {
         Ok(())
     }
 
-    /// The condition of an ON or a WHERE.
-    pub(super) fn condition(&mut self, value: &RowValue, alias: &str) -> Raises<()> {
+    /// The condition of an ON, a WHERE or a test.
+    pub(super) fn condition(&mut self, value: &RowValue, alias: &str, place: Place) -> Raises<()> {
         if self.family() == "mysql" {
-            // Beside a semijoin of a test that reads no outer row, MySQL 8.4 loses the
-            // conditions of other semijoins.
-            let outer = self.outer;
-            let tests = semijoins(self.ast, value, false).into_iter();
-            let tests = tests.filter(|(read, semijoin)| outer || *semijoin && uncorrelated(read));
-            (self.compared).extend(tests.map(|(read, _)| read));
+            let (compared, joined) = split_tests(self.ast, Some(value), place);
+            self.compared.extend(compared);
+            if self.outer && place != Place::Test {
+                (self.compared).extend(joined.into_iter().map(|(read, _)| read));
+            }
         }
         self.scalar(value, alias)
     }

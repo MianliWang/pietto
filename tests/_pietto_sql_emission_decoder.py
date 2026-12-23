@@ -370,7 +370,7 @@ class _FixedDecoder(
         self.open_tests: list[dict[str, Any]] = []
         self.rowless_tests: list[dict[str, Any]] = []
         self.inline_depth = [0]
-        self.conditions: list[tuple[Any, Any, str | None, bool]] = []
+        self.conditions: list[tuple[Any, Any, str | None, bool, str]] = []
         self.condition_cte: list[str | None] = [None]
         self.outer_on = [False]
 
@@ -519,25 +519,30 @@ class _FixedDecoder(
             and self.used_slots == set(range(len(self.fixed)))
         )
         _need(not self.compared_tests, "a compared test outside a condition")
+        self.extended = self.extended_ctes() if self.family == "mysql" else set()
+        for (
+            self.tests,
+            self.compared,
+            self.cte,
+            self.held,
+            self.place,
+        ) in self.conditions:
+            _need(
+                self.compared
+                == self.rule_compared(
+                    self.tests, self.held or self.cte in self.extended, self.place
+                ),
+                "tests compare with 1 exactly inside a MySQL outer JOIN or beside a semijoin",
+            )
+        for self.name in self.rerun_ctes() if self.family == "mysql" else ():
+            _need(
+                self.row_ctes[self.name].pop("every_row", None),
+                "a relation whose JOINs MySQL would run again keeps every row",
+            )
         _need(
             not any(body.get("every_row") for body in self.row_bodies),
             "a relation keeps every row by a LIMIT only for an outer JOIN",
         )
-        self.extended = self.extended_ctes() if self.family == "mysql" else set()
-        for self.tests, self.compared, self.cte, self.held in self.conditions:
-            _need(
-                self.compared
-                == [
-                    test
-                    for test, semijoin in self.tests
-                    if self.held
-                    or self.cte in self.extended
-                    or self.family == "mysql"
-                    and semijoin
-                    and test in self.rowless_tests
-                ],
-                "tests compare with 1 exactly inside a MySQL outer JOIN or beside a semijoin",
-            )
         # A single stage body emits no WITH, so the selected plan is not a range
         # subject there; the selected definition's own last body carries the owner.
         _need(

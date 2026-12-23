@@ -223,7 +223,7 @@ pub fn _grouping_tail(w: &mut _Writer<'_>, body: &RowBody, alias: &str) -> Raise
             if satisfying { "satisfying" } else { "where" },
             &Subject::from(&predicate.original.r#ref()),
         )?;
-        w.condition(&predicate.value, alias)?;
+        w.condition(&predicate.value, alias, where_place(body))?;
     }
     Ok(())
 }

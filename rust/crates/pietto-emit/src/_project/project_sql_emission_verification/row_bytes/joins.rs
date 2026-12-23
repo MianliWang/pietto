@@ -64,7 +64,11 @@ impl RowBytes<'_> {
                 let on = unit.join.on.as_ref().ok_or("ValueError: ON")?;
                 self.syn("condition_separator", &sub(on), " AND ")?;
             }
-            self.condition(predicate, "")?;
+            let of = match unit.membership {
+                Some(_) => Of::Rerun,
+                None => Of::Statement,
+            };
+            self.condition(predicate, "", of)?;
             written += 1;
         }
         if written == 0 {
@@ -206,10 +210,7 @@ impl RowBytes<'_> {
         // A semi JOIN that reads no column of the left input compares with 1 as in
         // `condition`.
         let outer = std::mem::take(&mut self.outer);
-        let rowless = self.family == "mysql"
-            && unit.equalities.is_empty()
-            && !captures(&right.producer)
-            && reads_only(&right.symbol, unit.predicate.iter());
+        let rowless = self.family == "mysql" && reads_no_left(unit);
         let (open, close) = match (membership, outer || membership == "exists" && rowless) {
             ("exists", true) => (" WHERE (EXISTS (", ") = 1)"),
             ("exists", false) => (" WHERE EXISTS (", ")"),

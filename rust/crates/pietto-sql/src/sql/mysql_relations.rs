@@ -5,7 +5,7 @@
 //! PostgreSQL module's with the MySQL target (`relations::validate_grouped_relation` and
 //! siblings), as the two Python modules differ only in the target they name.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use indexmap::IndexMap;
@@ -20,7 +20,7 @@ use pietto_semantic::semantic::model::DeclaredDigits;
 
 use crate::sql::expressions::{_builtin_type_name, _signed_int_literal, totals_float};
 use crate::sql::joins::{
-    MYSQL, compared_existence, full_join_key, render_conjunction_sql, render_join_sql,
+    ConditionOf, MYSQL, compared_existence, full_join_key, render_conjunction_sql, render_join_sql,
 };
 use crate::sql::mysql_ctes::{Ctes, map_fields};
 use crate::sql::mysql_expressions::{
@@ -347,9 +347,9 @@ pub fn render_mysql_relation(
         let statement: Vec<_> = found.iter().chain([relation]).collect();
         match emission.facts.statement(&statement, sources, relations) {
             Ok(relations) => dependencies = relations,
-            Err(kept) => {
+            Err(facts) => {
                 let mut again = MySqlEmission::new(emission.asof_beside_full);
-                again.facts.kept = kept;
+                again.facts = *facts;
                 return render_mysql_relation(
                     relation, sources, relations, &mut again, true, _derived,
                 );
@@ -387,7 +387,7 @@ pub fn render_mysql_relation(
     let full = relation
         .joins
         .iter()
-        .find(|join| join.kind == JoinKindIR::Full);
+        .position(|join| join.kind == JoinKindIR::Full);
     if full.is_some() && _derived.is_none() {
         // PostgreSQL's checks of each FULL JOIN, in JOIN order, come before the refusals of
         // the emulation.
@@ -411,7 +411,14 @@ pub fn render_mysql_relation(
             )));
         }
     }
+    if let Some(chain) = emission.facts.chain(relation)
+        && full.is_none_or(|full| chain <= full)
+    {
+        let sql = render_mysql_chain(relation, chain, sources, relations, _derived, emission)?;
+        return _with_dependencies(&sql, relation, &dependencies, sources, relations, emission);
+    }
     if let Some(full) = full {
+        let full = &relation.joins[full];
         let sql =
             _render_mysql_full_relation(relation, full, sources, relations, _derived, emission)?;
         return _with_dependencies(&sql, relation, &dependencies, sources, relations, emission);
@@ -496,7 +503,11 @@ pub fn render_mysql_relation(
         lines.extend(join_lines);
     }
     if let Some(filter) = &relation.filter {
-        let filter = compared_existence(&filter.expression, false, emission.nullable);
+        let filter = compared_existence(
+            &filter.expression,
+            emission.nullable,
+            ConditionOf::Statement,
+        );
         conjuncts.push(render_mysql_expression(&filter)?);
     }
     if !conjuncts.is_empty() {
@@ -709,10 +720,16 @@ pub fn _with_dependencies(
     }
     let mut sql = sql.to_owned();
     copy_reads(dependencies, &stored, &mut bodies, &mut sql);
-    if let Some(twice) = stored_read_twice(dependencies, &stored, &bodies, &sql) {
-        return Err(mysql_error(format!(
-            "Its SQL reads relation {twice} more than once, and MySQL keeps that relation in one temporary table for the whole statement: MySQL 8.4.12 loses rows of a second read once that table leaves memory. Pietto reads a copy of the relation for each of two reads, but no third, nor a copy of a relation that picks among tied rows by a limit or a row-order window, which can differ; read the relation once, or emit the statement for PostgreSQL"
-        )));
+    let rerun = &emission.facts.rerun;
+    if let Some(twice) = stored_read_twice(dependencies, &stored, rerun, &bodies, &sql) {
+        let mut message = format!(
+            "Its SQL reads relation {} more than once, and MySQL keeps that relation in one temporary table for the whole statement: MySQL 8.4.12 loses rows of a second read once that table leaves memory. Pietto reads a copy of the relation for each of two reads, but no third, nor a copy of a relation that picks among tied rows by a limit or a row-order window, which can differ; read the relation once, or emit the statement for PostgreSQL",
+            twice.name
+        );
+        if emission.facts.rerun.contains(&twice.symbol) {
+            message.push_str(". Pietto has MySQL keep it because it holds an outer JOIN or a not any(...) filter beside another JOIN, and an outer JOIN or an any(...) reads it: MySQL 8.4.12 can return wrong rows where it computes such a relation once per outer row; for further reads, declare the relation again under another name");
+        }
+        return Err(mysql_error(message));
     }
     let definitions = (dependencies.iter().zip(&bodies))
         .map(|(item, body)| format!("`{}` AS (\n{body}\n)", item.name.replace('`', "``")))
@@ -854,13 +871,14 @@ fn one_row(relation: &RelationIR) -> bool {
 /// it in one temporary table with more than one row (lane marker, round 4: such reads lose rows
 /// once the table leaves memory), once `copy_reads` wrote the copies it can. A read through a
 /// CTE that MySQL merges counts once for each read of that CTE; each CTE reads only earlier
-/// ones, and one that copies stand for is read nowhere.
+/// ones, and one that copies stand for is read nowhere. One of `rerun` comes after the others.
 fn stored_read_twice<'a>(
     dependencies: &'a [Arc<RelationIR>],
     stored: &[bool],
+    rerun: &HashSet<Arc<SymbolId>>,
     bodies: &[String],
     sql: &str,
-) -> Option<&'a str> {
+) -> Option<&'a Arc<RelationIR>> {
     let reads = |text: &str, name: &str| {
         relation_reads(text, &format!("`{}`", name.replace('`', "``"))).len()
     };
@@ -875,8 +893,9 @@ fn stored_read_twice<'a>(
         readers.push((&bodies[i], each));
     }
     (dependencies.iter().enumerate())
-        .find(|(i, item)| times[*i] > 1 && stored[*i] && !one_row(item))
-        .map(|(_, item)| item.name.as_str())
+        .filter(|(i, item)| times[*i] > 1 && stored[*i] && !one_row(item))
+        .map(|(_, item)| item)
+        .min_by_key(|item| rerun.contains(&item.symbol))
 }
 
 /// py: `sql/mysql_relations.py:369`: a relation as a CTE, or its refusal, once per emission.
@@ -1207,19 +1226,7 @@ pub fn _render_mysql_full_relation(
 ) -> SqlResultOf<String> {
     let asof_beside_full = emission.asof_beside_full;
     let ordinal = usize::try_from(full.target_input).expect("an input ordinal");
-    let prefix = RelationIR {
-        projections: Vec::new(),
-        filter: None,
-        group_keys: Vec::new(),
-        result_predicate: None,
-        named_windows: Vec::new(),
-        order_by: Vec::new(),
-        limit: None,
-        inputs: relation.inputs[..=ordinal].to_vec(),
-        joins: relation.joins[..ordinal].to_vec(),
-        ..(**relation).clone()
-    };
-    prefix.__post_init__().map_err(from_py_error)?;
+    let prefix = joined_prefix(relation, ordinal)?;
     let inputs = _join_inputs(&prefix, sources, relations, derived)?;
     let (left, _) = render_join_sql(
         &prefix,
@@ -1239,23 +1246,7 @@ pub fn _render_mysql_full_relation(
     )?;
     let key = full_join_key(full).expect("a FULL JOIN has a key");
     let binding = &relation.inputs[ordinal].binding;
-    // The derived table's name avoids each alias of the statement, without case; a later FULL
-    // JOIN's derived table reads this one and reuses it.
-    let name = match derived {
-        Some(_) => relation.source.name.clone(),
-        None => {
-            let mut used: BTreeSet<String> = _join_aliases(relation)
-                .iter()
-                .map(|alias| casefold(alias))
-                .collect();
-            generated_name(
-                std::iter::once("__pietto_full".to_owned())
-                    .chain((2..).map(|n| format!("__pietto_full{n}"))),
-                &mut used,
-            )
-            .expect("an endless candidate list always has a free name")
-        }
-    };
+    let name = derived_name(relation, relations, derived, "__pietto_full");
     let (outer, ports) = _full_outer_stage(relation, ordinal, &name).map_err(as_mysql)?;
     for field in ports.values() {
         let value_type = &field.value_type;
@@ -1271,20 +1262,7 @@ pub fn _render_mysql_full_relation(
     } else {
         ports
     };
-    let select = format!(
-        "SELECT\n{}",
-        ports
-            .iter()
-            .map(|(port, field)| {
-                Ok(format!(
-                    "    {} AS {}",
-                    render_mysql_expression(&ExpressionIR::FieldRefIR(field.clone()))?,
-                    quote_identifier(port, MYSQL_IDENTIFIER_MAX_CHARACTERS, "identifier")?
-                ))
-            })
-            .collect::<SqlResultOf<Vec<_>>>()?
-            .join(",\n")
-    );
+    let select = select_ports(&ports)?;
     let mut parts = vec![select.clone()];
     parts.extend(left);
     parts.extend(["UNION ALL".to_owned(), select]);
@@ -1320,6 +1298,103 @@ pub fn _render_mysql_full_relation(
         emission,
         false,
         Some(&full_sql),
+    )
+}
+
+/// The first inputs of a relation, through `ordinal`, and the JOINs between them.
+fn joined_prefix(relation: &RelationIR, ordinal: usize) -> SqlResultOf<RelationIR> {
+    let prefix = RelationIR {
+        projections: Vec::new(),
+        filter: None,
+        group_keys: Vec::new(),
+        result_predicate: None,
+        named_windows: Vec::new(),
+        order_by: Vec::new(),
+        limit: None,
+        inputs: relation.inputs[..=ordinal].to_vec(),
+        joins: relation.joins[..ordinal].to_vec(),
+        ..relation.clone()
+    };
+    prefix.__post_init__().map_err(from_py_error)?;
+    Ok(prefix)
+}
+
+/// The derived table's name avoids each alias of the statement, without case, and each relation of
+/// the file, as the rest of `relation` reads it by a symbol of that name; a later derived table of
+/// the same `base` that reads this one reuses it.
+fn derived_name(
+    relation: &RelationIR,
+    relations: &Relations,
+    derived: Option<&str>,
+    base: &str,
+) -> String {
+    if derived.is_some() && relation.source.name.starts_with(base) {
+        return relation.source.name.clone();
+    }
+    let mut used: BTreeSet<String> = _join_aliases(relation)
+        .iter()
+        .chain(relations.keys().map(|symbol| &symbol.name))
+        .map(|name| casefold(name))
+        .collect();
+    generated_name(
+        std::iter::once(base.to_owned()).chain((2..).map(|n| format!("{base}{n}"))),
+        &mut used,
+    )
+    .expect("an endless candidate list always has a free name")
+}
+
+/// The SELECT of a derived table's ports.
+fn select_ports(ports: &IndexMap<String, Arc<FieldRefIR>>) -> SqlResultOf<String> {
+    let ports = (ports.iter())
+        .map(|(port, field)| {
+            Ok(format!(
+                "    {} AS {}",
+                render_mysql_expression(&ExpressionIR::FieldRefIR(field.clone()))?,
+                quote_identifier(port, MYSQL_IDENTIFIER_MAX_CHARACTERS, "identifier")?
+            ))
+        })
+        .collect::<SqlResultOf<Vec<_>>>()?;
+    Ok(format!("SELECT\n{}", ports.join(",\n")))
+}
+
+/// native: the inputs before the RIGHT or FULL JOIN at `position` as one derived table that ends
+/// in a LIMIT, which the rest of the relation reads. MySQL would run them once per row of the
+/// joined input, with wrong rows (`Ctes::chains`).
+fn render_mysql_chain(
+    relation: &Arc<RelationIR>,
+    position: usize,
+    sources: &Sources,
+    relations: &Relations,
+    derived: Option<&str>,
+    emission: &mut MySqlEmission,
+) -> SqlResultOf<String> {
+    let prefix = joined_prefix(relation, position)?;
+    let (from, tests) = render_join_sql(
+        &prefix,
+        &_join_inputs(&prefix, sources, relations, derived)?,
+        &MYSQL,
+        None,
+        emission.asof_beside_full,
+        false,
+    )?;
+    let name = derived_name(relation, relations, derived, "__pietto_chain");
+    let (outer, ports) = _full_outer_stage(relation, position, &name).map_err(as_mysql)?;
+    let mut parts = vec![if ports.is_empty() {
+        "SELECT 1".to_owned()
+    } else {
+        select_ports(&ports)?
+    }];
+    parts.extend(from);
+    if !tests.is_empty() {
+        parts.push(format!("WHERE {}", render_conjunction_sql(&tests)));
+    }
+    render_mysql_relation(
+        &Arc::new(outer),
+        sources,
+        relations,
+        emission,
+        false,
+        Some(&(parts.join("\n") + _EVERY_ROW)),
     )
 }
 
@@ -1379,10 +1454,10 @@ impl FullPorts<'_> {
     }
 }
 
-/// py: `sql/mysql_relations.py:735`: the relation after its FULL JOIN `ordinal`, over its
-/// derived table `name`, and each port's field. Ports number in Python's evaluation order:
-/// projections, the JOINs from the FULL JOIN on, then filter, GROUP BY keys, HAVING, named
-/// windows and ORDER BY.
+/// py: `sql/mysql_relations.py:735`: the relation after its FULL JOIN `ordinal`, or from the JOIN
+/// that follows the input `ordinal`, over its derived table `name`, and each port's field. Ports
+/// number in Python's evaluation order: projections, the JOINs from the FULL JOIN on, then
+/// filter, GROUP BY keys, HAVING, named windows and ORDER BY.
 pub fn _full_outer_stage(
     relation: &RelationIR,
     ordinal: usize,

@@ -241,7 +241,7 @@ impl RowBytes<'_> {
         }
         if let Some(predicate) = &value.predicate {
             self.syn("exists_where", &reference, " WHERE ")?;
-            self.scalar(predicate, alias)?;
+            self.condition(predicate, alias, Of::Test)?;
         }
         self.syn(&format!("{kind}_close"), &reference, close)?;
         self.span(kind, &reference, start);

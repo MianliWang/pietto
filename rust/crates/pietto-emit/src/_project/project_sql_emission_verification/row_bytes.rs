@@ -32,8 +32,8 @@ mod values;
 mod windows;
 
 use mysql::{
-    body_facts, captures, extended_units, extended_values, reads_hold, reads_no_row, reads_only,
-    stored_rows, unmerged_bodies,
+    Of, body_facts, compared_tests, extended_units, extended_values, reads_hold, reads_no_left,
+    rerun_units, stored_rows, unmerged_bodies,
 };
 use results::direction;
 use stages::{column_label, export_subject};
@@ -123,6 +123,7 @@ pub(super) fn verify(
         // The LATERAL bodies that MySQL keeps apart end in the same LIMIT, so MySQL computes
         // none of their values again either.
         stored.extend(unmerged_bodies(units));
+        stored.extend(rerun_units(ast, units, &r.extended, &stored));
         (r.markers, _) = extended_values(ast, units, &r.extended, &stored);
         r.stored = stored;
     }
@@ -200,8 +201,8 @@ struct RowBytes<'a> {
     compared: Vec<Arc<SQLBlockRead>>,
     /// `extended_values` of a MySQL statement.
     markers: HashMap<PlanRef, Arc<StageColumn>>,
-    /// The units that end in a LIMIT which keeps every row: those of `extended_values` and
-    /// the LATERAL bodies of `unmerged_bodies`.
+    /// The units that end in a LIMIT which keeps every row: those of `extended_values`, the
+    /// LATERAL bodies of `unmerged_bodies` and the CTEs of `rerun_units`.
     stored: HashSet<Unit>,
     /// The CTE whose body is read (the final body: the CTE count), each CTE's position by its
     /// name, and the CTEs that each body reads by name or by a copy of their SQL.

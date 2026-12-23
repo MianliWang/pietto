@@ -482,6 +482,10 @@ pub const _ACTIONS: &[(&str, &str)] = &[
         "Select a column of this relation that is never None for a row that exists, such as its table's key, so that the outer JOIN tests that column and the relation needs no LIMIT 18446744073709551615, or read it at most twice, or emit it for PostgreSQL: MySQL 8.4.12 keeps the limited relation in one temporary table for the whole statement and loses rows of a second read once that table leaves memory, so Pietto gives each of two reads its own copy of the relation.",
     ),
     (
+        "outer_join_chain_read_limit_exceeded",
+        "Read this relation at most twice in the statement (once if it picks among tied rows or its SQL holds a parameter), where a FULL JOIN reads each of its inputs twice. Declare it again under another name for further reads, filter by the parameter in a let that the JOIN reads, or emit the statement for PostgreSQL: MySQL 8.4.12 can return wrong rows where it computes a relation with an outer JOIN or a not any filter beside another JOIN once per row of an outer JOIN, any, in, exists or let that reads it, so Pietto has MySQL compute the relation once and gives each of two reads its own copy.",
+    ),
+    (
         "window_aggregate_not_admitted",
         "For a MySQL sum or avg window use a direct signed Int field. Check this aggregate window for PostgreSQL.",
     ),

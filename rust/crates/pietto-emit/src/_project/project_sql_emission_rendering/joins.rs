@@ -76,7 +76,12 @@ pub fn _join_condition(w: &mut _Writer<'_>, unit: &JoinBody) -> Raises<()> {
             let on = unit.on().ok_or_else(|| unrenderable("JOIN predicate"))?;
             w.syntax(" AND ", "condition_separator", &Subject::from(&on))?;
         }
-        w.condition(predicate, "")?;
+        let place = if unit.membership.is_some() {
+            Place::Rerun
+        } else {
+            Place::Once
+        };
+        w.condition(predicate, "", place)?;
         written += 1;
     }
     if written == 0 {
@@ -227,11 +232,7 @@ fn join_arm(w: &mut _Writer<'_>, unit: &JoinBody, kind: AuthoredJoinKind) -> Rai
     // that reads no column of the left input is compared too, as `condition` compares such a
     // test.
     let outer = std::mem::take(&mut w.outer);
-    let rowless = w.family() == "mysql"
-        && unit.equalities.is_empty()
-        && !captures(&right.producer)
-        && reads_only(&right.symbol, unit.predicate.iter());
-    let compared = outer || membership == "exists" && rowless;
+    let compared = outer || w.family() == "mysql" && membership == "exists" && rowless(unit);
     let open = match membership {
         "exists" if compared => " WHERE (EXISTS (",
         "exists" => " WHERE EXISTS (",

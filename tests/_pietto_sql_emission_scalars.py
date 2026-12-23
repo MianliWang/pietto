@@ -490,18 +490,22 @@ class _Scalars(_State):
             ]
         return []
 
-    def condition_parse(self, block, port_kind="stage_port"):
-        """The condition of an ON or a WHERE."""
+    def condition_parse(self, block, port_kind="stage_port", place="once"):
+        """The condition of an ON or a WHERE that MySQL runs `once`, of a `test`, or of an
+        ON or a WHERE in SQL that MySQL may `rerun` for each outer row."""
+        begin = len(self.compared_tests)
         node = self.row_parse(block, port_kind)
+        test = place == "test"
         self.conditions.append(
             (
                 self.semijoins(node),
-                [*self.compared_tests],
-                self.condition_cte[0],
-                self.outer_on[0],
+                self.compared_tests[begin:],
+                None if test else self.condition_cte[0],
+                not test and self.outer_on[0],
+                place,
             )
         )
-        self.compared_tests.clear()
+        del self.compared_tests[begin:]
         return node
 
     def _row_parse(self, block, port_kind="stage_port", repeated=False):
@@ -1185,7 +1189,7 @@ class _Scalars(_State):
                         "port_kind": "source_port" if scan else "result_port",
                     }
                 )
-                predicate = self.row_parse(block, port_kind)
+                predicate = self.condition_parse(block, port_kind, "test")
                 self.any_frames.pop()
                 correlated = {"scan": scan, "predicate": predicate}
             _need(

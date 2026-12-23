@@ -33,6 +33,7 @@ use crate::sql::expressions::{
 use crate::sql::failures::{
     MYSQL_DATE_RAISE, MYSQL_FLOAT_DIVISION_BY_ZERO, MYSQL_FLOAT_UNDERFLOW, mysql_raise,
 };
+use crate::sql::joins::{ConditionOf, compared_existence};
 use crate::sql::mysql_render::{mysql_error, quote, quote_qualified_identifier, render_literal};
 use crate::sql::postgres::OUTPUT_LIMIT_BYTES;
 use crate::sql::relations::{Relations, source_order};
@@ -321,7 +322,8 @@ fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String
                     parts
                 }
             };
-            let predicate = _render_mysql_expression(&exists.predicate, false)?;
+            let predicate = compared_existence(&exists.predicate, false, ConditionOf::Any);
+            let predicate = _render_mysql_expression(&predicate, false)?;
             return Ok(format!(
                 "EXISTS (SELECT 1 FROM {} AS {} WHERE {predicate})",
                 quote_qualified_identifier(&parts)?,

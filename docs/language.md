@@ -718,6 +718,10 @@ the plain SQL:
   beside a window where its only aggregates are `count_distinct` and it has no
   JOIN, as MySQL may count each as 0 there.
 
+The same LIMIT ends a relation, or a derived table `__pietto_chain`, with
+[an outer JOIN or a `not any` filter beside another JOIN](#mysql-relations-with-an-outer-join-and-another-join)
+that MySQL would run once per row of its reader.
+
 MySQL computes a relation that ends with that LIMIT as a whole before the query
 reads it, without the indexes of its tables. If the query needs few rows of a
 large relation, filter the relation itself.
@@ -2177,9 +2181,14 @@ o in orders)`, `exists name` or `3 in name`, also over a capturing let that
 reads none of its captured fields, MySQL 8.4 loses the conditions of the other
 semijoins of that ON or WHERE, so MySQL SQL writes such a positive test in that
 form in every ON and WHERE and before a later JOIN, single files included;
-MySQL evaluates it once. A test under `or` and every other place keep the
-plain form, and so do `not any(...)` and `not in` outside the outer JOIN places
-above.
+MySQL evaluates it once. A `not any(...)` or `not in` has that form too where an
+`any(...)`, `exists` or `in` in the plain form must hold beside it, in the
+condition of another test or in the `where` of a `let` that captures a row:
+MySQL can run such a condition again for each outer row, and then gives wrong
+rows for an antijoin beside a semijoin
+([why](#mysql-relations-with-an-outer-join-and-another-join)). A test under `or`
+and every other place keep the plain form, and so does every other
+`not any(...)` and `not in`.
 
 Before a later JOIN, WHERE is restricted to ordered conjunctions of positive
 or negative ANY tests:
@@ -2755,8 +2764,8 @@ exits 1.
 
 MySQL has no FULL JOIN. For one inside these limits, MySQL `emit-sql` writes
 the inputs through it as a derived table `__pietto_full`, or the first of
-`__pietto_full2`, `__pietto_full3`, ... that no input or `any` alias of the
-statement takes in any case: the LEFT JOIN of its condition, then UNION ALL the RIGHT JOIN rows whose first earlier-input
+`__pietto_full2`, `__pietto_full3`, ... that no relation of the file and no input
+or `any` alias of the statement takes in any case: the LEFT JOIN of its condition, then UNION ALL the RIGHT JOIN rows whose first earlier-input
 key is NULL. Every key of a matched pair is non-NULL, so those are exactly the
 unmatched rows of its own input, and the derived table holds every row and
 duplicate a FULL JOIN holds. It carries each field that the rest of the
@@ -2864,6 +2873,11 @@ plan. They matter only where a session or the server turns one off, as MySQL
 - With `firstmatch=off` it gives wrong rows for a `NOT EXISTS` condition that it
   plans as a semijoin.
 
+The hint does not cover `subquery_to_derived`, which is off by default: with it
+on, MySQL 8.4.12 gave wrong rows, or failed with error 1815 or 3973, for some
+statements with an `any` or `not any`. Leave it off in a session that runs
+Pietto's SQL.
+
 The hint holds for that statement alone, needs no privilege and changes no
 session. In a measurement at a default session, 684 of 684 statements kept
 their plan, and 1,063 statements took 1.00 to 1.03 times as long with the hint
@@ -2896,6 +2910,77 @@ relation that MySQL stores. Only an account with `SESSION_VARIABLES_ADMIN` or
 `mysql_rows` route refuses such a session
 ([MySQL rows](execution.md#mysql-rows)); SQL that you run yourself has no such
 check.
+
+### MySQL relations with an outer JOIN and another JOIN
+
+MySQL 8.4.12 can return wrong rows, without an error, where it runs the JOINs of
+a relation again for each row of the relation that reads it. When the JOINs
+hold an outer JOIN, or a `not any(...)` or `not in` filter, which MySQL runs as an
+antijoin, and at least one other JOIN, the first row of a run can be the last one
+of the run before, so rows are repeated or lost. Here one of two people, of a
+team other than 3, came twice:
+
+```pietto
+shape Person:
+    id: Int
+    team: Int
+
+shape Item:
+    id: Int
+
+source people: Person = mysql.table("people")
+
+source teams: Item = mysql.table("teams")
+
+source scores: Item = mysql.table("scores")
+
+table scored:
+    from teams
+    let top = teams
+    left join top on teams.id == 3
+    inner join scores on teams.id == scores.id
+    select id = teams.id, top_id = top.id
+
+query result:
+    from people
+    let s = scored
+    left join s on s.id == people.team
+    select id = people.id, top_id = s.top_id
+```
+
+On MySQL, `emit-sql` therefore ends such a relation in
+`LIMIT 18446744073709551615`, which keeps every row, and MySQL computes the
+relation once, before the statement reads it. It does so where one of these reads
+the relation:
+
+- an outer JOIN, on a side whose fields it leaves `None`;
+- an `any` or `exists` test, or its `not`, that reads a field of the outer row,
+  and every `in` and `not in` whose operand reads a field, which MySQL may run
+  once per outer row;
+- a `let` that captures its row.
+
+The JOINs count as MySQL runs them: with those of each relation that MySQL merges
+into the relation, and with a test that an ON or a WHERE requires, such as
+`where any(...)`, as a JOIN. A second test inside the `any(...)` that reads the
+relation counts too. A `not any(...)` or `not in` that an ON or a WHERE requires
+counts as an antijoin, and so needs another JOIN beside it, or an outer JOIN in
+what it reads: `where not any(...)` alone, or two of them, keeps the relation's
+SQL, and so does an outer JOIN alone. A relation with an output such as
+`known = exists ids`, which reads no column of its row, counts as one that MySQL
+merges.
+
+In a single file, the inputs before a `right join` or `full join` stand on such a
+side of their own relation. Where their JOINs have that shape, MySQL SQL reads
+them from a derived table `__pietto_chain`, or the first of `__pietto_chain2`,
+`__pietto_chain3`, ... that no relation of the file and no input or `any` alias
+of the statement takes, which ends in the same LIMIT and holds each field that
+the rest of the relation reads as a column `<derived table>_<n>`.
+
+A statement that reads such a relation twice reads two copies of it, and one that
+reads it more often is refused
+([below](#mysql-relations-that-a-statement-reads-twice)). The form does not depend
+on indexes, which Pietto does not know: a primary key on the column of the inner
+JOIN prevented the wrong rows in all measurements, but another index did not.
 
 ### MySQL relations that a statement reads twice
 
@@ -2943,7 +3028,14 @@ at most one row, an aggregate without `group by` or an empty `values`, is read
 by name. Read the relation at most twice, or emit the statement for
 PostgreSQL. A relation that has only Pietto's own LIMIT (above) reports
 `outer_relation_read_limit_exceeded`: select its key as well, so that the
-JOIN tests that column instead.
+JOIN tests that column instead. One whose
+[JOINs](#mysql-relations-with-an-outer-join-and-another-join) need the LIMIT
+reports `outer_join_chain_read_limit_exceeded`, whether or not it selects its key:
+read it at most twice, and declare the relation again under another name for
+further reads. A FULL JOIN of a project reads each of its inputs twice. Where a
+parameter in the ON or WHERE of an input prevents the second copy, filter by the
+parameter in a [`let`](#relation-blocks-in-projects) before `from`, and join that
+`let` instead.
 
 ### Backward asof JOIN
 
@@ -5399,7 +5491,7 @@ an `on`: `where (moved < limit_on) if year(due) < 9999 else False`.
 
 Over a DuckDB source, a query that reads the source itself, as this one does,
 refuses the conditional and `year(due) < 9999` (PIE-B1003
-`duckdb_filter_not_admitted`). Put a table between them that selects the source's
+`filter_predicate_not_admitted`). Put a table between them that selects the source's
 fields, or write `where due < "9999-01-01"` for a shift in `select`, which such a
 query admits and PostgreSQL and MySQL projects refuse.
 

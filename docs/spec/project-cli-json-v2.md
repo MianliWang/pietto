@@ -982,7 +982,9 @@ additive `ranges` roles are the `syntax` roles `null_extension_open` (`IF(`),
 `null_extension_qualifier`, `null_extension_then` (` IS NULL, NULL, `) and
 `null_extension_close` (`)`) and the `identifier` roles `null_extension_scope`
 and `null_extension_column`. A relation that has no column to test ends in the
-`syntax` role `every_row` (` LIMIT 18446744073709551615`).
+`syntax` role `every_row` (` LIMIT 18446744073709551615`), and so does one with
+[an outer JOIN or a `not any` filter beside another JOIN](../language.md#mysql-relations-with-an-outer-join-and-another-join)
+that MySQL would run once per row of its reader.
 
 A MySQL project that reads twice a relation that MySQL stores in one temporary
 table writes each read as a copy of the relation's SQL

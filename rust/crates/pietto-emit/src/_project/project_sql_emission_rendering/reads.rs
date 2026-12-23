@@ -39,7 +39,7 @@ impl<'a> _Writer<'a> {
         self.block_producer(target, kind, &use_ref)?;
         if let Some(predicate) = &value.predicate {
             self.syntax(" WHERE ", "exists_where", &reference)?;
-            self.scalar(predicate, alias)?;
+            self.condition(predicate, alias, Place::Test)?;
         }
         let close = if compared { ") = 1)" } else { ")" };
         self.syntax(close, &format!("{kind}_close"), &reference)?;

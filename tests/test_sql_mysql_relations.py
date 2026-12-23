@@ -791,3 +791,230 @@ def test_mysql_merges_a_quotient_that_a_chain_of_lets_reads(tmp_path: Path) -> N
     run = cli_public.emit_sql(tmp_path, source, "mysql", "--format", "json")
     assert run.code == 0, run.json
     assert not any("LIMIT" in item["sql"] for item in run.json["artifacts"])
+
+
+CHAINED = """table alone:
+    from users
+    let x = users
+    left join x on users.age == 3
+    select:
+        age = users.age
+        other = x.age
+table chained:
+    from users
+    let x = users
+    left join x on users.age == 3
+    let r = users
+    inner join r on users.age == r.age
+    select:
+        age = users.age
+        other = x.age
+table tested:
+    from users
+    let x = users
+    left join x on users.age == 3
+    where any(r.age == users.age for r in users)
+    select:
+        age = users.age
+        other = x.age
+table above:
+    from users
+    let c = chained
+    left join c on c.age == users.age
+    select:
+        age = users.age
+        other = c.other
+table filtered:
+    from users
+    let r = users
+    inner join r on users.age == r.age
+    where not any(z.age == users.age for z in users)
+    select:
+        age = users.age
+        other = r.age
+table matched:
+    from users
+    let r = users
+    inner join r on users.age == r.age and any(l.age == users.age for l in alone)
+    select:
+        age = users.age
+        other = r.age
+table asking:
+    from users
+    where any(l.age == users.age for l in alone)
+    let r = users
+    inner join r on users.age == r.age
+    select:
+        age = users.age
+        other = r.age
+"""
+READ = "    select:\n        a = users.age\n"
+LEFT = "    from users\n    let c = {}\n    left join c on c.age == users.age\n"
+ANY = "    from users\n    where {}any(c.age == users.age{} for c in {})\n" + READ
+
+
+@pytest.mark.parametrize(
+    ("body", "limits"),
+    [
+        pytest.param(LEFT.format("chained") + READ, 1, id="left"),
+        pytest.param(
+            LEFT.format("chained").replace("left", "full") + READ, 3, id="full"
+        ),
+        pytest.param(
+            LEFT.format("chained").replace("left", "inner") + READ, 0, id="inner"
+        ),
+        pytest.param(LEFT.format("alone") + READ, 0, id="outer join alone"),
+        pytest.param(
+            "    from users\n    where not any(c.age == users.age for c in chained)\n"
+            + READ,
+            1,
+            id="not any",
+        ),
+        pytest.param(
+            "    from users\n    where any(c.age == 1 for c in chained)\n" + READ,
+            0,
+            id="any without the outer row",
+        ),
+        pytest.param(
+            "    from users\n    where not any(c.age == users.age and"
+            " any(r.age == c.age for r in users) for c in alone)\n" + READ,
+            1,
+            id="any inside the any",
+        ),
+        pytest.param(ANY.format("", "", "tested"), 1, id="any in its where"),
+        pytest.param(ANY.format("not ", "", "matched"), 1, id="any in its on"),
+        pytest.param(ANY.format("not ", "", "asking"), 1, id="any before its join"),
+        # A relation that ends in the LIMIT brings its reader no JOIN.
+        pytest.param(LEFT.format("above") + READ, 1, id="over a computed one"),
+        # A `not any` is an antijoin: it needs a JOIN beside it, or an outer JOIN in what it
+        # reads.
+        pytest.param(ANY.format("", "", "filtered"), 1, id="not any in its where"),
+        pytest.param(LEFT.format("filtered") + READ, 0, id="compared not any"),
+        pytest.param(
+            ANY.format("", " and not any(r.other == c.age for r in alone)", "users"),
+            1,
+            id="not any inside the any",
+        ),
+        pytest.param(
+            LEFT.format("chained") + "    let d = chained\n"
+            "    left join d on d.age == users.age\n" + READ,
+            3,
+            id="two reads",
+        ),
+        pytest.param(
+            LEFT.format("chained") + "    let d = chained\n"
+            "    left join d on d.age == users.age\n"
+            "    let e = chained\n    left join e on e.age == users.age\n" + READ,
+            None,
+            id="three reads",
+        ),
+    ],
+)
+def test_mysql_computes_once_a_relation_that_it_would_run_again(
+    tmp_path: Path, body: str, limits: int | None
+) -> None:
+    """MySQL 8.4.12 can return wrong rows where it runs the SQL of a relation with an
+    outer JOIN or a `not any` filter beside another JOIN, a required `any` among them, once
+    per row of an outer JOIN or an `any` that reads it: such a relation ends in a LIMIT that keeps every
+    row, as does each copy of it for two reads, and a third read is refused."""
+    source = f"{SOURCE}{CHAINED}query result:\n{body}"
+    run = cli_public.emit_sql(tmp_path, source, "mysql", "--format", "json")
+
+    if limits is None:
+        (message,) = [item["message"] for item in run.json["diagnostics"]]
+        assert "Its SQL reads relation chained more than once" in message
+        assert "where it computes such a relation once per outer row" in message
+        assert "declare the relation again under another name" in message
+        return
+    assert run.code == 0, run.json
+    sql = run.json["artifacts"][-1]["sql"]
+    assert sql.count("\nLIMIT 18446744073709551615\n)") == limits
+
+
+@pytest.mark.parametrize(
+    ("joins", "chains"),
+    [
+        pytest.param("right join p on users.age == p.age", 1, id="right"),
+        pytest.param("full join p on users.age == p.age", 2, id="full"),
+        pytest.param("left join p on users.age == p.age", 0, id="left"),
+        pytest.param(
+            "right join p on users.age == p.age\n    let s = users\n"
+            "    inner join s on s.age == p.age\n    let t = users\n"
+            "    right join t on t.age == s.age",
+            2,
+            id="two chains",
+        ),
+    ],
+)
+def test_mysql_computes_once_the_inputs_before_a_right_or_full_join(
+    tmp_path: Path, joins: str, chains: int
+) -> None:
+    """MySQL runs the inputs before a RIGHT JOIN once per row of the joined one, so where
+    they hold an outer JOIN and another JOIN they are one derived table that ends in the
+    LIMIT: once in the SQL, or in each branch of a FULL JOIN's emulation. The JOINs after
+    it can need another, which reads the first. An alias keeps the table's name free."""
+    alias = "__pietto_chain" if chains == 1 else "r"
+    source = (
+        f"{SOURCE}query result:\n    from users\n    let x = users\n"
+        f"    left join x on users.age == 3\n    let {alias} = users\n"
+        f"    inner join {alias} on users.age == {alias}.age\n    let p = users\n"
+        f"    {joins}\n    select:\n        a = x.age\n        b = p.age\n"
+    )
+    run = cli_public.emit_sql(tmp_path, source, "mysql", "--format", "json")
+
+    assert run.code == 0, run.json
+    sql = run.json["artifacts"][-1]["sql"]
+    name = "__pietto_chain2" if chains == 1 else "__pietto_chain"
+    assert sql.count(f"\nLIMIT 18446744073709551615\n) AS `{name}`\n") == chains
+    assert sql.count(") AS `__pietto_full`") == joins.startswith("full")
+
+
+@pytest.mark.parametrize(
+    ("condition", "compared"),
+    [
+        pytest.param("not any(r.age == c.age for r in users)", 0, id="alone"),
+        pytest.param(
+            "not any(r.age == c.age for r in users) and any(r.age == c.age for r in users)",
+            1,
+            id="beside an any",
+        ),
+    ],
+)
+def test_mysql_compares_a_not_any_beside_an_any_that_it_may_run_again(
+    tmp_path: Path, condition: str, compared: int
+) -> None:
+    """MySQL 8.4.12 returns wrong rows too where it runs the antijoin of a `not any` beside
+    the semijoin of an `any` once per outer row: in a test's own condition, which no
+    relation holds, the `not any` compares with 1, so MySQL makes no antijoin of it."""
+    body = ANY.format("", f" and {condition}", "users")
+    run = cli_public.emit_sql(
+        tmp_path, f"{SOURCE}query result:\n{body}", "mysql", "--format", "json"
+    )
+
+    assert run.code == 0, run.json
+    sql = run.json["artifacts"][-1]["sql"]
+    assert sql.count(") = 1)") == compared
+
+
+@pytest.mark.parametrize("name", ["__pietto_chain", "__pietto_full"])
+@pytest.mark.parametrize("join", ["right", "full"])
+def test_mysql_derived_tables_take_no_name_of_a_relation(
+    tmp_path: Path, name: str, join: str
+) -> None:
+    """A file may name a relation as Pietto names its derived tables: they take the next
+    free name, also in a statement that does not read that relation."""
+    shape = (
+        "    from users\n    let x = users\n    left join x on users.age == 3\n"
+        "    let r = users\n    inner join r on users.age == r.age\n"
+    )
+    source = (
+        f"{SOURCE}table {name}:\n{shape}{READ}query result:\n{shape}    let f = users\n"
+        f"    full join f on f.age == users.age\n    let p = users\n"
+        f"    {join} join p on users.age == p.age\n{READ}"
+    )
+    run = cli_public.emit_sql(tmp_path, source, "mysql", "--format", "json")
+
+    assert run.code == 0, run.json
+    sql = run.json["artifacts"][-1]["sql"]
+    assert f") AS `{name}2`" in sql
+    assert f") AS `{name}`" not in sql

@@ -77,39 +77,18 @@ impl RowBytes<'_> {
         Ok(())
     }
 
-    /// The condition of an ON or a WHERE. Inside an outer JOIN a MySQL semijoin or antijoin
+    /// The condition of an ON, a WHERE or a test. Inside an outer JOIN a MySQL semijoin or antijoin
     /// gives wrong rows, and MySQL makes one of each existence or membership test that is a
     /// conjunct of the condition once each NOT is pushed in. Beside the semijoin of a test
-    /// that reads no outer row, the other semijoins lose their conditions.
-    pub(super) fn condition(&mut self, value: &RowValue, alias: &str) -> Check<()> {
-        let mysql = self.family == "mysql";
-        let mut pending: Vec<_> = mysql.then_some((value, true)).into_iter().collect();
-        while let Some((value, holds)) = pending.pop() {
-            match value {
-                RowValue::SQLBlockRead(read) => {
-                    let semijoin = if holds {
-                        &["exists", "in"][..]
-                    } else {
-                        &["not_in"]
-                    };
-                    let kind = read.kind.as_str();
-                    if self.outer && ["exists", "in", "not_in"].contains(&kind)
-                        || semijoin.contains(&kind) && reads_no_row(read)
-                    {
-                        self.compared.push(read.clone());
-                    }
+    /// that reads no outer row, the other semijoins lose their conditions. In SQL that MySQL may
+    /// run again for each outer row, an antijoin beside a semijoin repeats and loses rows.
+    pub(super) fn condition(&mut self, value: &RowValue, alias: &str, of: Of) -> Check<()> {
+        if self.family == "mysql" {
+            let outer = self.outer && of != Of::Test;
+            for (read, _, compared) in compared_tests(self.ast, value, of) {
+                if outer || compared {
+                    self.compared.push(read);
                 }
-                RowValue::SQLOperation(v) if v.kind == "not" => {
-                    pending.extend(v.operands.iter().map(|operand| (operand, !holds)));
-                }
-                RowValue::SQLOperation(v)
-                    if v.kind == "logical"
-                        && v.original.operator(self.ast)
-                            == Some(if holds { "and" } else { "or" }) =>
-                {
-                    pending.extend(v.operands.iter().map(|operand| (operand, holds)));
-                }
-                _ => {}
             }
         }
         self.scalar(value, alias)

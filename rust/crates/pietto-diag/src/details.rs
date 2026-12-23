@@ -325,6 +325,7 @@ pub const WORDS: &[Word] = &[
     word("order_expression_not_admitted", &["PIE-B1003"], &[]),
     word("order_key_not_admitted", &["PIE-B1003"], &[]),
     word("order_key_storage_not_admitted", &["PIE-B1003"], &[]),
+    word("outer_join_chain_read_limit_exceeded", &["PIE-B1003"], &[]),
     word("outer_relation_read_limit_exceeded", &["PIE-B1003"], &[]),
     word("output_evidence_missing", &["PIE-B1003"], &[]),
     word("output_label_unrepresentable", &["PIE-B1002"], &[]),

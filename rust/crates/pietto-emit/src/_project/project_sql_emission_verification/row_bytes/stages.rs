@@ -280,7 +280,13 @@ impl RowBytes<'_> {
             let satisfying = body.block.kind().value() == "satisfying";
             let role = if satisfying { "satisfying" } else { "where" };
             self.syn(role, &sub(&predicate.original.r#ref()), " WHERE ")?;
-            self.condition(&predicate.value, alias)?;
+            // The body of a let that captures a row has no name.
+            let of = if body.symbol.is_none() && !body.r#final {
+                Of::Rerun
+            } else {
+                Of::Statement
+            };
+            self.condition(&predicate.value, alias, of)?;
         }
         Ok(())
     }

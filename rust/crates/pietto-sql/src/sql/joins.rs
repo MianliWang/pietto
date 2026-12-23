@@ -5,8 +5,8 @@
 use std::sync::Arc;
 
 use pietto_ir::ir::model::{
-    _field_refs, _input_of, BinaryIR, ComparisonIR, ExpressionIR, FieldRefIR, JoinIR, JoinKindIR,
-    LiteralIR, RelationIR, StaticValue, TypeKindIR, UnaryIR,
+    _field_refs, _input_of, BinaryIR, ComparisonIR, ExistsIR, ExpressionIR, FieldRefIR, JoinIR,
+    JoinKindIR, LiteralIR, RelationIR, StaticValue, TypeKindIR, UnaryIR,
 };
 
 use crate::sql::expressions::{refuse_text_null_condition, render_expression_sql};
@@ -118,7 +118,12 @@ pub fn render_join_sql(
             conjuncts.push(if target.native_full {
                 (target.render)(condition)?
             } else {
-                (target.render)(&compared_existence(condition, false, outer && on))?
+                let of = if _exists_keyword(kind).is_none() {
+                    ConditionOf::Statement
+                } else {
+                    ConditionOf::Rerun
+                };
+                (target.render)(&compared_existence(condition, outer && on, of))?
             });
         }
         let joined = &inputs[join.target_input as usize];
@@ -156,9 +161,7 @@ pub fn render_join_sql(
         }
         if let Some(keyword) = _exists_keyword(kind) {
             // A semijoin that reads no earlier input is compared too (see `compared_existence`).
-            let rowless = join.hops.is_empty()
-                && (_field_refs(&join.condition.iter().collect::<Vec<_>>()).iter())
-                    .all(|field| _input_of(field) == Some(join.target_input));
+            let rowless = rowless(join);
             let test = format!(
                 "(SELECT 1 FROM {joined} WHERE {})",
                 render_conjunction_sql(&conjuncts)
@@ -189,15 +192,79 @@ pub fn render_join_sql(
     Ok((lines, pending))
 }
 
-/// A MySQL condition with `= 1` after each existence test that MySQL would make a semijoin or an
-/// antijoin (a conjunct, once each NOT is pushed in) inside an outer JOIN, and after each positive
-/// one that reads no outer row anywhere. Inside an outer JOIN MySQL 8.4 loses the other conditions
-/// of a semijoin, repeats the rows that match more than once, or applies to the JOIN an equality
-/// that it takes from an antijoin; beside the semijoin of a test that reads no outer row it loses
-/// the conditions of the other semijoins.
-pub fn compared_existence(condition: &ExpressionIR, negated: bool, outer: bool) -> ExpressionIR {
+/// Whether a SEMI or ANTI JOIN reads no earlier input.
+pub fn rowless(join: &JoinIR) -> bool {
+    join.hops.is_empty()
+        && (_field_refs(&join.condition.iter().collect::<Vec<_>>()).iter())
+            .all(|field| _input_of(field) == Some(join.target_input))
+}
+
+/// What a condition belongs to: an ON or a WHERE that MySQL runs once, an `any`, or a SEMI or ANTI
+/// JOIN, which MySQL may run once per outer row as it may an `any`.
+#[derive(Clone, Copy, PartialEq)]
+pub enum ConditionOf {
+    Statement,
+    Any,
+    Rerun,
+}
+
+/// The existence tests that MySQL would make semijoins (true) or antijoins: the conjuncts of a
+/// condition once each NOT is pushed in.
+fn conjunct_tests(condition: &ExpressionIR) -> Vec<(&Arc<ExistsIR>, bool)> {
+    let (mut found, mut pending) = (Vec::new(), vec![(condition, true)]);
+    while let Some((item, holds)) = pending.pop() {
+        match item {
+            ExpressionIR::ExistsIR(test) => found.push((test, holds)),
+            ExpressionIR::UnaryIR(node) if node.operator == "not" => {
+                pending.push((&node.operand, !holds));
+            }
+            ExpressionIR::BinaryIR(node) if node.operator == if holds { "and" } else { "or" } => {
+                pending.extend([(&node.left, holds), (&node.right, holds)]);
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// Which `conjunct_tests` of a condition outside an outer JOIN compare with 1, so that MySQL joins
+/// them not: a semijoin that reads no outer row, but in an `any`, and an antijoin beside another
+/// semijoin where MySQL may run the two once per outer row.
+fn compares(condition: &ExpressionIR, of: ConditionOf) -> impl Fn(&ExistsIR, bool) -> bool {
+    let alone = move |test: &ExistsIR| of != ConditionOf::Any && test.captures.is_empty();
+    let beside = of != ConditionOf::Statement
+        && (conjunct_tests(condition).iter()).any(|(test, semijoin)| *semijoin && !alone(test));
+    move |test, semijoin| if semijoin { alone(test) } else { beside }
+}
+
+/// The `conjunct_tests` of a condition outside an outer JOIN that MySQL joins.
+pub fn joined_tests(condition: &ExpressionIR, of: ConditionOf) -> Vec<(&Arc<ExistsIR>, bool)> {
+    let compares = compares(condition, of);
+    let mut found = conjunct_tests(condition);
+    found.retain(|(test, semijoin)| !compares(test, *semijoin));
+    found
+}
+
+/// A MySQL condition with `= 1` after each existence test that MySQL would join inside an outer
+/// JOIN, and after each other one that `compares`. Inside an outer JOIN MySQL 8.4 loses the other
+/// conditions of a semijoin, repeats the rows that match more than once, or applies to the JOIN an
+/// equality that it takes from an antijoin; beside the semijoin of a test that reads no outer row it
+/// loses the conditions of the other semijoins; and an antijoin beside a semijoin can lose and
+/// repeat rows where it runs once per outer row (`mysql_ctes::misruns`).
+pub fn compared_existence(condition: &ExpressionIR, outer: bool, of: ConditionOf) -> ExpressionIR {
+    let compares = compares(condition, of);
+    compared(condition, true, &|test, semijoin| {
+        outer || compares(test, semijoin)
+    })
+}
+
+fn compared(
+    condition: &ExpressionIR,
+    holds: bool,
+    compares: &dyn Fn(&ExistsIR, bool) -> bool,
+) -> ExpressionIR {
     match condition {
-        ExpressionIR::ExistsIR(test) if outer || !negated && test.captures.is_empty() => {
+        ExpressionIR::ExistsIR(test) if compares(test, holds) => {
             ExpressionIR::ComparisonIR(Arc::new(ComparisonIR {
                 span: test.span.clone(),
                 value_type: test.value_type.clone(),
@@ -212,14 +279,14 @@ pub fn compared_existence(condition: &ExpressionIR, negated: bool, outer: bool) 
         }
         ExpressionIR::UnaryIR(node) if node.operator == "not" => {
             ExpressionIR::UnaryIR(Arc::new(UnaryIR {
-                operand: compared_existence(&node.operand, !negated, outer),
+                operand: compared(&node.operand, !holds, compares),
                 ..(**node).clone()
             }))
         }
-        ExpressionIR::BinaryIR(node) if node.operator == if negated { "or" } else { "and" } => {
+        ExpressionIR::BinaryIR(node) if node.operator == if holds { "and" } else { "or" } => {
             ExpressionIR::BinaryIR(Arc::new(BinaryIR {
-                left: compared_existence(&node.left, negated, outer),
-                right: compared_existence(&node.right, negated, outer),
+                left: compared(&node.left, holds, compares),
+                right: compared(&node.right, holds, compares),
                 ..(**node).clone()
             }))
         }

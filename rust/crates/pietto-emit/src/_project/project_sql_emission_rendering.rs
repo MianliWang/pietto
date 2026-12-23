@@ -31,8 +31,8 @@ use crate::_project::project_sql_emission_aggregation::{
     self as grouping, AggregateStage, AggregateValueColumn, StageKey,
 };
 use crate::_project::project_sql_emission_ast::{
-    Producer, RowBody, RowColumn, SQLSymbol, Scan, Unit, inline_body, inline_chain, inline_values,
-    spliced_value_nodes, unit_column,
+    Producer, RowBody, RowColumn, SQLSymbol, Scan, Unit, ValueRoot, inline_body, inline_chain,
+    inline_values, row_value_roots, spliced_value_nodes, unit_column,
 };
 use crate::_project::project_sql_emission_contract::{
     CompiledPreparedEmission, PreparedEmission, emission_origin_subjects,
@@ -82,11 +82,12 @@ pub use calls::now;
 pub use collect::{_carriers, _collect_lateral, _ordinal, _unnest_rows};
 pub use joins::{_join_condition, _join_relation, _join_select};
 pub use mysql::{
-    MYSQL_EVERY_ROW_READ_TWICE, MYSQL_STORED_READ_TWICE, MYSQL_TIED_WINDOWS, mysql_repeated_read,
+    MYSQL_EVERY_ROW_READ_TWICE, MYSQL_JOIN_CHAIN_READ_LIMIT, MYSQL_STORED_READ_TWICE,
+    MYSQL_TIED_WINDOWS, mysql_repeated_read,
 };
 use mysql::{
-    captures, lateral_body, limited, mysql_copies, null_extensions, nullable_units, reads_only,
-    semijoins, uncorrelated,
+    Place, lateral_body, limited, mysql_copies, null_extensions, nullable_units, rowless,
+    split_tests, where_place,
 };
 pub use results::_result_select;
 use results::direction;
@@ -252,7 +253,7 @@ pub struct _Writer<'a> {
     markers: HashMap<PlanRef, Arc<StageColumn>>,
     /// The units that a LIMIT keeps MySQL from merging, so that it pushes no condition into them
     /// and computes none of their values again for a missing row: those of `null_extensions`,
-    /// among them the LATERAL bodies of `unmerged_lets`.
+    /// among them the LATERAL bodies of `unmerged_lets` and the CTEs of `rerun_relations`.
     stored: HashSet<Unit>,
     /// `nullable_units` of a MySQL statement, and its `mysql_copies`.
     nullable: HashSet<Unit>,

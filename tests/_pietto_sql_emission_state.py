@@ -139,6 +139,7 @@ class _State:
     originals: Any
     origins: Any
     outer_on: Any
+    place: Any
     owner: Any
     parsed_occurrences: Any
     parsed_terminals: Any
@@ -159,6 +160,8 @@ class _State:
     ref: Any
     repeated_tokens: Any
     requirement: Any
+    rerun_ctes: Any
+    rule_compared: Any
     result_allocations: Any
     result_group: Any
     result_nodes: Any

@@ -633,6 +633,7 @@ pub fn _realize_row_query(
     #[cfg(feature = "forge-hooks")]
     let mysql_repeated_read = crate::_project::forge_hooks::hook::<
         fn(
+            &Ast,
             &[Unit],
             &crate::_project::project_sql_emission_rendering::RenderedSQL,
         ) -> Option<(
@@ -643,7 +644,7 @@ pub fn _realize_row_query(
     >("emission.mysql_repeated_read")
     .unwrap_or(mysql_repeated_read);
     let repeated = (request.family == "mysql" && fieldless.is_empty())
-        .then(|| mysql_repeated_read(query_units(&query), &rendered))
+        .then(|| mysql_repeated_read(ast, query_units(&query), &rendered))
         .flatten();
     if let Some((unit, detail, join)) = repeated {
         let site = |join: &crate::_project::project_sql_emission_joins::JoinBody| match &join.join {

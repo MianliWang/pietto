@@ -19,12 +19,12 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use pietto_ir::ir::model::{
-    _field_refs, CallIR, ComparisonIR, ExpressionIR, FieldId, FieldRefIR, FieldRefRewrite,
-    JoinKindIR, NamedWindowLocalSpecIR, RelationIR, SymbolId, SymbolNamespace, TypeKindIR,
-    rewrite_local_spec,
+    _field_refs, CallIR, ComparisonIR, ExistsIR, ExpressionIR, FieldId, FieldRefIR,
+    FieldRefRewrite, JoinIR, JoinKindIR, NamedWindowLocalSpecIR, RelationIR, SymbolId,
+    SymbolNamespace, TypeKindIR, rewrite_local_spec,
 };
 
-use crate::sql::joins::{_exists_keyword, full_join_key};
+use crate::sql::joins::{_exists_keyword, ConditionOf, full_join_key, joined_tests, rowless};
 use crate::sql::mysql_expressions::{_FUNCTION_ARITIES, render_mysql_expression};
 use crate::sql::mysql_relations::{_join_aliases, _relation_input_sql};
 use crate::sql::relations::{
@@ -38,6 +38,8 @@ pub struct Ctes {
     described: HashMap<Arc<SymbolId>, Described>,
     /// The relations that MySQL would merge and must not: their CTEs end in a LIMIT.
     pub kept: HashSet<Arc<SymbolId>>,
+    /// Those of them that only `Ctes::rerun` keeps.
+    pub rerun: HashSet<Arc<SymbolId>>,
 }
 
 /// What MySQL makes of one relation, in whichever statement.
@@ -58,6 +60,62 @@ struct Described {
     compared: Vec<CteColumn>,
     /// Whether MySQL may know a row that it reads beforehand, and drop the keys of that row.
     fixed: bool,
+    /// The JOINs of its SQL (`Ctes::chains`), but for its tests.
+    joins: Joins,
+}
+
+/// The JOINs that MySQL runs as one once it has merged each CTE that it can: the outer ones, all of
+/// them with the semijoins, and the antijoins. Two of each are enough to know.
+type Joins = [usize; 3];
+
+const NO_JOINS: Joins = [0; 3];
+
+/// What SQL that is the build input of an antijoin runs beside: the antijoin.
+const BUILT: Joins = [0, 1, 0];
+
+fn both(one: Joins, other: Joins) -> Joins {
+    std::array::from_fn(|kind| (one[kind] + other[kind]).min(2))
+}
+
+/// Whether MySQL 8.4.12 can return wrong rows where it runs these JOINs once per outer row: when
+/// it runs a hash join again whose build input is an outer hash join or a hash antijoin, that
+/// input's first row is the last one of the run before (b-myd/REPORT.md 1.3, b-en14/PREP.md 3).
+/// Antijoins alone build on the tables that they test.
+fn misruns([outer, joins, anti]: Joins) -> bool {
+    outer > 0 && joins > 1 || anti > 0 && joins > 0
+}
+
+/// The JOIN that MySQL makes of a test.
+fn tested(semijoin: bool) -> Joins {
+    if semijoin { [0, 1, 0] } else { [0, 0, 1] }
+}
+
+/// The JOINs that a test adds with those `inside` its SQL: a semijoin's stand beside its reader's,
+/// but an antijoin's SQL is its build input.
+fn test_joins(semijoin: bool, inside: Joins) -> Joins {
+    if semijoin {
+        both(tested(true), inside)
+    } else if misruns(both(BUILT, inside)) {
+        both(tested(false), BUILT)
+    } else {
+        tested(false)
+    }
+}
+
+/// The JOINs that the tests of a condition add. `joins` gives those that a relation brings.
+fn condition_joins(
+    condition: Option<&ExpressionIR>,
+    of: ConditionOf,
+    joins: &dyn Fn(&SymbolId) -> Joins,
+) -> Joins {
+    let tests = condition.map_or(Vec::new(), |item| joined_tests(item, of));
+    tests.into_iter().fold(NO_JOINS, |count, (test, semijoin)| {
+        let inside = condition_joins(Some(&test.predicate), ConditionOf::Any, joins);
+        both(
+            count,
+            test_joins(semijoin, both(joins(&test.target), inside)),
+        )
+    })
 }
 
 /// A CTE that MySQL does not merge, and the name of one of its columns.
@@ -113,15 +171,15 @@ impl Column {
 }
 
 impl Ctes {
-    /// The relations of one statement as its SQL is written, or the ones to keep apart from
-    /// their readers in it (`kept`), with which the statement is described anew. Each
+    /// The relations of one statement as its SQL is written, or, with the ones to keep apart from
+    /// their readers in it (`kept`), what the statement is described anew from. Each
     /// relation comes after those it reads, the SELECT itself last.
     pub fn statement(
         &mut self,
         statement: &[&Arc<RelationIR>],
         sources: &Sources,
         relations: &Relations,
-    ) -> Result<Vec<Arc<RelationIR>>, HashSet<Arc<SymbolId>>> {
+    ) -> Result<Vec<Arc<RelationIR>>, Box<Self>> {
         let mut written = Vec::new();
         let mut kept = self.kept.clone();
         for item in statement {
@@ -133,8 +191,17 @@ impl Ctes {
             written.push(described.relation.clone());
             kept.extend(described.kept.iter().cloned());
         }
+        let mut rerun = self.rerun.clone();
+        if kept.len() == self.kept.len() {
+            rerun.extend(self.rerun(&written));
+            kept.extend(rerun.iter().cloned());
+        }
         if kept.len() > self.kept.len() {
-            return Err(kept);
+            return Err(Box::new(Self {
+                kept,
+                rerun,
+                ..Self::default()
+            }));
         }
         self.hashes_apart(&mut written);
         Ok(written)
@@ -177,6 +244,7 @@ impl Ctes {
         let (kept, limited) = reader.apart();
         let (reads, compared) = (reader.reads(), reader.compared());
         let fixed = reader.fixed();
+        let (_, joins) = self.chains(&written, false, &|input| self.joins(input));
         Described {
             relation: written,
             merges,
@@ -186,6 +254,7 @@ impl Ctes {
             reads,
             compared,
             fixed,
+            joins,
         }
     }
 
@@ -194,6 +263,7 @@ impl Ctes {
             ctes: self,
             relation,
             from,
+            chains: self.chains(relation, false, &|input| self.joins(input)).0,
             removed: HashMap::new(),
             rejected: HashSet::new(),
             keys: OnceCell::new(),
@@ -238,7 +308,6 @@ impl Ctes {
     /// The CTEs that MySQL may merge into the NULL-extended side of an outer JOIN of one of
     /// `statement`, at once or through another such CTE.
     pub fn nullable(&self, statement: &[Arc<RelationIR>]) -> HashSet<Arc<SymbolId>> {
-        let outer = |kind| matches!(kind, JoinKindIR::Right | JoinKindIR::Full);
         let mut found = HashSet::new();
         for reader in statement.iter().rev() {
             let nullable = found.contains(&reader.symbol);
@@ -248,14 +317,153 @@ impl Ctes {
                 (&input.target, Some(join.kind))
             });
             for (position, (target, kind)) in from.chain(joined).enumerate() {
-                let extended = kind == Some(JoinKindIR::Left)
-                    || kind == Some(JoinKindIR::Full)
-                    || reader.joins[position..].iter().any(|join| outer(join.kind));
+                let extended = is_extended(reader, position, kind);
                 let row = kind.is_none_or(|kind| _exists_keyword(kind).is_none());
                 let merges = self.described.get(target).is_some_and(|cte| cte.merges);
                 if row && merges && (nullable || extended) {
                     found.insert(target.clone());
                 }
+            }
+        }
+        found
+    }
+
+    /// The JOINs that a relation brings to its reader, but for its tests: none if MySQL stores it.
+    fn joins(&self, relation: &SymbolId) -> Joins {
+        let cte = self.described.get(relation).filter(|cte| cte.merges);
+        cte.map_or(NO_JOINS, |cte| cte.joins)
+    }
+
+    /// The position of the first RIGHT or FULL JOIN of `relation` whose earlier inputs its SQL
+    /// reads from a derived table of their own.
+    pub fn chain(&self, relation: &RelationIR) -> Option<usize> {
+        let (chains, _) = self.chains(relation, false, &|input| self.joins(input));
+        chains.first().copied()
+    }
+
+    /// The position of each such JOIN, and the JOINs of the relation after its last derived table,
+    /// with its semijoins and antijoins where its tests are not compared (`tests`). MySQL runs the
+    /// earlier inputs of a RIGHT JOIN once per row of the joined one, and those of a FULL JOIN in
+    /// the second part of its emulation, so where these JOINs are ones that it `misruns` they end
+    /// in a LIMIT. `joins` gives those that an input brings.
+    fn chains(
+        &self,
+        relation: &RelationIR,
+        tests: bool,
+        joins: &dyn Fn(&SymbolId) -> Joins,
+    ) -> (Vec<usize>, Joins) {
+        let extends =
+            |join: &Arc<JoinIR>| matches!(join.kind, JoinKindIR::Right | JoinKindIR::Full);
+        let (mut found, mut count) = (Vec::new(), joins(&relation.source.target));
+        for (position, join) in relation.joins.iter().enumerate() {
+            if extends(join) && misruns(count) {
+                found.push(position);
+                count = NO_JOINS;
+            }
+            if join.kind == JoinKindIR::Full {
+                // The derived table of its emulation holds it.
+                count = NO_JOINS;
+                continue;
+            }
+            let bare = tests && !relation.joins[position..].iter().any(extends);
+            let input = joins(&relation.inputs[join.target_input as usize].target);
+            let tested = |of| condition_joins(join.condition.as_ref(), of, joins);
+            if _exists_keyword(join.kind).is_some() {
+                let semijoin = join.kind == JoinKindIR::Semi;
+                if bare && !(semijoin && rowless(join)) {
+                    let inside = both(input, tested(ConditionOf::Rerun));
+                    count = both(count, test_joins(semijoin, inside));
+                }
+                continue;
+            }
+            let outer = matches!(join.kind, JoinKindIR::Left | JoinKindIR::Right);
+            count = both(count, both([usize::from(outer), 1, 0], input));
+            if bare && !outer {
+                count = both(count, tested(ConditionOf::Statement));
+            }
+        }
+        if tests {
+            let filter = relation.filter.as_ref().map(|item| &item.expression);
+            count = both(
+                count,
+                condition_joins(filter, ConditionOf::Statement, joins),
+            );
+        }
+        (found, count)
+    }
+
+    /// The CTEs of `statement` whose JOINs MySQL `misruns` once merged, as an outer JOIN
+    /// NULL-extends them or an `any` whose test reads the outer row, or a semi or anti JOIN, reads
+    /// them. They are found in the order of their definitions, as the JOINs of one that ends in a
+    /// LIMIT count no more in its readers.
+    fn rerun(&self, statement: &[Arc<RelationIR>]) -> HashSet<Arc<SymbolId>> {
+        let nullable = self.nullable(statement);
+        let limited = self.limited(statement);
+        // Each relation that SQL reads which MySQL may run once per outer row, and the tests that
+        // MySQL joins beside it there.
+        let mut read: HashMap<Arc<SymbolId>, Joins> = HashMap::new();
+        let mut rerun = |target: &Arc<SymbolId>, tests: Vec<(&Arc<ExistsIR>, bool)>| {
+            // The SQL of an antijoin, as its build input, runs apart from the rest.
+            let mut inputs = vec![(target, NO_JOINS, tests)];
+            while let Some((target, mut beside, mut pending)) = inputs.pop() {
+                let mut targets = vec![target];
+                while let Some((test, semijoin)) = pending.pop() {
+                    beside = both(beside, tested(semijoin));
+                    let inside = joined_tests(&test.predicate, ConditionOf::Any);
+                    if semijoin {
+                        targets.push(&test.target);
+                        pending.extend(inside);
+                    } else {
+                        inputs.push((&test.target, BUILT, inside));
+                    }
+                }
+                for target in targets {
+                    let known = read.entry(target.clone()).or_default();
+                    *known = std::array::from_fn(|kind| beside[kind].max(known[kind]));
+                }
+            }
+        };
+        for reader in statement {
+            if is_extended(reader, 0, None) {
+                rerun(&reader.source.target, Vec::new());
+            }
+            for (position, join) in reader.joins.iter().enumerate() {
+                let target = &reader.inputs[join.target_input as usize].target;
+                if _exists_keyword(join.kind).is_none() {
+                    if is_extended(reader, position + 1, Some(join.kind)) {
+                        rerun(target, Vec::new());
+                    }
+                } else if !rowless(join) {
+                    let condition = join.condition.as_ref();
+                    rerun(
+                        target,
+                        condition.map_or(Vec::new(), |item| joined_tests(item, ConditionOf::Rerun)),
+                    );
+                }
+            }
+            for test in _exists_reads(reader) {
+                if !test.captures.is_empty() {
+                    rerun(
+                        &test.target,
+                        joined_tests(&test.predicate, ConditionOf::Any),
+                    );
+                }
+            }
+        }
+        let mut counted: HashMap<&SymbolId, Joins> = HashMap::new();
+        let mut found = HashSet::new();
+        for item in statement {
+            let symbol = &*item.symbol;
+            if !self.merges(symbol) || limited.contains(symbol) {
+                continue;
+            }
+            let of = |input: &SymbolId| counted.get(input).copied().unwrap_or_default();
+            let (_, joins) = self.chains(item, !nullable.contains(symbol), &of);
+            let beside = read.get(&item.symbol);
+            if joins != NO_JOINS && beside.is_some_and(|&beside| misruns(both(joins, beside))) {
+                found.insert(item.symbol.clone());
+            } else {
+                counted.insert(symbol, joins);
             }
         }
         found
@@ -353,6 +561,8 @@ pub struct Reader<'a> {
     relation: &'a RelationIR,
     /// The alias of the FROM input of a relation without JOINs.
     from: &'a str,
+    /// The positions of its JOINs whose earlier inputs a derived table holds (`Ctes::chains`).
+    chains: Vec<usize>,
     /// The inputs whose left-out rows a condition removes (`Reader::removed`).
     removed: HashMap<usize, Option<usize>>,
     /// The outer JOINs below whose left-out rows a condition removes, as `Column::nulls` knows
@@ -395,6 +605,13 @@ impl Reader<'_> {
             column = Column {
                 table: Some(String::new()),
                 limited: column.limited,
+                ..Column::default()
+            };
+        }
+        if input.is_some_and(|input| self.in_chain(input, joins)) {
+            // The derived table that `Ctes::chains` finds ends in a LIMIT.
+            column = Column {
+                table: Some(String::new()),
                 ..Column::default()
             };
         }
@@ -443,18 +660,24 @@ impl Reader<'_> {
                     ExpressionIR::IsNullIR(test) if test.negated => is_null(&test.value, null),
                     _ => is_null(item, null),
                 };
+                let joins = position.unwrap_or(relation.joins.len());
                 for input in &extended {
+                    if self.in_chain(*input, joins) {
+                        continue;
+                    }
                     if rejects(&|field| {
                         input_ordinal(field) == Some(*input) && !self.column(field, 0).filled
                     }) {
                         found.insert(*input, position);
                     }
                 }
-                // A derived table of a FULL JOIN keeps its JOINs.
-                let joins = position.unwrap_or(relation.joins.len());
-                let nulls = |field: &FieldRefIR| match self.in_full(field, joins) {
-                    true => BTreeSet::new(),
-                    false => self.column(field, 0).nulls,
+                // A derived table keeps its JOINs.
+                let nulls = |field: &FieldRefIR| {
+                    let chained = input_ordinal(field).is_some_and(|n| self.in_chain(n, joins));
+                    match chained || self.in_full(field, joins) {
+                        true => BTreeSet::new(),
+                        false => self.column(field, 0).nulls,
+                    }
                 };
                 let below: BTreeSet<u64> = (_field_refs(&[item]).iter())
                     .flat_map(|field| nulls(field))
@@ -476,6 +699,12 @@ impl Reader<'_> {
             .filter(|join| join.kind == JoinKindIR::Full)
             .map(|join| usize::try_from(join.target_input));
         input_ordinal(field).is_some_and(|input| full.any(|last| last.is_ok_and(|n| input <= n)))
+    }
+
+    /// Whether the derived table of a chain before one of the first `joins` JOINs, or before the
+    /// next, holds the input.
+    fn in_chain(&self, input: usize, joins: usize) -> bool {
+        (self.chains.iter()).any(|&position| input <= position && position <= joins)
     }
 
     /// An output as a column of the relation's readers.
@@ -1365,6 +1594,14 @@ fn is_equality(node: &ComparisonIR) -> bool {
 fn input_ordinal(field: &FieldRefIR) -> Option<usize> {
     let input = field.field.as_ref()?.input?;
     usize::try_from(input).ok()
+}
+
+/// Whether an outer JOIN of `reader` NULL-extends an input: the FROM input (position 0, no kind)
+/// or that of the JOIN before `position`.
+fn is_extended(reader: &RelationIR, position: usize, kind: Option<JoinKindIR>) -> bool {
+    matches!(kind, Some(JoinKindIR::Left | JoinKindIR::Full))
+        || (reader.joins[position..].iter())
+            .any(|join| matches!(join.kind, JoinKindIR::Right | JoinKindIR::Full))
 }
 
 /// The relation or source that a field of `reader` reads: its owner, or for a field of a row of
