@@ -5094,6 +5094,32 @@ enum, and so is a `Text` literal that is not a label against an enum:
 PostgreSQL has no `date = text` operator and a PostgreSQL enum column rejects
 a value that is not one of its labels.
 
+<a id="date-and-timestamp-literals"></a>
+A PostgreSQL or MySQL project reads a `Text` literal beside a `Date` or a
+`Timestamp` as the value it spells, in `==`, `!=`, `<`, `<=`, `>`, `>=`, an
+inclusive chain, an `in` or `not in` list and `same_value`; a literal tested
+against a relation (`"2024-03-01" in days`) stays refused: filter by it with
+`where any(r.day == "2024-03-01" for r in days)`. The SQL casts the
+literal to the type beside it: with `born: Date`, `born >= "2024-03-01"` compares `born`
+with the literal in `CAST(... AS pg_catalog.date)` on PostgreSQL and in
+`CAST(... AS DATE)` on MySQL; beside a `Timestamp` the type is
+`pg_catalog.timestamp` or `DATETIME(6)`. The text writes the value in full, as
+a [top-level constant](#top-level-constants) does: `"2024-03-01"` for a `Date`,
+`"2024-03-01 12:30:00"` with up to six fractional digits for a `Timestamp`. Any
+other text, such as `"2024-3-1"`, `"2023-02-29"` or a date alone beside a
+`Timestamp`, is BLOCKED with PIE-B1003 `comparison_types_not_admitted`,
+`between_types_not_admitted` or `membership_types_not_admitted`, as is a
+`let` name bound to a literal. A single file writes the text as it is and leaves
+its reading to the server. Under the bind-safe literal policy the slot stays
+`Text`; a value bound to it that does not spell such a value is refused with
+PIE-R1004 `slot_value_out_of_range`. These projects also compare a `Date` with a
+`Timestamp`, where the `Date` is the midnight that begins it: `born == at` holds
+for `at` at 00:00:00 of that day alone. On MySQL, in a project and in a single
+file, the SQL of a comparison, an inclusive chain or `same_value` of the two
+writes the `Date` as `CAST(born AS DATETIME(6))`, so it uses no index on the
+`Date` column. MySQL would round the `Timestamp` to a day for a lookup in that
+index and take `2024-01-31 23:59:59.5` for 2024-02-01.
+
 An `in` or `not in` list tests `value == option` for each option, but its value
 and options must have one type once aliases are expanded, except that `Decimal`
 and `Int` mix as they do in a comparison: with `amount: Decimal(12, 2)` and `n: Int`, `amount in (1, 2)` and `n not in (amount, -3)`
@@ -6107,9 +6133,10 @@ that derived Date. A `Date` source field requires PostgreSQL `date` or MySQL
 `DATE` over the same civil interval without a time zone, as its source's
 `row_domain_matches` premise declares, and is carried and compared as the
 paragraph on Timestamp and UUID source meaning below describes. Use
-`add_months(d, n)` for a whole-month offset. Date has no literal, parsing,
-general arithmetic operators or timezone conversion. There is no arbitrary Python
-evaluation, user code execution, or general cast language.
+`add_months(d, n)` for a whole-month offset. Date has no literal of its own
+([a `Text` literal beside a Date](#date-and-timestamp-literals) is read as one),
+no parsing, general arithmetic operators or timezone conversion. There is no
+arbitrary Python evaluation, user code execution, or general cast language.
 
 ## Inline functions (`def`)
 
@@ -9178,8 +9205,9 @@ microseconds kept, and `DATE`). UUID values of one carrier also compare
 with `<`, `<=`, `>`, `>=` and inclusive comparison chains and order a result
 or a window, by their 16 bytes compared as unsigned big-endian values: the
 order of PostgreSQL `uuid_cmp`, of MySQL `BINARY(16)` byte comparison and of
-Python `uuid.UUID`. `min`/`max` of a UUID, a
-Timestamp compared with a Date, PostgreSQL full joins on these keys, a RANGE frame offset
+Python `uuid.UUID`. A `Date` also compares with a `Timestamp`, and each of the
+two with a `Text` literal ([how](#date-and-timestamp-literals)). `min`/`max` of
+a UUID, PostgreSQL full joins on these keys, a RANGE frame offset
 over a temporal or UUID order key, range relationships, timezone conversion,
 parsing, and other casts remain unavailable (the latest earlier row is the
 [backward asof JOIN](#backward-asof-join)); `min` and `max` refuse a UUID argument with

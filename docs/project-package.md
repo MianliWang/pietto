@@ -1674,7 +1674,9 @@ carrying, `==` and `!=`, `count`, `count_distinct`, DISTINCT, GROUP BY and
 `year`/`month`/`day`, and a source Date field is an equality JOIN key
 (INNER, LEFT, RIGHT). Both targets also admit a Date column derived by
 `date_of(ts)` in a table or query that the JOIN reads. Use `add_months`
-for calendar offsets. Date has no literal, parsing, general arithmetic
+for calendar offsets. Date has no literal of its own: a
+[`Text` literal beside a Date or a Timestamp](language.md#date-and-timestamp-literals)
+is read as the value it spells. It has no parsing, general arithmetic
 operators or time-zone conversion. Two Date values of one carrier also make a
 conditional (`a if c else b`), so `max(a, b)` and `min(a, b)` of two Date
 values, a `coalesce` and a `nullif`. Timestamp and Date values of one carrier
@@ -1688,7 +1690,7 @@ GROUP BY compares them. UUID values of one carrier also compare with `<`,
 window, by their 16 bytes compared as unsigned big-endian values (the order of
 PostgreSQL `uuid_cmp`, of MySQL `BINARY(16)` comparison and of Python
 `uuid.UUID`). `min`/`max` of a UUID stay refused
-(`PIE-S2314`), and a Timestamp never compares with a Date.
+(`PIE-S2314`). A Date compares with a Timestamp as the midnight that begins it.
 [MySQL project FULL JOINs](language.md#mysql-project-full-join) accept
 direct equality keys of type Date, Timestamp and UUID.
 A PostgreSQL FULL JOIN matches `Int` fields of any two widths and carries every
@@ -2320,9 +2322,10 @@ query orders_and_customers:
   header parameter puts `k` in a `let` block and JOINs make the rows of that
   block, the FULL JOIN reads one more block, which only selects the columns of
   the first.
-- No query of a project compares two types, Decimals of two precisions or
-  scales, such as `amount > 1.5`, or, on MySQL, two Float fields. On PostgreSQL a
-  header parameter of the field's type can stand for that literal in `k`.
+- No query of a project compares two types but a Date and a Timestamp, Decimals
+  of two precisions or scales, such as `amount > 1.5`, or, on MySQL, two Float
+  fields. On PostgreSQL a header parameter of the field's type can stand for that
+  literal in `k`.
   Otherwise emit from a single file. It takes a FULL JOIN on Int fields of its two
   sides, such as `k`, and no `union all`. For a test over both sides, a query
   pairs their unique keys first, as `pairs` does here:
@@ -2439,9 +2442,8 @@ before a JOIN. These emit only in the null-safe JOIN statements of
   stands, with the same rows. `same_value(a, b)` is `(a is None and b is None or
   a is not None and b is not None and a == b)`.
 - Some types pass in no query of a project: Decimals of two precisions or scales
-  in one form, and Dates in a list with a `None` item. A single file emits them,
-  unless the source uses a form that it refuses, such as an imported name, a
-  header parameter or a set operation.
+  in one form. A single file emits them, unless the source uses a form that it
+  refuses, such as an imported name, a header parameter or a set operation.
 
 ## Installing a release
 

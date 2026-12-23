@@ -2419,10 +2419,12 @@ def test_a_refused_form_is_named_at_its_place_with_the_way_past_it(
             (
                 "comparison_types_not_admitted",
                 "51:5",
-                "Compare two values of one type and carrier. In place of a Text or number"
-                " literal beside a Date or Decimal field, read a header parameter of the"
-                " field's type, such as `query q(since: Date):` with `where shipped >="
-                f" since`, outside `any(...)`; otherwise, {probe.SINGLE_FILE}.",
+                "Compare two values of one type and carrier. A Date or Timestamp also"
+                " compares with the other of the two and with a Text literal that writes its"
+                ' value in full, such as "2024-03-01" or "2024-03-01 12:30:00". In place of'
+                " any other Text or number literal beside a Date or Decimal field, read a"
+                " header parameter of the field's type, such as `query q(since: Date):` with"
+                f" `where shipped >= since`, outside `any(...)`; otherwise, {probe.SINGLE_FILE}.",
             ),
         ),
         (

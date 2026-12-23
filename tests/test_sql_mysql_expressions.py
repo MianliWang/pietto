@@ -243,6 +243,22 @@ def test_between_ir_renders_inclusive_predicate(tmp_path: Path) -> None:
     )
 
 
+def test_a_date_beside_a_timestamp_is_compared_as_a_datetime(tmp_path: Path) -> None:
+    """MySQL rounds a Timestamp to a day to look it up in an index on a Date, and
+    then takes 23:59:59.5 for the next day."""
+    day = "CAST(`at` AS DATETIME(6))"
+    for test, expected in (
+        ("at == ts", f"{day} = `ts`"),
+        ("ts < at", f"`ts` < {day}"),
+        ("at <= ts <= deleted_at", f"`ts` BETWEEN {day} AND `deleted_at`"),
+        ("same_value(at, ts)", f"({day} <=> `ts`)"),
+        ("at == date_of(ts)", "`at` = DATE(`ts`)"),
+        ('at == "2024-01-31"', "`at` = '2024-01-31'"),
+    ):
+        sql = _where(tmp_path, test)
+        assert sql.endswith(f"\nWHERE {expected}"), sql
+
+
 @pytest.mark.parametrize(("operator", "expected"), [("+", "+1"), ("-", "-1")])
 def test_unary_ir_renders_approved_operators(
     operator: str, expected: str, tmp_path: Path

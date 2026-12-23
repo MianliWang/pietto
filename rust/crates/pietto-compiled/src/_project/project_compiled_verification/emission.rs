@@ -49,7 +49,7 @@ use pietto_project_base::_project::project_compiled_schema::{
     unit_position,
 };
 use pietto_project_core::_project::project_completed_semantics::{
-    CompiledScalarFact, compiled_float_key_admitted,
+    CompiledScalarFact, civil_literals, compiled_float_key_admitted,
 };
 use pietto_project_core::moved::_project::project_query_block_ir::CompiledIRReference;
 
@@ -1184,53 +1184,7 @@ impl<'a> Emission<'a> {
                 .collect::<Vec<_>>()
         };
         if address.kind == "literal" {
-            let RowValue::SQLAnchor(anchor) = actual else {
-                return need(false, "EMISSION_LITERAL").map_err(Into::into);
-            };
-            let physical = parameters::physical(self.family(), &fact.value_type.resolved_type.name)
-                .ok_or(SchemaError::Python("KeyError"))?;
-            need(
-                leaf_original_is(&anchor.original, expected_original)
-                    && anchor.physical_type == physical,
-                "EMISSION_LITERAL",
-            )?;
-            let matches = matches_site();
-            let (leaf_original, leaf_site) = match &anchor.operand {
-                SQLLiteralOrSQLParameter::SQLLiteral(l) => (&l.original, &l.site),
-                SQLLiteralOrSQLParameter::SQLParameter(p) => (&p.original, &p.site),
-            };
-            need(
-                matches.len() == 1
-                    && leaf_original_is(leaf_original, expected_original)
-                    && site_is(leaf_site, &matches[0]),
-                "EMISSION_LITERAL_SITE",
-            )?;
-            match &anchor.operand {
-                SQLLiteralOrSQLParameter::SQLParameter(leaf) => {
-                    let slot_is = match (&leaf.r#use.slot, &leaf.fixed) {
-                        (Some(Slot::Compiled(a)), Fixed::Compiled(f)) => Arc::ptr_eq(a, &f.slot),
-                        _ => false,
-                    };
-                    need(
-                        cx.plan
-                            .parameter_uses
-                            .iter()
-                            .any(|u| Arc::ptr_eq(&leaf.r#use, u))
-                            && leaf_original_is(&leaf.r#use.original, expected_original)
-                            && slot_is
-                            && matches!(&leaf.fixed, Fixed::Compiled(f)
-                                if cx.plan.fixed_envelope.values.iter().any(|v| Arc::ptr_eq(f, v))),
-                        "EMISSION_PARAMETER",
-                    )?;
-                    self.used_parameters.push(leaf.r#use.clone());
-                }
-                SQLLiteralOrSQLParameter::SQLLiteral(leaf) => need(
-                    parameters::same_value(&leaf.value, &fact.value)
-                        .map_err(|raised| SchemaError::Python(raised.class))?,
-                    "EMISSION_LITERAL_VALUE",
-                )?,
-            }
-            return Ok(());
+            return self.literal(actual, address, None);
         }
         if address.kind == "parameter_read" {
             let CompiledPlanValue::CompiledParameterRead(read) = expected_original else {
@@ -1428,7 +1382,19 @@ impl<'a> Emission<'a> {
         let RowValue::SQLOperation(operation) = actual else {
             unreachable!("checked")
         };
+        let facts = (children.iter())
+            .map(|child| cx.fact(child))
+            .collect::<R<Vec<_>>>()?;
+        let civil = civil_literals(role, token, &facts);
         for position in rows::rendered_operand_order(kind, children.len()) {
+            if civil[position].is_some() {
+                self.literal(
+                    &operation.operands[position],
+                    &children[position],
+                    civil[position],
+                )?;
+                continue;
+            }
             self.scalar(
                 &operation.operands[position],
                 &children[position],
@@ -1436,6 +1402,67 @@ impl<'a> Emission<'a> {
                 r#use,
                 join_contexts,
             )?;
+        }
+        Ok(())
+    }
+
+    /// A literal, cast to its own type, or to the `Date` or `Timestamp` that a `Text` literal
+    /// compares as in its test (`civil`).
+    fn literal(&mut self, actual: &RowValue, address: &Address, civil: Option<&str>) -> R<()> {
+        let cx = self.cx;
+        let expected_original =
+            (cx.plan.expressions.get(address)).ok_or(SchemaError::Python("KeyError"))?;
+        let fact = cx.fact(address)?;
+        let RowValue::SQLAnchor(anchor) = actual else {
+            return need(false, "EMISSION_LITERAL").map_err(Into::into);
+        };
+        let physical = match civil {
+            Some(tag) => parameters::parameter_physical(self.family(), tag),
+            None => parameters::physical(self.family(), &fact.value_type.resolved_type.name),
+        }
+        .ok_or(SchemaError::Python("KeyError"))?;
+        need(
+            leaf_original_is(&anchor.original, expected_original)
+                && anchor.physical_type == physical,
+            "EMISSION_LITERAL",
+        )?;
+        let matches: Vec<_> = (cx.plan.literal_sites.iter())
+            .filter(|s| Arc::ptr_eq(&s.position.expression, expected_original.r#ref()))
+            .collect();
+        let (leaf_original, leaf_site) = match &anchor.operand {
+            SQLLiteralOrSQLParameter::SQLLiteral(l) => (&l.original, &l.site),
+            SQLLiteralOrSQLParameter::SQLParameter(p) => (&p.original, &p.site),
+        };
+        need(
+            matches.len() == 1
+                && leaf_original_is(leaf_original, expected_original)
+                && site_is(leaf_site, matches[0]),
+            "EMISSION_LITERAL_SITE",
+        )?;
+        match &anchor.operand {
+            SQLLiteralOrSQLParameter::SQLParameter(leaf) => {
+                let slot_is = match (&leaf.r#use.slot, &leaf.fixed) {
+                    (Some(Slot::Compiled(a)), Fixed::Compiled(f)) => Arc::ptr_eq(a, &f.slot),
+                    _ => false,
+                };
+                need(
+                    cx.plan
+                        .parameter_uses
+                        .iter()
+                        .any(|u| Arc::ptr_eq(&leaf.r#use, u))
+                        && leaf_original_is(&leaf.r#use.original, expected_original)
+                        && slot_is
+                        && matches!(&leaf.fixed, Fixed::Compiled(f)
+                            if cx.plan.fixed_envelope.values.iter().any(|v| Arc::ptr_eq(f, v))),
+                    "EMISSION_PARAMETER",
+                )?;
+                self.used_parameters.push(leaf.r#use.clone());
+            }
+            SQLLiteralOrSQLParameter::SQLLiteral(leaf) => need(
+                parameters::same_value(&leaf.value, &fact.value)
+                    .map_err(|raised| SchemaError::Python(raised.class))?,
+                "EMISSION_LITERAL_VALUE",
+            )?,
         }
         Ok(())
     }

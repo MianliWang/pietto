@@ -175,12 +175,15 @@ impl<'a> _Writer<'a> {
             self.enclose("null_cast", &reference, start);
             return Ok(());
         }
-        if position != 0 || !rows::int8_widened(self.ast, self.family(), value) {
+        let civil = rows::civil_cast(self.ast, self.family(), value, position);
+        if !civil && (position != 0 || !rows::int8_widened(self.ast, self.family(), value)) {
             return self.scalar(operand, alias);
         }
         let start = self.offset;
         let reference = Subject::from(value.original.original_ref());
-        let (open, close, role, suffix) = if self.family() == "mysql" {
+        let (open, close, role, suffix) = if civil {
+            ("cast_open", "cast_close", "cast", " AS DATETIME(6))")
+        } else if self.family() == "mysql" {
             ("cast_open", "cast_close", "cast", " AS SIGNED)")
         } else {
             (

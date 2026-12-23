@@ -144,12 +144,31 @@ fn named_way(code: &str, detail: &str, family: Option<&str>) -> Option<String> {
                  quotient in `where`. Keep any other such quotient in check/plan."
                 .to_owned(),
             "comparison_types_not_admitted" => format!(
-                "Compare two values of one type and carrier. In place of a Text or number literal beside a \
-                 Date or Decimal field, read a header parameter of the field's type, such as `query \
-                 q(since: Date):` with `where shipped >= since`, outside `any(...)`{}; otherwise, \
+                "Compare two values of one type and carrier. A Date or Timestamp also compares with the \
+                 other of the two and with a Text literal that writes its value in full, such as \
+                 \"2024-03-01\" or \"2024-03-01 12:30:00\". In place of any other Text or number literal \
+                 beside a Date or Decimal field, read a header parameter of the field's type, such as \
+                 `query q(since: Date):` with `where shipped >= since`, outside `any(...)`{}; otherwise, \
                  {SINGLE_FILE}.",
                 if mysql {
                     " and in a query that reads one source with no clause but `where`"
+                } else {
+                    ""
+                }
+            ),
+            "between_types_not_admitted" => format!(
+                "Give every value of the range one type and carrier. Beside a Date or Timestamp, a Text \
+                 literal writes its value in full, such as \"2024-03-01\" or \"2024-03-01 12:30:00\". \
+                 Otherwise, {SINGLE_FILE}."
+            ),
+            "membership_types_not_admitted" => format!(
+                "Give every value of a list one type and carrier. Beside a Date or Timestamp, a Text \
+                 literal writes its value in full, such as \"2024-03-01\" or \"2024-03-01 12:30:00\". A \
+                 relation read takes a value of its column's type: to filter by a literal write `where \
+                 any(r.day == \"2024-03-01\" for r in days)`, not `\"2024-03-01\" in days`.{} Otherwise, \
+                 {SINGLE_FILE}.",
+                if mysql {
+                    " A Float read of a `let` with `capture` lines emits as a SELECT item."
                 } else {
                     ""
                 }

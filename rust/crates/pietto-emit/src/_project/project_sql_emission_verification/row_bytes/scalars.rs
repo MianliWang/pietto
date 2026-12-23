@@ -63,7 +63,7 @@ impl RowBytes<'_> {
             return Ok(());
         }
         if position != 0 || !_int8_widened(self.ast, self.family, &whole) {
-            return self.scalar(operand, alias);
+            return self.civil_operand(value, position, alias);
         }
         let reference = sub(value.original.original_ref());
         if self.family == "mysql" {
@@ -77,6 +77,26 @@ impl RowBytes<'_> {
         self.scalar(operand, alias)?;
         self.syn("int8_widen_close", &reference, " AS pg_catalog.int8)")?;
         self.span("int8_widen", &reference, start);
+        Ok(())
+    }
+
+    /// An operand of a test: MySQL compares a `Date` beside a `Timestamp` as a DATETIME(6).
+    pub(super) fn civil_operand(
+        &mut self,
+        value: &Arc<SQLOperation>,
+        position: usize,
+        alias: &str,
+    ) -> Check<()> {
+        let operand = value.operands.get(position).ok_or("IndexError")?;
+        if !_civil_cast(self.ast, self.family, value, position) {
+            return self.scalar(operand, alias);
+        }
+        let start = self.t.offset;
+        let reference = sub(value.original.original_ref());
+        self.syn("cast_open", &reference, "CAST(")?;
+        self.scalar(operand, alias)?;
+        self.syn("cast_close", &reference, " AS DATETIME(6))")?;
+        self.span("cast", &reference, start);
         Ok(())
     }
 

@@ -908,6 +908,24 @@ def test_a_group_over_a_join_compiles_a_let_that_reads_more_than_its_rows(
         _assert_replays(root, "query", "result", policy, target)
 
 
+@pytest.mark.parametrize("test", ('d >= "2024-01-31"', "d == ts", "d in (d2, d)"))
+def test_mysql_recovery_refuses_the_newer_date_tests(tmp_path, test):
+    """No native qualification has run R2's refined statement of them."""
+    import _pietto_sql_emission as probe
+
+    _, contract = probe.temporal_project(
+        tmp_path,
+        "mysql",
+        f"    from rows\n    where {test}\n    select:\n        id\n",
+        entry="query result:",
+    )
+    query, bundle = _assert_replays(tmp_path, "query", "result", "preserve")
+    source = json.loads(contract)["sources"][0]
+    _assert_order_unqualified(
+        tmp_path, query, bundle, source, word="recovery_form_not_admitted"
+    )
+
+
 def _refusal(bundle, payload):
     """The code and detail of load_bundle for ``payload`` under its own pin."""
     import hashlib

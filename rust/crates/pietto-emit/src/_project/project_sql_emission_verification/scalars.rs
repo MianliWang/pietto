@@ -13,12 +13,14 @@ pub(super) fn same_chain(a: &Chain, b: &Chain) -> bool {
 }
 
 /// py: `_project/project_sql_emission_verification.py:600`
+/// `civil`: the `Date` or `Timestamp` that a `Text` literal compares as in its test.
 #[allow(clippy::ptr_arg)] // the body appends to both (Python passes the state lists)
 pub fn _verify_value(
     ast: &Ast,
     request: &PreparedEmission,
     value: &Chain,
     original: &ProjectSQLExpression,
+    civil: Option<&str>,
     expressions_seen: &mut Vec<ProjectSQLExpression>,
     nodes: &mut Vec<ValueNode>,
 ) -> Check<bool> {
@@ -100,9 +102,13 @@ pub fn _verify_value(
     let Some(tag) = tag else {
         return Ok(false);
     };
-    if !is_original(&anchor.original, &original)
-        || Some(anchor.physical_type.as_str()) != parameters::physical(&request.family, &tag)
-    {
+    let physical = parameters::physical(&request.family, &tag);
+    let cast = match civil {
+        Some(civil) if tag == "Text" => parameters::parameter_physical(&request.family, civil),
+        Some(_) => None,
+        None => physical,
+    };
+    if !is_original(&anchor.original, &original) || Some(anchor.physical_type.as_str()) != cast {
         return Ok(false);
     }
     nodes.push(value.clone());
@@ -190,7 +196,7 @@ pub fn _verify_value(
             Ok(is_original(&leaf.r#use.original, &original)
                 && matches!(&leaf.r#use.slot, Some(parameters::Slot::Project(s)) if Arc::ptr_eq(s, slot))
                 && Arc::ptr_eq(&slot.site, site)
-                && leaf.r#use.physical_type == anchor.physical_type
+                && Some(leaf.r#use.physical_type.as_str()) == physical
                 && plan
                     .fixed_envelope
                     .values
@@ -952,11 +958,12 @@ pub fn resolved_row_realization(
         let [first, lower, upper] = operands else {
             return Err("unpack");
         };
+        let civil = |v: &Realization| v.tag != first.tag && rows::civil_pair(family, first, v);
         if tag != "Bool"
             || !rows::COMPARABLE.contains(&first.tag.as_str())
                 && !matches!(first.tag.as_str(), "UUID" | "Bool")
-            || lower.tag != first.tag
-            || upper.tag != first.tag
+            || lower.tag != first.tag && !civil(lower)
+            || upper.tag != first.tag && !civil(upper)
             || rows::_typed_null(first)
             || rows::_typed_null(lower) && rows::_typed_null(upper)
         {
@@ -988,9 +995,10 @@ pub fn resolved_row_realization(
             return Err("decimal between parameters");
         }
         if ["Timestamp", "Date", "UUID"].contains(&first.tag.as_str())
-            && bounds
-                .iter()
-                .any(|v| !dict_eq(&first.storage, &v.storage) || !dict_eq(&first.domain, &v.domain))
+            && bounds.iter().any(|v| {
+                !civil(v)
+                    && (!dict_eq(&first.storage, &v.storage) || !dict_eq(&first.domain, &v.domain))
+            })
         {
             return Err("temporal or UUID between carrier");
         }
@@ -1572,6 +1580,17 @@ pub fn _null_cast(value: &RowValue, position: usize) -> bool {
         && matches!(value.operands.get(position), Some(RowValue::SQLNull(_)))
 }
 
+/// Check that MySQL compares the `Date` at `position` as a DATETIME(6), for a `Timestamp` beside it.
+pub fn _civil_cast(ast: &Ast, family: &str, value: &rows::SQLOperation, position: usize) -> bool {
+    let tag = |operand: &RowValue| rows::realization_of(ast, operand, family).tag.clone();
+    family == "mysql"
+        && (value.operands.get(position)).is_some_and(|operand| tag(operand) == "Date")
+        && value
+            .operands
+            .iter()
+            .any(|operand| tag(operand) == "Timestamp")
+}
+
 /// py: `_project/project_sql_emission_verification.py:2253`
 /// Check that the first operand requires the target's signed bigint cast.
 pub fn _int8_widened(ast: &Ast, family: &str, value: &RowValue) -> bool {
@@ -2123,9 +2142,27 @@ pub fn _verify_row_value(
             state.expressions.push(expression.clone());
             state.nodes += 1;
             let mut operands = Vec::with_capacity(links.len());
-            for (link, operand) in links.iter().zip(&operation.operands) {
+            let linked = (links.iter())
+                .map(|link| {
+                    usize::try_from(link.position)
+                        .ok()
+                        .and_then(|position| plan.expressions.get(position))
+                        .filter(|child| Arc::ptr_eq(child.r#ref(), link))
+                        .ok_or("operand order")
+                })
+                .collect::<Check<Vec<_>>>()?;
+            let civil = civil_literals(ast, request, &expression, &linked);
+            for ((link, operand), (child, civil)) in links
+                .iter()
+                .zip(&operation.operands)
+                .zip(linked.iter().zip(&civil))
+            {
                 if !Arc::ptr_eq(rows::root_expression(operand).r#ref(), link) {
                     return Err("operand order");
+                }
+                if civil.is_some() {
+                    operands.push(constant(ast, request, operand, child, *civil, state)?);
+                    continue;
                 }
                 operands.push(_verify_row_value(
                     ast,
@@ -2146,26 +2183,66 @@ pub fn _verify_row_value(
             Ok(operation.realization.clone())
         }
         RowValue::SQLNull(_) | RowValue::SQLAnchor(_) | RowValue::SQLUnary(_) => {
-            let chain = match value {
-                RowValue::SQLNull(node) => Chain::SQLNull(node.clone()),
-                RowValue::SQLAnchor(node) => Chain::SQLAnchor(node.clone()),
-                RowValue::SQLUnary(node) => Chain::SQLUnary(node.clone()),
-                _ => unreachable!("matched above"),
-            };
-            if !_verify_value(
-                ast,
-                request,
-                &chain,
-                &expression,
-                &mut state.expressions,
-                &mut state.value_nodes,
-            )? {
-                return Err("constant chain");
-            }
-            state.nodes += parameters::value_nodes(&chain).len() as i64;
-            rows::constant_realization(ast, value, &request.family).map_err(|_| "ValueError")
+            constant(ast, request, value, &expression, None, state)
         }
     }
+}
+
+/// A constant row value: its literal chain (see `_verify_value`) and its realization.
+fn constant(
+    ast: &Ast,
+    request: &PreparedEmission,
+    value: &RowValue,
+    expression: &ProjectSQLExpression,
+    civil: Option<&str>,
+    state: &mut State,
+) -> Check<Arc<Realization>> {
+    let chain = chain_of(value).ok_or("constant chain")?;
+    if !_verify_value(
+        ast,
+        request,
+        &chain,
+        expression,
+        civil,
+        &mut state.expressions,
+        &mut state.value_nodes,
+    )? {
+        return Err("constant chain");
+    }
+    state.nodes += parameters::value_nodes(&chain).len() as i64;
+    rows::constant_realization(ast, value, &request.family).map_err(|_| "ValueError")
+}
+
+/// The operands of `expression` that are `Text` literals of a test beside a `Date` or a
+/// `Timestamp`, each with the type it compares as, read again from the plan.
+fn civil_literals(
+    ast: &Ast,
+    request: &PreparedEmission,
+    expression: &ProjectSQLExpression,
+    operands: &[&ProjectSQLExpression],
+) -> Vec<Option<&'static str>> {
+    let test = match expression {
+        E::ProjectSQLComparison(_) | E::ProjectSQLBetween(_) | E::ProjectSQLMembership(_) => true,
+        E::ProjectSQLScalarCall(call) => call.callee_symbol.name == "same_value",
+        E::ProjectSQLAggregateArgumentCall(call) => call.callee_symbol.name == "same_value",
+        _ => false,
+    };
+    if !test || !rows::extended_expressions(&request.family) {
+        return vec![None; operands.len()];
+    }
+    let read: Vec<_> = (operands.iter())
+        .map(|operand| {
+            (
+                rows::value_tag(operand).unwrap_or_default(),
+                rows::authored_text(ast, operand),
+            )
+        })
+        .collect();
+    let read: Vec<_> = read
+        .iter()
+        .map(|(tag, text)| (tag.as_str(), *text))
+        .collect();
+    pietto_semantic::semantic::constants::civil_literals(&read)
 }
 
 /// py: `_project/project_sql_emission_verification.py:4132`

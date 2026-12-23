@@ -420,7 +420,19 @@ pub fn refused_form_way(
     let values: Vec<&ProjectSQLExpression> = (plan.expressions.iter())
         .filter(|e| call.arguments.contains(e.r#ref()))
         .collect();
-    let mut types = (values.iter()).map(|e| e.value_type().resolved_type.name.as_str());
+    let operands: Vec<_> = (values.iter())
+        .map(|e| {
+            let name = e.value_type().resolved_type.name.as_str();
+            (name, rows::authored_text(ast, e))
+        })
+        .collect();
+    let civil = pietto_semantic::semantic::constants::civil_literals(&operands);
+    let mut types =
+        (operands.iter().zip(civil)).map(|((name, _), civil)| match civil.unwrap_or(name) {
+            // A project compares a Date with a Timestamp.
+            "Timestamp" => "Date",
+            name => name,
+        });
     let first = types.next();
     // Its comparisons, and the call in any other query, are refused for their types.
     let typed = types.any(|name| Some(name) != first)

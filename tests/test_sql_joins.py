@@ -1598,9 +1598,9 @@ _TYPED_FORMS = {
     "coalesce": "coalesce(lhs.fee, r.cost) is None",
     "nullif": "nullif(lhs.fee, r.cost) is None",
     "conditional": "(lhs.fee if lhs.id > 1 else r.cost) is None",
-    "list of Dates with None": "lhs.due in (r.day, None)",
 }
 _DATE_FORMS = {
+    "list of Dates with None": "lhs.due in (r.day, None)",
     "coalesce of Dates": "coalesce(lhs.due, r.day) is None",
     "nullif of Dates": "nullif(lhs.due, r.day) is None",
     "conditional of Dates": "(lhs.due if lhs.id > 1 else r.day) is None",
@@ -2235,6 +2235,28 @@ def test_same_value_beside_a_join_stays_refused_and_its_way_names_what_emits(
     else:
         assert blocker["suggestion"].startswith("Compare two values of one type")
         assert blocker["suggestion"].endswith(f"{probe.SINGLE_FILE}.")
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    ("right", "emits"), [('"2024-01-01"', True), ('"2024-1-1"', False)]
+)
+def test_same_value_of_a_date_and_a_literal_in_an_on_names_what_emits(
+    tmp_path, target, right, emits
+):
+    """The way is the test written out where the text writes the date in full."""
+
+    def document(name, test):
+        body = (
+            _HINT_FROM.format("rhs") + f"    left join r on lhs.id == r.id and {test}\n"
+        )
+        return _typed(tmp_path / name, target, body + "    select a = lhs.id\n")[0]
+
+    (blocker,) = document("call", f"same_value(r.due, {right})")["blockers"]
+    written = document("written", _WRITTEN.format(a="r.due", b=right))
+    assert (written["status"] == "VERIFIED") == emits, written
+    way = f"A project statement admits {_IN_ON}: " if emits else "Compare two values"
+    assert blocker["suggestion"].startswith(way)
 
 
 @pytest.mark.parametrize("target", TARGETS)

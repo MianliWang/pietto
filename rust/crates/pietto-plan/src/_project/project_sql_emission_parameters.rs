@@ -117,6 +117,15 @@ pub fn parameter_physical(family: &str, tag: &str) -> Option<&'static str> {
     lookup(PHYSICAL, family, tag).or_else(|| lookup(HEADER_PHYSICAL, family, tag))
 }
 
+/// `Date` or `Timestamp` for its native carrier, None for any other carrier.
+pub fn civil_tag(physical: &str) -> Option<&'static str> {
+    match physical {
+        "pg_date" | "my_date" => Some("Date"),
+        "pg_timestamp" | "my_datetime" => Some("Timestamp"),
+        _ => None,
+    }
+}
+
 /// `PHYSICAL[family][tag]`.
 pub fn physical(family: &str, tag: &str) -> Option<&'static str> {
     lookup(PHYSICAL, family, tag)

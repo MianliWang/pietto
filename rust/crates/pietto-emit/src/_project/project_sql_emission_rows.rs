@@ -9411,6 +9411,24 @@ pub fn value_tag(
         .then(|| value_type.resolved_type.name.clone())
 }
 
+/// The text of a direct `Text` literal of the plan.
+pub fn authored_text<'a>(
+    ast: &'a Ast,
+    expression: &pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression,
+) -> Option<&'a str> {
+    use pietto_ast::ast_nodes::LiteralValue;
+    use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression as E;
+    let literal = match expression {
+        E::ProjectSQLLiteral(e) => e.expression,
+        E::ProjectSQLBoundLiteral(e) => e.expression,
+        _ => return None,
+    };
+    match &ast.get(literal).value {
+        LiteralValue::Str(text) => Some(text.as_str()),
+        _ => None,
+    }
+}
+
 /// py: `_project/project_sql_emission_rows.py:6620`
 pub fn value_nullable(
     expression: &pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression,
@@ -9602,7 +9620,7 @@ pub fn constant_realization(
 ) -> Result<std::sync::Arc<Realization>, pietto_plan::_project::project_sql_plan::Raised> {
     let _frame = crate::frames::enter("constant_realization");
     use pietto_plan::_project::project_sql_emission_parameters::{
-        PyValue, representation, result_value, tag_of,
+        self as parameters, PyValue, representation, result_value, tag_of,
     };
     use pietto_plan::_project::project_sql_plan::Raised;
     use pietto_plan::py::SQLNullOrSQLAnchorOrSQLUnary as C;
@@ -9634,7 +9652,13 @@ pub fn constant_realization(
                 typed_null(),
             ));
         }
-        C::SQLAnchor(anchor) => &anchor.original,
+        C::SQLAnchor(anchor) => {
+            // A Text literal that `_civil_operands` casts to the type it spells.
+            if let Some(tag) = parameters::civil_tag(&anchor.physical_type) {
+                return parameter_realization(family, tag, false, false, &PyValue::None, None);
+            }
+            &anchor.original
+        }
         C::SQLUnary(unary) => &unary.original,
     };
     crate::frames::peak(&["representation", "result_value", "value_nodes"]);
@@ -11335,6 +11359,68 @@ pub fn _operands(
     values
 }
 
+/// `values` as one test compares them: a `Text` literal beside a `Date` or a `Timestamp` keeps
+/// its literal, and its anchor casts it to the type it spells (`civil_literals`). Any other text
+/// stays `Text`, a pair that the comparison laws refuse.
+pub fn civil_operands(ast: &Ast, family: &str, mut values: Vec<RowValue>) -> Vec<RowValue> {
+    use pietto_plan::_project::project_sql_emission_parameters as parameters;
+    #[cfg(feature = "forge-hooks")]
+    if let Some(replaced) = crate::_project::forge_hooks::hook::<
+        fn(&Ast, &str, Vec<RowValue>) -> Vec<RowValue>,
+    >("rows.civil_operands")
+    {
+        return replaced(ast, family, values);
+    }
+    if !extended_expressions(family) {
+        return values;
+    }
+    let operands: Vec<(String, Option<String>)> = values
+        .iter()
+        .map(|value| match value {
+            RowValue::SQLNull(null) => {
+                let tag = null.original.value_type();
+                (
+                    tag.map_or(String::new(), |t| t.resolved_type.name.clone()),
+                    None,
+                )
+            }
+            _ => (
+                realization_of(ast, value, family).tag.clone(),
+                literal_text(ast, value),
+            ),
+        })
+        .collect();
+    let operands: Vec<_> = (operands.iter())
+        .map(|(tag, text)| (tag.as_str(), text.as_deref()))
+        .collect();
+    let civil = pietto_semantic::semantic::constants::civil_literals(&operands);
+    for (value, civil) in values.iter_mut().zip(civil) {
+        if let (RowValue::SQLAnchor(anchor), Some(physical)) = (
+            &*value,
+            civil.and_then(|civil| parameters::parameter_physical(family, civil)),
+        ) {
+            *value = RowValue::SQLAnchor(std::sync::Arc::new(parameters::SQLAnchor {
+                original: anchor.original.clone(),
+                physical_type: physical.to_owned(),
+                operand: anchor.operand.clone(),
+            }));
+        }
+    }
+    values
+}
+
+/// The text of a direct `Text` literal, or of the value bound to its slot.
+fn literal_text(ast: &Ast, value: &RowValue) -> Option<String> {
+    use pietto_plan::_project::project_sql_emission_parameters::{PyValue, result_value};
+    let RowValue::SQLAnchor(_) = value else {
+        return None;
+    };
+    match result_value(ast, &constant_of(value)?) {
+        Ok(PyValue::Str(text)) => text.as_str().map(str::to_owned),
+        _ => None,
+    }
+}
+
 /// py: `_project/project_sql_emission_rows.py:7721`
 pub fn _binary(
     ast: &Ast,
@@ -11710,6 +11796,16 @@ pub fn null_cast(operation: &SQLOperation, position: usize) -> bool {
         && matches!(operation.operands[position], RowValue::SQLNull(_))
 }
 
+/// Whether MySQL compares operand `position`, a `Date` beside a `Timestamp`, as a DATETIME(6).
+/// MySQL looks an index on a DATE up by a DATETIME that it rounds to a day, and drops the test:
+/// 23:59:59.5 finds the next day.
+pub fn civil_cast(ast: &Ast, family: &str, operation: &SQLOperation, position: usize) -> bool {
+    let is = |operand: &RowValue, tag: &str| realization_of(ast, operand, family).tag == tag;
+    family == "mysql"
+        && is(&operation.operands[position], "Date")
+        && (operation.operands.iter()).any(|operand| is(operand, "Timestamp"))
+}
+
 /// py: `_project/project_sql_emission_rows.py:8062`
 pub fn null_cast_close(family: &str) -> String {
     use pietto_plan::_project::project_sql_emission_parameters as parameters;
@@ -11743,6 +11839,7 @@ pub fn _comparison(
         reference_type,
     )?;
     let family = request.family.as_str();
+    let values = civil_operands(ast, family, values);
     let (left, right) = crate::frames::genexpr(|| {
         (
             realization_of(ast, &values[0], family),
@@ -11788,6 +11885,7 @@ pub fn _between(
     let refs = [&between.value, &between.lower, &between.upper];
     let values = _operands(ast, request, columns, &refs, uses, reference_type)?;
     let family = request.family.as_str();
+    let values = civil_operands(ast, family, values);
     let realized: Vec<_> = values
         .iter()
         .map(|value| realization_of(ast, value, family))
@@ -13232,7 +13330,12 @@ pub fn resolved_comparison_realization(
         return Err(("PIE-B1002", "internal_comparison_result_not_bool"));
     }
     if left.tag != right.tag {
-        return Err(PAIR);
+        // The target compares a Date as the midnight that begins it.
+        return if civil_pair(family, left, right) {
+            Ok(_bool(family, nullable))
+        } else {
+            Err(PAIR)
+        };
     }
     if matches!(operator, Some("==" | "!=" | "<" | ">" | "<=" | ">="))
         && left.tag == "Bool"
@@ -13297,6 +13400,20 @@ pub fn resolved_comparison_realization(
     Ok(_bool(family, nullable))
 }
 
+/// Two values that are each a `Date` or a `Timestamp` in the one carrier of its type on `family`,
+/// which no typed NULL has.
+pub(super) fn civil_pair(family: &str, left: &Realization, right: &Realization) -> bool {
+    use pietto_plan::_project::project_sql_emission_parameters::PyValue;
+    extended_expressions(family)
+        && [left, right].iter().all(|value| {
+            TEMPORAL.contains(&value.tag.as_str())
+                && parameter_realization(family, &value.tag, false, false, &PyValue::None, None)
+                    .is_ok_and(|own| {
+                        dict_eq(&own.storage, &value.storage) && dict_eq(&own.domain, &value.domain)
+                    })
+        })
+}
+
 /// py: `_project/project_sql_emission_rows.py:9236`
 pub fn resolved_like_realization(
     family: &str,
@@ -13327,7 +13444,9 @@ pub fn resolved_between_realization(
         return Err(("PIE-B1008", "internal_between_operand_arity"));
     };
     if !COMPARABLE.contains(&first.tag.as_str()) && !matches!(first.tag.as_str(), "UUID" | "Bool")
-        || [lower, upper].iter().any(|value| value.tag != first.tag)
+        || [lower, upper]
+            .iter()
+            .any(|value| value.tag != first.tag && !civil_pair(family, first, value))
     {
         return Err(("PIE-B1003", "between_types_not_admitted"));
     }
@@ -13382,8 +13501,11 @@ pub fn _scalar_call(
         _ => unreachable!("a scalar call"),
     };
     let refs: Vec<_> = arguments.iter().collect();
-    let values = _operands(ast, request, columns, &refs, uses, reference_type)?;
+    let mut values = _operands(ast, request, columns, &refs, uses, reference_type)?;
     let family = request.family.as_str();
+    if symbol.name == "same_value" {
+        values = civil_operands(ast, family, values);
+    }
     let plan = request.plan().unwrap_or_else(|error| raise(error));
     let realized: Vec<_> = crate::frames::genexpr(|| {
         values
@@ -13509,6 +13631,7 @@ pub fn _membership(
         .collect();
     let values = _operands(ast, request, columns, &refs, uses, reference_type)?;
     let family = request.family.as_str();
+    let values = civil_operands(ast, family, values);
     let realized: Vec<_> = crate::frames::genexpr(|| {
         values
             .iter()
@@ -13651,7 +13774,10 @@ pub fn resolved_membership_realization(
     }
     // Operands of two carriers, such as the Decimal and Int a check accepts,
     // are a pair emission does not admit, as for `amount == 1`.
-    let Some(first) = first.filter(|first| MEMBERSHIP_TYPES.contains(&first.tag.as_str())) else {
+    let Some(first) = first.filter(|first| {
+        MEMBERSHIP_TYPES.contains(&first.tag.as_str())
+            || first.tag == "Date" && extended_expressions(family)
+    }) else {
         return Err(PAIR);
     };
     if values.len() == 1 {

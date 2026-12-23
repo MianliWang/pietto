@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+from datetime import datetime
 from typing import Any
 
 from _pietto_sql_emission import (
@@ -24,6 +25,30 @@ from _pietto_sql_emission_document import (
 )
 from _pietto_sql_emission_parameters import _fixed_payload, _fixed_physical
 from _pietto_sql_emission_state import _State
+
+CIVIL_CLOSES = {
+    "postgres": {
+        " AS pg_catalog.date)": "Date",
+        " AS pg_catalog.timestamp)": "Timestamp",
+    },
+    "mysql": {" AS DATE)": "Date", " AS DATETIME(6))": "Timestamp"},
+}
+
+
+def civil_text(tag, text):
+    """Whether `text` is the one spelling of a Date or a Timestamp literal."""
+    pattern = r"\d{4}-\d\d-\d\d" + (
+        r" ([01]\d|2[0-3]):\d\d:\d\d(\.\d{1,6})?" if tag == "Timestamp" else ""
+    )
+    if re.fullmatch(pattern, text, re.ASCII) is None or text < "1000":
+        return False
+    try:
+        value = datetime.fromisoformat(text)
+    except ValueError:
+        return False
+    # A MySQL DATETIME(6) of the last half second would round out of range.
+    return value <= datetime(9999, 12, 31, 23, 59, 59, 499999)
+
 
 # A MySQL Int negation of anything but a literal: `-x` of a constant below zero is a DECIMAL.
 _ZERO_MINUS = "(CAST(0 AS SIGNED) - "
@@ -246,6 +271,13 @@ class _Scalars(_State):
                 if self.family == "postgres"
                 else " COLLATE utf8mb4_0900_bin"
             )
+        # A Text literal that a test compares as the Date or Timestamp it spells
+        # is cast to that type; `row_resolve` admits it only there.
+        ahead = self.lexical[self.cursor][1] if self.cursor < len(self.lexical) else ""
+        civil = CIVIL_CLOSES[self.family].get(ahead) if tag == "Text" else None
+        if civil is not None:
+            _need(not signs and civil_text(civil, payload), "civil literal spelling")
+            close = ahead
         closed, _ = self.take("syntax", "anchor_close", close, original)
         self.expected_ranges.append(
             ("anchor", original, opened["start"], closed["end"])
@@ -271,6 +303,7 @@ class _Scalars(_State):
         self.scalar_nodes += (3 + len(signs)) * (not repeated)
         return {
             "tag": tag,
+            "civil": civil,
             "value": payload,
             "expression": start_ref,
             "leaf": original,
@@ -305,6 +338,47 @@ class _Scalars(_State):
             "nullable": False,
             "domain": domain,
         }
+
+    def civil_operands(self, node, operands):
+        """A Text literal of a test beside a Date or a Timestamp is cast to that
+        type exactly when it spells a value of it; no other literal is."""
+        texts = [
+            item["value"]
+            for item in operands
+            if (item.get("value") or {}).get("tag") == "Text"
+            and item["value"]["value"] is not None
+        ]
+        # An index lookup on a MySQL DATE rounds a DATETIME, so SQL casts a Date
+        # that a test compares with a Timestamp.
+        stamped = self.family == "mysql" and "Timestamp" in {o["tag"] for o in operands}
+        for parsed, item in zip(node["operands"], operands, strict=True):
+            _need(
+                parsed.get("stamped", False) == (stamped and item["tag"] == "Date"),
+                "Date beside a Timestamp",
+            )
+        test = node["kind"] in {"comparison", "between", "membership"} or (
+            node["kind"] == "scalar_call" and node["name"] == "same_value"
+        )
+        beside = next(
+            (
+                item["tag"]
+                for item in operands
+                if item["tag"] in {"Date", "Timestamp"}
+                and not any(item.get("value") is text for text in texts)
+            ),
+            None,
+        )
+        for text in texts:
+            wanted = test and beside is not None and civil_text(beside, text["value"])
+            _need(text["civil"] == (beside if wanted else None), "civil literal type")
+
+    def civil_carrier(self, tag):
+        kind = {
+            "postgres": {"Date": "pg_date", "Timestamp": "pg_timestamp"},
+            "mysql": {"Date": "my_date", "Timestamp": "my_datetime"},
+        }[self.family][tag]
+        fraction = {"fractional_seconds": 6} if tag == "Timestamp" else {}
+        return {"storage": {"kind": kind, **fraction}, "domain": {"kind": tag.lower()}}
 
     def row_node_premises(self, tag, operand_tags, kind):
         keys = {"operator_environment"}
@@ -417,6 +491,20 @@ class _Scalars(_State):
         closed, _ = self.take("syntax", role + "_close", suffix, original)
         self.expected_ranges.append((role, original, opened["start"], closed["end"]))
         return operand, True
+
+    def tested_operand(self, block, port_kind, original):
+        """One operand of a test, with the DATETIME(6) cast of a MySQL Date."""
+        if (
+            self.family != "mysql"
+            or self.peek() != "cast_open"
+            or self.lexical[self.cursor][0]["subject"] != original
+        ):
+            return self.row_parse(block, port_kind)
+        opened, _ = self.take("syntax", "cast_open", "CAST(", original)
+        operand = self.row_parse(block, port_kind)
+        closed, _ = self.take("syntax", "cast_close", " AS DATETIME(6))", original)
+        self.expected_ranges.append(("cast", original, opened["start"], closed["end"]))
+        return {**operand, "stamped": True}
 
     def null_cast_operand(self, block, port_kind, original):
         """One typed NULL operand of Int arithmetic, CAST to the target's
@@ -869,9 +957,9 @@ class _Scalars(_State):
             return {"kind": "not", "expression": original, "operands": [operand]}
         if role == "between_open":
             self.take("syntax", "between_open", "(", original)
-            value = self.row_parse(block, port_kind)
+            value = self.tested_operand(block, port_kind, original)
             _, text = self.take("syntax", "between_operator", subject=original)
-            low = self.row_parse(block, port_kind)
+            low = self.tested_operand(block, port_kind, original)
             # PostgreSQL's lower bound is a b_expr: no COLLATE outside parentheses.
             collated = self.lexical[self.cursor - 1][1].endswith(' COLLATE "C"')
             _need(
@@ -880,7 +968,7 @@ class _Scalars(_State):
             )
             separator = ") AND " if collated else " AND "
             self.take("syntax", "between_separator", separator, original)
-            high = self.row_parse(block, port_kind)
+            high = self.tested_operand(block, port_kind, original)
             closed, _ = self.take("syntax", "between_close", ")", original)
             self.expected_ranges.append(("between", original, start, closed["end"]))
             return {
@@ -1126,7 +1214,7 @@ class _Scalars(_State):
                 operands, name, close = [], "now", ")"
             elif opening == "(":
                 # PostgreSQL concat, same_value and matches differ at the separator.
-                operands = [self.row_parse(block, port_kind)]
+                operands = [self.tested_operand(block, port_kind, original)]
                 if (
                     self.family == "postgres"
                     and self.cursor < len(self.lexical)
@@ -1154,7 +1242,7 @@ class _Scalars(_State):
                         else " <=> ",
                         original,
                     )
-                    operands.append(self.row_parse(block, port_kind))
+                    operands.append(self.tested_operand(block, port_kind, original))
                     name, close = "same_value", ")"
             elif opening == "REGEXP_LIKE(" and self.family == "mysql":
                 first = self.row_parse(block, port_kind)
@@ -1534,11 +1622,20 @@ class _Scalars(_State):
         )
         left, left_cast = self.null_cast_operand(block, port_kind, original)
         widened = False
-        if not left_cast:
+        if role == "comparison_open":
+            left = self.tested_operand(block, port_kind, original)
+        elif not left_cast:
             left, widened = self.widened_operand(block, port_kind, original)
         operator_role = self.peek()
         _, token = self.take("syntax", operator_role, subject=original)
-        right, right_cast, decimal = self.right_operand(block, port_kind, original)
+        if role == "comparison_open":
+            right, right_cast, decimal = (
+                self.tested_operand(block, port_kind, original),
+                False,
+                False,
+            )
+        else:
+            right, right_cast, decimal = self.right_operand(block, port_kind, original)
         if operator_role == "comparison_operator" and token in {" LIKE ", " NOT LIKE "}:
             self.take("syntax", "comparison_escape", " ESCAPE '!'", original)
         closing = (
@@ -1606,11 +1703,21 @@ class _Scalars(_State):
             for terminal in self.parsed_terminals(operand)
         ]
 
-    def row_resolve(self, node, incoming, alias, owner, scopes=None, context=None):
+    def row_resolve(
+        self,
+        node,
+        incoming,
+        alias,
+        owner,
+        scopes=None,
+        context=None,
+        operand=False,
+    ):
         """Realize one parsed value against its own immediate columns.
 
         `scopes` names the per-alias pre-match inputs of one JOIN; without it the
-        value reads this stage body's single immediate scan.
+        value reads this stage body's single immediate scan. `operand`: the value
+        is an operand, whose node checks it when it is a civil literal.
         """
         if node["kind"] == "constant":
             value = node["value"]
@@ -1636,7 +1743,13 @@ class _Scalars(_State):
                     "root": value["expression"],
                     "value": value,
                 }
-            realization = {"tag": value["tag"], **self.value_representation(value)}
+            civil = value["civil"]
+            realization = (
+                {"tag": value["tag"], **self.value_representation(value)}
+                if civil is None
+                else {"tag": civil, "nullable": False, **self.civil_carrier(civil)}
+            )
+            _need(civil is None or operand, "civil literal outside a test")
             if value["tag"] == "Int":
                 _need(type(value["value"]) is int, "Int literal proof")
                 realization["proven_int_range"] = (value["value"], value["value"])
@@ -1962,11 +2075,18 @@ class _Scalars(_State):
                     )
         for position in order:
             resolved_operands[position] = self.row_resolve(
-                node["operands"][position], incoming, alias, owner, scopes, context
+                node["operands"][position],
+                incoming,
+                alias,
+                owner,
+                scopes,
+                context,
+                operand=True,
             )
         operands = [
             resolved_operands[position] for position in range(len(node["operands"]))
         ]
+        self.civil_operands(node, operands)
         tags = tuple(item["tag"] for item in operands)
         # Upstream NULL evidence is preserved, never strengthened here: an operator
         # result is not independently derivable, so it stays None and only a claim
@@ -1993,6 +2113,13 @@ class _Scalars(_State):
                     left["storage"] == right["storage"]
                     and left["domain"] == right["domain"]
                 )
+            )
+
+        def civil_pair(left, right):
+            return {left["tag"], right["tag"]} == {"Date", "Timestamp"} and all(
+                {key: item[key] for key in ("storage", "domain")}
+                == self.civil_carrier(item["tag"])
+                for item in (left, right)
             )
 
         def membership_matches(first, value):
@@ -2188,9 +2315,11 @@ class _Scalars(_State):
                     "uuid comparison pair",
                 )
             elif left["tag"] in {"Timestamp", "Date"}:
-                # One temporal carrier orders by its exact instant or day.
+                # One temporal carrier orders by its exact instant or day, a Date
+                # beside a Timestamp by the midnight that begins it.
                 _need(
-                    operator in self.COMPARISON_TOKENS and compatible(left, right),
+                    operator in self.COMPARISON_TOKENS
+                    and (compatible(left, right) or civil_pair(left, right)),
                     "temporal comparison pair",
                 )
             else:
@@ -3004,7 +3133,10 @@ class _Scalars(_State):
                 (
                     float_chain
                     or text_chain
-                    or all(compatible(operands[0], item) for item in operands[1:])
+                    or all(
+                        compatible(operands[0], item) or civil_pair(operands[0], item)
+                        for item in operands[1:]
+                    )
                 )
                 and (
                     operands[0]["tag"] in self.COMPARABLE

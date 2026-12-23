@@ -426,11 +426,8 @@ fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String
         ExpressionIR::ComparisonIR(comparison) => {
             let operator =
                 _supported_operator(_COMPARISON_OPERATORS, &comparison.operator, "comparison")?;
-            let mut sql = format!(
-                "{} {operator} {}",
-                _render_mysql_expression(&comparison.left, true)?,
-                _render_mysql_expression(&comparison.right, true)?
-            );
+            let [left, right] = tested([&comparison.left, &comparison.right])?;
+            let mut sql = format!("{left} {operator} {right}");
             if matches!(comparison.operator.as_str(), "like" | "not like") {
                 sql.push_str(" ESCAPE '!'");
             }
@@ -447,12 +444,10 @@ fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String
                 _render_mysql_expression(&test.value, true)?
             )
         }
-        ExpressionIR::BetweenIR(between) => format!(
-            "{} BETWEEN {} AND {}",
-            _render_mysql_expression(&between.value, true)?,
-            _render_mysql_expression(&between.lower, true)?,
-            _render_mysql_expression(&between.upper, true)?
-        ),
+        ExpressionIR::BetweenIR(between) => {
+            let [value, lower, upper] = tested([&between.value, &between.lower, &between.upper])?;
+            format!("{value} BETWEEN {lower} AND {upper}")
+        }
         ExpressionIR::UnaryIR(unary) => {
             let mut operator = _supported_operator(_UNARY_OPERATORS, &unary.operator, "unary")?;
             if operator == "-" && negates_constant(&unary.operand) {
@@ -520,6 +515,23 @@ fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String
         }
     };
     Ok(if nested { format!("({sql})") } else { sql })
+}
+
+/// The operands of one test. A `Date` beside a `Timestamp` is compared as a DATETIME(6): MySQL
+/// looks an index on a DATE up by a DATETIME that it rounds to a day, and drops the test, so
+/// that 23:59:59.5 finds the next day.
+fn tested<const N: usize>(operands: [&ExpressionIR; N]) -> SqlResultOf<[String; N]> {
+    let civil = operands
+        .iter()
+        .any(|operand| is_builtin(operand, "Timestamp"));
+    let mut rendered = [const { String::new() }; N];
+    for (sql, operand) in rendered.iter_mut().zip(operands) {
+        *sql = _render_mysql_expression(operand, true)?;
+        if civil && is_builtin(operand, "Date") {
+            *sql = format!("CAST({sql} AS DATETIME(6))");
+        }
+    }
+    Ok(rendered)
 }
 
 /// Whether an Int `/` or `%` needs a guard: MySQL gives NULL for a zero divisor. A literal divisor
@@ -1460,8 +1472,7 @@ pub fn _render_call(expression: &Arc<CallIR>) -> SqlResultOf<String> {
                     "MySQL function same_value expects 2 argument(s)",
                 ));
             }
-            let left = _render_mysql_expression(&expression.arguments[0], true)?;
-            let right = _render_mysql_expression(&expression.arguments[1], true)?;
+            let [left, right] = tested([&expression.arguments[0], &expression.arguments[1]])?;
             return Ok(format!("({left} <=> {right})"));
         }
         "now" => {

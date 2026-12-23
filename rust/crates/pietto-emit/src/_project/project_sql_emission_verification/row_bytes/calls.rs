@@ -405,14 +405,14 @@ impl RowBytes<'_> {
                     return Err("ValueError: scalar call arity");
                 }
                 self.syn("scalar_call_open", &reference, "(")?;
-                self.scalar(at(0)?, alias)?;
+                self.civil_operand(value, 0, alias)?;
                 let operator = if pg {
                     " IS NOT DISTINCT FROM "
                 } else {
                     " <=> "
                 };
                 self.syn("scalar_call_separator", &reference, operator)?;
-                self.scalar(at(1)?, alias)?;
+                self.civil_operand(value, 1, alias)?;
                 self.syn("scalar_call_close", &reference, ")")?;
             }
             "matches" => {

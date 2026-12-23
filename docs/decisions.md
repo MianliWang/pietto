@@ -3340,3 +3340,22 @@ in Toronto ("approve all your recommendations").
   `my_utf8mb4_text`. `lower`, `upper`, `replace` and `concat` take it up to
   their bound of 16,777,216 characters, and INTERSECT and EXCEPT refuse it
   ([the entry on date choices, text and rounding forms](#date-choices-text-and-rounding-forms-in-projects-2026-12-21)).
+
+## `Date` and `Timestamp` tests beside literals in projects, 2026-12-21
+
+The owner approved the recommendations of decision sheet v4 on the evening of
+2026-12-21 in Toronto (recorded 2026-12-22T03:54Z): "approve all your
+recommendations". This entry applies its general rule on two-database
+differentials to the tests of a `Date` or a `Timestamp` that single
+files already emit.
+
+- A PostgreSQL or MySQL project reads a `Text` literal beside a `Date` or a
+  `Timestamp` as the value it spells, in full, and casts it to that type. Any
+  other text stays refused, where a single file leaves its reading to the
+  server.
+- A `Date` compares with a `Timestamp` as the midnight that begins it, by the
+  target's own operator. MySQL SQL, also of a single file, casts the `Date` to
+  `DATETIME(6)`: with an index on it, MySQL 8.4.12 rounded the `Timestamp` to a
+  day and returned wrong rows.
+- `in` and `not in` take a `Date` value over a list and over a relation.
+- D73.08 stands: `check` starts no new test of `Text` compared with these types.

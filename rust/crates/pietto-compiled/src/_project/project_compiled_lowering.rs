@@ -1014,9 +1014,12 @@ impl<'a> Lowering<'a> {
             let value = self.scalar(addr(&arguments[position])?, r#use, producer, join_contexts)?;
             built.insert(position, value);
         }
-        let operands: Vec<RowValue> = (0..arguments.len())
+        let mut operands: Vec<RowValue> = (0..arguments.len())
             .map(|p| built.remove(&p).ok_or(SchemaError::Python("KeyError")))
             .collect::<R<_>>()?;
+        if matches!(role, "comparison" | "between" | "membership") || token == "same_value" {
+            operands = rows::civil_operands(&Ast::default(), &self.family, operands);
+        }
         if role == "unary" {
             let operand = match operands.first() {
                 Some(RowValue::SQLAnchor(a)) => Some(SQLAnchorOrSQLUnary::SQLAnchor(a.clone())),

@@ -447,14 +447,14 @@ impl<'a> _Writer<'a> {
                     return Err(unrenderable("scalar call"));
                 }
                 self.syntax("(", "scalar_call_open", &reference)?;
-                self.scalar(&operands[0], alias)?;
+                self.operand(value, 0, alias)?;
                 let operator = if postgres {
                     " IS NOT DISTINCT FROM "
                 } else {
                     " <=> "
                 };
                 self.syntax(operator, "scalar_call_separator", &reference)?;
-                self.scalar(&operands[1], alias)?;
+                self.operand(value, 1, alias)?;
                 self.syntax(")", "scalar_call_close", &reference)?;
             }
             "matches" => {

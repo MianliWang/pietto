@@ -65,9 +65,11 @@ blockers of a JOIN and the INNER JOIN below; the message, the JSON `suggestion`
   reads (an INNER or LEFT JOIN matched on a unique key of its own input no
   longer appears) and ends with the two-level route of PIE-S2381. A project's
   PIE-S2381 names the JOINs by the same rule.
-- PIE-B1003 `comparison_types_not_admitted` says that a header parameter of
-  the field's type stands in for a literal beside a `Date` or `Decimal` field (on
-  MySQL in a query that reads one source with no clause but `where`), and PIE-B1005
+- PIE-B1003 `comparison_types_not_admitted` says that a `Date` or `Timestamp`
+  compares with a `Text` literal that writes its value in full, and that a header
+  parameter of the field's type stands in for any other literal beside a `Date` or
+  `Decimal` field (on MySQL in a query that reads one source with no clause but
+  `where`), and PIE-B1005
   `decimal_comparison_parameters_conflict` says that a project compares only
   Decimals of one precision and scale. Each names the single file for the rest.
 - A `same_value` that a JOIN `on`, or a `where any(...)` before a JOIN, refuses

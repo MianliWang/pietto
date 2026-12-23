@@ -896,6 +896,60 @@ fn row_verifier_refuses_a_mysql_value_without_its_type() {
     );
 }
 
+/// A `Text` literal beside a `Date` verifies only under the cast to `DATE`, though the comparison
+/// law admits a `Timestamp` there too.
+#[test]
+#[allow(clippy::arc_with_non_send_sync)] // the emitter shares its tree in `Arc`s of one thread
+fn verifier_refuses_a_date_literal_cast_to_another_type() {
+    use pietto_ast::ast_nodes::Ast;
+    use pietto_emit::_project::forge_hooks::patch;
+    use pietto_emit::_project::project_sql_emission_rows::RowValue;
+    use pietto_plan::_project::project_sql_emission_parameters::SQLAnchor;
+    type Operands = fn(&Ast, &str, Vec<RowValue>) -> Vec<RowValue>;
+    let query =
+        "query result:\n    from rows\n    where date_of(now()) >= \"2024-01-01\"\n    select id\n";
+    let emitted = mysql_artifact("verification_date_literal", query);
+    let base = (emitted.artifact.as_ref())
+        .and_then(|artifact| artifact.base())
+        .expect("VERIFIED");
+    let sql = String::from_utf8_lossy(&base.rendered.sql);
+    assert!(
+        sql.contains("CAST(X'323032342d30312d3031' AS DATE)"),
+        "{sql}"
+    );
+    let timestamp: Operands = |_, _, values| {
+        (values.into_iter())
+            .map(|value| match value {
+                RowValue::SQLAnchor(anchor) => RowValue::SQLAnchor(Arc::new(SQLAnchor {
+                    original: anchor.original.clone(),
+                    physical_type: "my_datetime".to_owned(),
+                    operand: anchor.operand.clone(),
+                })),
+                value => value,
+            })
+            .collect()
+    };
+    let _patch = patch("rows.civil_operands", timestamp);
+    let forged = mysql_artifact("verification_date_literal_forged", query);
+    let details: Vec<_> = (forged.blockers.iter())
+        .map(|b| (b.code.as_str(), b.detail.as_str()))
+        .collect();
+    assert_eq!(forged.status, "BLOCKED");
+    assert_eq!(details, [("PIE-B1008", "internal_plan_ast_correspondence")]);
+}
+
+/// MySQL rounds a DATETIME to a day to look it up in an index on a DATE: a test of the bare
+/// `Date` beside a `Timestamp` does not verify.
+#[test]
+fn row_verifier_refuses_a_bare_date_beside_a_timestamp() {
+    let body = "query result:\n    from rows\n    where date_of(now()) == now() and same_value(now(), date_of(now())) and date_of(now()) <= now() <= date_of(now())\n    select id\n";
+    let splices = [
+        ("cast_open", Some("CAST("), ""),
+        ("cast_close", Some(" AS DATETIME(6))"), ""),
+    ];
+    refuses_rewritten_tokens("mysql", "verification_civil_cast", body, &splices);
+}
+
 /// Beside the semijoin of a test that reads no outer row MySQL drops the filter of another
 /// semijoin: a WHERE with the bare test does not verify.
 #[test]

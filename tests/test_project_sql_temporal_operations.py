@@ -30,7 +30,7 @@ def _blockers(document):
 
 
 @pytest.mark.parametrize("target", ("postgres", "mysql"))
-def test_temporal_filters_compare_one_carrier_and_refuse_the_rest(tmp_path, target):
+def test_temporal_filters_compare_one_carrier_and_refuse_other_text(tmp_path, target):
     public = _emitted(
         tmp_path / "admitted",
         target,
@@ -47,13 +47,24 @@ def test_temporal_filters_compare_one_carrier_and_refuse_the_rest(tmp_path, targ
         f"WHERE ((({col('ts')} < {col('ts2')}) AND ({col('d')} >= {col('d2')}))"
         f" AND ({col('ts2')} BETWEEN {col('ts')} AND {col('ts')}))"
     ) in public["sql"]
-    for name, body in (
-        ("mixed", "    from rows\n    where ts < d\n    select:\n        t = ts\n"),
-        ("mixed_eq", "    from rows\n    where ts == d\n    select:\n        t = ts\n"),
+    for name, test, detail in (
+        ("month", 'd == "2024-1-01"', "comparison"),
+        ("day", 'd < "2023-02-29"', "comparison"),
+        ("date_text_beside_timestamp", 'ts < "2024-01-01"', "comparison"),
+        ("offset", 'ts < "2024-01-01 00:00:00+00"', "comparison"),
+        ("named", "d == day", "comparison"),
+        ("uuid", 'u == "00000000-0000-0000-0000-000000000000"', "comparison"),
+        ("bound", '"2024-01-01" <= d < "2024-13-01"', "comparison"),
+        ("inclusive", '"2024-01-01" <= d <= "2024-13-01"', "between"),
+        ("option", 'd in ("2024-01-01", "2024-13-01")', "membership"),
     ):
+        named = '    let day = "2024-01-01"\n' if name == "named" else ""
+        body = f"    from rows\n{named}    where {test}\n    select:\n        t = ts\n"
         public = _emitted(tmp_path / name, target, body)
-        assert public["status"] == "BLOCKED"
-        assert _blockers(public) == [("PIE-B1003", "comparison_types_not_admitted")]
+        assert public["status"] == "BLOCKED", name
+        assert _blockers(public) == [("PIE-B1003", f"{detail}_types_not_admitted")], (
+            name
+        )
 
 
 # The declaration that a query with header parameters needs.
@@ -67,11 +78,11 @@ PARAMETERS = {
 
 
 @pytest.mark.parametrize("target", ("postgres", "mysql"))
-def test_a_date_beside_a_literal_gets_a_parameter_or_the_single_file(tmp_path, target):
+def test_a_date_beside_other_text_gets_a_parameter_or_the_single_file(tmp_path, target):
     """Both ways that the refusal of the literal names emit the comparison."""
     body = "    from rows\n    where d >= {}\n    select id\n"
     literal = tmp_path / "literal"
-    public = _emitted(literal, target, body.format('"2024-05-06"'), "query result:")
+    public = _emitted(literal, target, body.format('"2024-5-6"'), "query result:")
     assert _blockers(public) == [("PIE-B1003", "comparison_types_not_admitted")]
     hint = public["blockers"][0]["suggestion"]
     assert hint.endswith(f"; otherwise, {probe.SINGLE_FILE}.")
@@ -84,6 +95,213 @@ def test_a_date_beside_a_literal_gets_a_parameter_or_the_single_file(tmp_path, t
         environment=PARAMETERS[target],
     )
     assert public["status"] == "VERIFIED", public["blockers"]
+
+
+CIVIL = {
+    "postgres": ("pg_catalog.date", "pg_catalog.timestamp"),
+    "mysql": ("DATE", "DATETIME(6)"),
+}
+
+
+def _text(target, text):
+    """The bytes of `text` as project SQL writes a Text literal."""
+    data = text.encode()
+    if target == "mysql":
+        return f"X'{data.hex()}'"
+    return "E'" + "".join(f"\\{byte:03o}" for byte in data) + "'"
+
+
+def _civil(target):
+    """Column, Date literal and Timestamp literal as `target` writes them."""
+    q = '"' if target == "postgres" else "`"
+    date, timestamp = CIVIL[target]
+    return (
+        lambda name: f"{q}s0{q}.{q}{name}{q}",
+        lambda text: f"CAST({_text(target, text)} AS {date})",
+        lambda text: f"CAST({_text(target, text)} AS {timestamp})",
+    )
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+def test_a_text_literal_compares_as_the_date_or_timestamp_it_spells(tmp_path, target):
+    """The literal is cast to the type of the value beside it, in every test. MySQL
+    rounds a Timestamp to a day to look it up in an index on a Date, so a Date
+    beside a Timestamp is cast to DATETIME(6) there."""
+    col, date, stamp = _civil(target)
+    first, last = date("2024-01-01"), date("2024-02-29")
+    noon = stamp("2024-01-01 12:00:00.5")
+    null_safe = "IS NOT DISTINCT FROM" if target == "postgres" else "<=>"
+
+    def day(sql):
+        return sql if target == "postgres" else f"CAST({sql} AS DATETIME(6))"
+
+    for name, test, sql in (
+        ("later", 'd >= "2024-01-01"', f"({col('d')} >= {first})"),
+        ("first", '"2024-01-01" < d2', f"({first} < {col('d2')})"),
+        ("equal", 'd2 != "2024-02-29"', f"({col('d2')} <> {last})"),
+        (
+            "range",
+            '"2024-01-01" <= d <= "2024-02-29"',
+            f"({col('d')} BETWEEN {first} AND {last})",
+        ),
+        (
+            "half",
+            '"2024-01-01" <= d < "2024-02-29"',
+            f"(({first} <= {col('d')}) AND ({col('d')} < {last}))",
+        ),
+        (
+            "list",
+            'd in (d2, "2024-01-01", "2024-02-29")',
+            f"({col('d')} IN ({col('d2')}, {first}, {last}))",
+        ),
+        ("absent", 'd not in ("2024-01-01")', f"({col('d')} NOT IN ({first}))"),
+        (
+            "same",
+            'same_value(d2, "2024-01-01")',
+            f"({col('d2')} {null_safe} {first})",
+        ),
+        ("time", 'ts2 <= "2024-01-01 12:00:00.5"', f"({col('ts2')} <= {noon})"),
+        (
+            "times",
+            'ts in ("2024-01-01 12:00:00.5")',
+            f"({col('ts')} IN ({noon}))",
+        ),
+        ("mixed", "ts < d", f"({col('ts')} < {day(col('d'))})"),
+        ("mixed_equal", "d2 == ts2", f"({day(col('d2'))} = {col('ts2')})"),
+        (
+            "mixed_same",
+            "same_value(ts, d)",
+            f"({col('ts')} {null_safe} {day(col('d'))})",
+        ),
+        (
+            "mixed_range",
+            "d <= ts <= ts2",
+            f"({col('ts')} BETWEEN {day(col('d'))} AND {col('ts2')})",
+        ),
+        (
+            "mixed_day",
+            'ts <= d <= "2024-02-29"',
+            f"({day(col('d'))} BETWEEN {col('ts')} AND {day(last)})",
+        ),
+    ):
+        body = f"    from rows\n    where {test}\n    select:\n        t = ts\n"
+        public = _emitted(tmp_path / name, target, body)
+        assert public["status"] == "VERIFIED", (name, public["blockers"])
+        assert f"WHERE {sql}" in public["sql"], (name, public["sql"])
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+def test_a_date_is_tested_against_a_relation_but_a_literal_is_not(tmp_path, target):
+    """`in` takes a Date over the one column of a relation, where no value says
+    which type a Text literal would spell."""
+    days = "table days:\n    from rows\n    select:\n        d2\n\nquery result:"
+    q = '"' if target == "postgres" else "`"
+    way = 'any(r.day == "2024-03-01" for r in days)'
+    for name, test, status in (
+        ("in", "d in days", "VERIFIED"),
+        ("not_in", "d not in days", "VERIFIED"),
+        ("literal", '"2024-01-01" in days', "BLOCKED"),
+        # The way that the suggestion of that refusal names.
+        ("way", way.replace("r.day", "r.d2"), "VERIFIED"),
+    ):
+        body = f"    from rows\n    where {test}\n    select:\n        id\n"
+        _, data = probe.temporal_case(tmp_path / name, target, body, entry=days)
+        public = json.loads(data)
+        assert public["status"] == status, (name, public)
+        if status == "BLOCKED":
+            assert _blockers(public) == [("PIE-B1003", "membership_types_not_admitted")]
+            assert f"`where {way}`" in public["blockers"][0]["suggestion"]
+        elif name != "way":
+            operator = "IN" if name == "in" else "NOT IN"
+            assert f"{q}d{q} {operator} (SELECT " in public["sql"], public["sql"]
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+def test_a_civil_literal_is_read_in_every_clause_and_replayed(tmp_path, target):
+    """A SELECT item, a conditional, a JOIN condition, a HAVING test and the rows
+    of `any(...)` read such a literal, and the replay refuses another cast."""
+    _, date, _ = _civil(target)
+    first = date("2024-01-01")
+    selected = _emitted(
+        tmp_path / "selected",
+        target,
+        "    from rows\n    select:\n        id\n"
+        '        late = d2 > "2024-01-01"\n'
+        '        n = 1 if d < "2024-01-01" else 2\n',
+        entry="query result:",
+    )
+    grouped = _emitted(
+        tmp_path / "grouped",
+        target,
+        "    from rows\n    group by id\n    select:\n        id\n"
+        "        last = max(d2)\n"
+        '    having last >= "2024-01-01"\n',
+        entry="query result:",
+    )
+    present = _emitted(
+        tmp_path / "present",
+        target,
+        "    from rows\n"
+        '    where not any(r.id == rows.id and r.d2 < "2024-01-01" for r in rows)\n'
+        "    select:\n        id\n",
+        entry="query result:",
+    )
+    joined = _emitted(
+        tmp_path / "joined",
+        target,
+        "    from rows\n    let r = rows\n"
+        '    left join r on r.id == rows.id and r.d2 >= "2024-01-01"\n'
+        "    select:\n        id = rows.id\n        other = r.id\n",
+        entry="query result:",
+    )
+    for public, count in ((selected, 2), (grouped, 1), (present, 1), (joined, 1)):
+        assert public["status"] == "VERIFIED", public["blockers"]
+        assert public["sql"].count(first) == count, public["sql"]
+    # The same bytes with another type of the same length.
+    wrong = "pg_catalog.text" if target == "postgres" else "TIME"
+    selected["sql"] = selected["sql"].replace(
+        first, f"CAST({_text(target, '2024-01-01')} AS {wrong})"
+    )
+    with pytest.raises(ValueError):
+        emission_public.decode_public(probe.encoded(selected))
+
+
+def test_a_date_beside_a_timestamp_is_cast_wherever_mysql_tests_the_pair(tmp_path):
+    """A JOIN condition over the rows of a relation, a relation filter and the
+    condition of an aggregate; the replay refuses the bare Date."""
+    joined = _emitted(
+        tmp_path / "joined",
+        "mysql",
+        "    from rows\n    left join s on s.d2 == rows.ts\n"
+        '    where s.ts == "2024-01-31 23:59:59.5"\n'
+        "    select:\n        id = rows.id\n        other = s.id\n",
+        entry="table s:\n    from rows\n    where d == ts\n    select:\n"
+        "        id\n        ts\n        d2\n\nquery result:",
+    )
+    counted = _emitted(
+        tmp_path / "counted",
+        "mysql",
+        "    from rows\n    group by d\n    select:\n        d\n"
+        "        n = sum(1 for x in group if x.ts == x.d2)\n",
+        entry="query result:",
+    )
+    for public, tests in (
+        (
+            joined,
+            (
+                "(CAST(`s0`.`d` AS DATETIME(6)) = `s0`.`ts`)",
+                "ON (CAST(`m1`.`c2` AS DATETIME(6)) = `m0`.`ts`)",
+            ),
+        ),
+        (counted, ("WHEN (`s0`.`ts` = CAST(`s0`.`d2` AS DATETIME(6))) THEN",)),
+    ):
+        assert public["status"] == "VERIFIED", public["blockers"]
+        for test in tests:
+            assert test in public["sql"], public["sql"]
+    # The same bytes with another cast of the same length.
+    joined["sql"] = joined["sql"].replace("AS DATETIME(6)) =", "AS DATETIME(5)) =")
+    with pytest.raises(ValueError):
+        emission_public.decode_public(probe.encoded(joined))
 
 
 # Q3: the 16 bytes compared as unsigned big-endian values. A signed first

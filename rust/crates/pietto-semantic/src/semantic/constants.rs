@@ -290,6 +290,23 @@ pub fn _temporal(type_name: &str, text: &str) -> Option<_Value> {
     (year >= 1000).then_some(value)
 }
 
+/// The operands of one comparison, range, membership or `same_value` that are `Text` literals
+/// beside a `Date` or a `Timestamp` and compare as the value that they spell, each with that
+/// type. An operand is its type and, where it is a literal, its text.
+pub fn civil_literals(operands: &[(&str, Option<&str>)]) -> Vec<Option<&'static str>> {
+    let civil = operands.iter().find_map(|(tag, _)| match *tag {
+        "Date" => Some("Date"),
+        "Timestamp" => Some("Timestamp"),
+        _ => None,
+    });
+    (operands.iter())
+        .map(|(tag, text)| {
+            let spells = |civil: &&str| text.is_some_and(|text| _temporal(civil, text).is_some());
+            civil.filter(|civil| *tag == "Text" && spells(civil))
+        })
+        .collect()
+}
+
 fn timestamp_key(value: &DateTime) -> (u16, u8, u8, u8, u8, u8, u32) {
     (
         value.date.year,

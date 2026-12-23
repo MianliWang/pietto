@@ -3870,6 +3870,40 @@ pub struct CompiledScalarFact {
         Vec<std::sync::Arc<pietto_project_base::_project::project_compiled_schema::Address>>,
     pub nested: Option<std::sync::Arc<crate::_project::model::ProjectResolvedType>>,
 }
+/// The operands of the test `(role, token)` that are `Text` literals beside a `Date` or a
+/// `Timestamp`, each with the type it compares as; None for every other operand.
+pub fn civil_literals(
+    role: &str,
+    token: &str,
+    operands: &[&Arc<CompiledScalarFact>],
+) -> Vec<Option<&'static str>> {
+    if !(matches!(role, "comparison" | "between" | "membership")
+        || role == "scalar_call" && token == "same_value")
+    {
+        return vec![None; operands.len()];
+    }
+    let operands: Vec<_> = (operands.iter())
+        .map(|fact| {
+            let text = match &fact.value {
+                crate::ports::PyValue::Str(text) if fact.address.kind == "literal" => text.as_str(),
+                _ => None,
+            };
+            (fact.value_type.resolved_type.name.as_str(), text)
+        })
+        .collect();
+    pietto_semantic::semantic::constants::civil_literals(&operands)
+}
+/// The types that a NULL of the test or call `(role, token)` may take from its other operands: a
+/// builtin name for a `Text` literal that `civil_literals` reads as one, else the operand's own.
+fn null_siblings(
+    role: &str,
+    token: &str,
+    siblings: &[&Arc<CompiledScalarFact>],
+) -> Vec<Result<String, Arc<pietto_semantic::semantic::model::ValueType>>> {
+    (siblings.iter().zip(civil_literals(role, token, siblings)))
+        .map(|(fact, civil)| civil.map_or(Err(Arc::clone(&fact.value_type)), |tag| Ok(tag.into())))
+        .collect()
+}
 impl PartialEq for CompiledScalarFact {
     /// Python identity (`eq=False` or a plain class).
     fn eq(&self, other: &Self) -> bool {
@@ -6660,11 +6694,12 @@ pub fn derive_compiled_semantics(
                     } else if (role == "membership" || role == "scalar_call")
                         && (role == "membership" || token == "coalesce" || token == "nullif")
                     {
-                        for operand in parent_operands {
-                            if operand.address() != Some(&*r) {
-                                candidates.extend(sibling_type(operand).map(Err));
-                            }
-                        }
+                        let siblings: Vec<_> = (parent_operands.iter())
+                            .filter_map(Value::address)
+                            .filter(|address| *address != &*r)
+                            .filter_map(|address| facts.get(address))
+                            .collect();
+                        candidates.extend(null_siblings(role, token, &siblings));
                     } else if role == "relation_membership" && position == 0 {
                         // A bare NULL left value takes the read column's type.
                         for r#use in records.values() {
@@ -7350,9 +7385,14 @@ pub fn derive_compiled_semantics(
                 let input_facts = (0..operands.len())
                     .map(|position| operand_fact(position).map(Arc::clone))
                     .collect::<_Compiled<Vec<_>>>()?;
-                let arguments: Vec<_> = input_facts
-                    .iter()
-                    .map(|fact| Arc::clone(&fact.value_type))
+                let civil = civil_literals(role, token, &input_facts.iter().collect::<Vec<_>>());
+                let arguments: Vec<_> = (input_facts.iter().zip(&civil))
+                    .map(|(fact, civil)| match civil {
+                        Some(tag) => {
+                            _value_type(tag, TypeKind::Builtin, fact.value_type.nullability)
+                        }
+                        None => Arc::clone(&fact.value_type),
+                    })
                     .collect();
                 let comparison =
                     |left: &pietto_semantic::semantic::model::ValueType,
@@ -7476,9 +7516,18 @@ pub fn derive_compiled_semantics(
                 realized = if !physical_required {
                     None
                 } else {
-                    let inputs = input_facts
-                        .iter()
-                        .map(|item| item.require_realization())
+                    let inputs = (input_facts.iter().zip(&civil))
+                        .map(|(item, civil)| match civil {
+                            Some(tag) => port.parameter_realization(
+                                family,
+                                tag,
+                                false,
+                                false,
+                                &PyValue::None,
+                                None,
+                            ),
+                            None => item.require_realization(),
+                        })
                         .collect::<_Compiled<Vec<_>>>()?;
                     let nullable = port.nullability(typed.nullability);
                     let tag = typed.resolved_type.name.as_str();
@@ -8582,11 +8631,11 @@ pub fn verify_compiled_semantics(
                     } else if (role == "membership" || role == "scalar_call")
                         && (role == "membership" || token == "coalesce" || token == "nullif")
                     {
-                        for operand in parent_operands {
-                            if *operand != at_current {
-                                candidates.extend(sibling_type(operand).map(Err));
-                            }
-                        }
+                        let siblings: Vec<_> = (parent_operands.iter())
+                            .filter(|operand| **operand != at_current)
+                            .filter_map(|operand| by_address.get(operand.address()?).copied())
+                            .collect();
+                        candidates.extend(null_siblings(role, token, &siblings));
                     } else if role == "relation_membership" && position == 0 {
                         // A bare NULL left value takes the read column's type.
                         for r#use in records.values() {
@@ -9195,10 +9244,15 @@ pub fn verify_compiled_semantics(
                 } else {
                     ""
                 };
-                let arguments: Vec<Arc<pietto_semantic::semantic::model::ValueType>> = inputs
+                let civil = civil_literals(role, token, &inputs);
+                let arguments: Vec<Arc<pietto_semantic::semantic::model::ValueType>> = (inputs
                     .iter()
-                    .map(|item| Arc::clone(&item.value_type))
-                    .collect();
+                    .zip(&civil))
+                .map(|(item, civil)| match civil {
+                    Some(tag) => _value_type(tag, TypeKind::Builtin, item.value_type.nullability),
+                    None => Arc::clone(&item.value_type),
+                })
+                .collect();
                 let n = arguments.len();
                 let comparison =
                     |left: &pietto_semantic::semantic::model::ValueType,
@@ -9325,8 +9379,21 @@ pub fn verify_compiled_semantics(
                 realization = if !physical_required {
                     None
                 } else {
-                    let realizations: Vec<Option<Arc<Realization>>> =
-                        inputs.iter().map(|item| item.realization.clone()).collect();
+                    let realizations = (inputs.iter().zip(&civil))
+                        .map(|(item, civil)| match civil {
+                            Some(tag) => port
+                                .parameter_realization(
+                                    family,
+                                    tag,
+                                    false,
+                                    false,
+                                    &PyValue::None,
+                                    None,
+                                )
+                                .map(Some),
+                            None => Ok(item.realization.clone()),
+                        })
+                        .collect::<_Compiled<Vec<Option<Arc<Realization>>>>>()?;
                     // The emission laws read each realization (an AttributeError on None).
                     let required = || {
                         realizations

@@ -259,6 +259,90 @@ def test_only_postgresql_refuses_a_text_value_with_nul(tmp_path, target):
         ) == ("PIE-R1006", detail)
 
 
+def temporal_query(directory, target, where, policy):
+    """The compiled query over `temporal_project`'s Date and Timestamp fields with
+    the filter `where`, and its contract."""
+    import _pietto_sql_emission as probe
+
+    files, contract = probe.temporal_project(
+        directory,
+        target,
+        f"    from rows\n    where {where}\n    select:\n        id\n",
+        entry="query result:",
+        environment=[
+            {
+                "key": "parameter_protocol",
+                "scope": "statement",
+                "value": "postgres_extended"
+                if target == "postgres"
+                else "mysql_prepared",
+            }
+        ]
+        if policy == "bind-safe"
+        else (),
+    )
+    probe.write_case(directory, files)
+    text = contract if isinstance(contract, str) else contract.decode()
+    (directory / "contract.json").write_text(text, encoding="utf-8")
+    query = execution.compile_query(
+        directory,
+        module="main.pietto",
+        kind="query",
+        name="result",
+        dialect=target,
+        emission_contract="contract.json",
+        literal_policy=policy,
+    )
+    return query, json.loads(text)
+
+
+@pytest.mark.parametrize("policy", ("preserve", "bind-safe"))
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+def test_a_list_of_a_date_literal_and_none_compiles_and_loads(tmp_path, target, policy):
+    """The NULL takes the type that the literal beside it is read as."""
+    for number, where in enumerate(
+        (
+            'd in ("2024-01-31", None)',
+            '"2024-01-31" not in (None, d, None)',
+            'ts not in (None, "2024-01-31 00:00:00", ts2)',
+        )
+    ):
+        query, _ = temporal_query(tmp_path / str(number), target, where, policy)
+        assert facts(load(execution.export_bundle(query))) == facts(query)
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+def test_a_date_literal_slot_takes_only_text_that_spells_a_date(tmp_path, target):
+    """The slot stays `Text` and its SQL casts it, so a bound value is read as
+    the literal is, in a live query and in its bundle."""
+    where = 'd >= "2024-01-01" and ts < "2024-03-01 00:00:00"'
+    query, contract = temporal_query(tmp_path, target, where, "bind-safe")
+    loaded = load(execution.export_bundle(query))
+    assert query.slots == loaded.slots == ("Text", "Text")
+    assert facts(loaded) == facts(query)
+    schema = contract["sources"][0]["relation"]["namespace"]
+    inputs: dict[str, Any] = (
+        dict(premise=execution.PostgresDeploymentPremise((schema, "pg_catalog")))
+        if target == "postgres"
+        else dict(
+            route="mysql_rows",
+            access=execution.MySQLAccess(
+                "mysql.example.test", 3306, "app", "reader", PASSWORD, "/ca", "r"
+            ),
+            premise=execution.MySQLDeploymentPremise((schema,)),
+        )
+    )
+    for compiled_query in (query, loaded):
+        values = ("2024-02-29", "2024-02-29 23:59:59.999999")
+        handle = run(compiled_query, values=values, **inputs)
+        assert handle.outcome.end == "NOT_STARTED"
+        handle.close()
+        for wrong in ("2023-02-29", "2024-2-9", "0999-12-31", "today"):
+            assert refused(
+                run, compiled_query, values=(wrong, values[1]), **inputs
+            ) == ("PIE-R1004", "slot_value_out_of_range")
+
+
 def test_change_cannot_be_compiled_as_an_executable_query(tmp_path):
     project = api.write_example(tmp_path)
     main = project / "main.pietto"

@@ -355,6 +355,25 @@ fn rows_carrier_laws_match_the_oracle() {
         {
             updated = law(Ok(Arc::new(result)));
             &updated
+        } else if name == "resolved_membership_realization"
+            && text(&a[0]) != "duckdb"
+            && text(&a[1]) == "Bool"
+            && let values = group(&a[3])
+            && let Some(first) = values.iter().find(|v| !rows::_typed_null(v))
+            && (values.iter()).all(|v| {
+                v.tag == "Date"
+                    && (rows::_typed_null(v)
+                        || v.storage == first.storage && v.domain == first.domain)
+            })
+        {
+            // The recorded oracle had no Date among the types of a list.
+            let is_false = nullable(&a[2]) == BoolOrStr::Bool(false);
+            updated = law(if values.len() == 1 && !is_false {
+                Err(("PIE-B1002", "internal_empty_membership_not_non_null_bool"))
+            } else {
+                Ok(rows::_bool(&text(&a[0]), &nullable(&a[2])))
+            });
+            &updated
         } else if name == "_unary_int"
             && a[0] == s("mysql")
             && !real(&a[1]).binding

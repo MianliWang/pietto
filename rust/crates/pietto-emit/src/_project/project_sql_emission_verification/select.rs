@@ -225,6 +225,7 @@ fn _verify_sql_ast(
                         request,
                         value,
                         expression,
+                        None,
                         &mut expressions_seen,
                         &mut value_nodes,
                     )?
