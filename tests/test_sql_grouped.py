@@ -350,7 +350,9 @@ def test_an_aggregate_argument_is_a_field_or_a_lowered_row_expression(tmp_path, 
     assert (
         'COUNT(DISTINCT "s0"."text `""é") AS "c0", COUNT(lower("s0"."text `""é"))'
         if target == "postgres"
-        else 'COUNT(DISTINCT `s0`.`text ``"é`) AS `c0`, COUNT(LOWER(`s0`.`text ``"é`))'
+        else 'COUNT(DISTINCT `s0`.`text ``"é`) AS `c0`, COUNT(LOWER(REPLACE(REPLACE('
+        "`s0`.`text ``\"é`, _utf8mb4 X'c8ba', _utf8mb4 X'e2b1a5'), "
+        "_utf8mb4 X'c8be', _utf8mb4 X'e2b1a6')))"
     ) in public(outcome)["sql"]
 
 

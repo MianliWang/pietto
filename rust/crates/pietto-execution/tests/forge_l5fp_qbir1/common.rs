@@ -4,9 +4,10 @@
 //! `compile_query` (the project's files as the test's world builder wrote them), each
 //! `save_recoverable`/`recover` (every argument, the forged `/not-opened` workspace included) and
 //! each direct `prepare_live_refinement` of a compiled query, with the 0.2.3 outcome
-//! (`tests/fixtures/forge_l5fp_qbir1_r2.jsonl`). A replay rebuilds each project, compiles it through
-//! this crate and makes the same calls; each port asserts its test's own expectations on them and
-//! that every call's outcome is the recorded one.
+//! (`tests/fixtures/forge_l5fp_qbir1_r2.jsonl`; the five emission digests of a MySQL `lower` or
+//! `upper` are those of the SQL that returns the whole text). A replay rebuilds each project,
+//! compiles it through this crate and makes the same calls; each port asserts its test's own
+//! expectations on them and that every call's outcome is the recorded one.
 //! The fixtures' MySQL facts hold the statement's optimizer hint, added by hand.
 #![allow(dead_code)]
 

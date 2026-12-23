@@ -97,6 +97,23 @@ def _unchecked_divisor(node, operator):
     )
 
 
+# The letters whose pair is longer in UTF-8, each before its pair: MySQL's functions cut a
+# text there, so its SQL replaces them first. A text without them is copied (CAST), because
+# the functions write over the text that they read.
+MYSQL_CASE_PAIRS = {
+    "lower": "ȺⱥȾⱦ",
+    "upper": "ȿⱾɀⱿɐⱯɑⱭɒⱰɜꞫɡꞬɥꞍɦꞪɪꞮɫⱢɬꞭɱⱮɽⱤʇꞱʝꞲʞꞰ",
+}
+MYSQL_CASE_OPENINGS = {
+    "LOWER(REPLACE(REPLACE(": "lower",
+    "UPPER(" + "REPLACE(" * 17: "upper",
+    "CASE WHEN CHAR_LENGTH(UPPER(": "upper",
+    "LOWER(CAST(": "lower",
+    "UPPER(CAST(": "upper",
+}
+MYSQL_CASE_COPIED = " AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_0900_bin)"
+
+
 class _Scalars(_State):
     def expression_ref(self, positional, allow_seen=False):
         """The expression a token declares.
@@ -1137,6 +1154,35 @@ class _Scalars(_State):
                     )
                 name = "round"
                 close = " ) END)" if self.family == "postgres" else ", 0) END)"
+            elif opening in MYSQL_CASE_OPENINGS and self.family == "mysql":
+                name = MYSQL_CASE_OPENINGS[opening]
+                function, pairs = name.upper(), MYSQL_CASE_PAIRS[name]
+                replaced = "".join(
+                    f", _utf8mb4 X'{letter.encode().hex()}'"
+                    f", _utf8mb4 X'{pair.encode().hex()}')"
+                    for letter, pair in zip(pairs[::2], pairs[1::2], strict=True)
+                )
+                operands = [self.row_parse(block, port_kind)]
+                close = replaced + ")"
+                if opening.endswith("(CAST("):
+                    close = MYSQL_CASE_COPIED
+                elif opening.startswith("CASE"):
+                    for separator in (
+                        ")) < CHAR_LENGTH(",
+                        f") THEN {function}(" + "REPLACE(" * (len(pairs) // 2),
+                        f"{replaced}) ELSE {function}(CAST(",
+                    ):
+                        self.take(
+                            "syntax", "scalar_call_separator", separator, original
+                        )
+                        repeated = self.row_parse(block, port_kind, repeated=True)
+                        _need(
+                            repeated["kind"] == operands[0]["kind"]
+                            and self.node_expression(repeated)
+                            == self.node_expression(operands[0]),
+                            "letter case repeated operand",
+                        )
+                    close = MYSQL_CASE_COPIED + " END"
             elif (
                 opening in {"CAST(date_trunc(", "date_trunc("}
                 and self.family == "postgres"

@@ -1,6 +1,7 @@
 //! Replay of the recorded compiled-input calls of `test_execution_compiled_families.py`'s forge
 //! rows (`stage2/prep/l5fp-plan1/record_replay.py` under the 0.2.3 oracle, compacted by
-//! `compact_replay.py` into `tests/fixtures/forge_l5fp_plan1/replay.json.gz`).
+//! `compact_replay.py` into `tests/fixtures/forge_l5fp_plan1/replay.json.gz`; its MySQL `LOWER`
+//! calls were changed by hand to return the whole text).
 //!
 //! For direct and let-expanded arithmetic extrema the source-law forgeries now use
 //! a remainder. A renamed product or sum is a valid expression on its own, but still

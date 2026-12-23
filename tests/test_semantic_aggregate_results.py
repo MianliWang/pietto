@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import pytest
 
+from _pietto_sql_mysql_case import mysql_lower
 from _pietto_semantic_public import (
     Checked,
     check,
@@ -313,7 +314,7 @@ def test_no_group_aggregate_typeclass_matrix_semantic_ir_and_sql_are_locked() ->
                 "COUNT(`payload`) AS `count_payload`",
                 "COUNT((`amount` + `tax`)) AS `known_amount_expr`",
                 "COUNT((`price` + `amount`)) AS `known_decimal_int_expr`",
-                "COUNT(DISTINCT LOWER(TRIM(`status`))) AS `unique_normalized`",
+                f"COUNT(DISTINCT {mysql_lower('TRIM(`status`)')}) AS `unique_normalized`",
                 "SUM(`price`) AS `total_price`",
                 "AVG(`price`) AS `average_price`",
                 "SUM((`amount` + 1)) AS `total_literal_expr`",
@@ -743,7 +744,7 @@ def test_postgres_and_private_mysql_sql_matrix_is_stable() -> None:
                 "COUNT(`payload`) AS `count_payload`",
                 "COUNT(`customer_id`) AS `count_customer`",
                 "COUNT(DISTINCT `customer_id`) AS `unique_customer`",
-                "COUNT(DISTINCT LOWER(TRIM(`status`))) AS `unique_normalized`",
+                f"COUNT(DISTINCT {mysql_lower('TRIM(`status`)')}) AS `unique_normalized`",
                 "SUM(`price`) AS `total_price`",
                 "AVG(`price`) AS `average_price`",
                 "MIN(`price`) AS `smallest_price`",

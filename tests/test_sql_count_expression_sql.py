@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from _pietto_sql_mysql_case import mysql_lower
 import _pietto_cli_public as cli_public
 
 BASE_SHAPE = (
@@ -52,7 +53,7 @@ BASE_SHAPE = (
         (
             "lowered = count(lower(status))",
             'COUNT(lower("status"))',
-            "COUNT(LOWER(`status`))",
+            f"COUNT({mysql_lower('`status`')})",
         ),
         (
             "trimmed = count(trim(status))",
@@ -113,7 +114,7 @@ def test_direct_renderers_render_count_expression_arguments(
             "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
             "    `region` AS `region`,\n"
             "    COUNT((`amount` + `tax`)) AS `amount_tax`,\n"
-            "    COUNT(LOWER(`status`)) AS `lowered`,\n"
+            f"    COUNT({mysql_lower('`status`')}) AS `lowered`,\n"
             "    COUNT((`active` OR `optional_active`)) AS `active_count`\n"
             "FROM `orders`\n"
             "GROUP BY\n"

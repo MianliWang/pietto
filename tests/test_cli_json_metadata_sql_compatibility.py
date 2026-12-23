@@ -6,6 +6,7 @@ from typing import Any, cast
 
 import pytest
 
+from _pietto_sql_mysql_case import mysql_lower
 import pietto.cli as cli
 
 SOURCE_PREFIX = (
@@ -152,7 +153,7 @@ def test_combined_phase43_check_json_and_explain_shapes_remain_stable(
                 "SUM((`amount` + `tax`)) AS `total_amounts`",
                 "CASE WHEN ABS(SUM((`score` * `weight`))) < 1e300 THEN SUM((`score` * `weight`)) + 0e0 ELSE SUM((`score` * `weight`) * 0.5e0) * 2e0 END / COUNT((`score` * `weight`)) AS `average_score`",
                 "COUNT((`amount` + `tax`)) AS `known_rows`",
-                "COUNT(DISTINCT LOWER(TRIM(`status`))) AS `unique_labels`",
+                f"COUNT(DISTINCT {mysql_lower('TRIM(`status`)')}) AS `unique_labels`",
                 "GROUP BY\n    `orders`.`status`",
                 "HAVING",
                 "SUM((`amount` + `tax`)) > 10",

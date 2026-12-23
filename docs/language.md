@@ -594,7 +594,11 @@ into each read of them, so a value that each step of a chain reads twice
 doubles at every step. After 15 tables that each select
 `v = coalesce(v, v)` the value has 65,535 nodes, and a 16th is refused. The
 SQL of `round` of a Float holds its operand five times, so a chain of
-`v = round(v * 1.5)` stops after six. That of `add_months(d, n)` counts as
+`v = round(v * 1.5)` stops after six. MySQL's `lower` and `upper` in a single
+file hold theirs seven times, so a chain of `v = lower(v)` stops after five and
+one of `v = lower(upper(v))` after two; in a project `upper` of a column holds
+the column four times, and `v = upper(v)` stops after six. That of
+`add_months(d, n)` counts as
 about 30 nodes and `d` once, but `n` about five times, so a chain of
 `v = month(add_months(d, v))` stops after five on MySQL and after seven on
 PostgreSQL, or five where the steps are `let`s of a single file. A subquery that
@@ -624,11 +628,13 @@ under no operation but `and` and `or` (not under `not`, `==` or `in`),
 `coalesce(t.v, x)` with an argument after the first that is not `None`,
 `a if c else b` where each condition is one test or comparison of columns of
 `t` and unsigned number or text literals, and an `or` with `t.v is None` as an
-operand. On MySQL: `t.v is None` that no `not` takes, and `coalesce`, `nullif`,
-`same_value` and `a if c else b`. PostgreSQL also keeps a relation apart that
-the statement reads more than once. MySQL writes it again for each read, so its
-SELECTs double where each step joins the one before to itself, or reads it in a
-FULL JOIN, whose SQL holds both inputs twice.
+operand. On MySQL: `t.v is None` that no `not` takes, `coalesce`, `nullif`,
+`same_value`, `a if c else b` and the functions and operators whose SQL is a
+CASE: `lpad`, `round` of a Float, `upper`, in a single file `lower`, `/` of a
+Float, and `/` and `%` of an Int whose divisor is tested for 0. PostgreSQL also
+keeps a relation apart that the statement reads more than once. MySQL writes it
+again for each read, so its SELECTs double where each step joins the one before
+to itself, or reads it in a FULL JOIN, whose SQL holds both inputs twice.
 
 Read a repeated value once, aggregate between the steps, or store one of them
 as a table to split the query. DuckDB does not repeat relations in this way
@@ -695,7 +701,15 @@ the plain SQL:
   WHERE, or of the ON of a later inner JOIN, of that relation or of a relation
   that reads it through merged ones, that is `None` without the row, such as
   `p.city == "c34"` or `p.city is not None` for a stored column `city`, makes
-  MySQL join it as an inner JOIN. A reader's conjunct does so only for the
+  MySQL join it as an inner JOIN. One that is `None` only through a function or
+  form whose SQL is a CASE, COALESCE or NULLIF does not, and the line stays:
+  `lower`, `upper`, `lpad`, `round` of a `Float`, `coalesce`, `nullif`,
+  `a if c else b`, `/` of a `Float`, and `/` and `%` of an `Int` whose divisor is
+  tested for 0, in the conjunct itself or in a relation's column that it
+  reads, such as `p.name == "a"` for `name = lower(title)`. The line also stays
+  where the conjunct is `None` only as the rows of two tables are missing
+  together, such as `p.city != "x" or p.code != "y"` where the relation joins
+  the table of `code` to that of `city`. A reader's conjunct does so only for the
   reader's own reads: a read in the relation itself, and the test of a key that
   MySQL would push into a grouped relation, keep the line. The same line ends a
   relation whose computed `Float` constant, such as `-1.5`, is the first value
@@ -6128,6 +6142,48 @@ a parameter, only ASCII letters change, as on SQLite, so `lower("É")` stays
 `É`; a column with the database's `default` collation follows that collation
 ([contract](project-package.md#writing-a-contract-for-an-existing-database)).
 MySQL and DuckDB map other letters too, each by its own table.
+
+MySQL's own `LOWER` and `UPPER` write each changed letter over the text that
+they read. Under a `utf8mb4_0900` collation, the server's default, or a
+`unicode_520` one, a letter whose pair is longer in UTF-8 therefore ends the
+text, without a warning: `LOWER('ȺBC')` is `ⱥ`, and `LOWER('Ⱥ')` is empty. `Ⱥ`
+and `Ⱦ` do that to `LOWER`, and 17 letters to `UPPER` (8 of them under
+`unicode_520`), among them the phonetic `ɐ`, `ɑ`, `ɡ` and `ɪ`. Pietto's MySQL
+SQL returns the whole text, with MySQL's own pair of every letter. It writes the
+bare function only where the value cannot hold such a letter: a literal without
+one, an `Int` written as `Text`, and a text from the same function, in a single
+file only where no other text that may bring its own collation is joined to it.
+Elsewhere:
+
+- a project replaces those letters by their pairs first,
+  `LOWER(REPLACE(REPLACE(value, ...), ...))`, and for `upper` of a column does
+  so only where `UPPER` returned fewer characters than it read,
+  `CASE WHEN CHAR_LENGTH(UPPER(value)) < CHAR_LENGTH(value) THEN ... ELSE
+  UPPER(CAST(value AS CHAR ...) COLLATE ...) END`;
+- a single file, whose columns may have any character set and collation, uses
+  that `CASE` for both functions. Its first branch asks the server's function
+  itself for the pairs, so it follows the column's collation, and its last one
+  is `UPPER(REVERSE(REVERSE(value)))`.
+
+That `CAST` and that double `REVERSE` change no letter: they make a copy. Once
+MySQL has merged a relation into its reader, every read of a computed column
+shares one text, and `UPPER(y)` writes over it, so that over
+`y = concat(name, "x")` MySQL finds `UPPER(y) = y` true for every row. A project
+also writes the copy where it needs no other branch, for a column that is a
+constant text.
+
+A functional index on `(LOWER(email))` therefore no longer serves
+`lower(email) == "a@b.c"`; an index on the expression that Pietto writes does.
+MySQL has no such index for `upper` in a single file, where the expression is a
+`LONGTEXT` (error 3757).
+
+The server's `max_allowed_packet`, 64 MiB by default, still limits a text that
+holds such a letter. In a single file, `lower` fails where its result is longer
+than that, and `upper` where the text is longer than an eighth of it, 8,388,608
+characters by default: with error 1411 and a message such as `Pietto: upper() of
+a text too long for max_allowed_packet`. In a project the result is NULL where a
+replaced text is longer than the limit, as for `replace`; the execution route
+checks the limit before it runs the query.
 
 `replace(text, search, replacement)` is `None` when any argument is `None`. An
 empty `search` leaves the text as it is. SQLite's `REPLACE` would return that

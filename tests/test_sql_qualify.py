@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from _pietto_sql_emission_document import MYSQL_HINT
+from _pietto_sql_mysql_case import mysql_lower
 from pietto import cli
 
 
@@ -87,14 +88,14 @@ def test_qualify_over_a_source_without_a_shape_carries_its_input_reads(
     arguments = ["emit-sql", str(path), "--dialect", dialect, "--format", "json"]
     assert cli.main(arguments) == 0
     document = json.loads(capsys.readouterr().out)
+    lower = 'lower("email")' if dialect == "postgres" else mysql_lower('"email"')
     assert document["artifacts"] == [
         {
             "kind": "relation",
             "name": "q",
             "sql": _quoted(
                 'SELECT\n    "id",\n    "e"\nFROM (\nSELECT\n    "id" AS "id",\n'
-                f"    {'lower' if dialect == 'postgres' else 'LOWER'}"
-                '("email") AS "e",\n'
+                f'    {lower} AS "e",\n'
                 '    "items"."price" AS "__pietto_qualify_0"\n'
                 'FROM "items" AS "items"\n) AS "__pietto_qualify"\nWHERE\n'
                 '    (("__pietto_qualify_0" > 1) AND ("e" <> \'x\')) AND '

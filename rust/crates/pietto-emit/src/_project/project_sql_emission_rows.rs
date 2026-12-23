@@ -13993,6 +13993,88 @@ fn static_str<'a>(value: &'a StaticValue, tag: &str) -> Option<&'a pyvalue::PySt
     }
 }
 
+/// Letters, each with its pair, whose pair is one byte longer in UTF-8. MySQL's LOWER and UPPER
+/// write each pair over the text that they read, so such a letter ends the text, unless pairs that
+/// are shorter came before it. These are all of them under `utf8mb4_0900_bin`, which every project
+/// Text has.
+const MYSQL_LONGER_LOWER: &[(char, char)] = &[('Ⱥ', 'ⱥ'), ('Ⱦ', 'ⱦ')];
+const MYSQL_LONGER_UPPER: &[(char, char)] = &[
+    ('ȿ', 'Ȿ'),
+    ('ɀ', 'Ɀ'),
+    ('ɐ', 'Ɐ'),
+    ('ɑ', 'Ɑ'),
+    ('ɒ', 'Ɒ'),
+    ('ɜ', 'Ɜ'),
+    ('ɡ', 'Ɡ'),
+    ('ɥ', 'Ɥ'),
+    ('ɦ', 'Ɦ'),
+    ('ɪ', 'Ɪ'),
+    ('ɫ', 'Ɫ'),
+    ('ɬ', 'Ɬ'),
+    ('ɱ', 'Ɱ'),
+    ('ɽ', 'Ɽ'),
+    ('ʇ', 'Ʇ'),
+    ('ʝ', 'Ʝ'),
+    ('ʞ', 'Ʞ'),
+];
+
+/// What a MySQL `lower` or `upper` needs to return the whole text and to leave its operand as it is.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum MysqlCase {
+    Bare,
+    /// A copy of the operand. The function writes over the text that it reads, and the reads of
+    /// a column that MySQL merged into its reader share one text, so `UPPER(y) = y` was true for
+    /// every `y`.
+    Copied,
+    /// Its longer letters replaced by their pairs, which makes a copy too.
+    Replaced,
+}
+
+pub(super) fn mysql_longer_letters(name: &str) -> &'static [(char, char)] {
+    if name == "lower" {
+        MYSQL_LONGER_LOWER
+    } else {
+        MYSQL_LONGER_UPPER
+    }
+}
+
+/// What the MySQL function `name`, `lower` or `upper`, needs for `value`.
+pub(super) fn mysql_case(ast: &Ast, name: &str, value: &RowValue) -> MysqlCase {
+    if matches!(value, RowValue::SQLNull(_)) || realization_of(ast, value, "mysql").tag != "Text" {
+        return MysqlCase::Bare;
+    }
+    if let Some(text) = static_str(&_static_literal_value(ast, value), "Text") {
+        let held = |text: &str| {
+            let mut letters = mysql_longer_letters(name).iter();
+            letters.any(|(letter, _)| text.contains(*letter))
+        };
+        return if text.as_str().is_none_or(held) {
+            MysqlCase::Replaced
+        } else if matches!(value, RowValue::SQLStageReference(_)) {
+            MysqlCase::Copied
+        } else {
+            MysqlCase::Bare
+        };
+    }
+    let RowValue::SQLOperation(operation) = value else {
+        return MysqlCase::Replaced;
+    };
+    match (&*operation.kind, operation.original.callee_name()) {
+        // Its value is whole and holds no letter that it changes.
+        ("scalar_call", Some(callee)) if callee == name => MysqlCase::Bare,
+        (
+            "scalar_call",
+            Some("trim" | "substr" | "nullif" | "concat" | "coalesce" | "replace" | "lpad"),
+        )
+        | ("conditional", _) => {
+            let parts = operation.operands.iter();
+            let needs = parts.map(|part| mysql_case(ast, name, part));
+            needs.max().unwrap_or(MysqlCase::Replaced)
+        }
+        _ => MysqlCase::Replaced,
+    }
+}
+
 // Fixed formats use only numeric calendar parts. Keep the static unit as a
 // rendered operand even under binding and evaluate the temporal operand once.
 pub(super) fn mysql_truncation_format(value: &StaticValue) -> Option<(&'static str, &'static str)> {

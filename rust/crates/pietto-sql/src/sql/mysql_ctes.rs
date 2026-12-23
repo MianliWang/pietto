@@ -25,7 +25,7 @@ use pietto_ir::ir::model::{
 };
 
 use crate::sql::joins::{_exists_keyword, ConditionOf, full_join_key, joined_tests, rowless};
-use crate::sql::mysql_expressions::{_FUNCTION_ARITIES, render_mysql_expression};
+use crate::sql::mysql_expressions::{_FUNCTION_ARITIES, is_choice, render_mysql_expression};
 use crate::sql::mysql_relations::{_join_aliases, _relation_input_sql};
 use crate::sql::relations::{
     _exists_reads, _relation_uses_qualified_fields, Relations, Sources, casefold, generated,
@@ -147,18 +147,29 @@ pub struct Column {
     lost: BTreeSet<u64>,
     /// The CTEs that such an outer JOIN reads, whose rows it leaves out.
     lost_by: HashSet<Arc<SymbolId>>,
-    /// For any other column, the outer JOINs, likewise known, whose left-out row makes it NULL;
-    /// none where there are too many to tell apart.
-    nulls: BTreeSet<u64>,
+    /// The stored tables, likewise known, without whose row MySQL knows that it is NULL: by an
+    /// operand that no choice (`is_choice`) holds. For each, the outer JOINs, likewise known, that
+    /// may leave out that row. None where there are too many to tell apart.
+    nulls: BTreeMap<u64, BTreeSet<u64>>,
     /// The CTEs, or derived tables in them, where MySQL would compute such a column for a
     /// condition on this one.
     pub limited: HashSet<Arc<SymbolId>>,
 }
 
-/// The outer JOINs that a column tells apart; beyond, it keeps one that no condition removes.
+/// The outer JOINs, and the tables, that a column tells apart; beyond, it keeps one JOIN that no
+/// condition removes.
 const JOINS: usize = 16;
 
 impl Column {
+    /// A column that the table `alias` of the reader stores.
+    fn stored(alias: &str) -> Column {
+        Column {
+            table: Some(alias.to_owned()),
+            nulls: BTreeMap::from([(0, BTreeSet::new())]),
+            ..Column::default()
+        }
+    }
+
     fn is_lost(&self) -> bool {
         !self.lost.is_empty()
     }
@@ -281,11 +292,10 @@ impl Ctes {
             return column;
         }
         Column {
-            table: Some(alias.to_owned()),
             cte: cte.map(|_| (target.clone(), name.to_owned())),
             merged: Some(digest(&(alias, name))),
             limited: column.limited,
-            ..Column::default()
+            ..Column::stored(alias)
         }
     }
 
@@ -588,13 +598,16 @@ impl Reader<'_> {
         };
         column.lost = through(&column.lost);
         column.lost.retain(|join| !self.rejected.contains(join));
-        column.nulls = through(&column.nulls);
+        column.nulls = (column.nulls.iter())
+            .map(|(table, joins)| (digest(&(input, table)), through(joins)))
+            .collect();
         if input.is_some_and(|input| self.missing(input, joins)) {
             if column.filled {
                 column.lost.insert(digest(&input));
                 column.lost_by.insert(target.clone());
-            } else {
-                column.nulls.insert(digest(&input));
+            }
+            for joins in column.nulls.values_mut() {
+                joins.insert(digest(&input));
             }
         }
         if self.in_full(field, joins) {
@@ -603,17 +616,13 @@ impl Reader<'_> {
                 column.limited = HashSet::from([relation.symbol.clone()]);
             }
             column = Column {
-                table: Some(String::new()),
                 limited: column.limited,
-                ..Column::default()
+                ..Column::stored("")
             };
         }
         if input.is_some_and(|input| self.in_chain(input, joins)) {
             // The derived table that `Ctes::chains` finds ends in a LIMIT.
-            column = Column {
-                table: Some(String::new()),
-                ..Column::default()
-            };
+            column = Column::stored("");
         }
         column
     }
@@ -632,15 +641,13 @@ impl Reader<'_> {
 
     /// The inputs whose rows that an outer JOIN leaves out a condition removes, as a conjunct
     /// of it is NULL or FALSE without the row: MySQL then joins them as inner, and PostgreSQL
-    /// keeps no such row either. For each, None where the WHERE removes them, else the last
-    /// inner JOIN whose ON does. Beside them, the outer JOINs below that such a conjunct
-    /// removes: MySQL joins them as inner too once it merges their relations.
+    /// keeps no such row either. MySQL knows that only where the conjunct is NULL without the row
+    /// of one stored table (`Column::nulls`): not by a choice, nor by an `or` whose operands read
+    /// two tables of the input. For each, None where the WHERE removes them, else the last inner
+    /// JOIN whose ON does. Beside them, the outer JOINs below that such a conjunct removes: MySQL
+    /// joins them as inner too once it merges their relations.
     fn removed(&self) -> (HashMap<usize, Option<usize>>, HashSet<u64>) {
         let relation = self.relation;
-        let extended: BTreeSet<usize> = (relation.joins.iter())
-            .flat_map(|join| &join.null_extends)
-            .filter_map(|item| usize::try_from(*item).ok())
-            .collect();
         let inner = (relation.joins.iter().enumerate())
             .filter(|(_, join)| join.kind == JoinKindIR::Inner)
             .filter_map(|(position, join)| Some((join.condition.as_ref()?, Some(position))));
@@ -656,40 +663,41 @@ impl Reader<'_> {
                     pending.extend([&node.left, &node.right]);
                     continue;
                 }
-                let rejects = |null: &dyn Fn(&FieldRefIR) -> bool| match item {
-                    ExpressionIR::IsNullIR(test) if test.negated => is_null(&test.value, null),
-                    _ => is_null(item, null),
+                let tested = match item {
+                    ExpressionIR::IsNullIR(test) if test.negated => &test.value,
+                    _ => item,
                 };
+                // A derived table keeps its JOINs.
                 let joins = position.unwrap_or(relation.joins.len());
-                for input in &extended {
-                    if self.in_chain(*input, joins) {
+                let fields = _field_refs(&[tested]);
+                let tables: BTreeMap<_, _> = (fields.iter())
+                    .flat_map(|field| {
+                        let nulls = self.column(field, 0).nulls.into_iter();
+                        nulls.map(move |(table, below)| (table, (field, below)))
+                    })
+                    .collect();
+                for (table, (field, below)) in tables {
+                    let input = input_ordinal(field);
+                    let chained = input.is_some_and(|input| self.in_chain(input, joins));
+                    if chained || !self.rejects(tested, table, 0) {
                         continue;
                     }
-                    if rejects(&|field| {
-                        input_ordinal(field) == Some(*input) && !self.column(field, 0).filled
-                    }) {
-                        found.insert(*input, position);
-                    }
-                }
-                // A derived table keeps its JOINs.
-                let nulls = |field: &FieldRefIR| {
-                    let chained = input_ordinal(field).is_some_and(|n| self.in_chain(n, joins));
-                    match chained || self.in_full(field, joins) {
-                        true => BTreeSet::new(),
-                        false => self.column(field, 0).nulls,
-                    }
-                };
-                let below: BTreeSet<u64> = (_field_refs(&[item]).iter())
-                    .flat_map(|field| nulls(field))
-                    .collect();
-                for join in below {
-                    if rejects(&|field| nulls(field).contains(&join)) {
-                        rejected.insert(join);
+                    found.extend(input.map(|input| (input, position)));
+                    if !self.in_full(field, joins) {
+                        rejected.extend(below);
                     }
                 }
             }
         }
         (found, rejected)
+    }
+
+    /// Whether MySQL knows that `expression` is NULL without the row of `table`, as
+    /// `Column::nulls` knows it.
+    fn rejects(&self, expression: &ExpressionIR, table: u64, joins: usize) -> bool {
+        is_null(expression, false, &|field| {
+            self.column(field, joins).nulls.contains_key(&table)
+        })
     }
 
     /// Whether a FULL JOIN among the first `joins` JOINs holds the input of `field` in a derived
@@ -737,8 +745,10 @@ impl Reader<'_> {
         if column.lost.len() > JOINS {
             column.lost = BTreeSet::from([u64::MAX]);
         }
-        if column.nulls.len() > JOINS {
-            column.nulls.clear();
+        for joins in column.nulls.values_mut() {
+            if joins.len() > JOINS {
+                joins.clear();
+            }
         }
         column
     }
@@ -753,7 +763,7 @@ impl Reader<'_> {
     fn computed(&self, output: &ExpressionIR) -> Column {
         let joins = self.relation.joins.len();
         let mut column = Column::default();
-        let (mut constant, mut known, mut nulls) = (true, true, BTreeSet::new());
+        let (mut constant, mut known, mut nulls) = (true, true, BTreeMap::new());
         // Its SQL with the digest of what a field reads in place of the field.
         let shape = output.rewrite_field_refs(&mut |field| {
             let read = self.column(field, joins);
@@ -778,15 +788,10 @@ impl Reader<'_> {
             );
             column.constant = sql.map(|sql| (sql, plain));
         }
-        column.filled = !is_null(output, &|field| !self.column(field, 0).filled);
+        column.filled = !is_null(output, true, &|field| !self.column(field, 0).filled);
         if nulls.len() <= JOINS {
-            column.nulls = (nulls.into_iter())
-                .filter(|join| {
-                    is_null(output, &|field| {
-                        self.column(field, joins).nulls.contains(join)
-                    })
-                })
-                .collect();
+            nulls.retain(|table, _| self.rejects(output, *table, joins));
+            column.nulls = nulls;
         }
         column
     }
@@ -1521,10 +1526,12 @@ fn is_field(expression: &ExpressionIR) -> bool {
     matches!(expression, ExpressionIR::FieldRefIR(_))
 }
 
-/// Whether the MySQL SQL of `expression` is NULL where the fields that `null` finds are NULL.
-fn is_null(expression: &ExpressionIR, null: &dyn Fn(&FieldRefIR) -> bool) -> bool {
-    let is = |item: &ExpressionIR| is_null(item, null);
+/// Whether the MySQL SQL of `expression` is NULL where the fields that `null` finds are NULL;
+/// without `choices`, whether it is so by an operand that no choice (`is_choice`) holds.
+fn is_null(expression: &ExpressionIR, choices: bool, null: &dyn Fn(&FieldRefIR) -> bool) -> bool {
+    let is = |item: &ExpressionIR| is_null(item, choices, null);
     match expression {
+        _ if !choices && is_choice(expression) => false,
         ExpressionIR::FieldRefIR(field) => null(field),
         ExpressionIR::UnaryIR(node) => is(&node.operand),
         ExpressionIR::CastIR(node) => is(&node.value),

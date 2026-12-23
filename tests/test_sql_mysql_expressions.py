@@ -6,6 +6,8 @@ from typing import Any
 
 import pytest
 
+from _pietto_sql_emission_document import MYSQL_HINT
+from _pietto_sql_mysql_case import mysql_lower, mysql_upper
 import _pietto_cli_public as cli_public
 import _pietto_sql_emission as probe
 import pietto.sql as sql_api
@@ -23,6 +25,9 @@ SHAPE = (
     "    unit: Text\n"
     'source t: T = mysql.table("t")\n'
 )
+
+# Every letter whose upper-case pair is longer in UTF-8 under MySQL's 0900 collations.
+UPPER_CUTS = "ȿɀɐɑɒɜɡɥɦɪɫɬɱɽʇʝʞ"
 
 
 def _emit(directory: Path, body: str) -> cli_public.Run:
@@ -50,8 +55,109 @@ def test_approved_function_mappings_are_uppercase_and_recursive(
     tmp_path: Path,
 ) -> None:
     assert _selected(tmp_path, "a = lower(trim(email))", "b = len(email)") == (
-        "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    LOWER(TRIM(`email`)) AS `a`,\n"
+        f"SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    {mysql_lower('TRIM(`email`)')} AS `a`,\n"
         "    CHAR_LENGTH(`email`) AS `b`\nFROM `t`"
+    )
+
+
+def test_lower_and_upper_return_the_whole_text(tmp_path: Path) -> None:
+    """MySQL's functions cut a text at a letter whose pair is longer in UTF-8, so
+    `LOWER('ȺBC')` is `ⱥ`. Where the server cut, the SQL asks it again with room."""
+    assert _selected(tmp_path, "a = lower(email)", "b = upper(email)") == (
+        f"SELECT {MYSQL_HINT}\n"
+        "    CASE WHEN CHAR_LENGTH(LOWER(`email`)) < CHAR_LENGTH(`email`) THEN COALESCE("
+        "LOWER(REPLACE(REPLACE(`email`,"
+        " X'c8ba', RIGHT(LOWER(LPAD(LPAD(LEFT(`email`, 0), 1, X'c8ba'), 2, X'c4b0')), 1)),"
+        " X'c8be', RIGHT(LOWER(LPAD(LPAD(LEFT(`email`, 0), 1, X'c8be'), 2, X'c4b0')), 1))),"
+        " ELT(UUID_TO_BIN(_utf8mb4 'Pietto: lower() of a text too long for max_allowed_packet'),"
+        " `email`)) ELSE LOWER(REVERSE(REVERSE(`email`))) END AS `a`,\n"
+        "    CASE WHEN CHAR_LENGTH(UPPER(`email`)) < CHAR_LENGTH(`email`) THEN COALESCE("
+        "RIGHT(UPPER(LPAD(`email`, CHAR_LENGTH(`email`) * 2, X'c4b1')), CHAR_LENGTH(`email`)),"
+        " ELT(UUID_TO_BIN(_utf8mb4 'Pietto: upper() of a text too long for max_allowed_packet'),"
+        " `email`)) ELSE UPPER(REVERSE(REVERSE(`email`))) END AS `b`\n"
+        "FROM `t`"
+    )
+
+
+def test_upper_and_lower_write_over_a_copy_of_a_computed_column(tmp_path: Path) -> None:
+    """MySQL's functions write over the text that they read, and all reads of a column
+    that MySQL merged share it: `UPPER(y) = y` was true for every `y`."""
+    run = _emit(
+        tmp_path,
+        "    select:\n        y = trim(email)\n\n"
+        "table result:\n    from q\n    where upper(y) != y\n"
+        "    select:\n        same = lower(y) == y\n",
+    )
+
+    assert run.code == 0, run.json
+    sql = run.json["artifacts"][-1]["sql"]
+    assert sql.endswith(
+        f"SELECT {MYSQL_HINT}\n    {mysql_lower('`y`')} = `y` AS `same`\nFROM `q`\n"
+        f"WHERE {mysql_upper('`y`')} <> `y`"
+    )
+    # Only a test of the length, whose other half reads the text anew, reads it itself.
+    for function in ("LOWER", "UPPER"):
+        assert sql.count(f"{function}(`y`)") == sql.count(
+            f"CASE WHEN CHAR_LENGTH({function}(`y`)) < CHAR_LENGTH(`y`)"
+        )
+        assert f"ELSE {function}(REVERSE(REVERSE(`y`))) END" in sql
+
+
+@pytest.mark.parametrize(
+    ("expression", "expected"),
+    [
+        # These texts hold no letter that the function cuts at.
+        ('lower("ɐB")', "LOWER('ɐB')"),
+        ('upper("ȺB")', "UPPER('ȺB')"),
+        ("lower(Text(id))", "LOWER((CAST(`id` AS CHAR)))"),
+        (
+            'upper(concat("a", Text(id)) if id > 1 else None)',
+            "UPPER((CASE WHEN (`id` > 1) THEN CONCAT('a', (CAST(`id` AS CHAR))) ELSE NULL END))",
+        ),
+        ("lower(trim(lower(email)))", f"LOWER(TRIM({mysql_lower('`email`')}))"),
+        (
+            'lower(lpad(lower(email), 9, "x"))',
+            "LOWER(CASE WHEN CHAR_LENGTH({0}) >= 9 THEN {0} ELSE "
+            "LPAD({0}, 9, 'x') END)".format(mysql_lower("`email`")),
+        ),
+        ('nullif(lower("A"), upper("b"))', "NULLIF(LOWER('A'), UPPER('b'))"),
+        # These may.
+        ('lower("ȾB")', mysql_lower("'ȾB'")),
+        *[(f'upper("{letter}")', mysql_upper(f"'{letter}'")) for letter in UPPER_CUTS],
+        ("upper(lower(email))", mysql_upper(mysql_lower("`email`"))),
+        ('lower(coalesce("A", email))', mysql_lower("COALESCE('A', `email`)")),
+        (
+            'lower(concat("Ⱥ", Text(id)))',
+            mysql_lower("CONCAT('Ⱥ', (CAST(`id` AS CHAR)))"),
+        ),
+        (
+            'lower("a" if id > 1 else email)',
+            mysql_lower("(CASE WHEN (`id` > 1) THEN 'a' ELSE `email` END)"),
+        ),
+        ("lower(substr(email, 1, 2))", mysql_lower("SUBSTRING(`email`, 1, 2)")),
+        # A text beside the lower one may bring a collation whose function changes more letters.
+        (
+            "lower(concat(lower(email), lower(unit)))",
+            mysql_lower(f"CONCAT({mysql_lower('`email`')}, {mysql_lower('`unit`')})"),
+        ),
+        (
+            "upper(coalesce(upper(email), Text(id)))",
+            mysql_upper(f"COALESCE({mysql_upper('`email`')}, (CAST(`id` AS CHAR)))"),
+        ),
+        (
+            "lower(lower(email) if id > 1 else lower(unit))",
+            mysql_lower(
+                f"(CASE WHEN (`id` > 1) THEN {mysql_lower('`email`')} "
+                f"ELSE {mysql_lower('`unit`')} END)"
+            ),
+        ),
+    ],
+)
+def test_lower_and_upper_stay_bare_where_no_text_can_be_cut(
+    expression: str, expected: str, tmp_path: Path
+) -> None:
+    assert _selected(tmp_path, f"a = {expression}") == (
+        f"SELECT {MYSQL_HINT}\n    {expected} AS `a`\nFROM `t`"
     )
 
 
@@ -67,8 +173,8 @@ def test_approved_function_mappings_are_uppercase_and_recursive(
         (
             'concat("a", lower("B"))',
             "upper(email)",
-            "INSTR(REPLACE(COALESCE('#', UPPER(`email`)), '#', "
-            "CONCAT('a', LOWER('B'))), UPPER(`email`))",
+            f"INSTR(REPLACE(COALESCE('#', {mysql_upper('`email`')}), '#', "
+            f"CONCAT('a', LOWER('B'))), {mysql_upper('`email`')})",
         ),
         # REPLACE and NULLIF have their first argument's collation.
         (

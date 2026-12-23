@@ -6,6 +6,7 @@ from typing import cast
 
 import pytest
 
+from _pietto_sql_mysql_case import mysql_lower
 import pietto.cli as cli
 from _pietto_semantic_expressions import (
     Analysis,
@@ -129,7 +130,7 @@ def test_grouped_count_family_row_let_arguments_are_semantically_accepted() -> N
             "mysql",
             (
                 "COUNT(((`amount` + `tax`) - `discount`)) AS `known_net`",
-                "COUNT(DISTINCT LOWER(TRIM(`status`))) AS `unique_normalized`",
+                f"COUNT(DISTINCT {mysql_lower('TRIM(`status`)')}) AS `unique_normalized`",
             ),
             ("`gross`", "`net`", "`normalized`", "WITH ", "FROM (SELECT"),
         ),

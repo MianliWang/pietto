@@ -6,6 +6,7 @@ from typing import cast
 
 import pytest
 
+from _pietto_sql_mysql_case import mysql_lower
 import pietto.cli as cli
 from _pietto_sql_emission_document import MYSQL_HINT
 
@@ -157,8 +158,8 @@ EXPRESSION_ARGUMENT_MYSQL_NO_GROUP_SQL = (
     "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
     "    SUM((`amount` + `tax`)) AS `total`,\n"
     "    CASE WHEN ABS(SUM((`score` * `weight`))) < 1e300 THEN SUM((`score` * `weight`)) + 0e0 ELSE SUM((`score` * `weight`) * 0.5e0) * 2e0 END / COUNT((`score` * `weight`)) AS `weighted`,\n"
-    "    COUNT(DISTINCT LOWER(`status`)) AS `normalized`,\n"
-    "    COUNT(DISTINCT LOWER(TRIM(`status`))) AS `normalized_trimmed`\n"
+    f"    COUNT(DISTINCT {mysql_lower('`status`')}) AS `normalized`,\n"
+    f"    COUNT(DISTINCT {mysql_lower('TRIM(`status`)')}) AS `normalized_trimmed`\n"
     "FROM `orders`"
 )
 
@@ -176,7 +177,7 @@ EXPRESSION_ARGUMENT_MYSQL_GROUPED_SQL = (
     "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
     "    `region` AS `region`,\n"
     "    SUM((`amount` + `tax`)) AS `total`,\n"
-    "    COUNT(DISTINCT LOWER(TRIM(`status`))) AS `normalized`\n"
+    f"    COUNT(DISTINCT {mysql_lower('TRIM(`status`)')}) AS `normalized`\n"
     "FROM `orders`\n"
     "GROUP BY\n"
     "    `region`"
@@ -195,7 +196,7 @@ POSTGRES_NORMALIZED_HAVING_SQL = EXPRESSION_ARGUMENT_POSTGRES_GROUPED_SQL + (
 )
 
 MYSQL_NORMALIZED_HAVING_SQL = EXPRESSION_ARGUMENT_MYSQL_GROUPED_SQL + (
-    "\nHAVING\n    COUNT(DISTINCT LOWER(TRIM(`status`))) > 10"
+    f"\nHAVING\n    COUNT(DISTINCT {mysql_lower('TRIM(`status`)')}) > 10"
 )
 
 COUNT_EXPRESSION_SHAPE = (
@@ -228,7 +229,7 @@ COUNT_EXPRESSION_MYSQL_NO_GROUP_SQL = (
     "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
     "    COUNT((`amount` + `tax`)) AS `amount_tax`,\n"
     "    COUNT((`amount` + 1)) AS `amount_one`,\n"
-    "    COUNT(LOWER(`status`)) AS `lowered`,\n"
+    f"    COUNT({mysql_lower('`status`')}) AS `lowered`,\n"
     "    COUNT((`active` AND TRUE)) AS `active_count`\n"
     "FROM `orders`"
 )
@@ -248,7 +249,7 @@ COUNT_EXPRESSION_MYSQL_GROUPED_SQL = (
     "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
     "    `region` AS `region`,\n"
     "    COUNT((`amount` + `tax`)) AS `amount_tax`,\n"
-    "    COUNT(LOWER(`status`)) AS `lowered`,\n"
+    f"    COUNT({mysql_lower('`status`')}) AS `lowered`,\n"
     "    COUNT((`active` OR `optional_active`)) AS `active_count`\n"
     "FROM `orders`\n"
     "GROUP BY\n"

@@ -35,6 +35,15 @@ fn call_spelling(family: &str, name: &str) -> Option<&'static str> {
     table.iter().find(|(k, _)| *k == name).map(|(_, v)| *v)
 }
 
+/// The UTF-8 bytes of a letter, as in a MySQL hexadecimal literal.
+fn utf8_hex(letter: char) -> String {
+    letter
+        .encode_utf8(&mut [0; 4])
+        .bytes()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 /// Whether `value` is a `now()` read, the statement clock (`project_refinement_rendering._now`).
 pub fn now(value: &RowValue) -> bool {
     matches!(value, RowValue::SQLOperation(operation)
@@ -532,6 +541,56 @@ impl<'a> _Writer<'a> {
                     self.scalar(operand, alias)?;
                     self.syntax(&format!(") AS {cast})"), "scalar_call_close", &reference)?;
                 }
+            }
+            "lower" | "upper"
+                if family == "mysql"
+                    && operands.len() == 1
+                    && rows::mysql_case(self.ast, name, &operands[0]) != rows::MysqlCase::Bare =>
+            {
+                // LOWER and UPPER cut a text at a letter whose pair is longer: replace those
+                // letters first. The 17 of UPPER only where it did cut, if the operand can stand
+                // in the SQL more than once. Each reads a copy, or it would change the operand.
+                let function = spelling.ok_or_else(|| unrenderable("scalar call"))?;
+                let letters = rows::mysql_longer_letters(name);
+                let copied = format!("{function}(CAST(");
+                let copy_close = " AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_0900_bin)";
+                let replaced = format!("{function}({}", "REPLACE(".repeat(letters.len()));
+                let mut replaced_close = String::new();
+                for (letter, pair) in letters {
+                    replaced_close.push_str(&format!(
+                        ", _utf8mb4 X'{}', _utf8mb4 X'{}')",
+                        utf8_hex(*letter),
+                        utf8_hex(*pair)
+                    ));
+                }
+                replaced_close.push(')');
+                let (before, after) = if rows::mysql_case(self.ast, name, &operands[0])
+                    == rows::MysqlCase::Copied
+                {
+                    (vec![copied], copy_close.to_owned())
+                } else if name == "upper" && rows::repeatable_scalar_operands(self.ast, operands) {
+                    (
+                        vec![
+                            format!("CASE WHEN CHAR_LENGTH({function}("),
+                            ")) < CHAR_LENGTH(".to_owned(),
+                            format!(") THEN {replaced}"),
+                            format!("{replaced_close} ELSE {copied}"),
+                        ],
+                        format!("{copy_close} END"),
+                    )
+                } else {
+                    (vec![replaced], replaced_close)
+                };
+                for (index, text) in before.iter().enumerate() {
+                    let role = if index == 0 {
+                        "scalar_call_open"
+                    } else {
+                        "scalar_call_separator"
+                    };
+                    self.syntax(text, role, &reference)?;
+                    self.scalar(&operands[0], alias)?;
+                }
+                self.syntax(&after, "scalar_call_close", &reference)?;
             }
             _ => {
                 let Some(spelling) = spelling.filter(|_| !operands.is_empty()) else {

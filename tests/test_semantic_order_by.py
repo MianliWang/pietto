@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from _pietto_sql_mysql_case import mysql_lower
 import pietto.cli as cli
 import pietto.sql as sql_api
 from _pietto_semantic_expressions import analysis, diagnostics, emitted_sql, run_json
@@ -182,7 +183,7 @@ def test_order_key_named_alone_reads_a_select_output() -> None:
         'ORDER BY\n    lower("email") DESC,\n    "id" ASC'
     )
     assert mysql["artifacts"][0]["sql"].endswith(
-        "ORDER BY\n    LOWER(`email`) DESC,\n    `id` ASC"
+        f"ORDER BY\n    {mysql_lower('`email`')} DESC,\n    `id` ASC"
     )
 
 
@@ -316,7 +317,7 @@ def test_qualified_key_reads_the_input_field_beside_an_output_of_its_name() -> N
         'ORDER BY\n    "users"."created_at" DESC'
     )
     assert mysql["artifacts"][0]["sql"] == (
-        "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    LOWER(`email`) AS `created_at`\nFROM `users` AS `users`\n"
+        f"SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    {mysql_lower('`email`')} AS `created_at`\nFROM `users` AS `users`\n"
         "ORDER BY\n    `users`.`created_at` DESC"
     )
 
@@ -582,7 +583,7 @@ def test_mysql_qualifies_a_captured_field_inside_an_order_key() -> None:
     # MySQL documents it looks up among the SELECT aliases first.
     assert [artifact["sql"] for artifact in mysql["artifacts"]] == [
         "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    `id` AS `id`,\n    `id` AS `created_at`\nFROM `users`\n"
-        "ORDER BY\n    `users`.`created_at` + 1 DESC,\n    LOWER(`email`) ASC",
+        f"ORDER BY\n    `users`.`created_at` + 1 DESC,\n    {mysql_lower('`email`')} ASC",
         "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    `email` AS `email`,\n    SUM(`created_at`) AS `created_at`\n"
         "FROM `users`\nGROUP BY\n    `email`\n"
         "ORDER BY\n    SUM(`users`.`created_at`) DESC",
@@ -792,7 +793,7 @@ def test_captured_key_uses_the_name_from_already_gives_the_input() -> None:
             "lower(email)",
             "lower",
             ('lower("email")', '"items"."lower"'),
-            ("LOWER(`email`)", "`items`.`lower`"),
+            (mysql_lower("`email`"), "`items`.`lower`"),
         ),
         (
             None,

@@ -6,6 +6,7 @@ from typing import cast
 
 import pytest
 
+from _pietto_sql_mysql_case import mysql_lower
 from _pietto_semantic_public import codes, output_types, sql
 
 import pietto.cli as cli
@@ -95,11 +96,11 @@ MYSQL_COUNT_FAMILY_FRAGMENTS = (
     "COUNT(`raw`) AS `raws`",
     "COUNT(`id`) AS `ids`",
     "COUNT((`amount` + `tax`)) AS `amount_tax`",
-    "COUNT(LOWER(`status`)) AS `lowered`",
+    f"COUNT({mysql_lower('`status`')}) AS `lowered`",
     "COUNT((`active` AND TRUE)) AS `active_expr`",
     "COUNT((`active` OR `optional_active`)) AS `optional_active_expr`",
     "COUNT(DISTINCT `id`) AS `unique_ids`",
-    "COUNT(DISTINCT LOWER(TRIM(`status`))) AS `unique_normalized`",
+    f"COUNT(DISTINCT {mysql_lower('TRIM(`status`)')}) AS `unique_normalized`",
 )
 
 

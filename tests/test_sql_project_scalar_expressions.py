@@ -873,6 +873,111 @@ def test_a_mysql_int_division_takes_an_output_that_reads_a_relation(
     _verify_execution_replay(tmp_path, "mysql", "query", "bind_safe_literals")
 
 
+# The letters whose lower-case or upper-case pair is longer in UTF-8, each with the pair.
+LONGER_LOWER = "Ⱥⱥ Ⱦⱦ"
+LONGER_UPPER = "ȿⱾ ɀⱿ ɐⱯ ɑⱭ ɒⱰ ɜꞫ ɡꞬ ɥꞍ ɦꞪ ɪꞮ ɫⱢ ɬꞭ ɱⱮ ɽⱤ ʇꞱ ʝꞲ ʞꞰ"
+
+
+def _replaced(function, value, pairs):
+    for pair in pairs.split():
+        letter, longer = (f"_utf8mb4 X'{c.encode().hex()}'" for c in pair)
+        value = f"REPLACE({value}, {letter}, {longer})"
+    return f"{function}({value})"
+
+
+def _copied(value):
+    return f"CAST({value} AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_0900_bin"
+
+
+def _raised(column):
+    return (
+        f"CASE WHEN CHAR_LENGTH(UPPER({column})) < CHAR_LENGTH({column}) THEN "
+        f"{_replaced('UPPER', column, LONGER_UPPER)} ELSE UPPER({_copied(column)}) END"
+    )
+
+
+@pytest.mark.parametrize("policy", ("preserve_literals", "bind_safe_literals"))
+def test_mysql_lower_and_upper_return_the_whole_text(tmp_path, policy):
+    """MySQL's functions cut a text at a letter whose pair is longer in UTF-8, so the
+    SQL replaces each by its pair first, for upper() of a column only where it was cut."""
+    body = """query result(low: Text):
+    from rows
+    select:
+        lowered = lower(text)
+        raised = upper(text)
+        header = lower(low)
+        raised_header = upper(low)
+        nested = upper(lower(text))
+        twice = lower(trim(lower(text)))
+        plain = lower("ɐ")
+        raised_plain = upper(trim("Ⱥ"))
+        cut = lower("ȾB")
+"""
+    item = probe.parameterized_fixture("mysql", body, policy)
+    _, data = probe.compile_case(tmp_path, item["source"], item["contract"], policy)
+    doc = json.loads(data)
+    assert doc["status"] == "VERIFIED", doc
+    assert emission_public.decode_public(data) == doc
+
+    def text(value):
+        return _copied(value if value == "?" else f"X'{value.encode().hex()}'")
+
+    column = '`s0`.`text ``"é`'
+    lowered = _replaced("LOWER", column, LONGER_LOWER)
+    assert doc["sql"].split(" FROM ")[0] == f"SELECT {MYSQL_HINT} " + ", ".join(
+        [
+            f"{lowered} AS `lowered`",
+            f"{_raised(column)} AS `raised`",
+            f"{_replaced('LOWER', text('?'), LONGER_LOWER)} AS `header`",
+            f"{_replaced('UPPER', text('?'), LONGER_UPPER)} AS `raised_header`",
+            f"{_replaced('UPPER', lowered, LONGER_UPPER)} AS `nested`",
+            f"LOWER(TRIM({lowered})) AS `twice`",
+            f"LOWER({text('ɐ')}) AS `plain`",
+            f"UPPER(TRIM({text('Ⱥ')})) AS `raised_plain`",
+            f"{_replaced('LOWER', text('ȾB'), LONGER_LOWER)} AS `cut`",
+        ]
+    )
+    # A header parameter stands once in each call.
+    assert doc["sql"].count("?") == len(doc["parameter_uses"]) == 2
+    _verify_execution_replay(tmp_path, "mysql", "query", policy)
+
+
+@pytest.mark.parametrize("policy", ("preserve_literals", "bind_safe_literals"))
+def test_mysql_lower_and_upper_write_over_a_copy_of_a_computed_column(tmp_path, policy):
+    """MySQL's functions write over the text that they read, and all reads of a column
+    that MySQL merged share it: `UPPER(y) = y` was true for every `y`."""
+    body = """table result:
+    from rows
+    let y = lower(text)
+    let k = "a"
+    where upper(y) != y
+    select:
+        same = upper(y) == y
+        raised = upper(k)
+        lowered = lower(k)
+        trimmed = upper(trim(k))
+        filled = upper(coalesce(upper(text), k))
+"""
+    item = probe.parameterized_fixture("mysql", body, policy)
+    _, data = probe.compile_case(tmp_path, item["source"], item["contract"], policy)
+    doc = json.loads(data)
+    assert doc["status"] == "VERIFIED", doc
+    assert emission_public.decode_public(data) == doc
+
+    text, y, k = (f"`t3`.`c{index}`" for index in (2, 5, 6))
+    tested = y.replace("t3", "t2")
+    assert f" WHERE ({_raised(tested)} <> {tested})) SELECT " in doc["sql"]
+    assert doc["sql"].rsplit(f") SELECT {MYSQL_HINT} ", 1)[1] == (
+        f"({_raised(y)} = {y}) AS `same`, "
+        f"UPPER({_copied(k)}) AS `raised`, "
+        f"LOWER({_copied(k)}) AS `lowered`, "
+        f"UPPER({_copied(f'TRIM({k})')}) AS `trimmed`, "
+        f"UPPER({_copied(f'COALESCE({_raised(text)}, {k})')}) AS `filled` "
+        "FROM `p2` AS `t3`"
+    )
+    _verify_execution_replay(tmp_path, "mysql", "table", policy)
+
+
 TEXT_GROWTH_BODY = """table result:
     from rows
     let joined = concat(text, "雪é", text)
@@ -1536,7 +1641,7 @@ def _pad_item(tmp_path, item, target="mysql"):
 def test_mysql_project_lpad_computes_its_text_and_width_once(tmp_path):
     column = '`s0`.`text ``"é`'
     zero = "CAST(X'30' AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_0900_bin"
-    lower, five = f"LOWER({column})", "CAST(5 AS SIGNED)"
+    lower, five = _replaced("LOWER", column, LONGER_LOWER), "CAST(5 AS SIGNED)"
     _, text = _pad_item(tmp_path / "text", 'lpad(lower(text), 5, "0")')
     assert text == (
         f"(SELECT CASE WHEN CHAR_LENGTH(`pad`.`text`) >= {five} THEN `pad`.`text` "

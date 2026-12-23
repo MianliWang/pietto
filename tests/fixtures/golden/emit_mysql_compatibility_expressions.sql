@@ -1,6 +1,6 @@
 -- expression_compatibility
 SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */
-    LOWER(TRIM(`email`)) AS `normalized`,
+    CASE WHEN CHAR_LENGTH(LOWER(TRIM(`email`))) < CHAR_LENGTH(TRIM(`email`)) THEN COALESCE(LOWER(REPLACE(REPLACE(TRIM(`email`), X'c8ba', RIGHT(LOWER(LPAD(LPAD(LEFT(TRIM(`email`), 0), 1, X'c8ba'), 2, X'c4b0')), 1)), X'c8be', RIGHT(LOWER(LPAD(LPAD(LEFT(TRIM(`email`), 0), 1, X'c8be'), 2, X'c4b0')), 1))), ELT(UUID_TO_BIN(_utf8mb4 'Pietto: lower() of a text too long for max_allowed_packet'), TRIM(`email`))) ELSE LOWER(REVERSE(REVERSE(TRIM(`email`)))) END AS `normalized`,
     CHAR_LENGTH(`email`) AS `text_length`,
     `score` = 10 AS `equal`,
     `score` <> 11 AS `not_equal`,

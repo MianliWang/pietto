@@ -6,6 +6,7 @@ from typing import cast
 
 import pytest
 
+from _pietto_sql_mysql_case import mysql_lower
 import _pietto_cli_public as cli_public
 
 import pietto.cli as cli
@@ -68,7 +69,7 @@ BASE_SHAPE = (
         (
             "normalized = count_distinct(lower(status))",
             'COUNT(DISTINCT lower("status"))',
-            "COUNT(DISTINCT LOWER(`status`))",
+            f"COUNT(DISTINCT {mysql_lower('`status`')})",
         ),
         (
             "trimmed = count_distinct(trim(status))",
@@ -78,7 +79,7 @@ BASE_SHAPE = (
         (
             "normalized_trimmed = count_distinct(lower(trim(status)))",
             'COUNT(DISTINCT lower(trim("status")))',
-            "COUNT(DISTINCT LOWER(TRIM(`status`)))",
+            f"COUNT(DISTINCT {mysql_lower('TRIM(`status`)')})",
         ),
     ],
 )
@@ -120,7 +121,7 @@ def test_direct_renderers_render_supported_expression_argument_aggregates(
             "    CASE WHEN ABS(SUM((`score` * `weight`))) < 1e300 THEN SUM((`score` * `weight`)) + 0e0 ELSE SUM((`score` * `weight`) * 0.5e0) * 2e0 END / COUNT((`score` * `weight`)) AS `weighted`,\n"
             "    SUM((`price` + `price`)) AS `decimal_total`,\n"
             "    AVG((`price` - `price`)) AS `decimal_average`,\n"
-            "    COUNT(DISTINCT LOWER(`status`)) AS `normalized`\n"
+            f"    COUNT(DISTINCT {mysql_lower('`status`')}) AS `normalized`\n"
             "FROM `orders`",
         ),
     ],
@@ -163,7 +164,7 @@ def test_backends_emit_no_group_aggregate_expression_argument_sql(
             "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
             "    `region` AS `region`,\n"
             "    SUM((`amount` + `tax`)) AS `total`,\n"
-            "    COUNT(DISTINCT LOWER(TRIM(`status`))) AS `normalized`\n"
+            f"    COUNT(DISTINCT {mysql_lower('TRIM(`status`)')}) AS `normalized`\n"
             "FROM `orders`\n"
             "GROUP BY\n"
             "    `region`",
@@ -254,7 +255,7 @@ def test_grouped_satisfying_uses_underlying_aggregate_expression_not_alias(
             "mysql",
             "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
             "    SUM((`orders`.`amount` + `orders`.`tax`)) AS `total`,\n"
-            "    COUNT(DISTINCT LOWER(`orders`.`status`)) AS `normalized`\n"
+            f"    COUNT(DISTINCT {mysql_lower('`orders`.`status`')}) AS `normalized`\n"
             "FROM `physical_orders` AS `orders`",
         ),
     ],
@@ -303,7 +304,7 @@ def test_backends_preserve_source_aliases_for_qualified_expression_leaves(
             "mysql.table",
             "normalized = count_distinct(lower(status))",
             "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
-            "    COUNT(DISTINCT LOWER(`status`)) AS `normalized`\n"
+            f"    COUNT(DISTINCT {mysql_lower('`status`')}) AS `normalized`\n"
             "FROM `orders`",
         ),
     ],
@@ -357,7 +358,7 @@ def test_cli_text_emits_supported_expression_argument_sql(
             "mysql.table",
             "normalized = count_distinct(lower(status))",
             "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
-            "    COUNT(DISTINCT LOWER(`status`)) AS `normalized`\n"
+            f"    COUNT(DISTINCT {mysql_lower('`status`')}) AS `normalized`\n"
             "FROM `orders`",
         ),
     ],

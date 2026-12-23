@@ -20,6 +20,8 @@
 //! The MySQL statements of eight input projects that read a relation that MySQL stores twice, which
 //! round 4 of lane marker refused, are dropped from the fixtures by hand; five of them now read a
 //! copy of the relation for each read, which these oracle facts do not hold.
+//! The MySQL `LOWER` and `UPPER` calls of the binding fixture were changed by hand to return the
+//! whole text.
 //! The fixtures' MySQL texts carry the statement's optimizer hint, added by hand.
 #![recursion_limit = "1024"]
 

@@ -6,6 +6,7 @@ from typing import cast
 
 import pytest
 
+from _pietto_sql_mysql_case import mysql_lower
 import pietto.cli as cli
 
 from _pietto_semantic_public import Checked, checked, output_types, relation
@@ -294,7 +295,7 @@ def test_direct_count_distinct_inside_satisfying_still_uses_s2308() -> None:
             "mysql",
             "mysql.table",
             "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
-            "    COUNT(DISTINCT LOWER(`status`)) AS `normalized`\n"
+            f"    COUNT(DISTINCT {mysql_lower('`status`')}) AS `normalized`\n"
             "FROM `orders`",
         ),
     ],

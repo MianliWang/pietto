@@ -181,6 +181,49 @@ fn refused_joins(old: &str) -> String {
     text.replace(JOIN, "SQLite relation emission requires sqlite.table(Text)")
 }
 
+/// MySQL's LOWER and UPPER return the whole text now, where these dumps have the bare functions:
+/// each reads a column, or its TRIM.
+fn whole_letter_case(old: &str) -> String {
+    let mut text = String::new();
+    let mut rest = old;
+    while let Some(start) = (["LOWER(", "UPPER("].iter())
+        .filter_map(|call| rest.find(call))
+        .min()
+    {
+        let (before, call) = rest.split_at(start);
+        let mut depth = 0;
+        let end = call
+            .find(|c| {
+                depth += i32::from(c == '(') - i32::from(c == ')');
+                c == ')' && depth == 0
+            })
+            .expect("the call's end");
+        let (name, value) = (&call[..5], &call[6..end]);
+        let (function, whole) = if name == "LOWER" {
+            let pair = |letter: &str| {
+                format!("RIGHT(LOWER(LPAD(LPAD(LEFT({value}, 0), 1, X'{letter}'), 2, X'c4b0')), 1)")
+            };
+            let (first, second) = (pair("c8ba"), pair("c8be"));
+            let inner = format!("REPLACE({value}, X'c8ba', {first})");
+            (
+                "lower",
+                format!("LOWER(REPLACE({inner}, X'c8be', {second}))"),
+            )
+        } else {
+            let padded = format!("LPAD({value}, CHAR_LENGTH({value}) * 2, X'c4b1')");
+            (
+                "upper",
+                format!("RIGHT(UPPER({padded}), CHAR_LENGTH({value}))"),
+            )
+        };
+        text.push_str(&format!(
+            "{before}CASE WHEN CHAR_LENGTH({name}({value})) < CHAR_LENGTH({value}) THEN COALESCE({whole}, ELT(UUID_TO_BIN(_utf8mb4 'Pietto: {function}() of a text too long for max_allowed_packet'), {value})) ELSE {name}(REVERSE(REVERSE({value}))) END"
+        ));
+        rest = &call[end + 1..];
+    }
+    text + rest
+}
+
 /// `str(error)` with its class, as the dump records an exception a backend raised.
 fn raised(error: &pietto_sql::sql::render::SqlError) -> String {
     format!("{:?}: {}", error.kind, error.message)
@@ -251,9 +294,10 @@ fn compare(
                 assert_eq!(old.matches(test).count(), 1);
                 old.replace(test, &format!("{test} = 1"))
             }
-            None if label.starts_with("mysql") => {
-                float_windows(s_ref(get(&record, "id")), oracle_text(expected))
-            }
+            None if label.starts_with("mysql") => whole_letter_case(&float_windows(
+                s_ref(get(&record, "id")),
+                oracle_text(expected),
+            )),
             None if label == "sqlite" => refused_joins(&oracle_text(expected)),
             None => oracle_text(expected),
         };
@@ -436,12 +480,8 @@ fn handbuilt_calls_match_the_oracle() {
             }
             (None, Some(sql)) if s_ref(get(&record, "fn")) == "render_mysql_expression" => {
                 let sql = s_ref(sql);
-                format!(
-                    "{}\n",
-                    float_total("mysql", &expr(arg), sql)
-                        .as_deref()
-                        .unwrap_or(sql)
-                )
+                let total = float_total("mysql", &expr(arg), sql);
+                format!("{}\n", whole_letter_case(total.as_deref().unwrap_or(sql)))
                 // `lpad` to a width that is no literal of at most 256 is guarded: LPAD() is
                 // NULL past the server's packet.
                 .replace(

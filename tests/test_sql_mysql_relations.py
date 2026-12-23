@@ -4,6 +4,7 @@ import re
 from itertools import pairwise
 from pathlib import Path
 
+from _pietto_sql_mysql_case import mysql_lower
 import _pietto_cli_public as cli_public
 import pytest
 
@@ -123,7 +124,7 @@ def without_copies(sql: str) -> str:
             "    from again\n    group by:\n        who\n"
             '    select:\n        x = lower(who)\n        n = count()\n    having x == "a"\n',
             [],
-            "HAVING\n    LOWER(MIN(ANY_VALUE(`who`))) = 'a'",
+            f"HAVING\n    {mysql_lower('MIN(ANY_VALUE(`who`))')} = 'a'",
             id="having inside an output, through a plain column",
         ),
         pytest.param(
@@ -157,7 +158,7 @@ def without_copies(sql: str) -> str:
             "    group by:\n        users.email\n        u.email\n"
             '    select:\n        who = lower(u.email)\n        n = count()\n    having who == "a"\n',
             [],
-            "HAVING\n    LOWER(MIN(ANY_VALUE(`u`.`email`))) = 'a'",
+            f"HAVING\n    {mysql_lower('MIN(ANY_VALUE(`u`.`email`))')} = 'a'",
             id="having on one of two keys of one name",
         ),
         pytest.param(
@@ -582,6 +583,132 @@ def test_a_reader_keeps_the_meaning_of_the_relations_it_reads(
         for part, after in pairwise(parts)
     ]
     assert names == limited
+
+
+@pytest.mark.parametrize("place", ("where", "inner join t on t.age == users.age and"))
+@pytest.mark.parametrize(
+    ("condition", "limited"),
+    [
+        ('m.email != "z"', False),
+        ("trim(m.email) is not None", False),
+        ('m.email == "a" or m.age > 1', False),
+        ('upper("a") == m.email', False),
+        ('lower(m.email) != "z"', True),
+        ("upper(m.email) is not None", True),
+        ('trim(upper(m.email)) != "z"', True),
+        ('lpad(m.email, 1, "x") != "z"', True),
+        ('coalesce(m.email, m.label) != "z"', True),
+        ('nullif(m.email, "a") != "z"', True),
+        ('(m.email if users.age > 1 else m.label) != "z"', True),
+        ("round(m.score) < 9.0", True),
+        ("m.age / 2 < 9", False),
+        ("m.age / users.age < 9", True),
+        ("m.age % users.age < 9", True),
+        ("m.score / 2.0 < 9.0", True),
+        ('m.email == "a" or upper(m.label) == "b"', True),
+    ],
+)
+def test_mysql_joins_as_inner_only_by_a_condition_without_a_choice(
+    tmp_path: Path, place: str, condition: str, limited: bool
+) -> None:
+    """MySQL makes an outer JOIN an inner one where a condition is NULL without the row,
+    but not where only a CASE, COALESCE or NULLIF makes it NULL. The outer JOIN that
+    stays misreads a constant of its row in an `any`, unless its relation keeps apart."""
+    third = "" if place == "where" else "    let t = users\n"
+    source = (
+        SOURCE
+        + MARKED
+        + "query result:\n"
+        + MARKS
+        + f"{third}    {place} ({condition})\n"
+        + "    select:\n        old = any(u.age == m.one for u in users)\n"
+    )
+    run = cli_public.emit_sql(tmp_path, source, "mysql", "--format", "json")
+
+    assert run.code == 0, run.json
+    assert (EVERY_ROW in run.json["artifacts"][-1]["sql"]) == limited
+
+
+@pytest.mark.parametrize("again", (False, True))
+@pytest.mark.parametrize(
+    ("column", "condition", "limited"),
+    [
+        *(
+            (column, condition, limited)
+            for condition in ('m.x != "z"', "m.x is not None", 'trim(m.x) < "b"')
+            for column, limited in (
+                ("marked.email", False),
+                ("trim(marked.email)", False),
+                ("marked.low", True),
+                ("trim(upper(marked.email))", True),
+                ("coalesce(marked.email, marked.email)", True),
+                ('nullif(marked.email, "a")', True),
+                ('lpad(marked.email, 3, "x")', True),
+                ("concat(marked.low, marked.label)", False),
+                ("concat(marked.low, users.email)", False),
+                ("concat(marked.low, upper(users.email))", True),
+            )
+        ),
+        ("marked.email", 'm.x != "z" or m.x == "a"', False),
+        ("marked.email", 'm.x != "z" or m.y != "z"', True),
+        ("marked.email", "m.x != m.y", False),
+        ('marked.email != "z" or marked.age > 1', "m.x", False),
+        ('marked.email != "z" or users.age > 1', "m.x", True),
+        ("lower(marked.email) == users.email", "m.x", False),
+    ],
+)
+def test_mysql_joins_as_inner_only_by_a_column_that_one_table_makes_none(
+    tmp_path: Path, column: str, condition: str, limited: bool, again: bool
+) -> None:
+    """A condition on a computed column of the relation, read at once or through another
+    relation, rejects the left-out row for MySQL as the column's own SQL would, and only
+    where the row of one table, without a choice, makes the condition NULL."""
+    source = (
+        SOURCE
+        + MARKED
+        + "table read:\n    from marked\n    inner join users on users.age == marked.age\n"
+        + "    select:\n        email = marked.email\n        one = marked.one\n"
+        + f"        x = {column}\n        y = users.email\n"
+        + "table again:\n    from read\n    select:\n        email\n        one\n        x\n        y\n"
+        + "query result:\n"
+        + MARKS.replace("marked", "again" if again else "read")
+        + f"    where {condition}\n"
+        + "    select:\n        old = any(u.age == m.one for u in users)\n"
+    )
+    run = cli_public.emit_sql(tmp_path, source, "mysql", "--format", "json")
+
+    assert run.code == 0, run.json
+    assert (EVERY_ROW in run.json["artifacts"][-1]["sql"]) == limited
+
+
+@pytest.mark.parametrize(
+    ("column", "limited"),
+    [
+        ("m.email", False),
+        ("m.low", True),
+        ("lower(m.email)", True),
+        ("concat(m.low, m.label)", False),
+        ("concat(m.low, users.email)", True),
+    ],
+)
+def test_mysql_joins_as_inner_below_only_by_the_row_left_out(
+    tmp_path: Path, column: str, limited: bool
+) -> None:
+    """A reader's condition rejects the left-out row of an outer JOIN below only where a
+    table of that row, and not one beside it, makes the column NULL without a choice."""
+    source = (
+        SOURCE
+        + MARKED
+        + "table read:\n"
+        + MARKS
+        + f"    select:\n        age = users.age\n        one = m.one\n        x = {column}\n"
+        + 'query result:\n    from read\n    where x != "z"\n'
+        + "    select:\n        old = any(u.age == read.one for u in users)\n"
+    )
+    run = cli_public.emit_sql(tmp_path, source, "mysql", "--format", "json")
+
+    assert run.code == 0, run.json
+    assert (EVERY_ROW in run.json["artifacts"][-1]["sql"]) == limited
 
 
 @pytest.mark.parametrize("form", ("inline", "chained", "named"))

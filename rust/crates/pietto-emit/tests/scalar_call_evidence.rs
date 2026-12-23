@@ -3,7 +3,8 @@
 //! project, `emit-sql --project . --all --emission-contract contract.json --literal-policy
 //! preserve --format json`, with byte-exact stdout, stderr and exit code. The MySQL success
 //! derives from the PostgreSQL 0.2.3 oracle with the MySQL contract, quoting, native
-//! function spellings and corresponding SQL byte offsets and source spans.
+//! function spellings (`LOWER` with the letters that it cuts at replaced first) and
+//! corresponding SQL byte offsets and source spans.
 #![forbid(clippy::disallowed_types, clippy::disallowed_methods)]
 
 use std::path::PathBuf;

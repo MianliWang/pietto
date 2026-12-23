@@ -570,7 +570,7 @@ SQL = (
         "COUNT(LOWER(",
         "COUNT(DISTINCT TRIM(",
         "COUNT(CAST(CHAR_LENGTH(",
-        "COUNT(LOWER(TRIM(",
+        "COUNT(LOWER(REPLACE(REPLACE(TRIM(",
         " LEFT JOIN ",
     ),
     (_S14_BOUND, " LEFT JOIN ", "COUNT(LOWER("),

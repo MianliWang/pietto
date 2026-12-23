@@ -6,6 +6,7 @@ from typing import Any, cast
 
 import pytest
 
+from _pietto_sql_mysql_case import mysql_lower
 import _pietto_cli_public as cli_public
 from _pietto_sql_emission_document import MYSQL_HINT
 
@@ -653,7 +654,9 @@ def test_computed_group_key_emits_with_dependencies_and_distinct_binding_identit
     assert len(select.split(",\n")) == 3
     # A bare constant would be a SELECT position or an error in both clauses.
     assert order_by == keys[0] + " ASC"
-    assert ("COALESCE(" in order_by) == (value in {"1", "-1", '"all"', "amount in ()"})
+    assert order_by.startswith("    COALESCE(") == (
+        value in {"1", "-1", '"all"', "amount in ()"}
+    )
 
 
 def test_computed_key_can_depend_on_multiple_earlier_lets(tmp_path: Path) -> None:
@@ -736,9 +739,9 @@ ANY_KEY = (
         pytest.param(
             "    let k = lower(region)\n    group by k\n"
             '    select region = concat(k, "!"), n = count()\n    order by region\n',
-            "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ CONCAT(MIN(ANY_VALUE(LOWER(`region`))), '!') AS `region`, COUNT(*) AS `n` "
-            "FROM `orders` GROUP BY LOWER(`region`) "
-            "ORDER BY CONCAT(MIN(ANY_VALUE(LOWER(`orders`.`region`))), '!') ASC",
+            f"SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ CONCAT(MIN(ANY_VALUE({mysql_lower('`region`')})), '!') AS `region`, COUNT(*) AS `n` "
+            f"FROM `orders` GROUP BY {mysql_lower('`region`')} "
+            f"ORDER BY CONCAT(MIN(ANY_VALUE({mysql_lower('`orders`.`region`')})), '!') ASC",
             id="a Text key, in an output with the name of its field",
         ),
         pytest.param(

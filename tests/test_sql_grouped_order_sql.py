@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from _pietto_sql_mysql_case import mysql_lower
 import _pietto_cli_public as cli_public
 
 SOURCE_SHAPE = (
@@ -121,7 +122,7 @@ def test_grouped_order_by_aliased_group_key_renders_underlying_field(
             "normalized = count_distinct(lower(trim(status)))",
             "normalized desc",
             'COUNT(DISTINCT lower(trim("status"))) DESC',
-            "COUNT(DISTINCT LOWER(TRIM(`status`))) DESC",
+            f"COUNT(DISTINCT {mysql_lower('TRIM(`status`)')}) DESC",
             "normalized",
         ),
     ],
@@ -293,7 +294,7 @@ def test_no_group_projection_alias_order_restates_the_output_expression(
     # name a SELECT output. The key now reads the output, and the SQL
     # restates its expression instead of naming the alias.
     assert _order_by_clause(postgres) == '    lower("status") ASC'
-    assert _order_by_clause(mysql) == "    LOWER(`status`) ASC"
+    assert _order_by_clause(mysql) == f"    {mysql_lower('`status`')} ASC"
 
 
 def test_unsupported_grouped_order_source_fails_semantically_before_sql(

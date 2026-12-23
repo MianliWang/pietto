@@ -318,6 +318,11 @@ JOINED = """    from {p}
 # computes the first argument of NULLIF twice.
 BETWEEN = '    from {p}\n    select id, v = "x" if "a" <= v <= "k" else "y"\n'
 NULLIF = '    from {p}\n    select id, v = nullif(v, "x")\n'
+# A MySQL file holds the text of each function seven times, a project that of `upper`
+# four times and that of `lower` once.
+LOWERED = "    from {p}\n    select id, v = lower(v)\n"
+RAISED = "    from {p}\n    select id, v = upper(v)\n"
+SWAPPED = "    from {p}\n    select id, v = lower(upper(v))\n"
 
 
 def chained(head, steps, step, value="text"):
@@ -341,6 +346,9 @@ def chained(head, steps, step, value="text"):
         ("mysql", JOINED, 11, "makes more than 30000 SELECTs of its SQL"),
         ("postgres", BETWEEN, 14, "more than 100000 expression nodes in one SELECT"),
         ("mysql", NULLIF, 15, "more than 100000 expression nodes in one SELECT"),
+        ("mysql", LOWERED, 5, "more than 100000 expression nodes in one SELECT"),
+        ("mysql", RAISED, 5, "more than 100000 expression nodes in one SELECT"),
+        ("mysql", SWAPPED, 2, "more than 100000 expression nodes in one SELECT"),
     ),
 )
 def test_file_relation_past_a_limit_of_its_server_is_refused_alone(
@@ -377,6 +385,8 @@ source rows: Row = {target}.table("rows")
         ("mysql", BETWEEN, 13, None),
         ("mysql", NULLIF, 15, "merged_expression_limit_exceeded"),
         ("postgres", NULLIF, 15, None),
+        ("mysql", LOWERED, 15, None),
+        ("mysql", RAISED, 6, "merged_expression_limit_exceeded"),
     ),
 )
 def test_project_statement_past_a_limit_of_its_server_is_blocked(
@@ -579,6 +589,10 @@ source rows: Row = {target}.table("rows")
         # forms that it was measured to keep there.
         ("({last}.v is None) in (False, False)", {"mysql"}),
         ("coalesce({last}.v, None) > 1", {"mysql"}),
+        # A CASE on MySQL.
+        ('lpad(Text({last}.v), 8, "x") != "a"', {"mysql"}),
+        ('upper(concat(Text({last}.v), "ɐ")) != "a"', {"mysql"}),
+        ('upper(Text({last}.v)) != "a"', set()),
         ("{last}.v is None", {"postgres", "mysql"}),
         ("({last}.v if {last}.id > 0 else {last}.v) > 1", {"postgres", "mysql"}),
         # Only PostgreSQL keeps an `or` with a test of None at the join.

@@ -1592,12 +1592,115 @@ pub fn _render_call(expression: &Arc<CallIR>) -> SqlResultOf<String> {
         (_, [value]) if _DATE_PARTS.contains(&callee) => {
             format!("{}({value})", callee.to_ascii_uppercase())
         }
+        ("lower" | "upper", [text]) if may_be_cut(callee, &expression.arguments[0], true) => {
+            whole_case_sql(callee, text)
+        }
         (_, [value]) => format!(
             "{}({value})",
             lookup(_FUNCTION_NAMES, callee).ok_or_else(unsupported)?
         ),
         _ => return Err(unsupported()),
     })
+}
+
+/// Letters whose pair is one byte longer in UTF-8. MySQL's LOWER and UPPER write each pair over the
+/// text that they read, so under a `utf8mb4_0900` or `unicode_520` collation such a letter ends the
+/// text, unless pairs that are shorter came before it.
+const LONGER_LOWER: &[char] = &['Ⱥ', 'Ⱦ'];
+const LONGER_UPPER: &[char] = &[
+    'ȿ', 'ɀ', 'ɐ', 'ɑ', 'ɒ', 'ɜ', 'ɡ', 'ɥ', 'ɦ', 'ɪ', 'ɫ', 'ɬ', 'ɱ', 'ɽ', 'ʇ', 'ʝ', 'ʞ',
+];
+
+/// Whether MySQL's `function` (`lower` or `upper`) can cut the Text value `expression`: whether the
+/// value may hold a letter whose pair is longer. `alone`: no other text can give the whole value a
+/// collation that is not this one's.
+fn may_be_cut(function: &str, expression: &ExpressionIR, alone: bool) -> bool {
+    let any = |parts: &[ExpressionIR]| {
+        let texts = || parts.iter().filter(|part| !is_builtin(part, "Int"));
+        let literal = |part: &&ExpressionIR| matches!(part, ExpressionIR::LiteralIR(_));
+        let alone = alone && texts().filter(|part| !literal(part)).count() < 2;
+        texts().any(|part| may_be_cut(function, part, alone))
+    };
+    match expression {
+        ExpressionIR::LiteralIR(literal) => match &literal.value {
+            StaticValue::Str(text) => text.contains(if function == "lower" {
+                LONGER_LOWER
+            } else {
+                LONGER_UPPER
+            }),
+            _ => false,
+        },
+        ExpressionIR::ConditionalIR(node) => {
+            any(&[node.when_true.clone(), node.when_false.clone()])
+        }
+        ExpressionIR::CastIR(node) => !is_builtin(&node.value, "Int"),
+        ExpressionIR::CallIR(call) => match call.callee.as_str() {
+            // Its value is whole and holds no letter that it changes under its own collation.
+            // Another collation's function may change more, so a text beside it ends that.
+            callee if callee == function => !alone,
+            "trim" | "substr" | "nullif" => any(call.arguments.get(..1).unwrap_or_default()),
+            "concat" | "coalesce" | "replace" | "lpad" => any(&call.arguments),
+            _ => true,
+        },
+        _ => true,
+    }
+}
+
+/// MySQL's LOWER or UPPER of the whole of `text`, in every character set and collation. Where the
+/// plain function returns fewer characters than it read, the other branch first makes room.
+///
+/// The last branch reads a copy, which REVERSE makes in every character set, without the packet
+/// limit of CONCAT and without a literal, whose collation would follow the connection: the function
+/// writes over the text that it reads, and the reads of a column that MySQL merged into its reader
+/// share one text, so `UPPER(y) = y` was true for every `y`. The test needs no copy, as its second
+/// half reads `text` anew.
+fn whole_case_sql(function: &str, text: &str) -> String {
+    let name = function.to_ascii_uppercase();
+    let whole = if function == "lower" {
+        // Two letters: replace each by its pair, which LOWER gives behind an `İ`, whose own pair
+        // is one byte. LPAD makes the letters in the text's character set, and the type stays
+        // that of the text, which an index on this expression needs.
+        let mut whole = text.to_owned();
+        for letter in LONGER_LOWER {
+            let hex: String = letter
+                .encode_utf8(&mut [0; 4])
+                .bytes()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            whole = format!(
+                "REPLACE({whole}, X'{hex}', RIGHT(LOWER(LPAD(LPAD(LEFT({text}, 0), 1, X'{hex}'), 2, X'c4b0')), 1))"
+            );
+        }
+        format!("LOWER({whole})")
+    } else {
+        // Seventeen letters: an `ı`, whose pair is one byte, before the text for each character.
+        format!("RIGHT(UPPER(LPAD({text}, CHAR_LENGTH({text}) * 2, X'c4b1')), CHAR_LENGTH({text}))")
+    };
+    // The other branch is NULL only past max_allowed_packet. ELT keeps the type and the collation,
+    // and UUID_TO_BIN fails with its argument in the message, where MySQL reaches it.
+    format!(
+        "CASE WHEN CHAR_LENGTH({name}({text})) < CHAR_LENGTH({text}) THEN COALESCE({whole}, ELT(UUID_TO_BIN(_utf8mb4 'Pietto: {function}() of a text too long for max_allowed_packet'), {text})) ELSE {name}(REVERSE(REVERSE({text}))) END"
+    )
+}
+
+/// Whether MySQL's SQL of `expression` chooses among values: it is a CASE, COALESCE or NULLIF.
+pub fn is_choice(expression: &ExpressionIR) -> bool {
+    match expression {
+        ExpressionIR::ConditionalIR(_) => true,
+        // A quotient or remainder that a CASE guards.
+        ExpressionIR::BinaryIR(node) => {
+            divides_guarded(expression) || node.operator == "/" && is_builtin(expression, "Float")
+        }
+        ExpressionIR::CallIR(call) => match call.callee.as_str() {
+            "coalesce" | "nullif" | "lpad" => true,
+            "round" => is_builtin(expression, "Float"),
+            callee @ ("lower" | "upper") => {
+                (call.arguments.first()).is_some_and(|text| may_be_cut(callee, text, true))
+            }
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 /// Whether MySQL computes an expression once for all rows: it reads none, and is no bare literal.

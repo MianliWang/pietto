@@ -485,6 +485,57 @@ impl RowBytes<'_> {
                     self.syn("scalar_call_close", &reference, &format!(") AS {cast})"))?;
                 }
             }
+            "lower" | "upper"
+                if self.family == "mysql"
+                    && operands.len() == 1
+                    && rows::mysql_case(self.ast, name, at(0)?) != rows::MysqlCase::Bare =>
+            {
+                let function = if name == "lower" { "LOWER" } else { "UPPER" };
+                let letters = rows::mysql_longer_letters(name);
+                let hex = |letter: char| {
+                    let bytes = letter.to_string().into_bytes();
+                    bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+                };
+                let replace = format!("{function}({}", "REPLACE(".repeat(letters.len()));
+                let pairs = letters
+                    .iter()
+                    .map(|(from, to)| {
+                        format!(", _utf8mb4 X'{}', _utf8mb4 X'{}')", hex(*from), hex(*to))
+                    })
+                    .collect::<String>();
+                let copy_end = " AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_0900_bin)";
+                if rows::mysql_case(self.ast, name, at(0)?) == rows::MysqlCase::Copied {
+                    self.syn("scalar_call_open", &reference, &format!("{function}(CAST("))?;
+                    self.scalar(at(0)?, alias)?;
+                    self.syn("scalar_call_close", &reference, copy_end)?;
+                } else if name == "upper" && rows::repeatable_scalar_operands(self.ast, operands) {
+                    self.syn(
+                        "scalar_call_open",
+                        &reference,
+                        "CASE WHEN CHAR_LENGTH(UPPER(",
+                    )?;
+                    self.scalar(at(0)?, alias)?;
+                    self.syn("scalar_call_separator", &reference, ")) < CHAR_LENGTH(")?;
+                    self.scalar(at(0)?, alias)?;
+                    self.syn(
+                        "scalar_call_separator",
+                        &reference,
+                        &format!(") THEN {replace}"),
+                    )?;
+                    self.scalar(at(0)?, alias)?;
+                    self.syn(
+                        "scalar_call_separator",
+                        &reference,
+                        &format!("{pairs}) ELSE UPPER(CAST("),
+                    )?;
+                    self.scalar(at(0)?, alias)?;
+                    self.syn("scalar_call_close", &reference, &format!("{copy_end} END"))?;
+                } else {
+                    self.syn("scalar_call_open", &reference, &replace)?;
+                    self.scalar(at(0)?, alias)?;
+                    self.syn("scalar_call_close", &reference, &format!("{pairs})"))?;
+                }
+            }
             _ => {
                 let Some(spelling) = spelling.filter(|_| !operands.is_empty()) else {
                     return Err("ValueError: scalar call spelling");
