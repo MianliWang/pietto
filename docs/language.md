@@ -2805,6 +2805,37 @@ table name that starts with `sqlite_` on SQLite.
   which holds at most 65,535 bytes on MySQL. Each database limits the columns
   of a table (1,600 on PostgreSQL, 1,017 on MySQL, 2,000 on SQLite), and
   PostgreSQL and MySQL also limit the bytes of a row.
+- A column that a change creates or adds compares text by code point, as
+  Pietto's `==` does: `Text` is `TEXT COLLATE "C"` on PostgreSQL and
+  `TEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin` on MySQL, and SQLite
+  and DuckDB, unless a session sets DuckDB's `default_collation`, compare text
+  that way already. MySQL and SQLite store a `Bool` as an integer, so its
+  column has `CHECK (... IN (0, 1))`. A SQLite table that a change creates is
+  `STRICT`, as the [`sqlite_file` route](execution.md#sqlite-file-route) and
+  the SQLite emission contract require; SQLite accepts `STRICT` from 3.37.0.
+- MySQL refuses to rename a column that a CHECK reads (error 3959), so Pietto
+  names each MySQL CHECK, and renaming a `Bool` column that the change
+  declared drops its CHECK and adds it again in the same `ALTER TABLE`. The
+  name is `<table>_chk_<column>`, with the table's name without its
+  namespace, as in `tickets_chk_closed`. MySQL renames a CHECK whose name
+  starts with `<table>_chk_`, the form of its own names, with the table: after
+  `RENAME TABLE tickets TO tickets_2025` the same change can create `tickets`
+  again. MySQL refuses a new table name that would make such a name pass 64
+  characters (error 1059): for `<table>_chk_<column>`, the new table name and
+  the column's name can have at most 59 characters together. Where
+  `<table>_chk_<column>` would pass 64 characters, or the column's name starts
+  with `chk_` or holds `_chk_`, the name is the column's first 47 characters,
+  `_` and the first 16 hexadecimal digits of the SHA-256 of the table's name
+  without its namespace, a dot and the column's name. Unless that name, too,
+  starts with `<table>_chk_`, it stays when the table is renamed, so creating
+  the table again under its old name fails (error 3822) until the CHECK is
+  dropped. A later change that renames a `Bool` column that an earlier change
+  declared fails on MySQL until its CHECK is dropped (`SHOW CREATE TABLE`
+  lists it).
+- On MySQL, adding a `Bool` column, and renaming a `Bool` column that the
+  change declared, copy the table to check its rows against the CHECK and
+  block writes to it until they finish (`ALGORITHM=COPY`, `LOCK=SHARED`).
+  MySQL can add a column that has no CHECK without copying the table.
 - An insert supplies one row. Set each column once and supply all known
   required columns. Values are signed 64-bit decimal integers without
   separators or leading zeros, `True`, `False`, double-quoted text without
@@ -2826,7 +2857,8 @@ table name that starts with `sqlite_` on SQLite.
   `is None` or `is not None`. Use a column declared earlier in this
   block by `create table` or `add column`, following any rename.
   `is not None` on a required column is refused. A valid predicate can
-  still match every row. Text equality follows the database collation.
+  still match every row. Text equality is the database's own `=` on that
+  column, so it compares code points.
 - `drop table tickets` removes the table and its data if executed.
   A dropped table must be recreated before further use in this block.
   A reference to a pre-existing table is an external requirement.
@@ -2844,7 +2876,7 @@ lists the ordered statements and the `external_tables` they require.
 `DROP TABLE` for an external table. The JSON fields `catalog: "not_read"`
 and `execution: "not_run"` apply even when `ok` is true.
 Review the actual schema, search path, temporary objects, triggers, permissions,
-affected rows and transaction behavior with the database owner. The compiler
+affected rows, locks and transaction behavior with the database owner. The compiler
 does not open the database or apply the SQL.
 
 ## Recursive relation lets

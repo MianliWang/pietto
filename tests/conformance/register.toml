@@ -1831,6 +1831,16 @@ reason = "The version that a build prints: pietto --version and each pietto lsp 
 approved = { by = "lead", record = "R-L5-7; release 0.2.4, lead 2026-12-10T04:5xZ; four explain sessions to RG-PC-4, lead 2026-12-10T14:4xZ; RG-PC-4's four to RG-PC2-2 (PC2 S3); the two sessions outside the pack: lead 2026-12-22T12:29Z" }
 
 [[row]]
+id = "RG-CH0-1"
+category = "KNOWN_DIFFERENCE"
+between = "anchor~current"
+cells = []
+match = { count = 0 }
+approved = { by = "lead", record = "c1 landing dispatch 2026-12-21: approved for the landed tree (lane changes CH0 rounds 1-3, b-ch0 REGISTER-DRAFT); DECISIONS-v3 CH0, owner 2026-12-21T08:12Z (the collation is a defect fix)" }
+reproducer = "tests/test_cli_emit_change.py::test_change_statement_order_quoting_and_evidence"
+reason = "emit-change, which 0.2.3 does not have: create_table and add_column write PostgreSQL Text as TEXT COLLATE \"C\", MySQL Text as TEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin and MySQL Bool with CONSTRAINT <table>_chk_<column> CHECK (col IN (0, 1)) (past 64 characters, or for a column that starts with chk_ or holds _chk_, <column[:47]>_<16 hex of sha256(table.column)>), SQLite Bool with CHECK (col IN (0, 1)) and every SQLite table STRICT; a MySQL rename of a Bool column that the block declared drops and re-adds its CHECK in the same ALTER TABLE. DuckDB and every other statement keep their bytes. No pack cell."
+
+[[row]]
 id = "RG-D-L3N2-2"
 category = "KNOWN_DIFFERENCE"
 between = "anchor~current"

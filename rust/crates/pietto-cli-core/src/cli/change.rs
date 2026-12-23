@@ -154,7 +154,7 @@ pub(super) fn run(args: &Namespace) -> Out<i64> {
     let (code, statements, external) = match selected {
         Ok(change) => (
             0,
-            change.statements().iter().map(|s| target.emit(s)).collect(),
+            target.emit(change.statements()),
             change.external_tables().iter().map(json_str).collect(),
         ),
         Err(code) => (code, vec![], vec![]),

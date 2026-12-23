@@ -1,6 +1,9 @@
 """Only emit-change may report SQL for a change, and only for one checked block."""
 
+from contextlib import closing
+import hashlib
 from pathlib import Path
+import sqlite3
 
 import pytest
 
@@ -34,6 +37,17 @@ FILE = ["main.pietto", "--name", "planned"]
 PROJECT = ["--project", ".", "--module", "main.pietto", "--name", "planned"]
 
 
+def check_name(table: str, column: str) -> str:
+    """A MySQL Bool CHECK's name: `<table>_chk_<column>`, the table without its
+    namespace; past 64 characters, or for a column that starts with `chk_` or
+    holds `_chk_`, the column's first 47 characters and 16 hex digits of the
+    SHA-256 of `table.column`."""
+    if len(table) + len(column) <= 59 and "_chk_" not in f"_{column}":
+        return f"{table}_chk_{column}"
+    digest = hashlib.sha256(f"{table}.{column}".encode()).hexdigest()
+    return f"{column[:47]}_{digest[:16]}"
+
+
 @pytest.mark.parametrize("dialect", ["postgres", "mysql", "duckdb", "sqlite"])
 def test_change_statement_order_quoting_and_evidence(tmp_path: Path, dialect: str):
     cli.source(tmp_path, SOURCE)
@@ -65,9 +79,20 @@ def test_change_statement_order_quoting_and_evidence(tmp_path: Path, dialect: st
         else ("BIGINT", "BOOLEAN", "TRUE", "FALSE")
     )
     quote = "`" if dialect in ("mysql", "sqlite") else '"'
+    # Text compares by code point and a Bool holds only 0 or 1 on every target.
+    text, check, strict = {
+        "postgres": (' COLLATE "C"', "", ""),
+        "mysql": (
+            " CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin",
+            ' CONSTRAINT "sales_chk_active" CHECK ("active" IN (0, 1))',
+            "",
+        ),
+        "duckdb": ("", "", ""),
+        "sqlite": ("", ' CHECK ("active" IN (0, 1))', " STRICT"),
+    }[dialect]
     expected = [
-        f'CREATE TABLE "app"."sales" ("id" {integer} NOT NULL, "active" {boolean} NOT NULL)',
-        'ALTER TABLE "app"."sales" ADD COLUMN "note" TEXT',
+        f'CREATE TABLE "app"."sales" ("id" {integer} NOT NULL, "active" {boolean} NOT NULL{check}){strict}',
+        f'ALTER TABLE "app"."sales" ADD COLUMN "note" TEXT{text}',
         'ALTER TABLE "app"."sales" RENAME COLUMN "note" TO "memo"',
         f'INSERT INTO "app"."sales" ("id", "active", "memo") VALUES (1, {yes}, NULL)',
         f"""UPDATE "app"."sales" SET "memo" = 'O''Brien', "active" = {no} WHERE "sales"."id" = 1""",
@@ -75,6 +100,206 @@ def test_change_statement_order_quoting_and_evidence(tmp_path: Path, dialect: st
         'DROP TABLE "app"."sales"',
     ]
     assert [s["sql"] for s in steps] == [sql.replace('"', quote) for sql in expected]
+
+
+def test_change_renames_a_mysql_bool_column_through_its_named_check(tmp_path: Path):
+    """MySQL refuses to rename a column that a CHECK reads (error 3959), so
+    renaming a Bool column that the change declared drops the CHECK by its name
+    of at most 64 characters and adds it again in the same statement, also for
+    one table name in two namespaces. A column of a table that the change did
+    not declare keeps the plain rename."""
+    long = "t" * 63
+    source = f"""change renamed:
+    create table {long}:
+        {long}: Bool
+        label: Text
+    alter table {long} add column done: Bool | None
+    alter table {long} rename column {long} to closed
+    alter table {long} rename column label to title
+    alter table {long} rename column done to finished
+    drop table {long}
+    create table {long}:
+        closed: Bool
+    alter table {long} rename column closed to open
+    alter table other add column flag: Bool | None
+    alter table other rename column flag to seen
+    alter table other rename column kept to used
+    create table app.pairs:
+        flag: Bool
+    create table crm.pairs:
+        flag: Bool
+    alter table app.pairs rename column flag to seen
+    alter table crm.pairs rename column flag to seen
+"""
+    cli.source(tmp_path, source)
+
+    def emitted(dialect: str) -> list[str]:
+        args = ("main.pietto", "--name", "renamed", "--dialect", dialect)
+        run = cli.run("emit-change", *args, cwd=tmp_path)
+        assert run.code == 0, run.out
+        return [step["sql"] for step in run.json["statements"]]
+
+    def check(table: str, column: str) -> str:
+        name = check_name(table, column)
+        assert len(name) <= 64
+        return f"CONSTRAINT `{name}` CHECK (`{column}` IN (0, 1))"
+
+    def rename(qualified: str, old: str, new: str) -> str:
+        table = qualified.split(".")[-1]
+        target = ".".join(f"`{part}`" for part in qualified.split("."))
+        drop = f"DROP CHECK `{check_name(table, old)}`"
+        add = f"ADD {check(table, new)}"
+        return f"ALTER TABLE {target} {drop}, RENAME COLUMN `{old}` TO `{new}`, {add}"
+
+    text = "TEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin"
+    t = f"`{long}`"
+    assert len(check_name(long, long)) == 64
+    pairs = f"(`flag` BOOLEAN NOT NULL {check('pairs', 'flag')})"
+    assert emitted("mysql") == [
+        f"CREATE TABLE {t} ({t} BOOLEAN NOT NULL {check(long, long)},"
+        f" `label` {text} NOT NULL)",
+        f"ALTER TABLE {t} ADD COLUMN `done` BOOLEAN {check(long, 'done')}",
+        rename(long, long, "closed"),
+        f"ALTER TABLE {t} RENAME COLUMN `label` TO `title`",
+        rename(long, "done", "finished"),
+        f"DROP TABLE {t}",
+        f"CREATE TABLE {t} (`closed` BOOLEAN NOT NULL {check(long, 'closed')})",
+        rename(long, "closed", "open"),
+        f"ALTER TABLE `other` ADD COLUMN `flag` BOOLEAN {check('other', 'flag')}",
+        rename("other", "flag", "seen"),
+        "ALTER TABLE `other` RENAME COLUMN `kept` TO `used`",
+        f"CREATE TABLE `app`.`pairs` {pairs}",
+        f"CREATE TABLE `crm`.`pairs` {pairs}",
+        rename("app.pairs", "flag", "seen"),
+        rename("crm.pairs", "flag", "seen"),
+    ]
+    for dialect in ("postgres", "duckdb", "sqlite"):
+        renames = [sql for sql in emitted(dialect) if "RENAME" in sql]
+        assert len(renames) == 8
+        assert all(" CHECK" not in sql for sql in renames), renames
+
+
+def test_change_names_a_mysql_bool_check_after_its_table_and_column(tmp_path: Path):
+    """A CHECK name is unique in a MySQL schema (error 3822). `<table>_chk_<column>`
+    has the form of MySQL's own names, which `RENAME TABLE` carries to the new
+    table name, so the same create applies again after the table is archived.
+    Two tables never share a name: not `t6736` and `t40792`, whose eight-digit
+    hashes did, nor `a` with `chk_x` and `a_chk` with `x`. A name that would pass
+    64 characters takes the hashed form."""
+    wide, wider = "b" * 55, "c" * 56
+    source = f"""change names:
+    create table events:
+        id: Int
+        done: Bool
+    create table t6736:
+        flag: Bool
+    create table t40792:
+        flag: Bool
+    create table a:
+        chk_x: Bool
+    create table a_chk:
+        x: Bool
+    create table {wide}:
+        flag: Bool
+    create table {wider}:
+        flag: Bool
+"""
+    cli.source(tmp_path, source)
+    args = ("main.pietto", "--name", "names", "--dialect", "mysql")
+    run = cli.run("emit-change", *args, cwd=tmp_path)
+    assert run.code == 0, run.out
+    names = [
+        step["sql"].split("CONSTRAINT `")[1].split("`")[0]
+        for step in run.json["statements"]
+    ]
+
+    def hashed(table: str, column: str) -> str:
+        digest = hashlib.sha256(f"{table}.{column}".encode()).hexdigest()
+        return f"{column}_{digest[:16]}"
+
+    assert names == [
+        "events_chk_done",
+        "t6736_chk_flag",
+        "t40792_chk_flag",
+        hashed("a", "chk_x"),
+        "a_chk_chk_x",
+        f"{wide}_chk_flag",
+        hashed(wider, "flag"),
+    ]
+    assert len(set(names)) == len(names) and max(map(len, names)) == 64
+    # MySQL 8.4 renames a CHECK whose name starts with `events_chk_` with its
+    # table, where it kept a hashed name and refused the second create.
+    archived = "events_2025" + names[0].removeprefix("events")
+    assert archived == "events_2025_chk_done" and archived not in names
+
+
+REVIEWS = ("Review", "review", "REVIEW", "R\u00e9view", "Review ")
+TICKETS = (
+    """shape Ticket:
+    id: Int
+    label: Text | None
+    closed: Bool
+
+change reviews:
+    create table tickets: Ticket
+    alter table tickets add column seen: Bool | None
+    alter table tickets rename column seen to checked
+    alter table tickets add column note: Text | None
+"""
+    + "".join(
+        f"    insert into tickets:\n        id = {i}\n"
+        f'        label = "{label}"\n        closed = False\n        note = "{label}"\n'
+        for i, label in enumerate(REVIEWS, 1)
+    )
+    + """    update tickets:
+        set closed = True
+        where label == "Review"
+    delete from tickets:
+        where note == "Review"
+"""
+)
+
+
+@pytest.mark.parametrize("dialect", ["sqlite", "duckdb"])
+def test_change_text_equality_touches_only_the_code_point_equal_row(
+    tmp_path: Path, dialect: str
+):
+    """Text that a change declares compares and orders by code point on every
+    target, as Pietto's `==` does: the update and the delete touch "Review" and
+    not "review", "REVIEW", "Réview" or "Review ". The same SQL also touched
+    the first three on MySQL while the column took the server's collation."""
+    cli.source(tmp_path, TICKETS)
+    args = ("main.pietto", "--name", "reviews", "--dialect", dialect)
+    run = cli.run("emit-change", *args, cwd=tmp_path)
+    assert run.code == 0, run.out
+    if dialect == "duckdb":
+        duckdb = pytest.importorskip("duckdb", reason="the pinned duckdb runs the SQL")
+        connection = duckdb.connect()
+    else:
+        connection = sqlite3.connect(":memory:", isolation_level=None)
+    with closing(connection):
+        for step in run.json["statements"]:
+            connection.execute(step["sql"])
+        rows = connection.execute(
+            "SELECT id, label, closed FROM tickets ORDER BY label"
+        )
+        assert rows.fetchall() == [
+            (3, "REVIEW", False),
+            (5, "Review ", False),
+            (4, "R\u00e9view", False),
+            (2, "review", False),
+        ]
+        if dialect == "sqlite":
+            # A STRICT table, which the sqlite_file route reads, whose Bool
+            # columns, renamed or not, hold only 0 and 1.
+            assert connection.execute("PRAGMA table_list(tickets)").fetchone()[5] == 1
+            for row in (
+                "(6, 'x', 2, NULL, NULL)",
+                "(6, 'x', 0, 2, NULL)",
+                "('x', 'x', 0, NULL, NULL)",
+            ):
+                with pytest.raises(sqlite3.IntegrityError):
+                    connection.execute(f"INSERT INTO tickets VALUES {row}")
 
 
 def test_change_project_selects_one_module_and_reports_external_tables(tmp_path: Path):
