@@ -66,3 +66,8 @@ CREATE TABLE extra.ledger_done_1 PARTITION OF extra.ledger_done FOR VALUES FROM 
 ALTER TABLE ONLY extra.ledger_done ADD PRIMARY KEY (id);
 ALTER TABLE extra.ledger_done_1 ADD PRIMARY KEY (id);
 ALTER INDEX extra.ledger_done_pkey ATTACH PARTITION extra.ledger_done_1_pkey;
+-- A foreign key to a partitioned table: PostgreSQL adds a constraint of its own for each partition.
+CREATE TABLE extra.shelf (id bigint PRIMARY KEY) PARTITION BY RANGE (id);
+CREATE TABLE extra.shelf_low PARTITION OF extra.shelf FOR VALUES FROM (0) TO (10);
+CREATE TABLE extra.shelf_high PARTITION OF extra.shelf FOR VALUES FROM (10) TO (20);
+CREATE TABLE extra.book (id bigint PRIMARY KEY, shelf_id bigint NOT NULL REFERENCES extra.shelf);

@@ -1055,6 +1055,8 @@ def current_cases(expected: dict) -> None:
     blocker[-1] = blocker[-1].replace(
         "Date and Timestamp fields", "Date, Timestamp, UUID, Bytes and Json fields"
     )
+    # The refusal of a literal with too many places stands at the literal's side.
+    cells["C23"]["wide decimal forward"]["blockers"][0][3]["column"] = 11
     # TA.a is nullable with symmetric bounds of ±2**62.
     rows = [
         [["Int", str(identifier)], None if a is None else ["Int", str(-a)]]
@@ -1064,6 +1066,12 @@ def current_cases(expected: dict) -> None:
     # A3's nested integer expression compiles. Its frozen input TB has
     # NULLs in amount, ok and price, all required by project P0.
     cells["C22"]["A3"] = {"raised": oracle.rejected("PIE-R1002", "source_null_found")}
+    # A4 and B1 read header parameters beside it. They compile too, and their
+    # frozen calls bind no value.
+    for sub in ("A4", "B1"):
+        cells["C22"][sub] = {
+            "raised": oracle.rejected("PIE-R1006", "parameter_names_mismatch")
+        }
     cells["C24"]["int sign forward"] = oracle.complete(
         {"$bag": rows}, [["id", "int64", False], ["t", "int64", True]], 1
     )
@@ -1175,7 +1183,7 @@ def current_cases(expected: dict) -> None:
         "schema": [["id", "int64", False], ["t", "double", True]],
     }
     for group, subs in (
-        ("C22", ("A1", "A2", "A4", "B1", "T3")),
+        ("C22", ("A1", "A2", "T3")),
         ("C24", ("mixed forward",)),
     ):
         for sub in subs:

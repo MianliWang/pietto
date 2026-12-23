@@ -111,7 +111,7 @@ def test_the_duckdb_public_port_judges_public_facts_with_the_frozen_matchers(
     first = next(r for r in report["records"] if r["cell"] == "C08")
     first["facts"]["O"][0] = "CANCELLED"
     refused = next(
-        r for r in report["records"] if r["cell"] == "C22" and r["sub"] == "B1"
+        r for r in report["records"] if r["cell"] == "C22" and r["sub"] == "A1"
     )
     refused["facts"]["blockers"][0][-1] = "unrelated suggestion"
     sign = next(r for r in report["records"] if r["sub"] == "int sign forward")
@@ -132,7 +132,7 @@ def test_the_duckdb_public_port_judges_public_facts_with_the_frozen_matchers(
         1,
         {
             f"C08 {first['sub']}": ["FAIL", ["O"]],
-            "C22 B1": ["FAIL", ["blockers"]],
+            "C22 A1": ["FAIL", ["blockers"]],
             "C23 sum decimal forward": ["FAIL", ["schema"]],
             "C24 int sign forward": ["FAIL", ["rows"]],
             "C26 decimal key forward": ["FAIL", ["rows"]],

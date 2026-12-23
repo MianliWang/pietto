@@ -9037,6 +9037,9 @@ cells = [
     "exec.session::requests::requests/parameters/refuse-null_for_not_null::E0",
     "exec.session::requests::requests/parameters/refuse-overflow::E0",
     "exec.session::requests::requests/parameters/refuse-pairs::E0",
+    "exec.session::requests::requests/r2/control::E0",
+    "exec.session::requests::requests/r2/s09::E0",
+    "exec.session::requests::requests/r2/selected::E0",
     "exec.session::requests::requests/request/abstract_socket::E0",
     "exec.session::requests::requests/request/access_none::E0",
     "exec.session::requests::requests/request/batch_rows::E0",
@@ -9150,9 +9153,9 @@ cells = [
     "exec.session::surface::surface/probe/query::E0",
 ]
 match = { count = 268, ids_sha256 = "08f009f4ae52a0072f3e8bac15f0abf03e89a9189da954dc85fd9bb69f489a19" }
-approved = { by = "lead", record = "c1 landing dispatch traina6 2026-12-22: approved for the integration tree (lane naming N3, rounds 1-3, b-n3/RG-Q12-2.toml; computed again on the landed tree, c1/traina6); the sentence on RG-Q12-3: lead 2026-12-22T19:50Z" }
+approved = { by = "lead", record = "c1 landing dispatch traina6 2026-12-22: approved for the integration tree (lane naming N3, rounds 1-3, b-n3/RG-Q12-2.toml; computed again on the landed tree, c1/traina6); the sentence on RG-Q12-3: lead 2026-12-22T19:50Z; the three cells of the exec baseline: lead 2026-12-23T11:01Z" }
 authority = "DECISIONS-v2 Q12 = C; owner 2026-12-21T00:36Z"
-reason = "Each run-time detail word follows the scheme of docs/spec/diagnostics.md, Detail words: a private label is a word <subject>_<problem> or internal_<label>, chosen by one table when the failure is made, and the DuckDB Arrow source check gives a NULL, a value outside its domain and a repeated key words of their own. In 264 cells the detail words, and the frame lengths that count them, are the only difference from 0.2.3. Four cells that other rows name (RG-Q17-1, RG-R-24, RG-P87-1) differ in the same words, and pietto.execution's docstrings name them. In these cells codes, categories, phases, outcomes and rows are unchanged; RG-Q12-3 holds the one outcome that the same change alters, in a cell that this pack does not have. The reasons of other rows may give a former label, as 0.2.3 printed it; the release note Run-time detail words follow one scheme maps each."
+reason = "Each run-time detail word follows the scheme of docs/spec/diagnostics.md, Detail words: a private label is a word <subject>_<problem> or internal_<label>, chosen by one table when the failure is made, and the DuckDB Arrow source check gives a NULL, a value outside its domain and a repeated key words of their own. In 264 cells the detail words, and the frame lengths that count them, are the only difference from 0.2.3. Four cells that other rows name (RG-Q17-1, RG-R-24, RG-P87-1) differ in the same words, and pietto.execution's docstrings name them. In these cells codes, categories, phases, outcomes and rows are unchanged; RG-Q12-3 holds the one outcome that the same change alters, in a cell that this pack does not have. The reasons of other rows may give a former label, as 0.2.3 printed it; the release note Run-time detail words follow one scheme maps each. Three of these cells, requests/r2/control, s09 and selected, are not in the pack but in the 0.2.3 exec baseline of 939 cells that Gate 2's exec cell compares."
 
 [[row]]
 id = "RG-Q12-3"
@@ -9548,6 +9551,17 @@ match = { count = 12, ids_sha256 = "e68d3a3592b6b95e4686f3930c0a82e2bfd0fa58c743
 approved = { by = "lead", record = "c1 landing dispatch trainy1 2026-12-22: approved for the integration tree (lane outagg, sheet v4 Q40 option A, rounds 1-3, b-outagg/register-rows.toml)" }
 reproducer = "tests/test_semantic_join_fanout.py::test_an_aggregate_whose_inputs_determine_every_input_row_is_admitted"
 reason = "A single file now also proves, as a project does, that an aggregate over an outer JOIN reads each input row once (Q40; docs/decisions.md, One outer-JOIN proof for single files and projects). harvest-file/00c04cf7e07b1ab9 sums the FROM side of a FULL JOIN of orders to itself on its key, and harvest-file/c74fc43ea85e85d4 counts orders after a LEFT JOIN whose `on` relates two earlier inputs and an INNER JOIN on its key: 0.2.3 refused both with PIE-S2381 (exit 1), and both now check with exit 0 and emit PostgreSQL SQL; for MySQL they still exit 1, now with PIE-B1000 for their postgres sources. inline/4afd0fdb63170420 keeps exit 1: three of its RIGHT JOIN relations (lines 246, 252 and 271) are no longer refused, and the refusal at line 228 also names the remedy `read no row that JOIN c keeps without a match`, as a project's does. Each newly emitted form gives the once-per-row answer on PostgreSQL 18.6, MySQL 8.4.12, DuckDB 2.0.1 and SQLite 3.53.1. No emitted SQL of a program that 0.2.3 accepted changes."
+
+[[row]]
+id = "RG-Q71-1"
+category = "R-REPAIR"
+between = "anchor~current"
+cells = []
+match = { count = 0 }
+approved = { by = "lead", record = "c1 wave one 2026-12-23T11:01Z: approved for the integration tree (sweep-c1-2, found again by the engine cells of the wave's proof, c1/wave1/ledgers.md)" }
+release = "next"
+reproducer = "rust/crates/pietto-exec/tests/mysql_scripted.rs::max_rows_does_not_count_catalog_rows"
+reason = "max_rows on mysql_rows (sweep-c1-2; 90-p65, 90-q71): it counts the rows that are delivered, as on the PostgreSQL routes, and no longer those of the catalog and context reads. 0.2.3 refused an attempt whose catalog reads gave more rows than max_rows with PIE-R3004 in phase admission (cause ExecutionError), also when its result fitted: max_rows=1 refused a query with limit 1. Now such a result is delivered, and one with more rows is refused at its batch with the same code and detail in phase query (cause ResultError), with no row delivered. max_bytes still bounds the catalog reads. No pack cell; the engine cells exec/mysql_rows/refuse-limits-max-rows and jobs/mysql_rows/rows/refuse-save-limits-max-rows show it."
 
 [[row]]
 id = "RG-Q76-1"
