@@ -1389,6 +1389,90 @@ they do not stand in for this complete target manifest or for the Collect
 carrier/IPC consumers. A synthetic receipt-checker unit result is never native
 execution evidence.
 
+## Preregistered plans for a MySQL form
+
+A form opens in MySQL SQL only after a differential against PostgreSQL that was
+fixed before it ran. `tests/_pietto_harness_generated_forms_plan.py` is that
+differential. A plan is a Python file that names the form:
+
+```python
+from _pietto_harness_generated_forms_plan import Plan
+
+PLAN = Plan(form="the product of two Floats", expression="{x} * {y}", type="Float")
+```
+
+The expression reads the fields of the tables `t` and `u` (`FIELDS`). The tool
+writes the form at every clause of its template, alone and beside each admitted
+form of `BESIDE` that can stand there, as a single file and as a project; `kind`
+is `"aggregate"` for `sum({x})` and `"window"` for `sum({x}) window(...)`. It
+draws the tables: empty ones, both zeros beside equal wide Text keys, duplicates
+and NULL, extreme values, Floats whose sums leave the range, 3,000 rows, and
+one-row tables for the combinations of the values in `EDGE`, at most 200 of
+them. The one-row tables run only for the form alone, and only in the default
+session and in the one with MEMORY tables. `clauses`, `edge`, `pool`,
+`programs`, `data` and `settings` narrow or extend that. A `Program` may also
+hold the two statements themselves, for a shape that no program emits yet.
+
+Install the wheel that emits the form, then:
+
+```bash
+python tests/_pietto_harness_generated_forms_plan.py prepare PLAN.py... --directory NEW
+engine-slot postgres -- engine-slot mysql -- \
+  python tests/_pietto_harness_generated_forms_plan.py run --directory NEW
+python tests/_pietto_harness_generated_forms_plan.py report --directory NEW
+```
+
+`prepare` fixes the digest of each plan (its programs, tables, settings and
+rule of sameness), refuses a plan with a mistake, such as a value that its column
+would not give back, compiles, and prints how many statements each target
+refuses, before any slot is taken. `engine-slot`, a tool
+of the integration host, holds the slot locks. `run` starts one container of
+each engine from the local images, compares every MySQL result with
+PostgreSQL's in twelve sessions, and stops within 14 minutes. One hold takes
+about 1,000 statements through every setting: one plan with the whole template,
+or several narrow ones. The settings that it did not reach run in the next `run`
+of the same directory. It refuses a plan that changed after `prepare`, and
+`report` says so. The exit status is 0 only for a complete run of unchanged plans
+without a difference, in which each statement was judged over some table with
+rows, no hold of the directory lost a server and the last one cleaned up its
+containers; the report names what failed.
+
+The MySQL sessions are those of `SETTINGS`: the semijoin strategies with
+TempTable and with MEMORY tables, temporary tables that must go to disk, small
+buffers, other join orders, and each `optimizer_switch` turned but the two of
+`UNTURNED`. Each session reads its values back before its results count. The
+switches of `PINS` are turned off only for a statement that fixes them itself.
+
+Rows are compared in order only where the program promises it, with NULL where
+the target puts it, and otherwise as a multiset; a Float by its bits; a failure
+by its kind. A merged column, a group key say, may show either zero where the
+members of that row's class hold both ([Float values](language.md#float-values)).
+A sum or an average of Floats may differ by as much as another order of adding
+the members of its class can round, and the cell then counts as `same within
+rounding`; the number of rows and every other column are compared as always.
+
+The template asks PostgreSQL for the members of each class: the rows that a group
+read, or the partition of a window, also where its frame is smaller. All rows are
+one class where a key of the partition is computed, and for a group over the
+window. A form that computes with a `min`, `max`, `sum` or `avg` of Floats, as
+`max({x}) * 2.0` does, gets no class: each sign of a zero and each rounding counts
+as a difference, the report says so, and the plan then needs programs of its own.
+A `Program` of your own names such columns in `merged` and `sums` and may give the
+query in `members`; without it, all the values of the fields that the program
+names are one class, which is right for a sum of plain fields alone.
+
+Three outcomes judge nothing: `left to the plan`, where one engine fails to
+compute a value that a plan may leave uncomputed; `left to the row order`, where
+one engine fails because its order of adding Floats leaves the range; and a
+timeout. A statement that MySQL cannot run is always a difference.
+
+The report counts the cells by clause, neighbour, mode and setting, and shows
+each kind of difference as one program with few rows, or says that it has no
+example yet; another `run` makes more. Read its last part before you open a
+form: what a target refuses, the pairs and forms that the template never writes,
+the cells that nothing judged, the settings that did not run, left statements out
+or wrote nothing to disk, the plan steps that never showed, and the clauses where
+both engines always fail.
 
 ## Local runtime OOM protection
 

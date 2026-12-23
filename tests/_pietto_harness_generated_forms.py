@@ -129,6 +129,7 @@ _ENVIRONMENT = {
     ),
 }
 _RELEASE = {"postgres": "18.6", "mysql": "8.4.12"}
+CONFIGURATION = 'schema_version = 2\n\n[sources]\ninclude = ["*.pietto"]\n'
 
 
 @dataclass(frozen=True, slots=True)
@@ -532,18 +533,48 @@ def module_text(case: Case, target: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+def representation(kind: str, target: str) -> tuple[dict, dict]:
+    """(storage, domain) of a field kind: a type of the generator, or one of the
+    full-width kinds of tests/_pietto_harness_generated_forms_plan.py, ``Int32``,
+    ``Int64``, ``Text(n)`` and ``Decimal(p, s)``."""
+    if kind in _REPRESENTATION[target]:
+        return _REPRESENTATION[target][kind]
+    postgres = target == "postgres"
+    name, _, listed = kind.rstrip(")").partition("(")
+    sizes = [int(size) for size in listed.split(",") if size]
+    if name in ("Int32", "Int64"):
+        bits = int(name[3:])
+        storage = {64: ("pg_int8", "my_bigint"), 32: ("pg_int4", "my_int")}[bits]
+        largest = 2 ** (bits - 1)
+        domain = {"kind": "int_range", "min": f"{-largest}", "max": f"{largest - 1}"}
+        return {"kind": storage[not postgres]}, domain
+    if name == "Text":
+        length = sizes[0]
+        storage, domain = _REPRESENTATION[target][name]
+        sized = {} if postgres else {"length": length}
+        return {**storage, **sized}, {**domain, "max_characters": length}
+    if name == "Decimal":
+        pair = {"precision": sizes[0], "scale": sizes[1]}
+        storage = {"kind": "pg_numeric" if postgres else "my_decimal"}
+        return {**storage, **pair}, {"kind": "decimal", **pair}
+    raise ValueError(kind)
+
+
 def contract(case: Case, target: str) -> str:
     """The project's emission contract for ``target`` (canonical JSON)."""
     fields = []
     for ordinal, (name, kind, nullable) in enumerate(case.fields):
-        storage, domain = _REPRESENTATION[target][kind]
-        representation = {"storage": storage, "domain": domain, "nullable": nullable}
+        storage, domain = representation(kind, target)
         fields.append(
             {
                 "ordinal": ordinal,
                 "name": name,
                 "column": name,
-                "representation": representation,
+                "representation": {
+                    "storage": storage,
+                    "domain": domain,
+                    "nullable": nullable,
+                },
             }
         )
     environment = (("operator_environment", "builtin_only"),) + _ENVIRONMENT[target]
@@ -573,7 +604,7 @@ def contract(case: Case, target: str) -> str:
 def project_files(case: Case, target: str) -> dict[str, str]:
     """An explicit-module project's files: configuration, module and contract."""
     return {
-        "pietto.toml": 'schema_version = 2\n\n[sources]\ninclude = ["*.pietto"]\n',
+        "pietto.toml": CONFIGURATION,
         "main.pietto": module_text(case, target),
         "contract.json": contract(case, target),
     }

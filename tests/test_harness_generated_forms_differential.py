@@ -13,12 +13,15 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import replace
-from datetime import date
+from datetime import date, datetime
+from decimal import Decimal
 import json
 import math
+import multiprocessing
 import os
 import signal
 import sys
+import time
 import types
 
 import _pietto_harness_generated_forms as forms
@@ -123,6 +126,38 @@ def test_literals_keep_each_value_exactly() -> None:
     assert diff._literal(date(2024, 2, 29), "mysql") == "DATE '2024-02-29'"
     assert diff._literal("a ", "postgres") == "'a '"
     assert diff._literal(None, "postgres") == "NULL"
+    # A bare -0.0 is a PostgreSQL numeric, which has no negative zero.
+    zero = "'-0.00000000000000000e+00'::float8"
+    assert diff._literal(-0.0, "postgres") == zero
+    assert diff._literal("a'\\", "postgres") == "'a''\\'"
+    assert diff._literal("a'\\", "mysql") == "'a''\\\\'"
+    assert diff._literal(Decimal("-1.50"), "mysql") == "-1.50"
+    moment = datetime(2024, 2, 29, 23, 59, 59, 5)
+    assert diff._literal(moment, "mysql") == "TIMESTAMP '2024-02-29 23:59:59.000005'"
+
+
+def test_full_width_columns_hold_their_contract() -> None:
+    """The kinds of a plan's fields: the column type on each target and the
+    domain that the emission contract states for it."""
+    columns = {
+        kind: [diff._column(kind, target) for target in diff.TARGETS]
+        for kind in ("Int64", "Int32", "Text(1000)", "Timestamp", "Decimal(12, 2)")
+    }
+    assert columns["Int64"] == ["BIGINT", "BIGINT"]
+    assert columns["Int32"] == ["INTEGER", "INT"]
+    assert columns["Text(1000)"][1].startswith("VARCHAR(1000) CHARACTER SET utf8mb4")
+    assert columns["Timestamp"] == ["TIMESTAMP(6)", "DATETIME(6)"]
+    assert columns["Decimal(12, 2)"] == ["NUMERIC(12, 2)", "DECIMAL(12, 2)"]
+    storage, domain = forms.representation("Int32", "mysql")
+    assert storage == {"kind": "my_int"}
+    assert domain == {"kind": "int_range", "min": "-2147483648", "max": "2147483647"}
+    storage, domain = forms.representation("Text(1000)", "mysql")
+    assert storage["length"] == domain["max_characters"] == 1000
+    storage, domain = forms.representation("Decimal(12, 2)", "postgres")
+    assert storage == {"kind": "pg_numeric", "precision": 12, "scale": 2}
+    assert domain == {"kind": "decimal", "precision": 12, "scale": 2}
+    with pytest.raises(ValueError):
+        forms.representation("Json", "mysql")
 
 
 def test_only_a_total_order_of_keys_that_cannot_be_null_is_promised() -> None:
@@ -317,6 +352,70 @@ def test_a_stop_during_the_cleanup_is_ignored(tmp_path, monkeypatch) -> None:
     assert cleaned == list(diff.TARGETS)
     assert report["cleanup"] == {target: "success" for target in diff.TARGETS}
     assert report["status"] == "COMPLETE" and report["disagreements"] == [0, 1]
+
+
+class _Owned:
+    """A container that the next test may ask to clean up slowly."""
+
+    result: dict = {"status": "success"}
+
+    def __init__(self, target, directory):
+        self.target = target
+
+    def cleanup(self):
+        return self.result
+
+
+def test_a_failed_cleanup_is_reported_with_its_failures(tmp_path, monkeypatch) -> None:
+    stage = {"stage": "container.stop", "kind": "TimeoutExpired", "sqlstate": None}
+    monkeypatch.setattr(
+        _Owned, "result", {"status": "failed", "failures": [stage], "absent": {}}
+    )
+    monkeypatch.setattr(diff, "_resource", _Owned)
+    report = {"status": "COMPLETE"}
+    with diff._engines(tmp_path, tmp_path, report, lambda resource: None):
+        pass
+    assert json.loads((tmp_path / "report.json").read_text()) == report
+    failed = "failed, container.stop TimeoutExpired"
+    assert report == {
+        "status": "FAILED",
+        "cleanup": dict.fromkeys(diff.TARGETS, failed),
+    }
+
+
+def test_a_stop_as_the_body_ends_still_cleans_up(tmp_path, monkeypatch) -> None:
+    """One that arrives between the body and the lines that ignore it."""
+    set_handler, stopped = signal.signal, []
+
+    def late(stop, handler):
+        if handler is signal.SIG_IGN and not stopped:
+            stopped.append(stop)
+            signal.raise_signal(stop)
+        return set_handler(stop, handler)
+
+    monkeypatch.setattr(diff, "_resource", _Owned)
+    report = {"status": "COMPLETE"}
+    before = signal.getsignal(signal.SIGTERM)
+    with diff._engines(tmp_path, tmp_path, report, lambda resource: None):
+        monkeypatch.setattr(signal, "signal", late)
+    monkeypatch.undo()
+    assert stopped and report["cleanup"] == dict.fromkeys(diff.TARGETS, "success")
+    assert signal.getsignal(signal.SIGTERM) is before
+
+
+def test_the_engines_leave_no_process_behind(tmp_path, monkeypatch) -> None:
+    """A stop can end the body before it knows a process that it started, and
+    the interpreter would wait for that one at its exit."""
+    monkeypatch.setattr(diff, "_resource", _Owned)
+    started = multiprocessing.get_context("spawn").Process(
+        target=time.sleep, args=(600,)
+    )
+    with pytest.raises(KeyboardInterrupt):
+        with diff._engines(tmp_path, tmp_path, {}, lambda resource: None):
+            started.start()
+            raise KeyboardInterrupt
+    started.join(30)
+    assert started.exitcode not in (None, 0)
 
 
 def test_registered_corpus_reaches_each_comparison() -> None:
