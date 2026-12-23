@@ -100,7 +100,7 @@ pub fn static_value(v: &V) -> StaticValue {
         V::Bool(value) => StaticValue::Bool(*value),
         V::Int(_) => StaticValue::Int(int(v).into()),
         V::Float(value) => StaticValue::Float(*value),
-        V::Str(_) => StaticValue::Str(s(v)),
+        V::Str(_) => StaticValue::Str(s(v).into()),
         V::Object(_) if lookup(v, "$dt").is_some() => StaticValue::DateTime(
             pietto_ast::ast_nodes::DateTime::from_isoformat(s_ref(get(v, "$dt")))
                 .expect("an isoformat datetime"),

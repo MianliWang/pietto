@@ -3086,15 +3086,16 @@ _JOIN_CELLS = (
 )
 
 
-def _cli(*argv: str, program: str) -> Any:
+def _cli(*argv: str, program: str, code: int = 0) -> Any:
     """The JSON document of `pietto ARGV main.pietto --format json` on a
-    program that has no error."""
+    program that has no error, or with `code` 1 of one that is refused."""
 
     with TemporaryDirectory() as directory:
         name = cli.source(Path(directory), program).name
         result = cli.run(*argv[:1], name, *argv[1:], "--format", "json", cwd=directory)
     document = result.json
-    assert result.code == 0 and document["ok"], document["diagnostics"]
+    assert result.code == code, document["diagnostics"]
+    assert document["ok"] is (code == 0), document["diagnostics"]
     return document
 
 
@@ -3319,6 +3320,76 @@ def test_nested_concat_keeps_operand_order_and_nulls_under_sqlite_depth_limit(
         native.observe("nested-concat", [statements, repr(records)])
         for sql, record in zip(statements, records, strict=True):
             _judge(cell, sql, record)
+
+
+def _nested(first: str, step: str, count: int) -> str:
+    """A `let` chain, each of whose values holds the one before."""
+    lets = [f"let v{n} = {step.format(f'v{n - 1}')}" for n in range(1, count + 1)]
+    return _q(f"let v0 = {first}", *lets, f"select v = v{count}")
+
+
+def _sum_with_key_tests(count: int) -> str:
+    return _q(
+        f"where {' + '.join(['n'] * count)} > 3",
+        "group by n",
+        "select n, k = count()",
+        "having " + " and ".join(f"n > {key}" for key in range(30)),
+    )
+
+
+def _joined_with_key_tests(count: int) -> str:
+    return _q(
+        *(f"let o{j} = t\n    inner join o{j} on o{j}.id == t.id" for j in range(30)),
+        "where " + " and ".join(f"t.n > {key}" for key in range(count)),
+        "group by t.n",
+        "select key = t.n, k = count()",
+        "having " + " and ".join(f"key > {key}" for key in range(count)),
+    )
+
+
+# Of each form, the most steps that are emitted: a longer statement would pass a limit of
+# SQLite's parser or its expression levels, of which the last one fills the WHERE with the JOIN
+# conditions and the tests of the keys.
+_LONGEST: dict[str, tuple[Callable[[int], str], int]] = {
+    "ranges": (
+        lambda n: _nested("n", "1 + (1 if n <= n <= {} else 0)", n),
+        124,
+    ),
+    "guards": (lambda n: _nested("b", "x / x > 0.1 and ({})", n), 354),
+    "keys": (_sum_with_key_tests, 317),
+    "project keys": (_joined_with_key_tests, 474),
+}
+
+
+def test_the_longest_emitted_statements_are_read_by_sqlite(
+    tmp_path: Path, native: _Native
+) -> None:
+    document = project_files.contract(_project_source("rows"))
+    statements = []
+    for name, (program, longest) in _LONGEST.items():
+        if name.startswith("project"):
+            for steps, found in ((longest, "VERIFIED"), (longest + 1, "BLOCKED")):
+                root = tmp_path / str(steps)
+                project_files.write(root, program(steps), document, "")
+                status, emission = _compile(root)
+                assert status == found, name
+                if status == "VERIFIED":
+                    statements.append(emission["sql"])
+                else:
+                    (blocker,) = emission["blockers"]
+                    detail = blocker["subject"]["detail"]
+                    assert detail == "generated_structure_limit_exceeded"
+            continue
+        statements.append(_emit(program(longest)))
+        refused = _cli(
+            "emit-sql", "--dialect", "sqlite", program=program(longest + 1), code=1
+        )
+        assert [item["code"] for item in refused["diagnostics"]] == ["PIE-B1000"], name
+    if native.qualified:
+        # Only the statement's form: the values of the rows pass the range of `Int`.
+        plans = [len(_run("rows", f"EXPLAIN {sql}").rows) for sql in statements]
+        native.observe("longest", [[len(sql) for sql in statements], plans])
+        assert all(plans)
 
 
 def test_blob_values_survive_both_emitters(tmp_path: Path, native: _Native) -> None:

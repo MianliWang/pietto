@@ -157,6 +157,11 @@ pub const _MAX_EXPANSION_NODES: i64 = 1000;
 /// py: `semantic/inline_functions.py:134`
 pub const _MAX_EXPANSION_DEPTH: i64 = 64;
 
+/// The most nodes that the expansions of one file or project add to it: those of `def` calls and
+/// of two-argument `max` and `min` calls, and the outputs that the conditions of check blocks
+/// read. A node takes 1 to 2 KB through emission.
+pub const _MAX_EXPANDED_NODES: i64 = 1_000_000;
+
 /// py: `semantic/inline_functions.py:137` — positions whose hand-written
 /// form is a literal, a field or a window call that Pietto checks by its own
 /// rule; a def call there is refused.
@@ -237,6 +242,7 @@ pub fn inline_functions(
     imported: &IndexMap<String, Arc<DefTemplate>>,
     failed: &IndexMap<String, Id<FunctionDef>>,
     templates_out: Option<&mut IndexMap<String, Arc<DefTemplate>>>,
+    expanded: &Cell<i64>,
 ) -> (Id<Script>, Vec<Arc<Diagnostic>>) {
     use crate::semantic::constructor_calls::normalize_float_calls;
     use crate::semantic::relationship_predicates::deferred_row_calls;
@@ -248,6 +254,7 @@ pub fn inline_functions(
         occurrence_observer
             .as_mut()
             .map(|observer| &mut **observer as OccurrenceObserver<'_>),
+        expanded,
     );
     if !constructor_diagnostics.is_empty() {
         return (script, constructor_diagnostics);
@@ -351,9 +358,13 @@ pub fn inline_functions(
             &imported_names,
             &observer,
             scope,
+            expanded,
         );
         let body = ast.get(function).body;
         let body = expansion.expand(ast, body);
+        if expansion.full {
+            break;
+        }
         if expansion.failed {
             continue;
         }
@@ -421,6 +432,7 @@ pub fn inline_functions(
         &imported_names,
         &observer,
         scope,
+        expanded,
     );
     let definitions: Vec<Definition> = others
         .iter()
@@ -616,6 +628,10 @@ pub struct _Expansion<'a, 'o> {
     /// from its children alone.
     pub unexpanded: HashSet<NodeId>,
     pub scope: &'a ShadowScope,
+    /// The nodes that the expansions have added so far, over every file of a project.
+    pub expanded: &'a Cell<i64>,
+    /// Whether a call passed [`_MAX_EXPANDED_NODES`]: no call after it is expanded or reported.
+    pub full: bool,
 }
 
 impl<'a, 'o> _Expansion<'a, 'o> {
@@ -629,6 +645,7 @@ impl<'a, 'o> _Expansion<'a, 'o> {
         imported: &'a BTreeSet<String>,
         occurrence_observer: &'a RefCell<Option<OccurrenceObserver<'o>>>,
         scope: &'a ShadowScope,
+        expanded: &'a Cell<i64>,
     ) -> Self {
         Self {
             deferred,
@@ -641,6 +658,8 @@ impl<'a, 'o> _Expansion<'a, 'o> {
             failed: false,
             unexpanded: HashSet::new(),
             scope,
+            expanded,
+            full: false,
         }
     }
 
@@ -702,6 +721,9 @@ impl<'a, 'o> _Expansion<'a, 'o> {
         let Some(&function) = self.defined.get(&name) else {
             return rebuilt;
         };
+        if self.full {
+            return self._refuse(call);
+        }
         let call_span = ast.get(call).span.clone();
         if !ast.get(call).aggregate_order_by.is_empty() {
             self._refuse(call);
@@ -788,11 +810,13 @@ impl<'a, 'o> _Expansion<'a, 'o> {
             }
             annotated_arguments.insert(parameter_name, annotated);
         }
-        let (mut nodes, mut depth) = (size.nodes, size.depth);
+        let (mut nodes, mut depth, mut written) = (size.nodes, size.depth, 0);
         for (parameter, argument) in &annotated_arguments {
             let (uses, deepest) = size.names.get(parameter).copied().unwrap_or((0, 0));
             let argument_size = _measure(ast, *argument);
             nodes += uses * (argument_size.nodes - 1);
+            // The first use of an argument is the argument itself.
+            written += uses.min(1) * argument_size.nodes;
             depth = std::cmp::max(depth, deepest + argument_size.depth - 1);
         }
         if nodes > _MAX_EXPANSION_NODES || depth > _MAX_EXPANSION_DEPTH {
@@ -805,6 +829,12 @@ impl<'a, 'o> _Expansion<'a, 'o> {
                 call_span,
             ));
             return rebuilt;
+        }
+        if !_expands(self.expanded, nodes - written) {
+            self.full = true;
+            self.found
+                .push(_total_diagnostic(ast, &format!("def {name}"), call_span));
+            return self._refuse(call);
         }
         let called = span_of(ast, callee.raw());
         let mut substitute = _substitution(
@@ -848,6 +878,29 @@ pub fn _size_diagnostic(
         "PIE-S2399",
         &format!(
             "The expansion of {subject} has {nodes} expression nodes nested {depth} deep; an expansion, with its arguments, has at most {_MAX_EXPANSION_NODES} nodes nested at most {_MAX_EXPANSION_DEPTH} deep"
+        ),
+        span,
+    )
+}
+
+/// Counts the `nodes` that an expansion adds; false, and not counted, where they would pass
+/// [`_MAX_EXPANDED_NODES`].
+pub fn _expands(expanded: &Cell<i64>, nodes: i64) -> bool {
+    let total = expanded.get().saturating_add(nodes);
+    let fits = total <= _MAX_EXPANDED_NODES;
+    if fits {
+        expanded.set(total);
+    }
+    fits
+}
+
+/// The expansion of `subject` passes [`_MAX_EXPANDED_NODES`].
+pub fn _total_diagnostic(ast: &Ast, subject: &str, span: Span) -> Arc<Diagnostic> {
+    _diagnostic(
+        ast,
+        "PIE-S2399",
+        &format!(
+            "With the expansion of {subject}, the def, max and min calls and the check conditions of this input add more than {_MAX_EXPANDED_NODES} expression nodes, the most that one file or project may add"
         ),
         span,
     )

@@ -110,7 +110,7 @@ struct OutputColumn {
 
 #[derive(PartialEq, Eq, Clone)]
 struct Fragment {
-    text: String,
+    text: Arc<str>,
     kind: &'static str,
     role: &'static str,
     owner: IdRef,
@@ -143,7 +143,7 @@ impl DuckDBStages {
         self.width
     }
     pub(crate) fn tokens(&self) -> impl Iterator<Item = (&str, &str, &str)> {
-        self.code.iter().map(|f| (f.text.as_str(), f.kind, f.role))
+        self.code.iter().map(|f| (&*f.text, f.kind, f.role))
     }
     pub(super) fn subjects(&self) -> IndexMap<SubjectKey, Option<IdRef>> {
         self.code
@@ -330,6 +330,9 @@ struct Builder<'a> {
     computed: bool,
     // Whether an operand is written again, after the read that raises its own failures.
     unguarded: bool,
+    // The SQL of each text: every call of a `def` shares its texts, and so do their fragments,
+    // which are all built before the limit of the SQL is tested.
+    texts: HashMap<*const str, Arc<str>>,
 }
 impl Builder<'_> {
     /// Build one clause. A refusal inside it names the clause's rule.
@@ -358,7 +361,7 @@ impl Builder<'_> {
         owner: &IdRef,
         kind: &'static str,
         role: &'static str,
-        text: impl Into<String>,
+        text: impl Into<Arc<str>>,
     ) {
         if self.statement.nodes() <= MAX_NODES {
             self.statement.code.push(Fragment {
@@ -434,8 +437,18 @@ impl Builder<'_> {
             let n = i.decimal_unlimited().parse().ok()?;
             shape.bounds = Some((n, n));
         }
-        let (start, text, end) = sql::_literal(&val);
-        self.part(owner, "literal", "literal", format!("{start}{text}{end}"));
+        let written = || -> Arc<str> {
+            let (start, text, end) = sql::_literal(&val);
+            format!("{start}{text}{end}").into()
+        };
+        let text = match value {
+            LiteralValue::Str(text) => {
+                let known = self.texts.entry(Arc::as_ptr(text));
+                known.or_insert_with(written).clone()
+            }
+            _ => written(),
+        };
+        self.part(owner, "literal", "literal", text);
         Some(shape)
     }
     fn int_unary(&mut self, id: &IdRef, arg: &IdRef, depth: usize, op: &str) -> Option<Shape> {
@@ -465,7 +478,7 @@ impl Builder<'_> {
             self.syntax(id, ")");
             out.bounds = Some(bounds);
         } else {
-            self.statement.code.get_mut(start)?.text = format!("CAST({prefix}CAST(");
+            self.statement.code.get_mut(start)?.text = format!("CAST({prefix}CAST(").into();
             self.syntax(id, " AS HUGEINT)) AS BIGINT)");
             out.bounds = Some(sql::SIGNED64);
         }
@@ -756,7 +769,7 @@ impl Builder<'_> {
                     // DuckDB can rewrite sum(x+1) as sum(x)+count(x), losing
                     // the row overflow. Check each intermediate before reuse.
                     self.statement.code.get_mut(start)?.text = "CAST(CAST(".into();
-                    self.statement.code.get_mut(middle)?.text = format!(" AS HUGEINT){op}");
+                    self.statement.code.get_mut(middle)?.text = format!(" AS HUGEINT){op}").into();
                     self.syntax(id, " AS BIGINT)");
                     out.bounds = Some(sql::SIGNED64);
                 }
@@ -828,7 +841,7 @@ impl Builder<'_> {
         }
         let (start, text, end) = sql::_literal(&literal.value);
         let fragment = Fragment {
-            text: format!("{start}{text}{end}"),
+            text: format!("{start}{text}{end}").into(),
             kind: "literal",
             role: "literal",
             owner: id.clone(),
@@ -1028,7 +1041,7 @@ impl Builder<'_> {
         let result = sql::decimal_result(op.trim(), &inputs)?;
         self.statement.code.get_mut(start)?.text = "CAST(CAST(".into();
         self.statement.code.get_mut(middle)?.text =
-            format!(" AS DECIMAL(38,{})){op}CAST(", inputs[0].1);
+            format!(" AS DECIMAL(38,{})){op}CAST(", inputs[0].1).into();
         let close = format!(
             " AS DECIMAL(38,{})) AS DECIMAL{})",
             inputs[1].1,
@@ -1375,7 +1388,7 @@ impl Builder<'_> {
             .map(|(name, _, _)| name.as_str())
             .filter(|name| {
                 code.iter()
-                    .filter(|f| f.role == "relation" && f.text == *name)
+                    .filter(|f| f.role == "relation" && *f.text == **name)
                     .nth(2)
                     .is_some()
             })
@@ -1604,7 +1617,7 @@ impl Builder<'_> {
         for (i, (out, shape)) in def.exports.iter().zip(types).enumerate() {
             self.comma(id, i);
             let name = format!("\"e{}\"", out.r#ref.position);
-            self.part(&out.r#ref, "identifier", "label", &name);
+            self.part(&out.r#ref, "identifier", "label", name.as_str());
             if last {
                 let key = &body.columns[i];
                 self.statement.columns.push(OutputColumn {
@@ -1682,7 +1695,7 @@ impl Builder<'_> {
             shape.nullable |= !port.nulling.is_empty();
             let name = format!("\"j{}\"", key.position);
             self.syntax(key, " AS ");
-            self.part(key, "identifier", "label", &name);
+            self.part(key, "identifier", "label", name.as_str());
             self.slots.insert(key.clone(), Slot { name, shape });
         }
         self.stages.push(j.outputs.clone());
@@ -2098,7 +2111,7 @@ impl Builder<'_> {
             };
             self.column = None;
             self.syntax(out, " AS ");
-            self.part(out, "identifier", "label", &label);
+            self.part(out, "identifier", "label", label.as_str());
             self.slots.insert(out.clone(), Slot { name: label, shape });
         }
         if prunable {
@@ -2751,6 +2764,7 @@ pub(super) fn build(
         wider: false,
         unguarded: false,
         computed: false,
+        texts: HashMap::new(),
     };
     // The first pass decides admission and finds the stage columns that are read; the
     // second, a subset of the first, writes only those.

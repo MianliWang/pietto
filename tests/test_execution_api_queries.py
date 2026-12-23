@@ -661,23 +661,34 @@ def test_a_load_refuses_constants_that_an_export_does_not_write(tmp_path):
     assert facts(own_records(exported, changed)) == facts(load(exported))
 
 
-@pytest.mark.parametrize("dialect,most", (("postgres", 999999), ("mysql", 99999)))
+@pytest.mark.parametrize(
+    "dialect,shape",
+    (("postgres", "list"), ("mysql", "float_arithmetic"), ("mysql", "join_nullsafe")),
+)
 def test_an_export_over_the_document_limit_is_not_called_a_defect(
-    tmp_path, dialect, most
+    tmp_path, dialect, shape
 ):
     """The emission document holds source positions, so its size follows the
     layout: a query can fit artifact_bytes as written and not as a bundle writes it.
-    The older MySQL form of the Float sum is refused, but the limit is what the
-    author must hear of."""
-    if dialect == "postgres":
+    The older MySQL form of the Float sum and of the JOIN is refused, but the limit
+    is what the author must hear of."""
+    kind, name, least = "table", "active_items", 10000
+    if shape == "list":
         numbers = ",\n        ".join(str(100000 + n) for n in range(40))
         project = variant(tmp_path, f"id in (\n        {numbers}\n    )")
-    else:
+        least = 100000
+    elif shape == "float_arithmetic":
         case = emission_cases.fixture("mysql", "V_row_blocked", "float_arithmetic")
         source = case["source"].replace("table result:", "table active_items:")
         folded = "(\n        ratio\n        + ratio\n    )"
         project = tmp_path / "mysql"
         emission_cases.write_case(project, source.replace("ratio + ratio", folded))
+        (project / "contract.json").write_text(case["contract"], encoding="utf-8")
+    else:
+        case = emission_cases.fixture("mysql", "V_join_nullsafe", "inner_nulls")
+        project = api.write_example(tmp_path)
+        kind, name = "query", "result"
+        (project / "main.pietto").write_text(case["source"], encoding="utf-8")
         (project / "contract.json").write_text(case["contract"], encoding="utf-8")
     path = project / "contract.json"
     contract = json.loads(path.read_text(encoding="utf-8"))
@@ -688,11 +699,20 @@ def test_an_export_over_the_document_limit_is_not_called_a_defect(
         premise = {"key": "resource_limits", "scope": "statement", "value": limit}
         contract["environment"] = [*environment, premise]
         path.write_text(json.dumps(contract), encoding="utf-8")
-        return compiled(project, policy="preserve", dialect=dialect)
+        return execution.compile_query(
+            project,
+            module="main.pietto",
+            kind=kind,
+            name=name,
+            dialect=dialect,
+            emission_contract="contract.json",
+            literal_policy="preserve",
+        )
 
-    emission = limited(most).emission
-    assert emission is not None and most // 10 < len(emission) <= most
     # The document names the limit, so another of as many digits leaves its size.
+    most = 10 * least - 1
+    emission = limited(most).emission
+    assert emission is not None and least <= len(emission) <= most
     assert refused(execution.export_bundle, limited(len(emission))) == (
         "PIE-R1004",
         "bundle_inputs_unrepresentable",

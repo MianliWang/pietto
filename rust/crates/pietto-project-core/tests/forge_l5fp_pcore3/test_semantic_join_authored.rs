@@ -615,6 +615,7 @@ fn run_joins(source: &str) -> JoinRun {
         &IndexMap::new(),
         &IndexMap::new(),
         None,
+        &std::cell::Cell::new(0),
     );
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     let result = analyze_project_namespace(&mut ast, script);

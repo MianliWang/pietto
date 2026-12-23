@@ -179,7 +179,7 @@ fn rule_depths() {
         let depths: Vec<usize> = [oracle, oracle + 1]
             .iter()
             .map(|&n| {
-                let outcome = _parse_source(None, site(at, &nest(kind, n)), false, Reading::MODERN);
+                let outcome = _parse_source(None, site(at, &nest(kind, n)), None, Reading::MODERN);
                 let tokens = outcome.ptoks.expect("tokens");
                 let (nodes, _, _) = parse(&tokens, 0, true);
                 (0..nodes.len())
@@ -285,7 +285,7 @@ fn prediction_frames_of_dir() {
     paths.sort();
     for path in paths {
         let text = std::fs::read_to_string(&path).unwrap();
-        let outcome = _parse_source(None, text, false, Reading::MODERN);
+        let outcome = _parse_source(None, text, None, Reading::MODERN);
         let tokens = outcome.ptoks.expect("tokens");
         let (nodes, _, ok) = parse(&tokens, 0, true);
         for (rule, start, frames, past) in prediction_frames(&nodes, &tokens, ok) {

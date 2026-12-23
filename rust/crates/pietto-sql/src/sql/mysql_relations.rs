@@ -32,6 +32,7 @@ use crate::sql::mysql_render::{
     MYSQL_ALIAS_MAX_CHARACTERS, MYSQL_IDENTIFIER_MAX_CHARACTERS, mysql_error, quote,
     quote_identifier,
 };
+use crate::sql::postgres::OUTPUT_LIMIT_BYTES;
 use crate::sql::relations::{
     _exists_reads, _qualify_outer_stage, _relation_dependencies, _relation_uses_qualified_fields,
     _validate_exists_targets, Relations, Sources, alias_cte_outputs, casefold, generated,
@@ -40,9 +41,7 @@ use crate::sql::relations::{
     render_order_item, select_keyword, source_order, unnamed_output_read,
     validate_grouped_relation, validate_window_clause_boundaries,
 };
-use crate::sql::render::{
-    SqlError, SqlErrorKind, SqlResultOf, from_py_error, within_output, write_items,
-};
+use crate::sql::render::{SqlError, SqlErrorKind, SqlResultOf, dropped, from_py_error, hold};
 use crate::sql::window_strategy::{
     NamedWindowLoweringDecision, NamedWindowLoweringStrategy, WindowTargetDialect,
     decide_named_window_lowering, named_use_of,
@@ -68,6 +67,8 @@ pub struct MySqlEmission {
     /// Each relation rendered as a CTE, by identity and `nullable`, with its SQL or refusal and
     /// whether it refused; holding the relation keeps its identity unique.
     pub ctes: HashMap<(usize, bool), (Arc<RelationIR>, String, bool)>,
+    /// The bytes of SQL in `ctes`, which no statement's count holds once it is refused.
+    cached: usize,
     /// Whether the CTE being rendered is one of `Ctes::nullable`.
     pub nullable: bool,
     /// native: what MySQL makes of the CTEs.
@@ -176,10 +177,10 @@ pub fn refuse_clamped_sums(
 pub fn adds_window_doubles(relation: &Arc<RelationIR>, relations: &Relations) -> SqlResultOf<bool> {
     let read = _relation_dependencies(relation, relations).map_err(as_mysql)?;
     Ok(read.iter().chain([relation]).any(|item| {
-        source_order(relation_expressions(item)).iter().any(|item| {
-            matches!(item, ExpressionIR::AggregateWindowCallIR(call)
+        source_order(relation_expressions(item)).any(|item| {
+            matches!(&item, ExpressionIR::AggregateWindowCallIR(call)
                 if matches!(call.function.as_str(), "sum" | "avg"))
-                && _builtin_type_name(item) == Some("Float")
+                && _builtin_type_name(&item) == Some("Float")
         })
     }))
 }
@@ -419,14 +420,17 @@ fn relation_sql(
     if full.is_some() && _derived.is_none() {
         // PostgreSQL's checks of each FULL JOIN, in JOIN order, come before the refusals of
         // the emulation.
-        render_join_sql(
-            relation,
-            &_join_inputs(relation, sources, relations, None)?,
-            &MYSQL,
-            Some(JoinKindIR::Left),
-            emission.asof_beside_full,
-            false,
-        )?;
+        let inputs = _join_inputs(relation, sources, relations, None)?;
+        dropped(|| {
+            render_join_sql(
+                relation,
+                &inputs,
+                &MYSQL,
+                Some(JoinKindIR::Left),
+                emission.asof_beside_full,
+                false,
+            )
+        })?;
         if relation
             .joins
             .iter()
@@ -516,7 +520,7 @@ fn relation_sql(
             )?
         ))
     });
-    let projection_sql = write_items(projections)?.join(",\n");
+    let projection_sql = projections.collect::<SqlResultOf<Vec<_>>>()?.join(",\n");
     let mut lines = vec![select_keyword(&relation).to_owned(), projection_sql];
     if join_lines.is_empty() {
         lines.push(format!(
@@ -563,7 +567,7 @@ fn relation_sql(
         .map(|declaration| Ok(format!("    {}", _render_named_declaration(declaration)?)));
     let declared =
         (windows.declared.iter()).map(|(name, over)| Ok(format!("    `{name}` AS {over}")));
-    let declarations = write_items(authored.chain(declared))?;
+    let declarations = (authored.chain(declared)).collect::<SqlResultOf<Vec<_>>>()?;
     if !declarations.is_empty() {
         lines.extend(["WINDOW".to_owned(), declarations.join(",\n")]);
     }
@@ -574,7 +578,10 @@ fn relation_sql(
                 render_order_item(item, positions.get(&index).copied(), &MYSQL)?
             ))
         });
-        lines.extend(["ORDER BY".to_owned(), write_items(items)?.join(",\n")]);
+        lines.extend([
+            "ORDER BY".to_owned(),
+            items.collect::<SqlResultOf<Vec<_>>>()?.join(",\n"),
+        ]);
     }
     if let Some(limit) = &relation.limit {
         lines.push(format!("LIMIT {}", render_limit(limit.value, &MYSQL)?));
@@ -620,8 +627,7 @@ fn read_group_keys(relation: &Arc<RelationIR>, emission: &MySqlEmission) -> Arc<
         return relation.clone();
     }
     let has_any = |key: &ExpressionIR| {
-        (source_order(vec![key.clone()]).iter())
-            .any(|item| matches!(item, ExpressionIR::ExistsIR(_)))
+        source_order(vec![key.clone()]).any(|item| matches!(item, ExpressionIR::ExistsIR(_)))
     };
     let item = |expression: &ExpressionIR| {
         if keys.contains(&expression) && !has_any(expression) {
@@ -688,15 +694,17 @@ pub fn _with_dependencies(
     let nullable = emission.facts.nullable(&statement);
     let mut bodies = Vec::new();
     let mut stored = Vec::new();
-    let mut bytes = 0;
     for (item, cte) in dependencies
         .iter()
         .zip(alias_cte_outputs(dependencies, relation)?)
     {
         emission.nullable = nullable.contains(&item.symbol);
         // A relation that refuses an output without an alias refuses here.
-        let mut sql_text = _cte_sql(item, sources, relations, emission)?;
-        if !Arc::ptr_eq(&cte, item) {
+        let mut sql_text;
+        if Arc::ptr_eq(&cte, item) {
+            sql_text = _cte_sql(item, sources, relations, emission)?;
+        } else {
+            dropped(|| _cte_sql(item, sources, relations, emission))?;
             sql_text = render_mysql_relation(&cte, sources, relations, emission, false, None)?;
         }
         if (item.qualify.is_some() || limited.contains(&item.symbol)) && item.limit.is_none() {
@@ -704,7 +712,6 @@ pub fn _with_dependencies(
         }
         quote(&item.name, "relation identifier")?;
         stored.push(sql_text.ends_with(_EVERY_ROW) || !emission.facts.merges(&item.symbol));
-        bytes = within_output(bytes + sql_text.len())?;
         bodies.push(sql_text);
     }
     emission.nullable = false;
@@ -927,7 +934,10 @@ pub fn _cte_sql(
 ) -> SqlResultOf<String> {
     let key = (Arc::as_ptr(relation).addr(), emission.nullable);
     let (sql, refused) = match emission.ctes.get(&key) {
-        Some((_, sql, refused)) => (sql.clone(), *refused),
+        Some((_, sql, refused)) => {
+            hold(sql.len())?;
+            (sql.clone(), *refused)
+        }
         None => {
             let (sql, refused) =
                 match render_mysql_relation(relation, sources, relations, emission, false, None) {
@@ -937,6 +947,11 @@ pub fn _cte_sql(
                     }
                     Err(error) => return Err(error),
                 };
+            emission.cached += sql.len();
+            if emission.cached > OUTPUT_LIMIT_BYTES {
+                emission.ctes.clear();
+                emission.cached = sql.len();
+            }
             emission
                 .ctes
                 .insert(key, (relation.clone(), sql.clone(), refused));
@@ -1151,7 +1166,10 @@ pub fn _render_mysql_qualify_relation(
         let items = order_by
             .iter()
             .map(|item| Ok(format!("    {}", render_order_item(item, None, &MYSQL)?)));
-        lines.extend(["ORDER BY".to_owned(), write_items(items)?.join(",\n")]);
+        lines.extend([
+            "ORDER BY".to_owned(),
+            items.collect::<SqlResultOf<Vec<_>>>()?.join(",\n"),
+        ]);
     }
     if let Some(limit) = &relation.limit {
         lines.push(format!("LIMIT {}", render_limit(limit.value, &MYSQL)?));
@@ -1672,7 +1690,6 @@ impl TotalWindows {
                     &mut self.used,
                 );
                 self.declared.push((name.clone(), over));
-                within_output(self.declared.iter().map(|(_, over)| over.len()).sum())?;
                 name
             }
         };

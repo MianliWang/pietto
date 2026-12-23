@@ -88,8 +88,8 @@ use crate::_project::project_sqlite_sql::{
     SQLiteExpression, SQLiteFrame, SQLiteIsNull, SQLiteJoin, SQLiteKey, SQLiteLimit, SQLiteLiteral,
     SQLiteLogical, SQLiteMembership, SQLiteNegative, SQLiteNested, SQLiteNot, SQLiteParameter,
     SQLiteQualify, SQLiteResult, SQLiteScalar, SQLiteSelect, SQLiteWindow, Subject, Token, UNITS,
-    WHOLE, WINDOWS, ast_rules_hold, glob_pattern, levels, literal_text, padding, render,
-    scalar_arity, size, unframed, window_signature,
+    WHOLE, WINDOWS, ast_rules_hold, glob_pattern, levels, literal_text, merged_depth, padding,
+    render, scalar_arity, size, unframed, window_signature,
 };
 use crate::py::SQLiteContractOrList;
 
@@ -5087,6 +5087,10 @@ pub fn emit_sqlite_sql(
         Ok((true, statement)) => statement,
         _ => return blocked("PIE-B1008", "internal_plan_ast_correspondence"),
     };
+    // Of SQLite's 1,000 levels, 20 are left for the nodes that it adds.
+    if merged_depth(&statement) > 2 * DEPTH - 20 {
+        return blocked("PIE-B1007", "generated_structure_limit_exceeded");
+    }
     let (sql, tokens) = render(&statement);
     // The checks of `Float` arithmetic repeat its operands.
     let placeholders = tokens.iter().filter(|t| t.kind == "parameter").count();

@@ -166,6 +166,7 @@ const EMIN: i64 = -999_999;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PyDecimal {
     negative: bool,
+    /// Shared, as inlining copies a literal: a long number is held once.
     digits: Arc<str>,
     exponent: i64,
 }

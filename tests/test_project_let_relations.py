@@ -2485,3 +2485,48 @@ def test_a_window_argument_over_a_collected_list_names_every_rule_it_breaks(
     )
     code, diagnostics = _check(tmp_path, source)
     assert (code, [item[0] for item in diagnostics]) == (1, found)
+
+
+KEYED_KIDS = """shape Kid:
+    id: Int
+    parent: Int
+    kid_key = unique(id)
+source kids: Kid = postgres.table("kids")
+query inner:
+    let own:
+        capture lhs
+        from kids
+        where kids.parent == lhs.id
+        select id
+        order by id
+    from lhs
+    select id, own = collect own
+query q:
+    from inner
+"""
+
+
+@pytest.mark.parametrize(
+    ("grouped", "key", "column"),
+    [
+        ("group by own\n    select own, n = count()", "own", 14),
+        ("group by own\n    select found = own, n = count()", "found", 14),
+        ("group by id, own\n    select id, own, n = count()", "id, own desc", 18),
+    ],
+)
+def test_a_group_key_that_is_a_collected_relation_has_no_order(
+    tmp_path: Path, grouped: str, key: str, column: int
+) -> None:
+    body = f"{KEYED_KIDS}    {grouped}\n"
+    assert _check(tmp_path / "unordered", body) == (0, [])
+    body += f"    order by {key}\n"
+    name = "found" if key == "found" else "own"
+    message = (
+        f"Nested relation field {name} cannot be read in ORDER BY: a collected "
+        "relation has no comparison, ordering, grouping or scalar value."
+    )
+    line = (HEAD + body).count("\n")
+    assert _check(tmp_path / "ordered", body) == (
+        1,
+        [("PIE-S2805", message, line, column)],
+    )

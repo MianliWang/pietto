@@ -5,6 +5,7 @@ use std::sync::Arc;
 use pietto_ast::ast_nodes::{Definition, FunctionDef};
 use pietto_ir::ir::builder::_lower_definition;
 use pietto_ir::ir::lowering::LoweringError;
+use pietto_ir::ir::model::{ExpressionIR, StaticValue};
 
 use crate::forge_l5fp_qbir2::common::{analyzed, missing_fact, relation, triples};
 
@@ -91,4 +92,42 @@ fn test_unknown_definition_has_missing_semantic_fact_failure() {
         missing_fact(&raised.message)[0].2,
         "Missing semantic fact required for IR lowering: supported definition"
     );
+}
+
+/// Each read of a `let` and each call of a `def` once held its own copy of the value and of the
+/// texts in it, which took gigabytes for some thousands of reads of a long one.
+#[test]
+fn the_reads_of_a_let_and_the_calls_of_a_def_share_what_they_repeat() {
+    let source = "def tagged(x: Text) -> Text:\n    return concat(x, \"tag\")\n\n\
+        shape Item:\n    id: Int\n    name: Text\n\n\
+        source items: Item = postgres.table(\"public.items\")\n\n\
+        query q:\n    from items\n    let long = id * 2\n    let more = long + long\n    \
+        where more > 1\n    \
+        select a = more, b = more, c = long, d = tagged(name), e = tagged(name)\n";
+    let ir = analyzed(source, None).ir();
+    let query = relation(&ir, "q");
+    let value = |at: usize| &query.projections[at].expression;
+    let sum = |at: usize| match value(at) {
+        ExpressionIR::BinaryIR(sum) => sum.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert!(Arc::ptr_eq(&sum(0), &sum(1)));
+    let (ExpressionIR::BinaryIR(left), ExpressionIR::BinaryIR(right)) =
+        (&sum(0).left, &sum(0).right)
+    else {
+        panic!("two products");
+    };
+    assert!(Arc::ptr_eq(left, right) && Arc::ptr_eq(left, &sum(2)));
+    let filter = query.filter.as_ref().expect("a filter");
+    let filtered = filter.expression.nested_expressions()[0].clone();
+    assert!(matches!(filtered, ExpressionIR::BinaryIR(found) if Arc::ptr_eq(&found, &sum(0))));
+    let tag = |at: usize| match value(at).nested_expressions()[1] {
+        ExpressionIR::LiteralIR(literal) => match &literal.value {
+            StaticValue::Str(text) => text.clone(),
+            other => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(&*tag(3), "tag");
+    assert!(Arc::ptr_eq(&tag(3), &tag(4)));
 }

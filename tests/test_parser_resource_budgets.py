@@ -6,6 +6,7 @@ from typing import cast
 
 import pytest
 
+from _pietto_project_check import _check
 import pietto.cli as cli
 from pietto.parser_api import parse_source
 
@@ -199,3 +200,37 @@ def _read_json_document(
     assert not captured.out.endswith("\n\n")
     assert "Traceback" not in captured.out
     return cast(dict[str, object], json.loads(captured.out))
+
+
+def _nested_chains(levels: int) -> str:
+    chain = "a"
+    for _ in range(levels):
+        chain = f"(1 if 0 < {chain} < 9 else 2)"
+    return f"{_ROWS}query q:\n    from r\n    select v = {chain}\n"
+
+
+def test_nested_comparison_chains_stop_before_their_copies_fill_the_memory() -> None:
+    """A chain writes its inner operand twice, so 18 levels, 443 bytes, took 7 GB."""
+    assert parse_source(_nested_chains(12)).diagnostics == ()
+    [diagnostic] = parse_source(_nested_chains(16)).diagnostics
+    assert (diagnostic.code, diagnostic.location.line) == ("PIE-P1000", 6)
+    assert diagnostic.message == (
+        "Nested comparison chains write their inner operands again as more than "
+        "200000 expressions, the most in one file or project; compute an inner "
+        "operand in an earlier table."
+    )
+
+
+def test_the_nested_chains_of_a_project_share_one_count(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Forty files of 13 levels, 20 KB, took 1.8 GB to check and aborted `emit-sql`. The
+    chain of `e.pietto` holds no other chain and does not count."""
+    files = {f"{name}.pietto": _nested_chains(13) for name in "abcd"}
+    files |= {"e.pietto": _nested_chains(1), "f.pietto": _nested_chains(2)}
+    found = _check(tmp_path, capsys, files)
+    assert [(code, path, line) for code, path, line, _, _ in found] == [
+        ("PIE-P1000", "d.pietto", 6),
+        ("PIE-P1000", "f.pietto", 6),
+    ]
+    assert all("the most in one file or project" in item[4] for item in found)

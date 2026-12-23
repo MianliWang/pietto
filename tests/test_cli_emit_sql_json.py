@@ -829,3 +829,86 @@ def _refused_in_little_memory(
     assert held.returncode == 1, held.stderr
     assert held.stderr.endswith(reason), held.stderr
     assert int(held.stdout) < most  # MiB; the whole relation takes more than that
+
+
+@pytest.mark.parametrize(
+    ("target", "first", "call", "levels", "count", "last"),
+    [
+        ("postgres", "name", _LPAD, 11, 150, f"{'x' * 64} = id"),
+        ("mysql", "name", _LPAD, 11, 300, "last = Float(id) % 2.0"),
+        ("sqlite", "Float(id)", _TWICE, 10, 150, "last = id / id"),
+    ],
+)
+def test_emit_sql_stops_at_a_file_past_the_output_limit(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    target: str,
+    first: str,
+    call: str,
+    levels: int,
+    count: int,
+    last: str,
+) -> None:
+    """Each output is far below the limit and all of them are far above it. The last one is
+    refused on its target: a writer that had not stopped before would name it instead."""
+    outputs = _many(count, f"        c{{n}} = v{levels}\n")
+    text = f"query q:\n{_nested(first, call, levels)}    select:\n{outputs}        {last}\n"
+    path = _write(tmp_path, "wide.pietto", _rows(target) + text)
+    assert cli.main(["emit-sql", str(path), "--dialect", target]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.endswith(f"SQL emission refuses RelationIR: q. {_WHOLE}")
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+def test_emit_sql_writes_a_rounded_float_up_to_the_output_limit(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], target: str
+) -> None:
+    """The round of a Float writes its operand five times: 60 MB of SQL is emitted."""
+    text = "z" * 1_000_000
+    reads = " and ".join(["long"] * 12)
+    path = _write(
+        tmp_path,
+        "round.pietto",
+        "shape Row:\n    id: Int\n    name: Text\n\n"
+        f'source rows: Row = {target}.table("rows")\n\n'
+        f'query q:\n    from rows\n    let long = name == "{text}"\n'
+        f"    select r = round(1.5 if {reads} else 0.5)\n",
+    )
+    output = tmp_path / "out.sql"
+    argv = ["emit-sql", str(path), "--dialect", target, "--output", str(output)]
+    assert cli.main(argv) == 0, capsys.readouterr()
+    sql = output.read_text(encoding="utf-8")
+    assert (sql.count(text), len(sql) < OUTPUT_LIMIT) == (60, True)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="reads /proc")
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+def test_emit_sql_refuses_a_rounded_float_before_it_is_written(
+    tmp_path: Path, target: str
+) -> None:
+    """The operand is 50 MB, so the five copies of it alone would be 250 MB."""
+    reads = " and ".join(["long"] * 50)
+    path = _write(
+        tmp_path,
+        "round.pietto",
+        "shape Row:\n    id: Int\n    name: Text\n\n"
+        f'source rows: Row = {target}.table("rows")\n\n'
+        f'query q:\n    from rows\n    let long = name == "{"z" * 1_000_000}"\n'
+        f"    select r = round(1.5 if {reads} else 0.5)\n",
+    )
+    code = (
+        "import sys\n"
+        "from pietto.cli import main\n"
+        "print(main(['emit-sql', *sys.argv[1:]]))\n"
+        "print(open('/proc/self/status').read().split('VmHWM:')[1].split()[0])\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", code, str(path), "--dialect", target],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "One expression exceeds the 64 MiB output limit" in done.stderr
+    status, peak = done.stdout.split()
+    assert (status, int(peak) < 300 * 1024) == ("1", True)

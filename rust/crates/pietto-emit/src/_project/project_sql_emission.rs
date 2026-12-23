@@ -464,6 +464,23 @@ fn verified_outcome(
     if let Some(blocker) = server_limit_blocker(&request.family, &artifact.rendered.sql) {
         return blocked(diagnostics, vec![blocker]);
     }
+    // The document holds the text of a bound literal once for each slot, and so for each call of
+    // the `def` that writes it.
+    let bound = artifact
+        .fixed_values
+        .iter()
+        .map(|value| match &value.value {
+            pietto_ast::ast_nodes::LiteralValue::Str(text) => text.len(),
+            _ => 0,
+        });
+    if i64::try_from(bound.sum::<usize>()).unwrap_or(i64::MAX)
+        > resource_limits(request).artifact_bytes
+    {
+        return blocked(
+            diagnostics,
+            one("PIE-B1007", "artifact_byte_limit_exceeded"),
+        );
+    }
     let artifact: Arc<dyn EmissionArtifact> = Arc::new(artifact);
     #[cfg(feature = "forge-hooks")]
     let verify_project_sql_emission = crate::_project::forge_hooks::hook::<

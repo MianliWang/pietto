@@ -16,6 +16,7 @@ pub mod relations;
 pub mod render;
 pub mod server_limits;
 pub mod sqlite;
+pub mod sqlite_parser;
 pub mod sqlite_relations;
 pub mod sqlite_render;
 pub mod window_strategy;

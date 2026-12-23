@@ -1842,6 +1842,23 @@ pub fn _emit_owner_at(
                 None,
             );
         }
+        Err(raised) if raised.class == pietto_plan::_project::project_sql_plan::TOO_LARGE => {
+            let blocker = Arc::new(Blocker::new(
+                "PIE-B1007",
+                "generated_structure_limit_exceeded",
+                crate::_project::project_sql_emission_contract::BlockerSubject::Other,
+                (matches!(dialect, "duckdb" | "sqlite"))
+                    .then(|| statement_span(context, owner))
+                    .flatten(),
+            ));
+            return failure(
+                "BLOCKED",
+                &context.diagnostics,
+                &[],
+                &[blocker],
+                Some(dialect),
+            );
+        }
         Err(raised) => return recursion(&raised),
     };
     let mismatch = || {

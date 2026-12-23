@@ -290,6 +290,19 @@ fn a_healthy_scripted_session_delivers_and_commits() {
     );
 }
 
+/// `max_rows` counts what is delivered, not the rows of the catalog reads: this source has five
+/// columns, which the qualification reads as five rows.
+#[test]
+fn a_row_limit_leaves_the_catalog_reads_alone() {
+    let artifact = bag();
+    let server = Server::start(world(&artifact), healthy());
+    let limits = ExecutionLimits {
+        max_rows: 2,
+        ..ExecutionLimits::default()
+    };
+    delivers_two_rows(&mut owner(&artifact, server.port, limits), &server);
+}
+
 /// The owner's attempt delivers one batch of two rows, then ends: source EOF, COMMIT.
 fn delivers_two_rows(owner: &mut MySQLExecution, server: &Server) {
     let batch = match owner.__next__() {

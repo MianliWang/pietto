@@ -1822,6 +1822,24 @@ def test_float_checks_count_against_the_limits(tmp_path: Path) -> None:
             assert limited(f"range-{name}{more}", value) == found
 
 
+def test_a_statement_is_refused_before_its_plan_fills_the_memory(
+    tmp_path: Path,
+) -> None:
+    """The calls of a `def` repeat its body: 300 of 511 nodes each, from 6 KB of text,
+    pass four times the 32,768 nodes of a statement, and the plan is not built whole."""
+    defs = "def f0(n: Int) -> Int:\n    return n + n\n\n" + "".join(
+        f"def f{i}(n: Int) -> Int:\n    return f{i - 1}(n) + f{i - 1}(n)\n\n"
+        for i in range(1, 8)
+    )
+    items = "".join(f"        v{i} = f7(id)\n" for i in range(300))
+    body = f"query result:\n    from orders\n    select:\n{items}\n{defs}"
+    status, result = emit(tmp_path, body)
+    assert status == "BLOCKED"
+    assert details(result) == [("PIE-B1007", "generated_structure_limit_exceeded")]
+    location = result["blockers"][0]["location"]
+    assert location["end_line"] - location["line"] == 302
+
+
 def test_each_repeat_of_a_parameter_is_a_read(tmp_path: Path) -> None:
     """`reads` has every rendered read in plan order, and a check repeats its
     operands."""
@@ -1842,7 +1860,7 @@ def test_each_repeat_of_a_parameter_is_a_read(tmp_path: Path) -> None:
     assert len({read["position"] for read in reads[0]}) == 4
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="ru_maxrss is in KiB on Linux")
+@pytest.mark.skipif(sys.platform != "linux", reason="reads /proc")
 def test_a_document_past_its_limit_is_refused_before_it_is_built(
     tmp_path: Path,
 ) -> None:
@@ -1856,12 +1874,12 @@ def test_a_document_past_its_limit_is_refused_before_it_is_built(
         sqlite.contract(),
     )
     code = (
-        "import resource, sys\n"
+        "import sys\n"
         "from pietto.compiler import compile_sql\n"
         "result = compile_sql(sys.argv[1], module='main.pietto', kind='query',"
         " name='result', dialect='sqlite', emission_contract='contract.json')\n"
         "print(result.document.decode())\n"
-        "print(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)\n"
+        "print(open('/proc/self/status').read().split('VmHWM:')[1].split()[0])\n"
     )
     done = subprocess.run(
         [sys.executable, "-c", code, str(root)],

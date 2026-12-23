@@ -60,7 +60,8 @@ fn normalize_float_calls_match_the_oracle() {
             );
             let (mut ast, root) = decode_document(&input).expect("a document");
             let script = ast.cast(root.expect("a script")).expect("a Script");
-            let (normalized, diagnostics) = normalize_float_calls(&mut ast, script, None);
+            let (normalized, diagnostics) =
+                normalize_float_calls(&mut ast, script, None, &std::cell::Cell::new(0));
             let got = encode_document(&ast, Some(normalized.raw())).expect("encodable");
             let out = get(call, "out");
             let want = text(get(out, "doc"));

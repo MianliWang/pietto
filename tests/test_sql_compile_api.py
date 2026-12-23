@@ -341,6 +341,69 @@ def test_sqlite_emission_is_the_command_document(tmp_path: Path) -> None:
     )
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="reads /proc")
+@pytest.mark.parametrize(
+    ("target", "policy", "word", "table"),
+    (
+        ("postgres", "preserve", "sql_byte_limit_exceeded", False),
+        ("postgres", "bind-safe", "artifact_byte_limit_exceeded", False),
+        ("mysql", "preserve", "sql_byte_limit_exceeded", False),
+        ("mysql", "bind-safe", "artifact_byte_limit_exceeded", False),
+        # DuckDB refuses `bind-safe` before it reads a text. It writes a single query and
+        # one that reads a table in two ways.
+        ("duckdb", "preserve", "sql_byte_limit_exceeded", False),
+        ("duckdb", "preserve", "sql_byte_limit_exceeded", True),
+    ),
+)
+def test_the_calls_of_a_def_share_its_long_text(
+    tmp_path: Path, target: str, policy: str, word: str, table: bool
+) -> None:
+    """A thousand calls of a `def` that holds 600 KB of text took 0.6 GB and more, a copy
+    of the text or a few for each call, before the limit of the SQL or of its document."""
+    rows, text = ("orders", "note") if target == "duckdb" else ("rows", "text")
+    calls = "".join(f"        v{i} = g({text})\n" for i in range(1000))
+    extra = (
+        "def g(t: Text | None) -> Bool | None:\n"
+        f'    return t == "{"z" * 600_000}"\n\n'
+        f"{'table wide' if table else 'query long'}:\n"
+        f"    from {rows}\n    select:\n{calls}"
+    )
+    if table:
+        names = "".join(f"        v{i}\n" for i in range(1000))
+        extra += f"\nquery long:\n    from wide\n    select:\n{names}"
+    if target == "duckdb":
+        root = duckdb.write(tmp_path / "duckdb", extra, duckdb.contract())
+    else:
+        root, _ = project(tmp_path, target, extra=extra)
+        contract = json.loads((root / "contract.json").read_text(encoding="utf-8"))
+        protocol = {"postgres": "postgres_extended", "mysql": "mysql_prepared"}[target]
+        contract["environment"].append(
+            {"key": "parameter_protocol", "scope": "statement", "value": protocol}
+        )
+        (root / "contract.json").write_text(json.dumps(contract), encoding="utf-8")
+    code = (
+        "import sys\n"
+        "from pietto.compiler import compile_sql\n"
+        "result = compile_sql(sys.argv[1], module='main.pietto', kind='query',"
+        " name='long', dialect=sys.argv[2], emission_contract='contract.json',"
+        " literal_policy=sys.argv[3])\n"
+        "print(result.document.decode())\n"
+        "print(open('/proc/self/status').read().split('VmHWM:')[1].split()[0])\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", code, str(root), target, policy],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    document, peak = done.stdout.rsplit("\n", 2)[:2]
+    blockers = json.loads(document)["blockers"]
+    assert [(b["code"], b["subject"]["detail"]) for b in blockers] == [
+        ("PIE-B1007", word)
+    ]
+    assert int(peak) < 400 * 1024
+
+
 @pytest.mark.parametrize("dialect", ("postgres", "mysql", "duckdb", "sqlite"))
 def test_rewrite_rules_are_the_command_documents(tmp_path: Path, dialect: str) -> None:
     """PL.161 (6): with `v1` PostgreSQL keeps the default document, every other
@@ -893,10 +956,17 @@ PLACES: tuple[tuple[tuple[str, ...], str, str, str, str | None], ...] = (
     ),
     (
         BOTH,
-        f"{ROWS}{ITEMS}{FIRST}\n",
+        f"{ROWS}{ITEMS}lag(1) window(order by id)\n",
         "window_value_not_admitted",
         WINDOW,
-        f"n = {FIRST}",
+        "n = lag(1) window(order by id)",
+    ),
+    (
+        BOTH,
+        f'{JOINED}\n    select n = nth_value("a", 2) window(order by rows.id)\n',
+        "window_value_not_admitted",
+        UNPLACED,
+        None,
     ),
     (
         BOTH,
@@ -1019,6 +1089,8 @@ def test_a_blocker_stands_where_the_detail_words_table_says(
     section = page.read_text(encoding="utf-8").split("\n## Detail words\n")[1]
     above = " ".join(section.split("\n| ")[0].split())
     row = detail_row(word)
+    codes = {b["code"] for b, _ in found if b["subject"]["detail"] == word}
+    assert all(f"`{code}`" in row for code in codes)
     assert said in (above if said in (UNPLACED, DECLARED, IN_QUALIFY) else row)
     assert "defect" not in row
 

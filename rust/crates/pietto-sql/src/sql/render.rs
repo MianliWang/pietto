@@ -24,7 +24,7 @@ pub enum SqlErrorKind {
     /// `MySqlRenderError` (`sql/mysql_render.py:13`), the MySQL renderer's fail-closed refusal;
     /// `mysql.py` turns only it into a diagnostic.
     MySqlRenderError,
-    /// The parts of one relation pass `OUTPUT_LIMIT_BYTES` together: the emitters refuse the file.
+    /// The SQL of the file passes its limit, which refuses the whole file.
     OutputLimit,
 }
 
@@ -56,61 +56,107 @@ pub fn type_error(message: impl Into<String>) -> SqlError {
 
 pub type SqlResultOf<T> = Result<T, SqlError>;
 
+/// The bytes of SQL that an emission holds. One count for the three renderers: a relation, an
+/// argument list or a CTE is refused as its parts pass the limit, not once their text is joined.
+#[derive(Clone, Copy)]
+struct Held {
+    bytes: usize,
+    /// `bytes` before the outermost expression that is being written.
+    expression: Option<usize>,
+    /// The limit of the file, inside [`statement`].
+    limit: usize,
+}
+
 thread_local! {
-    /// The bytes of the operands that are written and wait to be joined, in the expression being
-    /// written and in each one around it; `None` outside an expression.
-    static WAITING: Cell<Option<usize>> = const { Cell::new(None) };
+    static HELD: Cell<Held> = const {
+        Cell::new(Held { bytes: 0, expression: None, limit: usize::MAX })
+    };
 }
 
-/// Leaves `WAITING` as an expression found it, or with the SQL of that expression added.
-struct Around(Option<usize>);
-
-impl Drop for Around {
-    fn drop(&mut self) {
-        WAITING.set(self.0);
+/// `write()` with the count as `held`, which is put back at the end, also of a panic.
+fn counted<T>(held: Held, write: impl FnOnce() -> T) -> T {
+    struct Reset(Held);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            HELD.set(self.0);
+        }
     }
+    let _reset = Reset(HELD.replace(held));
+    write()
 }
 
-/// The SQL of one expression, which `write` gives: `refusal` once it and the operands that wait
-/// around it pass the output limit, before the operands still to come fill the memory.
-pub fn write_expression(
+/// The SQL of one relation of a file that holds `emitted` bytes of at most `limit`. An
+/// `OutputLimit` error says that the file passes the limit with it.
+pub fn statement(
+    emitted: usize,
+    limit: usize,
     write: impl FnOnce() -> SqlResultOf<String>,
-    refusal: impl FnOnce() -> SqlError,
 ) -> SqlResultOf<String> {
-    let mut around = Around(WAITING.get());
-    let before = around.0.unwrap_or(0);
-    WAITING.set(Some(before));
-    let sql = write()?;
-    let waiting = before + sql.len();
-    if waiting > OUTPUT_LIMIT_BYTES {
-        return Err(refusal());
+    let held = Held {
+        bytes: emitted,
+        expression: None,
+        limit,
+    };
+    counted(held, write)
+}
+
+/// SQL of a relation that is written for its refusals and then dropped. It has a count of its own.
+pub(crate) fn dropped<T>(write: impl FnOnce() -> T) -> T {
+    let held = Held {
+        bytes: 0,
+        expression: None,
+        ..HELD.get()
+    };
+    counted(held, write)
+}
+
+/// Counts `bytes` of SQL that the statement is about to hold.
+pub(crate) fn hold(bytes: usize) -> SqlResultOf<()> {
+    let held = HELD.get();
+    let bytes = held.bytes.saturating_add(bytes);
+    if bytes > held.limit {
+        return Err(SqlError {
+            kind: SqlErrorKind::OutputLimit,
+            message: "Emitted SQL exceeds the output limit".to_owned(),
+        });
     }
-    around.0 = around.0.map(|_| waiting);
+    HELD.set(Held { bytes, ..held });
+    Ok(())
+}
+
+/// The SQL of one expression, `over()` where it passes the limit. The count holds its operands
+/// while `write` runs, and its own text in their place afterwards.
+pub fn expression(
+    over: impl FnOnce() -> SqlError,
+    write: impl FnOnce() -> SqlResultOf<String>,
+) -> SqlResultOf<String> {
+    let before = HELD.get();
+    let start = before.expression.unwrap_or(before.bytes);
+    let inside = Held {
+        expression: Some(start),
+        ..before
+    };
+    let sql = counted(inside, write)?;
+    if before.bytes - start + sql.len() > OUTPUT_LIMIT_BYTES {
+        return Err(over());
+    }
+    if before.expression.is_some() {
+        HELD.set(Held {
+            bytes: before.bytes + sql.len(),
+            ..before
+        });
+    } else if before.limit != usize::MAX {
+        hold(sql.len())?;
+    }
     Ok(sql)
 }
 
-/// `bytes`, the SQL written so far for one clause: past the output limit the writing stops, before
-/// the parts fill the memory.
-pub fn within_output(bytes: usize) -> SqlResultOf<usize> {
+/// Refuses an expression before it is written, as the copies of its operands take `bytes`.
+pub(crate) fn fits(bytes: usize, over: impl FnOnce() -> SqlError) -> SqlResultOf<()> {
     if bytes > OUTPUT_LIMIT_BYTES {
-        return Err(SqlError {
-            kind: SqlErrorKind::OutputLimit,
-            message: String::new(),
-        });
+        return Err(over());
     }
-    Ok(bytes)
-}
-
-/// The items of one clause, within the output limit together.
-pub fn write_items(items: impl Iterator<Item = SqlResultOf<String>>) -> SqlResultOf<Vec<String>> {
-    let mut bytes = 0;
-    items
-        .map(|item| {
-            let item = item?;
-            bytes = within_output(bytes + item.len())?;
-            Ok(item)
-        })
-        .collect()
+    Ok(())
 }
 
 /// A `TypeError` / `ValueError` a ported dependency raised, as the emitter catches it.

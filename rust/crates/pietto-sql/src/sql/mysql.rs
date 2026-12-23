@@ -17,7 +17,7 @@ use crate::sql::postgres::{
     OUTPUT_LIMIT_BYTES, definition_facts, over_output_limit, over_server_limit,
 };
 use crate::sql::relations::{Relations, Sources};
-use crate::sql::render::{SqlErrorKind, SqlResultOf};
+use crate::sql::render::{SqlErrorKind, SqlResultOf, statement};
 
 // py: `sql/mysql.py:24`-`32` `_EMITTING_DEFINITION_TYPES` (RelationIR) and
 // `_NON_EMITTING_DEFINITION_TYPES` (every other definition) split `DefinitionIR` whole, so the
@@ -76,7 +76,9 @@ fn emit(
             continue;
         };
         let rendered = with_facts(&mut facts, || {
-            render_mysql_relation(relation, &sources, &relations, &mut emission, true, None)
+            statement(emitted, limit, || {
+                render_mysql_relation(relation, &sources, &relations, &mut emission, true, None)
+            })
         });
         match rendered.and_then(|sql| hinted(sql, adds_window_doubles(relation, &relations)?)) {
             Ok(sql) => {
@@ -103,14 +105,14 @@ fn emit(
                     sql,
                 }));
             }
-            Err(error) if error.kind == SqlErrorKind::OutputLimit => {
-                return Ok(over_output_limit("MySQL", definition, diagnostics));
-            }
             Err(error) if error.kind == SqlErrorKind::MySqlRenderError => {
                 diagnostics.push(_unsupported_definition_diagnostic(
                     definition,
                     Some(&error.message),
                 ));
+            }
+            Err(error) if error.kind == SqlErrorKind::OutputLimit => {
+                return Ok(over_output_limit("MySQL", definition, diagnostics));
             }
             Err(error) => return Err(error),
         }

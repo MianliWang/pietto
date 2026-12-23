@@ -742,7 +742,7 @@ impl From<&pietto_ast::ast_nodes::LiteralValue> for PyValue {
             pietto_ast::ast_nodes::LiteralValue::Float(float) => PyValue::Float(*float),
             pietto_ast::ast_nodes::LiteralValue::Decimal(number) => PyValue::Float(number.to_f64()),
             pietto_ast::ast_nodes::LiteralValue::Str(text) => {
-                PyValue::Str(pyvalue::PyStr::from(&**text))
+                PyValue::Str(pyvalue::PyStr::from(text))
             }
             pietto_ast::ast_nodes::LiteralValue::Date(d) => PyValue::Date(date(d)),
             pietto_ast::ast_nodes::LiteralValue::DateTime(t) => PyValue::Datetime(Datetime {

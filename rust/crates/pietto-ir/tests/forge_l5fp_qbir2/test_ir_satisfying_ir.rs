@@ -105,7 +105,7 @@ fn region_ne_test() -> ExpressionIR {
     comparison(
         field("region", text.clone()),
         "!=",
-        StaticValue::Str("test".to_owned()),
+        StaticValue::Str("test".into()),
         text,
     )
 }

@@ -13,8 +13,8 @@ use pietto_ir::ir::model::{
 
 use crate::sql::failures::DATE_OUT_OF_RANGE;
 use crate::sql::render::{
-    EXPRESSION_OVER_LIMIT, SqlResultOf, quote_identifier, quote_qualified_identifier,
-    render_literal, value_error, write_expression, write_items,
+    self, EXPRESSION_OVER_LIMIT, SqlError, SqlResultOf, quote_identifier,
+    quote_qualified_identifier, render_literal, value_error,
 };
 use crate::sql::window_strategy::{
     WindowTargetDialect, decide_inline_window_target, range_offset_refusal,
@@ -239,10 +239,11 @@ pub fn expression_uses_qualified_field(expression: &ExpressionIR) -> bool {
 
 /// py: `sql/expressions.py:240`
 pub fn _render_expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String> {
-    write_expression(
-        || expression_sql(expression, nested),
-        || value_error(EXPRESSION_OVER_LIMIT),
-    )
+    render::expression(over_limit, || expression_sql(expression, nested))
+}
+
+fn over_limit() -> SqlError {
+    value_error(EXPRESSION_OVER_LIMIT)
 }
 
 fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String> {
@@ -878,12 +879,15 @@ pub fn render_window_components_sql(
             .map(|partition| _render_expression_sql(partition, true));
         clauses.push(format!(
             "PARTITION BY {}",
-            write_items(partitions)?.join(", ")
+            partitions.collect::<SqlResultOf<Vec<_>>>()?.join(", ")
         ));
     }
     if !order_by.is_empty() {
         let items = order_by.iter().map(_render_window_order_item);
-        clauses.push(format!("ORDER BY {}", write_items(items)?.join(", ")));
+        clauses.push(format!(
+            "ORDER BY {}",
+            items.collect::<SqlResultOf<Vec<_>>>()?.join(", ")
+        ));
     }
     if let Some(frame) = frame {
         if frame.unit == WindowFrameUnitIR::Groups
@@ -1772,6 +1776,7 @@ pub fn _render_call(expression: &Arc<CallIR>) -> SqlResultOf<String> {
                 ));
             }
             // PostgreSQL lpad() truncates a longer text; Pietto's never does.
+            render::fits(3 * text.len() + 2 * width.len(), over_limit)?;
             format!(
                 "CASE WHEN length({text}) >= {width} THEN {text} ELSE lpad({text}, CAST({width} AS integer), {fill}) END"
             )
@@ -1867,6 +1872,7 @@ pub fn _render_round_call(expression: &Arc<CallIR>) -> SqlResultOf<String> {
         ));
     }
     let value_sql = _render_typed_null(value, "double precision")?;
+    render::fits(5 * value_sql.len(), over_limit)?;
     let trunc_sql = format!("trunc({value_sql})");
     let residual_sql = format!("({value_sql} - {trunc_sql})");
     Ok(format!(

@@ -394,6 +394,28 @@ def test_an_expansion_over_the_size_bound_is_refused_at_the_call(
     ]
 
 
+def test_the_expansions_of_a_project_are_counted_together(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Each module is far below the limit and each call within its own 1000 nodes."""
+    big = f"def big(x: Int) -> Int:\n    return {_balanced(256)}\n"
+    items = "".join(f"        v{i} = big(amount) + big(amount)\n" for i in range(495))
+    head = 'from "a.pietto" import source rows\n' + big
+    query = f"query q:\n    from rows\n    select:\n{items}"
+    files = {"a.pietto": DEFS, "b.pietto": head + query, "c.pietto": head + query}
+    assert _check(tmp_path, capsys, files) == [
+        (
+            "PIE-S2399",
+            "c.pietto",
+            492,
+            16,
+            "With the expansion of def big, the def, max and min calls and the check "
+            "conditions of this input add more than 1000000 expression nodes, the most "
+            "that one file or project may add",
+        )
+    ]
+
+
 def test_a_def_imported_along_an_import_cycle_is_blocked(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

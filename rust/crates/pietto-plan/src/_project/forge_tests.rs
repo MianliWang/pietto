@@ -30,7 +30,9 @@ use pietto_qbir::_project::project_query_block_ir_verification::{
 use pietto_semantic::forge_counters::calls;
 
 use crate::_project::project_sql_plan::constructions::count;
-use crate::_project::project_sql_plan::{build_project_sql_bindings, build_project_sql_plan};
+use crate::_project::project_sql_plan::{
+    EXPRESSION_LIMIT, TOO_LARGE, build_project_sql_bindings, build_project_sql_plan,
+};
 use crate::_project::project_sql_plan_inspection::{
     inspect_project_sql_bindings, inspect_project_sql_plan,
 };
@@ -344,4 +346,24 @@ fn test_rewriter_and_check_neither_search_nor_compute_provenance() {
         [],
         "the rewriter or the check searched"
     );
+}
+
+/// The plan stops at its limit, before it holds one expression more.
+#[test]
+fn a_plan_past_its_limit_of_expressions_is_refused() {
+    let (ast, completed, bundle, selected) = roots(
+        "shape Row:\n    id: Int\n\nsource rows: Row = postgres.table(\"app.rows\")\n\n\
+         query result:\n    from rows\n    select v = id + id + id\n",
+        false,
+    );
+    let build = || build_project_sql_plan(&ast, &completed, &bundle, &selected, POLICY);
+    let Ok(Plan::ProjectSQLPlan(plan)) = build() else {
+        panic!("a plan");
+    };
+    let count = plan.expressions.len();
+    assert!(count >= 5, "{count}");
+    EXPRESSION_LIMIT.set(count);
+    assert!(build().is_ok());
+    EXPRESSION_LIMIT.set(count - 1);
+    assert_eq!(build().err().expect("past the limit").class, TOO_LARGE);
 }

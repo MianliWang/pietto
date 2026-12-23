@@ -461,8 +461,8 @@ _LEVELS = (
     "takes three; write a shorter expression"
 )
 _DEEP = (
-    "SQLite's parser cannot read tests and operations nested this deep in one another; "
-    "write a shorter expression"
+    "SQLite's parser has 2500 places for the open parts of a statement, and each check, "
+    "call or test inside another takes several; write a shorter expression"
 )
 _YET = "SQLite single-file SQL has no {} yet"
 _NO_RELATION = (
@@ -514,9 +514,16 @@ _NO_RELATION = (
             _DEEP,
         ),
         (
-            _nested("qty", "1 + (1 if qty <= order_id <= {} else 0)", 130)
-            + "select x = v130",
+            _nested("qty", "1 + (1 if qty <= order_id <= {} else 0)", 125)
+            + "select x = v125",
             _DEEP,
+        ),
+        (
+            # SQLite adds each test of a key to the WHERE.
+            f"where {' + '.join(['qty'] * 319)} > 3\n    group by qty\n"
+            "    select qty, k = count()\n    having "
+            + " and ".join(f"qty > {n}" for n in range(30)),
+            _LEVELS,
         ),
     ],
 )

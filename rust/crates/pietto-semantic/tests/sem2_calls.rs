@@ -11,6 +11,7 @@
 
 use crate::vectors;
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -500,6 +501,7 @@ fn replay_inline(doc: &Doc, args: &Value, out: &Value) -> (String, String) {
         &IndexMap::new(),
         &IndexMap::new(),
         None,
+        &Cell::new(0),
     );
     let same = result.raw() == doc.root;
     let rebuilt = (!same).then(|| index_of(&ast, result.raw()));

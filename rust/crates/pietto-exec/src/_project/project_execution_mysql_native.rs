@@ -271,7 +271,8 @@ pub fn connect(
 }
 
 /// py: `_project/project_execution_mysql_native.py:133`
-/// Only internal session/context/admission SQL; no callback or public SQL API. The caller passes
+/// Only internal session/context/admission SQL; no callback or public SQL API. `max_rows` counts
+/// rows of the result, so only `max_bytes` bounds these. The caller passes
 /// the connection it holds (`channel` names it: the control connection is held under the gate).
 ///
 /// # Errors

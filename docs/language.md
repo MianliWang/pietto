@@ -1127,10 +1127,11 @@ these SQLite facts:
   levels in one expression, and a checked operation takes three, so a chain of
   more than about 320 operations is refused. SQLite moves each `on`, and the
   tests of a `having` that read only keys, to the `where`, so these share its
-  levels: each takes one more there. SQLite's parser also holds at most 2,500
-  symbols at once. Tests of a checked operation that are nested on the right of
-  one another reach that first, so about 350 `b and (...)`, or 120
-  `1 + (1 if n <= m <= (...) else 0)`, are the most.
+  levels: each takes one more there. SQLite's parser also has 2,500 places for
+  the parts of a statement that are open at one point. Tests of a checked
+  operation that are nested on the right of one another reach that first, so
+  about 350 `b and (...)`, or 120 `1 + (1 if n <= m <= (...) else 0)`, are the
+  most. A single file reports PIE-B1000.
 - **Order.** The language leaves the place of NULL in an order to the target,
   and SQLite's own default puts NULL first in ascending order. SQLite SQL
   writes `NULLS LAST` after every ascending key and `NULLS FIRST` after every
@@ -1699,8 +1700,10 @@ outside its groups, when a condition after a window holds one of those, or
 when its `select` holds a `collect` output or selects a nested relation field:
 the rows of a check are relation rows. Any other
 error of its body or condition is the error the same clauses have in a query,
-such as PIE-S2102 for a name the condition cannot read. A check may be as large
-as the same query; where it is not, as for a condition deeper than a WHERE of
+such as PIE-S2102 for a name the condition cannot read. The outputs that the
+condition reads, once for each read, count toward the
+[1,000,000 nodes](#expansion-limit) that expansions may add (PIE-S2399). A check may
+be as large as the same query; where it is not, as for a condition deeper than a WHERE of
 that file or project may be (PIE-S2006 in a query), the analysis of the checks
 fails as a whole, and every check of the file or project is PIE-S2808. A check
 reports no SQL emission warning, since no command emits a check yet, and no
@@ -4721,7 +4724,14 @@ admitted comparison chains preserve source order. For a half-open range, such
 as the timestamps of one month, write `start <= ts < stop`, which includes
 `start` and excludes `stop`; it means `start <= ts and ts < stop`, and SQL
 writes it so (`('2026-03-01 00:00:00' <= "seen_at") AND ("seen_at" <
-'2026-04-01 00:00:00')`). A single-file expression nests at most 450 levels: each operator,
+'2026-04-01 00:00:00')`). Such a chain writes each inner operand twice, so one
+in the operand of another doubles it at each level. The chains inside the copy of
+another chain write at most 200,000 expressions again in one file or project; the
+file that passes the limit is PIE-P1000, and so is each later file of the project
+that nests chains. Compute an inner operand in an earlier table:
+a `let` that is read twice at each level doubles too, and is PIE-S2328 past
+100,000 nodes.
+A single-file expression nests at most 450 levels: each operator,
 operand, call, cast or conditional on its deepest path counts one, so a chain
 such as `a and b and c` or `x + y + z` nests one level per operand, and a `def`
 call counts as its expansion (see [Inline functions](#inline-functions-def)). A
@@ -5518,7 +5528,8 @@ the same message. One argument is the aggregate `max(x)`/`min(x)`, unchanged.
 For more values nest the calls, `max(a, max(b, c))`; each call writes its
 values out again in its conditional, so a nest is bounded as a `def`'s
 expansion is (PIE-S2399, more than 1000 expression nodes): five fields nested
-in the second position, or seven in the first, fit. Three or more arguments
+in the second position, or seven in the first, fit. What it writes out counts
+toward the [1,000,000 nodes](#expansion-limit) of a file or project. Three or more arguments
 are PIE-S2309 with the nesting hint, and `greatest`/`least` are unknown
 functions (PIE-S2103) whose hint names `max` and `min`. A file that declares a
 `constraint`, `derive` or relationship template named `max` or `min` keeps the
@@ -6626,6 +6637,16 @@ WHERE ("ordered_at" BETWEEN '2026-01-01 00:00:00' AND '2026-12-31 23:59:59') AND
   its arguments, one expansion has at most 1000 expression nodes and 64
   levels of nesting (PIE-S2399); every expression counts, also those in a
   window call's arguments and specification and in a cast's type arguments.
+  <a id="expansion-limit"></a>The expansions of one file or project add at
+  most 1,000,000 expression nodes to it together: the body of each `def` call,
+  what `max(a, b)` and `min(a, b)` write out, each argument once for every
+  use after the first, and each output that the condition of a `check` block
+  reads, once for each read. The call that passes the limit is PIE-S2399, once
+  in a module, and no later call of that module is expanded. A condition that
+  passes it is PIE-S2399 at its `ensure`, once for each such `check` block, and
+  the other blocks are still checked. Such an input would take more than 1 GB
+  to check. Compute a value that many outputs repeat once, in a `let`, and the
+  outputs that a condition repeats in an earlier table.
   A single file counts the 450 levels of an expression (PIE-S2006, see
   Expressions) with every call in it replaced by its expansion, so a call
   nested 400 levels deep whose body nests 60 levels makes the expression 459
@@ -8935,7 +8956,7 @@ query review_order:
 The value of `lag`, `lead`, `first_value`, `last_value` or `nth_value` and a
 `lag`/`lead` default is a direct field or a literal. DuckDB project SQL and a
 PostgreSQL or MySQL single file write a literal as that value; PostgreSQL and
-MySQL project SQL has no rule for one there and refuses it with PIE-B1001
+MySQL project SQL has no rule for one there and refuses it with PIE-B1003
 (`window_value_not_admitted`): select the literal under a name in an earlier
 table or query and read that column. A `let` name there whose
 value is a field, such as with `k = amount`, is that field, and one whose value

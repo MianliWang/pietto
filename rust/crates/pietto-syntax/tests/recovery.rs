@@ -621,7 +621,7 @@ const EARLIER_ERROR: &str =
     "query a:\n    from x\n    select:\n        y\n    having sum(f0) window base\n\n";
 
 fn tokens(source: &str) -> Vec<pietto_syntax::lexer::Tok> {
-    _parse_source(None, source.to_owned(), false, Reading::MODERN)
+    _parse_source(None, source.to_owned(), None, Reading::MODERN)
         .ptoks
         .expect("the source reaches the parser")
 }

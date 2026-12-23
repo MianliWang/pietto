@@ -21,6 +21,7 @@
 )] // Python names kept (RS-6)
 
 use pyvalue::PyStr;
+use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
@@ -240,7 +241,7 @@ pub fn analyze(
 ) -> Arc<SemanticResult> {
     let shadows = builtin_shadows(ast, &[], [], &[script]);
     let open = shadows.enter();
-    let result = _analyze_script(ast, &shadows, script, mode_override, true);
+    let result = _analyze_script(ast, &shadows, script, mode_override, true, &Cell::new(0));
     let checks = check_rule_diagnostics(
         ast,
         &shadows,
@@ -272,12 +273,20 @@ pub fn check_rule_diagnostics(
     own: &[Arc<Diagnostic>],
 ) -> Diags {
     let mut taken = data_rules::relation_names(ast, script);
-    let Some(hidden) = data_rules::hidden_queries(ast, script, &mut taken) else {
+    let expanded = Cell::new(0);
+    let Some(hidden) = data_rules::hidden_queries(ast, script, &mut taken, &expanded) else {
         return Vec::new();
     };
     // shortcut: a file that declares a check is analysed twice, about doubling `check`'s time;
     // analyse the checks' queries in the file's one pass if that cost shows.
-    let analysed = _analyze_script(ast, shadows, hidden.script, mode_override, single_file);
+    let analysed = _analyze_script(
+        ast,
+        shadows,
+        hidden.script,
+        mode_override,
+        single_file,
+        &expanded,
+    );
     let mut found = hidden.diagnostics;
     found.extend(data_rules::check_diagnostics(
         &hidden.sites,
@@ -329,16 +338,25 @@ pub fn module_statement_diagnostics(ast: &Ast, script: Id<Script>, legacy_flat: 
 pub fn analyze_project_namespace(ast: &mut Ast, script: Id<Script>) -> Arc<SemanticResult> {
     let shadows = builtin_shadows(ast, &[], [], &[script]);
     let _open = shadows.enter();
-    _analyze_script(ast, &shadows, script, Some(CheckMode::Loose), false)
+    _analyze_script(
+        ast,
+        &shadows,
+        script,
+        Some(CheckMode::Loose),
+        false,
+        &Cell::new(0),
+    )
 }
 
-/// py: `semantic/analyzer.py:269`
+/// py: `semantic/analyzer.py:269`; `expanded` counts the nodes that expansions add
+/// (`_MAX_EXPANDED_NODES`).
 pub fn _analyze_script(
     ast: &mut Ast,
     shadows: &ShadowScope,
     script: Id<Script>,
     mode_override: Option<CheckMode>,
     single_file: bool,
+    expanded: &Cell<i64>,
 ) -> Arc<SemanticResult> {
     let mode = mode_override.unwrap_or(CheckMode::Checked);
     // A check block is analysed apart, as the queries that hold it (`check_rule_diagnostics`).
@@ -415,6 +433,7 @@ pub fn _analyze_script(
         &IndexMap::new(),
         &IndexMap::new(),
         check_signs.then_some(&mut templates),
+        expanded,
     );
     if !inline_diagnostics.is_empty() {
         let dropped = drop_repeated_operand_diagnostics(ast, parsed, &inline_diagnostics);

@@ -802,7 +802,7 @@ fn table_source(name: &str, connector: &str) -> Arc<SourceIR> {
         }),
         connector: Arc::new(ConnectorIR {
             name: connector.into(),
-            arguments: vec![StaticValue::Str(format!("shop.{name}"))],
+            arguments: vec![StaticValue::Str(format!("shop.{name}").into())],
             span: sp(),
         }),
         span: sp(),

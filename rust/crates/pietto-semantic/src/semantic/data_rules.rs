@@ -26,6 +26,7 @@
     deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)
 )]
 
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
@@ -45,7 +46,9 @@ use crate::semantic::expressions::{
     Diags, order_output_ambiguity_diagnostic, without_near_name_hint,
 };
 use crate::semantic::generators::GROUP_SOURCE;
-use crate::semantic::inline_functions::{_children, _rebuild, _tree_nodes};
+use crate::semantic::inline_functions::{
+    _children, _expands, _measure, _rebuild, _total_diagnostic, _tree_nodes,
+};
 use crate::semantic::model::{EffectiveNullability, SemanticModel, TypeKind};
 use crate::semantic::null_warnings::not_in_message;
 
@@ -193,11 +196,13 @@ pub fn without_checks(ast: &mut Ast, script: Id<Script>) -> Id<Script> {
 
 /// `script` with each check block standing as the queries that hold it; `None` when it has none.
 /// `taken` holds the names a check may not take: the relations of its module and the checks
-/// before it (a schema-1 project's modules share one namespace, and so one `taken`).
+/// before it (a schema-1 project's modules share one namespace, and so one `taken`). `expanded`
+/// counts the nodes that the outputs that the conditions read add.
 pub fn hidden_queries(
     ast: &mut Ast,
     script: Id<Script>,
     taken: &mut HashSet<String>,
+    expanded: &Cell<i64>,
 ) -> Option<HiddenChecks> {
     let checks = checks(ast, script);
     if checks.is_empty() {
@@ -234,9 +239,13 @@ pub fn hidden_queries(
                 )));
             }
         }
-        let (queries, site) = check_queries(ast, &node, &mut diagnostics);
-        sites.push(site);
-        hidden.push((check, queries));
+        match check_queries(ast, &node, &mut diagnostics, expanded) {
+            Ok((queries, site)) => {
+                sites.push(site);
+                hidden.push((check, queries));
+            }
+            Err(past_the_limit) => diagnostics.push(past_the_limit),
+        }
     }
     let mut copy = ast.get(script).clone();
     copy.definitions = copy
@@ -294,12 +303,13 @@ pub fn relation_names(ast: &Ast, script: Id<Script>) -> HashSet<String> {
     names
 }
 
-/// The queries that hold `check`, and where they test it.
+/// The queries that hold `check`, and where they test it, or why its condition is not expanded.
 fn check_queries(
     ast: &mut Ast,
     check: &CheckRuleDef,
     diagnostics: &mut Diags,
-) -> (Vec<Definition>, CheckSite) {
+    expanded: &Cell<i64>,
+) -> Result<(Vec<Definition>, CheckSite), Arc<Diagnostic>> {
     let mut body = ast.get(check.body).clone();
     let ensure = crate::py::span(ast, check.ensure.raw()).clone();
     let mut site = CheckSite {
@@ -361,19 +371,21 @@ fn check_queries(
             &mut next,
             &mut copies,
             &mut site,
-        ));
+            expanded,
+        )?);
     }
     if body.select_items.is_empty() {
         let at = next();
         body.select_items.push(marker(ast, at));
     }
     queries.insert(0, relation(ast, &check.span, body_query(&check.name), body));
-    (queries, site)
+    Ok((queries, site))
 }
 
 /// Where the body does not group, its WHERE (its QUALIFY where the condition reads a window
 /// output) also filters by the condition, each other output the condition reads replaced by a
 /// copy of its value; and the probe query, where the analysis adds a test ([`probe_query`]).
+#[allow(clippy::too_many_arguments)] // the parts of one check's queries
 fn ungrouped_condition(
     ast: &mut Ast,
     check: &CheckRuleDef,
@@ -382,7 +394,8 @@ fn ungrouped_condition(
     next: &mut dyn FnMut() -> Span,
     copies: &mut u32,
     site: &mut CheckSite,
-) -> Option<Definition> {
+    expanded: &Cell<i64>,
+) -> Result<Option<Definition>, Arc<Diagnostic>> {
     // The outputs the condition may read, but a field read under its own name (`itself`): that
     // reads the field.
     let (mut outputs, mut itself): (Vec<(String, Expr)>, Vec<String>) = (Vec::new(), Vec::new());
@@ -405,6 +418,7 @@ fn ungrouped_condition(
     });
     let windowed = site.window.is_some();
     let mut probed: Vec<Probed> = Vec::new();
+    let mut nodes = 0_i64;
     for (name, expression) in &outputs {
         let reads: Vec<Id<NameExpr>> = reads
             .iter()
@@ -425,7 +439,14 @@ fn ungrouped_condition(
             },
             _ => None,
         };
+        // A copy takes the place of the read.
+        let added = _measure(ast, *expression).nodes - 1;
+        nodes = nodes.saturating_add(added * reads.len() as i64);
         probed.push((name.clone(), reads, field));
+    }
+    if !_expands(expanded, nodes) {
+        let subject = body_query(&check.name);
+        return Err(_total_diagnostic(ast, &subject, site.ensure.clone()));
     }
     // A QUALIFY refuses a name that is both an input field and an output, even an output that
     // selects that very field: such a read of the FROM input's field is written as one. A let's
@@ -525,11 +546,11 @@ fn ungrouped_condition(
         }));
     }
     if probed.is_empty() && carried.is_empty() && own_where.is_none() {
-        return None;
+        return Ok(None);
     }
-    Some(probe_query(
+    Ok(Some(probe_query(
         ast, check, body, &probed, carried, own_where, next, copies, site,
-    ))
+    )))
 }
 
 /// The body's input (its FROM, JOINs, filters and lets, copied) filtered by a balanced `or` of an

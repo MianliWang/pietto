@@ -345,5 +345,5 @@ pub fn retyped_call(expression: ExpressionIR, value_type: &Arc<TypeRefIR>) -> Ex
 }
 
 pub fn s(text: &str) -> StaticValue {
-    StaticValue::Str(text.to_owned())
+    StaticValue::Str(text.into())
 }

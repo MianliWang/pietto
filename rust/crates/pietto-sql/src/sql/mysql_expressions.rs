@@ -40,7 +40,7 @@ use crate::sql::joins::{ConditionOf, compared_existence};
 use crate::sql::mysql_pairs::{Operand, PairTest, again, bounded, pair_test};
 use crate::sql::mysql_render::{mysql_error, quote, quote_qualified_identifier, render_literal};
 use crate::sql::relations::{Relations, source_order};
-use crate::sql::render::{EXPRESSION_OVER_LIMIT, SqlResultOf, write_expression, write_items};
+use crate::sql::render::{self, EXPRESSION_OVER_LIMIT, SqlError, SqlResultOf, dropped};
 use crate::sql::window_strategy::{
     MYSQL_EXCLUDE_REFUSAL, MYSQL_GROUPS_OFFSET_REFUSAL, WindowTargetDialect,
     decide_inline_window_target, range_offset_refusal,
@@ -351,10 +351,7 @@ pub fn render_mysql_expression(expression: &ExpressionIR) -> SqlResultOf<String>
 pub fn _render_mysql_expression(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String> {
     let before = READS_KEYS.get();
     READS_KEYS.set(reads_keys(expression, before));
-    let sql = write_expression(
-        || expression_sql(expression, nested),
-        || mysql_error(EXPRESSION_OVER_LIMIT),
-    );
+    let sql = render::expression(over_limit, || expression_sql(expression, nested));
     READS_KEYS.set(before);
     sql
 }
@@ -374,6 +371,10 @@ fn reads_keys(expression: &ExpressionIR, before: bool) -> bool {
         | ExpressionIR::BetweenIR(_) => before,
         _ => false,
     }
+}
+
+fn over_limit() -> SqlError {
+    mysql_error(EXPRESSION_OVER_LIMIT)
 }
 
 fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String> {
@@ -607,12 +608,14 @@ fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String
                     divided(&bare(&binary.right)?)
                 )
             } else if operator == "/" && is_builtin(expression, "Float") {
-                guarded_quotient(
-                    [&left, &right],
-                    [&bare(&binary.left)?, &bare(&binary.right)?],
-                )
+                let (x, y) = (bare(&binary.left)?, bare(&binary.right)?);
+                let copies = left.len() + right.len() + 3 * x.len() + 2 * y.len();
+                render::fits(copies, over_limit)?;
+                guarded_quotient([&left, &right], [&x, &y])
             } else if multiplies_guarded(expression) {
                 let (x, y) = (bare(&binary.left)?, bare(&binary.right)?);
+                let copies = left.len() + right.len() + 2 * (x.len() + y.len());
+                render::fits(copies, over_limit)?;
                 format!(
                     "CASE WHEN ({}) = 0 AND {x} <> 0 AND {y} <> 0 THEN {} ELSE {x} * {y} END",
                     divided(&right),
@@ -680,6 +683,16 @@ fn tested(
     let form = (operands[1..].iter())
         .map(|beside| pair(test, operands[0], beside))
         .find(|form| *form != PairTest::Plain);
+    // The copies of the operands that the forms below write.
+    let copies = match form {
+        Some(PairTest::Bounds) if reads_keys => 3 - usize::from(test == "!="),
+        Some(PairTest::Again | PairTest::Stamps) if reads_keys => 2 - usize::from(test == "!="),
+        _ => 1,
+    };
+    render::fits(
+        copies * sql.iter().map(String::len).sum::<usize>(),
+        over_limit,
+    )?;
     Ok(match form {
         // MySQL also puts a constant that a Float equals into a test that reads no key.
         Some(form) if !reads_keys && form != PairTest::Double => write(&sql),
@@ -891,7 +904,7 @@ fn branch_sql(branch: &ExpressionIR, computed: &[&ExpressionIR]) -> SqlResultOf<
     for value in computed {
         if !REPEATING.get()
             && std::mem::discriminant(*value) == kind
-            && bare(value)? == bare(branch)?
+            && dropped(|| Ok(bare(value)? == bare(branch)?))?
         {
             return bare(branch);
         }
@@ -1153,14 +1166,17 @@ pub fn render_mysql_window_components(
             .map(|partition| _render_mysql_expression(partition, true));
         clauses.push(format!(
             "PARTITION BY {}",
-            write_items(partitions)?.join(", ")
+            partitions.collect::<SqlResultOf<Vec<_>>>()?.join(", ")
         ));
     }
     if !order_by.is_empty() {
         let items = order_by
             .iter()
             .map(|item| _render_mysql_window_order_item(item));
-        clauses.push(format!("ORDER BY {}", write_items(items)?.join(", ")));
+        clauses.push(format!(
+            "ORDER BY {}",
+            items.collect::<SqlResultOf<Vec<_>>>()?.join(", ")
+        ));
     }
     if let Some(frame) = frame {
         clauses.push(_render_mysql_window_frame(frame)?);
@@ -1914,8 +1930,11 @@ pub fn _render_call(expression: &Arc<CallIR>) -> SqlResultOf<String> {
             // MySQL LPAD truncates a longer text and is NULL for a negative width; Pietto's
             // lpad keeps the text. It is NULL past max_allowed_packet as well, which holds 256
             // characters at least.
+            let checked = _signed_int_literal(&expression.arguments[1]).is_none_or(|n| n > 256);
+            let copies = if checked { (4, 3) } else { (3, 2) };
+            render::fits(copies.0 * text.len() + copies.1 * width.len(), over_limit)?;
             let mut padded = format!("LPAD({text}, {width}, {fill})");
-            if _signed_int_literal(&expression.arguments[1]).is_none_or(|width| width > 256) {
+            if checked {
                 padded = format!(
                     "COALESCE({padded}, CASE WHEN {text} IS NOT NULL AND {width} IS NOT NULL THEN {} END)",
                     mysql_raise(MYSQL_LPAD_RESULT_LIMIT)
@@ -1956,6 +1975,7 @@ pub fn _render_call(expression: &Arc<CallIR>) -> SqlResultOf<String> {
             format!("{}({value})", callee.to_ascii_uppercase())
         }
         ("lower" | "upper", [text]) if may_be_cut(callee, &expression.arguments[0], true) => {
+            render::fits(7 * text.len(), over_limit)?;
             whole_case_sql(callee, text)
         }
         (_, [value]) => format!(
@@ -2139,6 +2159,7 @@ pub fn _render_round_call(expression: &Arc<CallIR>) -> SqlResultOf<String> {
         // PostgreSQL's half away from zero, on the same value. The first copy is computed first.
         let value_sql = _render_mysql_expression(value, true)?;
         let again = repeated(|| _render_mysql_expression(value, true))?;
+        render::fits(value_sql.len() + 4 * again.len(), over_limit)?;
         let trunc_sql = format!("TRUNCATE({again}, 0)");
         return Ok(format!(
             "CASE WHEN ABS({value_sql} - {trunc_sql}) >= 0.5 THEN {trunc_sql} + CASE WHEN {again} < 0 THEN -1.0 ELSE 1.0 END ELSE {trunc_sql} END"
@@ -2313,7 +2334,7 @@ fn _mysql_double_parts(expression: &ExpressionIR, both: bool) -> Result<bool, Ve
 /// values `roots` reads.
 pub fn mysql_rounded_float_fields(roots: Vec<ExpressionIR>) -> Vec<ExpressionIR> {
     let mut found = Vec::new();
-    for node in _ir_nodes(roots) {
+    for node in source_order(roots) {
         if let ExpressionIR::CallIR(call) = &node
             && call.callee == "round"
             && is_builtin(&node, "Float")
@@ -2341,7 +2362,7 @@ pub fn mysql_float_fields(value: &ExpressionIR) -> Vec<ExpressionIR> {
 /// py: `sql/mysql_expressions.py:1305`: the IR values `roots` and each expression inside them,
 /// in pre-order.
 pub fn _ir_nodes(roots: Vec<ExpressionIR>) -> Vec<ExpressionIR> {
-    source_order(roots)
+    source_order(roots).collect()
 }
 
 /// py: `sql/mysql_expressions.py:1320`: truncate a civil Date or Timestamp to the start of its
@@ -2355,7 +2376,7 @@ pub fn _render_date_trunc_call(expression: &Arc<CallIR>) -> SqlResultOf<String> 
     let (unit, value) = (&expression.arguments[0], &expression.arguments[1]);
     let unit = match unit {
         ExpressionIR::LiteralIR(literal) if is_builtin(unit, "Text") => match &literal.value {
-            StaticValue::Str(unit) => unit.as_str(),
+            StaticValue::Str(unit) => &**unit,
             _ => {
                 return Err(mysql_error(
                     "MySQL function date_trunc unit must be a Text literal",

@@ -8,13 +8,12 @@ use pietto_ir::oracle_codec::{dec_ScriptIR, get, lookup, parse};
 use pietto_sql::sql::model::SqlResult;
 use pietto_sql::sql::mysql::{emit_mysql_sql, emit_mysql_sql_within};
 use pietto_sql::sql::postgres::{OUTPUT_LIMIT_BYTES, emit_postgres_file_within, emit_postgres_sql};
-use pietto_sql::sql::render::{
-    SqlErrorKind, SqlResultOf, value_error, write_expression, write_items,
-};
+use pietto_sql::sql::render::{SqlErrorKind, SqlResultOf, expression, statement, value_error};
 use pietto_sql::sql::server_limits::{
     Excess, MAX_NESTING, MAX_NODES, MAX_WINDOWS, Size, excess, size, value_spaces,
 };
 use pietto_sql::sql::sqlite::{emit_sqlite_sql, emit_sqlite_sql_within};
+use pietto_sql::sql::sqlite_parser::parser_depth;
 
 fn scripts() -> Vec<ScriptIR> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ir.jsonl");
@@ -37,13 +36,15 @@ fn check(
     let mut files = 0;
     for script in scripts() {
         let Some(whole) = emit(&script) else { continue };
-        if whole.artifacts.len() < 2 || !whole.diagnostics.is_empty() {
+        let sizes: Vec<usize> = whole.artifacts.iter().map(|a| a.sql.len()).collect();
+        let total: usize = sizes.iter().sum();
+        if whole.diagnostics.is_empty() {
+            assert_eq!(within(&script, total), whole, "{label}: at the limit");
+        }
+        if sizes.len() < 2 || !whole.diagnostics.is_empty() {
             continue;
         }
         files += 1;
-        let sizes: Vec<usize> = whole.artifacts.iter().map(|a| a.sql.len()).collect();
-        let total: usize = sizes.iter().sum();
-        assert_eq!(within(&script, total), whole, "{label}: at the limit");
         // One byte under the bytes of the first `k + 1` artifacts: artifact `k` passes it.
         let mut before = 0;
         for (k, size) in sizes.iter().enumerate() {
@@ -89,18 +90,23 @@ fn artifacts_past_the_output_limit_refuse_the_whole_file() {
     );
 }
 
-/// The writing of a clause ends at the item that passes the limit, before the others fill memory.
+/// The writing of a relation ends at the value that passes the limit, before the others fill memory.
 #[test]
-fn the_items_of_a_clause_stop_at_the_output_limit() {
+fn the_values_of_a_relation_stop_at_the_output_limit() {
     let half = "x".repeat(OUTPUT_LIMIT_BYTES / 2);
-    let mut written = 0;
-    let mut items = std::iter::repeat_with(|| {
-        written += 1;
-        Ok(half.clone())
-    });
-    assert_eq!(write_items(items.by_ref().take(2)).unwrap().len(), 2);
-    let error = write_items(items.take(9)).unwrap_err();
-    assert_eq!((error.kind, written), (SqlErrorKind::OutputLimit, 2 + 3));
+    for (values, passes, most) in [(2, true, 2), (9, false, 3)] {
+        let mut written = 0;
+        let sql = statement(0, OUTPUT_LIMIT_BYTES, || {
+            for _ in 0..values {
+                written += 1;
+                expression(|| value_error(""), || Ok(half.clone()))?;
+            }
+            Ok(String::new())
+        });
+        let kind = sql.err().map(|error| error.kind);
+        assert_eq!(kind, (!passes).then_some(SqlErrorKind::OutputLimit));
+        assert_eq!(written, most);
+    }
 }
 
 /// So does the writing of an expression at an operand that passes it with those that wait to be
@@ -109,18 +115,14 @@ fn the_items_of_a_clause_stop_at_the_output_limit() {
 fn the_operands_of_an_expression_stop_at_the_output_limit() {
     fn nested(operands: usize, written: &mut usize) -> SqlResultOf<String> {
         let refusal = || value_error("");
-        write_expression(
-            || {
-                *written += 1;
-                let third = || Ok("x".repeat(OUTPUT_LIMIT_BYTES / 3));
-                let left = write_expression(third, refusal)?;
-                if operands > 1 {
-                    nested(operands - 1, written)?;
-                }
-                Ok(left)
-            },
-            refusal,
-        )
+        expression(refusal, || {
+            *written += 1;
+            let left = expression(refusal, || Ok("x".repeat(OUTPUT_LIMIT_BYTES / 3)))?;
+            if operands > 1 {
+                nested(operands - 1, written)?;
+            }
+            Ok(left)
+        })
     }
     for (operands, passes, most) in [(3, true, 3), (9, false, 4), (3, true, 3)] {
         let mut written = 0;
@@ -554,4 +556,61 @@ fn spaces_move_a_copied_value_past_the_places_of_earlier_values() {
     let plain =
         format!("SELECT `s`.`id` AS `o0` FROM `o` AS `s` WHERE `s`.`a` IN ({cast}, {cast})");
     assert!(value_spaces(plain.as_bytes()).is_empty());
+}
+
+/// `SELECT 1` with the `1` replaced 160 times by the form, whose `@` is the text before: the least
+/// `SQLITE_LIMIT_PARSER_DEPTH` at which SQLite 3.53.1 read it.
+const PARSER: &str = r#"
+167 (@)
+487 1 + (@)
+167 (@) + 1
+807 1 + 1 * (@)
+327 - (@)
+327 NOT (@)
+166 NOT @
+807 1 OR 1 AND (@)
+806 `a` AND (1 OR @)
+807 1 = 1 AND 1 < (@)
+487 ABS(@)
+806 COALESCE(1, @)
+806 COALESCE(1, 2, 3, @)
+488 MAX(@, 1)
+329 CAST(@ AS TEXT)
+170 CASE @ WHEN 1 THEN 1 ELSE 0 END
+488 CASE 1 WHEN @ THEN 1 ELSE 0 END
+806 CASE WHEN 1 THEN @ ELSE 0 END
+647 CASE WHEN 1 THEN 1 ELSE @ END
+807 CASE WHEN 1 THEN 1 WHEN (@) THEN 1 ELSE 0 END
+1127 CASE WHEN 1 THEN 1 WHEN 2 THEN 3 WHEN 4 THEN (@) END
+487 1 BETWEEN (@) AND 2
+807 1 BETWEEN 0 AND (@)
+487 1 BETWEEN 0 AND 2 AND (@)
+806 1 IN (1, @)
+488 1 NOT IN (@, 1)
+168 (@) IS NOT NULL
+647 1 IS NOT (@)
+967 1 IS NOT DISTINCT FROM (@)
+487 'it''s (' || (@)
+487 1e-5 - (@)
+"#;
+
+#[test]
+fn the_parser_depth_of_a_statement_is_what_sqlite_counts() {
+    for ([measured], form) in cases::<1>(PARSER) {
+        let mut inner = "1".to_owned();
+        for _ in 0..160 {
+            inner = form.replace('@', &inner);
+        }
+        let counted = parser_depth(format!("SELECT {inner}").as_bytes()) as u64;
+        assert!(
+            (measured..=measured + 4).contains(&counted),
+            "{form}: {counted}, not {measured}"
+        );
+    }
+    // A chain that its parser reduces term by term takes no more for more terms.
+    let flat = |n: usize| format!("SELECT {}", vec!["1"; n].join(" + "));
+    assert_eq!(
+        parser_depth(flat(9).as_bytes()),
+        parser_depth(flat(9999).as_bytes())
+    );
 }

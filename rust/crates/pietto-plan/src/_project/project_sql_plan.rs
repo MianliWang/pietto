@@ -33,6 +33,28 @@ impl Raised {
     }
 }
 
+/// The most expressions of a plan. A target generates at most 32,768 nodes, and its count starts
+/// from the plan: `def` calls in a short project could fill the memory before it. Four times as
+/// many leave room for expressions that need no node of their own.
+pub const MAX_EXPRESSIONS: usize = 4 * 32_768;
+
+/// The class of the [`Raised`] of a plan past [`MAX_EXPRESSIONS`].
+pub const TOO_LARGE: &str = "ProjectSQLPlanTooLarge";
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static EXPRESSION_LIMIT: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(MAX_EXPRESSIONS) };
+}
+
+/// The limit in force: `MAX_EXPRESSIONS` (a test of this crate may lower it).
+fn max_expressions() -> usize {
+    #[cfg(test)]
+    return EXPRESSION_LIMIT.get();
+    #[cfg(not(test))]
+    MAX_EXPRESSIONS
+}
+
 impl From<pyvalue::PyError> for Raised {
     /// A value-layer constructor's exception, unchanged.
     fn from(error: pyvalue::PyError) -> Self {
@@ -6533,6 +6555,9 @@ mod builder {
                         "Unsupported contextual expression variant.",
                     ));
                 };
+                if self.expressions.len() == max_expressions() {
+                    return Err(Raised::new(TOO_LARGE, "The plan has too many expressions."));
+                }
                 self.expressions.push(value);
                 for (position, child) in children.into_iter().enumerate() {
                     self.operands

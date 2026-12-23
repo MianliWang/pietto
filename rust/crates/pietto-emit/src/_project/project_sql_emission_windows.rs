@@ -1144,7 +1144,7 @@ pub fn independent_arguments(
         }
         let literal = match role {
             "value" if matches!(item.expression, Expr::LiteralExpr(_)) => {
-                return refuse("PIE-B1001", "window_value_not_admitted");
+                return refuse("PIE-B1003", "window_value_not_admitted");
             }
             "value" => {
                 let read = ports.get(&0).and_then(|r#use| {

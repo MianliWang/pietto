@@ -497,8 +497,12 @@ other targets. `columns` is 2,000 and `parameters` 32,766 (*derived*), the
 build's `MAX_COLUMN` and `MAX_VARIABLE_NUMBER`. An expression of the SQL AST
 nests at most 500 levels deep (*derived*), half the build's
 `MAX_EXPR_DEPTH=1000`, a margin for the nodes that SQLite adds, such as
-`COLLATE`. A statement joins at most 64 inputs, the build's limit of tables
-in one join. `resource_limits` may only lower the first five.
+`COLLATE`. SQLite adds the condition of each JOIN, and each part of a HAVING
+without an aggregate, to the WHERE. That one condition nests at most 980
+levels (*derived*), and a statement past it is BLOCKED with `PIE-B1007`
+`generated_structure_limit_exceeded`. A statement joins at most 64 inputs, the
+build's limit of tables in one join. `resource_limits` may only lower the first
+five.
 
 ## SQL
 
@@ -781,7 +785,7 @@ table in it.
 | 17 | `PIE-B1004`; `PIE-B1005` | `operator_environment_premise_missing`; `operator_environment_premise_mismatch` | The statement-scope premise is needed and missing; it has another value than `"builtin_only"` | The statement | By the premise rule |
 | 18 | `PIE-B1004`; `PIE-B1005` | `parameter_protocol_premise_missing`; `parameter_protocol_premise_mismatch` | The statement-scope premise is missing; it has another value than `"sqlite_prepared"` | The statement | By the premise rule |
 | 19 | `PIE-B1007` | `parameter_occurrence_limit_exceeded` | The placeholders exceed the `parameters` limit. Each repeat in a [check of a `Float` result](#checked-float-results) counts | The statement | Existing |
-| 20 | `PIE-B1007` | `generated_structure_limit_exceeded` | A read source or the result has more columns than the `columns` limit, the statement joins more than 64 inputs, or the SQL AST that the adapter will build has more nodes than `nodes` or an expression deeper than 500 levels, counted from the plan. A `Float` operation counts as three levels, and an `and` or `or` with one in its right operand, or a range with one in its upper bound, as two | The statement | Existing |
+| 20 | `PIE-B1007` | `generated_structure_limit_exceeded` | A read source or the result has more columns than the `columns` limit, the statement joins more than 64 inputs, or the SQL AST that the adapter will build has more nodes than `nodes` or an expression deeper than 500 levels, or a WHERE deeper than 980 levels with the JOIN conditions and the HAVING parts that SQLite adds to it, counted from the plan. A `Float` operation counts as three levels, and an `and` or `or` with one in its right operand, or a range with one in its upper bound, as two | The statement | Existing |
 | 21 | `PIE-B1006` | `requirement_conflict` | As on the other targets | As today | Existing |
 | 22 | `PIE-B1006` | `requirement_enforcement_missing` | As on the other targets | As today | Existing |
 | 23 | `PIE-B1001` | `source_family_mismatch` | A read source is not a `sqlite.table` source | The source | Existing |

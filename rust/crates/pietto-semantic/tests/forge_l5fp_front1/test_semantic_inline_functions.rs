@@ -5,7 +5,9 @@ use std::sync::Arc;
 use indexmap::IndexMap;
 use pietto_ast::ast_nodes::{Definition, Expr, LiteralValue, Node};
 use pietto_semantic::semantic::constants::substitute_constants;
-use pietto_semantic::semantic::inline_functions::{_tree_nodes, inline_functions};
+use pietto_semantic::semantic::inline_functions::{
+    _MAX_EXPANDED_NODES, _tree_nodes, inline_functions,
+};
 
 /// tests/test_semantic_inline_functions.py::test_scalar_def_does_not_consume_same_named_row_predicate
 ///
@@ -37,6 +39,7 @@ fn test_scalar_def_does_not_consume_same_named_row_predicate() {
         &IndexMap::new(),
         &IndexMap::new(),
         None,
+        &std::cell::Cell::new(0),
     );
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     let Definition::QueryDef(output) = ast.get(result).definitions[0] else {
@@ -168,6 +171,7 @@ fn reads_of_a_text_constant_share_its_text() {
         &none,
         &IndexMap::new(),
         None,
+        &std::cell::Cell::new(0),
     );
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     let texts: Vec<&Arc<str>> = _tree_nodes(&ast, script.raw())
@@ -182,4 +186,54 @@ fn reads_of_a_text_constant_share_its_text() {
         .collect();
     assert_eq!(texts.len(), 3);
     assert!(texts.iter().all(|text| Arc::ptr_eq(text, texts[0])));
+}
+
+/// The nodes that expansions add to an input have one count: the call that passes the limit is
+/// refused, no later one is reported or expanded, and what stands before it fits.
+#[test]
+fn the_expansions_of_an_input_are_counted_together() {
+    for (name, call, nodes) in [("def twice", "twice(id)", 2), ("max", "max(id, 2)", 4)] {
+        let source = format!(
+            "def twice(x: Int) -> Int: return x + x\nquery q:\n    from rows\n    select:\n        \
+             a = {call}\n        b = {call}\n        c = {call}\n        d = {call}\n"
+        );
+        for (before, line) in [
+            (4 * nodes, None),
+            (4 * nodes - 1, Some(8)),
+            (nodes - 1, Some(5)),
+        ] {
+            let parsed = pietto_syntax::parser_api::parse_source(&source, None);
+            let mut ast = parsed.nodes;
+            let script = parsed.ast.expect("a script");
+            let scope =
+                pietto_semantic::_builtin_shadows::builtin_shadows(&ast, &[], [], &[script]);
+            let expanded = std::cell::Cell::new(_MAX_EXPANDED_NODES - before);
+            let (_, diagnostics) = inline_functions(
+                &mut ast,
+                &scope,
+                script,
+                None,
+                &IndexMap::new(),
+                &IndexMap::new(),
+                None,
+                &expanded,
+            );
+            let found: Vec<_> = (diagnostics.iter())
+                .map(|d| {
+                    (
+                        d.code.as_str(),
+                        d.location.line,
+                        d.message.as_str().expect("UTF-8"),
+                    )
+                })
+                .collect();
+            let message = format!(
+                "With the expansion of {name}, the def, max and min calls and the check conditions of this input add more than 1000000 expression nodes, the most that one file or project may add"
+            );
+            let want: Vec<_> = (line.iter())
+                .map(|line| ("PIE-S2399", *line, message.as_str()))
+                .collect();
+            assert_eq!(found, want, "{name}: {before} left");
+        }
+    }
 }

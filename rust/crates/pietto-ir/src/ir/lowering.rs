@@ -6,8 +6,9 @@
 //! Python's argument evaluation order, so the first failure is Python's.
 #![allow(clippy::too_many_arguments, clippy::type_complexity)] // Python signatures kept (RS-6)
 
-use std::collections::BTreeSet;
-use std::sync::{Arc, LazyLock};
+use std::collections::{BTreeSet, HashMap};
+use std::ops::Deref;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use indexmap::IndexMap;
 use pietto_ast::ast_nodes::{
@@ -44,14 +45,66 @@ use crate::py::{
 
 /// `Mapping[str, RowField]`.
 pub type FieldMap = IndexMap<String, Arc<RowField>>;
-/// `Mapping[str, Expression]`: the `let:` bindings a relation expands.
-pub type LetExpansions = IndexMap<String, Expr>;
+/// `Mapping[str, Expression]`: the `let:` bindings a relation expands. The row-level reads of
+/// one binding share its lowered value, which holds no window and no aggregate call: a copy for
+/// each read would take memory for the size of the value times its reads.
+#[derive(Debug, Default)]
+pub struct LetExpansions {
+    bindings: IndexMap<String, Expr>,
+    values: Mutex<LetValues>,
+}
+
+/// The lowered values of a relation's `let:` bindings over one set of join reads. The input
+/// fields and the qualifier are the relation's, the same for each read.
+#[derive(Debug, Default)]
+struct LetValues {
+    reads: Option<Arc<JoinReads>>,
+    lowered: HashMap<String, ExpressionIR>,
+}
+
+impl Deref for LetExpansions {
+    type Target = IndexMap<String, Expr>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.bindings
+    }
+}
+
+impl FromIterator<(String, Expr)> for LetExpansions {
+    fn from_iter<T: IntoIterator<Item = (String, Expr)>>(bindings: T) -> Self {
+        Self {
+            bindings: bindings.into_iter().collect(),
+            values: Mutex::default(),
+        }
+    }
+}
+
+impl LetExpansions {
+    /// The values that reads in `env` share. A read of an unknown row or inside an `any()` test
+    /// depends on where it stands and shares nothing.
+    fn values(&self, env: &Env<'_>) -> Option<MutexGuard<'_, LetValues>> {
+        let reads = match (env.fields, env.join_reads) {
+            (Fields::Unknown(_), _) | (_, Some(JoinReadsOrAnyReads::AnyReads(_))) => return None,
+            (_, Some(JoinReadsOrAnyReads::JoinReads(reads))) => Some(reads),
+            (_, None) => None,
+        };
+        let mut values = self.values.lock().unwrap_or_else(PoisonError::into_inner);
+        if values.reads.as_ref().map(Arc::as_ptr) != reads.map(Arc::as_ptr) {
+            *values = LetValues {
+                reads: reads.cloned(),
+                lowered: HashMap::new(),
+            };
+        }
+        Some(values)
+    }
+}
+
 /// `Mapping[str, ExpressionIR]`: grouped window inputs by name.
 pub type WindowInputs = IndexMap<String, ExpressionIR>;
 
 /// `{}` for a `fields`, `let_expansions` or `window_input_expressions` given as None.
 pub static EMPTY_FIELDS: LazyLock<FieldMap> = LazyLock::new(IndexMap::new);
-pub static EMPTY_LETS: LazyLock<LetExpansions> = LazyLock::new(IndexMap::new);
+pub static EMPTY_LETS: LazyLock<LetExpansions> = LazyLock::new(LetExpansions::default);
 pub static EMPTY_WINDOW_INPUTS: LazyLock<WindowInputs> = LazyLock::new(IndexMap::new);
 
 /// The exceptions IR lowering raises.
@@ -130,7 +183,7 @@ pub(crate) fn static_value(value: &LiteralValue) -> StaticValue {
         ),
         LiteralValue::Float(value) => StaticValue::Float(*value),
         LiteralValue::Decimal(value) => StaticValue::Decimal(value.clone()),
-        LiteralValue::Str(value) => StaticValue::Str(value.to_string()),
+        LiteralValue::Str(value) => StaticValue::Str(value.clone()),
         LiteralValue::Date(date) => StaticValue::Date(
             i32::from(date.year),
             u32::from(date.month),
@@ -1452,9 +1505,19 @@ pub fn _lower_expr_node(
             if !semantic_model.expression_value_types.contains_key(expanded) {
                 return Err(let_error(*expanded, "let binding expression value type"));
             }
-            let mut stack = let_stack.clone();
-            stack.insert(name.clone());
-            let lowered = _lower_expr_node(ast, *expanded, semantic_model, env, &stack)?;
+            let shared = (env.let_expansions.values(&env))
+                .and_then(|values| values.lowered.get(name).cloned());
+            let lowered = if let Some(shared) = shared {
+                shared
+            } else {
+                let mut stack = let_stack.clone();
+                stack.insert(name.clone());
+                let lowered = _lower_expr_node(ast, *expanded, semantic_model, env, &stack)?;
+                if let Some(mut values) = env.let_expansions.values(&env) {
+                    values.lowered.insert(name.clone(), lowered.clone());
+                }
+                lowered
+            };
             // Each read copies the let's value: a `None` is of the type its
             // read takes, as an inline `None` there is (D-12).
             if let ExpressionIR::LiteralIR(literal) = &lowered

@@ -30,7 +30,7 @@ pub enum StaticValue {
     Float(f64),
     /// A number written with a dot, its digits as written; its value is `binary64`.
     Decimal(pyvalue::decimal::PyDecimal),
-    Str(String),
+    Str(std::sync::Arc<str>),
     /// `datetime.date` as (year, month, day).
     Date(i32, u32, u32),
     /// A naive `datetime.datetime` (a `Timestamp` constant's value).

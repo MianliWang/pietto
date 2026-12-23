@@ -755,7 +755,7 @@ pub const WORDS: &[Word] = &[
     word("window_signature_not_admitted", &["PIE-B1003"], &[]),
     word("window_sum_frame_not_admitted", &["PIE-B1003"], &[]),
     word("window_value_argument_type_missing", &["PIE-B1004"], &[]),
-    word("window_value_not_admitted", &["PIE-B1001"], &[]),
+    word("window_value_not_admitted", &["PIE-B1003"], &[]),
     word("window_value_out_of_range", &["PIE-B1002"], &[]),
     word("workspace_budget_mismatch", &[], &["PIE-R1002"]),
     word("workspace_budget_missing", &[], &["PIE-R1001"]),

@@ -324,10 +324,11 @@ finds for that output. Any difference, a missing field as well as an extra one,
 is BLOCKED with `PIE-B1008` `internal_lineage_mismatch` at the statement: a
 defect in Pietto, in the plan or in the lineage; please report it. Rows are not
 compared, and a single file, which has no plan, is not checked. The comparison
-builds no lineage document and does not check the `values` of one: it finds the
+builds no lineage document and does not read the `values` of one: it finds the
 source fields of each column once, for all its readers and all statements of a
 batch, so that its work grows with the length of the project's text and of the
-plan.
+plan. Pietto's own tests hold those fields equal to the leaves in the document's
+`values`.
 
 ## Example
 

@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use pietto_ast::ast_nodes::{Ast, Definition, Expr, FieldValue, NodeId};
+use pietto_syntax::parser_api::parse_project_source;
 
 use crate::forge_l5fp_front1::common::{as_written, parsed, script, value};
 
@@ -19,6 +20,24 @@ fn expression_nodes(ast: &Ast, root: NodeId) -> Vec<NodeId> {
         );
     }
     nodes
+}
+
+/// The files of a project share the count, and only a chain in another's copy takes from it.
+#[test]
+fn nested_chains_take_from_the_count_they_are_given() {
+    let mut left = 2;
+    let mut read = |operand: &str| {
+        let source = format!("type T = Int ensure 0 < {operand} < 9\n");
+        let found = parse_project_source(&source, None, &mut left).diagnostics;
+        (found.len(), left)
+    };
+    assert_eq!(read("coalesce(value, value + 1)"), (0, 2));
+    // Of the four times that `value` is written, one is a copy inside the outer copy.
+    let nested = "(1 if 0 < value < 9 else 2)";
+    assert_eq!(read(nested), (0, 1));
+    assert_eq!(read(nested), (0, 0));
+    assert_eq!(read(nested), (1, 0));
+    assert_eq!(read("value"), (0, 0));
 }
 
 /// tests/test_parser_scalar_expressions.py::test_a_comparison_chain_copies_each_inner_operand_as_a_new_occurrence

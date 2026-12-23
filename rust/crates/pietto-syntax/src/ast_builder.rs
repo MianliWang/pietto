@@ -149,6 +149,12 @@ pub struct B<'c, 'a> {
     /// A shared shape name becomes one owned string per role. Bound the extra copies
     /// across the file before allocating them, independently of explicit annotations.
     shared_shape_bytes_left: usize,
+    /// The expressions that chains inside the copy of another chain may still write again, in
+    /// every file of a project together. Each level doubles them, so 20 levels hold a million.
+    /// The one copy that a chain in no other makes is as long as its text, and is not counted.
+    chain_expressions_left: &'c mut usize,
+    /// Whether the visit is in a copy that a chain makes inside another chain's copy.
+    nested_copy: bool,
     // Recursive sugar may expand well beyond the number of authored tokens.
     recursive_budget: recursive::Budget,
     /// The private 0.1.4 reader: a bare type is IMPLICIT and a `def` type states it.
@@ -161,7 +167,12 @@ pub struct B<'c, 'a> {
 }
 
 impl<'c, 'a> B<'c, 'a> {
-    pub fn new(c: &'c Cst<'a>, path: Option<&pyvalue::PyStr>, legacy: bool) -> Self {
+    pub fn new(
+        c: &'c Cst<'a>,
+        path: Option<&pyvalue::PyStr>,
+        legacy: bool,
+        chain_expressions_left: &'c mut usize,
+    ) -> Self {
         B {
             c,
             legacy,
@@ -173,6 +184,8 @@ impl<'c, 'a> B<'c, 'a> {
             occurrence: 0,
             copies: 0,
             shared_shape_bytes_left: crate::parser_api::_MAX_SOURCE_UTF8_BYTES,
+            chain_expressions_left,
+            nested_copy: false,
             recursive_budget: recursive::Budget::default(),
         }
     }
@@ -2174,6 +2187,16 @@ impl<'c, 'a> B<'c, 'a> {
             self.deep = Some(start);
             return Err(self.err("", start));
         }
+        if self.nested_copy {
+            let limit = crate::parser_api::MAX_CHAIN_EXPRESSIONS;
+            let left = self.chain_expressions_left.checked_sub(1);
+            *self.chain_expressions_left = left.ok_or_else(|| {
+                self.err(
+                    &format!("Nested comparison chains write their inner operands again as more than {limit} expressions, the most in one file or project; compute an inner operand in an earlier table."),
+                    start,
+                )
+            })?;
+        }
         if TRACING.load(std::sync::atomic::Ordering::Relaxed) {
             let rule = self.c.rule_of(n);
             TRACE
@@ -2289,11 +2312,12 @@ impl<'c, 'a> B<'c, 'a> {
         Ok(result)
     }
     fn copy(&mut self, n: u32) -> BR<J> {
-        let outer = self.occurrence;
+        let outer = (self.occurrence, self.nested_copy);
+        self.nested_copy = self.occurrence != 0;
         self.copies += 1;
         self.occurrence = self.copies;
         let r = self.visit(n);
-        self.occurrence = outer;
+        (self.occurrence, self.nested_copy) = outer;
         r
     }
     fn comparison(&mut self, n: u32) -> BR<J> {
@@ -2837,7 +2861,7 @@ query q:
             _ => node.kids.clear(),
         }
         let cst = tree.cst();
-        let Err(error) = B::new(&cst, None, false).script(ParseTree::ROOT) else {
+        let Err(error) = B::new(&cst, None, false, &mut 0).script(ParseTree::ROOT) else {
             panic!("incomplete rule {rule} built an AST");
         };
         assert_eq!(error.message, "Incomplete syntax tree.");

@@ -3342,3 +3342,15 @@ fn a_sqlite_float_check_has_the_word_of_its_cause() {
         assert_eq!(other.as_deref(), Some("SQLITE_ERRORCODE_2"));
     }
 }
+
+/// A driver can have read every row when the consumer closes: nothing failed. A run that ends
+/// without a failure, an early close or a complete delivery still says that it failed.
+#[test]
+fn a_run_closed_after_its_last_read_stopped_early() {
+    let end = |delivery| {
+        let outcome = ("EOF", "ROLLBACK_ACK", delivery, "CLEAN");
+        pietto_execution::execution::_handle::_end(true, false, None, None, outcome, false)
+    };
+    assert_eq!(end("INCOMPLETE"), "STOPPED_EARLY");
+    assert_eq!(end("COMPLETE"), "FAILED");
+}

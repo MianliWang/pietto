@@ -1,6 +1,8 @@
 //! [`PyStr`]: a Python `str`, lone surrogates included.
 
 use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 /// A Python `str`: a sequence of code points U+0000..=U+10FFFF, surrogates
 /// included (Pietto gets them from `surrogateescape` argv and paths, and from
@@ -23,7 +25,77 @@ use std::fmt;
 /// ```
 #[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PyStr {
-    bytes: Vec<u8>,
+    bytes: Bytes,
+}
+
+/// The bytes of a [`PyStr`], compared as such. A text literal's are shared with its AST node: a
+/// `def` that holds a long one may be called many times.
+#[derive(Clone)]
+enum Bytes {
+    Own(Vec<u8>),
+    Shared(Arc<str>),
+}
+
+impl Bytes {
+    /// The bytes to append to: copied first when they are shared.
+    fn own(&mut self) -> &mut Vec<u8> {
+        if let Self::Shared(text) = self {
+            *self = Self::Own(text.as_bytes().to_vec());
+        }
+        match self {
+            Self::Own(bytes) => bytes,
+            Self::Shared(_) => unreachable!("owned above"),
+        }
+    }
+}
+
+impl std::ops::Deref for Bytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Own(bytes) => bytes,
+            Self::Shared(text) => text.as_bytes(),
+        }
+    }
+}
+
+impl Default for Bytes {
+    fn default() -> Self {
+        Self::Own(Vec::new())
+    }
+}
+
+impl PartialEq for Bytes {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl Eq for Bytes {}
+
+impl PartialOrd for Bytes {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Bytes {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (**self).cmp(&**other)
+    }
+}
+
+impl Hash for Bytes {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (**self).hash(state);
+    }
+}
+
+impl From<Vec<u8>> for Bytes {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::Own(bytes)
+    }
 }
 
 /// A code point outside U+0000..=U+10FFFF, or bytes that are not generalized
@@ -62,7 +134,7 @@ impl PyStr {
         while i < bytes.len() {
             i += sequence_len(&bytes[i..]).ok_or(InvalidCodePoint)?;
         }
-        Ok(Self { bytes: bytes.to_vec() })
+        Ok(Self { bytes: bytes.to_vec().into() })
     }
 
     /// The bytes `s.encode("utf-8", "surrogatepass")` would give.
@@ -107,7 +179,7 @@ impl PyStr {
     /// When `cp` is above U+10FFFF.
     pub fn push(&mut self, cp: u32) {
         assert!(cp <= 0x10FFFF, "code point out of range");
-        let b = &mut self.bytes;
+        let b = self.bytes.own();
         match cp {
             0..=0x7F => b.push(cp as u8),
             0x80..=0x7FF => b.extend_from_slice(&[0xC0 | (cp >> 6) as u8, 0x80 | (cp & 0x3F) as u8]),
@@ -127,7 +199,7 @@ impl PyStr {
 
     /// Append a Rust string.
     pub fn push_str(&mut self, s: &str) {
-        self.bytes.extend_from_slice(s.as_bytes());
+        self.bytes.own().extend_from_slice(s.as_bytes());
     }
 
     /// `needle in self`: generalized UTF-8 is self-synchronizing, so a byte search finds
@@ -135,7 +207,7 @@ impl PyStr {
     /// join to).
     #[must_use]
     pub fn contains(&self, needle: &PyStr) -> bool {
-        needle.bytes.is_empty() || self.bytes.windows(needle.bytes.len()).any(|w| w == needle.bytes)
+        needle.bytes.is_empty() || self.bytes.windows(needle.bytes.len()).any(|w| w == &*needle.bytes)
     }
 
     /// `self.startswith(prefix)` (a byte test, exact on generalized UTF-8).
@@ -153,13 +225,13 @@ impl PyStr {
     /// `self.removesuffix(suffix)` when `self` ends with it.
     #[must_use]
     pub fn strip_suffix(&self, suffix: &str) -> Option<PyStr> {
-        self.bytes.strip_suffix(suffix.as_bytes()).map(|bytes| Self { bytes: bytes.to_vec() })
+        self.bytes.strip_suffix(suffix.as_bytes()).map(|bytes| Self { bytes: bytes.to_vec().into() })
     }
 
     /// `self.removeprefix(prefix)` when `self` starts with it.
     #[must_use]
     pub fn strip_prefix(&self, prefix: &str) -> Option<PyStr> {
-        self.bytes.strip_prefix(prefix.as_bytes()).map(|bytes| Self { bytes: bytes.to_vec() })
+        self.bytes.strip_prefix(prefix.as_bytes()).map(|bytes| Self { bytes: bytes.to_vec().into() })
     }
 
     /// `self.split(sep, 1)` when `sep` occurs: the text before and after its first occurrence.
@@ -167,7 +239,10 @@ impl PyStr {
     pub fn split_once(&self, sep: &str) -> Option<(PyStr, PyStr)> {
         let sep = sep.as_bytes();
         let at = self.bytes.windows(sep.len()).position(|w| w == sep)?;
-        Some((Self { bytes: self.bytes[..at].to_vec() }, Self { bytes: self.bytes[at + sep.len()..].to_vec() }))
+        Some((
+            Self { bytes: self.bytes[..at].to_vec().into() },
+            Self { bytes: self.bytes[at + sep.len()..].to_vec().into() },
+        ))
     }
 
     /// `self.split(sep)` for an ASCII `sep`: a byte split, exact because no ASCII byte occurs
@@ -182,7 +257,7 @@ impl PyStr {
     /// ```
     pub fn split_ascii(&self, sep: u8) -> impl Iterator<Item = PyStr> + '_ {
         assert!(sep.is_ascii(), "an ASCII separator");
-        self.bytes.split(move |&byte| byte == sep).map(|part| Self { bytes: part.to_vec() })
+        self.bytes.split(move |&byte| byte == sep).map(|part| Self { bytes: part.to_vec().into() })
     }
 
     /// `sep.join(items)`.
@@ -200,7 +275,7 @@ impl PyStr {
 
     /// Append another `PyStr`.
     pub fn push_pystr(&mut self, s: &PyStr) {
-        self.bytes.extend_from_slice(&s.bytes);
+        self.bytes.own().extend_from_slice(&s.bytes);
     }
 }
 
@@ -213,7 +288,7 @@ impl From<&str> for PyStr {
     /// assert!(PyStr::from_code_points([0xDC80]).unwrap() != "\u{10dc80}");
     /// ```
     fn from(s: &str) -> Self {
-        Self { bytes: s.as_bytes().to_vec() }
+        Self { bytes: s.as_bytes().to_vec().into() }
     }
 }
 
@@ -231,38 +306,56 @@ impl From<&String> for PyStr {
 
 impl From<String> for PyStr {
     fn from(s: String) -> Self {
-        Self { bytes: s.into_bytes() }
+        Self { bytes: s.into_bytes().into() }
+    }
+}
+
+impl From<&Arc<str>> for PyStr {
+    /// The same text, shared until one of its holders appends to it.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// let text: Arc<str> = "ab".into();
+    /// let mut longer = pyvalue::PyStr::from(&text);
+    /// let same = longer.clone();
+    /// assert_eq!(Arc::strong_count(&text), 3);
+    /// longer.push_str("c");
+    /// assert_eq!((longer.as_str(), same.as_str()), (Some("abc"), Some("ab")));
+    /// assert!(same == pyvalue::PyStr::from("ab") && same < longer);
+    /// ```
+    fn from(s: &Arc<str>) -> Self {
+        Self { bytes: Bytes::Shared(s.clone()) }
     }
 }
 
 /// Equal when the bytes are: a `PyStr` holding a surrogate equals no `&str`.
 impl PartialEq<str> for PyStr {
     fn eq(&self, other: &str) -> bool {
-        self.bytes == other.as_bytes()
+        *self.bytes == *other.as_bytes()
     }
 }
 
 impl PartialEq<&str> for PyStr {
     fn eq(&self, other: &&str) -> bool {
-        self.bytes == other.as_bytes()
+        *self.bytes == *other.as_bytes()
     }
 }
 
 impl PartialEq<String> for PyStr {
     fn eq(&self, other: &String) -> bool {
-        self.bytes == other.as_bytes()
+        *self.bytes == *other.as_bytes()
     }
 }
 
 impl PartialEq<PyStr> for String {
     fn eq(&self, other: &PyStr) -> bool {
-        self.as_bytes() == other.bytes
+        *self.as_bytes() == *other.bytes
     }
 }
 
 impl PartialEq<PyStr> for str {
     fn eq(&self, other: &PyStr) -> bool {
-        self.as_bytes() == other.bytes
+        *self.as_bytes() == *other.bytes
     }
 }
 

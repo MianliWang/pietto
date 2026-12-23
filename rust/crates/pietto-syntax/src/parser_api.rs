@@ -32,6 +32,9 @@ pub const _MAX_SOURCE_UTF8_BYTES: usize = 1_048_576;
 /// py: `parser_api.py:46`
 pub const _MAX_NON_EOF_TOKENS: usize = 200_000;
 
+/// The most expressions that the nested comparison chains of one file or project write again.
+pub const MAX_CHAIN_EXPRESSIONS: usize = 200_000;
+
 /// py: `parser_api.py:75` — the AST and structured diagnostics of a parse.
 ///
 /// `nodes` is the arena `ast` names (blueprint 3.6). `source` is the text
@@ -113,6 +116,17 @@ pub fn parse_source(source: &str, path: Option<StrOrPath<'_>>) -> ParseResult {
     _parse_contained(source, path, Reading::MODERN, None)
 }
 
+/// [`parse_source`] of one file of a project, whose files start with one count of
+/// [`MAX_CHAIN_EXPRESSIONS`] and take what they write again from it.
+pub fn parse_project_source(
+    source: &str,
+    path: Option<StrOrPath<'_>>,
+    chain_expressions_left: &mut usize,
+) -> ParseResult {
+    let path = source_path(path);
+    contained(source, path, Reading::MODERN, None, chain_expressions_left)
+}
+
 /// `parse_source(source).diagnostics` of a Python `str` (`pietto._native.parse_source`).
 /// The parser reads a Rust `str`, so each lone surrogate is read as a private-use character
 /// that `source` does not hold, then put back in the messages and suggestions: the grammar
@@ -190,7 +204,8 @@ pub fn _parse_contained(
     reading: Reading,
     trees: Option<&mut Vec<ParseTree>>,
 ) -> ParseResult {
-    contained(source, source_path(path), reading, trees)
+    let path = source_path(path);
+    contained(source, path, reading, trees, &mut { MAX_CHAIN_EXPRESSIONS })
 }
 
 /// py: `parser_api.py:892` — read and parse a UTF-8 Pietto source file; the
@@ -200,7 +215,8 @@ pub fn parse_file(path: &pyvalue::PyStr) -> Result<ParseResult, ReadError> {
         return Ok(size_failure_result(path));
     };
     let path = source_path(Some(StrOrPath::Path(path)));
-    let mut parsed = contained(&source, path, Reading::MODERN, None);
+    let mut left = MAX_CHAIN_EXPRESSIONS;
+    let mut parsed = contained(&source, path, Reading::MODERN, None, &mut left);
     parsed.source = Some(source);
     Ok(parsed)
 }
@@ -254,13 +270,19 @@ fn contained(
     path: Option<pyvalue::PyStr>,
     reading: Reading,
     trees: Option<&mut Vec<ParseTree>>,
+    chain_expressions_left: &mut usize,
 ) -> ParseResult {
     if source.len() > _MAX_SOURCE_UTF8_BYTES {
         return result(Outcome::failed(vec![size_failure()]), path);
     }
     let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     let parse = move || {
-        let mut outcome = _parse_source(path.as_ref(), source.to_owned(), true, reading);
+        let mut outcome = _parse_source(
+            path.as_ref(),
+            source.to_owned(),
+            Some(chain_expressions_left),
+            reading,
+        );
         if let (Some(trees), Some(nodes)) = (trees, outcome.tree.take()) {
             trees.push(ParseTree {
                 nodes,
@@ -442,11 +464,12 @@ fn indentation_character(t: &Tok, src: &str) -> Option<char> {
         .filter(|&c| c == '\u{b}' || c == '\u{c}' || is_zs(c))
 }
 
-/// py: `parser_api.py:237`; without `build` it stops once the parser has its tokens.
+/// py: `parser_api.py:237`; without `build`, the count of the nested chains' expressions left
+/// ([`MAX_CHAIN_EXPRESSIONS`]), it stops once the parser has its tokens.
 pub fn _parse_source(
     path: Option<&pyvalue::PyStr>,
     src: String,
-    build: bool,
+    build: Option<&mut usize>,
     reading: Reading,
 ) -> Outcome {
     let lexed = lex(&src, _MAX_NON_EOF_TOKENS);
@@ -594,8 +617,16 @@ pub fn _parse_source(
         diags: Vec::new(),
         src,
     };
-    if build {
-        finish(path, &mut outcome, diagnostics, causes, starts, reading);
+    if let Some(chain_expressions_left) = build {
+        finish(
+            path,
+            &mut outcome,
+            diagnostics,
+            causes,
+            starts,
+            reading,
+            chain_expressions_left,
+        );
     } else {
         outcome.diags = source_ordered(diagnostics);
     }
@@ -989,6 +1020,7 @@ pub fn finish(
     causes: Vec<Diag>,
     starts: Vec<usize>,
     reading: Reading,
+    chain_expressions_left: &mut usize,
 ) {
     let tokens = out
         .ptoks
@@ -1112,7 +1144,7 @@ pub fn finish(
             return;
         }
     };
-    let mut b = B::new(&c, path, !reading.modern);
+    let mut b = B::new(&c, path, !reading.modern, chain_expressions_left);
     let built = b.script(root);
     if let Some(deepest) = b.deep {
         out.diags = vec![_recursion_diagnostic(

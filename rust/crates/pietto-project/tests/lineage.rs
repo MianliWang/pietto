@@ -1276,6 +1276,30 @@ query report:\n    from shop_plants\n    select:\n        shop_id\n        lates
 }
 
 #[test]
+fn each_operand_and_each_collected_column_is_a_value_of_the_document() {
+    // `project_relations` compares each output's values with what emission compares.
+    let text = "shape Row:\n    id: Int\n    n: Int\n\
+source a: Row = postgres.table(\"a\")\nsource b: Row = postgres.table(\"b\")\nsource c: Row = postgres.table(\"c\")\n\
+query of_a:\n    from a\n    select:\n        k = id\n\
+query of_b:\n    from b\n    select:\n        k = n\n\
+query of_c:\n    from c\n    select:\n        k = id\n\
+query three:\n    union all of_a, of_b, of_c\n\
+query gathered:\n    let own:\n        capture c\n        from a\n        where a.n == c.n\n        select:\n            id\n            other = n\n        order by id\n    from c\n    select:\n        id\n        items = collect own\n\
+query joined:\n    let own:\n        capture c\n        from a\n        where a.n == c.n\n        select:\n            total = n + c.id\n    from c\n    let o = own\n    cross join o\n    select:\n        id = c.id\n        total = o.total\n";
+    let relations = project_relations("operand-values", text);
+    let leaves = |name: &str, output: usize| -> BTreeSet<String> {
+        let output = &relation(&relations, name).outputs[output];
+        (output.values.iter())
+            .filter_map(|value| value.leaf.as_ref())
+            .map(|leaf| format!("{}.{}", leaf.source, leaf.field))
+            .collect()
+    };
+    assert_eq!(Vec::from_iter(leaves("three", 0)), ["a.id", "b.n", "c.id"]);
+    assert_eq!(Vec::from_iter(leaves("gathered", 1)), ["a.id", "a.n"]);
+    assert_eq!(Vec::from_iter(leaves("joined", 1)), ["a.n", "c.id"]);
+}
+
+#[test]
 fn a_collect_keeps_the_order_of_the_relation_it_collects() {
     // The collected value keeps the ORDER BY of the relation it collects (PIE-S2804).
     let text = "shape Row:\n    id: Int\nshape Order:\n    id: Int\n    total: Int\n    created_at: Int\n\

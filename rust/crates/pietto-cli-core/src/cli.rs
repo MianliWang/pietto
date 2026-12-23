@@ -1373,7 +1373,7 @@ fn file_ir(blocks: &FileRelations) -> FileRelationsIR {
             StaticValue::Int(i128::from(cell.as_i64().expect("checked VALUES integer")))
         }
         ProjectValuesLiteral::Float(v) => StaticValue::Float(*v),
-        ProjectValuesLiteral::Str(v) => StaticValue::Str(v.clone()),
+        ProjectValuesLiteral::Str(v) => StaticValue::Str(v.as_str().into()),
     };
     FileRelationsIR {
         locals: blocks.locals.keys().cloned().collect(),

@@ -56,6 +56,16 @@ check positive_net:
 
 # Each a check refused where it stands, with (code, line, column) after MODEL's 16 lines.
 INVALID = {
+    # Each condition reads the value 1,100 times, and each read is a copy of it.
+    "expansion": (
+        "".join(
+            f"\ncheck {name}:\n    from orders\n"
+            f"    select v = coalesce({', '.join(['o_total'] * 1000)})\n"
+            f"    ensure coalesce({', '.join(['v'] * 1100)}) > 0\n"
+            for name in "cd"
+        ),
+        [("PIE-S2399", 21, 12), ("PIE-S2399", 26, 12)],
+    ),
     "not_bool": (
         "\ncheck c:\n    from orders\n    ensure o_orderkey + 1\n",
         [("PIE-S2808", 20, 12)],

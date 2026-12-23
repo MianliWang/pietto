@@ -25,8 +25,8 @@ use crate::sql::expressions::{
 };
 use crate::sql::joins::{JoinTarget, POSTGRESQL, render_conjunction_sql, render_join_sql};
 use crate::sql::render::{
-    SqlResultOf, from_py_error, quote_identifier, quote_qualified_identifier, render_literal,
-    value_error, write_items,
+    SqlResultOf, dropped, from_py_error, quote_identifier, quote_qualified_identifier,
+    render_literal, value_error,
 };
 use crate::sql::window_strategy::{
     NamedWindowLoweringDecision, NamedWindowLoweringStrategy, WindowTargetDialect,
@@ -68,7 +68,7 @@ pub fn static_str(value: &StaticValue) -> String {
         StaticValue::Decimal(value) => pyvalue::float::repr(value.to_f64()),
         StaticValue::Date(year, month, day) => StaticValue::date_isoformat(*year, *month, *day),
         StaticValue::DateTime(value) => StaticValue::datetime_str(value),
-        StaticValue::Str(value) => value.clone(),
+        StaticValue::Str(value) => value.to_string(),
     }
 }
 
@@ -81,27 +81,26 @@ pub fn relation_expressions(relation: &RelationIR) -> Vec<ExpressionIR> {
         .collect()
 }
 
-/// The expressions of `roots` and below, in source order (Python pushes reversed children).
-pub fn source_order(roots: Vec<ExpressionIR>) -> Vec<ExpressionIR> {
-    let mut found = Vec::new();
+/// The expressions of `roots` and below, in source order (Python pushes reversed children). It
+/// goes through each read of a shared `let`, so a list of them all could fill the memory.
+pub fn source_order(roots: Vec<ExpressionIR>) -> impl Iterator<Item = ExpressionIR> {
     let mut pending: Vec<ExpressionIR> = roots.into_iter().rev().collect();
-    while let Some(item) = pending.pop() {
+    std::iter::from_fn(move || {
+        let item = pending.pop()?;
         pending.extend(item.nested_expressions().into_iter().rev().cloned());
-        found.push(item);
-    }
-    found
+        Some(item)
+    })
 }
 
 /// The expressions of `roots` and below in the order of a stack walk that pops the last
 /// pending value first and pushes children in order.
-pub fn mirrored_order(roots: Vec<ExpressionIR>) -> Vec<ExpressionIR> {
-    let mut found = Vec::new();
+pub fn mirrored_order(roots: Vec<ExpressionIR>) -> impl Iterator<Item = ExpressionIR> {
     let mut pending = roots;
-    while let Some(item) = pending.pop() {
+    std::iter::from_fn(move || {
+        let item = pending.pop()?;
         pending.extend(item.nested_expressions().into_iter().cloned());
-        found.push(item);
-    }
-    found
+        Some(item)
+    })
 }
 
 /// py: `sql/relations.py:54`: a minimal relation, defining the relations it reads as CTEs.
@@ -273,7 +272,7 @@ pub(crate) fn render_file_relation(
             )?
         ))
     });
-    let projection_sql = write_items(projections)?.join(",\n");
+    let projection_sql = projections.collect::<SqlResultOf<Vec<_>>>()?.join(",\n");
     let mut lines = vec![select_keyword(&relation).to_owned(), projection_sql];
     if join_lines.is_empty() {
         lines.push(format!(
@@ -317,7 +316,10 @@ pub(crate) fn render_file_relation(
                 _render_named_declaration(declaration, &decision.emission_declarations)?
             ))
         });
-        lines.extend(["WINDOW".to_owned(), write_items(declarations)?.join(",\n")]);
+        lines.extend([
+            "WINDOW".to_owned(),
+            declarations.collect::<SqlResultOf<Vec<_>>>()?.join(",\n"),
+        ]);
     }
     if !relation.order_by.is_empty() {
         let items = relation.order_by.iter().enumerate().map(|(index, item)| {
@@ -326,7 +328,10 @@ pub(crate) fn render_file_relation(
                 _render_order_item(item, positions.get(&index).copied())?
             ))
         });
-        lines.extend(["ORDER BY".to_owned(), write_items(items)?.join(",\n")]);
+        lines.extend([
+            "ORDER BY".to_owned(),
+            items.collect::<SqlResultOf<Vec<_>>>()?.join(",\n"),
+        ]);
     }
     if let Some(limit) = &relation.limit {
         lines.push(format!("LIMIT {}", _render_limit(limit.value)?));
@@ -359,7 +364,7 @@ pub fn _with_dependencies(
         .map(|(item, cte)| {
             if !Arc::ptr_eq(&cte, item) {
                 // A relation that refuses an output without an alias refuses here.
-                render_relation_sql(item, sources, relations, false)?;
+                dropped(|| render_relation_sql(item, sources, relations, false))?;
             }
             let sql_text = render_file_relation(&cte, sources, relations, false, blocks)?;
             Ok(format!(
@@ -367,7 +372,7 @@ pub fn _with_dependencies(
                 quote_identifier(&item.name)?
             ))
         });
-    let definitions = write_items(definitions)?;
+    let definitions = definitions.collect::<SqlResultOf<Vec<_>>>()?;
     if let Some((cte, table)) = hidden_table_read(relation, dependencies, sources, relations, false)
     {
         return Err(value_error(format!(
@@ -530,7 +535,10 @@ pub fn _render_qualify_relation_sql(
         let items = order_by
             .iter()
             .map(|item| Ok(format!("    {}", _render_order_item(item, None)?)));
-        lines.extend(["ORDER BY".to_owned(), write_items(items)?.join(",\n")]);
+        lines.extend([
+            "ORDER BY".to_owned(),
+            items.collect::<SqlResultOf<Vec<_>>>()?.join(",\n"),
+        ]);
     }
     if let Some(limit) = &relation.limit {
         lines.push(format!("LIMIT {}", _render_limit(limit.value)?));
@@ -852,7 +860,6 @@ pub fn _relation_uses_qualified_fields(relation: &RelationIR) -> bool {
 /// py: `sql/relations.py:622`: every scalar ANY read in the relation, in source order.
 pub fn _exists_reads(relation: &RelationIR) -> Vec<Arc<ExistsIR>> {
     source_order(relation_expressions(relation))
-        .into_iter()
         .filter_map(|item| match item {
             ExpressionIR::ExistsIR(exists) => Some(exists),
             _ => None,

@@ -20,7 +20,7 @@ pub const _EXTREMA: &[(&str, &str)] = &[("max", "<"), ("min", ">")];
 ///
 /// The one `occurrence_observer` sees the outer rebuild and every copy, as in
 /// Python (a `RefCell`: a copy runs inside the outer visit, never inside the
-/// outer observer).
+/// outer observer). `expanded` counts the nodes that the extrema add.
 ///
 /// # Panics
 /// When a rebuilt node's `__post_init__` raises, as `replace()` would.
@@ -28,10 +28,11 @@ pub fn normalize_float_calls(
     ast: &mut Ast,
     script: Id<Script>,
     occurrence_observer: Option<crate::semantic::inline_functions::OccurrenceObserver<'_>>,
+    expanded: &Cell<i64>,
 ) -> (Id<Script>, Vec<Arc<Diagnostic>>) {
     use crate::semantic::inline_functions::{
-        _MAX_EXPANSION_DEPTH, _MAX_EXPANSION_NODES, _diagnostic, _last_occurrence, _measure,
-        _ordered, _rebuild, _size_diagnostic, _tree_nodes,
+        _MAX_EXPANSION_DEPTH, _MAX_EXPANSION_NODES, _diagnostic, _expands, _last_occurrence,
+        _measure, _ordered, _rebuild, _size_diagnostic, _total_diagnostic, _tree_nodes,
     };
 
     let constructors = ["Float", "Text"];
@@ -151,6 +152,8 @@ pub fn normalize_float_calls(
         ))
     };
 
+    // Whether a call passed the limit of all expansions together.
+    let mut full = false;
     let mut normalize = |ast: &mut Ast, original: NodeId, rebuilt: NodeId| -> NodeId {
         let mut rebuilt = rebuilt;
         let named = ast
@@ -172,13 +175,22 @@ pub fn normalize_float_calls(
                 && node.arguments.len() == 2
                 && node.aggregate_order_by.is_empty()
             {
+                if full {
+                    return original;
+                }
                 let span = node.span.clone();
+                let before = occurrences.get();
                 let written = extremum(ast, call, operator);
                 // Each call writes its arguments out again, a nested call too, so
                 // a nest is bounded as a def's expansion is.
                 let size = _measure(ast, written);
                 if size.nodes > _MAX_EXPANSION_NODES || size.depth > _MAX_EXPANSION_DEPTH {
                     diagnostics.push(_size_diagnostic(ast, &name, size.nodes, size.depth, span));
+                    return original;
+                }
+                if !_expands(expanded, i64::from(occurrences.get() - before)) {
+                    full = true;
+                    diagnostics.push(_total_diagnostic(ast, &name, span));
                     return original;
                 }
                 rebuilt = written.raw();

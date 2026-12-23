@@ -1579,16 +1579,13 @@ pub fn _let_expansions(
     semantic_model: &SemanticModel,
 ) -> LetExpansions {
     let Some(let_scope) = semantic_model.let_scopes.get(&definition.key) else {
-        return IndexMap::new();
+        return LetExpansions::default();
     };
-    let mut expansions = IndexMap::new();
-    for binding in &let_scope.bindings {
-        let binding = ast.get(*binding);
-        if let_scope.value_types.contains_key(&binding.name) {
-            expansions.insert(binding.name.clone(), binding.expression);
-        }
-    }
-    expansions
+    (let_scope.bindings.iter())
+        .map(|binding| ast.get(*binding))
+        .filter(|binding| let_scope.value_types.contains_key(&binding.name))
+        .map(|binding| (binding.name.clone(), binding.expression))
+        .collect()
 }
 
 /// py: `ir/builder.py:1362`: projections with order-independent grouped window inputs.

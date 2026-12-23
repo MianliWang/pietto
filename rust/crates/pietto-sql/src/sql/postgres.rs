@@ -11,7 +11,7 @@ use pietto_ir::ir::model::{
 use crate::sql::failures::{MYSQL_FLOAT_UNDERFLOW, mysql_raise};
 use crate::sql::model::{SqlArtifact, SqlArtifactKind, SqlResult};
 use crate::sql::relations::render_file_relation;
-use crate::sql::render::SqlErrorKind;
+use crate::sql::render::{SqlErrorKind, statement};
 use crate::sql::server_limits::{Excess, MAX_COPIES, MAX_NESTING, MAX_NODES, MAX_WINDOWS, excess};
 
 /// The class name, `name` and `span` of a definition, which every IR definition carries.
@@ -142,7 +142,9 @@ pub fn emit_postgres_file_within(
         if blocks.locals.contains(&relation.name) {
             continue;
         }
-        match render_file_relation(relation, &sources, &relations, true, blocks) {
+        match statement(emitted, limit, || {
+            render_file_relation(relation, &sources, &relations, true, blocks)
+        }) {
             Ok(sql) => {
                 emitted = emitted.saturating_add(sql.len());
                 if emitted > limit {

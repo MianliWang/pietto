@@ -11,6 +11,7 @@
     clippy::enum_variant_names
 )] // Python names kept (RS-6)
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -96,7 +97,9 @@ use pietto_semantic::semantic::inline_functions::{
 };
 use pietto_semantic::semantic::modern_inputs::normalize_query_names;
 use pietto_semantic::semantic::type_aliases::{DepthExceeded, caller_frames, with_caller_frames};
-use pietto_syntax::parser_api::{parse_source, source_declares_concat};
+use pietto_syntax::parser_api::{
+    MAX_CHAIN_EXPRESSIONS, parse_project_source, source_declares_concat,
+};
 use pyvalue::hashlib::sha256_hexdigest;
 use pyvalue::{PyErrorKind, PyStr};
 
@@ -1302,11 +1305,20 @@ pub struct SignedInputs {
     package: Option<Arc<ProjectPackageCompilation>>,
     frames: u32,
     read: Vec<_Read>,
+    /// The nodes that the conditions of the check blocks added (`_MAX_EXPANDED_NODES`).
+    expanded: Cell<i64>,
 }
 
 impl SignedInputs {
     pub fn finish(self, ast: &mut Ast) -> Arc<ProjectParseCheckResult> {
-        let result = finish_project(ast, &self.selection, self.package, self.frames, self.read);
+        let result = finish_project(
+            ast,
+            &self.selection,
+            self.package,
+            self.frames,
+            self.read,
+            &self.expanded,
+        );
         with_import_hints(ast, result)
     }
 }
@@ -1374,6 +1386,7 @@ fn check_inputs(
     ast: &mut Ast,
     inputs: &[_Read],
     explicit_modules: bool,
+    expanded: &Cell<i64>,
 ) -> Option<CheckInputParts> {
     if !inputs
         .iter()
@@ -1405,7 +1418,7 @@ fn check_inputs(
         } else {
             &mut shared
         };
-        let script = match hidden_queries(ast, item.ast, taken) {
+        let script = match hidden_queries(ast, item.ast, taken, expanded) {
             Some(hidden) => {
                 sites.extend(hidden.sites);
                 diagnostics.extend(hidden.diagnostics);
@@ -1557,6 +1570,7 @@ fn read_selection(
     // Every input is read and admitted first, so imports bind each def to its declaring module
     // before any def call is inlined; each input still reports in selected order.
     let mut read: Vec<_Read> = Vec::new();
+    let mut chain_expressions_left = MAX_CHAIN_EXPRESSIONS;
     for (position, entry) in index.entries.iter().enumerate() {
         // D7: editor text stands in for a root package's module only; a dependency's module
         // is always read from its verified bytes, whatever the editor holds.
@@ -1578,6 +1592,7 @@ fn read_selection(
             source,
             explicit_modules,
             changes.as_deref_mut(),
+            &mut chain_expressions_left,
         );
         let stop = matches!(&outcome, _Read::Outcome(found) if found.3.first().is_some_and(|error| error.path.is_none()));
         read.push(outcome);
@@ -1603,11 +1618,13 @@ fn read_selection(
             package: package.clone(),
             frames,
             read: alternate,
+            expanded: Cell::new(0),
         });
     }
+    let expanded = Cell::new(0);
     if let Some(slot) = checks
         && let Some((alternate, sites, diagnostics, parsed)) =
-            check_inputs(ast, &read, explicit_modules)
+            check_inputs(ast, &read, explicit_modules, &expanded)
     {
         *slot = Some(CheckInputs {
             inputs: SignedInputs {
@@ -1615,13 +1632,14 @@ fn read_selection(
                 package: package.clone(),
                 frames,
                 read: alternate,
+                expanded,
             },
             sites,
             diagnostics,
             parsed,
         });
     }
-    finish_project(ast, selection, package, frames, read)
+    finish_project(ast, selection, package, frames, read, &Cell::new(0))
 }
 
 fn finish_project(
@@ -1630,6 +1648,7 @@ fn finish_project(
     package_compilation: Option<Arc<ProjectPackageCompilation>>,
     frames: u32,
     mut read: Vec<_Read>,
+    expanded: &Cell<i64>,
 ) -> Arc<ProjectParseCheckResult> {
     let index = selection
         .selected_input_index
@@ -1681,6 +1700,7 @@ fn finish_project(
             Some(&mut parameter_positions),
             Some(&mut unadmitted_paths),
             frames,
+            expanded,
         );
         finished.insert(position, (outcome, captured, parameter_positions));
         templates.insert(path, own);
@@ -2796,6 +2816,7 @@ pub fn _parse_selected_input(
                 parameter_positions_out,
                 unadmitted_paths_out,
                 frames.saturating_sub(1),
+                &Cell::new(0),
             )
         }
     }
@@ -2830,9 +2851,11 @@ pub fn _read_selected_input(
         source,
         explicit_modules,
         None,
+        &mut { MAX_CHAIN_EXPRESSIONS },
     )
 }
 
+/// `chain_expressions_left` is what the files read before leave of [`MAX_CHAIN_EXPRESSIONS`].
 fn read_input(
     ast: &mut Ast,
     pinned_root: &ProjectPinnedRoot,
@@ -2840,6 +2863,7 @@ fn read_input(
     source: _InputSource,
     explicit_modules: bool,
     changes: Option<&mut EditorChanges>,
+    chain_expressions_left: &mut usize,
 ) -> _Read {
     let path = &selected_input.identity.path;
     let failed = || {
@@ -2870,7 +2894,11 @@ fn read_input(
             }
         },
     };
-    let parse_result = parse_source(source_text(&trusted_source), Some(DiagStrOrPath::Str(path)));
+    let parse_result = parse_project_source(
+        source_text(&trusted_source),
+        Some(DiagStrOrPath::Str(path)),
+        chain_expressions_left,
+    );
     let diagnostics: Vec<Arc<Diagnostic>> = parse_result
         .diagnostics
         .iter()
@@ -2969,7 +2997,8 @@ pub(super) fn admit_input(
 /// it imports a def that `failed` in its own module, its own defs are still checked. `any_trace`
 /// is the read's, taken out of it. `frames` are the Python frames it may push, its own included:
 /// a capture check that exceeds them is Python's RecursionError, which refuses the whole input
-/// with PIE-S2006 and leaves it unadmitted.
+/// with PIE-S2006 and leaves it unadmitted. `expanded` counts the nodes that the expansions
+/// of every input add (`_MAX_EXPANDED_NODES`).
 pub fn _finish_selected_input(
     ast: &mut Ast,
     read: &_ReadInput,
@@ -2985,6 +3014,7 @@ pub fn _finish_selected_input(
     parameter_positions_out: Option<&mut Vec<Arc<Diagnostic>>>,
     unadmitted_paths_out: Option<&mut BTreeSet<PyStr>>,
     frames: u32,
+    expanded: &Cell<i64>,
 ) -> _InputOutcome {
     let path = &read.entry.identity.path;
     let mut script = read.script;
@@ -3021,7 +3051,7 @@ pub fn _finish_selected_input(
         // error of this module's defs is reported.
         let scope = builtin_shadows(ast, &[], [], &[read.ast]);
         let open = scope.enter();
-        let found = inline_functions(ast, &scope, script, None, imported, failed, None).1;
+        let found = inline_functions(ast, &scope, script, None, imported, failed, None, expanded).1;
         drop(open);
         inlined = name_uncallable_calls(ast, &found, false, &[read.ast]);
     } else if admitted && !blocked {
@@ -3044,6 +3074,7 @@ pub fn _finish_selected_input(
             imported,
             &IndexMap::new(),
             templates_out,
+            expanded,
         );
         imported_spans = imported_nodes(&scope).into_iter().collect();
         drop(open);

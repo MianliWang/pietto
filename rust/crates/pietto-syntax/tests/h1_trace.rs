@@ -16,7 +16,7 @@ fn trace() {
     let outcome = _parse_source(
         None,
         source.clone(),
-        false,
+        None,
         pietto_syntax::parser_api::Reading::MODERN,
     );
     for d in pietto_syntax::parser_api::parse_source(&source, None)

@@ -592,8 +592,15 @@ pub fn size(ast: &SQLiteSelect) -> (i64, i64) {
         nodes += 2 + count(ast.results.len()) + 1;
         depth = 2;
     }
+    let (expressions, deepest) = expression_size(ast.roots());
+    (nodes + expressions, depth.max(deepest))
+}
+
+/// The nodes of the expressions and the levels of the deepest.
+fn expression_size(roots: impl IntoIterator<Item = SQLiteExpression>) -> (i64, i64) {
+    let (mut nodes, mut depth) = (0, 0);
     let mut pending: Vec<(SQLiteExpression, i64)> =
-        ast.roots().into_iter().map(|root| (root, 1)).collect();
+        roots.into_iter().map(|root| (root, 1)).collect();
     while let Some((node, level)) = pending.pop() {
         nodes += 1;
         depth = depth.max(level);
@@ -607,6 +614,29 @@ pub fn size(ast: &SQLiteSelect) -> (i64, i64) {
         pending.extend(_children(&node).into_iter().map(|child| (child, below)));
     }
     (nodes, depth)
+}
+
+/// The levels of the WHERE condition that SQLite makes: with an AND each, it adds every `on` and
+/// each part of the HAVING that reads no aggregate to the written condition.
+#[must_use]
+pub fn merged_depth(ast: &SQLiteSelect) -> i64 {
+    fn aggregates(node: &SQLiteExpression) -> bool {
+        matches!(node, E::SQLiteAggregate(_)) || _children(node).iter().any(aggregates)
+    }
+    let mut moved = Vec::new();
+    let mut parts: Vec<SQLiteExpression> = ast.having.iter().cloned().collect();
+    while let Some(part) = parts.pop() {
+        match &part {
+            E::SQLiteLogical(n) if n.operator == "AND" => {
+                parts.extend([n.left.clone(), n.right.clone()]);
+            }
+            _ if aggregates(&part) => {}
+            _ => moved.push(part),
+        }
+    }
+    let added = i64::try_from(ast.joins.len() + moved.len()).expect("a node count");
+    let on = ast.joins.iter().filter_map(|join| join.on.clone());
+    added + expression_size(ast.r#where.iter().cloned().chain(on).chain(moved)).1
 }
 
 /// py: `_project/project_sqlite_sql.py:302`

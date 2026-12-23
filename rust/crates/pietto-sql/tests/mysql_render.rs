@@ -26,7 +26,7 @@ fn literal(value: StaticValue) -> Result<String, String> {
 }
 
 fn text(value: &str) -> Result<String, String> {
-    literal(StaticValue::Str(value.to_owned()))
+    literal(StaticValue::Str(value.into()))
 }
 
 #[test]

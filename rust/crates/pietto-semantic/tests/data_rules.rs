@@ -650,7 +650,8 @@ fn an_error_the_analysis_cannot_place_refuses_its_check() {
     let mut ast = parsed.nodes;
     let script = parsed.ast.expect("a script");
     let mut taken = relation_names(&ast, script);
-    let hidden = hidden_queries(&mut ast, script, &mut taken).expect("the check's queries");
+    let hidden = hidden_queries(&mut ast, script, &mut taken, &Default::default())
+        .expect("the check's queries");
     let ensure = hidden.sites[0].ensure.clone();
     let coded = |code: &str, message: &str, line: u32, column: u32, end: u32| {
         Arc::new(Diagnostic::new(
@@ -895,7 +896,8 @@ fn only_what_a_qualify_refuses_is_refused_after_a_window() {
     let mut ast = parsed.nodes;
     let script = parsed.ast.expect("a script");
     let mut taken = relation_names(&ast, script);
-    let hidden = hidden_queries(&mut ast, script, &mut taken).expect("the check's queries");
+    let hidden = hidden_queries(&mut ast, script, &mut taken, &Default::default())
+        .expect("the check's queries");
     // Each refusal at the condition's `l_orderkey > 0`, and what it is after the window.
     let mapped = |code: &str, message: &str| {
         let refusal = Arc::new(Diagnostic::new(

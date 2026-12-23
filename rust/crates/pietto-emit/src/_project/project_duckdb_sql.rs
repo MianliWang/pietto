@@ -12,6 +12,7 @@ use pietto_plan::_project::project_sql_emission_parameters::{
 
 use pietto_sql::sql::failures::DATE_OUT_OF_RANGE;
 
+use crate::_project::project_sql_emission_contract::MAX_SQL_BYTES;
 use crate::py::DuckDBReadOrDuckDBLiteralOrDuckDBParameter as Term;
 
 /// py: `_project/project_duckdb_sql.py:24`
@@ -587,6 +588,10 @@ struct Renderer<'a> {
 impl Renderer<'_> {
     fn emit(&mut self, text: &str, kind: &str, role: &str, subject: &[SubjectPart]) {
         let start = self.chunks.len() as i64;
+        // Each call of a `def` writes its texts again. The emitter refuses longer SQL.
+        if start > MAX_SQL_BYTES {
+            return;
+        }
         self.chunks.extend_from_slice(text.as_bytes());
         self.tokens.push(Arc::new(Token {
             start,

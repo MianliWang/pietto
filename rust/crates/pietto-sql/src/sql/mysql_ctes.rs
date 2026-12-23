@@ -31,6 +31,7 @@ use crate::sql::relations::{
     _exists_reads, _relation_uses_qualified_fields, Relations, Sources, casefold, generated,
     is_window, relation_expressions, source_order,
 };
+use crate::sql::render::statement;
 
 /// What MySQL makes of the relations of an emission's statements, decided once for each.
 #[derive(Debug, Default)]
@@ -788,7 +789,7 @@ impl Reader<'_> {
                 ..(**field).clone()
             }))
         });
-        let sql = render_mysql_expression(&shape).ok();
+        let sql = aside(&shape);
         column.merged = sql.as_ref().filter(|_| known).map(digest);
         if constant {
             let plain = matches!(
@@ -1387,7 +1388,7 @@ impl Reader<'_> {
             .joins
             .iter()
             .filter_map(|join| join.condition.clone());
-        let tests = (source_order(relation_expressions(relation)).into_iter())
+        let tests = source_order(relation_expressions(relation))
             .filter(|item| matches!(item, ExpressionIR::ExistsIR(_)));
         let conditions = (relation.filter.iter().map(|item| item.expression.clone()))
             .chain(on)
@@ -1526,9 +1527,12 @@ fn unqualified(expression: &ExpressionIR) -> Option<String> {
             ..(**field).clone()
         }))
     });
-    render_mysql_expression(&bare)
-        .ok()
-        .map(|sql| casefold(&sql))
+    aside(&bare).map(|sql| casefold(&sql))
+}
+
+/// The SQL of an expression that no statement holds, which the output limit does not count.
+fn aside(expression: &ExpressionIR) -> Option<String> {
+    statement(0, usize::MAX, || render_mysql_expression(expression)).ok()
 }
 
 fn is_field(expression: &ExpressionIR) -> bool {
@@ -1582,7 +1586,7 @@ fn is_single(relation: &RelationIR) -> bool {
     let outputs = relation.projections.iter().map(|item| &item.expression);
     (relation.limit.as_ref()).is_some_and(|limit| limit.value < 2)
         || relation.group_keys.is_empty()
-            && (source_order(outputs.cloned().collect()).iter())
+            && source_order(outputs.cloned().collect())
                 .any(|item| matches!(item, ExpressionIR::AggregateCallIR(_)))
 }
 
@@ -1633,8 +1637,9 @@ fn input_of<'a>(field: &'a FieldRefIR, reader: &'a RelationIR) -> &'a Arc<Symbol
 /// read a `constant`.
 fn merges(relation: &RelationIR, constant: &dyn Fn(&FieldRefIR) -> bool) -> bool {
     let apart = |output: &ExpressionIR| {
-        let parts = source_order(vec![output.clone()]);
-        let has = |wanted: &dyn Fn(&ExpressionIR) -> bool| parts.iter().any(wanted);
+        let has = |wanted: &dyn Fn(&ExpressionIR) -> bool| {
+            source_order(vec![output.clone()]).any(|item| wanted(&item))
+        };
         let row = |item: &ExpressionIR| matches!(item, ExpressionIR::FieldRefIR(field) if !constant(field));
         has(&is_window)
             || has(&|item| matches!(item, ExpressionIR::AggregateCallIR(_)))
@@ -1659,14 +1664,14 @@ fn counts_by_index(relation: &RelationIR) -> bool {
         .iter()
         .map(|item| &item.expression);
     let qualify = relation.qualify.iter().map(|item| &item.expression);
-    let parts = source_order(outputs.chain(having).chain(qualify).cloned().collect());
-    let mut counts = parts.iter().filter_map(|item| match item {
+    let roots: Vec<_> = outputs.chain(having).chain(qualify).cloned().collect();
+    let mut counts = source_order(roots.clone()).filter_map(|item| match item {
         ExpressionIR::AggregateCallIR(call) => Some(call.function.starts_with("count_distinct")),
         _ => None,
     });
     !relation.group_keys.is_empty()
         && relation.joins.is_empty()
-        && parts.iter().any(is_window)
+        && source_order(roots).any(|item| is_window(&item))
         && counts.next() == Some(true)
         && counts.all(|distinct| distinct)
 }
@@ -1828,7 +1833,7 @@ fn range_apart(
 }
 
 fn reads_column(expression: &ExpressionIR) -> bool {
-    (source_order(vec![expression.clone()]).iter()).any(|item| {
+    source_order(vec![expression.clone()]).any(|item| {
         matches!(
             item,
             ExpressionIR::FieldRefIR(_) | ExpressionIR::AnyFieldIR(_)

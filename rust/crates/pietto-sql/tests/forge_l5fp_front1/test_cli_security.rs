@@ -17,7 +17,7 @@ fn test_psec_004_nul_is_rejected_and_public_backend_reports_pie_b1000() {
         error.message.contains("identifiers must not contain NUL"),
         "{error:?}"
     );
-    let error = render_literal(&StaticValue::Str("bad\0value".to_owned())).unwrap_err();
+    let error = render_literal(&StaticValue::Str("bad\0value".into())).unwrap_err();
     assert_eq!(error.kind, SqlErrorKind::ValueError);
     assert!(
         error
@@ -35,7 +35,7 @@ fn test_psec_004_nul_is_rejected_and_public_backend_reports_pie_b1000() {
         .expect("a source");
     let bad_source = Arc::new(SourceIR {
         connector: Arc::new(ConnectorIR {
-            arguments: vec![StaticValue::Str("bad\0table".to_owned())],
+            arguments: vec![StaticValue::Str("bad\0table".into())],
             ..(*source.connector).clone()
         }),
         ..(*source).clone()

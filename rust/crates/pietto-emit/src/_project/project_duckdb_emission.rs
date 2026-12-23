@@ -2131,7 +2131,7 @@ fn py_value(value: &LiteralValue) -> PyValue {
         LiteralValue::Int(int) => PyValue::Int(int.clone()),
         LiteralValue::Float(float) => PyValue::Float(*float),
         LiteralValue::Decimal(number) => PyValue::Float(number.to_f64()),
-        LiteralValue::Str(text) => PyValue::Str(PyStr::from(&**text)),
+        LiteralValue::Str(text) => PyValue::Str(PyStr::from(text)),
         LiteralValue::Date(d) => PyValue::Date(date(d)),
         LiteralValue::DateTime(t) => PyValue::Datetime(Datetime {
             date: date(&t.date),

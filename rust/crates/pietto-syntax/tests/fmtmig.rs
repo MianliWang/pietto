@@ -189,6 +189,14 @@ fn canonical_text_is_a_function_of_the_tokens() {
         let other = canonical_source(&canonical.replace(from, to)).expect("a program");
         assert_ne!(other, canonical, "{from:?}");
     }
+    // Comments, which the formatter indents by four spaces, count toward no limit.
+    let comments = "  # n\n".repeat(100_000);
+    let commented = format!("query q:\n from t\n select:\n{comments}  id\n");
+    assert!(format_source(&commented, None).is_err());
+    assert_eq!(
+        canonical_source(&commented).as_deref(),
+        Ok("query q:\n    from t\n    select:\n        id\n")
+    );
     assert_eq!(canonical_source("").as_deref(), Ok(""));
     assert_eq!(canonical_source("# only\n").as_deref(), Ok(""));
     // The formatter's four spaces take these comments past its limit, and no comment is kept.

@@ -65,7 +65,7 @@ fn int_literal_two_to_the_63_renders_as_python() {
 #[test]
 fn postgres_literals_contain_payloads_and_refuse_nul() {
     use pietto_sql::sql::render::{quote_identifier, render_literal};
-    let text = |value: &str| render_literal(&StaticValue::Str(value.to_owned()));
+    let text = |value: &str| render_literal(&StaticValue::Str(value.into()));
     assert_eq!(text("path\\to\\file").unwrap(), "E'path\\\\to\\\\file'");
     let rendered = text("\\'; DROP TABLE users; --").unwrap();
     assert_eq!(rendered, "E'\\\\''; DROP TABLE users; --'");
