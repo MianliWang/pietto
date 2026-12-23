@@ -62,6 +62,17 @@ fn same_catalog(observed: &[PyValue], expected: &[PyValue]) -> bool {
         })
 }
 
+/// The catalog type a Timestamp (else UUID) column must have: PostgreSQL's `(type oid, type
+/// modifier)` and MySQL's `COLUMN_TYPE` (`pietto contract`'s type table is tested against it).
+#[must_use]
+pub const fn temporal_uuid_catalog(timestamp: bool) -> ((i64, i64), &'static str) {
+    if timestamp {
+        ((1114, 6), "datetime(6)")
+    } else {
+        ((2950, -1), "binary(16)")
+    }
+}
+
 /// py: `_project/project_execution_source.py:28`
 /// Require actual catalog types for every Timestamp/UUID source occurrence: each row is
 /// `(column, type oid, type modifier)` on PostgreSQL and `(column, COLUMN_TYPE)` on MySQL.
@@ -92,11 +103,11 @@ pub fn verify_temporal_uuid_catalog(
         if !timestamp && realization.tag != "UUID" {
             continue;
         }
-        let expected = match (family == "postgres", timestamp) {
-            (true, true) => vec![PyValue::Int(1114.into()), PyValue::Int(6.into())],
-            (true, false) => vec![PyValue::Int(2950.into()), PyValue::Int((-1).into())],
-            (false, true) => vec![PyValue::Str(PyStr::from("datetime(6)"))],
-            (false, false) => vec![PyValue::Str(PyStr::from("binary(16)"))],
+        let ((oid, typmod), column_type) = temporal_uuid_catalog(timestamp);
+        let expected = if family == "postgres" {
+            vec![PyValue::Int(oid.into()), PyValue::Int(typmod.into())]
+        } else {
+            vec![PyValue::Str(PyStr::from(column_type))]
         };
         let column = PyStr::from(source_field.column.as_str());
         if !catalog

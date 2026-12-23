@@ -1484,9 +1484,22 @@ in that order. The contract maps them to `item_id` and `item_label`.
 
 #### Writing a contract for an existing database
 
-Pietto writes no contract, and the compiler never connects to a database,
-so a contract for an existing database is written by hand. Its members come
-from three places:
+The compiler never connects to a database. Take a catalog snapshot with
+your own client and let Pietto draft the contract from it:
+
+```sh
+pietto contract snapshot-query --dialect postgres --schema app > snapshot.sql
+PGCLIENTENCODING=UTF8 psql -X -At -v ON_ERROR_STOP=1 -f snapshot.sql > catalog.json
+pietto contract draft --project . --dialect postgres --from catalog.json \
+    --emission-contract contract.json --write
+```
+
+The draft's `review` list names every member it could not take from the
+catalog; [offline contracts](spec/contract-snapshot-v1.md) give the rules.
+`pietto contract check --project . --emission-contract contract.json
+--against catalog.json` later reports where the database has drifted from
+the contract, such as a renamed column. A contract may also be written by
+hand. Its members come from three places:
 
 - **The project and the target.** Each entry's `selector` and `scan`, the
   fields' `ordinal`s and `name`s in shape order, each `nullable`, which
@@ -1494,14 +1507,14 @@ from three places:
   `precision` and `scale`, and a `Text` domain's `encoding`, `collation`
   and `padding`, which are the target's values in the table above. The
   premise values are those of the premise table.
-- **The database's DDL.** The `relation`'s namespace and name and each
+- **The database's catalog.** The `relation`'s namespace and name and each
   field's `column`; on PostgreSQL and MySQL the contract is the only
   authority for these names, so a source may read a table other than the
   one its connector string names, while a SQLite or DuckDB relation repeats
   its connector's name. Also an `Int` column's width, which picks its
   `storage` and bounds its `int_range`, and a MySQL `my_varchar`'s
   `length`.
-- **Your promises, which no DDL states.** Every premise is a fact about the
+- **Your promises, which no catalog states.** Every premise is a fact about the
   database that the compiler cannot see: `row_domain_matches` promises
   that every stored row fits its fields as declared, with no NULL behind a
   non-null field, only finite `Float` values and no `Int` outside its

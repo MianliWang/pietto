@@ -685,7 +685,7 @@ pub fn _emit_selected(
     let context = match encoded_project(project).and_then(|root| {
         prepare_context(
             &root,
-            contract,
+            Some(contract),
             frames,
             ProjectAdmission::PackageRoot,
             matches!(dialect, "postgres" | "mysql"),
@@ -857,7 +857,7 @@ pub fn query_capabilities(
         let selected = encoded_project(project).and_then(|root| {
             prepare_context(
                 &root,
-                contract,
+                Some(contract),
                 frames,
                 ProjectAdmission::Default,
                 matches!(dialect, "postgres" | "mysql"),
@@ -1082,7 +1082,7 @@ pub fn _prepare_emission_context(
 ) -> Result<Arc<_EmissionContext>, Arc<EmissionOutcome>> {
     prepare_context(
         project,
-        contract,
+        Some(contract),
         1000 - 7,
         ProjectAdmission::PackageRoot,
         false,
@@ -1101,8 +1101,26 @@ pub fn _prepare_emission_context_at(
 ) -> Result<Arc<_EmissionContext>, Arc<EmissionOutcome>> {
     prepare_context(
         project,
-        contract,
+        Some(contract),
         frames,
+        ProjectAdmission::PackageRoot,
+        matches!(dialect, "postgres" | "mysql"),
+        false,
+        &mut None,
+    )
+}
+
+/// [`_prepare_emission_context_at`] for `pietto contract draft` and `check`: the contract file
+/// is optional, since a draft may write the first one.
+pub fn _prepare_contract_context(
+    project: &Path,
+    contract: Option<&PyStr>,
+    dialect: &str,
+) -> Result<Arc<_EmissionContext>, Arc<EmissionOutcome>> {
+    prepare_context(
+        project,
+        contract,
+        1000 - 7,
         ProjectAdmission::PackageRoot,
         matches!(dialect, "postgres" | "mysql"),
         false,
@@ -1112,7 +1130,7 @@ pub fn _prepare_emission_context_at(
 
 fn prepare_context(
     project: &Path,
-    contract: &PyStr,
+    contract: Option<&PyStr>,
     frames: u32,
     admission: ProjectAdmission,
     anchor_ints: bool,
@@ -1182,10 +1200,13 @@ fn prepare_context(
             ),
         ));
     };
-    let (contract_bytes, contract_path, contract_state) = _read_contract(pinned_root, contract)
-        .map_err(|read| {
-            _emission_failure("INPUT_REJECTED", &diagnostics, std::slice::from_ref(&read))
-        })?;
+    let read = contract.map(|contract| _read_contract(pinned_root, contract));
+    let (contract_bytes, contract_file) = match read.transpose().map_err(|read| {
+        _emission_failure("INPUT_REJECTED", &diagnostics, std::slice::from_ref(&read))
+    })? {
+        Some((bytes, path, state)) => (bytes, Some((path, state))),
+        None => (Vec::new(), None),
+    };
     let config = pinned_root.canonical_path.join(&config_path.path);
     let Ok(config_identity) = identity(&config) else {
         return Err(rejected(
@@ -1211,8 +1232,10 @@ fn prepare_context(
             (found.device, found.inode),
         )
     }));
-    let found = &contract_state.physical_identity;
-    protected.push((contract_path, (found.device, found.inode)));
+    if let Some((contract_path, contract_state)) = contract_file {
+        let found = &contract_state.physical_identity;
+        protected.push((contract_path, (found.device, found.inode)));
+    }
     if !parsed.ok() {
         *checked = Some(false);
         return Err(_normalized_failure("BLOCKED", &diagnostics, &[], &[], None));

@@ -10,6 +10,7 @@
 #![allow(clippy::too_many_arguments)] // Python signatures kept (RS-6)
 
 mod change;
+mod contract;
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -456,6 +457,7 @@ pub fn _main(arguments: &[PyStr]) -> Out<i64> {
         }
         Some("export-dbt") => _run_export_dbt(&namespace),
         Some("export-cube") => _run_export_cube(&namespace),
+        Some("contract") => contract::run(&namespace, &parser, columns),
         _ => Ok(0),
     }
 }
@@ -978,6 +980,7 @@ pub fn _build_parser(columns: i64, version: &str) -> ArgumentParser {
             .required(),
     );
     change.add_argument(once("--format").choices(&["json"]));
+    contract::configure(&mut parser, columns);
     parser
 }
 

@@ -209,6 +209,7 @@ dependencies = [
  "pietto-argparse",
  "pietto-ast",
  "pietto-cli-text",
+ "pietto-contract",
  "pietto-diag",
  "pietto-emit",
  "pietto-ir",
@@ -236,6 +237,19 @@ dependencies = [
  "pietto-winfs",
  "pyvalue",
  "rustix",
+]
+
+[[package]]
+name = "pietto-contract"
+version = "0.0.0"
+dependencies = [
+ "pietto-ast",
+ "pietto-emit",
+ "pietto-project-core",
+ "pietto-qbir",
+ "pietto-semantic",
+ "pietto-syntax",
+ "pyvalue",
 ]
 
 [[package]]

@@ -1600,7 +1600,7 @@ pub fn bind_contract<'d, F>(
 }
 
 /// A source-only export can bind a contract to the verified root without selecting a plan.
-pub(super) fn bind_sources<'d, F>(
+pub fn bind_sources<'d, F>(
     ast: &Ast,
     modules: &[Arc<ProjectLogicalModule>],
     root: &ProjectIRQueryBlockSnapshot,

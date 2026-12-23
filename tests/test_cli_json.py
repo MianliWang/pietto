@@ -484,6 +484,7 @@ def test_cli_subcommands_and_compiler_wrappers_are_exact(
         "export-cube",
         "capabilities",
         "emit-change",
+        "contract",
     ]
 
 

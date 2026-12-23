@@ -191,8 +191,9 @@ pub fn bind_postgres_output(
     bind_native_output(output, "postgres_rows", description)
 }
 
-/// The physical ABI code of each storage on postgres_rows and mysql_rows.
-const CODES: &[(&str, i64)] = &[
+/// The physical ABI code of each storage on postgres_rows and mysql_rows (`pietto contract`'s
+/// type table is tested against it).
+pub const CODES: &[(&str, i64)] = &[
     ("pg_int2", 21),
     ("pg_int4", 23),
     ("pg_int8", 20),

@@ -41,7 +41,7 @@ fn the_main_parser_lists_export_dbt_and_its_help_names_every_option() {
     let (code, stdout, stderr) = bin(&["--help"]);
     assert_eq!((code, stderr.as_str()), (Some(0), ""));
     assert!(stdout.contains(
-        "{check,emit-sql,explain,migrate,fmt,lsp,fetch,export-dbt,export-cube,capabilities,emit-change}"
+        "{check,emit-sql,explain,migrate,fmt,lsp,fetch,export-dbt,export-cube,capabilities,emit-change,contract}"
     ));
     assert!(stdout.contains("    export-dbt          write a dbt package of a PostgreSQL project's verified\n                        tables and queries\n"));
     let help = format!(

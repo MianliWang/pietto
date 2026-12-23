@@ -21,7 +21,7 @@ when upgrading.
 
 | Topic | References |
 | --- | --- |
-| Source and project structure | [Language](../language.md) · [Modules, packages and emission](../project-package.md) · [Configuration](pietto-config-v1.md) |
+| Source and project structure | [Language](../language.md) · [Modules, packages and emission](../project-package.md) · [Configuration](pietto-config-v1.md) · [Offline contracts](contract-snapshot-v1.md) |
 | Automation | [CLI JSON](cli-json-v1.md) · [Project CLI JSON](project-cli-json-v2.md) · [Diagnostic codes](diagnostics.md) |
 | Metadata | [Semantic artifact](semantic-metadata-artifact-v1.md) · [Relation columns](project-relation-columns-v1.md) |
 | Python | [Compilation](python-compile-api-v1.md) · [Execution, results and jobs](../execution.md) · [Data exchange](../interop.md) |

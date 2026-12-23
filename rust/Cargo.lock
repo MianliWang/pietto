@@ -1049,6 +1049,7 @@ dependencies = [
  "pietto-argparse",
  "pietto-ast",
  "pietto-cli-text",
+ "pietto-contract",
  "pietto-diag",
  "pietto-emit",
  "pietto-ir",
@@ -1100,6 +1101,21 @@ dependencies = [
  "pietto-syntax",
  "pyvalue",
  "sha2",
+]
+
+[[package]]
+name = "pietto-contract"
+version = "0.0.0"
+dependencies = [
+ "pietto-ast",
+ "pietto-emit",
+ "pietto-exec",
+ "pietto-execution",
+ "pietto-project-core",
+ "pietto-qbir",
+ "pietto-semantic",
+ "pietto-syntax",
+ "pyvalue",
 ]
 
 [[package]]
