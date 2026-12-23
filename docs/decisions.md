@@ -3813,6 +3813,21 @@ were right.
   1.7, 0.8 and 0.4 seconds for three that had not ended in 8 seconds; the first ten
   rows of an asof JOIN by an index 0.43 seconds instead of 8 milliseconds.
 
+## One contract drafter, 2026-12-21
+
+Q13 of the comparison sheet v2, option D, which the owner approved as
+recommended on 2026-12-21 at about 00:36Z. This entry covers its last part.
+
+- `pietto contract draft` is the only contract drafter. The review tools'
+  `pietto-import draft` of December 17, 2026, which no release had, is
+  removed with its guide. This replaces "Extend contract drafts from DDL
+  first" of 2026-12-18: that draft read one table of a file, no key and no
+  collation, and the compiler could not use it.
+- Two of its inputs have no successor of the same form: an Arrow schema
+  written as a JSON object, for which an Arrow IPC file stands in, and a
+  dbt manifest without its `catalog.json`.
+- The other review tools stay as they are.
+
 ## SQL parser in the compiler, 2026-12-22
 
 - Admit `sqlparser` 0.64.0 with only its `std` feature, and its one

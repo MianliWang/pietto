@@ -219,6 +219,7 @@ fn scan_keeps_unselected_and_unreadable_files_without_exposing_sql() {
     w.write("legacy/script.SQL", "SELECT 'private;note'; SELECT 2");
     w.write("legacy/empty.sql", "  ");
     w.write("legacy/write.sql", "DELETE FROM app.lines");
+    w.write("legacy/end.sql", "SELECT 1 END; DROP TABLE app.lines");
     symlink("report.sql", w.0.join("legacy/link.sql")).unwrap();
     let undetermined = w.ok(&["scan", "legacy"]);
     assert_eq!(
@@ -236,6 +237,8 @@ fn scan_keeps_unselected_and_unreadable_files_without_exposing_sql() {
     assert_eq!(file(&scan, "script.SQL")["queries"], 2);
     assert_eq!(file(&scan, "empty.sql")["status"], "sql_empty");
     assert_eq!(file(&scan, "write.sql")["status"], "sql_not_query");
+    // The SQL parser stops at the END without an error.
+    assert_eq!(file(&scan, "end.sql")["status"], "sql_syntax");
     assert_eq!(file(&scan, "link.sql")["status"], "not_regular");
     assert!(!scan.to_string().contains("private;note"));
     assert_eq!(w.read("legacy/report.sql"), SQL);

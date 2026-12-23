@@ -20,7 +20,7 @@ to read the guides, examples and reference in a browser without a server.
 | Inspect a proposed database change | [Write a change block](language.md#change-blocks) | `emit-change` emits a review artifact. Check the actual catalog, permissions, effects and rollback plan separately. |
 | Use Python | [Compile SQL](spec/python-compile-api-v1.md) · [Run read-only queries](execution.md) · [Exchange data](interop.md) | [Route requirements](spec/support-matrix-v1.md#execution-routes) |
 | Integrate with other tools | [Export a dbt project](spec/dbt-export-v1.md) · [Export Cube models](spec/cube-export-v1.md) | Confirm the supported target, tool version and generated files. |
-| Assess an old report | [Draft a contract](../tools/pietto-review/DRAFT.md) · [Import selected SQL](../tools/pietto-review/IMPORT.md) · [Compare the original and candidate](references/legacy-query-review.md) | [Build the separate review tools](../tools/pietto-review/README.md) from a matching checkout. Confirm the draft against the original schema. |
+| Assess an old report | [Draft a contract](spec/contract-snapshot-v1.md) · [Import selected SQL](../tools/pietto-review/IMPORT.md) · [Compare the original and candidate](references/legacy-query-review.md) | [Build the separate review tools](../tools/pietto-review/README.md) from a matching checkout. Confirm the draft against the original schema. |
 
 A successful `check` establishes facts about the source. SQL emission can
 still fail for a particular dialect or contract. Execution and result

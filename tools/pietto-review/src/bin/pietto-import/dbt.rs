@@ -18,7 +18,7 @@ fn word(s: &str) -> bool {
     !s.is_empty() && s.len() <= 63 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-pub(super) fn project(m: &Value) -> Result<&str> {
+fn project(m: &Value) -> Result<&str> {
     let meta = &m["metadata"];
     if meta["dbt_schema_version"] != "https://schemas.getdbt.com/dbt/manifest/v12.json"
         || meta["dbt_version"] != "1.12.8"
@@ -32,7 +32,7 @@ pub(super) fn project(m: &Value) -> Result<&str> {
         .ok_or("dbt_manifest")
 }
 
-pub(super) fn objects<'a>(m: &'a Value, kind: &str) -> Result<&'a Map<String, Value>> {
+fn objects<'a>(m: &'a Value, kind: &str) -> Result<&'a Map<String, Value>> {
     m[kind]
         .as_object()
         .filter(|v| v.len() <= 8192)

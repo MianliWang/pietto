@@ -7,7 +7,6 @@
 
 mod action;
 mod dbt;
-mod draft;
 mod drift;
 mod effects;
 mod evidence;
@@ -590,7 +589,6 @@ fn execute(args: &[String]) -> R<Value> {
         rest => (rest, Assumption::None),
     };
     match words {
-        ["draft", kind, file, rest @ ..] => draft::read(kind, file, rest),
         ["compare-contracts", old, new] => drift::compare(old, new, None),
         ["compare-contracts", old, new, keys] => drift::compare(old, new, Some(keys)),
         ["review-plan", file, dialect] => plan::review(file, dialect, None),

@@ -125,7 +125,7 @@ pub(super) fn parsed<T: Send>(
 }
 
 /// Every statement of the text: the parser stops, without an error, at an END after one.
-pub(super) fn statements(parser: &mut Parser<'_>) -> Result<Vec<Statement>, &'static str> {
+fn statements(parser: &mut Parser<'_>) -> Result<Vec<Statement>, &'static str> {
     let statements = parser.parse_statements().map_err(parser_error)?;
     match parser.peek_token_ref().token {
         Token::EOF => Ok(statements),
