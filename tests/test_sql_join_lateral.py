@@ -18,6 +18,7 @@ from pathlib import Path
 import pytest
 
 import _pietto_sql_emission as probe
+import _pietto_sql_emission_public as emission_public
 
 TARGETS = ("postgres", "mysql")
 LET = """query result:
@@ -196,7 +197,7 @@ def test_a_mysql_join_tests_a_row_of_a_let_that_mysql_keeps_apart(
     mysql = target == "mysql"
     assert document["sql"].count(EVERY_ROW) == (mysql and every)
     assert document["sql"].count(f"{ROW_TEST})") == (mysql and kept and kind != "left")
-    assert probe.decode_public(raw) == document
+    assert emission_public.decode_public(raw) == document
 
 
 def test_the_replay_refuses_a_mysql_join_without_its_row_test(tmp_path: Path) -> None:
@@ -213,7 +214,7 @@ def test_the_replay_refuses_a_mysql_join_without_its_row_test(tmp_path: Path) ->
         if r not in tokens
     ]
     with pytest.raises(ValueError):
-        probe.decode_public(probe.encoded(document))
+        emission_public.decode_public(probe.encoded(document))
 
 
 # Phase70 S11 x S12/S13: a let joined LATERAL reads the entry query's header
@@ -285,9 +286,9 @@ def test_the_outer_body_groups_by_a_null_extended_lateral_column(
         ("later_id", True),
         ("n", False),
     ]
-    assert probe.decode_public(raw) == document
+    assert emission_public.decode_public(raw) == document
     with pytest.raises(ValueError):
-        probe.decode_public(raw.replace(b"LATERAL (", b"NOTLATER", 1))
+        emission_public.decode_public(raw.replace(b"LATERAL (", b"NOTLATER", 1))
 
 
 @pytest.mark.parametrize("target", TARGETS)
@@ -298,7 +299,7 @@ def test_lateral_top_k_order_and_limit_evidence_is_exact(
     _, outcome = _top_k(tmp_path, target, "left")
     raw = outcome
     document = json.loads(raw)
-    assert probe.decode_public(raw) == document
+    assert emission_public.decode_public(raw) == document
     checks = [
         requirement
         for requirement in document["requirements"]
@@ -307,7 +308,7 @@ def test_lateral_top_k_order_and_limit_evidence_is_exact(
     assert checks and all(requirement["evidence"] == [] for requirement in checks)
     checks[0]["evidence"] = [["unmapped_proposition"]]
     with pytest.raises(ValueError):
-        probe.decode_public(probe.encoded(document))
+        emission_public.decode_public(probe.encoded(document))
 
 
 # Forged-input tests: ported to Rust by the forge-port lanes (owner 2026-12-07), kept until then.

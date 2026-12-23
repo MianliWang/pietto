@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 import _pietto_sql_emission as probe
+import _pietto_sql_emission_public as emission_public
 import pietto.cli as cli
 from _pietto_semantic_expressions import diagnostics, emitted_sql, run_json
 
@@ -230,7 +231,7 @@ def test_project_check_and_emit_sql_report_one_limit_diagnostic(
     assert cli.main(emit) == 1
     output = capsys.readouterr()
     assert output.err == ""
-    assert probe.decode_public(output.out.encode("utf-8")) == {
+    assert emission_public.decode_public(output.out.encode("utf-8")) == {
         "artifact": None,
         "blockers": [],
         "cli_errors": [],
@@ -251,7 +252,9 @@ def test_project_limit_boundaries_emit_valid_values_and_reject_overflow(
         assert cli.main(["check", "--project", str(root)]) == 0
         assert capsys.readouterr().err == ""
         assert cli.main(_limit_emit_argv(root, target)) == 0
-        document = probe.decode_public(capsys.readouterr().out.encode("utf-8"))
+        document = emission_public.decode_public(
+            capsys.readouterr().out.encode("utf-8")
+        )
         assert document["status"] == "VERIFIED"
         assert document["sql"].endswith(f" LIMIT {value}")
 

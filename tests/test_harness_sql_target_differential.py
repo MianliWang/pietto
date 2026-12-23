@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 import _pietto_sql_emission as probe
+import _pietto_sql_emission_public as emission_public
 import _pietto_target_conformance as facility
 import _pietto_target_conformance_cases as cases
 import _pietto_target_conformance_facility as facility_tests
@@ -50,7 +51,7 @@ RELATION_CASES = (
 def _compiled(root: Path, item: dict[str, Any]) -> dict[str, Any]:
     """The public emission document of one fixture (`pietto.compiler.compile_sql`)."""
     _, data = probe.compile_case(root, item["source"], item["contract"], item["policy"])
-    return probe.decode_public(data)
+    return emission_public.decode_public(data)
 
 
 def _oracle_rows(target: str, case: str, variant: str) -> list[Any]:

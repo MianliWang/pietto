@@ -20,7 +20,7 @@ import sys
 import pytest
 
 import _pietto_execution_nested_oracle as oracle
-import _pietto_sql_emission as probe
+import _pietto_sql_emission_public as emission_public
 import _pietto_sql_nested_collect as collecting
 from _pietto_plan_nested import (
     HEAD,
@@ -195,7 +195,7 @@ def test_named_collect_reader_has_one_public_verified_document(tmp_path, capsys,
     assert code == 0
     document = json.loads(out)
     assert document["status"] == "VERIFIED"
-    assert probe.decode_public(out.encode()) == document
+    assert emission_public.decode_public(out.encode()) == document
     query = execution.compile_query(
         root,
         module="main.pietto",
@@ -229,7 +229,7 @@ def test_retained_group_cli_compiled_and_strict_reader_agree(
     assert code == 0
     document = json.loads(out)
     assert document["status"] == "VERIFIED"
-    assert probe.decode_public(out.encode()) == document
+    assert emission_public.decode_public(out.encode()) == document
     query = execution.compile_query(
         root,
         module="main.pietto",
@@ -251,7 +251,7 @@ def test_outer_join_public_collection_keeps_container_nullability(tmp_path, caps
     document = json.loads(out)
     assert document["columns"][-1]["nullable"] is True
     assert document["columns"][-1]["logical_type"]["element"][0]["nullable"] is False
-    assert probe.decode_public(out.encode()) == document
+    assert emission_public.decode_public(out.encode()) == document
     query = execution.compile_query(
         root,
         module="main.pietto",
@@ -648,7 +648,7 @@ def test_a_direct_unnest_cli_and_public_compile_share_the_verified_artifact(
         emission_contract="contract.json",
     )
     assert query.emission == out.encode()
-    assert probe.decode_public(out.encode()) == document
+    assert emission_public.decode_public(out.encode()) == document
 
 
 # A Timestamp JOIN port beside a CROSS JOIN fails the scalar meaning admission;
@@ -716,7 +716,7 @@ def test_a_timestamp_beside_a_cross_join_keeps_the_nested_refusals(
     document = json.loads(out)
     if (shape, dialect) == ("unnest", "postgres"):
         assert code == 0 and document["status"] == "VERIFIED"
-        assert probe.decode_public(out.encode()) == document
+        assert emission_public.decode_public(out.encode()) == document
         return
     assert code == 1 and document["status"] == "BLOCKED"
     if (shape, dialect) == ("collect", "postgres"):
@@ -773,7 +773,7 @@ def test_the_public_document_describes_a_nested_column_and_its_rules(
     document = json.loads(out)
     assert (code, document["status"]) == (0, "VERIFIED")
     assert document["format"] == "pietto.sql-emission.v1"
-    assert probe.decode_public(out.encode()) == document
+    assert emission_public.decode_public(out.encode()) == document
     flat, nested_column = document["columns"]
     assert flat["logical_type"]["kind"] == "builtin"
     assert flat["correspondence"]["sql_symbol"] == 1
@@ -903,7 +903,7 @@ def test_a_distinct_let_is_wrapped_by_its_ordinal_at_the_read(
     (root / "contract.json").write_text(collecting.contract(), encoding="utf-8")
     _, out, _ = _emit(root, "postgres", capsys, "--format", "json")
     document = json.loads(out)
-    assert probe.decode_public(out.encode()) == document
+    assert emission_public.decode_public(out.encode()) == document
     roles = [item["role"] for item in document["ranges"]]
     assert roles.count("distinct_wrapper_open") == roles.count("distinct_wrapper_close")
     assert roles.count("distinct_wrapper_open") == 1
@@ -996,7 +996,7 @@ def test_a_collected_lets_native_occurrences_follow_the_rendered_order(
     )
     emitted = json.loads(out)
     assert emitted["status"] == "VERIFIED"
-    assert probe.decode_public(out.encode()) == emitted
+    assert emission_public.decode_public(out.encode()) == emitted
     sql = emitted["sql"]
     # H10: the let's own literals render inside the lateral, after the
     # parent's SELECT list, and are numbered there.
@@ -1025,7 +1025,7 @@ def test_a_collected_let_reads_header_parameters_in_rendered_order(
     _, out, _ = _emit(root, "postgres", capsys, "--format", "json")
     emitted = json.loads(out)
     assert emitted["format"] == "pietto.sql-emission.v2"
-    assert probe.decode_public(out.encode()) == emitted
+    assert emission_public.decode_public(out.encode()) == emitted
     sql = emitted["sql"]
     # floor (parameter 1) is read twice before the lateral, cutoff inside it.
     assert _placeholders(sql) == [1, 1, 2]
@@ -1077,7 +1077,7 @@ def test_every_literal_oracle_collect_program_emits_on_postgres(
     code, out, _ = _emit(root, "postgres", capsys, "--format", "json")
     document = json.loads(out)
     assert (code, document["status"]) == (0, "VERIFIED"), document["blockers"]
-    assert probe.decode_public(out.encode()) == document
+    assert emission_public.decode_public(out.encode()) == document
     spec = program.spec
     assert isinstance(spec, oracle.Collect)
     lets = spec.lets

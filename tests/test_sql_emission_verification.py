@@ -20,6 +20,7 @@ from typing import Any
 import pytest
 
 import _pietto_sql_emission as probe
+import _pietto_sql_emission_public as emission_public
 import _pietto_target_conformance_cases as cases
 
 TARGETS = ("postgres", "mysql")
@@ -28,7 +29,7 @@ TARGETS = ("postgres", "mysql")
 def test_mysql_materialized_narrow_remainders_keep_a_bigint_result(tmp_path):
     source, contract = probe.mysql_analytics("narrow_remainder")
     _, data = probe.compile_case(tmp_path, source, probe.encoded(contract))
-    result = probe.decode_public(data)
+    result = emission_public.decode_public(data)
     assert result["status"] == "VERIFIED"
     assert result["sql"].count(" AS SIGNED) % ") == 3
     assert all(
@@ -38,7 +39,7 @@ def test_mysql_materialized_narrow_remainders_keep_a_bigint_result(tmp_path):
     # Equal-length substitution changes only the first physical cast.
     result["sql"] = result["sql"].replace(" AS SIGNED)", " AS DOUBLE)", 1)
     with pytest.raises(ValueError):
-        probe.decode_public(probe.encoded(result))
+        emission_public.decode_public(probe.encoded(result))
 
 
 @pytest.mark.parametrize("default", ["雪" * 22, "😺" * 128, "a" * 513])
@@ -85,7 +86,7 @@ def test_mysql_set_readers_see_no_removed_row_and_no_null_as_zero(
         _, data = probe.compile_case(
             tmp_path / target, item["source"], item["contract"], item["policy"]
         )
-        result = probe.decode_public(data)
+        result = emission_public.decode_public(data)
         sql = result["sql"]
         forms[target] = (
             len(re.findall(r"\) AS `u\d` LIMIT 18446744073709551615\)", sql)),
@@ -100,7 +101,7 @@ def test_mysql_set_readers_see_no_removed_row_and_no_null_as_zero(
         if before in sql:
             changed = probe.encoded({**result, "sql": sql.replace(before, after, 1)})
             with pytest.raises(ValueError):
-                probe.decode_public(changed)
+                emission_public.decode_public(changed)
 
 
 _SETS = """table a:
@@ -162,7 +163,7 @@ def test_mysql_sets_number_their_copies_and_keep_none(
     _, data = probe.compile_case(
         tmp_path, item["source"], item["contract"], item["policy"]
     )
-    document = probe.decode_public(data)
+    document = emission_public.decode_public(data)
     sql = document["sql"]
     found = (
         sql.count("ROW_NUMBER() OVER (PARTITION BY "),
@@ -178,10 +179,10 @@ def test_mysql_sets_number_their_copies_and_keep_none(
     if numbers:
         changed = sql.replace("ROW_NUMBER() OVER", "DENSE_RANK() OVER", 1)
         with pytest.raises(ValueError):
-            probe.decode_public(probe.encoded({**document, "sql": changed}))
+            emission_public.decode_public(probe.encoded({**document, "sql": changed}))
     if distinct:
         with pytest.raises(ValueError, match="SET derived table"):
-            probe.decode_public(
+            emission_public.decode_public(
                 probe.encoded(_without(document, "distinct", b"DISTINCT "))
             )
 
@@ -209,7 +210,7 @@ def test_mysql_final_numbered_sets_name_their_columns_by_position(tmp_path, form
     _, data = probe.compile_case(
         tmp_path, item["source"], item["contract"], item["policy"]
     )
-    document = probe.decode_public(data)
+    document = emission_public.decode_public(data)
     assert [column["label"] for column in document["columns"]] == ["K", "k"]
     assert "SELECT `u2`.`c0` AS `K`, `u2`.`c1` AS `k` FROM ((SELECT " in document["sql"]
     assert " AS `K`, " not in document["sql"].split(" FROM ((SELECT ", 1)[1]
@@ -868,7 +869,7 @@ MATRIX = (
 
 
 def _representations(outcome: dict) -> dict[str, dict]:
-    document = probe.decode_public(probe.encoded(outcome))
+    document = emission_public.decode_public(probe.encoded(outcome))
     return {c["label"]: c["representation"] for c in document["columns"]}
 
 
@@ -937,7 +938,7 @@ PROPAGATION = {
 
 def _decodes(document: dict) -> str | None:
     try:
-        probe.decode_public(probe.encoded(document))
+        emission_public.decode_public(probe.encoded(document))
     except ValueError as error:
         return str(error)
     return None
@@ -1282,11 +1283,11 @@ def test_visible_integer_order_key_preserves_the_projection(target, key):
     assert sql.endswith(
         f" ORDER BY {expression} DESC, {quote}t0{quote}.{quote}c3{quote} ASC"
     )
-    probe.decode_public(probe.encoded(emitted))
+    emission_public.decode_public(probe.encoded(emitted))
     # A width substitution preserves the byte ranges but invalidates the proof.
     emitted["sql"] = sql.replace(operand, f"CAST({field} AS DOUBLE)")
     with pytest.raises(ValueError):
-        probe.decode_public(probe.encoded(emitted))
+        emission_public.decode_public(probe.encoded(emitted))
 
 
 @pytest.mark.parametrize("target", TARGETS)
@@ -1297,7 +1298,7 @@ def test_projected_order_name_reuses_the_selected_literal_slot(target):
     assert len(document["fixed_values"]) == len(document["parameter_uses"]) == 1
     assert sql.count("$1" if target == "postgres" else "?") == 1
     assert sql.split(" ORDER BY ")[1].endswith(" ASC")
-    probe.decode_public(probe.encoded(document))
+    emission_public.decode_public(probe.encoded(document))
 
 
 @pytest.mark.parametrize("target", TARGETS)
@@ -1383,4 +1384,4 @@ def test_structural_order_literal_does_not_claim_a_where_slot(target):
     assert len(document["fixed_values"]) == len(document["parameter_uses"]) == 1
     assert "CAST(1 AS " in sql.split(" ORDER BY ")[1]
     assert sql.count("$1" if target == "postgres" else "?") == 1
-    probe.decode_public(probe.encoded(document))
+    emission_public.decode_public(probe.encoded(document))

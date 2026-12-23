@@ -1,0 +1,152 @@
+//! Re-read of result bodies.
+
+use super::*;
+
+/// `{"asc": " ASC", "desc": " DESC"}[direction]`.
+pub(super) fn direction(direction: &str) -> Check<&'static str> {
+    match direction {
+        "asc" => Ok(" ASC"),
+        "desc" => Ok(" DESC"),
+        _ => Err("KeyError: direction"),
+    }
+}
+
+impl RowBytes<'_> {
+    pub(super) fn result_select(&mut self, body: &RowResultBody) -> Check<()> {
+        use crate::py::ResultColumnOrResultGroupColumn as R;
+        let scan = &body.scan;
+        let alias = scan.symbol.name.as_str();
+        let first = body
+            .boundaries
+            .first()
+            .ok_or("IndexError: result boundary")?;
+        self.syn("select", &sub(&first.r#ref()), "SELECT ")?;
+        // Phase88 88A R3's form: an R3 site's DISTINCT over input already distinct is a
+        // plain SELECT.
+        if let Some(distinct) = &body.distinct
+            && !(distinct.distinct.as_project()).is_some_and(|d| {
+                self.rewrite
+                    .is_some_and(|rewrite| rewrite.rewrites(ProjectSQLRewriteRule::R3, &d.r#ref))
+            })
+        {
+            self.syn("distinct", &sub(&distinct.distinct.r#ref()), "DISTINCT ")?;
+        }
+        for (position, column) in body.columns.iter().enumerate() {
+            match column {
+                R::ResultGroupColumn(c) => {
+                    if position > 0 {
+                        self.syn("separator", &sub(&c.export.plan_ref()), ", ")?;
+                    }
+                    if body.distinct.is_some() && !self.pg() {
+                        return Err("ValueError: DISTINCT over a nested group");
+                    }
+                    let subject = sub(&c.projection_port.plan_ref());
+                    self.carriers(&c.carriers, alias, "result_carry_scope", &subject, None)?;
+                }
+                R::ResultColumn(c) => {
+                    let export = sub(&c.export.plan_ref());
+                    if position > 0 {
+                        self.syn("separator", &export, ", ")?;
+                    }
+                    let projection_port = sub(&c.projection_port.plan_ref());
+                    self.ident("result_carry_scope", &projection_port, alias)?;
+                    self.syn("result_carry_qualifier", &export, ".")?;
+                    self.ident("result_carry_column", &sub(&c.read.terminal), &c.read.name)?;
+                    self.syn("alias", &export, " AS ")?;
+                    self.ident("label", &export, &c.label)?;
+                }
+            }
+        }
+        if let Some(ordinal) = &body.ordinal {
+            // The private ordinal of a collected terminal: never in a DISTINCT SELECT,
+            // where it would make every row distinct.
+            if body.distinct.is_some()
+                || !body
+                    .order
+                    .as_ref()
+                    .is_some_and(|order| Arc::ptr_eq(order, &ordinal.order))
+            {
+                return Err("ValueError: ordinal placement");
+            }
+            self.syn("separator", &sub(&ordinal.order.order.r#ref()), ", ")?;
+            self.ordinal(ordinal)?;
+        }
+        let stage = sub(&scan.body.block.r#ref());
+        let unit = Unit::Row(scan.body.clone());
+        self.syn("from", &stage, " FROM ")?;
+        let mut copied = false;
+        if _inline_body(&unit) {
+            self.syn("inline_open", &stage, "(")?;
+            self.select(&scan.body)?;
+            self.syn("inline_close", &stage, ")")?;
+        } else {
+            copied = self.unit_read(&unit, "stage_reference", &stage)?;
+        }
+        let boundary = sub(&scan.boundary.r#ref());
+        self.syn("alias", &boundary, " AS ")?;
+        self.ident("result_scope", &boundary, alias)?;
+        self.copy_columns(&unit, copied)?;
+        if let Some(order) = &body.order {
+            self.syn("order_by", &sub(&order.order.r#ref()), " ORDER BY ")?;
+            for item in &order.items {
+                let reference = sub(&item.item.r#ref());
+                if item.position != 0 {
+                    self.syn("order_separator", &reference, ", ")?;
+                }
+                let start = self.t.offset;
+                // Every key is a quoted carried column of the stage alias: a bare ordinal
+                // or an output label cannot pass here.
+                let operation = item.integer_key.map(|op| {
+                    crate::_project::project_sql_emission_results::key_tokens(op, self.family)
+                });
+                if let Some((before, _, _)) = &operation {
+                    self.syn("order_math_open", &reference, before)?;
+                }
+                self.ident("order_scope", &sub(&item.port.plan_ref()), alias)?;
+                self.syn("order_qualifier", &reference, ".")?;
+                self.ident("order_column", &sub(&item.read.terminal), &item.read.name)?;
+                if let Some((_, literal, after)) = operation {
+                    if let Some((operator, amount)) = literal {
+                        self.syn("order_math_operator", &reference, &operator)?;
+                        self.t.take(
+                            "literal",
+                            "order_math_value",
+                            &reference,
+                            Some(&amount.to_string()),
+                            false,
+                        )?;
+                    }
+                    self.syn("order_math_close", &reference, &after)?;
+                }
+                if item.nulls.is_some() {
+                    return Err("ValueError: NULL posture spelling");
+                }
+                self.syn("order_direction", &reference, direction(&item.direction)?)?;
+                self.span("order_item", &reference, start);
+            }
+        }
+        if let Some(limit) = &body.limit {
+            let reference = sub(&limit.limit.r#ref());
+            self.syn("limit", &reference, " LIMIT ")?;
+            // `limit.limit.value`: a compiled boundary holds its static value too.
+            let value = match &limit.limit {
+                OrCompiled::Project(l) => l.value,
+                OrCompiled::Compiled(l) => l.value.ok_or("TypeError: static limit value")?,
+            };
+            if value < 0 {
+                return Err("ValueError: static limit value");
+            }
+            let expected = value.to_string();
+            let (token, ..) =
+                self.t
+                    .take("literal", "limit_value", &reference, Some(&expected), false)?;
+            // `re.fullmatch(r"0|[1-9][0-9]*", token)`.
+            let canonical = token == "0"
+                || (token.bytes().all(|b| b.is_ascii_digit()) && !token.starts_with('0'));
+            if !canonical || token.parse::<i64>().ok() != Some(value) || limit.value != value {
+                return Err("ValueError: static limit spelling");
+            }
+        }
+        Ok(())
+    }
+}

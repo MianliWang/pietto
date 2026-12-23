@@ -1,0 +1,246 @@
+//! Joins: the arms, lateral rows, relations and conditions.
+
+use super::*;
+
+/// py: `_project/project_sql_emission_rendering.py:2100`: one JOIN input relation reference,
+/// then its generated alias; a capturing let is its own LATERAL derived relation.
+pub fn _join_relation(w: &mut _Writer<'_>, item: &JoinInput) -> Raises<()> {
+    let reference = Subject::from(&item.original.r#ref());
+    match &item.producer {
+        Producer::Unnest(_) => return _unnest_rows(w, item),
+        Producer::Source(bound) => {
+            let relation = Subject::from(
+                item.source
+                    .as_ref()
+                    .ok_or_else(|| unrenderable("JOIN source"))?,
+            );
+            w.identifier(&bound.namespace, "join_namespace", &relation)?;
+            w.syntax(".", "join_qualifier", &relation)?;
+            w.identifier(&bound.name, "join_relation", &relation)?;
+        }
+        Producer::Unit(unit) if inline_body(unit) => {
+            w.syntax("LATERAL (", "lateral_open", &reference)?;
+            _unit_select(w, unit)?;
+            w.syntax(")", "lateral_close", &reference)?;
+        }
+        Producer::Unit(unit) => w.unit_read(unit, "join_reference", &reference)?,
+    }
+    w.syntax(" AS ", "join_alias", &reference)?;
+    w.identifier(&item.symbol.name, "join_scope", &reference)?;
+    match &item.producer {
+        Producer::Unit(unit) if !inline_body(unit) => w.copy_columns(unit),
+        _ => Ok(()),
+    }
+}
+
+/// py: `_project/project_sql_emission_rendering.py:2123`: every effective condition
+/// component, each in its own role.
+pub fn _join_condition(w: &mut _Writer<'_>, unit: &JoinBody) -> Raises<()> {
+    let mut written = 0;
+    for item in &unit.equalities {
+        let reference = Subject::from(&item.original.r#ref());
+        if written > 0 {
+            w.syntax(" AND ", "equality_separator", &reference)?;
+        }
+        let start = w.offset;
+        w.syntax("(", "equality_open", &reference)?;
+        for (index, (scope, port, read)) in [
+            (&item.left_scope, &item.left_port, &item.left),
+            (&item.right_scope, &item.right_port, &item.right),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if index > 0 {
+                w.syntax(" = ", "equality_operator", &reference)?;
+            }
+            let scope = scope
+                .as_ref()
+                .ok_or_else(|| unrenderable("JOIN equality scope"))?;
+            w.identifier(&scope.name, "equality_scope", &Subject::from(port))?;
+            w.syntax(".", "equality_qualifier", &reference)?;
+            w.identifier(
+                &read.name,
+                "equality_column",
+                &Subject::from(&read.terminal),
+            )?;
+        }
+        w.syntax(")", "equality_close", &reference)?;
+        w.enclose("relationship_equality", &reference, start);
+        written += 1;
+    }
+    if let Some(predicate) = &unit.predicate {
+        if written > 0 {
+            let on = unit.on().ok_or_else(|| unrenderable("JOIN predicate"))?;
+            w.syntax(" AND ", "condition_separator", &Subject::from(&on))?;
+        }
+        w.condition(predicate, "")?;
+        written += 1;
+    }
+    if written == 0 {
+        return Err(Raised::value_error(
+            "A rendered JOIN condition requires one component.",
+        ));
+    }
+    Ok(())
+}
+
+/// py: `_project/project_sql_emission_rendering.py:2151`: one JOIN occurrence's own SELECT:
+/// explicit ordered published ports; a withheld nested port has no SELECT item.
+pub fn _join_select(w: &mut _Writer<'_>, unit: &JoinBody) -> Raises<()> {
+    if w.family() != "mysql" || unit.kind() != AuthoredJoinKind::Full {
+        return join_arm(w, unit, unit.kind());
+    }
+    // Both arms refer to the same named inputs. No source query or
+    // parameter is copied. UNION ALL preserves duplicate pairs and orphans.
+    let reference = Subject::from(&unit.join.r#ref());
+    let (port, key) = unit
+        .mysql_full_left_key()
+        .ok_or_else(|| unrenderable("MySQL FULL key"))?;
+    let marker = w.markers.get(port).cloned();
+    let key = marker.as_deref().unwrap_or(key);
+    join_arm(w, unit, AuthoredJoinKind::Left)?;
+    w.syntax(" UNION ALL ", "full_union", &reference)?;
+    join_arm(w, unit, AuthoredJoinKind::Right)?;
+    w.syntax(" WHERE ", "full_orphan", &reference)?;
+    w.identifier(&unit.inputs.0.symbol.name, "full_key_scope", &reference)?;
+    w.syntax(".", "full_key_qualifier", &reference)?;
+    w.identifier(&key.name, "full_key_column", &Subject::from(&key.terminal))?;
+    w.syntax(" IS NULL", "full_key_null", &reference)
+}
+
+/// MySQL pushes a LIMIT above a CROSS or INNER JOIN into the sort of its left input, and so counts
+/// the left rows that the JOIN drops, unless a condition reads the right input. It keeps the
+/// conditions of some lets inside: their JOIN tests a column of the let, and each row passes.
+fn lateral_row(w: &mut _Writer<'_>, unit: &JoinBody) -> Raises<()> {
+    let apart = lateral_body(unit).is_some_and(|body| limited(body) || w.stored.contains(body));
+    if w.family() != "mysql" || unit.kind() == AuthoredJoinKind::Left || !apart {
+        return Ok(());
+    }
+    let right = &unit.inputs.1;
+    let Some(StageColumnOrNestedRead::StageColumn(column)) = right.columns.first() else {
+        return Err(unrenderable("LATERAL column"));
+    };
+    let reference = Subject::from(&unit.join.r#ref());
+    w.syntax(" WHERE NULLIF(", "lateral_row_open", &reference)?;
+    for (text, role) in [
+        (", ", "lateral_row_separator"),
+        (") IS NULL", "lateral_row_close"),
+    ] {
+        w.identifier(&right.symbol.name, "lateral_row_scope", &reference)?;
+        w.syntax(".", "lateral_row_qualifier", &reference)?;
+        let terminal = Subject::from(&column.terminal);
+        w.identifier(&column.name, "lateral_row_column", &terminal)?;
+        w.syntax(text, role, &reference)?;
+    }
+    Ok(())
+}
+
+fn join_arm(w: &mut _Writer<'_>, unit: &JoinBody, kind: AuthoredJoinKind) -> Raises<()> {
+    let reference = Subject::from(&unit.join.r#ref());
+    let (left, right) = &unit.inputs;
+    w.syntax("SELECT ", "select", &reference)?;
+    let mut written = 0;
+    for column in &unit.columns {
+        let column = match column {
+            JoinOutput::Withheld(_) => continue,
+            JoinOutput::Group(group) => {
+                if written > 0 {
+                    w.syntax(", ", "separator", &Subject::from(&group.port().plan_ref()))?;
+                }
+                written += 1;
+                let scope = group
+                    .scope()
+                    .ok_or_else(|| unrenderable("JOIN group scope"))?;
+                let subject = Subject::from(&group.projection_port.plan_ref());
+                let role = "join_column_scope";
+                _carriers(w, &group.carriers, &scope.name, role, &subject, None)?;
+                continue;
+            }
+            JoinOutput::Column(column) => column,
+        };
+        let port = Subject::from(&column.port.r#ref());
+        if written > 0 {
+            w.syntax(", ", "separator", &port)?;
+        }
+        written += 1;
+        let scope = column
+            .scope
+            .as_ref()
+            .ok_or_else(|| unrenderable("JOIN column scope"))?;
+        let marker = w.markers.get(&column.r#match.r#ref()).cloned();
+        if let Some(marker) = &marker {
+            w.syntax("IF(", "null_extension_open", &port)?;
+            w.identifier(&scope.name, "null_extension_scope", &port)?;
+            w.syntax(".", "null_extension_qualifier", &port)?;
+            w.identifier(
+                &marker.name,
+                "null_extension_column",
+                &Subject::from(&marker.terminal),
+            )?;
+            w.syntax(" IS NULL, NULL, ", "null_extension_then", &port)?;
+        }
+        w.identifier(
+            &scope.name,
+            "join_column_scope",
+            &Subject::from(&column.r#match.r#ref()),
+        )?;
+        w.syntax(".", "join_column_qualifier", &port)?;
+        w.identifier(
+            &column.read.name,
+            "join_column",
+            &Subject::from(&column.read.terminal),
+        )?;
+        if marker.is_some() {
+            w.syntax(")", "null_extension_close", &port)?;
+        }
+        w.syntax(" AS ", "alias", &port)?;
+        w.identifier(&column.label, "label", &port)?;
+    }
+    w.syntax(" FROM ", "from", &reference)?;
+    _join_relation(w, left)?;
+    let Some(membership) = unit.membership else {
+        let kind = crate::_project::project_sql_emission_joins::NATIVE_KINDS(kind)
+            .ok_or_else(|| unrenderable("JOIN kind"))?;
+        w.syntax(&format!(" {kind} "), "join_kind", &reference)?;
+        // MySQL merges the WHERE of a LATERAL input into the ON of its LEFT JOIN.
+        let nullable = w.outer;
+        w.outer = nullable
+            || w.family() == "mysql"
+                && matches!(
+                    unit.kind(),
+                    AuthoredJoinKind::Left | AuthoredJoinKind::Right
+                );
+        _join_relation(w, right)?;
+        if unit.kind() != AuthoredJoinKind::Cross {
+            w.syntax(" ON ", "join_on", &reference)?;
+            _join_condition(w, unit)?;
+        }
+        w.outer = nullable;
+        return lateral_row(w, unit);
+    };
+    // The test of a semi or anti JOIN; its own condition stands in the subquery. A semi JOIN
+    // that reads no column of the left input is compared too, as `condition` compares such a
+    // test.
+    let outer = std::mem::take(&mut w.outer);
+    let rowless = w.family() == "mysql"
+        && unit.equalities.is_empty()
+        && !captures(&right.producer)
+        && reads_only(&right.symbol, unit.predicate.iter());
+    let compared = outer || membership == "exists" && rowless;
+    let open = match membership {
+        "exists" if compared => " WHERE (EXISTS (",
+        "exists" => " WHERE EXISTS (",
+        _ if compared => " WHERE NOT (EXISTS (",
+        _ => " WHERE NOT EXISTS (",
+    };
+    w.syntax(open, "membership_open", &reference)?;
+    w.syntax("SELECT ", "membership_select", &reference)?;
+    w.emit(SENTINEL, "literal", "membership_sentinel", &reference)?;
+    w.syntax(" FROM ", "membership_from", &reference)?;
+    _join_relation(w, right)?;
+    w.syntax(" WHERE ", "correlation", &reference)?;
+    _join_condition(w, unit)?;
+    let close = if compared { ") = 1)" } else { ")" };
+    w.syntax(close, "membership_close", &reference)
+}

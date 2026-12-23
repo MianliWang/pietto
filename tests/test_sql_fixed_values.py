@@ -6,6 +6,7 @@ import json
 import pytest
 
 import _pietto_sql_emission as probe
+import _pietto_sql_emission_public as emission_public
 
 
 # Field-only counterparts of the fixed documents: the same field obligations
@@ -98,7 +99,9 @@ def test_an_added_literal_never_weakens_an_existing_field(
     products, target, case, variant, how
 ):
     document = public(products, target, case, variant)
-    assert probe.decode_public(probe.encoded(document))["status"] == "VERIFIED"
+    assert (
+        emission_public.decode_public(probe.encoded(document))["status"] == "VERIFIED"
+    )
     outputs, fields = field_outputs(document), retained_fields(document)
     reached = 0
     for ordinal, field in enumerate(fields):
@@ -106,7 +109,7 @@ def test_an_added_literal_never_weakens_an_existing_field(
             continue  # An omitted field owns no output column to corrupt.
         domain = INCOMPATIBLE_DOMAIN[field["representation"]["storage"]["kind"]]
         with pytest.raises(ValueError):
-            probe.decode_public(
+            emission_public.decode_public(
                 probe.encoded(corrupted(document, ordinal, how, domain))
             )
         reached += 1
@@ -168,7 +171,7 @@ def test_both_public_grammars_require_the_scan_premises(
         )
         scan["premises"] = []
     with pytest.raises(ValueError):
-        probe.decode_public(probe.encoded(document))
+        emission_public.decode_public(probe.encoded(document))
 
 
 @pytest.mark.parametrize("target", ("postgres", "mysql"))
@@ -186,7 +189,7 @@ def test_requirement_premise_domain_is_pinned_in_both_grammars(
     assert requirement["premises"]
     requirement["premises"] = []
     with pytest.raises(ValueError):
-        probe.decode_public(probe.encoded(document))
+        emission_public.decode_public(probe.encoded(document))
 
 
 # Forged-input tests: ported to Rust by the forge-port lanes (owner 2026-12-07), kept until then.

@@ -1,0 +1,3019 @@
+"""The fixed decoder's scalar family: values, operators, conditions, calls, literals and reads inside values."""
+
+from __future__ import annotations
+
+import math
+import re
+from typing import Any
+
+from _pietto_sql_emission import (
+    _need,
+    encoded,
+    FINITE_FLOAT,
+    I64_MAX,
+    I64_MIN,
+    TARGET_CHECKED,
+    TARGET_CHECKED_BINARY64,
+)
+from _pietto_sql_emission_document import (
+    _field_compatibility,
+    _keys,
+    _ordinal,
+    MYSQL_PRODUCT_GUARD,
+)
+from _pietto_sql_emission_parameters import _fixed_payload, _fixed_physical
+from _pietto_sql_emission_state import _State
+
+
+class _Scalars(_State):
+    def expression_ref(self, positional, allow_seen=False):
+        """The expression a token declares.
+
+        The projection grammar numbers expressions in exactly rendering order, so
+        it predicts the next position and the token must confirm it. A stage body
+        renders its values in stage order, which is not that counter, so there the
+        token declares its own expression and the walk records which ones it saw.
+        """
+        _need(self.cursor < len(self.lexical))
+        subject = self.lexical[self.cursor][0]["subject"]
+        if positional:
+            _need(subject == self.ref("expression", self.expression_count))
+            return subject
+        _need(subject["kind"] == "expression" and _ordinal(subject["position"]))
+        _need(
+            allow_seen
+            or self.having_context[0] is not None
+            or subject["position"] not in self.seen_expressions
+        )
+        return subject
+
+    def scalar(self, projection, positional=True, repeated=False):
+        signs, requirements = [], []
+        start_ref = None
+        while self.peek() == "unary_open":
+            original = self.expression_ref(positional, repeated)
+            interval, text = self.take("syntax", "unary_open", subject=original)
+            _need(text in {"(+", "(-"})
+            _need(self.unary_evidence[original["position"]]["operator"] == text[1])
+            signs.append((original, text[1], interval["start"]))
+            self.scalar_ids.add(original["position"])
+            self.seen_expressions.add(original["position"])
+            start_ref = start_ref or original
+            self.expression_count += positional
+        original = self.expression_ref(positional, repeated)
+        opened, _ = self.take("syntax", "anchor_open", "CAST(", original)
+        self.scalar_ids.add(original["position"])
+        self.seen_expressions.add(original["position"])
+        start_ref = start_ref or original
+        self.expression_count += positional
+        _need(self.cursor < len(self.lexical))
+        interval, token = self.lexical[self.cursor]
+        cursor_kind, tag = interval["kind"], interval["role"]
+        _need(tag in {"Bool", "Int", "Float", "Text"})
+        _need(interval["subject"]["kind"] == "literal_site")
+        site = interval["subject"]
+        _need(
+            self.within(self.cause(original), self.cause(projection))
+            and self.cause(site) == self.cause(original)
+        )
+        if site["position"] in self.seen_sites:
+            _need(
+                (repeated or self.having_context[0] is not None)
+                and self.seen_sites[site["position"]] == original
+            )
+        else:
+            self.seen_sites[site["position"]] = original
+        self.take(cursor_kind, tag, token, site)
+        physical = _fixed_physical(self.family, tag)
+        if cursor_kind == "parameter":
+            _need(self.bound and self.used < len(self.uses))
+            use = self.uses[self.used]
+            _keys(use, ("use", "slot", "server_index", "physical_type", "range"))
+            _keys(use["range"], ("start", "end"))
+            _need(type(use["use"]) is int and use["use"] == self.used)
+            _need(_ordinal(use["slot"]) and use["slot"] < len(self.fixed))
+            _need(type(use["server_index"]) is int and use["server_index"] > 0)
+            _need(use["physical_type"] == physical)
+            _need(use["range"] == {"start": interval["start"], "end": interval["end"]})
+            _need(all(type(use["range"][k]) is int for k in ("start", "end")))
+            value = self.fixed[use["slot"]]
+            _need(value["site"] == site and value["tag"] == tag)
+            _need(
+                token
+                == (
+                    "$" + str(use["server_index"]) if self.family == "postgres" else "?"
+                )
+            )
+            payload = _fixed_payload(tag, value["value"])
+            slot = use["slot"]
+            self.used_slots.add(slot)
+            self.used += 1
+        else:
+            # Under BIND_SAFE a literal may only survive in a position the
+            # extraction rule never admits as a slot; satisfying is that
+            # position here, and every ordinary one still has to be bound.
+            _need(
+                cursor_kind == "literal"
+                and (
+                    not self.bound
+                    or self.specialized[0]
+                    or self.call_argument_depth[0]
+                    or self.shared_having_literal(site, projection)
+                ),
+            )
+            slot = None
+            evidence = self.literal_evidence[original["position"]]
+            _need(evidence["tag"] == tag)
+            if evidence["value"] is None:
+                _need(token == "NULL" and not signs and not opened)
+                requirements.append(("literal", original, tag))
+                self.scalar_nodes += not repeated
+                return {
+                    "tag": tag,
+                    "value": None,
+                    "expression": start_ref,
+                    "leaf": original,
+                    "site": site,
+                    "slot": slot,
+                    "requirements": requirements,
+                    "duplicate": repeated,
+                }
+            if tag == "Bool":
+                _need(token in {"TRUE", "FALSE"})
+                payload = token == "TRUE"
+            elif tag == "Int":
+                payload = _fixed_payload(tag, token)
+            elif tag == "Float":
+                if self.family == "postgres":
+                    _need(token.startswith("'") and token.endswith("'"))
+                    spelling = token[1:-1]
+                else:
+                    _need("e" in token)
+                    spelling = token[:-2] if token.endswith("e0") else token
+                payload = float(spelling)
+                _need(math.isfinite(payload) and repr(payload) == spelling)
+            elif self.family == "postgres":
+                _need(re.fullmatch(r"E'(?:\\[0-3][0-7]{2})*'", token) is not None)
+                payload = bytes(
+                    int(token[i + 1 : i + 4], 8) for i in range(2, len(token) - 1, 4)
+                ).decode()
+            else:
+                _need(re.fullmatch(r"X'(?:[0-9a-f]{2})*'", token) is not None)
+                payload = bytes.fromhex(token[2:-1]).decode()
+            expected = _fixed_payload(tag, evidence["value"])
+            _need(type(payload) is type(expected))
+            if isinstance(payload, float):
+                _need(type(expected) is float)
+                assert isinstance(expected, float)
+                _need(payload.hex() == expected.hex())
+            else:
+                _need(payload == expected)
+        if tag == "Text":
+            _need(type(payload) is str)
+            assert isinstance(payload, str)
+            _need(self.family != "postgres" or "\0" not in payload)
+        close = (
+            " AS "
+            + {
+                "pg_bool": "pg_catalog.bool",
+                "pg_int8": "pg_catalog.int8",
+                "pg_float8": "pg_catalog.float8",
+                "pg_text": "pg_catalog.text",
+                "my_signed_bool": "SIGNED",
+                "my_signed_int": "SIGNED",
+                "my_double": "DOUBLE",
+                "my_utf8mb4_text": "CHAR CHARACTER SET utf8mb4",
+            }[physical]
+            + ")"
+        )
+        if tag == "Text":
+            close += (
+                ' COLLATE "C"'
+                if self.family == "postgres"
+                else " COLLATE utf8mb4_0900_bin"
+            )
+        closed, _ = self.take("syntax", "anchor_close", close, original)
+        self.expected_ranges.append(
+            ("anchor", original, opened["start"], closed["end"])
+        )
+        for sign_ref, sign, start in reversed(signs):
+            _need(tag in {"Int", "Float"})
+            _need(type(payload) in {int, float})
+            assert isinstance(payload, (int, float))
+            _need(self.within(self.cause(original), self.cause(sign_ref)))
+            payload = -payload if sign == "-" else +payload
+            _need(
+                -(1 << 63) <= payload < 1 << 63
+                if tag == "Int"
+                else math.isfinite(payload)
+            )
+            closed, _ = self.take("syntax", "unary_close", ")", sign_ref)
+            self.expected_ranges.append(("unary", sign_ref, start, closed["end"]))
+        requirements.extend(("unary", sign_ref, tag) for sign_ref, _, _ in signs)
+        requirements.extend(
+            (("type_anchor", original, tag), (cursor_kind, original, tag))
+        )
+        self.scalar_nodes += (3 + len(signs)) * (not repeated)
+        return {
+            "tag": tag,
+            "value": payload,
+            "expression": start_ref,
+            "leaf": original,
+            "site": site,
+            "slot": slot,
+            "requirements": requirements,
+            "duplicate": repeated,
+        }
+
+    def source_type(self, field):
+        # The same field law the field-only route applies, before deriving output.
+        return _field_compatibility(field["representation"], self.family)
+
+    def value_representation(self, value):
+        tag, payload = value["tag"], value["value"]
+        if tag == "Bool":
+            domain = {"kind": "bool01"}
+        elif tag == "Int":
+            domain = {"kind": "int_range", "min": str(payload), "max": str(payload)}
+        elif tag == "Float":
+            domain = {"kind": "finite_float", "format": "binary64"}
+        else:
+            domain = {
+                "kind": "text",
+                "max_characters": len(payload),
+                "encoding": "UTF8" if self.family == "postgres" else "utf8mb4",
+                "collation": "C" if self.family == "postgres" else "utf8mb4_0900_bin",
+                "padding": "NO PAD",
+            }
+        return {
+            "storage": {"kind": _fixed_physical(self.family, tag)},
+            "nullable": False,
+            "domain": domain,
+        }
+
+    def row_node_premises(self, tag, operand_tags, kind):
+        keys = {"operator_environment"}
+        if tag == "Text" or "Text" in operand_tags:
+            keys.add("client_encoding")
+        if kind == "parameter":
+            keys.add("parameter_protocol")
+        return [i for i in self.statements if self.premises[i]["key"] in keys]
+
+    def row_bool(self, nullable):
+        return {
+            "tag": "Bool",
+            "storage": {
+                "kind": "pg_bool" if self.family == "postgres" else "my_signed_bool"
+            },
+            "nullable": nullable,
+            "domain": {"kind": "bool01"},
+        }
+
+    def row_interval(self, value):
+        _need(
+            value["tag"] == "Int"
+            and type(value.get("proven_int_range")) is tuple
+            and len(value["proven_int_range"]) == 2
+            and all(type(bound) is int for bound in value["proven_int_range"])
+            and value["proven_int_range"][0] <= value["proven_int_range"][1],
+            "integer range proof",
+        )
+        return value["proven_int_range"]
+
+    def mysql_signed_operand(self, value):
+        kind = value["storage"].get("kind")
+        if kind not in {"my_smallint", "my_int", "my_bigint", "my_signed_int"}:
+            return False
+        lo, hi = self.row_interval(value)
+        half = 1 << (self.INT_BITS[kind] - 1)
+        return (
+            value["storage"] == {"kind": kind}
+            and value["domain"].get("kind") == "int_range"
+            and -half <= lo <= hi < half
+        )
+
+    def row_int(self, operands, low, high, nullable, widened=False, operation=False):
+        if self.family == "mysql":
+            _need(not widened, "MySQL computes no bigint widening")
+            storage = {"kind": "my_signed_int"}
+        else:
+            widths = [self.INT_BITS.get(o["storage"]["kind"]) for o in operands]
+            _need(all(w is not None for w in widths), "integer operand storage")
+            narrow = max(w for w in widths if w is not None)
+            if widened:
+                # A narrow operation whose exact range leaves its own type is
+                # computed in bigint; a redundant widening is not admitted.
+                _need(
+                    narrow < 64
+                    and not (
+                        -(1 << (narrow - 1)) <= low <= high <= (1 << (narrow - 1)) - 1
+                    ),
+                    "int8 widening",
+                )
+                narrow = 64
+            storage = {"kind": {16: "pg_int2", 32: "pg_int4", 64: "pg_int8"}[narrow]}
+        bits = self.INT_BITS[storage["kind"]]
+        checked = False
+        if (
+            operation
+            and (
+                storage == {"kind": "pg_int8"}
+                or storage == {"kind": "my_signed_int"}
+                and all(self.mysql_signed_operand(o) for o in operands)
+            )
+            and not (I64_MIN <= low <= high <= I64_MAX)
+            and low <= I64_MAX
+            and high >= I64_MIN
+        ):
+            # Both servers' signed arithmetic refuses a value outside
+            # signed 64 bits, so the result keeps the part of its exact range
+            # inside them and publishes the target-checked evidence.
+            low, high, checked = max(low, I64_MIN), min(high, I64_MAX), True
+        _need(
+            -(1 << (bits - 1)) <= low <= high <= (1 << (bits - 1)) - 1,
+            "integer result outside its physical range",
+        )
+        result = {
+            "tag": "Int",
+            "storage": storage,
+            "nullable": nullable,
+            "domain": {"kind": "int_range", "min": str(low), "max": str(high)},
+            "proven_int_range": (low, high),
+        }
+        if checked:
+            result["checked"] = True
+        return result
+
+    def widened_operand(self, block, port_kind, original):
+        """One first operand, widened to the target's signed integer type."""
+        if self.family == "mysql":
+            if (
+                self.peek() != "cast_open"
+                or self.lexical[self.cursor][0]["subject"] != original
+            ):
+                return self.row_parse(block, port_kind), False
+            role, suffix = "cast", " AS SIGNED)"
+        elif self.peek() == "int8_widen_open":
+            role, suffix = "int8_widen", " AS pg_catalog.int8)"
+        else:
+            return self.row_parse(block, port_kind), False
+        opened, _ = self.take("syntax", role + "_open", "CAST(", original)
+        operand = self.row_parse(block, port_kind)
+        closed, _ = self.take("syntax", role + "_close", suffix, original)
+        self.expected_ranges.append((role, original, opened["start"], closed["end"]))
+        return operand, True
+
+    def null_cast_operand(self, block, port_kind, original):
+        """One typed NULL operand of Int arithmetic, CAST to the target's
+        Int carrier."""
+        if self.peek() != "null_cast_open":
+            return None, False
+        opened, _ = self.take("syntax", "null_cast_open", "CAST(", original)
+        operand = self.row_parse(block, port_kind)
+        _need(
+            operand["kind"] == "constant" and operand["value"]["value"] is None,
+            "typed NULL cast operand",
+        )
+        close = " AS pg_catalog.int8)" if self.family == "postgres" else " AS SIGNED)"
+        closed, _ = self.take("syntax", "null_cast_close", close, original)
+        self.expected_ranges.append(
+            ("null_cast", original, opened["start"], closed["end"])
+        )
+        return operand, True
+
+    def constant_ahead(self):
+        index = self.cursor
+        while (
+            index < len(self.lexical) and self.lexical[index][0]["role"] == "unary_open"
+        ):
+            index += 1
+        return (
+            index < len(self.lexical)
+            and self.lexical[index][0]["role"] == "anchor_open"
+        )
+
+    def inline_read(self, producer):
+        """A let with capture lines read inline: its parsed final body and its
+        obligations, which follow the read's own (Phase70 S10, S14)."""
+        projection_frame = None
+        if not self.capture_frames:
+            reads, projection_frame = self.projection_inline_frame()
+            _need(bool(reads), "a correlated read outside its row")
+            assert projection_frame is not None
+            self.inline_owners.append(self.next_row_definition())
+            self.capture_frames.append(projection_frame)
+        self.take("syntax", "inline_open", "(", producer)
+        # The conditions of a subquery are in no JOIN of the block that reads it.
+        held = self.condition_cte[0], self.outer_on[0]
+        self.condition_cte[0], self.outer_on[0] = None, False
+        mark, outer_block = len(self.row_generated), self.row_block[0]
+        self.inline_depth[0] += 1
+        body = (
+            self.result_select(producer, False, None, inline=True)
+            if producer["kind"] == "result_boundary"
+            else self.row_select(producer, False, None, inline=True)
+        )
+        self.inline_depth[0] -= 1
+        self.row_block[0] = outer_block
+        self.condition_cte[0], self.outer_on[0] = held
+        inline = self.row_generated[mark:]
+        del self.row_generated[mark:]
+        self.take("syntax", "inline_close", ")", producer)
+        if projection_frame is not None:
+            _need(self.capture_frames.pop() is projection_frame)
+        return body, inline
+
+    def node_expression(self, node):
+        return (
+            node.get("expression")
+            if node["kind"] != "constant"
+            else node["value"]["expression"]
+        )
+
+    def row_parse(self, block, port_kind="stage_port", repeated=False):
+        start = self.cursor
+        node = self._row_parse(block, port_kind, repeated=repeated)
+        expression = node.get("expression")
+        if expression is None and node["kind"] == "constant":
+            expression = node["value"]["expression"]
+        if expression is not None:
+            key = encoded(expression)
+            current = (encoded(block), start, self.cursor)
+            previous = self.parsed_occurrences.setdefault(key, current)
+            if previous != current:
+                _need(
+                    previous[0] == current[0]
+                    and previous[2] - previous[1] == self.cursor - start,
+                    "shared expression scope",
+                )
+                _need(
+                    all(
+                        (left["kind"], left["role"], left["subject"], left_text)
+                        == (right["kind"], right["role"], right["subject"], right_text)
+                        for (left, left_text), (right, right_text) in zip(
+                            self.lexical[previous[1] : previous[2]],
+                            self.lexical[start : self.cursor],
+                            strict=True,
+                        )
+                    ),
+                    "shared expression structure",
+                )
+        return node
+
+    def semijoins(self, node, negated=False):
+        """The tests of a subquery that are conjuncts of a condition, each NOT pushed in,
+        and whether each holds whenever the condition does: MySQL makes a semijoin of
+        such a test and an antijoin of the others, with wrong rows inside an outer
+        JOIN."""
+        if node["kind"] in {"exists", "relation_membership"}:
+            return [(node["expression"], node.get("negated", False) == negated)]
+        if node["kind"] == "not":
+            return self.semijoins(node["operands"][0], not negated)
+        if node["kind"] == "logical" and node["operator"] == (
+            " OR " if negated else " AND "
+        ):
+            return [
+                test
+                for item in node["operands"]
+                for test in self.semijoins(item, negated)
+            ]
+        return []
+
+    def condition_parse(self, block, port_kind="stage_port"):
+        """The condition of an ON or a WHERE."""
+        node = self.row_parse(block, port_kind)
+        self.conditions.append(
+            (
+                self.semijoins(node),
+                [*self.compared_tests],
+                self.condition_cte[0],
+                self.outer_on[0],
+            )
+        )
+        self.compared_tests.clear()
+        return node
+
+    def _row_parse(self, block, port_kind="stage_port", repeated=False):
+        """Parse one admitted value; a matching scope reads pre-match JOIN ports."""
+        role, start = self.peek(), self.lexical[self.cursor][0]["start"]
+        if role is not None and self.lexical[self.cursor][0]["kind"] == "literal":
+            token, text = self.take("literal", role)
+            _need(text == "NULL", "contextual NULL spelling")
+            position = next(self.null_expression_positions)
+            evidence = self.literal_evidence[position]
+            _need(evidence["value"] is None)
+            expression = self.ref("expression", position)
+            self.seen_expressions.add(position)
+            self.scalar_nodes += 1
+            return {
+                "kind": "constant",
+                "value": {
+                    "tag": evidence["tag"],
+                    "value": None,
+                    "expression": expression,
+                    "leaf": expression,
+                    "site": token["subject"],
+                    "slot": None,
+                    "requirements": [("literal", expression, evidence["tag"])],
+                },
+            }
+        if role == "capture_scope":
+            # A captured field: the reading body's own row, named by its alias.
+            for test in self.open_tests:
+                test["reads_row"] = True
+            capture = self.lexical[self.cursor][0]["subject"]
+            _need(capture["kind"] == "capture", "captured reference record")
+            _, alias = self.take("identifier", "capture_scope", subject=capture)
+            original = self.expression_ref(False, repeated)
+            self.take("syntax", "capture_qualifier", ".", original)
+            self.seen_expressions.add(original["position"])
+            token, name = self.take("identifier", "capture_column")
+            self.expected_ranges.append(("capture", original, start, token["end"]))
+            return {
+                "kind": "capture",
+                "expression": original,
+                "capture": capture,
+                "name": name,
+                "terminal": token["subject"],
+                "alias": alias,
+                "duplicate": repeated,
+            }
+        if role == "value_scope":
+            port = self.lexical[self.cursor][0]["subject"]
+            _, alias = self.take("identifier", "value_scope", subject=port)
+            # S6: inside an `any` read, its own alias names the read's row.
+            at = next(
+                (
+                    i
+                    for i in reversed(range(len(self.any_frames)))
+                    if self.any_frames[i]["alias"] == alias
+                ),
+                None,
+            )
+            frame = None if at is None else self.any_frames[at]
+            # Inside a capturing let only a captured field reads the row of a test.
+            for test in self.open_tests:
+                if test["inline"] == self.inline_depth[0] and (
+                    at is None or at < test["frames"]
+                ):
+                    test["reads_row"] = True
+            _need(
+                port["kind"] == (port_kind if frame is None else frame["port_kind"]),
+                "reference port kind",
+            )
+            original = self.expression_ref(False, repeated)
+            self.take("syntax", "value_qualifier", ".", original)
+            self.seen_expressions.add(original["position"])
+            token, name = self.take("identifier", "value_column")
+            self.expected_ranges.append(("reference", original, start, token["end"]))
+            if port_kind == "stage_port" and frame is None:
+                self.row_stage_ports.add(encoded(port).decode())
+            return {
+                "kind": "reference",
+                "expression": original,
+                "port": port,
+                "name": name,
+                "terminal": token["subject"],
+                "alias": alias,
+                "duplicate": repeated,
+                "frame": frame,
+            }
+        if role == "anchor_open" or (role == "unary_open" and self.constant_ahead()):
+            return {
+                "kind": "constant",
+                "value": self.scalar(block, positional=False, repeated=repeated),
+                "duplicate": repeated,
+            }
+        original = self.expression_ref(False)
+        self.seen_expressions.add(original["position"])
+        if role == "product_guard_open":
+            # MC.05: a MySQL Float `*` under its underflow guard, which reads
+            # its operands x and y three times each, in written order; their
+            # expressions and literal sites are seen again at each round.
+            _need(self.family == "mysql", "guarded product family")
+            unseen, unsited = set(self.seen_expressions), set(self.seen_sites)
+            reads: list[Any] = []
+
+            def guarded_operand():
+                if not len(reads) % 2:
+                    self.seen_expressions.intersection_update(unseen)
+                    for site in set(self.seen_sites) - unsited:
+                        del self.seen_sites[site]
+                reads.append(self.row_parse(block, port_kind, repeated=len(reads) > 1))
+
+            self.take("syntax", *MYSQL_PRODUCT_GUARD[0], original)
+            for guard_role, text in MYSQL_PRODUCT_GUARD[1:-1]:
+                guarded_operand()
+                self.take("syntax", guard_role, text, original)
+            guarded_operand()
+            closed, _ = self.take("syntax", *MYSQL_PRODUCT_GUARD[-1], original)
+
+            def read(item):
+                """A read without its repetition marks."""
+                value = item.get("value")
+                if item["kind"] == "constant" and type(value) is dict:
+                    item = dict(item, value=dict(value, duplicate=None))
+                return encoded(dict(item, duplicate=None))
+
+            _need(
+                all(
+                    len({read(item) for item in reads[side::2]}) == 1 for side in (0, 1)
+                ),
+                "guarded product operands",
+            )
+            self.expected_ranges.append(("binary", original, start, closed["end"]))
+            return {
+                "kind": "arithmetic",
+                "expression": original,
+                "operator": " * ",
+                "operands": reads[:2],
+                "widened": False,
+                "null_casts": [None, None],
+                "guarded": True,
+            }
+        if role == "unary_open":
+            _, text = self.take("syntax", "unary_open", subject=original)
+            _need(text in {"(+", "(-"}, "unary operator")
+            operand, widened = self.widened_operand(block, port_kind, original)
+            closed, _ = self.take("syntax", "unary_close", ")", original)
+            self.expected_ranges.append(("unary", original, start, closed["end"]))
+            return {
+                "kind": "sign",
+                "expression": original,
+                "operator": text[1],
+                "operands": [operand],
+                "widened": widened,
+            }
+        if role == "is_null_open":
+            self.take("syntax", "is_null_open", "(", original)
+            operand = self.row_parse(block, port_kind)
+            _, text = self.take("syntax", "is_null_test", subject=original)
+            _need(text in {" IS NULL", " IS NOT NULL"}, "null test spelling")
+            closed, _ = self.take("syntax", "is_null_close", ")", original)
+            self.expected_ranges.append(("is_null", original, start, closed["end"]))
+            return {
+                "kind": "null_test",
+                "expression": original,
+                "operator": "is not null" if "NOT" in text else "is null",
+                "operands": [operand],
+            }
+        if role == "not_open":
+            self.take("syntax", "not_open", "(NOT ", original)
+            operand = self.row_parse(block, port_kind)
+            closed, _ = self.take("syntax", "not_close", ")", original)
+            self.expected_ranges.append(("not", original, start, closed["end"]))
+            return {"kind": "not", "expression": original, "operands": [operand]}
+        if role == "between_open":
+            self.take("syntax", "between_open", "(", original)
+            value = self.row_parse(block, port_kind)
+            _, text = self.take("syntax", "between_operator", subject=original)
+            low = self.row_parse(block, port_kind)
+            # PostgreSQL's lower bound is a b_expr: no COLLATE outside parentheses.
+            collated = self.lexical[self.cursor - 1][1].endswith(' COLLATE "C"')
+            _need(
+                text == (" BETWEEN (" if collated else " BETWEEN "),
+                "between lower bound",
+            )
+            separator = ") AND " if collated else " AND "
+            self.take("syntax", "between_separator", separator, original)
+            high = self.row_parse(block, port_kind)
+            closed, _ = self.take("syntax", "between_close", ")", original)
+            self.expected_ranges.append(("between", original, start, closed["end"]))
+            return {
+                "kind": "between",
+                "expression": original,
+                "operands": [value, low, high],
+            }
+        if role == "conditional_open":
+            self.take("syntax", "conditional_open", "(CASE WHEN ", original)
+            predicate = self.row_parse(block, port_kind)
+            self.take("syntax", "conditional_then", " THEN ", original)
+            then_value = self.row_parse(block, port_kind)
+            self.take("syntax", "conditional_else", " ELSE ", original)
+            else_value = self.row_parse(block, port_kind)
+            closed, _ = self.take("syntax", "conditional_close", " END)", original)
+            self.expected_ranges.append(("conditional", original, start, closed["end"]))
+            return {
+                "kind": "conditional",
+                "expression": original,
+                "operands": [then_value, predicate, else_value],
+            }
+        if role == "membership_constant":
+            _, token = self.take("syntax", "membership_constant", subject=original)
+            _need(token in {"TRUE", "FALSE"}, "membership constant spelling")
+            hidden = self.membership_constant_refs.get(original["position"])
+            _need(hidden is not None, "empty membership hidden operand")
+            assert hidden is not None
+            self.seen_expressions.add(hidden["position"])
+            self.expected_ranges.append(
+                ("membership", original, start, self.lexical[self.cursor - 1][0]["end"])
+            )
+            return {
+                "kind": "membership",
+                "expression": original,
+                "constant": token == "TRUE",
+                "hidden_reference": hidden,
+                "operands": [],
+            }
+        if role == "membership_open":
+            self.take("syntax", "membership_open", "(", original)
+            operands = [self.row_parse(block, port_kind)]
+            _, token = self.take("syntax", "membership_operator", subject=original)
+            _need(token in {" IN (", " NOT IN ("}, "membership spelling")
+            while True:
+                operands.append(self.row_parse(block, port_kind))
+                if self.peek() != "membership_separator":
+                    break
+                self.take("syntax", "membership_separator", ", ", original)
+            closed, _ = self.take("syntax", "membership_close", "))", original)
+            self.expected_ranges.append(("membership", original, start, closed["end"]))
+            return {
+                "kind": "membership",
+                "expression": original,
+                "constant": None,
+                "negated": token == " NOT IN (",
+                "operands": operands,
+            }
+        if role == "cast_open":
+            _, opening = self.take("syntax", "cast_open", subject=original)
+            text_cast = opening == "(CAST("
+            _need(
+                opening == ("(CAST(" if text_cast else "CAST(")
+                and (not text_cast or self.family == "postgres"),
+                "cast spelling",
+            )
+            operand = self.row_parse(block, port_kind)
+            _, token = self.take("syntax", "cast_close", subject=original)
+            _need(
+                token
+                == (
+                    ' AS pg_catalog.text) COLLATE "C")'
+                    if text_cast
+                    else " AS pg_catalog.float8)"
+                    if self.family == "postgres"
+                    else " AS DOUBLE)"
+                ),
+                "cast spelling",
+            )
+            self.expected_ranges.append(
+                ("cast", original, start, self.lexical[self.cursor - 1][0]["end"])
+            )
+            return {
+                "kind": "cast",
+                "expression": original,
+                "operator": "int_to_text" if text_cast else "int_to_float",
+                "operands": [operand],
+            }
+        if role == "scalar_call_open":
+            _, opening = self.take("syntax", "scalar_call_open", subject=original)
+            self.call_argument_depth[0] += 1
+            widened = False
+            ordinary = {
+                "postgres": {
+                    "lower(": "lower",
+                    "upper(": "upper",
+                    "trim(": "trim",
+                    "length(": "len",
+                    "replace(": "replace",
+                    "abs(": "abs",
+                    "NULLIF(": "nullif",
+                    "COALESCE(": "coalesce",
+                },
+                "mysql": {
+                    "LOWER(": "lower",
+                    "UPPER(": "upper",
+                    "TRIM(": "trim",
+                    "CHAR_LENGTH(": "len",
+                    "REPLACE(": "replace",
+                    "ABS(": "abs",
+                    "NULLIF(": "nullif",
+                    "COALESCE(": "coalesce",
+                },
+            }[self.family]
+            round_cast = None
+            if opening == "CAST(ROUND(" and self.family == "mysql":
+                operands = [self.row_parse(block, port_kind)]
+                if self.peek() == "scalar_call_separator":
+                    self.take("syntax", "scalar_call_separator", ", ", original)
+                    operands.append(self.row_parse(block, port_kind))
+                _, round_cast = self.take(
+                    "syntax", "scalar_call_close", subject=original
+                )
+                name, close = "round", None
+            elif opening == "round(" and self.family == "postgres":
+                operands = [self.row_parse(block, port_kind)]
+                if self.peek() == "scalar_call_separator":
+                    self.take("syntax", "scalar_call_separator", ", CAST(", original)
+                    operands.append(self.row_parse(block, port_kind))
+                    self.take(
+                        "syntax",
+                        "scalar_call_close",
+                        " AS pg_catalog.int4))",
+                        original,
+                    )
+                    close = None
+                else:
+                    close = ")"
+                name = "round"
+            elif (self.family, opening) in {
+                ("postgres", "(CASE WHEN abs(("),
+                ("mysql", "(CASE WHEN ABS("),
+            }:
+                operands = [self.row_parse(block, port_kind)]
+                separators = (
+                    (
+                        ") - trunc(",
+                        ") ) >= 0.5 THEN trunc(",
+                        " ) + (CASE WHEN ",
+                        " < 0 THEN -1.0 ELSE 1.0 END) ELSE trunc(",
+                    )
+                    if self.family == "postgres"
+                    else (
+                        " - TRUNCATE(",
+                        ", 0)) >= 0.5 THEN TRUNCATE(",
+                        ", 0) + CASE WHEN ",
+                        " < 0 THEN -1.0 ELSE 1.0 END ELSE TRUNCATE(",
+                    )
+                )
+                for separator in separators:
+                    self.take("syntax", "scalar_call_separator", separator, original)
+                    repeated = self.row_parse(block, port_kind, repeated=True)
+                    _need(
+                        repeated["kind"] == operands[0]["kind"]
+                        and self.node_expression(repeated)
+                        == self.node_expression(operands[0]),
+                        "Float round repeated operand",
+                    )
+                name = "round"
+                close = " ) END)" if self.family == "postgres" else ", 0) END)"
+            elif (
+                opening in {"CAST(date_trunc(", "date_trunc("}
+                and self.family == "postgres"
+            ):
+                unit = self.row_parse(block, port_kind)
+                date = opening == "CAST(date_trunc("
+                self.take(
+                    "syntax",
+                    "scalar_call_separator",
+                    ", CAST(" if date else ", ",
+                    original,
+                )
+                temporal = self.row_parse(block, port_kind)
+                operands, name = [unit, temporal], "date_trunc"
+                if date:
+                    self.take(
+                        "syntax",
+                        "scalar_call_close",
+                        " AS timestamp))",
+                        original,
+                    )
+                    close = " AS date)"
+                else:
+                    close = ")"
+            elif opening in {"substring(", "SUBSTRING("}:
+                _need(
+                    opening
+                    == ("substring(" if self.family == "postgres" else "SUBSTRING(")
+                )
+                operands = [self.row_parse(block, port_kind)]
+                self.take(
+                    "syntax",
+                    "scalar_call_separator",
+                    " FROM " if self.family == "postgres" else ", ",
+                    original,
+                )
+                if self.family == "postgres":
+                    self.take(
+                        "syntax", "scalar_call_index_cast_open", "CAST(", original
+                    )
+                operands.append(self.row_parse(block, port_kind))
+                if self.family == "postgres":
+                    self.take(
+                        "syntax",
+                        "scalar_call_index_cast_close",
+                        " AS pg_catalog.int4)",
+                        original,
+                    )
+                self.take(
+                    "syntax",
+                    "scalar_call_separator",
+                    " FOR " if self.family == "postgres" else ", ",
+                    original,
+                )
+                if self.family == "postgres":
+                    self.take(
+                        "syntax", "scalar_call_index_cast_open", "CAST(", original
+                    )
+                operands.append(self.row_parse(block, port_kind))
+                if self.family == "postgres":
+                    self.take(
+                        "syntax",
+                        "scalar_call_index_cast_close",
+                        " AS pg_catalog.int4)",
+                        original,
+                    )
+                name, close = "substr", ")"
+            elif opening == "(statement_timestamp() AT TIME ZONE 'UTC'":
+                # `now()` without operands, on PostgreSQL ...
+                _need(self.family == "postgres", "now family")
+                operands, name, close = [], "now", ")"
+            elif opening == "UTC_TIMESTAMP(6":
+                # ... and in a MySQL project's cells.
+                _need(self.family == "mysql", "now family")
+                operands, name, close = [], "now", ")"
+            elif opening == "(":
+                # PostgreSQL concat, same_value and matches differ at the separator.
+                operands = [self.row_parse(block, port_kind)]
+                if (
+                    self.family == "postgres"
+                    and self.cursor < len(self.lexical)
+                    and self.lexical[self.cursor][1] == " || "
+                ):
+                    while self.peek() == "scalar_call_separator":
+                        self.take("syntax", "scalar_call_separator", " || ", original)
+                        operands.append(self.row_parse(block, port_kind))
+                    _need(len(operands) >= 2, "concat arity")
+                    name, close = "concat", ")"
+                elif (
+                    self.family == "postgres"
+                    and self.cursor < len(self.lexical)
+                    and self.lexical[self.cursor][1] == " ~ "
+                ):
+                    self.take("syntax", "scalar_call_separator", " ~ ", original)
+                    operands.append(self.row_parse(block, port_kind))
+                    name, close = "matches", ")"
+                else:
+                    self.take(
+                        "syntax",
+                        "scalar_call_separator",
+                        " IS NOT DISTINCT FROM "
+                        if self.family == "postgres"
+                        else " <=> ",
+                        original,
+                    )
+                    operands.append(self.row_parse(block, port_kind))
+                    name, close = "same_value", ")"
+            elif opening == "REGEXP_LIKE(" and self.family == "mysql":
+                first = self.row_parse(block, port_kind)
+                self.take("syntax", "scalar_call_separator", ", ", original)
+                operands = [first, self.row_parse(block, port_kind)]
+                name, close = "matches", ", 'c')"
+            elif opening in {"(strpos(", "(INSTR("}:
+                _need(
+                    opening == ("(strpos(" if self.family == "postgres" else "(INSTR(")
+                )
+                first = self.row_parse(block, port_kind)
+                self.take("syntax", "scalar_call_separator", ", ", original)
+                second = self.row_parse(block, port_kind)
+                operands = [first, second]
+                name, close = "contains", ") > 0)"
+            elif opening in {"(left(", "(right(", "(LEFT(", "(RIGHT("}:
+                name = {
+                    "(left(": "starts_with",
+                    "(LEFT(": "starts_with",
+                    "(right(": "ends_with",
+                    "(RIGHT(": "ends_with",
+                }.get(opening)
+                _need(
+                    name is not None
+                    and opening
+                    == (
+                        {"starts_with": "(left(", "ends_with": "(right("}[name]
+                        if self.family == "postgres"
+                        else {"starts_with": "(LEFT(", "ends_with": "(RIGHT("}[name]
+                    )
+                )
+                left = self.row_parse(block, port_kind)
+                self.take("syntax", "scalar_call_separator", ", ", original)
+                self.take(
+                    "syntax",
+                    "scalar_call_nested_open",
+                    "length(" if self.family == "postgres" else "CHAR_LENGTH(",
+                    original,
+                )
+                right = self.row_parse(block, port_kind)
+                self.take("syntax", "scalar_call_nested_close", ")", original)
+                self.take("syntax", "scalar_call_operator", " ) = ", original)
+                repeated_operand = self.row_parse(block, port_kind, repeated=True)
+                _need(
+                    right["kind"] == repeated_operand["kind"]
+                    and (
+                        right["expression"] == repeated_operand["expression"]
+                        if right["kind"] == "reference"
+                        else right["value"]["expression"]
+                        == repeated_operand["value"]["expression"]
+                        if right["kind"] == "constant"
+                        else False
+                    ),
+                    "starts/ends repeated operand",
+                )
+                operands, close = [left, right], ")"
+            elif opening == "CAST(CAST(NULLIF(" and self.family == "mysql":
+                first, widened = self.widened_operand(block, port_kind, original)
+                _need(not widened, "int8 widening")
+                self.take("syntax", "scalar_call_separator", ", ", original)
+                operands = [first, self.row_parse(block, port_kind)]
+                name, close = "nullif", ") AS CHAR) AS DATETIME(6))"
+            elif opening == "CAST(" and self.family == "postgres":
+                operands, name, close = (
+                    [self.row_parse(block, port_kind)],
+                    "date_of",
+                    " AS date)",
+                )
+            elif opening.startswith("CAST("):
+                names = {
+                    "CAST(length(": "len",
+                    "CAST(CHAR_LENGTH(": "len",
+                    "CAST(sign(": "sign",
+                    "CAST(SIGN(": "sign",
+                    "CAST(EXTRACT(YEAR FROM ": "year",
+                    "CAST(EXTRACT(MONTH FROM ": "month",
+                    "CAST(EXTRACT(DAY FROM ": "day",
+                    "CAST(EXTRACT(HOUR FROM ": "hour",
+                    "CAST(EXTRACT(MINUTE FROM ": "minute",
+                    "CAST(YEAR(": "year",
+                    "CAST(MONTH(": "month",
+                    "CAST(DAY(": "day",
+                    "CAST(HOUR(": "hour",
+                    "CAST(MINUTE(": "minute",
+                }
+                name = names.get(opening)
+                _need(name is not None, "scalar cast spelling")
+                assert name is not None
+                expected = (
+                    "CAST(length("
+                    if self.family == "postgres" and name == "len"
+                    else "CAST(CHAR_LENGTH("
+                    if name == "len"
+                    else "CAST(EXTRACT(" + name.upper() + " FROM "
+                    if self.family == "postgres"
+                    and name in {"year", "month", "day", "hour", "minute"}
+                    else "CAST(sign("
+                    if self.family == "postgres"
+                    else "CAST(" + ("SIGN" if name == "sign" else name.upper()) + "("
+                )
+                _need(opening == expected, "scalar cast spelling")
+                operands = [self.row_parse(block, port_kind)]
+                close = (
+                    ") AS pg_catalog.int8)"
+                    if self.family == "postgres"
+                    else ") AS SIGNED)"
+                )
+            else:
+                if opening == "DATE(" and self.family == "mysql":
+                    operands, name, close = (
+                        [self.row_parse(block, port_kind)],
+                        "date_of",
+                        ")",
+                    )
+                else:
+                    name = ordinary.get(opening)
+                    _need(name is not None, "closed scalar call spelling")
+                    first, widened = self.widened_operand(block, port_kind, original)
+                    _need(not widened or name == "abs", "int8 widening")
+                    operands = [first]
+                    while self.peek() == "scalar_call_separator":
+                        self.take("syntax", "scalar_call_separator", ", ", original)
+                        operands.append(self.row_parse(block, port_kind))
+                    close = ")"
+            if close is not None:
+                self.take("syntax", "scalar_call_close", close, original)
+            elif self.peek() == "scalar_call_close":
+                _need(False, "starts/ends close role")
+            end = self.lexical[self.cursor - 1][0]["end"]
+            self.expected_ranges.append(("scalar_call", original, start, end))
+            self.call_argument_depth[0] -= 1
+            return {
+                "kind": "scalar_call",
+                "expression": original,
+                "name": name,
+                "operands": operands,
+                "widened": name == "abs" and widened,
+                "text_cast": opening == "CAST(CAST(NULLIF(",
+                "round_cast": round_cast,
+            }
+        if role == "exists_open":
+            # An existence read of one complete named producer terminal; a
+            # physical source target is not part of this grammar.
+            _, opening = self.take("syntax", "exists_open", subject=original)
+            compared = opening == "(EXISTS ("
+            _need(compared or opening == "EXISTS (", "existence read spelling")
+            test = {
+                "frames": len(self.any_frames),
+                "inline": self.inline_depth[0],
+                "reads_row": False,
+            }
+            self.open_tests.append(test)
+            self.take("syntax", "exists_select", "SELECT ", original)
+            self.take("literal", "exists_sentinel", "1", original)
+            self.take("syntax", "exists_from", " FROM ", original)
+            producer = self.lexical[self.cursor][0]["subject"]
+            inline = scan = name = copied = None
+            if self.peek() == "inline_open":
+                # Phase70 S10: a let with capture lines is the derived relation
+                # of its own read; its obligations follow the read's own.
+                source_body, inline = self.inline_read(producer)
+            elif self.peek() == "exists_namespace":
+                # S6: an `any` over a source scans that source again, under
+                # its own alias; only a correlated read (below) may.
+                item, index = self.bind_scan(producer)
+                self.take(
+                    "identifier",
+                    "exists_namespace",
+                    item["relation"]["namespace"],
+                    producer,
+                )
+                self.take("syntax", "exists_qualifier", ".", producer)
+                self.take(
+                    "identifier", "exists_relation", item["relation"]["name"], producer
+                )
+                _need(self.cause(producer)["path"] == item["selector"]["module"])
+                scan = {"description": item, "index": index}
+                source_body = None
+            else:
+                name, copied = self.read_cte("exists_reference", producer)
+                source_body = self.row_ctes.get(name)
+            _need(
+                scan is not None
+                or source_body is not None
+                and source_body["block"] == producer
+                and source_body["projection"],
+                "an existence read must read a complete definition terminal",
+            )
+            use = self.lexical[self.cursor][0]["subject"]
+            _need(use["kind"] == "expression_block_use", "existence read use")
+            self.take("syntax", "exists_alias", " AS ", use)
+            _, alias = self.take("identifier", "exists_scope", subject=use)
+            if source_body is not None and inline is None:
+                self.copy_columns(name, copied)
+            _need(alias == f"e{use['position']}", "existence read alias")
+            correlated = None
+            if self.peek() == "exists_where":
+                # S6: `any(P for x in X)` keeps the rows of X for which P is
+                # TRUE; P reads that row by the read's alias and the outer row.
+                _need(inline is None, "a capture read has no correlated predicate")
+                self.take("syntax", "exists_where", " WHERE ", original)
+                if scan is not None:
+                    columns = [
+                        {
+                            "name": field["column"],
+                            "terminal": self.source_port(producer, field),
+                            "realization": self.row_field_realization(field),
+                        }
+                        for field in scan["description"]["fields"]
+                    ]
+                else:
+                    assert source_body is not None
+                    columns = source_body["outgoing"]
+                self.any_frames.append(
+                    {
+                        "alias": alias,
+                        "columns": columns,
+                        "port_kind": "source_port" if scan else "result_port",
+                    }
+                )
+                predicate = self.row_parse(block, port_kind)
+                self.any_frames.pop()
+                correlated = {"scan": scan, "predicate": predicate}
+            _need(
+                scan is None or correlated is not None,
+                "a source read by an existence value is correlated",
+            )
+            closing = ") = 1)" if compared else ")"
+            closed, _ = self.take("syntax", "exists_close", closing, original)
+            if compared:
+                self.compared_tests.append(original)
+            self.open_tests.pop()
+            if not test["reads_row"]:
+                self.rowless_tests.append(original)
+            self.expected_ranges.append(("exists", original, start, closed["end"]))
+            return {
+                "kind": "exists",
+                "expression": original,
+                "use": use,
+                "inline": inline,
+                "correlated": correlated,
+            }
+        if role == "scalar_open":
+            # A scalar read of one output of one complete named producer
+            # terminal; a physical source target is not part of this grammar.
+            self.take("syntax", "scalar_open", "(", original)
+            self.take("syntax", "scalar_select", "SELECT ", original)
+            use = self.lexical[self.cursor][0]["subject"]
+            _need(use["kind"] == "expression_block_use", "scalar read use")
+            _, alias = self.take("identifier", "scalar_scope", subject=use)
+            _need(alias == f"e{use['position']}", "scalar read alias")
+            self.take("syntax", "scalar_column_qualifier", ".", original)
+            _, column = self.take("identifier", "scalar_column", subject=original)
+            self.take("syntax", "scalar_from", " FROM ", original)
+            producer = self.lexical[self.cursor][0]["subject"]
+            inline = name = copied = None
+            if self.peek() == "inline_open":
+                # Phase70 S14: a let with capture lines read by `scalar` is
+                # the derived relation of its own read, like an EXISTS read.
+                source_body, inline = self.inline_read(producer)
+            else:
+                name, copied = self.read_cte("scalar_reference", producer)
+                source_body = self.row_ctes.get(name)
+            _need(
+                source_body is not None
+                and source_body["block"] == producer
+                and source_body["projection"],
+                "a scalar read must read a complete definition terminal",
+            )
+            assert source_body is not None
+            names = [item["name"] for item in source_body["outgoing"]]
+            _need(names.count(column) == 1, "scalar read column")
+            self.take("syntax", "scalar_alias", " AS ", use)
+            _, again = self.take("identifier", "scalar_scope", subject=use)
+            _need(again == alias, "scalar read alias")
+            if inline is None:
+                self.copy_columns(name, copied)
+            closed, _ = self.take("syntax", "scalar_close", ")", original)
+            self.expected_ranges.append(("scalar", original, start, closed["end"]))
+            return {
+                "kind": "scalar",
+                "expression": original,
+                "use": use,
+                "read": source_body["outgoing"][names.index(column)],
+                "inline": inline,
+            }
+        if role == "in_open":
+            # Phase70 S09: a three-valued membership in the one column of one
+            # complete named producer terminal; a source target is not part of
+            # this independent grammar.
+            _, opening = self.take("syntax", "in_open", subject=original)
+            compared = opening == "(("
+            _need(compared or opening == "(", "membership read opening")
+            test = {
+                "frames": len(self.any_frames),
+                "inline": self.inline_depth[0],
+                "reads_row": False,
+            }
+            self.open_tests.append(test)
+            operand = self.row_parse(block, port_kind)
+            _, token = self.take("syntax", "in_operator", subject=original)
+            _need(token in {" IN (", " NOT IN ("}, "membership read spelling")
+            self.take("syntax", "in_select", "SELECT ", original)
+            use = self.lexical[self.cursor][0]["subject"]
+            _need(use["kind"] == "expression_block_use", "membership read use")
+            _, scope = self.take("identifier", "in_column_scope", subject=use)
+            _need(scope == f"e{use['position']}", "membership read alias")
+            self.take("syntax", "in_column_qualifier", ".", use)
+            column_token, column = self.take("identifier", "in_column")
+            self.take("syntax", "in_from", " FROM ", original)
+            producer = self.lexical[self.cursor][0]["subject"]
+            inline = name = copied = None
+            if self.peek() == "inline_open":
+                # Phase70 S14: a let with capture lines read by `in`.
+                source_body, inline = self.inline_read(producer)
+            else:
+                name, copied = self.read_cte("in_reference", producer)
+                source_body = self.row_ctes.get(name)
+            _need(
+                source_body is not None
+                and source_body["block"] == producer
+                and source_body["projection"]
+                and len(source_body["outgoing"]) == 1
+                and column == source_body["outgoing"][0]["name"]
+                and column_token["subject"] == source_body["outgoing"][0]["terminal"],
+                "a membership read compares with the one column of a complete "
+                "definition terminal",
+            )
+            assert source_body is not None
+            self.open_tests.pop()
+            self.take("syntax", "in_alias", " AS ", use)
+            _, alias = self.take("identifier", "in_scope", subject=use)
+            _need(alias == scope, "membership read scope")
+            if inline is None:
+                self.copy_columns(name, copied)
+            closing = ")) = 1)" if compared else "))"
+            closed, _ = self.take("syntax", "in_close", closing, original)
+            if compared:
+                self.compared_tests.append(original)
+            if not test["reads_row"]:
+                self.rowless_tests.append(original)
+            self.expected_ranges.append(
+                ("relation_membership", original, start, closed["end"])
+            )
+            return {
+                "kind": "relation_membership",
+                "expression": original,
+                "negated": token == " NOT IN (",
+                "operands": [operand],
+                "column": source_body["outgoing"][0]["realization"],
+                "inline": inline,
+            }
+        _need(
+            role in {"binary_open", "comparison_open", "decimal_arithmetic_open"},
+            "row expression node",
+        )
+        self.take(
+            "syntax",
+            role,
+            "CAST((" if role == "decimal_arithmetic_open" else "(",
+            original,
+        )
+        left, left_cast = self.null_cast_operand(block, port_kind, original)
+        widened = False
+        if not left_cast:
+            left, widened = self.widened_operand(block, port_kind, original)
+        operator_role = self.peek()
+        _, token = self.take("syntax", operator_role, subject=original)
+        right, right_cast = self.null_cast_operand(block, port_kind, original)
+        if not right_cast:
+            right = self.row_parse(block, port_kind)
+        if operator_role == "comparison_operator" and token in {" LIKE ", " NOT LIKE "}:
+            self.take("syntax", "comparison_escape", " ESCAPE '!'", original)
+        closing = (
+            "decimal_arithmetic_close"
+            if role == "decimal_arithmetic_open"
+            else "binary_close"
+            if role == "binary_open"
+            else "comparison_close"
+        )
+        closed, closing_text = self.take("syntax", closing, subject=original)
+        if operator_role == "arithmetic_operator":
+            _need(
+                role in {"binary_open", "decimal_arithmetic_open"}
+                and (
+                    token in self.ARITHMETIC_TOKENS
+                    # R08: MySQL's integer division.
+                    or self.family == "mysql"
+                    and token == " DIV "
+                ),
+                "operator",
+            )
+            kind, enclosure = "arithmetic", "binary"
+        elif operator_role == "logical_operator":
+            _need(role == "binary_open" and token in self.LOGICAL_TOKENS, "operator")
+            kind, enclosure = "logical", "binary"
+        else:
+            _need(role == "comparison_open" and operator_role == "comparison_operator")
+            if token in {" LIKE ", " NOT LIKE "}:
+                pass
+            else:
+                _need(token in self.COMPARISON_TOKENS, "operator")
+            kind, enclosure = "comparison", "comparison"
+        _need(not widened or kind == "arithmetic", "int8 widening")
+        _need(not widened or self.family != "mysql" or token == " % ", "remainder cast")
+        _need(kind == "arithmetic" or not (left_cast or right_cast), "typed NULL cast")
+        if role == "decimal_arithmetic_open":
+            _need(
+                closing_text.startswith(") AS pg_catalog.numeric(")
+                and closing_text.endswith("))"),
+                "Decimal arithmetic cast",
+            )
+        else:
+            _need(closing_text == ")", "row expression close")
+        self.expected_ranges.append((enclosure, original, start, closed["end"]))
+        return {
+            "kind": kind,
+            "expression": original,
+            "operator": token,
+            "operands": [left, right],
+            "widened": widened,
+            "null_casts": [left_cast, right_cast],
+        }
+
+    def parsed_terminals(self, node):
+        """The terminal of every stage read in one parsed value, in preorder."""
+        if node["kind"] == "reference":
+            return [node["terminal"]]
+        return [
+            terminal
+            for operand in node.get("operands", ())
+            for terminal in self.parsed_terminals(operand)
+        ]
+
+    def row_resolve(self, node, incoming, alias, owner, scopes=None, context=None):
+        """Realize one parsed value against its own immediate columns.
+
+        `scopes` names the per-alias pre-match inputs of one JOIN; without it the
+        value reads this stage body's single immediate scan.
+        """
+        if node["kind"] == "constant":
+            value = node["value"]
+            if value["value"] is None:
+                if not node.get("duplicate"):
+                    for kind, subject, tag in value["requirements"]:
+                        self.row_generated.append(
+                            (
+                                kind,
+                                subject,
+                                "R04",
+                                self.row_node_premises(tag, (), kind),
+                                "checked",
+                            )
+                        )
+                        self.row_rules[subject["position"]] = "R04"
+                return {
+                    "tag": value["tag"],
+                    "storage": None,
+                    "nullable": True,
+                    "domain": None,
+                    "null": True,
+                    "root": value["expression"],
+                    "value": value,
+                }
+            realization = {"tag": value["tag"], **self.value_representation(value)}
+            if value["tag"] == "Int":
+                _need(type(value["value"]) is int, "Int literal proof")
+                realization["proven_int_range"] = (value["value"], value["value"])
+            if not node.get("duplicate"):
+                for kind, subject, tag in value["requirements"]:
+                    self.row_generated.append(
+                        (
+                            kind,
+                            subject,
+                            "R04",
+                            self.row_node_premises(tag, (), kind),
+                            "checked",
+                        )
+                    )
+                    self.row_rules[subject["position"]] = "R04"
+            return {**realization, "root": value["expression"], "value": value}
+        if node["kind"] == "reference" and node.get("frame") is not None:
+            # S6: one column of the row an enclosing `any` read scans.
+            matches = [
+                c
+                for c in node["frame"]["columns"]
+                if c["name"] == node["name"] and c["terminal"] == node["terminal"]
+            ]
+            _need(
+                len(matches) == 1 and node["port"] == node["terminal"],
+                "an existence predicate reads one column of its own row",
+            )
+            read = matches[0]
+            _need(self.source_within(node["expression"], owner))
+            if not node.get("duplicate"):
+                self.row_generated.append(
+                    (
+                        "reference",
+                        node["expression"],
+                        "R05",
+                        self.row_node_premises(
+                            read["realization"]["tag"], (), "reference"
+                        ),
+                        (
+                            "reference",
+                            self.row_block[0] if context is None else context,
+                            node["expression"],
+                        ),
+                    )
+                )
+            self.row_rules[node["expression"]["position"]] = "R01"
+            return {
+                **read["realization"],
+                "root": node["expression"],
+                "read": read,
+                "strict": read["realization"]["nullable"] is not True,
+                "proof": read["realization"]["nullable"] is False,
+            }
+        if node["kind"] == "reference":
+            if scopes is None:
+                _need(node["alias"] == alias, "stage reference scope")
+                visible = incoming
+            else:
+                item = scopes.get(node["alias"])
+                _need(
+                    item is not None,
+                    "a matching reference must read one of this JOIN's own inputs",
+                )
+                assert item is not None
+                visible = item["columns"]
+            matches = [
+                c
+                for c in visible
+                if c["name"] == node["name"] and c["terminal"] == node["terminal"]
+            ]
+            _need(len(matches) == 1, "reference outside the immediate stage scope")
+            read = matches[0]
+            key = encoded(node["port"]).decode()
+            _need(
+                self.row_port_reads.setdefault(key, read) is read,
+                "stage port binding drift",
+            )
+            _need(self.source_within(node["expression"], owner))
+            if not node.get("duplicate"):
+                self.row_generated.append(
+                    (
+                        "reference",
+                        node["expression"],
+                        "R05",
+                        self.row_node_premises(
+                            read["realization"]["tag"], (), "reference"
+                        ),
+                        (
+                            "reference",
+                            self.row_block[0] if context is None else context,
+                            node["expression"],
+                        ),
+                    )
+                )
+            self.row_rules[node["expression"]["position"]] = "R01"
+            return {
+                **read["realization"],
+                "root": node["expression"],
+                "read": read,
+                "literal": read.get("literal"),
+                "derived": read.get("derived"),
+                "strict": read.get("strict", False)
+                or read["realization"]["nullable"] is not True,
+                "proof": read.get("proof", False)
+                or read["realization"]["nullable"] is False,
+            }
+        if node["kind"] == "capture":
+            _need(bool(self.capture_frames), "a captured field outside its reading row")
+            frame = self.capture_frames[-1]
+            _need(node["alias"] == frame["alias"], "captured reference scope")
+            matches = [
+                c
+                for c in frame["incoming"]
+                if c["name"] == node["name"] and c["terminal"] == node["terminal"]
+            ]
+            _need(len(matches) == 1, "captured reference outside its reading row")
+            read = matches[0]
+            _need(self.source_within(node["expression"], owner))
+            if not node.get("duplicate"):
+                # Like an existence read, the public subject is its own record.
+                self.row_generated.append(
+                    (
+                        "capture",
+                        ("opaque", "capture"),
+                        "R11",
+                        self.row_node_premises(
+                            read["realization"]["tag"], (), "capture"
+                        ),
+                        None,
+                    )
+                )
+            self.row_rules[node["expression"]["position"]] = "R01"
+            return {
+                **read["realization"],
+                "root": node["expression"],
+                "strict": read["realization"]["nullable"] is not True,
+            }
+        original = node["expression"]
+        if node["kind"] == "exists":
+            # Existence is never NULL; the read keeps its own block use.
+            _need(self.source_within(original, owner))
+            self.row_generated.append(
+                (
+                    "exists",
+                    ("opaque", "exists"),
+                    "R11",
+                    self.row_node_premises("Bool", (), "exists"),
+                    None,
+                )
+            )
+            self.row_generated.extend(node.get("inline") or ())
+            correlated = node.get("correlated")
+            if correlated is not None:
+                scan = correlated["scan"]
+                if scan is not None:
+                    index = scan["index"]
+                    self.row_generated.append(
+                        ("qualified_scan", None, "R01", ("scan", index), None)
+                    )
+                    self.row_generated.extend(
+                        (
+                            "source_representation",
+                            None,
+                            "R02",
+                            ("field", index, field["ordinal"]),
+                            None,
+                        )
+                        for field in scan["description"]["fields"]
+                    )
+                predicate = self.row_resolve(
+                    correlated["predicate"], incoming, alias, owner, scopes, context
+                )
+                _need(
+                    predicate["tag"] == "Bool"
+                    and predicate["domain"]["kind"] == "bool01",
+                    "an existence predicate is a Boolean value",
+                )
+            self.row_rules[original["position"]] = "R11"
+            return {
+                **self.row_bool(False),
+                "root": original,
+                "operands": [],
+                "kind": "exists",
+                "strict": True,
+            }
+        if node["kind"] == "scalar":
+            # The read column's own carrier, NULL when its producer has no row.
+            _need(self.source_within(original, owner))
+            realization = {**node["read"]["realization"], "nullable": True}
+            self.row_generated.append(
+                (
+                    "scalar",
+                    ("opaque", "scalar"),
+                    "R11",
+                    self.row_node_premises(realization["tag"], (), "scalar"),
+                    None,
+                )
+            )
+            self.row_generated.extend(node.get("inline") or ())
+            self.row_rules[original["position"]] = "R11"
+            return {
+                **realization,
+                "root": original,
+                "operands": [],
+                "kind": "scalar",
+                "strict": False,
+            }
+        if node["kind"] == "relation_membership":
+            # Three-valued membership is nullable; the read precedes its operand.
+            _need(self.source_within(original, owner))
+            slot = len(self.row_generated)
+            self.row_generated.append(None)
+            # An inline let's obligations follow the read's, before its value's.
+            self.row_generated.extend(node.get("inline") or ())
+            left = self.row_resolve(
+                node["operands"][0], incoming, alias, owner, scopes, context
+            )
+            column = node["column"]
+
+            def text_carrier(item):
+                # The family's one admitted Text profile at any width its
+                # storage holds: the widths of the two sides may differ.
+                domain, storage = item["domain"], item["storage"]
+                width = domain.get("max_characters")
+                return (
+                    set(domain)
+                    == {"kind", "max_characters", "encoding", "collation", "padding"}
+                    and domain["kind"] == "text"
+                    and type(width) is int
+                    and 0 <= width
+                    and (self.family == "postgres" or width <= 16383)
+                    and (domain["encoding"], domain["collation"], domain["padding"])
+                    == (
+                        ("UTF8", "C", "NO PAD")
+                        if self.family == "postgres"
+                        else ("utf8mb4", "utf8mb4_0900_bin", "NO PAD")
+                    )
+                    and (
+                        storage == {"kind": "pg_text"}
+                        if self.family == "postgres"
+                        else storage == {"kind": "my_utf8mb4_text"}
+                        or storage.get("kind") == "my_varchar"
+                        and type(storage.get("length")) is int
+                        and width <= storage["length"] <= 16383
+                    )
+                )
+
+            # The product's carrier rule (`_membership_carrier_matches`): one
+            # tag; Int ranges, Bool 0/1 values, one Text profile, or one
+            # identical carrier otherwise.
+            _need(
+                left["tag"] == column["tag"]
+                and (
+                    left.get("null")
+                    or left["tag"] == "Int"
+                    and left["storage"]["kind"] in self.INT_BITS
+                    and column["storage"]["kind"] in self.INT_BITS
+                    and left["domain"]["kind"]
+                    == column["domain"]["kind"]
+                    == "int_range"
+                    or left["tag"] == "Bool"
+                    and left["domain"] == column["domain"] == {"kind": "bool01"}
+                    or left["tag"] == "Text"
+                    and text_carrier(left)
+                    and text_carrier(column)
+                    or left["tag"] != "Text"
+                    and left["storage"] == column["storage"]
+                    and left["domain"] == column["domain"]
+                ),
+                "membership read carrier",
+            )
+            self.row_generated[slot] = (
+                "relation_membership",
+                ("opaque", "relation_membership"),
+                "R11",
+                self.row_node_premises(
+                    "Bool", (left["tag"], column["tag"]), "relation_membership"
+                ),
+                None,
+            )
+            self.row_rules[original["position"]] = "R11"
+            return {
+                **self.row_bool(True),
+                "root": original,
+                "operands": [left["root"]],
+                "kind": "relation_membership",
+                "strict": False,
+            }
+        kind = "arithmetic" if node["kind"] == "sign" else node["kind"]
+        rule = "R06" if kind in {"logical", "not"} else "R05"
+        # One requirement per node in exact rendering order: the node, then the
+        # nodes of each operand, so the slot is reserved before descending.
+        slot = len(self.row_generated)
+        self.row_generated.append(None)
+        order = (
+            (1, 0, 2) if node["kind"] == "conditional" else range(len(node["operands"]))
+        )
+        resolved_operands = {}
+        if self.having_context[0] is not None and self.within(
+            self.cause(original), self.cause(self.having_context[0][0])
+        ):
+            authored = [self.node_expression(child) for child in node["operands"]]
+            siblings = tuple(
+                self.cause(reference)
+                for reference in authored
+                if reference is not None
+                and self.within(
+                    self.cause(reference), self.cause(self.having_context[0][0])
+                )
+            )
+            for position, reference in enumerate(authored):
+                if reference is not None and not self.within(
+                    self.cause(reference), self.cause(self.having_context[0][0])
+                ):
+                    self.having_uses.append(
+                        (
+                            reference,
+                            self.having_context[0],
+                            original,
+                            position,
+                            siblings,
+                        )
+                    )
+        for position in order:
+            resolved_operands[position] = self.row_resolve(
+                node["operands"][position], incoming, alias, owner, scopes, context
+            )
+        operands = [
+            resolved_operands[position] for position in range(len(node["operands"]))
+        ]
+        tags = tuple(item["tag"] for item in operands)
+        # Upstream NULL evidence is preserved, never strengthened here: an operator
+        # result is not independently derivable, so it stays None and only a claim
+        # of NON_NULL over a nullable operand is rejected later.
+        strict = all(o.get("strict", o["nullable"] is False) for o in operands)
+        nullable = None
+        carrier = next((item for item in operands if not item.get("null")), None)
+
+        def compatible(left, right):
+            if left["tag"] == right["tag"] == "Int" and not (
+                left.get("null") or right.get("null")
+            ):
+                return (
+                    left["storage"]["kind"] in self.INT_BITS
+                    and right["storage"]["kind"] in self.INT_BITS
+                    and left["domain"]["kind"] == right["domain"]["kind"] == "int_range"
+                    and left.get("proven_int_range") is not None
+                    and right.get("proven_int_range") is not None
+                )
+            return left["tag"] == right["tag"] and (
+                left.get("null")
+                or right.get("null")
+                or (
+                    left["storage"] == right["storage"]
+                    and left["domain"] == right["domain"]
+                )
+            )
+
+        def membership_matches(first, value):
+            if value.get("null"):
+                return value["tag"] == first["tag"]
+            if value["tag"] != first["tag"]:
+                return False
+            if first["tag"] == "Int":
+                return (
+                    first["storage"]["kind"] in self.INT_BITS
+                    and value["storage"]["kind"] in self.INT_BITS
+                    and first["domain"]["kind"]
+                    == value["domain"]["kind"]
+                    == "int_range"
+                )
+            if first["tag"] == "Text":
+                try:
+                    text_carrier_result((first, value))
+                except ValueError:
+                    return False
+                return True
+            if first["tag"] == "Bool":
+                return first["domain"] == value["domain"] == {"kind": "bool01"} and (
+                    first["storage"] == value["storage"] == {"kind": "pg_bool"}
+                    or self.family == "mysql"
+                    and first["storage"]
+                    in ({"kind": "my_bool01"}, {"kind": "my_signed_bool"})
+                    and value["storage"]
+                    in ({"kind": "my_bool01"}, {"kind": "my_signed_bool"})
+                )
+            if value["storage"] != first["storage"]:
+                return False
+            if first["tag"] == "Decimal":
+                return all(
+                    first["domain"].get(key) == value["domain"].get(key)
+                    for key in ("precision", "scale")
+                )
+            if first["tag"] == "Float":
+                return (
+                    first["domain"]
+                    == value["domain"]
+                    == {"kind": "finite_float", "format": "binary64"}
+                )
+            return first["domain"] == value["domain"]
+
+        def text_result(value, maximum=None):
+            _need(value["tag"] == "Text" and not value.get("null"), "Text operand")
+            domain = dict(value["domain"])
+            storage = dict(value["storage"])
+            source_maximum = domain.get("max_characters")
+            _need(
+                type(source_maximum) is int and source_maximum >= 0, "Text source bound"
+            )
+            if maximum is not None:
+                _need(type(maximum) is int and maximum >= 0, "Text result bound")
+            if self.family == "postgres":
+                _need(storage == {"kind": "pg_text"}, "Text storage")
+            else:
+                _need(
+                    storage == {"kind": "my_utf8mb4_text"}
+                    or (
+                        storage.get("kind") == "my_varchar"
+                        and type(storage.get("length")) is int
+                        and source_maximum <= storage["length"] <= 16383
+                    ),
+                    "Text storage",
+                )
+            if maximum is not None:
+                domain["max_characters"] = maximum
+            if self.family == "mysql":
+                _need(domain["max_characters"] <= 16383, "Text result bound")
+                storage = {"kind": "my_varchar", "length": domain["max_characters"]}
+            return {
+                "tag": "Text",
+                "storage": storage,
+                "nullable": nullable,
+                "domain": domain,
+            }
+
+        def text_carrier_result(values, maximum=None):
+            concrete = [item for item in values if not item.get("null")]
+            _need(
+                bool(concrete) and all(item["tag"] == "Text" for item in concrete),
+                "Text carrier",
+            )
+            profile = tuple(
+                concrete[0]["domain"].get(key)
+                for key in ("encoding", "collation", "padding")
+            )
+            widths = []
+            for item in concrete:
+                domain, storage = item["domain"], item["storage"]
+                width = domain.get("max_characters")
+                _need(
+                    domain.get("kind") == "text"
+                    and type(width) is int
+                    and width >= 0
+                    and tuple(
+                        domain.get(key) for key in ("encoding", "collation", "padding")
+                    )
+                    == profile,
+                    "Text carrier domain",
+                )
+                if self.family == "postgres":
+                    _need(storage == {"kind": "pg_text"}, "Text carrier storage")
+                else:
+                    _need(
+                        storage == {"kind": "my_utf8mb4_text"}
+                        or (
+                            storage.get("kind") == "my_varchar"
+                            and type(storage.get("length")) is int
+                            and width <= storage["length"] <= 16383
+                        ),
+                        "Text carrier storage",
+                    )
+                widths.append(width)
+            return text_result(concrete[0], max(widths) if maximum is None else maximum)
+
+        def int_carrier_result(values):
+            concrete = [item for item in values if not item.get("null")]
+            _need(
+                bool(concrete) and all(item["tag"] == "Int" for item in concrete),
+                "Int carrier",
+            )
+            bounds = [self.row_interval(item) for item in concrete]
+            return self.row_int(
+                concrete,
+                min(low for low, _ in bounds),
+                max(high for _, high in bounds),
+                nullable,
+            )
+
+        def bool_carrier_result(values):
+            concrete = [item for item in values if not item.get("null")]
+            _need(
+                bool(concrete)
+                and all(
+                    item["tag"] == "Bool" and item["domain"] == {"kind": "bool01"}
+                    for item in concrete
+                ),
+                "Bool carrier",
+            )
+            if self.family == "postgres":
+                _need(
+                    all(item["storage"] == {"kind": "pg_bool"} for item in concrete),
+                    "Bool carrier storage",
+                )
+            else:
+                _need(
+                    all(
+                        item["storage"]
+                        in ({"kind": "my_bool01"}, {"kind": "my_signed_bool"})
+                        for item in concrete
+                    ),
+                    "Bool carrier storage",
+                )
+            return self.row_bool(nullable)
+
+        def static_literal(value):
+            literal = value.get("value") or value.get("literal")
+            return None if literal is None else literal.get("value")
+
+        def comparison_pair(left, right, operator):
+            if left["tag"] == "Bytes":
+                _need(
+                    operator in {" = ", " <> "} and right["tag"] == "Bytes",
+                    "binary equality pair",
+                )
+            elif left["tag"] == "UUID":
+                # Q3: a UUID orders by its unsigned big-endian bytes: the
+                # PostgreSQL uuid order and the MySQL BINARY(16) order.
+                _need(
+                    operator in self.COMPARISON_TOKENS and compatible(left, right),
+                    "uuid comparison pair",
+                )
+            elif left["tag"] in {"Timestamp", "Date"}:
+                # One temporal carrier orders by its exact instant or day.
+                _need(
+                    operator in self.COMPARISON_TOKENS and compatible(left, right),
+                    "temporal comparison pair",
+                )
+            else:
+                _need(
+                    left["tag"] in self.COMPARABLE and left["tag"] == right["tag"],
+                    "comparison type pair",
+                )
+            if left["tag"] == "Text":
+                _need(
+                    all(
+                        left["domain"].get(k) == right["domain"].get(k) is not None
+                        for k in ("encoding", "collation", "padding")
+                    ),
+                    "text comparison domain",
+                )
+            if left["tag"] == "Decimal":
+                _need(
+                    left["storage"] == right["storage"]
+                    and all(
+                        left["domain"].get(k) == right["domain"].get(k) is not None
+                        for k in ("precision", "scale")
+                    ),
+                    "decimal comparison parameters",
+                )
+
+        def scalar_result(name):
+            if name == "now":
+                # The statement's UTC start, never NULL.
+                _need(
+                    self.family in {"postgres", "mysql"} and not operands, "now carrier"
+                )
+                return {
+                    "tag": "Timestamp",
+                    "storage": {
+                        "kind": "pg_timestamp"
+                        if self.family == "postgres"
+                        else "my_datetime",
+                        "fractional_seconds": 6,
+                    },
+                    "nullable": False,
+                    "domain": {"kind": "timestamp"},
+                }
+            if name == "round":
+                _need(self.family in {"postgres", "mysql"}, "round family")
+                value = operands[0]
+                if value["tag"] == "Float":
+                    kind = "pg_float8" if self.family == "postgres" else "my_double"
+                    _need(
+                        len(operands) == 1
+                        and value["storage"] == {"kind": kind}
+                        and value["domain"]
+                        == {"kind": "finite_float", "format": "binary64"},
+                        "Float round carrier",
+                    )
+                    return {
+                        "tag": "Float",
+                        "storage": {"kind": kind},
+                        "nullable": nullable,
+                        "domain": {"kind": "finite_float", "format": "binary64"},
+                    }
+                _need(value["tag"] == "Decimal", "Decimal round operand")
+                parameters = value["domain"]
+                kind = "pg_numeric" if self.family == "postgres" else "my_decimal"
+                _need(
+                    value["storage"]
+                    == {
+                        "kind": kind,
+                        "precision": parameters.get("precision"),
+                        "scale": parameters.get("scale"),
+                    }
+                    and type(parameters.get("precision")) is int
+                    and type(parameters.get("scale")) is int,
+                    "Decimal round carrier",
+                )
+                scale = 0 if len(operands) == 1 else static_literal(operands[1])
+                _need(
+                    len(operands) == 1
+                    or (
+                        operands[1]["tag"] == "Int"
+                        and type(scale) is int
+                        and -30 <= scale <= 30
+                    ),
+                    "Decimal round scale",
+                )
+                assert type(scale) is int
+                result_scale = min(parameters["scale"], max(scale, 0))
+                result_precision = (
+                    parameters["precision"]
+                    if scale >= parameters["scale"]
+                    else parameters["precision"]
+                    - parameters["scale"]
+                    + 1
+                    + result_scale
+                )
+                _need(
+                    1 <= result_precision <= 65
+                    and 0 <= result_scale <= result_precision
+                    and (self.family == "postgres" or result_scale <= 30),
+                    "Decimal round result carrier",
+                )
+                if self.family == "mysql":
+                    _need(
+                        node["round_cast"]
+                        == f") AS DECIMAL({result_precision},{result_scale}))",
+                        "Decimal round cast",
+                    )
+                return {
+                    "tag": "Decimal",
+                    "storage": {
+                        "kind": kind,
+                        "precision": result_precision,
+                        "scale": result_scale,
+                    },
+                    "nullable": nullable,
+                    "domain": {
+                        "kind": "decimal",
+                        "precision": result_precision,
+                        "scale": result_scale,
+                    },
+                }
+            if name == "date_trunc":
+                _need(
+                    self.family == "postgres" and len(operands) == 2,
+                    "date_trunc family",
+                )
+                unit, temporal = operands
+                value = static_literal(unit)
+                _need(
+                    unit["tag"] == "Text" and type(value) is str,
+                    "date_trunc unit literal",
+                )
+                if temporal["tag"] == "Date":
+                    _need(
+                        value in {"year", "month", "day"}
+                        and temporal["storage"] == {"kind": "pg_date"}
+                        and temporal["domain"] == {"kind": "date"},
+                        "date_trunc Date carrier",
+                    )
+                    return {
+                        "tag": "Date",
+                        "storage": {"kind": "pg_date"},
+                        "nullable": nullable,
+                        "domain": {"kind": "date"},
+                    }
+                _need(
+                    value in {"year", "month", "day", "hour", "minute"}
+                    and temporal["tag"] == "Timestamp"
+                    and temporal["storage"]
+                    == {"kind": "pg_timestamp", "fractional_seconds": 6}
+                    and temporal["domain"] == {"kind": "timestamp"},
+                    "date_trunc Timestamp carrier",
+                )
+                return {
+                    "tag": "Timestamp",
+                    "storage": {"kind": "pg_timestamp", "fractional_seconds": 6},
+                    "nullable": nullable,
+                    "domain": {"kind": "timestamp"},
+                }
+            if name in {"lower", "upper", "trim"} and len(operands) == 1:
+                return text_result(operands[0])
+            if (
+                name == "len"
+                and len(operands) == 1
+                and operands[0]["tag"] == "Text"
+                and not operands[0].get("null")
+            ):
+                maximum = operands[0]["domain"].get("max_characters")
+                _need(type(maximum) is int and maximum >= 0, "Text length bound")
+                return {
+                    "tag": "Int",
+                    "storage": {
+                        "kind": "pg_int8" if self.family == "postgres" else "my_bigint"
+                    },
+                    "nullable": nullable,
+                    "domain": {"kind": "int_range", "min": "0", "max": str(maximum)},
+                    "proven_int_range": (-(1 << 63), (1 << 63) - 1),
+                }
+            if name == "substr" and len(operands) == 3:
+                text, start, count = operands
+                _need(
+                    text["tag"] == "Text"
+                    and count["tag"] == "Int"
+                    and not text.get("null")
+                    and not count.get("null"),
+                    "substring operands",
+                )
+                start_bounds = self.row_interval(start)
+                _, high = self.row_interval(count)
+                _need(high >= 0, "substring count")
+                if self.family == "postgres":
+                    _need(
+                        all(
+                            -(1 << 31) <= bound <= (1 << 31) - 1
+                            for bound in (*start_bounds, *self.row_interval(count))
+                        ),
+                        "substring index physical range",
+                    )
+                return text_result(text, min(text["domain"]["max_characters"], high))
+            if name == "replace" and len(operands) == 3:
+                text, needle, replacement = operands
+                _need(
+                    text["tag"] == "Text"
+                    and not text.get("null")
+                    and all(
+                        item.get("null") or item["tag"] == "Text"
+                        for item in (needle, replacement)
+                    ),
+                    "replace operands",
+                )
+                return text_carrier_result(
+                    (text, needle, replacement),
+                    text["domain"]["max_characters"]
+                    * max(1, replacement["domain"]["max_characters"]),
+                )
+            if name == "concat" and len(operands) >= 2:
+                _need(
+                    all(item["tag"] == "Text" for item in operands), "concat operands"
+                )
+                return text_carrier_result(
+                    operands,
+                    sum(
+                        item["domain"]["max_characters"]
+                        for item in operands
+                        if not item.get("null")
+                    ),
+                )
+            if name == "same_value":
+                # NULL-safe equality of two values `==` compares: never NULL.
+                _need(len(operands) == 2, "same_value arity")
+                comparison_pair(operands[0], operands[1], " = ")
+                return self.row_bool(False)
+            if (
+                name in {"contains", "starts_with", "ends_with", "matches"}
+                and len(operands) == 2
+            ):
+                _need(
+                    operands[0]["tag"] == operands[1]["tag"] == "Text",
+                    "Text predicate operands",
+                )
+                text_carrier_result(operands)
+                return self.row_bool("unknown" if name == "matches" else nullable)
+            # MySQL types a NULLIF of DATETIMEs as VARCHAR: only that call, and
+            # every such call, casts its text back to DATETIME(6).
+            _need(
+                node.get("text_cast", False)
+                == (
+                    name == "nullif"
+                    and self.family == "mysql"
+                    and carrier is not None
+                    and carrier["tag"] == "Timestamp"
+                ),
+                "nullif text cast",
+            )
+            if name in {"coalesce", "nullif"}:
+                _need(
+                    (name == "coalesce" and len(operands) >= 2)
+                    or (name == "nullif" and len(operands) == 2),
+                    "coalesce/nullif arity",
+                )
+                if carrier is not None and carrier["tag"] == "Text":
+                    _need(
+                        all(
+                            item.get("null") or item["tag"] == "Text"
+                            for item in operands
+                        ),
+                        "coalesce/nullif Text operands",
+                    )
+                    return text_carrier_result(
+                        operands,
+                        None
+                        if name == "coalesce"
+                        else operands[0]["domain"].get("max_characters"),
+                    )
+                if carrier is not None and carrier["tag"] == "Int":
+                    _need(
+                        all(
+                            item.get("null") or item["tag"] == "Int"
+                            for item in operands
+                        ),
+                        "coalesce/nullif Int operands",
+                    )
+                    if name == "nullif":
+                        _need(not operands[0].get("null"), "nullif Int lhs")
+                        int_carrier_result(operands)
+                        proof = operands[0].get("proven_int_range")
+                        _need(proof is not None, "nullif Int proof")
+                        return {
+                            "tag": "Int",
+                            "storage": operands[0]["storage"],
+                            "nullable": nullable,
+                            "domain": operands[0]["domain"],
+                            "proven_int_range": proof,
+                        }
+                    return int_carrier_result(operands)
+                if carrier is not None and carrier["tag"] == "Bool":
+                    _need(
+                        all(
+                            item.get("null") or item["tag"] == "Bool"
+                            for item in operands
+                        ),
+                        "coalesce/nullif Bool operands",
+                    )
+                    if name == "nullif":
+                        _need(not operands[0].get("null"), "nullif Bool lhs")
+                        bool_carrier_result(operands)
+                        return {
+                            "tag": "Bool",
+                            "storage": operands[0]["storage"],
+                            "nullable": nullable,
+                            "domain": operands[0]["domain"],
+                        }
+                    return bool_carrier_result(operands)
+                _need(
+                    carrier is not None
+                    and all(compatible(carrier, item) for item in operands),
+                    "coalesce/nullif operands",
+                )
+                assert carrier is not None
+                return {
+                    "tag": carrier["tag"],
+                    "storage": carrier["storage"],
+                    "nullable": nullable,
+                    "domain": carrier["domain"],
+                }
+            if name == "abs" and len(operands) == 1:
+                _need(
+                    operands[0]["tag"] in {"Int", "Float", "Decimal"}
+                    and not operands[0].get("null"),
+                    "abs operand",
+                )
+                if operands[0]["tag"] == "Int":
+                    low, high = self.row_interval(operands[0])
+                    return self.row_int(
+                        [operands[0]],
+                        max(low, -high, 0),
+                        max(-low, high),
+                        nullable,
+                        node.get("widened", False),
+                        operation=True,
+                    )
+                return {
+                    "tag": operands[0]["tag"],
+                    "storage": operands[0]["storage"],
+                    "nullable": nullable,
+                    "domain": operands[0]["domain"],
+                }
+            if name == "sign" and len(operands) == 1:
+                _need(operands[0]["tag"] in {"Int", "Decimal"}, "sign operand")
+                return {
+                    "tag": "Int",
+                    "storage": {
+                        "kind": "pg_int8"
+                        if self.family == "postgres"
+                        else "my_signed_int"
+                    },
+                    "nullable": nullable,
+                    "domain": {"kind": "int_range", "min": "-1", "max": "1"},
+                    "proven_int_range": (-1, 1),
+                }
+            if name == "date_of" and len(operands) == 1:
+                value = operands[0]
+                _need(
+                    value["tag"] == "Timestamp"
+                    and (
+                        value.get("null")
+                        or (
+                            value["storage"]
+                            == {
+                                "kind": "pg_timestamp"
+                                if self.family == "postgres"
+                                else "my_datetime",
+                                "fractional_seconds": 6,
+                            }
+                            and value["domain"] == {"kind": "timestamp"}
+                        )
+                    ),
+                    "civil timestamp carrier",
+                )
+                return {
+                    "tag": "Date",
+                    "storage": {
+                        "kind": "pg_date" if self.family == "postgres" else "my_date"
+                    },
+                    "nullable": nullable,
+                    "domain": {"kind": "date"},
+                }
+            if (
+                name in {"year", "month", "day", "hour", "minute"}
+                and len(operands) == 1
+            ):
+                value = operands[0]
+                _need(
+                    (
+                        value["tag"] == "Timestamp"
+                        and value["storage"]
+                        == {
+                            "kind": "pg_timestamp"
+                            if self.family == "postgres"
+                            else "my_datetime",
+                            "fractional_seconds": 6,
+                        }
+                        and value["domain"] == {"kind": "timestamp"}
+                    )
+                    or (
+                        name in {"year", "month", "day"}
+                        and value["tag"] == "Date"
+                        and value["storage"]
+                        == {
+                            "kind": "pg_date"
+                            if self.family == "postgres"
+                            else "my_date"
+                        }
+                        and value["domain"] == {"kind": "date"}
+                    ),
+                    "civil timestamp carrier",
+                )
+                low, high = {
+                    "year": (1000, 9999),
+                    "month": (1, 12),
+                    "day": (1, 31),
+                    "hour": (0, 23),
+                    "minute": (0, 59),
+                }[name]
+                return {
+                    "tag": "Int",
+                    "storage": {
+                        "kind": "pg_int8"
+                        if self.family == "postgres"
+                        else "my_signed_int"
+                    },
+                    "nullable": nullable,
+                    "domain": {"kind": "int_range", "min": str(low), "max": str(high)},
+                    "proven_int_range": (low, high),
+                }
+            _need(False, "closed scalar call realization")
+            raise AssertionError
+
+        if node["kind"] == "sign":
+            if operands[0]["tag"] == "Decimal":
+                _need(self.family in {"postgres", "mysql"}, "Decimal sign target")
+                result = {
+                    "tag": "Decimal",
+                    "storage": operands[0]["storage"],
+                    "domain": operands[0]["domain"],
+                    "nullable": nullable,
+                }
+            elif operands[0]["tag"] == "Float":
+                source = operands[0].get("float_value")
+                if source is None and "value" in operands[0]:
+                    source = operands[0]["value"]["value"]
+                result = {
+                    "tag": "Float",
+                    "storage": {
+                        "kind": "pg_float8"
+                        if self.family == "postgres"
+                        else "my_double"
+                    },
+                    "nullable": nullable,
+                    "domain": {"kind": "finite_float", "format": "binary64"},
+                }
+                if source is None:
+                    # E4: a PostgreSQL float8 sign over a finite field value
+                    # flips or keeps its sign bit exactly, and so does a MySQL
+                    # DOUBLE `-` (MC E4; the readers under test derive its
+                    # cell).
+                    _need(
+                        (self.family == "postgres" or node["operator"] == "-")
+                        and operands[0]["storage"]
+                        == {
+                            "kind": "pg_float8"
+                            if self.family == "postgres"
+                            else "my_double"
+                        }
+                        and operands[0]["domain"] == FINITE_FLOAT,
+                        "finite Float literal/sign",
+                    )
+                else:
+                    _need(
+                        type(source) is float and math.isfinite(source),
+                        "finite Float literal/sign",
+                    )
+                    assert type(source) is float
+                    result["float_value"] = (
+                        -source if node["operator"] == "-" else source
+                    )
+            else:
+                low, high = self.row_interval(operands[0])
+                if node["operator"] == "-":
+                    low, high = -high, -low
+                result = self.row_int(
+                    [operands[0], operands[0]],
+                    low,
+                    high,
+                    nullable,
+                    node.get("widened", False),
+                    operation=True,
+                )
+        elif node["kind"] == "arithmetic":
+            if any(item["tag"] == "Decimal" for item in operands) and all(
+                item["tag"] in {"Decimal", "Int"} for item in operands
+            ):
+                _need(
+                    all(
+                        "read" in item
+                        and (
+                            item["read"]["field"] is not None
+                            or self.family == "postgres"
+                        )
+                        or item["tag"] == "Int"
+                        and "value" in item
+                        or self.family == "postgres"
+                        and item.get("kind") in {"arithmetic", "sign", "scalar_call"}
+                        for item in operands
+                    ),
+                    "Decimal direct source operands",
+                )
+                left, right = operands
+                expected_kind = (
+                    "pg_numeric" if self.family == "postgres" else "my_decimal"
+                )
+                _need(
+                    all(
+                        item["tag"] == "Int"
+                        or item["storage"].get("kind") == expected_kind
+                        and item["storage"].get("precision")
+                        == item["domain"].get("precision")
+                        and item["storage"].get("scale") == item["domain"].get("scale")
+                        for item in operands
+                    ),
+                    "Decimal physical carrier",
+                )
+
+                def digits(item):
+                    if item["tag"] == "Decimal":
+                        return item["domain"]["precision"], item["domain"]["scale"]
+                    low, high = self.row_interval(item)
+                    if "value" in item:
+                        _need(low == high, "Int literal digits")
+                        return (20 if self.family == "mysql" else len(str(abs(low)))), 0
+                    return {
+                        "pg_int2": 5,
+                        "pg_int4": 10,
+                        "pg_int8": 19,
+                        "my_smallint": 5,
+                        "my_int": 10,
+                        "my_bigint": 19,
+                        "my_signed_int": 20,
+                    }[item["storage"]["kind"]], 0
+
+                lp, ls = digits(left)
+                rp, rs = digits(right)
+                if node["operator"] in {" + ", " - "}:
+                    _need(
+                        self.family in {"postgres", "mysql"} or ls == rs,
+                        "Decimal scale",
+                    )
+                    scale = max(ls, rs)
+                    precision = max(lp - ls, rp - rs) + 1 + scale
+                elif node["operator"] == " * " and {
+                    item["tag"] for item in operands
+                } == {"Decimal", "Int"}:
+                    _need(
+                        self.family in {"postgres", "mysql"}, "Decimal product target"
+                    )
+                    precision, scale = (
+                        (lp, ls) if left["tag"] == "Decimal" else (rp, rs)
+                    )
+                    precision += (
+                        19
+                        if self.family == "postgres"
+                        else (rp if left["tag"] == "Decimal" else lp)
+                    )
+                else:
+                    _need(node["operator"] == " * ", "Decimal operator")
+                    precision, scale = lp + rp, ls + rs
+                _need(
+                    precision <= 65 and (self.family == "postgres" or scale <= 30),
+                    "Decimal result carrier",
+                )
+                result = {
+                    "tag": "Decimal",
+                    "storage": {
+                        "kind": expected_kind,
+                        "precision": precision,
+                        "scale": scale,
+                    },
+                    "nullable": nullable,
+                    "domain": {
+                        "kind": "decimal",
+                        "precision": precision,
+                        "scale": scale,
+                    },
+                }
+            elif all(item["tag"] == "Float" for item in operands):
+                values = []
+                for item in operands:
+                    value = item.get("float_value")
+                    if value is None and "value" in item:
+                        value = item["value"]["value"]
+                    values.append(value)
+                result = {
+                    "tag": "Float",
+                    "storage": {
+                        "kind": "pg_float8"
+                        if self.family == "postgres"
+                        else "my_double"
+                    },
+                    "nullable": nullable,
+                    "domain": {"kind": "finite_float", "format": "binary64"},
+                }
+                if self.family == "mysql" and node["operator"] == " % ":
+                    # S15: a cell over two DOUBLE fields, MySQL's `fmod`; the
+                    # readers under test derive the rest of the cell.
+                    _need(
+                        all(
+                            item["storage"] == {"kind": "my_double"}
+                            and item["domain"] == FINITE_FLOAT
+                            for item in operands
+                        ),
+                        "MySQL Float remainder operands",
+                    )
+                elif None in values or node["operator"] == " / ":
+                    # E4: no literal fold proves the result finite; PostgreSQL's
+                    # checked float8 operator refuses an infinity (22003), and
+                    # so does MySQL's DOUBLE `+`, `-` and `*` over one literal,
+                    # or over two values in E4B, a `*` only under MC.05's
+                    # underflow guard (MC E4, E4B; the readers under test
+                    # derive its cell, and E4B's operand law, which this
+                    # decoder does not restate).
+                    _need(
+                        self.family == "postgres"
+                        or node["operator"] != " * "
+                        or node.get("guarded") is True,
+                        "unguarded MySQL Float product",
+                    )
+                    _need(
+                        (self.family == "postgres" or node["operator"] != " / ")
+                        and all(
+                            item["storage"]
+                            == {
+                                "kind": "pg_float8"
+                                if self.family == "postgres"
+                                else "my_double"
+                            }
+                            and item["domain"] == FINITE_FLOAT
+                            for item in operands
+                        ),
+                        "finite Float literal operands",
+                    )
+                    result["checked_binary64"] = True
+                else:
+                    _need(
+                        all(type(v) is float and math.isfinite(v) for v in values),
+                        "finite Float literal operands",
+                    )
+                    value = {
+                        " + ": values[0] + values[1],
+                        " - ": values[0] - values[1],
+                        " * ": values[0] * values[1],
+                    }[node["operator"]]
+                    # No float_value: the emitter folds only direct literals and
+                    # their signs, so an operation over this result is checked.
+                    # Finite, and no product of two non-zero values that rounds
+                    # to zero: PostgreSQL's float8 `*` fails it (22003 underflow).
+                    _need(
+                        math.isfinite(value)
+                        and (
+                            node["operator"] != " * " or value != 0.0 or 0.0 in values
+                        ),
+                        "finite Float result",
+                    )
+            elif self.family == "mysql" and node["operator"] == " % ":
+                _need(
+                    all(self.mysql_signed_operand(item) for item in operands)
+                    and node["widened"]
+                    == all(
+                        item["storage"]["kind"] in ("my_smallint", "my_signed_int")
+                        for item in operands
+                    ),
+                    "MySQL Int remainder operands",
+                )
+                result = {
+                    "tag": "Int",
+                    "storage": {"kind": "my_bigint"},
+                    "nullable": nullable,
+                    "domain": {
+                        "kind": "int_range",
+                        "min": str(I64_MIN),
+                        "max": str(I64_MAX),
+                    },
+                    "proven_int_range": (I64_MIN, I64_MAX),
+                }
+            elif node["operator"] == " DIV ":
+                # R08: a MySQL Int `/` cell (D77.27), an unsigned Int literal
+                # of 0 or more over a SMALLINT, INT or BIGINT field, or such a
+                # field over one of 2 or more; the readers under test derive
+                # the rest of the cell.
+                def division_literal(item, low):
+                    value = item.get("value")
+                    return (
+                        value is not None
+                        and not item.get("null")
+                        and type(value["value"]) is int
+                        and value["value"] >= low
+                        and not any(r[0] == "unary" for r in value["requirements"])
+                    )
+
+                def division_field(item):
+                    return (
+                        "value" not in item
+                        and item["tag"] == "Int"
+                        and item["storage"]
+                        in (
+                            {"kind": "my_smallint"},
+                            {"kind": "my_int"},
+                            {"kind": "my_bigint"},
+                        )
+                    )
+
+                _need(
+                    self.family == "mysql"
+                    and nullable is not False
+                    and (
+                        division_literal(operands[0], 0)
+                        and division_field(operands[1])
+                        or division_field(operands[0])
+                        and division_literal(operands[1], 2)
+                    ),
+                    "MySQL Int division operands",
+                )
+                result = {
+                    "tag": "Int",
+                    "storage": {"kind": "my_bigint"},
+                    "nullable": nullable,
+                    "domain": {
+                        "kind": "int_range",
+                        "min": str(I64_MIN),
+                        "max": str(I64_MAX),
+                    },
+                    "proven_int_range": (I64_MIN, I64_MAX),
+                }
+            elif node["operator"] in {" / ", " % "}:
+                _need(
+                    self.family == "postgres"
+                    and all(
+                        item["tag"] == "Int"
+                        and item["storage"]["kind"] in self.INT_BITS
+                        for item in operands
+                    ),
+                    "PostgreSQL integer division operands",
+                )
+                result = self.row_int(
+                    ({"storage": {"kind": "pg_int8"}},),
+                    I64_MIN,
+                    I64_MAX,
+                    nullable,
+                )
+            elif [bool(item.get("null")) for item in operands].count(True) == 1:
+                # D-12: a typed NULL operand nulls every row; it is CAST to the
+                # target's Int carrier, which types the result, which claims
+                # the single value 0, as no row has one.
+                _need(
+                    node["null_casts"] == [bool(item.get("null")) for item in operands],
+                    "typed NULL cast",
+                )
+                (other,) = (item for item in operands if not item.get("null"))
+                result = self.row_int(
+                    (other, {"storage": {"kind": "pg_int8"}}), 0, 0, nullable
+                )
+            else:
+                (low_l, high_l), (low_r, high_r) = (
+                    self.row_interval(o) for o in operands
+                )
+                if node["operator"] == " + ":
+                    low, high = low_l + low_r, high_l + high_r
+                elif node["operator"] == " - ":
+                    low, high = low_l - high_r, high_l - low_r
+                else:
+                    products = [a * b for a in (low_l, high_l) for b in (low_r, high_r)]
+                    low, high = min(products), max(products)
+                result = self.row_int(
+                    operands,
+                    low,
+                    high,
+                    nullable,
+                    node.get("widened", False),
+                    operation=True,
+                )
+        elif node["kind"] == "logical":
+            _need(
+                all(
+                    o["tag"] == "Bool" and o["domain"]["kind"] == "bool01"
+                    for o in operands
+                ),
+                "logical operand domain",
+            )
+            result = self.row_bool(nullable)
+        elif node["kind"] == "null_test":
+            result = self.row_bool(False)
+        elif node["kind"] == "not":
+            _need(
+                operands[0]["tag"] == "Bool"
+                and operands[0]["domain"] == {"kind": "bool01"},
+                "not operand",
+            )
+            result = self.row_bool(nullable)
+        elif node["kind"] == "between":
+            # A window distribution result (float64) compares with finite bounds.
+            float_chain = all(
+                item["tag"] == "Float"
+                and item["storage"] == operands[0]["storage"]
+                and item["domain"] in (FINITE_FLOAT, {"kind": "float64"})
+                for item in operands
+            )
+            # Text bounds agree as the operands of a comparison do, whatever their length.
+            text_chain = all(
+                item["tag"] == "Text"
+                and all(
+                    item["domain"].get(k) == operands[0]["domain"].get(k) is not None
+                    for k in ("encoding", "collation", "padding")
+                )
+                for item in operands
+                if not item.get("null")
+            )
+            _need(
+                (
+                    float_chain
+                    or text_chain
+                    or all(compatible(operands[0], item) for item in operands[1:])
+                )
+                and (
+                    operands[0]["tag"] in self.COMPARABLE
+                    or operands[0]["tag"] == "UUID"
+                ),
+                "between type pair",
+            )
+            result = self.row_bool(nullable)
+        elif node["kind"] == "conditional":
+            _need(
+                operands[1]["tag"] == "Bool"
+                and operands[1]["domain"] == {"kind": "bool01"},
+                "conditional predicate",
+            )
+            if carrier is not None and carrier["tag"] == "Text":
+                _need(
+                    all(
+                        item.get("null") or item["tag"] == "Text"
+                        for item in (operands[0], operands[2])
+                    ),
+                    "conditional Text branches",
+                )
+                result = text_carrier_result((operands[0], operands[2]))
+            elif carrier is not None and carrier["tag"] == "Int":
+                _need(
+                    all(
+                        item.get("null") or item["tag"] == "Int"
+                        for item in (operands[0], operands[2])
+                    ),
+                    "conditional Int branches",
+                )
+                result = int_carrier_result((operands[0], operands[2]))
+            elif carrier is not None and carrier["tag"] == "Bool":
+                _need(
+                    all(
+                        item.get("null") or item["tag"] == "Bool"
+                        for item in (operands[0], operands[2])
+                    ),
+                    "conditional Bool branches",
+                )
+                result = bool_carrier_result((operands[0], operands[2]))
+            else:
+                _need(
+                    compatible(operands[0], operands[2]) and carrier is not None,
+                    "conditional branches",
+                )
+                assert carrier is not None
+                result = {
+                    "tag": carrier["tag"],
+                    "storage": carrier["storage"],
+                    "nullable": nullable,
+                    "domain": carrier["domain"],
+                }
+        elif node["kind"] == "membership":
+            if node.get("constant") is not None:
+                result = self.row_bool(False)
+            else:
+                first = next((item for item in operands if not item.get("null")), None)
+                _need(
+                    first is not None
+                    and first["tag"] in self.COMPARABLE
+                    and all(membership_matches(first, item) for item in operands[1:]),
+                    "membership type pair",
+                )
+                result = self.row_bool(nullable)
+        elif node["kind"] == "cast":
+            _need(
+                operands[0]["tag"] == "Int" and not operands[0].get("null"),
+                "cast operand",
+            )
+            self.row_interval(operands[0])
+            if node["operator"] == "int_to_text":
+                _need(self.family == "postgres", "Text cast family")
+                result = {
+                    "tag": "Text",
+                    "storage": {"kind": "pg_text"},
+                    "nullable": nullable,
+                    "domain": {
+                        "kind": "text",
+                        "max_characters": 20,
+                        "encoding": "UTF8",
+                        "collation": "C",
+                        "padding": "NO PAD",
+                    },
+                }
+            else:
+                _need(node["operator"] == "int_to_float", "cast operation")
+                result = {
+                    "tag": "Float",
+                    "storage": {
+                        "kind": "pg_float8"
+                        if self.family == "postgres"
+                        else "my_double"
+                    },
+                    "nullable": nullable,
+                    "domain": {"kind": "finite_float", "format": "binary64"},
+                }
+        elif node["kind"] == "scalar_call":
+            result = scalar_result(node["name"])
+        else:
+            comparison_pair(operands[0], operands[1], node["operator"])
+            result = self.row_bool(nullable)
+        _need(self.source_within(original, owner))
+        spelling = (
+            {"callable": node["name"], "namespace": "callable"}
+            if node["kind"] == "scalar_call"
+            else {"operator": "between"}
+            if node["kind"] == "between"
+            else None
+            if node["kind"] in {"conditional", "membership", "cast", "not"}
+            else node["operator"]
+            if node["kind"] in {"sign", "null_test"}
+            else self.ROW_OPERATORS[node["operator"]]
+        )
+        generated_subject = (
+            ("opaque", node["kind"])
+            if node["kind"] in {"scalar_call", "conditional", "not", "cast", "between"}
+            else original
+        )
+        evidence = (
+            spelling
+            if type(spelling) is dict or spelling is None
+            else {"operator": spelling}
+        )
+        if result.get("checked"):
+            evidence = [evidence, {"overflow": TARGET_CHECKED}]
+        elif result.get("checked_binary64"):
+            evidence = [evidence, {"overflow": TARGET_CHECKED_BINARY64}]
+        self.row_generated[slot] = (
+            kind,
+            generated_subject,
+            rule,
+            self.row_node_premises(result["tag"], tags, kind),
+            evidence,
+        )
+        if node["kind"] == "membership" and node.get("constant") is not None:
+            hidden = node["hidden_reference"]
+            _need(hidden is not None, "empty membership hidden operand")
+            self.row_generated.append(
+                (
+                    "reference",
+                    hidden,
+                    "R05",
+                    self.row_node_premises("Bool", (), "reference"),
+                    (
+                        "reference",
+                        self.row_block[0] if context is None else context,
+                        hidden,
+                    ),
+                )
+            )
+        # A field sign is a generated arithmetic requirement, but its retained
+        # demand is still the R04 literal/unary family, like any authored sign.
+        self.row_rules[original["position"]] = (
+            "R04" if node["kind"] in {"sign", "scalar_call", "not"} else rule
+        )
+        result_strict = strict and node["kind"] != "null_test"
+        if node["kind"] == "conditional":
+            result_strict = all(
+                item["nullable"] is False for item in (operands[0], operands[2])
+            )
+        elif node["kind"] == "membership" and node.get("constant") is not None:
+            result_strict = True
+        elif node["kind"] == "scalar_call" and node["name"] == "coalesce":
+            result_strict = any(item["nullable"] is False for item in operands)
+        elif node["kind"] == "scalar_call" and node["name"] == "nullif":
+            result_strict = False
+        elif node["kind"] == "scalar_call" and node["name"] == "same_value":
+            result_strict = True
+        # The semantic NON_NULL proof a carried computed value may claim mirrors
+        # the let value's own typing, not physical strictness: comparison,
+        # logical, arithmetic and BETWEEN results stay UNKNOWN there.
+        proofs = [item.get("proof", item["nullable"] is False) for item in operands]
+        if node["kind"] == "conditional":
+            result_proof = proofs[0] and proofs[2]
+        elif node["kind"] == "null_test" or (
+            node["kind"] == "membership" and not proofs
+        ):
+            result_proof = True
+        elif node["kind"] == "scalar_call" and node["name"] == "coalesce":
+            result_proof = any(proofs)
+        elif node["kind"] == "scalar_call" and node["name"] == "nullif":
+            result_proof = False
+        elif node["kind"] == "scalar_call" and node["name"] == "same_value":
+            result_proof = True
+        else:
+            result_proof = node["kind"] in {
+                "sign",
+                "not",
+                "cast",
+                "membership",
+                "scalar_call",
+            } and all(proofs)
+        # The nullability the semantic rules give this operation, which the
+        # emitter keeps but publishes only on a final column; a SET operand
+        # that is no final column reads it (set_realization). A binary
+        # operation or BETWEEN is unknown, nullable over a NULL operand; a sign,
+        # NOT or cast keeps its operand's; a conditional or membership joins
+        # its values'; a call follows pure's _operation_nullable. None: an
+        # operand's own is not known.
+        states = [
+            item.get("derived") if item["nullable"] is None else item["nullable"]
+            for item in operands
+        ]
+        if node["kind"] == "conditional":
+            states = [states[0], states[2]]
+        decisive = node["kind"] != "scalar_call" or node["name"] != "coalesce"
+        if result.get("nullable") is not None:
+            derived = result["nullable"]
+        elif node["kind"] in {"sign", "not", "cast"}:
+            derived = states[0]
+        elif node["kind"] == "scalar_call" and node["name"] == "same_value":
+            derived = False
+        elif node["kind"] == "scalar_call" and node["name"] == "nullif":
+            derived = True if states[0] is False else states[0]
+        elif node["kind"] in {"conditional", "membership", "scalar_call"}:
+            derived = (
+                decisive
+                if decisive in states
+                else None
+                if None in states
+                else "unknown"
+                if "unknown" in states
+                else not decisive
+            )
+        else:
+            derived = True if any(item.get("null") for item in operands) else "unknown"
+        return {
+            **result,
+            "root": original,
+            "operands": [item["root"] for item in operands],
+            "kind": kind,
+            "strict": result_strict,
+            "proof": result_proof,
+            "derived": derived,
+        }

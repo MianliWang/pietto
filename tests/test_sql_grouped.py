@@ -13,6 +13,8 @@ from typing import Any
 import pytest
 
 import _pietto_sql_emission as probe
+import _pietto_sql_emission_public as emission_public
+import _pietto_sql_emission_worlds as emission_worlds
 
 TARGETS = ("postgres", "mysql")
 
@@ -44,7 +46,7 @@ def document(data: bytes) -> dict[str, Any]:
 
 def public(data: bytes) -> dict[str, Any]:
     """The independent consumer's verdict over the published bytes alone."""
-    return probe.decode_public(data)
+    return emission_public.decode_public(data)
 
 
 def column(data, label):
@@ -76,7 +78,7 @@ def test_public_null_claims_over_a_computed_key_follow_its_proof(
     data = document(
         emit_source(tmp_path, target, ORDERED_COMPUTED_KEY.format(value=value))
     )
-    probe.decode_public(probe.encoded(data))
+    emission_public.decode_public(probe.encoded(data))
     requirements = data["requirements"]
     if claim == "column":
         key = column(data, "b")
@@ -96,7 +98,7 @@ def test_public_null_claims_over_a_computed_key_follow_its_proof(
             requirement["ordinal"] = ordinal
         message = "generated requirement denominator"
     with pytest.raises(ValueError, match=message):
-        probe.decode_public(probe.encoded(data))
+        emission_public.decode_public(probe.encoded(data))
 
 
 SET_OF_NAMES = """query result{header}:
@@ -310,7 +312,7 @@ def test_a_let_that_renames_a_key_keeps_a_mysql_cell_blocker(tmp_path, cell):
     and beside P09's `count(-t)` of a `let t = x` it is the one blocker
     (78-11); PostgreSQL emits each form and its twin."""
     world, source, form, twin, blocker = RENAMED_KEY_BESIDE_MYSQL_CELLS[cell]
-    build = getattr(probe, world)
+    build = getattr(emission_worlds, world)
     _, outcome = build(tmp_path / "mysql", "mysql", _query(source, *form))
     assert document(outcome)["status"] == "BLOCKED"
     assert [
@@ -667,12 +669,14 @@ def test_the_public_decoder_refuses_an_unguarded_mysql_sum(tmp_path, form):
     guarded one. A form's public document with its guard cut down to a
     bare SUM(x) and its ranges moved, which no emitter writes and which
     returns MySQL's DECIMAL, is refused for that alone."""
-    _, outcome = probe.numeric_world(tmp_path, "mysql", probe.G1_FORMS[form])
+    _, outcome = emission_worlds.numeric_world(
+        tmp_path, "mysql", emission_worlds.G1_FORMS[form]
+    )
     assert public(outcome)["status"] == "VERIFIED"
     forged = _unguarded_sum(document(outcome))
     assert "CASE" not in forged["sql"] and "SUM(" in forged["sql"]
     with pytest.raises(ValueError, match="^unguarded MySQL SUM$"):
-        probe.decode_public(probe.encoded(forged))
+        emission_public.decode_public(probe.encoded(forged))
 
 
 def test_the_public_decoder_refuses_a_guarded_mysql_sum_of_a_smallint(tmp_path):
@@ -680,9 +684,11 @@ def test_the_public_decoder_refuses_a_guarded_mysql_sum_of_a_smallint(tmp_path):
     field only. I1's public document with its nullable INT field `c`
     retexted as a SMALLINT, its declared range with it, which no emitter
     writes, is refused for that alone."""
-    _, outcome = probe.numeric_world(tmp_path, "mysql", probe.G1_FORMS["I1"])
+    _, outcome = emission_worlds.numeric_world(
+        tmp_path, "mysql", emission_worlds.G1_FORMS["I1"]
+    )
     published = outcome
-    assert probe.decode_public(published)["status"] == "VERIFIED"
+    assert emission_public.decode_public(published)["status"] == "VERIFIED"
     field = b'"max":"2147483647","min":"-2147483648"},"nullable":true,"storage":'
     assert published.count(field + b'{"kind":"my_int"}') == 1
     forged = published.replace(
@@ -691,7 +697,7 @@ def test_the_public_decoder_refuses_a_guarded_mysql_sum_of_a_smallint(tmp_path):
         + b'{"kind":"my_smallint"}',
     )
     with pytest.raises(ValueError, match="^guarded SUM argument$"):
-        probe.decode_public(forged)
+        emission_public.decode_public(forged)
 
 
 # MC G2 (Aggregates and grouping): the public nullability of each form's
@@ -726,7 +732,7 @@ def _s03_blockers(outcome):
 
 
 @pytest.mark.parametrize("policy", ("preserve_literals", "bind_safe_literals"))
-@pytest.mark.parametrize("shape", sorted(probe.S03_REFUSALS))
+@pytest.mark.parametrize("shape", sorted(emission_worlds.S03_REFUSALS))
 def test_mysql_sums_outside_the_s03_forms_keep_main_refusal(tmp_path, shape, policy):
     """D77.24: every MySQL statement that is not, names aside, one of the
     nine paired forms, nor in the cells that MC G6 (G6_S03_CELLS) and MC G7
@@ -734,35 +740,40 @@ def test_mysql_sums_outside_the_s03_forms_keep_main_refusal(tmp_path, shape, pol
     blockers, object for object, under both policies (rule two, D77.37): a
     test outside G7's atoms and a form beside a composed aggregate.
     PostgreSQL emits each as main does."""
-    body = probe.S03_REFUSALS[shape]
-    _, outcome = probe.s03_world(tmp_path / "mysql", "mysql", body, policy)
+    body = emission_worlds.S03_REFUSALS[shape]
+    _, outcome = emission_worlds.s03_world(tmp_path / "mysql", "mysql", body, policy)
     assert document(outcome)["status"] == "BLOCKED"
-    assert _s03_blockers(outcome) == probe.S03_REFUSAL_BLOCKERS[shape]
-    _, postgres = probe.s03_world(tmp_path / "postgres", "postgres", body, policy)
+    assert _s03_blockers(outcome) == emission_worlds.S03_REFUSAL_BLOCKERS[shape]
+    _, postgres = emission_worlds.s03_world(
+        tmp_path / "postgres", "postgres", body, policy
+    )
     assert document(postgres)["status"] == "VERIFIED"
 
 
-@pytest.mark.parametrize("spelling", sorted(probe.S03_SPELLINGS))
+@pytest.mark.parametrize("spelling", sorted(emission_worlds.S03_SPELLINGS))
 def test_mysql_s03_forms_are_paired_names_aliases_and_item_order_aside(
     tmp_path, spelling
 ):
     """A `table` declaration, an aliased key, SELECT items in another order
     and a subset of a form's items with one sum at least are the form, and
     every reader accepts them."""
-    form, body = probe.S03_SPELLINGS[spelling]
-    _, outcome = probe.s03_world(tmp_path, "mysql", body)
+    form, body = emission_worlds.S03_SPELLINGS[spelling]
+    _, outcome = emission_worlds.s03_world(tmp_path, "mysql", body)
     assert "CASE WHEN SUM(" in public(outcome)["sql"]
 
 
-@pytest.mark.parametrize("form", sorted(probe.S03_FORMS))
+@pytest.mark.parametrize("form", sorted(emission_worlds.S03_FORMS))
 def test_mysql_s03_forms_are_paired_under_other_names(tmp_path, form):
     """Relations and fields renamed one to one (their columns kept) are the
     same form: the SQL is the form's with the renamed output names."""
-    _, outcome = probe.s03_world(
-        tmp_path, "mysql", probe.S03_FORMS[form], names=probe.S03_RENAMES
+    _, outcome = emission_worlds.s03_world(
+        tmp_path,
+        "mysql",
+        emission_worlds.S03_FORMS[form],
+        names=emission_worlds.S03_RENAMES,
     )
-    expected = probe.S03_FORM_SQL[form, "mysql"]
-    for old, new in probe.S03_RENAMES.items():
+    expected = emission_worlds.S03_FORM_SQL[form, "mysql"]
+    for old, new in emission_worlds.S03_RENAMES.items():
         expected = expected.replace(" AS `%s`" % old, " AS `%s`" % new)
     assert public(outcome)["sql"] == expected
 
@@ -797,7 +808,7 @@ _S03N_NON_NULL = {
 
 @pytest.mark.parametrize("policy", ("preserve_literals", "bind_safe_literals"))
 @pytest.mark.parametrize("target", ("postgres", "mysql"))
-@pytest.mark.parametrize("form", sorted(probe.S03N_FORMS))
+@pytest.mark.parametrize("form", sorted(emission_worlds.S03N_FORMS))
 def test_mysql_s03n_forms_emit_the_guarded_sum(tmp_path, form, target, policy):
     """MC s03n: a MySQL project emits each of the list's twelve forms, Law
     C's conditional sum with ORDER BY of its key, a plain upstream or the
@@ -814,14 +825,18 @@ def test_mysql_s03n_forms_emit_the_guarded_sum(tmp_path, form, target, policy):
     under preserve_literals, as the G6 to G8 form tests), the INT key's
     column is my_int (pg_int4) and every sum's my_signed_int (pg_int8), and
     only the key and Law C's sum are non-null (the list's Interface)."""
-    bound = form in probe.S03N_BOUND_SQL and policy == "bind_safe_literals"
+    bound = form in emission_worlds.S03N_BOUND_SQL and policy == "bind_safe_literals"
     if bound and target == "mysql":
         pytest.skip("the list's control: rule two pins its refusal")
-    _, outcome = probe.s03n_world(tmp_path, target, probe.S03N_FORMS[form], policy)
+    _, outcome = emission_worlds.s03n_world(
+        tmp_path, target, emission_worlds.S03N_FORMS[form], policy
+    )
     if target == "mysql" or policy == "preserve_literals":
         public(outcome)
     assert json.loads(outcome)["sql"] == (
-        probe.S03N_BOUND_SQL[form] if bound else probe.S03N_FORM_SQL[form, target]
+        emission_worlds.S03N_BOUND_SQL[form]
+        if bound
+        else emission_worlds.S03N_FORM_SQL[form, target]
     )
     document = json.loads(outcome)
     assert {
@@ -837,7 +852,10 @@ def test_mysql_s03n_forms_emit_the_guarded_sum(tmp_path, form, target, policy):
         column["label"]: key if column["label"] == "customer" else total
         for column in document["columns"]
     }
-    texts = [probe.S03N_FORM_SQL[name, target] for name in probe.S03N_FORMS]
+    texts = [
+        emission_worlds.S03N_FORM_SQL[name, target]
+        for name in emission_worlds.S03N_FORMS
+    ]
     assert len(set(texts)) == len(texts)
 
 

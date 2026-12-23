@@ -24,7 +24,7 @@ from typing import Any, NamedTuple
 
 import pytest
 
-import _pietto_sql_emission as probe
+import _pietto_sql_emission_public as emission_public
 from _pietto_sql_query_parameters import (
     COPIED_COPY,
     COPIED_VALUES,
@@ -66,7 +66,7 @@ def test_mysql_uuid_anchors_keep_parameter_order_and_byte_order(tmp_path, policy
         emission_contract="contract.json",
         literal_policy=policy,
     ).document
-    result = probe.decode_public(data)
+    result = emission_public.decode_public(data)
     assert result["status"] == "VERIFIED"
     assert result["sql"].count("UUID_TO_BIN(?, 0)") == 4
     uses = result["parameter_uses"]
@@ -131,7 +131,7 @@ def test_mysql_moves_a_copied_value_off_the_place_of_an_earlier_one(
     documents = {}
     for target in ("mysql", "postgres"):
         typed_case(tmp_path, target, program)
-        documents[target] = probe.decode_public(
+        documents[target] = emission_public.decode_public(
             compile_sql(
                 tmp_path / target,
                 module="main.pietto",
@@ -160,7 +160,9 @@ def test_mysql_moves_a_copied_value_off_the_place_of_an_earlier_one(
         *((value, 1, "a needless space") for value in values[3:]),
     ):
         with pytest.raises(ValueError, match=refusal):
-            probe.decode_public(json.dumps(_respaced(mysql, at, more)).encode())
+            emission_public.decode_public(
+                json.dumps(_respaced(mysql, at, more)).encode()
+            )
 
 
 class _Run(NamedTuple):

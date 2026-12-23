@@ -14,7 +14,7 @@ import zipfile
 import pytest
 
 import _pietto_execution_nested_oracle as nested
-import _pietto_sql_emission as emission
+import _pietto_sql_emission_public as emission_public
 import _pietto_target_conformance as facility
 import _pietto_target_conformance_cases as cases
 import _pietto_target_conformance_observation as observation
@@ -537,7 +537,7 @@ def _validated_once() -> Any:
     an artifact's bytes, so the receipts' unchanged artifacts are validated
     once, not again in every corruption's verification; a changed artifact is
     other bytes and is validated afresh."""
-    with emission.public_validation_memo():
+    with emission_public.public_validation_memo():
         yield
 
 
@@ -1046,7 +1046,7 @@ def valid_receipts(
             row = {"id": case_id, "observations": [], "variants": []}
             for record in [r for r in emission_records if r["id"] == case_id]:
                 before = submissions
-                document = probe.decode_public(record["public"].encode())
+                document = emission_public.decode_public(record["public"].encode())
                 if document["status"] == "VERIFIED":
                     named = case_id in {
                         "M_named_chain",
@@ -1283,7 +1283,7 @@ def valid_receipts(
             before = submissions
             api_record = api_by_input[record["id"], record["variant"]]
             assert record["public_sha256"] == api_record["public_sha256"]
-            document = probe.decode_public(api_record["public"].encode())
+            document = emission_public.decode_public(api_record["public"].encode())
             if document["status"] == "VERIFIED":
                 console_row["observations"].append(
                     deepcopy(synthetic_observations[record["id"], record["variant"]])
@@ -2195,15 +2195,15 @@ def test_receipt_verification_validates_each_distinct_public_artifact_once(
     valid_receipts: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     validated: list[bytes] = []
-    validate = emission._validated_public
+    validate = emission_public._validated_public
 
     def counted(data: bytes) -> dict[str, Any]:
         validated.append(data)
         return validate(data)
 
-    monkeypatch.setattr(emission, "_validated_public", counted)
+    monkeypatch.setattr(emission_public, "_validated_public", counted)
     # Outside the module's memo (_validated_once), so every validation counts.
-    monkeypatch.setattr(emission, "_VALIDATED_PUBLIC", None)
+    monkeypatch.setattr(emission_public, "_VALIDATED_PUBLIC", None)
     pins, pins_digest, expected, receipts = valid_receipts
     receipt = deepcopy(receipts["mysql"])
     facility._verify_receipt(
@@ -2222,11 +2222,11 @@ def test_receipt_verification_validates_each_distinct_public_artifact_once(
             for record in receipt["generation"]["emission"]["records"]
         }
     )
-    with emission.public_validation_memo():
-        first = emission.decode_public(validated[0])
-        second = emission.decode_public(validated[0])
+    with emission_public.public_validation_memo():
+        first = emission_public.decode_public(validated[0])
+        second = emission_public.decode_public(validated[0])
     assert first == second and first is not second
-    assert emission._VALIDATED_PUBLIC is None
+    assert emission_public._VALIDATED_PUBLIC is None
 
 
 @pytest.mark.parametrize(
@@ -2398,7 +2398,7 @@ def collect_documents(
             item["contract"],
             item["policy"],
         )
-        documents[variant] = probe.decode_public(public)
+        documents[variant] = emission_public.decode_public(public)
     return documents
 
 
@@ -2647,7 +2647,7 @@ def test_mysql_refuses_each_collect_read_of_every_variant(tmp_path: Path) -> Non
         _, public = probe.compile_case(
             tmp_path / variant, item["source"], item["contract"], item["policy"]
         )
-        document = probe.decode_public(public)
+        document = emission_public.decode_public(public)
         reads = item["source"].count(" = collect ")
         assert (
             probe.expected_status("L_relation_collect", variant, "mysql")
@@ -2707,7 +2707,7 @@ def test_retained_collection_native_oracle_and_container_damage(tmp_path, varian
     probe = facility.emission
     item = probe.fixture("postgres", "L_retained_collection", variant)
     _, public = probe.compile_case(tmp_path / "pg", item["source"], item["contract"])
-    document = probe.decode_public(public)
+    document = emission_public.decode_public(public)
     assert document["status"] == "VERIFIED"
     rows, names, types = cases.retained_expectation(variant)
     value = _observation("postgres", document["sql"], deepcopy(rows), names, types)
@@ -2732,7 +2732,7 @@ def test_retained_collection_native_oracle_and_container_damage(tmp_path, varian
     _, refused = probe.compile_case(
         tmp_path / "mysql", item["source"], item["contract"]
     )
-    refusal = probe.decode_public(refused)
+    refusal = emission_public.decode_public(refused)
     assert refusal["artifact"] is None
     cases.check_retained_refusal(refusal, variant)
 

@@ -1,0 +1,538 @@
+//! Re-read of scalar values: operators, lists, conditions, constants and parameter reads.
+
+use super::*;
+
+/// MC.05: the guarded MySQL Float product, its operands x, y three times.
+const PRODUCT_GUARD: [(&str, &str); 7] = [
+    ("product_guard_open", "CASE WHEN ("),
+    ("arithmetic_operator", " * "),
+    ("product_guard_zero", ") = 0 AND "),
+    ("product_guard_and", " <> 0 AND "),
+    (
+        "product_guard_then",
+        " <> 0 THEN CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED) ELSE (",
+    ),
+    ("arithmetic_operator", " * "),
+    ("product_guard_close", ") END"),
+];
+
+impl RowBytes<'_> {
+    /// py: `operation_operand`: a narrow PostgreSQL Int operation computed in bigint
+    /// CASTs its first operand; a typed NULL Int arithmetic operand CASTs to the Int
+    /// carrier; both independently read from the checked realizations.
+    pub(super) fn operand(
+        &mut self,
+        value: &Arc<SQLOperation>,
+        position: usize,
+        alias: &str,
+    ) -> Check<()> {
+        let _frame = crate::frames::enter("operation_operand");
+        let start = self.t.offset;
+        let whole = RowValue::SQLOperation(value.clone());
+        let operand = value.operands.get(position).ok_or("IndexError")?;
+        if _null_cast(&whole, position) {
+            let reference = sub(value.original.original_ref());
+            self.syn("null_cast_open", &reference, "CAST(")?;
+            self.scalar(operand, alias)?;
+            let physical = parameters::physical(self.family, "Int").ok_or("KeyError")?;
+            let close = parameters::anchor_suffix(physical, None).map_err(|_| "ValueError")?;
+            self.syn("null_cast_close", &reference, &close)?;
+            self.span("null_cast", &reference, start);
+            return Ok(());
+        }
+        if position != 0 || !_int8_widened(self.ast, self.family, &whole) {
+            return self.scalar(operand, alias);
+        }
+        let reference = sub(value.original.original_ref());
+        if self.family == "mysql" {
+            self.syn("cast_open", &reference, "CAST(")?;
+            self.scalar(operand, alias)?;
+            self.syn("cast_close", &reference, " AS SIGNED)")?;
+            self.span("cast", &reference, start);
+            return Ok(());
+        }
+        self.syn("int8_widen_open", &reference, "CAST(")?;
+        self.scalar(operand, alias)?;
+        self.syn("int8_widen_close", &reference, " AS pg_catalog.int8)")?;
+        self.span("int8_widen", &reference, start);
+        Ok(())
+    }
+
+    /// The condition of an ON or a WHERE. Inside an outer JOIN a MySQL semijoin or antijoin
+    /// gives wrong rows, and MySQL makes one of each existence or membership test that is a
+    /// conjunct of the condition once each NOT is pushed in. Beside the semijoin of a test
+    /// that reads no outer row, the other semijoins lose their conditions.
+    pub(super) fn condition(&mut self, value: &RowValue, alias: &str) -> Check<()> {
+        let mysql = self.family == "mysql";
+        let mut pending: Vec<_> = mysql.then_some((value, true)).into_iter().collect();
+        while let Some((value, holds)) = pending.pop() {
+            match value {
+                RowValue::SQLBlockRead(read) => {
+                    let semijoin = if holds {
+                        &["exists", "in"][..]
+                    } else {
+                        &["not_in"]
+                    };
+                    let kind = read.kind.as_str();
+                    if self.outer && ["exists", "in", "not_in"].contains(&kind)
+                        || semijoin.contains(&kind) && reads_no_row(read)
+                    {
+                        self.compared.push(read.clone());
+                    }
+                }
+                RowValue::SQLOperation(v) if v.kind == "not" => {
+                    pending.extend(v.operands.iter().map(|operand| (operand, !holds)));
+                }
+                RowValue::SQLOperation(v)
+                    if v.kind == "logical"
+                        && v.original.operator(self.ast)
+                            == Some(if holds { "and" } else { "or" }) =>
+                {
+                    pending.extend(v.operands.iter().map(|operand| (operand, holds)));
+                }
+                _ => {}
+            }
+        }
+        self.scalar(value, alias)
+    }
+
+    pub(super) fn scalar(&mut self, value: &RowValue, alias: &str) -> Check<()> {
+        let _frame = crate::frames::enter("scalar");
+        let start = self.t.offset;
+        match value {
+            RowValue::SQLListOperation(v) => self.list_operation(v, alias, start),
+            RowValue::SQLBlockRead(v) if matches!(v.kind.as_str(), "in" | "not_in") => {
+                self.block_membership(v, alias, start)
+            }
+            RowValue::SQLBlockRead(v) => self.block_read(v, alias, start),
+            RowValue::SQLCapturedReference(v) => {
+                let reference = sub(v.original.original_ref());
+                self.ident("capture_scope", &sub(&v.capture.r#ref()), &v.scope.name)?;
+                self.syn("capture_qualifier", &reference, ".")?;
+                self.ident("capture_column", &sub(&v.column.terminal), &v.column.name)?;
+                self.span("capture", &reference, start);
+                Ok(())
+            }
+            RowValue::SQLStageReference(v) => {
+                let reference = sub(v.original.original_ref());
+                let scope = v.scope.as_ref().map_or(alias, |s| s.name.as_str());
+                self.ident("value_scope", &sub(&v.port), scope)?;
+                self.syn("value_qualifier", &reference, ".")?;
+                self.ident("value_column", &sub(&v.column.terminal), &v.column.name)?;
+                self.span("reference", &reference, start);
+                Ok(())
+            }
+            RowValue::SQLParameterRead(v) => self.parameter_read(v),
+            RowValue::SQLOperation(v) => self.operation(v, alias, start),
+            RowValue::SQLNull(v) => self.constant(&Chain::SQLNull(v.clone())),
+            RowValue::SQLAnchor(v) => self.constant(&Chain::SQLAnchor(v.clone())),
+            RowValue::SQLUnary(v) => self.constant(&Chain::SQLUnary(v.clone())),
+        }
+    }
+
+    fn list_operation(&mut self, value: &SQLListOperation, alias: &str, start: i64) -> Check<()> {
+        let reference = sub(value.original.original_ref());
+        let read = &value.read;
+        let port = sub(&value.port);
+        let scope = read.scope.as_ref().map_or(alias, |s| s.name.as_str());
+        let count = |r: &mut Self| -> Check<()> {
+            r.ident("list_scope", &port, scope)?;
+            r.syn("qualifier", &reference, ".")?;
+            r.ident("list_count", &port, &read.count)
+        };
+        let operation = value.operation.as_str();
+        if operation == "len" {
+            count(self)?;
+            self.span("list_operation", &reference, start);
+            return Ok(());
+        }
+        self.syn("list_open", &reference, "CASE WHEN ")?;
+        count(self)?;
+        self.syn("list_present", &reference, " IS NULL THEN NULL ELSE ")?;
+        if operation == "sum" {
+            self.syn(
+                "list_sum_open",
+                &reference,
+                "COALESCE((SELECT CAST(SUM(CAST(",
+            )?;
+            self.scalar(value.operands.first().ok_or("IndexError")?, alias)?;
+            self.syn(
+                "list_sum_cast",
+                &reference,
+                " AS pg_catalog.int8)) AS pg_catalog.int8)",
+            )?;
+        } else {
+            self.syn("list_any_open", &reference, "EXISTS (SELECT 1")?;
+        }
+        self.syn("list_rows_open", &reference, " FROM ROWS FROM (")?;
+        for (index, array) in read.arrays.iter().enumerate() {
+            if index > 0 {
+                self.syn("separator", &reference, ", ")?;
+            }
+            self.syn("list_function", &reference, "pg_catalog.unnest(")?;
+            self.ident("list_scope", &port, scope)?;
+            self.syn("qualifier", &reference, ".")?;
+            self.ident("list_array", &port, array)?;
+            self.syn("list_function_close", &reference, ")")?;
+        }
+        self.syn("list_alias", &reference, ") AS ")?;
+        let symbol = value.symbol.as_ref().ok_or("AttributeError: symbol")?;
+        self.ident("list_rows_scope", &reference, &symbol.name)?;
+        self.syn("list_columns_open", &reference, " (")?;
+        let group = _original_collect(&read.group).ok_or("ValueError: list operation group")?;
+        // `child_refs` reads the Collect on either path (the compiled lowering's lists).
+        let children = group.collect.child_refs();
+        for index in 0..read.arrays.len() {
+            if index > 0 {
+                self.syn("separator", &reference, ", ")?;
+            }
+            let child = children.get(index).ok_or("IndexError")?;
+            self.ident("list_column", &sub(child), &format!("c{index}"))?;
+        }
+        self.syn("list_columns_close", &reference, ")")?;
+        let test = if operation == "any" {
+            Some(value.operands.first().ok_or("IndexError")?)
+        } else if value.operands.len() == 2 {
+            Some(&value.operands[1])
+        } else {
+            None
+        };
+        if let Some(test) = test {
+            self.syn("list_where", &reference, " WHERE ")?;
+            self.scalar(test, alias)?;
+        }
+        let close = if operation == "sum" {
+            "), 0) END"
+        } else {
+            ") END"
+        };
+        self.syn("list_close", &reference, close)?;
+        self.span("list_operation", &reference, start);
+        Ok(())
+    }
+
+    pub(super) fn parameter_read(&mut self, value: &SQLParameterRead) -> Check<()> {
+        let start = self.t.offset;
+        let reference = sub(value.original.r#ref());
+        // `value.original.parameter.tag`: a plan parameter read or a window argument.
+        let tag = match &value.original {
+            Original::Expression(E::ProjectSQLParameterRead(read)) => {
+                read.parameter.tag.clone()
+            }
+            Original::Compiled(
+                pietto_plan::_project::project_sql_plan_expressions::CompiledPlanValue::CompiledParameterRead(read),
+            ) => read.parameter.tag.clone(),
+            Original::WindowArgument(argument) => argument
+                .parameter
+                .as_ref()
+                .ok_or("AttributeError: parameter")?
+                .tag
+                .clone(),
+            _ => return Err("AttributeError: parameter"),
+        };
+        let opening = if self.family == "mysql" && tag == "UUID" {
+            "UUID_TO_BIN("
+        } else {
+            "CAST("
+        };
+        self.syn("anchor_open", &reference, opening)?;
+        let placeholder = if self.pg() {
+            format!("${}", value.r#use.server_index)
+        } else {
+            "?".to_owned()
+        };
+        self.t
+            .take("parameter", &tag, &reference, Some(&placeholder), false)?;
+        let storage = &value.realization.storage;
+        let decimal = storage
+            .get("precision")
+            .and_then(rows::int_of)
+            .zip(storage.get("scale").and_then(rows::int_of));
+        let suffix =
+            parameters::anchor_suffix(&value.physical_type, decimal).map_err(|_| "ValueError")?;
+        self.syn("anchor_close", &reference, &suffix)?;
+        self.span("anchor", &reference, start);
+        Ok(())
+    }
+
+    fn constant(&mut self, value: &Chain) -> Check<()> {
+        let ast = self.ast;
+        let nodes = parameters::value_nodes(value);
+        let (leaf, wrappers) = nodes.split_last().ok_or("IndexError")?;
+        let mut opened = Vec::new();
+        for node in wrappers {
+            opened.push((node, self.t.offset));
+            let reference = sub(node.original().r#ref());
+            if let ValueNode::SQLUnary(_) = node {
+                let operator = node
+                    .original()
+                    .operator(ast)
+                    .ok_or("AttributeError: operator")?;
+                self.syn("unary_open", &reference, &format!("({operator}"))?;
+            } else {
+                self.syn("anchor_open", &reference, "CAST(")?;
+            }
+        }
+        // The renderer's role: the tag, "" for an untagged leaf (Python's None; a compiled NULL).
+        let tag = parameters::tag_of(ast, leaf.original()).unwrap_or_default();
+        match leaf {
+            ValueNode::SQLParameter(parameter) => {
+                let placeholder = if self.pg() {
+                    format!("${}", parameter.r#use.server_index)
+                } else {
+                    "?".to_owned()
+                };
+                self.t.take(
+                    "parameter",
+                    tag,
+                    &sub(&parameter.site),
+                    Some(&placeholder),
+                    false,
+                )?;
+            }
+            ValueNode::SQLNull(null) => {
+                let token = parameters::literal_token(ast, leaf, self.family);
+                self.t
+                    .take("literal", tag, &sub(&null.site), Some(&token), false)?;
+            }
+            ValueNode::SQLLiteral(literal) => {
+                let token = parameters::literal_token(ast, leaf, self.family);
+                self.t
+                    .take("literal", tag, &sub(&literal.site), Some(&token), false)?;
+            }
+            _ => return Err("AttributeError: site"),
+        }
+        for (node, start) in opened.into_iter().rev() {
+            let reference = sub(node.original().r#ref());
+            match node {
+                ValueNode::SQLUnary(_) => {
+                    self.syn("unary_close", &reference, ")")?;
+                    self.span("unary", &reference, start);
+                }
+                ValueNode::SQLAnchor(anchor) => {
+                    let suffix = parameters::anchor_suffix(&anchor.physical_type, None)
+                        .map_err(|_| "ValueError")?;
+                    self.syn("anchor_close", &reference, &suffix)?;
+                    self.span("anchor", &reference, start);
+                }
+                _ => return Err("AttributeError: physical_type"),
+            }
+        }
+        Ok(())
+    }
+
+    fn operation(&mut self, value: &Arc<SQLOperation>, alias: &str, start: i64) -> Check<()> {
+        let ast = self.ast;
+        let pg = self.pg();
+        let reference = sub(value.original.original_ref());
+        let operands = &value.operands;
+        let at = |i: usize| operands.get(i).ok_or("IndexError");
+        let tag = value.realization.tag.as_str();
+        match value.kind.as_str() {
+            "sign" => {
+                let operator = value.original.operator(ast).ok_or("AttributeError")?;
+                if !matches!(operator, "+" | "-") {
+                    return Err("ValueError: unary operator");
+                }
+                self.syn("unary_open", &reference, &format!("({operator}"))?;
+                self.operand(value, 0, alias)?;
+                self.syn("unary_close", &reference, ")")?;
+                self.span("unary", &reference, start);
+                return Ok(());
+            }
+            "not" => {
+                self.syn("not_open", &reference, "(NOT ")?;
+                self.scalar(at(0)?, alias)?;
+                self.syn("not_close", &reference, ")")?;
+                self.span("not", &reference, start);
+                return Ok(());
+            }
+            "null_test" => {
+                self.syn("is_null_open", &reference, "(")?;
+                self.scalar(at(0)?, alias)?;
+                let test = if value.original.negated(ast) {
+                    " IS NOT NULL"
+                } else {
+                    " IS NULL"
+                };
+                self.syn("is_null_test", &reference, test)?;
+                self.syn("is_null_close", &reference, ")")?;
+                self.span("is_null", &reference, start);
+                return Ok(());
+            }
+            "between" => {
+                // A PostgreSQL Text constant or parameter ends in a COLLATE, which a lower
+                // bound, a `b_expr`, holds only inside parentheses.
+                let collated = match at(1)? {
+                    RowValue::SQLAnchor(low) => low.physical_type == "pg_text",
+                    RowValue::SQLParameterRead(low) => low.physical_type == "pg_text",
+                    _ => false,
+                };
+                let (operator, separator) = if collated {
+                    (" BETWEEN (", ") AND ")
+                } else {
+                    (" BETWEEN ", " AND ")
+                };
+                self.syn("between_open", &reference, "(")?;
+                self.scalar(at(0)?, alias)?;
+                self.syn("between_operator", &reference, operator)?;
+                self.scalar(at(1)?, alias)?;
+                self.syn("between_separator", &reference, separator)?;
+                self.scalar(at(2)?, alias)?;
+                self.syn("between_close", &reference, ")")?;
+                self.span("between", &reference, start);
+                return Ok(());
+            }
+            "scalar_call" => return self.scalar_call(value, alias, start),
+            "conditional" => {
+                self.syn("conditional_open", &reference, "(CASE WHEN ")?;
+                self.scalar(at(1)?, alias)?;
+                self.syn("conditional_then", &reference, " THEN ")?;
+                self.scalar(at(0)?, alias)?;
+                self.syn("conditional_else", &reference, " ELSE ")?;
+                self.scalar(at(2)?, alias)?;
+                self.syn("conditional_close", &reference, " END)")?;
+                self.span("conditional", &reference, start);
+                return Ok(());
+            }
+            "membership" => {
+                let negated = value.original.negated(ast);
+                if operands.len() == 1 {
+                    let constant = if negated { "TRUE" } else { "FALSE" };
+                    self.syn("membership_constant", &reference, constant)?;
+                } else {
+                    self.syn("membership_open", &reference, "(")?;
+                    self.scalar(at(0)?, alias)?;
+                    let operator = if negated { " NOT IN (" } else { " IN (" };
+                    self.syn("membership_operator", &reference, operator)?;
+                    for (position, operand) in operands.iter().skip(1).enumerate() {
+                        if position > 0 {
+                            self.syn("membership_separator", &reference, ", ")?;
+                        }
+                        self.scalar(operand, alias)?;
+                    }
+                    self.syn("membership_close", &reference, "))")?;
+                }
+                self.span("membership", &reference, start);
+                return Ok(());
+            }
+            "cast" => {
+                let open = if tag == "Text" { "(CAST(" } else { "CAST(" };
+                self.syn("cast_open", &reference, open)?;
+                self.scalar(at(0)?, alias)?;
+                let close = match tag {
+                    "Float" if pg => " AS pg_catalog.float8)",
+                    "Float" => " AS DOUBLE)",
+                    _ => " AS pg_catalog.text) COLLATE \"C\")",
+                };
+                self.syn("cast_close", &reference, close)?;
+                self.span("cast", &reference, start);
+                return Ok(());
+            }
+            _ => {}
+        }
+        let operator = value
+            .original
+            .operator(ast)
+            .ok_or("AttributeError: operator")?;
+        if value.kind == "comparison" && matches!(operator, "like" | "not like") {
+            self.syn("comparison_open", &reference, "(")?;
+            self.scalar(at(0)?, alias)?;
+            self.syn(
+                "comparison_operator",
+                &reference,
+                &operator_token(value, operator).ok_or("KeyError: operator")?,
+            )?;
+            self.scalar(at(1)?, alias)?;
+            self.syn("comparison_escape", &reference, " ESCAPE '!'")?;
+            self.syn("comparison_close", &reference, ")")?;
+            self.span("comparison", &reference, start);
+            return Ok(());
+        }
+        // S15: a MySQL cell is the plain `(l % r)`.
+        if value.kind == "arithmetic" && operator == "%" && tag == "Float" && pg {
+            use pietto_observe::_project::project_sql_emission_portable_schema::FLOAT_REMAINDER_TOKENS as T;
+            self.syn("float_remainder_open", &reference, T[0])?;
+            self.operand(value, 0, alias)?;
+            self.syn("float_remainder_between", &reference, T[1])?;
+            self.operand(value, 1, alias)?;
+            self.syn("float_remainder_close", &reference, T[2])?;
+            self.span("binary", &reference, start);
+            return Ok(());
+        }
+        if pg && value.kind == "arithmetic" && tag == "Decimal" && {
+            let realizations: Vec<_> = operands
+                .iter()
+                .map(|o| rows::realization_of(ast, o, "postgres"))
+                .collect();
+            let mut scales: Vec<Option<&Value>> = Vec::new();
+            for realization in &realizations {
+                let scale = realization.storage.get("scale");
+                if !scales.contains(&scale) {
+                    scales.push(scale);
+                }
+            }
+            let mut tags: Vec<&str> = realizations.iter().map(|r| r.tag.as_str()).collect();
+            tags.sort_unstable();
+            tags.dedup();
+            matches!(operator, "+" | "-") && scales.len() > 1 || tags == ["Decimal", "Int"]
+        } {
+            let storage = &value.realization.storage;
+            let precision = storage.get("precision").and_then(rows::int_of);
+            let scale = storage.get("scale").and_then(rows::int_of);
+            let (Some(precision), Some(scale), true) =
+                (precision, scale, matches!(operator, "+" | "-" | "*"))
+            else {
+                return Err("ValueError: unrenderable Decimal arithmetic");
+            };
+            self.syn("decimal_arithmetic_open", &reference, "CAST((")?;
+            self.operand(value, 0, alias)?;
+            self.syn(
+                "arithmetic_operator",
+                &reference,
+                &operator_token(value, operator).ok_or("KeyError: operator")?,
+            )?;
+            self.operand(value, 1, alias)?;
+            self.syn(
+                "decimal_arithmetic_close",
+                &reference,
+                &format!(") AS pg_catalog.numeric({precision}, {scale}))"),
+            )?;
+            self.span("binary", &reference, start);
+            return Ok(());
+        }
+        if self.family == "mysql"
+            && value.kind == "arithmetic"
+            && operator == "*"
+            && tag == "Float"
+            && !operands
+                .iter()
+                .all(|operand| _float_literal_value(ast, operand).is_some())
+        {
+            for (position, (role, text)) in PRODUCT_GUARD.iter().enumerate() {
+                if position > 0 {
+                    self.operand(value, (position - 1) % 2, alias)?;
+                }
+                self.syn(role, &reference, text)?;
+            }
+            self.span("binary", &reference, start);
+            return Ok(());
+        }
+        let roles = OPERATORS
+            .iter()
+            .find(|(kind, _)| *kind == value.kind)
+            .map(|(_, roles)| *roles)
+            .ok_or("KeyError: operation kind")?;
+        self.syn(roles[0], &reference, "(")?;
+        self.operand(value, 0, alias)?;
+        self.syn(
+            roles[1],
+            &reference,
+            &operator_token(value, operator).ok_or("KeyError: operator")?,
+        )?;
+        self.operand(value, 1, alias)?;
+        self.syn(roles[2], &reference, ")")?;
+        self.span(roles[3], &reference, start);
+        Ok(())
+    }
+}

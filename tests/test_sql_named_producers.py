@@ -8,6 +8,7 @@ import pytest
 
 import _pietto_cli_public as cli
 import _pietto_sql_emission as probe
+import _pietto_sql_emission_public as emission_public
 from _pietto_semantic_expressions import emitted_sql
 
 
@@ -282,7 +283,7 @@ def test_independent_named_public_consumer_rejects_mutations(built, mutation):
     else:
         document["ranges"][0]["end"] = True
     with pytest.raises(ValueError):
-        probe.decode_public(probe.encoded(document))
+        emission_public.decode_public(probe.encoded(document))
 
 
 @pytest.mark.parametrize("target", ("postgres", "mysql"))
@@ -295,7 +296,7 @@ def test_statement_premise_in_source_description_is_consumed(built, target, tmp_
     _, data = probe.compile_case(
         tmp_path, item["source"], probe.encoded(contract), item["policy"]
     )
-    public = probe.decode_public(data)
+    public = emission_public.decode_public(data)
     assert public["status"] == "VERIFIED"
     assert all(
         r["premises"] == [4]

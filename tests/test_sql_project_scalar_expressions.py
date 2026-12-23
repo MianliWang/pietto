@@ -3,6 +3,7 @@
 import json
 
 import _pietto_sql_emission as probe
+import _pietto_sql_emission_public as emission_public
 import pytest
 
 
@@ -189,7 +190,7 @@ def test_mysql_decimal_expressions_follow_physical_width(
     result = json.loads(data)
     assert result["status"] == "VERIFIED"
     assert result["sql"].count("?") == (2 if policy == "bind_safe_literals" else 0)
-    assert probe.decode_public(data) == result
+    assert emission_public.decode_public(data) == result
     fields = [c["representation"] for c in result["columns"][1:]]
     expected = [
         (11, 3),
@@ -253,7 +254,7 @@ def test_decimal_scale_is_checked_against_the_selected_target(
         ] == ["query_parameter_type_not_admitted_on_target"] * 2
         return
     assert document["status"] == "VERIFIED"
-    assert probe.decode_public(raw) == document
+    assert emission_public.decode_public(raw) == document
     for column in document["columns"]:
         assert column["representation"]["domain"] == dict(
             kind="decimal", precision=precision, scale=scale
@@ -305,7 +306,7 @@ def test_mysql_decimal_round_anchors_scale_and_float_round_handles_ties(
     assert sql.count("TRUNCATE(") == 9
     assert sql.count("(-CAST(2.5e0 AS DOUBLE))") == 5
     assert sql.count("(+CAST(3.5e0 AS DOUBLE))") == 5
-    assert probe.decode_public(data) == result
+    assert emission_public.decode_public(data) == result
     # The scale is structural, even in a bind-safe query.
     assert "?" not in sql
     fields = [c["representation"] for c in result["columns"][1:]]
@@ -323,7 +324,7 @@ def test_mysql_float_round_reuses_one_literal_site(tmp_path, policy):
     source, contract = probe.mysql_rounding(policy)
     source = source.replace("round(ratio)", "round(1.5)")
     _, data = probe.compile_case(tmp_path, source, probe.encoded(contract), policy)
-    result = probe.decode_public(data)
+    result = emission_public.decode_public(data)
     assert result["status"] == "VERIFIED"
     assert result["sql"].count("CAST(1.5e0 AS DOUBLE)") == 5
     assert not result["parameter_uses"]
@@ -636,7 +637,7 @@ def test_project_lpad_and_now_keep_other_blockers(tmp_path, name, target):
 
 
 def public_blockers(data):
-    document = probe.decode_public(data)
+    document = emission_public.decode_public(data)
     return [
         (
             item["code"],
@@ -720,7 +721,7 @@ query result:
         document = json.loads(data)
         assert document["status"] == "VERIFIED", document
         assert [column["nullable"] for column in document["columns"]] == [False] * 3
-        assert probe.decode_public(data) == document
+        assert emission_public.decode_public(data) == document
         _verify_execution_replay(tmp_path / spelling, target, "query", policy)
         statements.append(document["sql"])
     assert statements[0] == statements[1]
@@ -747,7 +748,7 @@ def test_select_distinct_orders_by_a_let_that_is_one_any(tmp_path, target, polic
         )
         document = json.loads(data)
         assert document["status"] == "VERIFIED", document
-        assert probe.decode_public(data) == document
+        assert emission_public.decode_public(data) == document
         _verify_execution_replay(tmp_path / spelling, target, "query", policy)
         statements.append(document["sql"])
     assert statements[0] == statements[1]
@@ -775,7 +776,7 @@ def test_a_computed_window_key_stands_beside_a_relationship(tmp_path, target, bo
     document = json.loads(data)
     assert document["status"] == "VERIFIED", document
     assert "ROW_NUMBER() OVER (ORDER BY" in document["sql"]
-    assert probe.decode_public(data) == document
+    assert emission_public.decode_public(data) == document
     _verify_execution_replay(tmp_path, target, "query", "preserve_literals")
 
 
@@ -798,7 +799,7 @@ def test_postgres_text_range_keeps_its_lower_collation_in_parentheses(tmp_path, 
     lower = [part.split(" AND ")[0] for part in doc["sql"].split(" BETWEEN ")[1:]]
     assert [text.startswith("(CAST(") for text in lower] == [True, True, False, False]
     assert all(text.endswith('COLLATE "C")') for text in lower if "CAST(" in text)
-    assert probe.decode_public(data) == doc
+    assert emission_public.decode_public(data) == doc
     _verify_execution_replay(tmp_path, "postgres", "query", policy)
 
 
@@ -834,7 +835,7 @@ def test_matches_uses_each_engines_native_regular_expression(tmp_path, target, p
         assert sql.count("REGEXP_LIKE(") == sql.count(", 'c')") == 2
     assert doc["columns"][1]["logical_type"]["name"] == "Bool"
     assert doc["columns"][1]["nullable"] == "unknown"
-    assert probe.decode_public(data) == doc
+    assert emission_public.decode_public(data) == doc
     _verify_execution_replay(tmp_path, target, "query", policy)
 
 
@@ -973,7 +974,7 @@ def test_matches_binds_text_and_pattern_as_values(tmp_path, target):
         assert "$1" in doc["sql"] and "$2" in doc["sql"] and " ~ " in doc["sql"]
     else:
         assert doc["sql"].count("?") == 2 and "REGEXP_LIKE(" in doc["sql"]
-    assert probe.decode_public(data) == doc
+    assert emission_public.decode_public(data) == doc
     _verify_execution_replay(tmp_path, target, "query")
 
 

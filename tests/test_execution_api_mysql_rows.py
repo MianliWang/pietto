@@ -57,6 +57,7 @@ def test_mysql_closed_values_still_require_a_deployment_premise(
 ):
     """A live or reloaded VALUES query still checks deployment before I/O."""
     import _pietto_sql_emission as probe
+    import _pietto_sql_emission_public as emission_public
 
     source, contract = probe.mysql_values_only(variant)
     probe.write_case(tmp_path, source)
@@ -71,7 +72,7 @@ def test_mysql_closed_values_still_require_a_deployment_premise(
         literal_policy=policy,
     )
     assert query.emission is not None
-    document = probe.decode_public(query.emission)
+    document = emission_public.decode_public(query.emission)
     assert all(
         item["kind"] != "source_realization" for item in document["requirements"]
     )

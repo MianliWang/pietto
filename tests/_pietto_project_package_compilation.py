@@ -30,7 +30,7 @@ from unittest import mock
 from _pietto_project_package import _TreePackage, _write_package_tree
 import _pietto_harness_generated_forms as forms
 import _pietto_sql_duckdb as duckdb
-import _pietto_sql_emission as emission
+import _pietto_sql_emission_worlds as emission_worlds
 import _pietto_sql_sqlite as sqlite
 from pietto import cli
 
@@ -601,20 +601,20 @@ def _pkg_mount() -> tuple[tuple[_TreePackage, ...], str, str]:
     with s03_world's MySQL contract at each module's K; an emitter that
     compares the authored target instead of K leaves it BLOCKED (PIE-B1004)."""
     with mock.patch.object(
-        emission,
+        emission_worlds,
         "compile_case",
         lambda directory, files, document, policy: (files, document),
     ):
         # s03_world returns what compile_case does: here its files and contract.
         files, document = cast(
             tuple[dict[str, str], str],
-            emission.s03_world(
+            emission_worlds.s03_world(
                 None,
                 "mysql",
                 {
                     "main.pietto": "export source orders\n",
                     "other.pietto": 'from "main.pietto" import source orders\n'
-                    + emission.S03_FORMS["C1"],
+                    + emission_worlds.S03_FORMS["C1"],
                 },
             ),
         )

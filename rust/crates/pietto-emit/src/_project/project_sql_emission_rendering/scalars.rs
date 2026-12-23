@@ -1,0 +1,561 @@
+//! Scalar values: operators, lists, conditions, constants and parameter reads.
+
+use super::*;
+
+/// py: `_project/project_sql_emission_rendering.py:227`
+pub const OPERATORS: &[(&str, &[&str])] = &[
+    (
+        "arithmetic",
+        &[
+            "binary_open",
+            "arithmetic_operator",
+            "binary_close",
+            "binary",
+        ],
+    ),
+    (
+        "logical",
+        &["binary_open", "logical_operator", "binary_close", "binary"],
+    ),
+    (
+        "comparison",
+        &[
+            "comparison_open",
+            "comparison_operator",
+            "comparison_close",
+            "comparison",
+        ],
+    ),
+];
+
+/// The operator spelling for an already resolved binary expression.
+pub(in crate::_project) fn operator_token(node: &SQLOperation, operator: &str) -> Option<String> {
+    if node.kind == "comparison" {
+        return rows::COMPARISONS
+            .iter()
+            .find(|(k, _)| *k == operator)
+            .map(|(_, v)| (*v).to_owned());
+    }
+    let storage = &node.realization.storage;
+    if operator == "/"
+        && storage.len() == 1
+        && storage
+            .get("kind")
+            .is_some_and(|kind| rows::str_is(kind, "my_bigint"))
+    {
+        // R08: MySQL `/` of integers is DECIMAL; DIV truncates toward zero as PostgreSQL's
+        // integer `/` does.
+        return Some(" DIV ".to_owned());
+    }
+    let operator = if node.kind == "logical" {
+        operator.to_uppercase()
+    } else {
+        operator.to_owned()
+    };
+    Some(format!(" {operator} "))
+}
+
+impl<'a> _Writer<'a> {
+    /// py: line 316
+    pub fn constant(&mut self, value: &Constant) -> Raises<()> {
+        let ast = self.ast;
+        let nodes = parameters::value_nodes(value);
+        let (leaf, wrappers) = nodes
+            .split_last()
+            .ok_or_else(|| unrenderable("empty constant"))?;
+        let mut opened = Vec::new();
+        for node in wrappers {
+            opened.push((node, self.offset));
+            let reference = Subject::from(node.original().r#ref());
+            if let ValueNode::SQLUnary(_) = node {
+                let operator = node
+                    .original()
+                    .operator(ast)
+                    .ok_or_else(|| unrenderable("unary operator"))?;
+                self.syntax(&format!("({operator}"), "unary_open", &reference)?;
+            } else {
+                self.syntax("CAST(", "anchor_open", &reference)?;
+            }
+        }
+        // Python's role is the tag, None ("" here) for an untagged leaf such as a compiled NULL.
+        let tag = parameters::tag_of(ast, leaf.original()).unwrap_or_default();
+        match leaf {
+            ValueNode::SQLParameter(parameter) => {
+                let text = self.placeholder(parameter.r#use.server_index);
+                self.emit(&text, "parameter", tag, &Subject::from(&parameter.site))?;
+            }
+            ValueNode::SQLNull(null) => {
+                let token = parameters::literal_token(ast, leaf, self.family());
+                self.emit(&token, "literal", tag, &Subject::from(&null.site))?;
+            }
+            ValueNode::SQLLiteral(literal) => {
+                let token = parameters::literal_token(ast, leaf, self.family());
+                self.emit(&token, "literal", tag, &Subject::from(&literal.site))?;
+            }
+            _ => return Err(unrenderable("constant leaf")),
+        }
+        for (node, start) in opened.into_iter().rev() {
+            let reference = Subject::from(node.original().r#ref());
+            match node {
+                ValueNode::SQLUnary(_) => {
+                    self.syntax(")", "unary_close", &reference)?;
+                    self.enclose("unary", &reference, start);
+                }
+                ValueNode::SQLAnchor(anchor) => {
+                    let suffix = parameters::anchor_suffix(&anchor.physical_type, None)?;
+                    self.syntax(&suffix, "anchor_close", &reference)?;
+                    self.enclose("anchor", &reference, start);
+                }
+                _ => return Err(unrenderable("constant wrapper")),
+            }
+        }
+        Ok(())
+    }
+
+    /// py: line 358: CAST(<placeholder> AS <carrier>), the anchor a bound literal uses.
+    pub fn parameter_read(&mut self, value: &SQLParameterRead) -> Raises<()> {
+        let start = self.offset;
+        let reference = Subject::from(value.original.r#ref());
+        let opening = if value.physical_type == "my_uuid_bytes" {
+            "UUID_TO_BIN("
+        } else {
+            "CAST("
+        };
+        self.syntax(opening, "anchor_open", &reference)?;
+        let text = self.placeholder(value.r#use.server_index);
+        // `value.original.parameter.tag`: a plan parameter read or a window argument.
+        let tag = match &value.original {
+            Original::Expression(E::ProjectSQLParameterRead(read)) => read.parameter.tag.clone(),
+            Original::Compiled(
+                pietto_plan::_project::project_sql_plan_expressions::CompiledPlanValue::CompiledParameterRead(read),
+            ) => read.parameter.tag.clone(),
+            Original::WindowArgument(argument) => argument
+                .parameter.as_ref().ok_or_else(|| unrenderable("window parameter"))?.tag.clone(),
+            _ => return Err(unrenderable("parameter read")),
+        };
+        self.emit(&text, "parameter", &tag, &reference)?;
+        let storage = &value.realization.storage;
+        // Python indexes `storage["precision"]`/`["scale"]` only for a Decimal carrier.
+        let decimal = storage
+            .get("precision")
+            .and_then(rows::int_of)
+            .zip(storage.get("scale").and_then(rows::int_of));
+        let suffix = parameters::anchor_suffix(&value.physical_type, decimal)?;
+        self.syntax(&suffix, "anchor_close", &reference)?;
+        self.enclose("anchor", &reference, start);
+        Ok(())
+    }
+
+    /// Cast a typed NULL or the first operand of a widened operation to the
+    /// target's signed integer type.
+    pub fn operand(&mut self, value: &SQLOperation, position: usize, alias: &str) -> Raises<()> {
+        let operand = value
+            .operands
+            .get(position)
+            .ok_or_else(|| unrenderable("operand"))?;
+        if rows::null_cast(value, position) {
+            let start = self.offset;
+            let reference = Subject::from(value.original.original_ref());
+            self.syntax("CAST(", "null_cast_open", &reference)?;
+            self.scalar(operand, alias)?;
+            let close = rows::null_cast_close(self.family());
+            self.syntax(&close, "null_cast_close", &reference)?;
+            self.enclose("null_cast", &reference, start);
+            return Ok(());
+        }
+        if position != 0 || !rows::int8_widened(self.ast, self.family(), value) {
+            return self.scalar(operand, alias);
+        }
+        let start = self.offset;
+        let reference = Subject::from(value.original.original_ref());
+        let (open, close, role, suffix) = if self.family() == "mysql" {
+            ("cast_open", "cast_close", "cast", " AS SIGNED)")
+        } else {
+            (
+                "int8_widen_open",
+                "int8_widen_close",
+                "int8_widen",
+                rows::INT8_WIDEN[1],
+            )
+        };
+        self.syntax(rows::INT8_WIDEN[0], open, &reference)?;
+        self.scalar(operand, alias)?;
+        self.syntax(suffix, close, &reference)?;
+        self.enclose(role, &reference, start);
+        Ok(())
+    }
+
+    /// py: line 498: one list operation of its row (S06).
+    pub fn list_operation(&mut self, value: &Arc<SQLListOperation>, alias: &str) -> Raises<()> {
+        let start = self.offset;
+        let reference = Subject::from(value.original.original_ref());
+        let read = &value.read;
+        let port = Subject::from(&value.port);
+        let scope = read
+            .scope
+            .as_ref()
+            .map_or(alias, |symbol| symbol.name.as_str());
+        let count = |w: &mut Self| -> Raises<()> {
+            w.identifier(scope, "list_scope", &port)?;
+            w.syntax(".", "qualifier", &reference)?;
+            w.identifier(&read.count, "list_count", &port)
+        };
+        if value.operation == "len" && value.operands.is_empty() {
+            count(self)?;
+            self.enclose("list_operation", &reference, start);
+            return Ok(());
+        }
+        self.syntax("CASE WHEN ", "list_open", &reference)?;
+        count(self)?;
+        self.syntax(" IS NULL THEN NULL ELSE ", "list_present", &reference)?;
+        let (summed, test) = match (value.operation.as_str(), value.operands.as_slice()) {
+            ("sum", [term]) => (Some(term), None),
+            ("sum", [term, test]) => (Some(term), Some(test)),
+            ("any", [test]) => (None, Some(test)),
+            _ => return Err(unrenderable("list operation")),
+        };
+        if let Some(summed) = summed {
+            self.syntax(
+                "COALESCE((SELECT CAST(SUM(CAST(",
+                "list_sum_open",
+                &reference,
+            )?;
+            self.scalar(summed, alias)?;
+            self.syntax(
+                " AS pg_catalog.int8)) AS pg_catalog.int8)",
+                "list_sum_cast",
+                &reference,
+            )?;
+        } else {
+            self.syntax("EXISTS (SELECT 1", "list_any_open", &reference)?;
+        }
+        self.syntax(" FROM ROWS FROM (", "list_rows_open", &reference)?;
+        for (index, array) in read.arrays.iter().enumerate() {
+            if index > 0 {
+                self.syntax(", ", "separator", &reference)?;
+            }
+            self.syntax(
+                &format!("{}(", rows::LIST_FUNCTION),
+                "list_function",
+                &reference,
+            )?;
+            self.identifier(scope, "list_scope", &port)?;
+            self.syntax(".", "qualifier", &reference)?;
+            self.identifier(array, "list_array", &port)?;
+            self.syntax(")", "list_function_close", &reference)?;
+        }
+        self.syntax(") AS ", "list_alias", &reference)?;
+        let symbol = value
+            .symbol
+            .as_ref()
+            .ok_or_else(|| unrenderable("list row alias"))?;
+        self.identifier(&symbol.name, "list_rows_scope", &reference)?;
+        self.syntax(" (", "list_columns_open", &reference)?;
+        // The column names are ordinal. Resolve the collected terminals once,
+        // in order, rather than cloning the entire list for each column.
+        let group =
+            collecting::original_group(&read.group).ok_or_else(|| unrenderable("list group"))?;
+        let children = group.collect.child_refs();
+        if children.len() != read.arrays.len()
+            || group.lateral.target.named_width() != Some(children.len())
+        {
+            return Err(unrenderable("list column count"));
+        }
+        for (index, child) in children.iter().enumerate() {
+            if index > 0 {
+                self.syntax(", ", "separator", &reference)?;
+            }
+            self.identifier(&format!("c{index}"), "list_column", &Subject::from(child))?;
+        }
+        self.syntax(")", "list_columns_close", &reference)?;
+        if let Some(test) = test {
+            self.syntax(" WHERE ", "list_where", &reference)?;
+            self.scalar(test, alias)?;
+        }
+        let close = if value.operation == "sum" {
+            "), 0) END"
+        } else {
+            ") END"
+        };
+        self.syntax(close, "list_close", &reference)?;
+        self.enclose("list_operation", &reference, start);
+        Ok(())
+    }
+
+    /// The condition of an ON or a WHERE.
+    pub(super) fn condition(&mut self, value: &RowValue, alias: &str) -> Raises<()> {
+        if self.family() == "mysql" {
+            // Beside a semijoin of a test that reads no outer row, MySQL 8.4 loses the
+            // conditions of other semijoins.
+            let outer = self.outer;
+            let tests = semijoins(self.ast, value, false).into_iter();
+            let tests = tests.filter(|(read, semijoin)| outer || *semijoin && uncorrelated(read));
+            (self.compared).extend(tests.map(|(read, _)| read));
+        }
+        self.scalar(value, alias)
+    }
+
+    /// py: line 563: one admitted tree; a reference with its own scope reads that relation.
+    pub fn scalar(&mut self, value: &RowValue, alias: &str) -> Raises<()> {
+        if let Some(index) = self.clock_index
+            && let RowValue::SQLOperation(operation) = value
+            && now(value)
+        {
+            return self.clock_read(operation, index);
+        }
+        let start = self.offset;
+        let value = match value {
+            RowValue::SQLBlockRead(read) => return self.block_read(read, alias),
+            RowValue::SQLListOperation(operation) => return self.list_operation(operation, alias),
+            RowValue::SQLCapturedReference(captured) => {
+                let reference = Subject::from(captured.original.original_ref());
+                self.identifier(
+                    &captured.scope.name,
+                    "capture_scope",
+                    &Subject::from(&captured.capture.r#ref()),
+                )?;
+                self.syntax(".", "capture_qualifier", &reference)?;
+                self.identifier(
+                    &captured.column.name,
+                    "capture_column",
+                    &Subject::from(&captured.column.terminal),
+                )?;
+                self.enclose("capture", &reference, start);
+                return Ok(());
+            }
+            RowValue::SQLStageReference(stage) => {
+                let reference = Subject::from(stage.original.original_ref());
+                let scope = stage
+                    .scope
+                    .as_ref()
+                    .map_or(alias, |symbol| symbol.name.as_str());
+                self.identifier(scope, "value_scope", &Subject::from(&stage.port))?;
+                self.syntax(".", "value_qualifier", &reference)?;
+                self.identifier(
+                    &stage.column.name,
+                    "value_column",
+                    &Subject::from(&stage.column.terminal),
+                )?;
+                self.enclose("reference", &reference, start);
+                return Ok(());
+            }
+            RowValue::SQLParameterRead(read) => return self.parameter_read(read),
+            RowValue::SQLNull(null) => return self.constant(&Constant::SQLNull(null.clone())),
+            RowValue::SQLAnchor(anchor) => {
+                return self.constant(&Constant::SQLAnchor(anchor.clone()));
+            }
+            RowValue::SQLUnary(unary) => return self.constant(&Constant::SQLUnary(unary.clone())),
+            RowValue::SQLOperation(operation) => operation,
+        };
+        self.operation(value, alias, start)
+    }
+
+    /// `scalar` of one `SQLOperation`.
+    fn operation(&mut self, value: &SQLOperation, alias: &str, start: i64) -> Raises<()> {
+        let ast = self.ast;
+        let family = self.family();
+        let reference = Subject::from(value.original.original_ref());
+        let operands = value.operands.as_slice();
+        let tag = value.realization.tag.as_str();
+        let (left, right) = match (value.kind.as_str(), operands) {
+            ("sign", [_]) => {
+                let operator = value
+                    .original
+                    .operator(ast)
+                    .ok_or_else(|| unrenderable("operator"))?;
+                self.syntax(&format!("({operator}"), "unary_open", &reference)?;
+                self.operand(value, 0, alias)?;
+                self.syntax(")", "unary_close", &reference)?;
+                self.enclose("unary", &reference, start);
+                return Ok(());
+            }
+            ("not", [operand]) => {
+                self.syntax("(NOT ", "not_open", &reference)?;
+                self.scalar(operand, alias)?;
+                self.syntax(")", "not_close", &reference)?;
+                self.enclose("not", &reference, start);
+                return Ok(());
+            }
+            ("null_test", [operand]) => {
+                self.syntax("(", "is_null_open", &reference)?;
+                self.scalar(operand, alias)?;
+                let test = if value.original.negated(ast) {
+                    " IS NOT NULL"
+                } else {
+                    " IS NULL"
+                };
+                self.syntax(test, "is_null_test", &reference)?;
+                self.syntax(")", "is_null_close", &reference)?;
+                self.enclose("is_null", &reference, start);
+                return Ok(());
+            }
+            ("between", [operand, low, high]) => {
+                // PostgreSQL takes a COLLATE in the lower bound only inside parentheses.
+                let collated = match low {
+                    RowValue::SQLAnchor(anchor) => anchor.physical_type == "pg_text",
+                    RowValue::SQLParameterRead(read) => read.physical_type == "pg_text",
+                    _ => false,
+                };
+                let (open, close) = if collated {
+                    (" BETWEEN (", ") AND ")
+                } else {
+                    (" BETWEEN ", " AND ")
+                };
+                self.syntax("(", "between_open", &reference)?;
+                self.scalar(operand, alias)?;
+                self.syntax(open, "between_operator", &reference)?;
+                self.scalar(low, alias)?;
+                self.syntax(close, "between_separator", &reference)?;
+                self.scalar(high, alias)?;
+                self.syntax(")", "between_close", &reference)?;
+                self.enclose("between", &reference, start);
+                return Ok(());
+            }
+            ("scalar_call", _) => return self.scalar_call(value, alias, start),
+            ("conditional", [yes, test, no]) => {
+                self.syntax("(CASE WHEN ", "conditional_open", &reference)?;
+                self.scalar(test, alias)?;
+                self.syntax(" THEN ", "conditional_then", &reference)?;
+                self.scalar(yes, alias)?;
+                self.syntax(" ELSE ", "conditional_else", &reference)?;
+                self.scalar(no, alias)?;
+                self.syntax(" END)", "conditional_close", &reference)?;
+                self.enclose("conditional", &reference, start);
+                return Ok(());
+            }
+            ("membership", [operand, rest @ ..]) => {
+                let negated = value.original.negated(ast);
+                if rest.is_empty() {
+                    let constant = if negated { "TRUE" } else { "FALSE" };
+                    self.syntax(constant, "membership_constant", &reference)?;
+                } else {
+                    self.syntax("(", "membership_open", &reference)?;
+                    self.scalar(operand, alias)?;
+                    let operator = if negated { " NOT IN (" } else { " IN (" };
+                    self.syntax(operator, "membership_operator", &reference)?;
+                    for (position, operand) in rest.iter().enumerate() {
+                        if position > 0 {
+                            self.syntax(", ", "membership_separator", &reference)?;
+                        }
+                        self.scalar(operand, alias)?;
+                    }
+                    self.syntax("))", "membership_close", &reference)?;
+                }
+                self.enclose("membership", &reference, start);
+                return Ok(());
+            }
+            ("cast", [operand]) => {
+                let physical = match (tag, family) {
+                    ("Float", "postgres") => "pg_catalog.float8",
+                    ("Float", _) => "DOUBLE",
+                    _ => "pg_catalog.text",
+                };
+                let text = tag == "Text";
+                self.syntax(
+                    if text { "(CAST(" } else { "CAST(" },
+                    "cast_open",
+                    &reference,
+                )?;
+                self.scalar(operand, alias)?;
+                let close = if text {
+                    format!(" AS {physical}) COLLATE \"C\")")
+                } else {
+                    format!(" AS {physical})")
+                };
+                self.syntax(&close, "cast_close", &reference)?;
+                self.enclose("cast", &reference, start);
+                return Ok(());
+            }
+            ("logical" | "arithmetic" | "comparison", [left, right]) => (left, right),
+            _ => return Err(unrenderable("operation")),
+        };
+        let operator = value
+            .original
+            .operator(ast)
+            .ok_or_else(|| unrenderable("operator"))?;
+        if value.kind == "comparison" && matches!(operator, "like" | "not like") {
+            self.syntax("(", "comparison_open", &reference)?;
+            self.scalar(left, alias)?;
+            let token = operator_token(value, operator).ok_or_else(|| unrenderable("operator"))?;
+            self.syntax(&token, "comparison_operator", &reference)?;
+            self.scalar(right, alias)?;
+            self.syntax(" ESCAPE '!'", "comparison_escape", &reference)?;
+            self.syntax(")", "comparison_close", &reference)?;
+            self.enclose("comparison", &reference, start);
+            return Ok(());
+        }
+        // S15: a MySQL cell is the plain `(l % r)`.
+        if value.kind == "arithmetic" && operator == "%" && tag == "Float" && family == "postgres" {
+            use pietto_observe::_project::project_sql_emission_portable_schema::FLOAT_REMAINDER_TOKENS as T;
+            self.syntax(T[0], "float_remainder_open", &reference)?;
+            self.scalar(left, alias)?;
+            self.syntax(T[1], "float_remainder_between", &reference)?;
+            self.scalar(right, alias)?;
+            self.syntax(T[2], "float_remainder_close", &reference)?;
+            self.enclose("binary", &reference, start);
+            return Ok(());
+        }
+        if family == "postgres" && value.kind == "arithmetic" && tag == "Decimal" && {
+            let realizations: Vec<_> = operands
+                .iter()
+                .map(|o| rows::realization_of(ast, o, "postgres"))
+                .collect();
+            let mut scales: Vec<Option<&pyvalue::json::Value>> = Vec::new();
+            for realization in &realizations {
+                let scale = realization.storage.get("scale");
+                if !scales.contains(&scale) {
+                    scales.push(scale);
+                }
+            }
+            let mut tags: Vec<&str> = realizations.iter().map(|r| r.tag.as_str()).collect();
+            tags.sort_unstable();
+            tags.dedup();
+            matches!(operator, "+" | "-") && scales.len() > 1 || tags == ["Decimal", "Int"]
+        } {
+            let storage = &value.realization.storage;
+            let precision = storage.get("precision").and_then(rows::int_of);
+            let scale = storage.get("scale").and_then(rows::int_of);
+            let (Some(precision), Some(scale), true) =
+                (precision, scale, matches!(operator, "+" | "-" | "*"))
+            else {
+                return Err(Raised::value_error("unrenderable Decimal arithmetic"));
+            };
+            self.syntax("CAST((", "decimal_arithmetic_open", &reference)?;
+            self.operand(value, 0, alias)?;
+            let token = operator_token(value, operator).ok_or_else(|| unrenderable("operator"))?;
+            self.syntax(&token, "arithmetic_operator", &reference)?;
+            self.operand(value, 1, alias)?;
+            self.syntax(
+                &format!(") AS pg_catalog.numeric({precision}, {scale}))"),
+                "decimal_arithmetic_close",
+                &reference,
+            )?;
+            self.enclose("binary", &reference, start);
+            return Ok(());
+        }
+        if rows::mysql_guarded_product(ast, family, value) {
+            // MC.05: the operands x, y, x, y, x, y between the guard's tokens.
+            for (position, pair) in rows::MYSQL_PRODUCT_GUARD.iter().enumerate() {
+                if position > 0 {
+                    self.operand(value, (position - 1) % 2, alias)?;
+                }
+                self.syntax(pair[1], pair[0], &reference)?;
+            }
+            self.enclose("binary", &reference, start);
+            return Ok(());
+        }
+        let roles = OPERATORS
+            .iter()
+            .find(|(kind, _)| *kind == value.kind)
+            .map(|(_, roles)| *roles)
+            .ok_or_else(|| unrenderable("operation"))?;
+        self.syntax("(", roles[0], &reference)?;
+        self.operand(value, 0, alias)?;
+        let token = operator_token(value, operator).ok_or_else(|| unrenderable("operator"))?;
+        self.syntax(&token, roles[1], &reference)?;
+        self.operand(value, 1, alias)?;
+        self.syntax(")", roles[2], &reference)?;
+        self.enclose(roles[3], &reference, start);
+        Ok(())
+    }
+}

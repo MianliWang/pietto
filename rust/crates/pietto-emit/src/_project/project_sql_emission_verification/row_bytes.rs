@@ -1,0 +1,360 @@
+#![allow(clippy::mutable_key_type)] // plan objects hash by identity (their address), not by interior state
+
+use super::*;
+use crate::_project::project_sql_emission_aggregation::{AggregateValueColumn, StageKey};
+use crate::_project::project_sql_emission_ast::{RowBody, RowColumn, Scan};
+use crate::_project::project_sql_emission_joins::{NATIVE_KINDS, SENTINEL, null_rejected_ports};
+use crate::_project::project_sql_emission_nested::{CollectLateral, CollectOrdinal};
+use crate::_project::project_sql_emission_rendering::{OPERATORS, operator_token};
+use crate::_project::project_sql_emission_results::RowResultBody;
+use crate::_project::project_sql_emission_rows::{
+    PlanRef, SQLBlockRead, SQLListOperation, SQLOperation, SQLParameterRead,
+};
+use crate::_project::project_sql_emission_sets::{SetBody, SetOperandBody};
+use crate::_project::project_sql_emission_unnest as unnesting;
+use crate::_project::project_sql_emission_values::{self as valuing, ValuesBody};
+use crate::_project::project_sql_emission_windows::{
+    WindowColumn, WindowSpecification, WindowStage,
+};
+use pietto_ast::ast_nodes::{AuthoredJoinKind, SetOperationKind, SetOperationQuantifier};
+
+mod aggregates;
+mod calls;
+mod collect;
+mod joins;
+mod mysql;
+mod reads;
+mod results;
+mod scalars;
+mod sets;
+mod stages;
+mod values;
+mod windows;
+
+use mysql::{
+    body_facts, captures, extended_units, extended_values, reads_hold, reads_no_row, reads_only,
+    stored_rows, unmerged_bodies,
+};
+use results::direction;
+use stages::{column_label, export_subject};
+
+type Carriers = [(String, String, rows::PlanRef)];
+
+fn sub<T>(subject: T) -> RenderSubject
+where
+    RenderSubject: From<T>,
+{
+    RenderSubject::from(subject)
+}
+
+fn unit_subject(unit: &Unit) -> Check<RenderSubject> {
+    let block = unit
+        .checked_block_ref()
+        .ok_or("IndexError: result boundary")?;
+    Ok(sub(&block))
+}
+
+pub(super) fn verify(
+    ast: &Ast,
+    query: &crate::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery,
+    rendered: &RenderedSQL,
+) -> Check<bool> {
+    use crate::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery as Q;
+    // Only row, JOIN and compiled queries reach this verifier (the caller dispatches on the type); a
+    // projection-chain select has no `bodies`.
+    // A compiled query (`CompiledSQLQuery`, lane compiled) reads the same units; its
+    // request has no source map and one compiled plan scope.
+    let (request, units, compiled) = match query {
+        Q::SQLRowQuery(q) => (Some(&q.request), &q.bodies, None),
+        Q::SQLJoinQuery(q) => (Some(&q.request), &q.units, None),
+        Q::CompiledSQLQuery(q) => (None, &q.units, Some(&q.request)),
+        _ => return Err("AttributeError: bodies"),
+    };
+    if rendered.ast != *query {
+        return Ok(false);
+    }
+    std::str::from_utf8(&rendered.sql).map_err(|_| "UnicodeError")?;
+    let (family, premises) = match (request, compiled) {
+        (Some(r), _) => (r.family.as_str(), &r.premises),
+        (None, Some(c)) => (c.family.as_str(), &c.premises),
+        (None, None) => unreachable!("matched above"),
+    };
+    if i64::try_from(rendered.sql.len()).unwrap_or(i64::MAX)
+        > ResourceLimits::for_server(family)
+            .checked(premises)
+            .ok_or("ValueError")?
+            .sql_bytes
+    {
+        return Ok(false);
+    }
+    let mut r = RowBytes {
+        ast,
+        family,
+        rewrite: request.and_then(|request| request.rewrite.as_deref()),
+        t: match request {
+            Some(request) => Tokens::new(request, rendered),
+            None => Tokens::compiled(family, rendered),
+        },
+        outer: false,
+        compared: Vec::new(),
+        markers: HashMap::new(),
+        stored: HashSet::new(),
+        body: 0,
+        names: HashMap::new(),
+        reads: Vec::new(),
+        extended: HashSet::new(),
+        named: HashSet::new(),
+        copied: HashSet::new(),
+    };
+    let (last, ctes) = units.split_last().ok_or("IndexError")?;
+    r.names = (ctes.iter().enumerate())
+        .filter_map(|(i, unit)| Some((unit.symbol()?.name.clone(), i)))
+        .collect();
+    r.reads = vec![Vec::new(); units.len()];
+    r.extended = extended_units(units);
+    if family == "mysql" {
+        let (_, mut stored) = extended_values(ast, units, &r.extended, &HashSet::new());
+        // The LATERAL bodies that MySQL keeps apart end in the same LIMIT, so MySQL computes
+        // none of their values again either.
+        stored.extend(unmerged_bodies(units));
+        (r.markers, _) = extended_values(ast, units, &r.extended, &stored);
+        r.stored = stored;
+    }
+    if !ctes.is_empty() {
+        let scope = match request {
+            Some(request) => sub(&request.plan().map_err(|_| "ValueError")?.scope),
+            None => RenderSubject::CompiledScope,
+        };
+        r.syn("with", &scope, "WITH ")?;
+        for (index, unit) in ctes.iter().enumerate() {
+            let reference = unit_subject(unit)?;
+            if index > 0 {
+                r.syn("cte_separator", &reference, ", ")?;
+            }
+            let symbol = unit.symbol().ok_or("AttributeError: symbol")?;
+            r.body = index;
+            r.ident("cte_name", &reference, &symbol.name)?;
+            r.syn("cte_columns_open", &reference, " (")?;
+            r.cte_columns(unit)?;
+            r.syn("cte_body_open", &reference, ") AS (")?;
+            r.outer = family == "mysql" && r.extended.contains(unit);
+            r.unit_select(unit)?;
+            r.syn("cte_body_close", &reference, ")")?;
+        }
+        r.outer = false;
+        r.syn("with_body", &unit_subject(last)?, " ")?;
+    }
+    if let Unit::Join(_) = last {
+        // Python's `select(units[-1])` of a JOIN unit: it has no scan.
+        return Err("AttributeError: scan");
+    }
+    r.body = ctes.len();
+    r.unit_select(last)?;
+    let stored = |i: usize| stored_rows(&ctes[i], r.stored.contains(&ctes[i]));
+    if family == "mysql" {
+        let (parameters, tied) = body_facts(ctes, rendered);
+        let copyable = |i: usize| {
+            // What a copy reads is computed again for each copy: none may pick among tied rows.
+            let mut pending = vec![i];
+            let mut seen = HashSet::from([i]);
+            while let Some(body) = pending.pop() {
+                pending.extend(r.reads[body].iter().filter(|&&read| seen.insert(read)));
+            }
+            seen.is_disjoint(&tied)
+                && match &ctes[i] {
+                    Unit::Set(set) => set.kind == pietto_ast::ast_nodes::SetOperationKind::Union,
+                    _ => !parameters.contains(&i),
+                }
+        };
+        if !r.named.is_disjoint(&r.copied) || !reads_hold(&r.reads, &r.copied, stored, copyable) {
+            return Ok(false);
+        }
+    }
+    Ok(r.t.finished() && r.t.ranges_match(rendered))
+}
+
+struct RowBytes<'a> {
+    ast: &'a Ast,
+    family: &'a str,
+    /// Phase88 88A: a rewritten statement's checked records; each site reads as its form.
+    rewrite: Option<&'a ProjectSQLRewrite>,
+    t: Tokens<'a>,
+    /// Whether MySQL reads the conditions at hand inside an outer JOIN, and the existence and
+    /// membership tests of such a condition, which must compare with 1.
+    outer: bool,
+    compared: Vec<Arc<SQLBlockRead>>,
+    /// `extended_values` of a MySQL statement.
+    markers: HashMap<PlanRef, Arc<StageColumn>>,
+    /// The units that end in a LIMIT which keeps every row: those of `extended_values` and
+    /// the LATERAL bodies of `unmerged_bodies`.
+    stored: HashSet<Unit>,
+    /// The CTE whose body is read (the final body: the CTE count), each CTE's position by its
+    /// name, and the CTEs that each body reads by name or by a copy of their SQL.
+    body: usize,
+    names: HashMap<String, usize>,
+    reads: Vec<Vec<usize>>,
+    /// `extended_units`; the CTEs read by name, and those read by copies.
+    extended: HashSet<Unit>,
+    named: HashSet<usize>,
+    copied: HashSet<usize>,
+}
+
+impl RowBytes<'_> {
+    fn syn(&mut self, role: &str, subject: &RenderSubject, text: &str) -> Check<()> {
+        self.t.take("syntax", role, subject, Some(text), false)?;
+        Ok(())
+    }
+
+    fn ident(&mut self, role: &str, subject: &RenderSubject, name: &str) -> Check<()> {
+        self.t.take("identifier", role, subject, Some(name), true)?;
+        if role.ends_with("_reference")
+            && let Some(&read) = self.names.get(name)
+        {
+            self.reads[self.body].push(read);
+            self.named.insert(read);
+        }
+        Ok(())
+    }
+
+    /// A read of a CTE unit by its name, or on MySQL by a copy of its SQL, which tells
+    /// whether it was a copy.
+    fn unit_read(&mut self, unit: &Unit, role: &str, subject: &RenderSubject) -> Check<bool> {
+        let symbol = unit.symbol().ok_or("AttributeError: symbol")?;
+        if self.family != "mysql" || self.t.peek() != Some("copy_open") {
+            self.ident(role, subject, &symbol.name)?;
+            return Ok(false);
+        }
+        let read = *self
+            .names
+            .get(&symbol.name)
+            .ok_or("ValueError: copied CTE")?;
+        self.reads[self.body].push(read);
+        self.copied.insert(read);
+        let block = unit_subject(unit)?;
+        self.syn("copy_open", &block, "(")?;
+        let outer = std::mem::replace(&mut self.outer, self.extended.contains(unit));
+        let compared = std::mem::take(&mut self.compared);
+        self.unit_select(unit)?;
+        (self.outer, self.compared) = (outer, compared);
+        // A copy ends in a LIMIT, so that MySQL pushes no reader's condition into it.
+        if !(self.stored.contains(unit) || matches!(unit, Unit::Result(u) if u.limit.is_some())) {
+            self.syn("copy_limit", &block, " LIMIT 18446744073709551615")?;
+        }
+        self.syn("copy_close", &block, ")")?;
+        Ok(true)
+    }
+
+    /// A copy's column list, after its alias.
+    fn copy_columns(&mut self, unit: &Unit, copied: bool) -> Check<()> {
+        if copied {
+            let block = unit_subject(unit)?;
+            self.syn("copy_columns_open", &block, " (")?;
+            self.cte_columns(unit)?;
+            self.syn("copy_columns_close", &block, ")")?;
+        }
+        Ok(())
+    }
+
+    fn span(&mut self, role: &'static str, subject: &RenderSubject, start: i64) {
+        let end = self.t.offset;
+        self.t
+            .semantic_ranges
+            .push((role, subject.clone(), start, end));
+    }
+
+    fn pg(&self) -> bool {
+        self.family == "postgres"
+    }
+
+    /// One CTE header: each terminal, a nested group's arrays after its count, and a
+    /// result body's private ordinal after the terminals.
+    fn cte_columns(&mut self, unit: &Unit) -> Check<()> {
+        use crate::py::ResultColumnOrResultGroupColumn as R;
+        // `published` (a withheld nested port excluded), each a nested group's carriers.
+        let published: Vec<Option<&Carriers>> = match unit {
+            Unit::Row(u) => u
+                .columns
+                .iter()
+                .map(|c| match c {
+                    RowColumn::Collect(c) => Some(c.carriers.as_slice()),
+                    RowColumn::ResultGroup(c) => Some(c.carriers.as_slice()),
+                    _ => None,
+                })
+                .collect(),
+            Unit::Result(u) => u
+                .columns
+                .iter()
+                .map(|c| match c {
+                    R::ResultGroupColumn(c) => Some(c.carriers.as_slice()),
+                    R::ResultColumn(_) => None,
+                })
+                .collect(),
+            Unit::Join(u) => u
+                .columns
+                .iter()
+                .filter_map(|c| match c {
+                    JoinOutput::Withheld(_) => None,
+                    JoinOutput::Group(c) => Some(Some(c.carriers.as_slice())),
+                    JoinOutput::Column(_) => Some(None),
+                })
+                .collect(),
+            Unit::Set(u) => vec![None; u.columns.len()],
+            Unit::Values(u) => vec![None; u.columns.len()],
+        };
+        let cte_columns = unit.cte_columns();
+        if published.iter().any(Option::is_some) && published.len() != cte_columns.len() {
+            return Err("ValueError: nested group header");
+        }
+        for (position, symbol) in cte_columns.iter().enumerate() {
+            let binding = sub(&symbol.binding);
+            if position > 0 {
+                self.syn("terminal_separator", &binding, ", ")?;
+            }
+            self.ident("terminal_column", &binding, &symbol.name)?;
+            if let Some(Some(carriers)) = published.get(position) {
+                for (index, (_, label, subject)) in carriers.iter().skip(1).enumerate() {
+                    if *label != format!("{}_{index}", symbol.name) {
+                        return Err("ValueError: nested group header");
+                    }
+                    let subject = sub(subject);
+                    self.syn("terminal_separator", &subject, ", ")?;
+                    self.ident("collect_carrier_column", &subject, label)?;
+                }
+            }
+        }
+        if let Unit::Result(u) = unit
+            && let Some(value) = &u.ordinal
+        {
+            if value.symbol.name != format!("c{}", cte_columns.len()) {
+                return Err("ValueError: ordinal header");
+            }
+            let reference = sub(&value.order.order.r#ref());
+            self.syn("terminal_separator", &reference, ", ")?;
+            self.ident("ordinal_column", &reference, &value.symbol.name)?;
+        }
+        Ok(())
+    }
+
+    fn unit_select(&mut self, unit: &Unit) -> Check<()> {
+        match unit {
+            Unit::Join(u) => self.join_select(u),
+            Unit::Result(u) => self.result_select(u),
+            Unit::Set(u) => self.set_select(u),
+            Unit::Values(u) => self.values_select(u),
+            Unit::Row(u) => self.select(u),
+        }?;
+        if self.stored.contains(unit) {
+            let limit = " LIMIT 18446744073709551615";
+            self.syn("every_row", &unit_subject(unit)?, limit)?;
+        }
+        Ok(())
+    }
+
+    /// An inline producer: `result_select` of a result body, else `select`.
+    fn inline_select(&mut self, unit: &Unit) -> Check<()> {
+        match unit {
+            Unit::Result(_) | Unit::Row(_) => self.unit_select(unit),
+            _ => Err("AttributeError: scan"),
+        }
+    }
+}

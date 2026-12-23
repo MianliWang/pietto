@@ -11,6 +11,8 @@ import math
 from typing import Any
 from uuid import UUID
 import _pietto_sql_emission as emission
+import _pietto_sql_emission_parameters as emission_parameters
+import _pietto_sql_emission_public as emission_public
 from _pietto_mysql_native_prepared import API, verify_native
 
 TARGETS = ("postgres", "mysql")
@@ -1698,8 +1700,11 @@ def parameter_records(document, bindings=None):
                 continue
             if tag in {"Int", "Float"}:
                 payload = str(payload) if tag == "Int" else payload.hex()
-            elif tag in emission.PARAMETER_PHYSICAL[document["target"]["family"]]:
-                tag, payload = "Text", emission.parameter_text(tag, payload)
+            elif (
+                tag
+                in emission_parameters.PARAMETER_PHYSICAL[document["target"]["family"]]
+            ):
+                tag, payload = "Text", emission_parameters.parameter_text(tag, payload)
         else:
             value = document["fixed_values"][owner["slot"]]
             tag, payload = value["tag"], value["value"]
@@ -2594,7 +2599,7 @@ def check_emission_case(case, target, generation):
             or records[0]["public_sha256"] != variant["public_sha256"]
         ):
             raise ValueError("public artifact transfer substitution")
-        document = emission.decode_public(data)
+        document = emission_public.decode_public(data)
         before, after = variant["submission_before"], variant["submission_after"]
         if type(before) is not int or type(after) is not int or before < 0:
             raise ValueError("submission observation missing")
@@ -3184,7 +3189,7 @@ def check_console_case(case, target, generation):
             or witness["public_sha256"] != console[item["witness"]]["public_sha256"]
         ):
             raise ValueError("console artifact transfer substitution")
-        document = emission.decode_public(data)
+        document = emission_public.decode_public(data)
         before, after = witness["submission_before"], witness["submission_after"]
         if type(before) is not int or type(after) is not int or before < 0:
             raise ValueError("console submission observation missing")

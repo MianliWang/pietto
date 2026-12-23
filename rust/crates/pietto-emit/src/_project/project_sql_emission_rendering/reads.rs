@@ -1,0 +1,193 @@
+//! Relation reads inside values: EXISTS, IN, scalar reads and the guarded NOT IN.
+
+use super::*;
+
+impl<'a> _Writer<'a> {
+    /// py: line 379: `EXISTS (SELECT 1 FROM <producer> AS <alias>)`, `(EXISTS (...) = 1)` when
+    /// `compared`, or, for a scalar read, `(SELECT <alias>.<column> FROM <producer> AS <alias>)`.
+    pub fn block_read(&mut self, value: &SQLBlockRead, alias: &str) -> Raises<()> {
+        if matches!(value.kind.as_str(), "in" | "not_in") {
+            return self.block_membership(value, alias);
+        }
+        let start = self.offset;
+        let reference = Subject::from(value.original.original_ref());
+        let target = &value.target;
+        let kind = value.kind.as_str();
+        let use_ref = Subject::from(&target.r#use.r#ref());
+        let compared = self.compares(value);
+        if kind == "scalar" {
+            let (name, _) = value
+                .column
+                .and_then(|at| rows::block_column(target, at))
+                .ok_or_else(|| unrenderable("scalar read"))?;
+            self.syntax("(", "scalar_open", &reference)?;
+            self.syntax("SELECT ", "scalar_select", &reference)?;
+            self.identifier(&target.symbol.name, "scalar_scope", &use_ref)?;
+            self.syntax(".", "scalar_column_qualifier", &reference)?;
+            self.identifier(&name, "scalar_column", &reference)?;
+        } else if kind == "exists" {
+            let open = if compared { "(EXISTS (" } else { "EXISTS (" };
+            self.syntax(open, "exists_open", &reference)?;
+            self.syntax("SELECT ", "exists_select", &reference)?;
+            self.emit(SENTINEL, "literal", "exists_sentinel", &reference)?;
+        } else {
+            return Err(unrenderable("block read kind"));
+        }
+        self.syntax(" FROM ", &format!("{kind}_from"), &reference)?;
+        self.block_producer(target, kind, &use_ref)?;
+        if let Some(predicate) = &value.predicate {
+            self.syntax(" WHERE ", "exists_where", &reference)?;
+            self.scalar(predicate, alias)?;
+        }
+        let close = if compared { ") = 1)" } else { ")" };
+        self.syntax(close, &format!("{kind}_close"), &reference)?;
+        self.enclose(kind, &reference, start);
+        Ok(())
+    }
+
+    /// A read names a table, a correlated inline body, or a CTE. The caller
+    /// owns the FROM token and any column or predicate around this relation.
+    fn block_producer(
+        &mut self,
+        target: &SQLBlockTarget,
+        kind: &str,
+        use_ref: &Subject,
+    ) -> Raises<()> {
+        match (&target.source, &target.producer) {
+            (Some(source), Producer::Source(bound)) => {
+                let relation = Subject::from(&source.r#ref());
+                self.identifier(&bound.namespace, &format!("{kind}_namespace"), &relation)?;
+                self.syntax(".", &format!("{kind}_qualifier"), &relation)?;
+                self.identifier(&bound.name, &format!("{kind}_relation"), &relation)?;
+            }
+            (None, Producer::Unit(unit)) if inline_body(unit) => {
+                // A capturing let is the derived relation of its own read.
+                let producer = unit_subject(unit)?;
+                self.syntax("(", "inline_open", &producer)?;
+                let outer = std::mem::take(&mut self.outer);
+                _unit_select(self, unit)?;
+                self.outer = outer;
+                self.syntax(")", "inline_close", &producer)?;
+            }
+            (None, Producer::Unit(unit)) => {
+                let producer = unit_subject(unit)?;
+                self.unit_read(unit, &format!("{kind}_reference"), &producer)?;
+            }
+            _ => return Err(unrenderable("block producer")),
+        }
+        self.syntax(" AS ", &format!("{kind}_alias"), use_ref)?;
+        self.identifier(&target.symbol.name, &format!("{kind}_scope"), use_ref)?;
+        match &target.producer {
+            Producer::Unit(unit) if target.source.is_none() && !inline_body(unit) => {
+                self.copy_columns(unit)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn membership_column(
+        target: &SQLBlockTarget,
+        guarded: bool,
+    ) -> Raises<(String, &'static str, Subject)> {
+        let (name, _) =
+            rows::block_read_column(target).ok_or_else(|| unrenderable("membership read"))?;
+        let (role, subject) = match (&target.source, &target.producer) {
+            (Some(source), Producer::Source(_)) => {
+                ("in_source_column", Subject::from(&source.r#ref()))
+            }
+            (None, Producer::Unit(unit)) if inline_body(unit) && !guarded => {
+                ("in_column", Subject::from(&unit_column(unit, 0).terminal))
+            }
+            (None, Producer::Unit(unit)) if !inline_body(unit) => {
+                let [column] = unit.cte_columns() else {
+                    return Err(unrenderable("membership column"));
+                };
+                ("in_column", Subject::from(&column.binding))
+            }
+            _ => return Err(unrenderable("membership producer")),
+        };
+        Ok((name, role, subject))
+    }
+
+    /// py: line 424: `(<v> [NOT] IN (SELECT <e>.<c> FROM <producer> AS <e>))`, in `(... = 1)` when
+    /// `compared`; the producer is a top-level CTE, a qualified source or a capturing let's
+    /// inline chain.
+    pub fn block_membership(&mut self, value: &SQLBlockRead, alias: &str) -> Raises<()> {
+        if matches!(self.request, WriterRequest::Project(request) if value.guarded(request)) {
+            return self.guarded_not_in(value, alias);
+        }
+        let start = self.offset;
+        let reference = Subject::from(value.original.original_ref());
+        let target = &value.target;
+        let (name, role, subject) = Self::membership_column(target, false)?;
+        let [operand] = value.operands.as_slice() else {
+            return Err(Raised::value_error("unrenderable membership read"));
+        };
+        let use_ref = Subject::from(&target.r#use.r#ref());
+        let compared = self.compares(value);
+        self.syntax(if compared { "((" } else { "(" }, "in_open", &reference)?;
+        self.scalar(operand, alias)?;
+        let operator = if value.kind == "not_in" {
+            " NOT IN ("
+        } else {
+            " IN ("
+        };
+        self.syntax(operator, "in_operator", &reference)?;
+        self.syntax("SELECT ", "in_select", &reference)?;
+        self.identifier(&target.symbol.name, "in_column_scope", &use_ref)?;
+        self.syntax(".", "in_column_qualifier", &use_ref)?;
+        self.identifier(&name, role, &subject)?;
+        self.syntax(" FROM ", "in_from", &reference)?;
+        self.block_producer(target, "in", &use_ref)?;
+        let close = if compared { ")) = 1)" } else { "))" };
+        self.syntax(close, "in_close", &reference)?;
+        self.enclose("relation_membership", &reference, start);
+        Ok(())
+    }
+
+    /// Phase88 88A R1 (`docs/language.md`, Rewrite rules): a rewritten `v NOT IN r` as
+    /// `(NOT EXISTS (SELECT 1 FROM <producer> AS <e> WHERE <e>.<c> = <v>) AND NOT EXISTS (SELECT 1
+    /// FROM <producer> AS <e> WHERE <e>.<c> IS NULL) AND (<v> IS NOT NULL OR NOT EXISTS (SELECT 1
+    /// FROM <producer> AS <e>)))`, each read over the producer's own CTE or source.
+    pub fn guarded_not_in(&mut self, value: &SQLBlockRead, alias: &str) -> Raises<()> {
+        let start = self.offset;
+        let reference = Subject::from(value.original.original_ref());
+        let [operand] = value.operands.as_slice() else {
+            return Err(Raised::value_error("unrenderable guarded membership read"));
+        };
+        // Resolve the one eligible column once. Each of the three reads
+        // still owns its events, in SQL order.
+        let target = &value.target;
+        let use_ref = Subject::from(&target.r#use.r#ref());
+        let (name, role, subject) = Self::membership_column(target, true)?;
+        let read = |w: &mut Self, column: bool| -> Raises<()> {
+            w.emit(SENTINEL, "literal", "not_in_sentinel", &reference)?;
+            w.syntax(" FROM ", "not_in_from", &reference)?;
+            w.block_producer(target, "in", &use_ref)?;
+            if column {
+                w.syntax(" WHERE ", "not_in_where", &reference)?;
+                w.identifier(&target.symbol.name, "in_column_scope", &use_ref)?;
+                w.syntax(".", "in_column_qualifier", &use_ref)?;
+                w.identifier(&name, role, &subject)?;
+            }
+            Ok(())
+        };
+        self.syntax("(NOT EXISTS (SELECT ", "not_in_match_open", &reference)?;
+        read(self, true)?;
+        self.syntax(" = ", "not_in_match_equal", &reference)?;
+        self.scalar(operand, alias)?;
+        self.syntax(") AND NOT EXISTS (SELECT ", "not_in_null_open", &reference)?;
+        read(self, true)?;
+        self.syntax(" IS NULL) AND (", "not_in_null_close", &reference)?;
+        self.scalar(operand, alias)?;
+        self.syntax(
+            " IS NOT NULL OR NOT EXISTS (SELECT ",
+            "not_in_empty_open",
+            &reference,
+        )?;
+        read(self, false)?;
+        self.syntax(")))", "not_in_close", &reference)?;
+        self.enclose("relation_membership", &reference, start);
+        Ok(())
+    }
+}

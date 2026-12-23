@@ -23,6 +23,8 @@ import zipfile
 
 import _pietto_target_conformance_cases as cases
 import _pietto_sql_emission as emission
+import _pietto_sql_emission_parameters as emission_parameters
+import _pietto_sql_emission_public as emission_public
 from _pietto_target_conformance_observation import Observer
 from _pietto_target_conformance_resources import (
     MYSQL_MODE,
@@ -50,6 +52,29 @@ HELPERS = tuple(
     Path(__file__).with_name("_pietto_mysql_native_prepared.py"),
     # Phase71 S08: the literal oracle states the expected Collect values.
     Path(__file__).with_name("_pietto_execution_nested_oracle.py"),
+)
+# The replay's decoding helpers beside the probe (all but its witness worlds).
+HELPERS += tuple(
+    Path(__file__).with_name("_pietto_sql_emission_" + aspect + ".py")
+    for aspect in (
+        "aggregates",
+        "collect",
+        "decoder",
+        "document",
+        "joins",
+        "mysql",
+        "parameters",
+        "public",
+        "requirements",
+        "results",
+        "scalars",
+        "select",
+        "sets",
+        "stages",
+        "state",
+        "values",
+        "windows",
+    )
 )
 EMISSION_PROBE = Path(__file__).with_name("_pietto_sql_emission.py")
 NATIVE_PREREQUISITE = (
@@ -519,7 +544,7 @@ def verify_console_generation(value, target, expected, api_records, members):
             "public_sha256"
         ] != digest(api_record["public"].encode("utf-8")):
             raise ValueError("console artifact differs from the API artifact")
-        document = emission.decode_public(api_record["public"].encode("utf-8"))
+        document = emission_public.decode_public(api_record["public"].encode("utf-8"))
         status = emission.expected_status(item["id"], item["variant"], target)
         if (
             document["status"] != status
@@ -586,7 +611,7 @@ def verify_emission_generation(value, target, expected, members):
         data = record["public"].encode("utf-8")
         if record["public_sha256"] != digest(data):
             raise ValueError("serialized emission transfer identity")
-        document = emission.decode_public(data)
+        document = emission_public.decode_public(data)
         status = emission.expected_status(record["id"], record["variant"], target)
         if document["status"] != status:
             raise ValueError("wrong emission outcome")
@@ -1003,14 +1028,14 @@ def execute_case(
         if [r["variant"] for r in records] != list(emission.VARIANTS[case_id]):
             raise ValueError("missing emission variants")
         for record in records:
-            document = emission.decode_public(record["public"].encode())
+            document = emission_public.decode_public(record["public"].encode())
             before = query.submission_count
             if document["status"] == "VERIFIED":
                 # The public decoder is the only source of submitted SQL/values.
                 result["observations"].append(
                     query.capture(
                         document["sql"],
-                        emission.decoded_arguments(
+                        emission_parameters.decoded_arguments(
                             document, emission.bindings(case_id, record["variant"])
                         ),
                         prepared=True,
@@ -1032,13 +1057,13 @@ def execute_case(
             api_record = api[record["id"], record["variant"]]
             if record["public_sha256"] != api_record["public_sha256"]:
                 raise ValueError("console artifact differs from the API artifact")
-            document = emission.decode_public(api_record["public"].encode())
+            document = emission_public.decode_public(api_record["public"].encode())
             before = query.submission_count
             if document["status"] == "VERIFIED":
                 result["observations"].append(
                     query.capture(
                         document["sql"],
-                        emission.decoded_arguments(
+                        emission_parameters.decoded_arguments(
                             document, emission.bindings(record["id"], record["variant"])
                         ),
                         prepared=True,
@@ -1487,7 +1512,7 @@ def verify_receipt(
     attempt: int,
 ) -> None:
     try:
-        with emission.public_validation_memo():
+        with emission_public.public_validation_memo():
             _verify_receipt(
                 receipt, target, pins, pins_digest, expected, commit, run_id, attempt
             )
@@ -1499,7 +1524,7 @@ def verify_native_prerequisite(
     receipt, pins, pins_digest, expected, commit, run_id, attempt
 ):
     try:
-        with emission.public_validation_memo():
+        with emission_public.public_validation_memo():
             _verify_receipt(
                 receipt,
                 "mysql",

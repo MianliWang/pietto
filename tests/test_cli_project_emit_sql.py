@@ -29,6 +29,8 @@ import pytest
 from _pietto_repo_examples import guide_commands
 import _pietto_sql_duckdb as duckdb
 import _pietto_sql_emission as probe
+import _pietto_sql_emission_parameters as emission_parameters
+import _pietto_sql_emission_public as emission_public
 import _pietto_sql_sqlite as sqlite
 from pietto import cli
 import _pietto_project_package as package_tree
@@ -135,7 +137,7 @@ def batch_argv(root: Path | str, target: str, **extra: str) -> list[str]:
 
 
 def batch_document(data: bytes) -> dict[str, Any]:
-    document = probe.decode_batch_public(data)
+    document = emission_public.decode_batch_public(data)
     for index, item in enumerate(document["items"]):
         assert item["path"] == f"artifacts/{index:06d}.json"
     return document
@@ -153,7 +155,7 @@ def batch_project(tmp_path: Path, target: str) -> tuple[Path, dict[str, Any]]:
 
 
 def failure(out: bytes) -> dict[str, Any]:
-    document = probe.decode_public(out)
+    document = emission_public.decode_public(out)
     assert document["status"] != "VERIFIED" and document["artifact"] is None
     for key in ("sql", "fixed_values", "parameter_uses", "columns", "ranges"):
         assert key not in document
@@ -180,7 +182,7 @@ def test_project_default_json_preserve_is_the_installed_api_artifact(
     assert (code, err) == (0, "")
     assert out == api_bytes(tmp_path, item)
     assert out.endswith(b"\n") and out.count(b"\n") == 1
-    document = probe.decode_public(out)
+    document = emission_public.decode_public(out)
     assert document["status"] == "VERIFIED"
     assert document["request"]["literal_policy"] == "preserve_literals"
     assert document["request"]["owner"] == {
@@ -402,7 +404,7 @@ def test_batch_preserves_public_unnest_documents(tmp_path, name):
     damaged = json.loads(data)
     damaged["items"][0]["document"]["request"]["owner"]["name"] = "foreign"
     with pytest.raises(ValueError):
-        probe.decode_batch_public(probe.encoded(damaged))
+        emission_public.decode_batch_public(probe.encoded(damaged))
 
 
 def test_batch_owner_recursion_keeps_later_owners_and_single_diagnostic(tmp_path):
@@ -428,7 +430,7 @@ def test_batch_owner_recursion_keeps_later_owners_and_single_diagnostic(tmp_path
 
 def test_strict_batch_reader_rejects_oversize_before_parsing():
     with pytest.raises(ValueError):
-        probe.decode_batch_public(b" " * (64 * 1024 * 1024 + 1))
+        emission_public.decode_batch_public(b" " * (64 * 1024 * 1024 + 1))
 
 
 def test_strict_batch_reader_rejects_a_duplicate_owner(tmp_path: Path) -> None:
@@ -439,7 +441,7 @@ def test_strict_batch_reader_rejects_a_duplicate_owner(tmp_path: Path) -> None:
     duplicate["path"] = f"artifacts/{len(document['items']):06d}.json"
     document["items"].append(duplicate)
     with pytest.raises(ValueError, match="invalid batch public emission document"):
-        probe.decode_batch_public(
+        emission_public.decode_batch_public(
             json.dumps(document, sort_keys=True, separators=(",", ":")).encode() + b"\n"
         )
 
@@ -1124,7 +1126,7 @@ def test_owner_selection_is_exact_and_never_first_match(
     arguments = argv(root, target, kind="table")
     arguments[4], arguments[8] = "a.pietto", "first"
     code, out, err = run(arguments)
-    document = probe.decode_public(out)
+    document = emission_public.decode_public(out)
     assert code == 0 and document["request"]["owner"] == {
         "module": "a.pietto",
         "kind": "table",
@@ -1139,7 +1141,7 @@ def test_owner_selection_is_exact_and_never_first_match(
     code, main_output, err = run(argv(root, target))
     assert (
         code == 0
-        and probe.decode_public(main_output)["request"]["owner"]["module"]
+        and emission_public.decode_public(main_output)["request"]["owner"]["module"]
         == "main.pietto"
     )
     arguments = argv(root, target)
@@ -1166,7 +1168,7 @@ def test_relation_lets_emit_with_their_declaration_and_are_never_selected(
     assert item["policy"] == "bind_safe_literals"
     arguments = argv(root, target, kind="query", literal_policy="bind-safe")
     assert run(arguments) == (0, expected, "")
-    document = probe.decode_public(expected)
+    document = emission_public.decode_public(expected)
     assert document["request"]["owner"] == {
         "module": "main.pietto",
         "kind": "query",
@@ -1187,7 +1189,7 @@ def test_existence_reads_emit_through_the_project_command(
     expected = api_bytes(tmp_path, item)
     arguments = argv(root, target, kind="query", literal_policy="bind-safe")
     assert run(arguments) == (0, expected, "")
-    document = probe.decode_public(expected)
+    document = emission_public.decode_public(expected)
     # Each read is its own EXISTS subquery over a complete named producer.
     assert document["sql"].count("EXISTS (SELECT 1 FROM ") == 2
 
@@ -1491,7 +1493,7 @@ def test_compiler_outcomes_keep_complete_diagnostics_without_candidate_sql(
             arguments += ["--literal-policy", "bind-safe"]
         actual, out, err = run(arguments)
         assert (actual, out, err) == (code, expected, ""), (case, variant)
-        document = probe.decode_public(out)
+        document = emission_public.decode_public(out)
         assert document["status"] == (
             "VERIFIED" if code == 0 else probe.expected_status(case, variant, target)
         )
@@ -1550,7 +1552,7 @@ def test_compiler_outcomes_keep_complete_diagnostics_without_candidate_sql(
         )
         if prefix in ("PIE-S2105", "PIE-S2346", "PIE-S2401"):
             assert len(document["diagnostics"]) == 1
-        assert probe.decode_public(out)["blockers"] == []
+        assert emission_public.decode_public(out)["blockers"] == []
         code, out, err = run(argv(root, target, format="text"))
         assert (code, out) == (1, b"")
         assert err.startswith("pietto.sql-emission.v1 BLOCKED\n") and prefix in err
@@ -1601,7 +1603,7 @@ def test_the_recursion_limit_blocks_emission_with_one_diagnostic(
         "BLOCKED",
         [],
     )
-    assert probe.decode_public(out)["blockers"] == []
+    assert emission_public.decode_public(out)["blockers"] == []
     assert document["diagnostics"] == [
         {
             "code": "PIE-S2006",
@@ -1638,7 +1640,7 @@ def test_c03_fixed_values_preserve_and_bind_safe(tmp_path: Path, target: str) ->
         expected = api_bytes(root.parent / f"{variant}-api", item)
         code, out, err = run(argv(root, target, literal_policy=policy))
         assert (code, out, err) == (0, expected, "")
-        documents[policy] = probe.decode_public(out)
+        documents[policy] = emission_public.decode_public(out)
     preserve, bind = documents["preserve"], documents["bind-safe"]
     assert preserve["parameter_uses"] == [] and bind["parameter_uses"]
     values = [(v["tag"], v["value"]) for v in bind["fixed_values"]]
@@ -1669,7 +1671,7 @@ def test_c03_fixed_values_preserve_and_bind_safe(tmp_path: Path, target: str) ->
         "9007199254740993" in preserve["sql"] and "9007199254740993" not in bind["sql"]
     )
     # The large Int is exact in the decoded native arguments, never a float.
-    assert 9007199254740993 in probe.decoded_arguments(bind)
+    assert 9007199254740993 in emission_parameters.decoded_arguments(bind)
     # Text presentation carries the same tagged records and the complete SQL.
     root, item = project(tmp_path, target, "R_fixed_direct", "table_bind", name="text")
     code, out, err = run(argv(root, target, literal_policy="bind-safe", format="text"))
@@ -1731,7 +1733,7 @@ def test_verified_text_escapes_controls_in_paths_and_canonical_records(
     lines = text.splitlines()
     assert "owner: m\\x1b[31m\\x7f\\u009b\\u202e.pietto table result" in lines
     # Every canonical record line still decodes to the JSON document's values.
-    document = probe.decode_public(run(arguments)[1])
+    document = emission_public.decode_public(run(arguments)[1])
     request = document["request"]
     start = lines.index(f"sources ({len(request['sources'])}):") + 1
     sources = lines[start : start + len(request["sources"])]
@@ -1793,9 +1795,9 @@ def test_output_file_is_the_exact_artifact_and_replacement_is_atomic(
     assert (code, out, err) == (0, expected, "")
     assert (elsewhere / "out" / "artifact.json").read_bytes() == expected
     assert (
-        probe.decode_public((elsewhere / "out" / "artifact.json").read_bytes())[
-            "status"
-        ]
+        emission_public.decode_public(
+            (elsewhere / "out" / "artifact.json").read_bytes()
+        )["status"]
         == "VERIFIED"
     )
     assert sorted(p.name for p in (elsewhere / "out").iterdir()) == ["artifact.json"]
@@ -2131,8 +2133,8 @@ def test_independent_decoder_refuses_corrupted_console_output(
         b'{"format": "pietto.sql-emission.v1", "status": "INPUT_REJECTED", "artifact": null, "blockers": [], "diagnostics": [], "cli_errors": [{"kind": "surprise", "message": "m", "path": null}]}',
     ):
         with pytest.raises(ValueError):
-            probe.decode_public(data)
-    assert probe.decode_public(out)["sql"] == document["sql"]
+            emission_public.decode_public(data)
+    assert emission_public.decode_public(out)["sql"] == document["sql"]
 
 
 def test_real_subprocess_streams_and_exit_codes(tmp_path: Path) -> None:
@@ -2208,7 +2210,7 @@ def test_postgres_example_exports_the_document_reported_by_capabilities(
     monkeypatch.chdir(tmp_path)
     code, out, err = run(emit)
     assert (code, err) == (0, "")
-    document = probe.decode_public(out)
+    document = emission_public.decode_public(out)
     assert document["request"]["owner"] == {
         "module": "main.pietto",
         "kind": "query",
@@ -2953,7 +2955,7 @@ def test_each_public_blocker_suggestion_is_the_text_hint(tmp_path, target):
     contract_path.write_text(json.dumps(contract))
     code, data, error = run(argv(root, target))
     assert (code, error) == (1, "")
-    blockers = probe.decode_public(data)["blockers"]
+    blockers = emission_public.decode_public(data)["blockers"]
     assert blockers and all(blocker["suggestion"] for blocker in blockers)
     code, stdout, text = run(argv(root, target, format="text"))
     assert (code, stdout) == (1, b"")

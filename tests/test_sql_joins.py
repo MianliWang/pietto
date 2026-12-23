@@ -13,6 +13,8 @@ import pytest
 
 import _pietto_project_package_compilation as packages
 import _pietto_sql_emission as probe
+import _pietto_sql_emission_parameters as emission_parameters
+import _pietto_sql_emission_public as emission_public
 
 TARGETS = ("postgres", "mysql")
 KINDS = ("cross", "inner", "left", "right", "full", "semi", "anti")
@@ -40,7 +42,7 @@ def emit(tmp_path, target, body, *, link=False, policy="preserve_literals"):
 
 def public(outcome):
     """The independent consumer's verdict over the published bytes alone."""
-    return probe.decode_public(outcome)
+    return emission_public.decode_public(outcome)
 
 
 def document(outcome):
@@ -894,7 +896,7 @@ def test_a_preserved_on_literal_is_emitted_inline_with_no_argument(tmp_path, tar
     )
     doc = public(outcome)
     assert doc["status"] == "VERIFIED"
-    assert probe.decoded_arguments(doc) == ()
+    assert emission_parameters.decoded_arguments(doc) == ()
     assert doc["fixed_values"] == []
 
 
