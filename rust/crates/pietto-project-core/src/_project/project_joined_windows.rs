@@ -17,7 +17,9 @@ use std::sync::Arc;
 use indexmap::IndexMap;
 use pietto_ast::ast_nodes::{Ast, Expr, Id, SelectItem, Span, WindowExpr, WindowUseKind};
 use pietto_diag::errors::{Diagnostic, Severity, SourceLocation};
-use pietto_semantic::semantic::expressions::_window_literal_range_diagnostics;
+use pietto_semantic::semantic::expressions::{
+    _window_literal_range_diagnostics, order_output_ambiguity_diagnostic,
+};
 use pietto_semantic::semantic::joins as semantic_joins;
 use pietto_semantic::semantic::model::ValueType;
 use pietto_semantic::semantic::window_analysis::{
@@ -45,7 +47,9 @@ use crate::_project::project_joined_row_filter::{
     ProjectJoinedRowFilterPreservationWitness, ProjectJoinedRowMultiplicity,
 };
 use crate::_project::project_joined_row_semantics::ProjectJoinedRowFieldSemantics;
-use crate::_project::project_scalar_namespaces::ProjectJoinedLetValue;
+use crate::_project::project_scalar_bindings::resolve_project_joined_scalar_reference;
+use crate::_project::project_scalar_namespaces::{ProjectJoinedLetValue, joined_read_diagnostic};
+use crate::_project::project_scalar_references::ProjectScalarReferenceOccurrence;
 use crate::_project::row_expression_type_facts::{
     is_nested_relation_field, nested_reference_diagnostic, scalar_field_reference_leaves,
     without_nested_window_refusal,
@@ -1490,6 +1494,54 @@ pub fn _report_ambiguous_reads(
     }
 }
 
+/// The bare reads of a window over grouped JOIN rows that a single file refuses: a field of more
+/// than one input (PIE-S2335), or the name of a field and of an output that is not that field's
+/// group key (PIE-S2102).
+fn _ambiguous_group_reads(
+    ast: &Ast,
+    namespace: &ProjectJoinedWindowInputNamespace,
+    resolutions: &[Arc<ProjectJoinedWindowInputResolution>],
+) -> Vec<Arc<Diagnostic>> {
+    if namespace.aggregation.mode != ProjectJoinedAggregationMode::Grouped {
+        return Vec::new();
+    }
+    let inputs = &namespace.aggregation.input_filter.namespace;
+    let environment = &inputs.binding_environment;
+    let refused = |resolution: &Arc<ProjectJoinedWindowInputResolution>| {
+        let NameExprOrDottedNameExpr::NameExpr(name) = resolution.expression else {
+            return None;
+        };
+        let read = resolve_project_joined_scalar_reference(
+            ast,
+            environment,
+            &Arc::new(ProjectScalarReferenceOccurrence::new(
+                Arc::clone(&environment.scalar_environment),
+                NameExprOrDottedNameExpr::NameExpr(name),
+            )),
+        );
+        if read.status == ProjectModuleCandidateBucketStatus::Ambiguous {
+            return Some(joined_read_diagnostic(ast, inputs, &read));
+        }
+        let field = read.target.as_ref()?;
+        let output = resolution.target.as_ref()?.stage_output.as_ref()?;
+        if matches!(&output.group_key,
+            Some(ProjectJoinedAnyGroupKey::ProjectJoinedGroupKeyOccurrence(key))
+                if Arc::ptr_eq(&key.field_semantics.scalar_field, field))
+        {
+            return None;
+        }
+        let input = environment
+            .bindings
+            .iter()
+            .find(|input| input.fields.iter().any(|item| Arc::ptr_eq(item, field)))?;
+        let qualified = format!("{}.{}", input.binding.name, field.evidence.name);
+        Some(order_output_ambiguity_diagnostic(
+            ast, name, &qualified, false,
+        ))
+    };
+    resolutions.iter().filter_map(refused).collect()
+}
+
 /// py: `_project/project_joined_windows.py:1027`
 pub fn _analyze_site(
     ast: &mut Ast,
@@ -1656,6 +1708,20 @@ pub fn _analyze_site(
             reason: reason.to_owned(),
         })
     };
+    let ambiguous = _ambiguous_group_reads(ast, namespace, &resolutions);
+    if !ambiguous.is_empty() {
+        diagnostics.retain(|item| {
+            item.code == "PIE-S2102" && ambiguous.iter().all(|read| read.location != item.location)
+        });
+        diagnostics.extend(ambiguous);
+        return non_concrete(
+            ProjectWindowComputationNonConcreteReason::SemanticNonConcrete,
+            resolutions,
+            None,
+            Some(unsupported("window reads an ambiguous name")),
+            diagnostics,
+        );
+    }
     if !nested.is_empty() {
         // A nested field read is its own error; what the kernel makes of its
         // unknown value is not reported beside it, and what it refuses before

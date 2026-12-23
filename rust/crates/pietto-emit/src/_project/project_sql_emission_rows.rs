@@ -9740,7 +9740,28 @@ pub fn _binding_text_result(
     let mut realization = Realization::new("Text", storage, nullable.clone(), domain.clone(), None);
     realization.binding = true;
     realization.obligation = Some(TEXT_WIDTH_OBLIGATION.to_owned());
+    realization.proven_characters = value.proven_characters;
     Some(std::sync::Arc::new(realization))
+}
+
+/// `result`, one of the Texts `branches`: while its width waits for a binding, it can still be as
+/// wide as the widest branch that waits for none.
+fn _of_branches(
+    result: Option<std::sync::Arc<Realization>>,
+    branches: &[std::sync::Arc<Realization>],
+) -> Option<std::sync::Arc<Realization>> {
+    let result = result?;
+    if !result.binding {
+        return Some(result);
+    }
+    let mut waiting = (*result).clone();
+    waiting.proven_characters = (branches.iter())
+        .filter_map(|branch| {
+            let proven = get(&branch.domain, "max_characters").and_then(int_wide);
+            proven.max(branch.proven_characters)
+        })
+        .max();
+    Some(std::sync::Arc::new(waiting))
 }
 
 /// py: `_project/project_sql_emission_rows.py:6864`
@@ -12456,7 +12477,10 @@ pub fn resolved_conditional_realization(
         return Err(REFUSED);
     };
     match tag {
-        "Text" => return _text_carrier_result(family, &branches, nullable, None).ok_or(REFUSED),
+        "Text" => {
+            let result = _text_carrier_result(family, &branches, nullable, None);
+            return _of_branches(result, &branches).ok_or(REFUSED);
+        }
         "Int" => return _int_carrier_result(family, &branches, nullable, false).ok_or(REFUSED),
         "Bool" => return _bool_carrier_result(family, &branches, nullable, false).ok_or(REFUSED),
         "Decimal" | "Float" | "Timestamp" | "UUID" => {}
@@ -13096,7 +13120,7 @@ pub fn resolved_scalar_call_realization(
         |maximum: Option<i128>| postgres || maximum.is_none_or(|maximum| maximum <= packet);
     if (name == "lower" || name == "upper") && values.len() == 1 && tag == "Text" {
         return _text_result(family, value, nullable, value.domain.get("max_characters"))
-            .filter(|_| checked_text(max_characters(value)))
+            .filter(|_| checked_text(max_characters(value).or(value.proven_characters)))
             .ok_or(("PIE-B1004", "text_case_result_bound_missing"));
     }
     if name == "len" && values.len() == 1 && value.tag == "Text" && tag == "Int" {
@@ -13278,7 +13302,10 @@ pub fn resolved_scalar_call_realization(
             } else {
                 None
             };
-            return _text_carrier_result(family, values, nullable, maximum).ok_or(SIGNATURE);
+            let result = _text_carrier_result(family, values, nullable, maximum);
+            // `nullif` gives its first value only.
+            let branches = if preserve_input { &values[..1] } else { values };
+            return _of_branches(result, branches).ok_or(SIGNATURE);
         }
         if carrier_tag == Some(tag) && tag == "Int" {
             return _int_carrier_result(family, values, nullable, preserve_input).ok_or(SIGNATURE);

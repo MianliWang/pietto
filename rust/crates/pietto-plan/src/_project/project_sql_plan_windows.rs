@@ -1528,6 +1528,7 @@ pub fn qualify_target(
                     J::ProjectSelectedWindowResultBinding(a),
                     J::ProjectSelectedWindowResultBinding(b),
                 ) => Arc::ptr_eq(a, b),
+                (J::ProjectJoinedLetValue(a), J::ProjectJoinedLetValue(b)) => Arc::ptr_eq(a, b),
                 _ => false,
             };
             let target = match (&r.target, &r.candidates[..]) {
@@ -1543,6 +1544,9 @@ pub fn qualify_target(
                         &Selected::ProjectSelectedWindowResultBinding(binding.clone()),
                     )))
                 }
+                J::ProjectJoinedLetValue(value) => Ok(StageKey::ProjectJoinedLetOccurrence(
+                    value.occurrence.clone(),
+                )),
             }
         }
     }

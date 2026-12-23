@@ -745,7 +745,7 @@ pub fn _with_dependencies(
         return Err(mysql_error(unnamed));
     }
     let mut sql = sql.to_owned();
-    copy_reads(dependencies, &stored, &mut bodies, &mut sql);
+    copy_reads(dependencies, &stored, &mut bodies, &mut sql)?;
     let rerun = &emission.facts.rerun;
     if let Some(twice) = stored_read_twice(dependencies, &stored, rerun, &bodies, &sql) {
         let mut message = format!(
@@ -797,13 +797,14 @@ fn relation_reads(text: &str, quoted: &str) -> Vec<(usize, usize, bool)> {
 /// computes and stores apart, were right there, at most twice the time). A copy's own reads
 /// count once for each copy, so the relations that it reads may need copies too. A copy ends
 /// in a LIMIT, so that MySQL pushes a reader's condition into it no more than into the shared
-/// relation. The definitions stay, read nowhere; each body reads only earlier ones.
+/// relation. The definitions stay, read nowhere; each body reads only earlier ones. Copies of
+/// copies can double at each relation, so each is counted before it is written.
 fn copy_reads(
     dependencies: &[Arc<RelationIR>],
     stored: &[bool],
     bodies: &mut [String],
     sql: &mut String,
-) {
+) -> SqlResultOf<()> {
     let quoted: Vec<String> = (dependencies.iter())
         .map(|item| format!("`{}`", item.name.replace('`', "``")))
         .collect();
@@ -842,8 +843,9 @@ fn copy_reads(
         if dependencies[i].limit.is_none() && !copy.ends_with(_EVERY_ROW) {
             copy.push_str(_EVERY_ROW);
         }
-        let write = |text: &mut String| {
+        let write = |text: &mut String| -> SqlResultOf<()> {
             for (start, end, aliased) in relation_reads(text, &quoted[i]).into_iter().rev() {
+                hold(copy.len())?;
                 let alias = if aliased {
                     String::new()
                 } else {
@@ -851,10 +853,12 @@ fn copy_reads(
                 };
                 text.replace_range(start..end, &format!("(\n{copy}\n){alias}"));
             }
+            Ok(())
         };
-        bodies[i + 1..].iter_mut().for_each(&write);
-        write(sql);
+        bodies[i + 1..].iter_mut().try_for_each(&write)?;
+        write(sql)?;
     }
+    Ok(())
 }
 
 /// native: whether MySQL text picks among tied rows outside its literals: an authored LIMIT, a
@@ -1267,6 +1271,8 @@ pub fn _render_mysql_full_relation(
     let asof_beside_full = emission.asof_beside_full;
     let ordinal = usize::try_from(full.target_input).expect("an input ordinal");
     let prefix = joined_prefix(relation, ordinal)?;
+    // Both branches hold every earlier one, so the SQL doubles at each FULL JOIN.
+    hold(derived.map_or(0, str::len))?;
     let inputs = _join_inputs(&prefix, sources, relations, derived)?;
     let (left, _) = render_join_sql(
         &prefix,

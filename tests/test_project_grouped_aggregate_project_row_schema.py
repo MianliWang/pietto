@@ -91,6 +91,14 @@ _JOINED_NOTES = (
             [],
         ),
         (
+            "query q:\n    from customers\n    let first_id = id\n    let k = first_id\n"
+            "    group by name\n    select:\n        name\n"
+            '        notes = string_agg(name, ", ", order by k)\n'
+            "        oldest = first(name, order by k)\n"
+            "        newest = last(name, order by k desc)\n",
+            [],
+        ),
+        (
             "query q:\n    from orders\n    let c = customers\n"
             "    inner join c on c.id == orders.customer_id\n    group by c.name\n"
             "    select name = c.name, q = quantile(orders.id, 1.5)\n",
@@ -120,6 +128,7 @@ _JOINED_NOTES = (
         "null_order_key",
         "other_aggregate",
         "ordered",
+        "ordered_by_a_let",
         "joined_quantile_fraction",
     ],
 )

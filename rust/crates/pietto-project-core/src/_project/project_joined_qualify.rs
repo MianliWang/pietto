@@ -27,7 +27,7 @@ use crate::_project::module_semantic_fact_preservation::{
     ProjectModuleCandidateBucketStatus, with_nested_references,
 };
 use crate::_project::project_joined_aggregation::{
-    ProjectJoinedAggregationResult, build_project_joined_aggregations,
+    ProjectJoinedAggregationMode, ProjectJoinedAggregationResult, build_project_joined_aggregations,
 };
 use crate::_project::project_joined_row_filter::{
     _SQL_ROW_RETENTION_EFFECTS, ProjectJoinedRowFilterResult, ProjectJoinedRowRetentionEffect,
@@ -143,12 +143,16 @@ pub enum ProjectQualifyReferenceCandidate {
     ProjectSelectedWindowResultBinding(
         std::sync::Arc<crate::_project::project_joined_windows::ProjectSelectedWindowResultBinding>,
     ),
+    /// A computed LET of the rows, which a window beside a JOIN does not read.
+    ProjectJoinedLetValue(
+        std::sync::Arc<crate::_project::project_scalar_namespaces::ProjectJoinedLetValue>,
+    ),
 }
 impl WindowReferenceCandidate for ProjectQualifyReferenceCandidate {
     fn computed_group_key_output(&self) -> bool {
         match self {
             Self::ProjectJoinedWindowInputBinding(binding) => binding.computed_group_key_output(),
-            Self::ProjectSelectedWindowResultBinding(_) => false,
+            Self::ProjectSelectedWindowResultBinding(_) | Self::ProjectJoinedLetValue(_) => false,
         }
     }
 }
@@ -168,10 +172,26 @@ pub fn _reference_candidates(
         .map(ProjectQualifyReferenceCandidate::ProjectJoinedWindowInputBinding)
         .collect();
     if let NameExprOrDottedNameExpr::NameExpr(id) = *expression {
+        let name = &ast.get(id).name;
+        let aggregation = &pre_window.aggregation;
+        if aggregation.mode == ProjectJoinedAggregationMode::Absent {
+            let lets = &aggregation.input_filter.namespace.let_values;
+            let computed = lets.iter().filter(|value| {
+                ast.get(value.occurrence.binding).name == *name
+                    && !(pre_window.bindings.iter())
+                        .filter_map(|binding| binding.let_value.as_ref())
+                        .any(|field| Arc::ptr_eq(field, value))
+            });
+            candidates.extend(
+                computed
+                    .cloned()
+                    .map(ProjectQualifyReferenceCandidate::ProjectJoinedLetValue),
+            );
+        }
         candidates.extend(
             stage
                 .post_window
-                .selected_candidates(&ast.get(id).name)
+                .selected_candidates(name)
                 .into_iter()
                 .map(ProjectQualifyReferenceCandidate::ProjectSelectedWindowResultBinding),
         );
@@ -317,6 +337,9 @@ pub fn _candidate_value_type(
         }
         ProjectQualifyReferenceCandidate::ProjectSelectedWindowResultBinding(binding) => {
             Arc::clone(&binding.value_type)
+        }
+        ProjectQualifyReferenceCandidate::ProjectJoinedLetValue(value) => {
+            Arc::clone(&value.value_type)
         }
     }
 }

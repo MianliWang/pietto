@@ -10,7 +10,11 @@ of 2,000 chained queries wrote 103 MB in 68 seconds.
 | `pietto emit-sql FILE --dialect D`, text or JSON, with or without `--output` | every artifact, whatever its size | `PIE-B1000` at the relation that passes the limit, no artifact, no file written, exit 1 |
 
 The writing stops at the value that passes the limit, so many files that repeat
-a value with long SQL are refused before that SQL fills the memory.
+a value with long SQL are refused before that SQL fills the memory. That holds
+for the keys of a GROUP BY, for the UNION ALL of a MySQL FULL JOIN, which writes
+the JOINs before it once more, and for the copy of a relation that a MySQL
+statement reads twice. All reads of a `Text` constant share one text until the
+SQL is written; each read kept a copy before.
 
 A file under the limit emits the same SQL as before. Split a larger file,
 or compile it as a project and select its queries.

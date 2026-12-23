@@ -396,6 +396,7 @@ fn test_verifiers_reject_forged_window_parameters() {
                 proven_int_range: proven,
                 binding: r.binding,
                 obligation: r.obligation.clone(),
+                proven_characters: None,
             })
         };
         let (offset, value) = (&leaves["offset"].realization, &leaves["value"].realization);

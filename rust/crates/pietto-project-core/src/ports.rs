@@ -36,6 +36,8 @@ pub struct Realization {
     pub proven_int_range: Option<(i64, i64)>,
     pub binding: bool,
     pub obligation: Option<String>,
+    /// While the width of a Text waits for a binding, the widest of its branches that are proven.
+    pub proven_characters: Option<i128>,
 }
 impl PartialEq for Realization {
     /// Python identity (`eq=False` or a plain class).
@@ -66,6 +68,7 @@ impl Realization {
             proven_int_range,
             binding: false,
             obligation: None,
+            proven_characters: None,
         }
     }
     /// `nullable is True`

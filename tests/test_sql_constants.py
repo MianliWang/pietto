@@ -343,25 +343,41 @@ def test_having_reads_a_date_constant_in_a_single_file(
     assert "HAVING" in sql and "DATE '2024-01-31'" in sql.split("HAVING")[1]
 
 
+_READS = {
+    "where": "query q:\n    from t\n    where "
+    + " or ".join(["s == long"] * 17)
+    + "\n    select:\n        id\n",
+    # The default value of a window function is no expression of a column.
+    "window": "query q:\n    from t\n    where n > 0\n    select:\n"
+    + "".join(
+        f"        c{i} = lag(s, 1, long) window(order by id)\n" for i in range(17)
+    ),
+    # DuckDB's statement drops the columns that nothing reads; they count all the same.
+    "unread": "table p:\n    from t\n    select:\n        id\n"
+    + "".join(f"        c{i} = long\n" for i in range(17))
+    + "\nquery q:\n    from p\n    where id > 0\n    select:\n        id\n",
+}
+
+
 @pytest.mark.parametrize(
-    ("dialect", "policy", "detail"),
+    ("dialect", "policy", "reads", "detail"),
     [
-        ("postgres", "preserve", "sql_byte_limit_exceeded"),
-        ("postgres", "bind-safe", "artifact_byte_limit_exceeded"),
-        ("mysql", "preserve", "sql_byte_limit_exceeded"),
-        ("duckdb", "preserve", "sql_byte_limit_exceeded"),
+        ("postgres", "preserve", "where", "sql_byte_limit_exceeded"),
+        ("postgres", "bind-safe", "where", "artifact_byte_limit_exceeded"),
+        ("mysql", "preserve", "where", "sql_byte_limit_exceeded"),
+        ("duckdb", "preserve", "where", "sql_byte_limit_exceeded"),
+        ("postgres", "preserve", "window", "sql_byte_limit_exceeded"),
+        ("mysql", "preserve", "window", "sql_byte_limit_exceeded"),
+        ("duckdb", "preserve", "window", "sql_byte_limit_exceeded"),
+        ("duckdb", "preserve", "unread", "sql_byte_limit_exceeded"),
     ],
 )
 def test_the_reads_of_a_long_text_are_measured_before_the_statement_is_built(
-    tmp_path: Path, dialect: str, policy: str, detail: str
+    tmp_path: Path, dialect: str, policy: str, reads: str, detail: str
 ) -> None:
     """The refusal by size stands alone, also where the statement has another one: here a
     premise that the contract does not declare."""
-    reads = " or ".join(["s == long"] * 17)
-    source = (
-        f'{table(dialect)}long: Text = "x"\n\n'
-        f"query q:\n    from t\n    where {reads}\n    select:\n        id\n"
-    )
+    source = f'{table(dialect)}long: Text = "x"\n\n{_READS[reads]}'
     root = write_project(tmp_path / "project", {"main.pietto": source}, dialect)
     contract = json.loads((root / "contract.json").read_text(encoding="utf-8"))
     contract["environment"] = [

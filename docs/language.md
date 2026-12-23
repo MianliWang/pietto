@@ -926,8 +926,10 @@ A long `Text` constant costs its length once in `check`, however often it is
 read. The SQL holds its text at each read, so a statement whose `Text` literals
 alone pass the `sql_bytes` limit, 8 MiB, is refused before it is built
 (PIE-B1007 `sql_byte_limit_exceeded`; with bound values,
-`artifact_byte_limit_exceeded`), as its only blocker. The default of a `lag` or
-`lead` counts only when the finished SQL is measured.
+`artifact_byte_limit_exceeded`), as its only blocker. The arguments of a window
+function count too, such as the default of a `lag` or `lead`. On DuckDB, whose
+SQL drops the outputs that nothing reads, the literals of those outputs count as
+well: Pietto writes them all once to find the ones that are read.
 
 A constant is one value for the whole project, chosen when the SQL is
 compiled. A value that changes from one execution to the next is a query
@@ -3119,7 +3121,9 @@ into the relation, and with a test that an ON or a WHERE requires, such as
 relation counts too. A `not any(...)` or `not in` that an ON or a WHERE requires
 counts as an antijoin, and so needs another JOIN beside it, or an outer JOIN in
 what it reads: `where not any(...)` alone, or two of them, keeps the relation's
-SQL, and so does an outer JOIN alone. A relation with an output such as
+SQL, and so does an outer JOIN alone. Read by a test inside another test, a
+relation with only a `not any(...)` ends in the LIMIT too: the inner test counts
+as its other JOIN, although no measured form of it had wrong rows. A relation with an output such as
 `known = exists ids`, which reads no column of its row, counts as one that MySQL
 merges.
 
@@ -4561,9 +4565,10 @@ positions:
   and the SELECT items of a query without GROUP BY, HAVING or aggregates;
 - `having` comparisons, which take a read itself or an aggregate output whose
   value reads one, not such a group key;
-- `qualify`, which takes a read itself or a window or aggregate output whose value
-  reads one. A `let` or another output whose value reads one is no name there
-  (PIE-S2332): select the value in a `let` block of the query and read its column;
+- `qualify`, which takes a read itself, a window or aggregate output whose value
+  reads one and, in a query with a JOIN and no GROUP BY, a `let` whose value reads
+  one. Any other such `let` or output is no name there (PIE-S2332): select the
+  value in a `let` block of the query and read its column;
 - ORDER BY keys that name a `let` binding or restate a selected expression
   (`order by id + cutoff` with `id` and `s = id + cutoff` selected); a restated
   key reuses that SELECT value, so a read in an ORDER key renders no placeholder
@@ -4900,9 +4905,9 @@ The earlier query also serves each place that reads no such `let`:
 
 - a JOIN `on`, where the JOIN reads the earlier query; after an INNER JOIN a
   `where` can test the quotient instead;
-- `qualify`, which reads a `let` that names a field and, in a query without a JOIN
-  or GROUP BY, one computed from fields, but no other, such as one that reads a
-  header parameter (PIE-S2332);
+- `qualify`, which reads a `let` that names a field and, in a query without
+  GROUP BY, one computed from fields; only beside a JOIN does it read any other, such
+  as a constant or one that reads a header parameter (PIE-S2332);
 - an operand over the row of an `any(...)`, which reads the earlier query then;
 - a `let` with `capture` lines, which takes no `let` of its own (PIE-S2370).
 
@@ -8045,11 +8050,12 @@ A schema_version = 1 project has no `first(...)` or `last(...)`
 `arg_max`, `argmax`, `max_by`, `idxmax`, `arg_min`, `argmin`, `min_by` and
 `idxmin` calls are PIE-S2103 with a hint to the `first` form, and a `def first` or
 `def last` is PIE-S2398 with a rename suggestion. Semantic Metadata Artifact v1
-lists neither aggregate, as it lists no `string_agg`. In a project an internal
-order key written as a `let` name is PIE-S2333 `Project relation semantic
-completion is unavailable`, as for `string_agg`, where a single file accepts it,
-and one that fails the order proof (a computed `let` key included) is that
-PIE-S2104 alone, as in a single file; a `let` name as the value is accepted in
+lists neither aggregate, as it lists no `string_agg`. An internal order
+key may be the name of a `let` that names a field, in a single file and in a
+project, as for `string_agg`; one that fails the order proof (a computed `let` key
+included) is that PIE-S2104 alone in both. A computed `let` as the key of a
+`string_agg` is for single files: a project refuses it with PIE-S2333, and beside a
+JOIN `compile_query` does with PIE-R1004. A `let` name as the value is accepted in
 both, and a computed `let` value is the PIE-S2315 alone in both.
 
 The PostgreSQL SQL of the `shop_plants` query of the [style guide](style.md):
@@ -9179,7 +9185,9 @@ selected window of the query reads and cannot consume a selected window
 result: under GROUP BY, the selected keys and aggregates by their output
 names. A name that such an output shares with an input field whose value it
 is not, such as `cat` for `cat = max(price)` grouped by `cat`, is ambiguous
-there too (PIE-S2102), in a hidden or a selected window. In an EXPLICIT_MODULES project, the existing query-block rule remains:
+there too (PIE-S2102), in a hidden or a selected window. Over JOIN rows a name
+that several inputs have is PIE-S2335 there, whatever the output holds; give the
+output another name. In an EXPLICIT_MODULES project, the existing query-block rule remains:
 only selected window results form QUALIFY's selected namespace. A hidden
 window in a project query with aggregates and no GROUP BY, also over JOIN
 rows, is the same PIE-S2103 as in a single file (`a query with aggregates and

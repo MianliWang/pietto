@@ -138,8 +138,9 @@ pub struct Column {
     table: Option<String>,
     /// The CTE that stores it.
     cte: Option<CteColumn>,
-    /// For a computed column that reads no other, its SQL and whether that is a plain constant.
-    constant: Option<(String, bool)>,
+    /// For a computed column that reads no other, a digest of its SQL and whether that is a plain
+    /// constant.
+    constant: Option<(u64, bool)>,
     /// A digest of its SQL after MySQL merges the CTEs below it, with each stored column known by
     /// the alias of its table where a CTE reads it; None after a FULL JOIN.
     merged: Option<u64>,
@@ -856,7 +857,7 @@ impl Reader<'_> {
                 output,
                 ExpressionIR::LiteralIR(_) | ExpressionIR::ExistsIR(_)
             );
-            column.constant = sql.map(|sql| (sql, plain));
+            column.constant = sql.map(|sql| (digest(&sql), plain));
         }
         column.filled = !is_null(output, true, &|field| !self.column(field, 0).filled);
         if nulls.len() <= JOINS {
@@ -1304,7 +1305,7 @@ impl Reader<'_> {
             };
             let column = self.column(key, joins);
             let form = match (&column.constant, column.merged) {
-                (Some((constant, _)), _) => constant.clone(),
+                (Some((constant, _)), _) => constant.to_string(),
                 (None, Some(merged)) if column.table.is_none() => {
                     format!("{:?} {merged}", input_ordinal(key))
                 }

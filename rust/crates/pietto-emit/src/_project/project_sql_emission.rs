@@ -14,7 +14,7 @@
 use std::sync::Arc;
 
 use indexmap::IndexMap;
-use pietto_ast::ast_nodes::{Ast, LiteralValue, Span};
+use pietto_ast::ast_nodes::{Ast, Expr, Id, LiteralExpr, LiteralValue, Span};
 use pietto_diag::errors::Diagnostic;
 use pietto_plan::_project::project_sql_plan_verification::ProjectSQLPlanVerification;
 use pyvalue::json::{Key, Value};
@@ -381,21 +381,29 @@ fn one(code: &str, detail: &str) -> Vec<Arc<Blocker>> {
 
 /// The size limit that the texts of the plan's Text literals pass by themselves. A read of a
 /// constant shares its text up to the plan; the SQL tree copies it for each read, which could
-/// take gigabytes before the SQL is measured.
+/// take gigabytes before the SQL is measured. DuckDB's unread outputs count too: its first pass
+/// writes them all to find those that are read.
 pub(crate) fn literal_text_excess(
     ast: &Ast,
     plan: &ProjectSQLPlan,
     limits: &ResourceLimits,
 ) -> Option<&'static str> {
+    let size = |literal: Id<LiteralExpr>| match &ast.get(literal).value {
+        LiteralValue::Str(text) => text.len() as i64,
+        _ => 0,
+    };
     let (mut written, mut bound) = (0, 0);
     for expression in &plan.expressions {
-        let (literal, total) = match expression {
-            ProjectSQLExpression::ProjectSQLLiteral(e) => (e.expression, &mut written),
-            ProjectSQLExpression::ProjectSQLBoundLiteral(e) => (e.expression, &mut bound),
-            _ => continue,
-        };
-        if let LiteralValue::Str(text) = &ast.get(literal).value {
-            *total += text.len() as i64;
+        match expression {
+            ProjectSQLExpression::ProjectSQLLiteral(e) => written += size(e.expression),
+            ProjectSQLExpression::ProjectSQLBoundLiteral(e) => bound += size(e.expression),
+            _ => {}
+        }
+    }
+    // The plan holds a window's literal arguments apart, and none of them is ever bound.
+    for argument in &plan.window_arguments {
+        if let Expr::LiteralExpr(literal) = argument.expression {
+            written += size(literal);
         }
     }
     if written > limits.sql_bytes {

@@ -1646,6 +1646,24 @@ fn native_fetch_raises_a_server_error_that_follows_a_row() {
     }
 }
 
+/// A row that the server splits over packets has 16 MiB and more, past every `batch_bytes`: it is
+/// the resource limit of a row in one packet, not the driver's own `ValueError`.
+#[test]
+fn native_fetch_refuses_a_row_of_several_packets_for_the_limit() {
+    let artifact = bag();
+    let mut first = binary_row(&row(1));
+    first.resize(16_777_215, b'x');
+    let script = on_execute(vec![first, b"xyz".to_vec()], result_cols(&artifact));
+    let server = Server::start(world(&artifact), script);
+    let mut owner = owner(&artifact, server.port, ExecutionLimits::default());
+    assert_eq!(
+        raised(&next_err(&mut owner)),
+        exec("EXECUTION_RESOURCE_LIMIT")
+    );
+    let o = owner.outcome();
+    assert_eq!((o.rows, o.delivery.as_str()), (0, "FAILED"));
+}
+
 /// `test_native_rowset_read_raises_a_server_error_that_follows_its_rows`: a bounded rowset read
 /// (a guard's or page's, at most 3 rows) raises the server's error that follows 3 rows, not
 /// `MYSQL_ROWSET_ARITY`.

@@ -1662,6 +1662,11 @@ impl Connection {
         let mut i = 0usize;
         while eof.is_none() && Some(i) != count {
             let packet = self.recv(timeout)?;
+            if packet.starts_with(&[0xff, 0xff, 0xff]) {
+                // A row that goes on in further packets: 16 MiB pass every `batch_bytes`.
+                let limit = "EXECUTION_RESOURCE_LIMIT";
+                return Err(MyError::client("ExecutionError", None, limit));
+            }
             match packet.get(4) {
                 Some(254) => {
                     eof = Some(parse_eof(&packet)?);

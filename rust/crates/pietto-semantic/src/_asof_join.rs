@@ -140,13 +140,16 @@ pub fn asof_form(
     let node = ast.get(clause);
     let on = ast.get(node.on_clause.expect("an asof JOIN with `on`"));
     let target = node.target_binding_name.as_str();
+    // A check's second query holds a copy of the whole JOIN: what is copied in `on` is a later
+    // occurrence than the JOIN.
+    let own = node.span.occurrence;
     let parts: Vec<Expr> = conjuncts(ast, on.expression)
         .into_iter()
         .filter(|item| !_latest(ast, *item))
         .collect();
     let kinds: Vec<Kind> = parts
         .iter()
-        .map(|item| _classify(ast, *item, earlier, target))
+        .map(|item| _classify(ast, *item, earlier, target, own))
         .collect();
     let times: Vec<usize> = (0..kinds.len())
         .filter(|&i| matches!(kinds[i].tag(), "time" | "extra"))
@@ -203,7 +206,7 @@ pub fn asof_form(
                 }
                 // A chained comparison copies its middle operand. Reversing
                 // a test must not admit a chain in place of a written `and`.
-                if ast.get(left).span.occurrence != 0 || ast.get(right).span.occurrence != 0 {
+                if ast.get(left).span.occurrence != own || ast.get(right).span.occurrence != own {
                     return refuse(at, _OTHER.to_owned());
                 }
                 if keys.last().is_some_and(|&last| last > index) {
@@ -787,10 +790,10 @@ pub fn unique_message(
     ))
 }
 
-/// py: `_asof_join.py:484`
+/// py: `_asof_join.py:484`; `own` is the occurrence of the JOIN.
 #[must_use]
-pub fn _classify(ast: &Ast, node: Expr, earlier: &[String], target: &str) -> Kind {
-    let occurrence = |item: Expr| span(ast, item.raw()).occurrence != 0;
+pub fn _classify(ast: &Ast, node: Expr, earlier: &[String], target: &str, own: u32) -> Kind {
+    let occurrence = |item: Expr| span(ast, item.raw()).occurrence != own;
     let inlined = |item: Expr| !ast.inlined_arguments(item).is_empty();
     if let Expr::BetweenExpr(id) = node {
         // A `def` argument or a part of a `def` or relationship body is no
@@ -970,7 +973,7 @@ pub fn _extra_message(
             ..
         } = head
         && head.tag() == "time"
-        && ast.get(right).span.occurrence != 0
+        && ast.get(right).span.occurrence != node.span.occurrence
     {
         // `L < TARGET.t <= EARLIER.t`: its second half is the time test.
         keep = format!(

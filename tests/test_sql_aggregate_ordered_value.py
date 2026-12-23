@@ -15,7 +15,10 @@ import json
 
 import pytest
 
+from _pietto_project_constants import table, write_project
 from pietto import cli
+from pietto.compiler import compile_sql
+from pietto.execution import compile_query
 
 FILE = """shape Sale:
     id: Int
@@ -157,6 +160,47 @@ def test_postgres_orders_by_an_enum_key_as_a_relation_does(tmp_path, capsys) -> 
         "GROUP BY\n"
         '    "shop_id"'
     ]
+
+
+@pytest.mark.parametrize("target", ("postgres", "duckdb"))
+@pytest.mark.parametrize(
+    ("value", "item", "refusal"),
+    (
+        ("id", "x = first(d, order by k)", None),
+        ("id", 'x = string_agg(s, ",", order by k desc)', None),
+        ("id + 1", 'x = string_agg(s, ",", order by k)', "PIE-S2333"),
+        ("id + 1", "x = first(d, order by k)", "PIE-S2104"),
+    ),
+    ids=("first", "string_agg", "string_agg by a value", "first by a value"),
+)
+def test_a_project_orders_an_aggregate_by_the_field_that_a_let_names(
+    tmp_path, target, value, item, refusal
+) -> None:
+    head = table(target).replace("    n: Int", "    t_key = unique(id)\n    n: Int")
+    text = (
+        f"{head}query q:\n    from t\n    let k = {value}\n    group by b\n"
+        f"    select:\n        b\n        {item}\n"
+    )
+    request = {
+        "module": "main.pietto",
+        "kind": "query",
+        "name": "q",
+        "dialect": target,
+        "emission_contract": "contract.json",
+    }
+    root = write_project(tmp_path / "project", {"main.pietto": text}, target)
+
+    emission = compile_sql(root, **request)
+
+    document = json.loads(emission.document)
+    if refusal is not None:
+        assert emission.status == "BLOCKED"
+        assert refusal in emission.document.decode()
+        return
+    assert emission.status == "VERIFIED", document
+    assert "ORDER BY" in document["sql"]
+    compiled = compile_query(root, **request).emission
+    assert compiled is not None and json.loads(compiled)["sql"] == document["sql"]
 
 
 def test_mysql_has_no_ordered_first_or_last_yet(tmp_path, capsys) -> None:

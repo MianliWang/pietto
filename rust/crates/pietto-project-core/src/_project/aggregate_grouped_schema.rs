@@ -196,6 +196,7 @@ use pietto_semantic::semantic::aggregates as agg;
 use pietto_semantic::semantic::model::{
     EffectiveNullability, RowSchema, TypeKind, ValueType, ValueTypeKind,
 };
+use pietto_semantic::semantic::window_input_analysis::computed_let_names;
 
 use crate::_project::let_scope_facts::{
     _RelationDefinition, ProjectLetScopeFactsReason, ProjectLetScopeFactsStatus,
@@ -2506,13 +2507,23 @@ pub fn _build_project_aggregate_call_analysis(
         argument_attempt = Some(attempt);
     }
     if !order_expressions.is_empty() {
+        // A key reads the `let:` name of a field as that field, as in a single file. It reads no
+        // computed `let:`, which a compiled query refuses as a key.
+        let lets = (let_scope_facts.status == ProjectLetScopeFactsStatus::Concrete)
+            .then_some(&let_scope_facts.binding_expressions);
+        let field_types = lets.map(|lets| {
+            let computed = computed_let_names(ast, lets);
+            let mut types = let_scope_facts.value_types.clone();
+            types.retain(|name, _| !computed.contains(name));
+            types
+        });
         let key_types = build_project_row_expression_value_types(
             ast,
             &order_expressions,
             input_schema,
             Some(&relation_qualifier),
-            None,
-            None,
+            field_types.as_ref(),
+            lets,
             None,
             None,
         );

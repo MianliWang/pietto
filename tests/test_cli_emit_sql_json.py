@@ -755,7 +755,10 @@ def test_emit_sql_stops_at_values_past_the_output_limit_together(
 @pytest.mark.parametrize(("target", "count"), [("postgres", 150), ("mysql", 120)])
 @pytest.mark.parametrize(
     "clause",
-    ["windows", "totals", "partition", "window order", "qualify order", "tables"],
+    [
+        *("windows", "totals", "partition", "window order", "qualify order"),
+        *("tables", "group"),
+    ],
 )
 def test_emit_sql_stops_at_a_clause_past_the_output_limit(
     tmp_path: Path, target: str, count: int, clause: str
@@ -779,6 +782,7 @@ def test_emit_sql_stops_at_a_clause_past_the_output_limit(
         "qualify order": f"{keys}    select:\n        id\n"
         "        c = row_number() window(order by id)\n    qualify c > 0\n"
         f"    order by {listed}\n",
+        "group": f"{keys}    group by {listed}\n    select:\n        c = count()\n",
         # The query reads tables that the file writes after it, each through the last.
         "tables": "    from p1\n    select id\n\n"
         + "".join(
@@ -805,6 +809,49 @@ def test_emit_sql_stops_at_join_conditions_past_the_output_limit_together(
     )
     query = f"query q:\n    from rows\n{joins}    select name = rows.name\n"
     _refused_in_little_memory(tmp_path, "postgres", query, _WHOLE)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="reads VmHWM of /proc")
+@pytest.mark.parametrize("shape", ["full joins", "copied tables"])
+def test_emit_sql_stops_at_mysql_relations_written_again_past_the_output_limit(
+    tmp_path: Path, shape: str
+) -> None:
+    """MySQL has no FULL JOIN, so each writes the relations before it twice, and a CTE
+    that ranks rows is written again for its second reader, with all that it reads."""
+    if shape == "full joins":
+        value = "rows.name"
+        for _ in range(14):
+            value = _CONTAINS.format(value).replace("else name", "else rows.name")
+        query = (
+            f"    from rows\n    let a = rows\n    left join a on a.name != {value}\n"
+            + _many(
+                8, "    let j{n} = rows\n    full join j{n} on j{n}.id == rows.id\n"
+            )
+            + "    select id = rows.id\n"
+        )
+    else:
+        lets = _nested("name", _CONTAINS, 12)
+        query = (
+            "    from p1\n    let b = p1\n    inner join b on b.id == p1.id\n"
+            "    select id = b.id\n\n"
+        ) + "".join(
+            f"table p{n}:\n{lets.replace('rows', f'p{n + 1}' if n < 60 else 'rows')}"
+            f"    select:\n        id\n        name\n        k = v12\n"
+            f"        r{n} = rank() window(order by id)\n    qualify r{n} > 0\n\n"
+            for n in range(1, 61)
+        )
+    _refused_in_little_memory(tmp_path, "mysql", f"query q:\n{query}", _WHOLE)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="reads VmHWM of /proc")
+@pytest.mark.parametrize("target", ["postgres", "mysql"])
+def test_emit_sql_keeps_one_text_of_a_long_constant(
+    tmp_path: Path, target: str
+) -> None:
+    """400 reads of a constant of a million characters are 400 MB of SQL and one text."""
+    text = f'long: Text = "{"y" * 1_000_000}"\n\nquery q:\n    from rows\n    select:\n'
+    text += _many(400, "        c{n} = long\n")
+    _refused_in_little_memory(tmp_path, target, text, _WHOLE, 300)
 
 
 def _refused_in_little_memory(

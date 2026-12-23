@@ -67,6 +67,6 @@ share one text. Project SQL for PostgreSQL, MySQL and DuckDB measures the `Text`
 literals of a statement before it builds it: when they alone pass the
 `sql_bytes` limit, or as bound values the `artifact_bytes` limit, the statement
 has the one blocker PIE-B1007 `sql_byte_limit_exceeded` or
-`artifact_byte_limit_exceeded`, where it could list others before. The default
-of a `lag` or `lead` is not part of that measure: only the finished SQL is
-measured with it.
+`artifact_byte_limit_exceeded`, where it could list others before. The measure
+holds the literal arguments of window functions, such as the default of a `lag`
+or `lead`, and on DuckDB the literals of outputs that its SQL drops.

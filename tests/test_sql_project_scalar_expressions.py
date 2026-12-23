@@ -836,9 +836,9 @@ def test_a_chain_of_mysql_float_operations_grows_by_one_guard_a_step(
 def test_a_mysql_quotient_where_no_let_names_its_operand_reads_an_earlier_query(
     tmp_path, joined, detail, header, dividend, operand
 ):
-    """QUALIFY reads no `let` whose value reads a parameter, nor beside a JOIN any computed
-    one, and a `let` with `capture` lines takes no `let`: a column of an earlier query, or
-    of a `let` block, holds the operand. An ORDER BY key names the whole quotient."""
+    """Without a JOIN, QUALIFY reads no `let` whose value reads a parameter, and a `let`
+    with `capture` lines takes no `let`: a column of an earlier query, or of a `let` block,
+    holds the operand. An ORDER BY key names the whole quotient."""
     columns = f"        from rows\n        select id, {dividend}, part = {operand}\n"
     columns = columns.replace("id, id,", "id,")
 
@@ -885,7 +885,7 @@ def test_a_mysql_quotient_where_no_let_names_its_operand_reads_an_earlier_query(
 """
     for target in TARGETS:
         named = document("let", target, qualify.format(lets, "part", one), "rows")
-        if header or joined:
+        if header and not joined:
             (unknown,) = named["diagnostics"]
             assert unknown["message"] == "Unknown QUALIFY reference: part"
         else:
@@ -2236,6 +2236,45 @@ def test_mysql_project_case_of_a_wide_lpad_names_two_ways(tmp_path):
             padded(f"{function}(text)"),
         ):
             _pad_item(tmp_path / function / str(len(way)), way)
+
+
+# One character more than the case functions of a MySQL route take.
+_PAST_CASE = 'lpad(text, 16777217, "0")'
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    ("body", "refused"),
+    [
+        (f"    select p = upper(coalesce({_PAST_CASE}, low))\n", True),
+        (f"    select p = lower({_PAST_CASE} if id > 1 else low)\n", True),
+        (f"    let v = coalesce(low, {_PAST_CASE})\n    select p = upper(v)\n", True),
+        (
+            f"    let v = coalesce(low, {_PAST_CASE})\n"
+            "    select p = upper(trim(coalesce(text, v)))\n",
+            True,
+        ),
+        ("    select p = upper(coalesce(text, low))\n", False),
+        (f"    select p = upper(nullif(low, {_PAST_CASE}))\n", False),
+        (f"    select p = coalesce({_PAST_CASE}, low)\n", False),
+    ],
+)
+def test_a_binding_beside_a_wide_text_leaves_the_width_that_is_proven(
+    tmp_path, target, body, refused
+):
+    """A width that waits for a binding is at least the one that its other operands have
+    already: `mysql_rows` can run no such `upper`, whatever it binds."""
+    item = probe.parameterized_fixture(
+        target, f"query result(low: Text):\n    from rows\n{body}"
+    )
+    _, data = probe.compile_case(tmp_path, item["source"], item["contract"])
+    document = json.loads(data)
+    refused = refused and target == "mysql"
+    assert document["status"] == ("BLOCKED" if refused else "VERIFIED"), document
+    assert [
+        (blocker["code"], blocker["subject"]["detail"])
+        for blocker in document.get("blockers", [])
+    ] == [("PIE-B1004", "text_case_result_bound_missing")] * refused
 
 
 def test_mysql_project_nested_lpad_grows_by_one_table_a_level(tmp_path):

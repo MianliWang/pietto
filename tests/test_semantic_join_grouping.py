@@ -4336,6 +4336,85 @@ def test_a_mixed_aggregate_join_checks_qualify_as_a_single_file_does(
     assert _mixed_parity_codes(tmp_path, text) == list(expected)
 
 
+_BY_ID = "    group by items.id\n"
+_ID_AND_COUNT = "        id = items.id\n        n = count()\n"
+
+
+@pytest.mark.parametrize("kind", ("left", "inner"))
+@pytest.mark.parametrize(
+    ("clauses", "select", "tail", "expected"),
+    (
+        (
+            _BY_ID,
+            f"{_ID_AND_COUNT}        w = rank() window(order by id)",
+            "",
+            ["PIE-S2335"],
+        ),
+        (
+            _BY_ID,
+            f"{_ID_AND_COUNT}        w = rank() window(partition by id order by n)",
+            "",
+            ["PIE-S2335"],
+        ),
+        (
+            _BY_ID,
+            f"{_ID_AND_COUNT}        w = lag(id) window(order by n)",
+            "",
+            ["PIE-S2335"],
+        ),
+        (
+            f"    let s = window(order by id)\n{_BY_ID}",
+            f"{_ID_AND_COUNT}        w = rank() window s",
+            "",
+            ["PIE-S2335"],
+        ),
+        (
+            _BY_ID,
+            _ID_AND_COUNT.rstrip(),
+            "    qualify rank() window(order by id) == 1\n",
+            ["PIE-S2335"],
+        ),
+        (
+            _BY_ID,
+            "        k = items.id\n        price = count()\n"
+            "        w = lag(price) window(order by price)",
+            "",
+            ["PIE-S2102", "PIE-S2102"],
+        ),
+        (
+            "    group by items.cat\n",
+            "        cat = items.cat\n        n = count()\n"
+            "        w = lag(cat) window(partition by cat order by n)",
+            "",
+            [],
+        ),
+    ),
+    ids=(
+        "order",
+        "partition",
+        "argument",
+        "named_window",
+        "hidden_window",
+        "field_of_one_input",
+        "output_of_its_field",
+    ),
+)
+def test_a_window_over_joined_groups_reads_no_ambiguous_name(
+    tmp_path: Path,
+    kind: str,
+    clauses: str,
+    select: str,
+    tail: str,
+    expected: list[str],
+) -> None:
+    """A bare name of an output that is also a field of the inputs: `check` refuses it in
+    a project as in a single file. A project let it pass, and its `emit-sql` refused the
+    lineage of the window."""
+
+    text = _WINDOW_MIXED.format(kind=kind, lets=clauses, select=select, order=tail)
+    assert _mixed_parity_codes(tmp_path, text) == expected
+
+
 @pytest.mark.parametrize("function", ("stddev", "count_distinct"))
 def test_a_mixed_aggregate_join_names_no_window_aggregates_it_refuses(
     tmp_path: Path, function: str

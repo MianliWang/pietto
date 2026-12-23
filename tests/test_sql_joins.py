@@ -2618,6 +2618,9 @@ _SITES = {
     "qualify": "left join r on lhs.id == r.id\n"
     + _NUMBER.format("a = lhs.id", "lhs.id, r.id")
     + f"    qualify n < 3 and {_BOTH}",
+    "qualify's let": f"left join r on lhs.id == r.id\n    let near = {_BOTH}\n"
+    + _NUMBER.format("a = lhs.id", "lhs.id, r.id")
+    + "    qualify n < 3 and near",
     "reader's qualify": _NUMBER.format("id", "id").lstrip()
     + f"    qualify n < 3 or {_READ}",
     "group test": "group by k\n    select k, c = sum(1 for o in group if "
@@ -2654,6 +2657,23 @@ def test_a_scalar_form_stands_wherever_a_join_query_has_a_condition(
     bound = policy == "bind_safe_literals"
     assert len(replayed(tmp_path, target, policy).slots) == len(doc["fixed_values"])
     assert bool(doc["fixed_values"]) == bound
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    ("let", "test"),
+    [("1", "near == n"), ("any(o.id == lhs.id for o in rhs)", "near and n == 1")],
+)
+def test_a_qualify_beside_a_join_reads_a_let_that_no_field_gives(
+    tmp_path, target, let, test
+):
+    body = (
+        f"{_LEFT}\n    let near = {let}\n"
+        + _NUMBER.format("a = lhs.id", "lhs.id, r.id")
+        + f"    qualify {test}\n"
+    )
+    doc = public(emit(tmp_path, target, body))
+    assert doc["status"] == "VERIFIED", doc
 
 
 def replayed(directory, target, policy):

@@ -15,6 +15,10 @@ query late_orders:
     select customer = customers.name, total = orders.total
 ```
 
+A `qualify` beside a JOIN also reads a `let` that computes its value, is a constant,
+holds an `any(...)` or reads a header parameter. A project refused it with PIE-S2332
+`Unknown QUALIFY reference`.
+
 The filter in an `on` stays there, so this LEFT JOIN returns every customer.
 The operand rules of each target are unchanged
 ([Emission rules](../project-package.md#emission-rules)). The `on` of a FULL JOIN
@@ -73,3 +77,6 @@ query that reads one of these or a JOIN, and it checks a call inside a larger
 SELECT item, such as `coalesce(first(x, order by day), 0)`. An order that may tie
 is PIE-S2104, as in a single file. Before, a project emitted such a query, and the
 database picked one of the tied rows.
+
+The `order by` inside `first`, `last` and `string_agg` takes the name of a `let`
+that names a field in a project too, which refused it with PIE-S2333.

@@ -7649,6 +7649,7 @@ pub fn verify_compiled_semantics(
                         obligation: bound_parameters
                             .is_none()
                             .then(|| "structural_count_interval".to_owned()),
+                        proven_characters: None,
                     }));
                 } else {
                     let bound_value = match &bound_parameters {

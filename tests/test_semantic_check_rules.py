@@ -540,6 +540,50 @@ def _checked_as(
     return json.loads(capsys.readouterr().out)
 
 
+_LAST_QUOTE = """
+shape Quote:
+    q_id: Int
+    q_at: Timestamp
+    q_price: Float
+    one_a_time = unique(q_id, q_at)
+
+source quotes: Quote = postgres.table("quotes")
+
+check c:
+    from quotes
+    let p = quotes
+    asof left join p on quotes.q_id == p.q_id and {}
+{}    select:
+        id = quotes.q_id
+        before = p.q_price
+    ensure before is None or before > 0.0
+"""
+
+
+@pytest.mark.parametrize("project", [False, True])
+@pytest.mark.parametrize(
+    ("time", "where", "expected"),
+    [
+        ("quotes.q_at >= p.q_at", "", []),
+        ("quotes.q_at >= p.q_at", "    where quotes.q_id > 1\n", []),
+        ("quotes.q_at >= p.q_at >= p.q_at", "", [("PIE-S2336", 29, 66)]),
+    ],
+    ids=["asof", "where", "chain"],
+)
+def test_a_check_of_a_select_reads_the_time_test_of_an_asof_join(
+    project: bool,
+    time: str,
+    where: str,
+    expected: list[tuple[str, int, int]],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The query that reads what the condition reads copies the whole JOIN: no node of the
+    copy is a second reading of an operand, as the middle one of a chain is."""
+    text = _LAST_QUOTE.format(time, where)
+    assert _found_in(project, tmp_path, text, capsys) == expected
+
+
 @pytest.mark.parametrize("mode", ["file", "schema 1", "schema 2"])
 @pytest.mark.parametrize("case", ["deep449", "probe452", "wide449"])
 def test_a_large_check_is_checked_as_the_same_query_is(

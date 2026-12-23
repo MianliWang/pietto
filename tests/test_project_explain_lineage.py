@@ -821,11 +821,20 @@ def test_the_check_of_a_wide_chain_keeps_one_set_for_each_column(
         field["representation"]["nullable"] = True
     contract["sources"] = [source]
     root = _project(tmp_path, {"m.pietto": text, "contract.json": json.dumps(contract)})
-    program = "import sys; from pietto.cli import main; sys.exit(main(sys.argv[1:]))"
-    output = tmp_path / "output.json"
+    program = (
+        "import sys\n"
+        "from pietto.cli import main\n"
+        "code = main(sys.argv[2:])\n"
+        "if sys.platform == 'linux':\n"
+        "    status = open('/proc/self/status').read()\n"
+        "    open(sys.argv[1], 'w').write(status.split('VmHWM:')[1].split()[0])\n"
+        "sys.exit(code)\n"
+    )
+    output, high = tmp_path / "output.json", tmp_path / "peak"
     code, peak = run_child(
         [
-            *(sys.executable, "-c", program, "emit-sql", "--project", str(root)),
+            *(sys.executable, "-c", program, str(high)),
+            *("emit-sql", "--project", str(root)),
             *("--module", "m.pietto", "--kind", "query", "--name", "q"),
             *("--dialect", "postgres", "--emission-contract", "contract.json"),
             *("--format", "json"),
@@ -833,6 +842,9 @@ def test_the_check_of_a_wide_chain_keeps_one_set_for_each_column(
         dict(os.environ),
         output,
     )
+    if sys.platform == "linux":
+        # The peak of `os.wait4` starts at the peak of the process that ran the child.
+        peak = int(high.read_text(encoding="utf-8"))
     assert (code, json.loads(output.read_bytes())["status"]) == (0, "VERIFIED")
     assert peak is None or peak < 1024 * 1024
 

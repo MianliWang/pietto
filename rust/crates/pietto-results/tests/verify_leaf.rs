@@ -200,6 +200,7 @@ fn verify_leaf_matches_oracle() {
             proven_int_range: None,
             binding: false,
             obligation: None,
+            proven_characters: None,
         };
         let leaf = field(a, "leaf");
         let canonical = ProjectResolvedType {
@@ -322,6 +323,7 @@ fn a_text_width_past_an_i64_is_no_observed_width() {
                 proven_int_range: None,
                 binding: false,
                 obligation: None,
+                proven_characters: None,
             }),
             None,
             &|| Ok(None),

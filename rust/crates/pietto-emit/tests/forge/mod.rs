@@ -1266,7 +1266,7 @@ graftable! {
     pietto_plan::_project::project_sql_emission_parameters::LiteralOrigin { value, export, terminal }
     pietto_plan::_project::project_sql_plan_literals::ProjectSQLFixedLiteralValue { r#ref, slot, tag, value }
     pietto_emit::_project::project_sql_emission_rows::StageColumn { position, name, terminal, realization, field, source_port, literal, scope, aggregate, window }
-    pietto_emit::_project::project_sql_emission_rows::Realization { tag, storage, nullable, domain, proven_int_range, binding, obligation }
+    pietto_emit::_project::project_sql_emission_rows::Realization { tag, storage, nullable, domain, proven_int_range, binding, obligation, proven_characters }
     pietto_plan::_project::project_sql_plan::ProjectSQLPlan { literal_policy, parameters, literal_sites, literal_slots, bind_uses, fixed_envelope, scope, bindings, sources, blocks, input_uses, source_ports, input_ports, all_exports, exports, projections, boundaries, expression_block_uses, captures, symbols, origins, demands, expression_sites, expressions, operands, stage_ports, let_values, filters, joins, join_inputs, join_ports, relationship_matches, join_tails, single_matches, single_match_proofs, aggregations, group_keys, aggregates, aggregate_projections, aggregate_risks, windows, window_uses, window_arguments, window_policies, window_projections, result_boundaries, result_ports, distincts, quotient_fields, orders, order_items, order_expressions, order_uses, hidden_order_requirements, result_limits, result_exports, set_bodies, set_operands, set_inputs, set_columns, values_bodies, values_columns, collects, unnests }
     pietto_plan::_project::project_sql_plan_expressions::ProjectSQLParameterRead { r#ref, site, value_type, expression, parameter }
 }

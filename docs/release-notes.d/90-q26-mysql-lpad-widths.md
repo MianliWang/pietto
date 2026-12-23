@@ -33,5 +33,8 @@ limit of 100,000 expression nodes. Other `lpad` SQL is the same as before.
 A MySQL project also takes longer texts elsewhere. `trim`, `substr`, `coalesce`,
 `nullif`, `max`, `min` and a conditional accept one that may pass 16,383 characters, such as a
 wide `lpad` or a long literal. `lower`, `upper`, `replace` and `concat` take one
-of up to 16,777,216 characters. An `intersect` or `except` refuses it with
-PIE-B1003 `set_text_width_limit_exceeded`.
+of up to 16,777,216 characters, also where a header parameter stands beside it. An
+`intersect` or `except` refuses it with PIE-B1003 `set_text_width_limit_exceeded`.
+
+A row of 16 MiB or more on `mysql_rows` is refused with PIE-R3004, as every row above
+`batch_bytes` is. `0.2.7` reported PIE-R3003 with a `ValueError`.
