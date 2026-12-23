@@ -30,6 +30,7 @@ pub mod group_by;
 pub mod habit_warnings;
 pub mod inline_functions;
 pub mod join_fanout;
+pub mod join_rows;
 pub mod joins;
 pub mod let_bindings;
 pub mod model;

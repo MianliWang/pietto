@@ -47,6 +47,8 @@ mod forge_l5fp_sem2;
 mod forge_l5fx_sem;
 #[path = "generators_gate.rs"]
 mod generators_gate;
+#[path = "join_rows.rs"]
+mod join_rows;
 #[path = "let_scopes.rs"]
 mod let_scopes;
 #[path = "relations.rs"]

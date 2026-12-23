@@ -642,17 +642,6 @@ impl ProjectJoinConditionReference {
     }
 }
 
-fn semantic_leaf(leaf: &NameExprOrDottedNameExpr) -> pietto_semantic::py::NameExprOrDottedNameExpr {
-    match *leaf {
-        NameExprOrDottedNameExpr::NameExpr(id) => {
-            pietto_semantic::py::NameExprOrDottedNameExpr::NameExpr(id)
-        }
-        NameExprOrDottedNameExpr::DottedNameExpr(id) => {
-            pietto_semantic::py::NameExprOrDottedNameExpr::DottedNameExpr(id)
-        }
-    }
-}
-
 /// py: `_project/project_join_conditions.py:460`
 ///
 /// An ON read without one target, named as a single file names it.
@@ -668,7 +657,7 @@ pub fn _reference_diagnostic(
     let mut message = format!(
         "JOIN ON reference is {}: {}",
         state.value(),
-        semantic_joins::_text(ast, &semantic_leaf(&reference.expression))
+        semantic_joins::_text(ast, &reference.expression)
     );
     let names: Vec<String> = reference
         .candidates

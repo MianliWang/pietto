@@ -698,19 +698,6 @@ pub fn resolve_project_joined_namespace_reference(
     }
 }
 
-fn _semantic_leaf(
-    leaf: &NameExprOrDottedNameExpr,
-) -> pietto_semantic::py::NameExprOrDottedNameExpr {
-    match *leaf {
-        NameExprOrDottedNameExpr::NameExpr(id) => {
-            pietto_semantic::py::NameExprOrDottedNameExpr::NameExpr(id)
-        }
-        NameExprOrDottedNameExpr::DottedNameExpr(id) => {
-            pietto_semantic::py::NameExprOrDottedNameExpr::DottedNameExpr(id)
-        }
-    }
-}
-
 /// The one visible field of `namespace` that a joined read resolving to no field may mean
 /// (`near_name`), written as the read qualifies it; none for a bare name two inputs have.
 pub fn near_joined_read(
@@ -791,7 +778,7 @@ pub fn joined_read_diagnostic(
         "PIE-S2335",
         &format!(
             "Ambiguous field: {}; write {}",
-            semantic_joins::_text(ast, &_semantic_leaf(leaf)),
+            semantic_joins::_text(ast, leaf),
             semantic_joins::_or_names(&names)
         ),
     )

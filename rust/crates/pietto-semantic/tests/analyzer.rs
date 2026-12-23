@@ -320,6 +320,44 @@ fn composed_fanout_diagnostics(dump: &str, cell: &str, lines: &[&str]) -> Option
     ])
 }
 
+/// The script whose single-file aggregates now also have a project's outer JOIN proof.
+pub(crate) const OUTER_JOIN_SCRIPT: &str = "inline/4afd0fdb63170420.pietto";
+
+/// A recorded diagnostic of [`OUTER_JOIN_SCRIPT`] as the fan-out rule now reports it: None where
+/// the proof of a project admits the aggregate (three RIGHT JOINs whose own input, and the
+/// source that it matches by a key, are all the aggregate needs), and with the remedy a project
+/// names for the FULL JOIN of `fr8`, whose own rows the aggregate reads.
+pub(crate) fn outer_join_diagnostic(diagnostic: &str, line: u32) -> Option<String> {
+    match line {
+        246 | 252 | 271 => None,
+        228 => Some(diagnostic.replacen(
+            "JOIN c; use",
+            "JOIN c; read no row that JOIN c keeps without a match, use",
+            1,
+        )),
+        _ => Some(diagnostic.to_owned()),
+    }
+}
+
+fn outer_join_diagnostics(dump: &str, cell: &str, lines: &[&str]) -> Option<Vec<String>> {
+    if dump.strip_suffix(".ast.json") != Some(OUTER_JOIN_SCRIPT) || cell != "A a" {
+        return None;
+    }
+    let mut kept = Vec::new();
+    for item in lines {
+        // "A a INDEX CODE|severity|message|path|LINE:...": the index counts the diagnostics.
+        let text = item.splitn(4, ' ').nth(3)?;
+        let line = text.rsplit('|').nth(1)?.split(':').next()?.parse().ok()?;
+        let text = if text.starts_with("PIE-S2381|") {
+            outer_join_diagnostic(text, line)
+        } else {
+            Some(text.to_owned())
+        };
+        kept.extend(text.map(|text| format!("A a {:05} {text}", kept.len())));
+    }
+    Some(kept)
+}
+
 /// These single-file cells gained direct-column DISTINCT. Only the named
 /// clause changes: one inline script has a second, still ineligible DISTINCT.
 fn distinct_diagnostics(dump: &str, cell: &str, lines: &[&str]) -> Option<Vec<String>> {
@@ -480,7 +518,8 @@ fn analyzer_matches_the_oracle() {
             let mut want: Vec<&str> = cells.get(cell).cloned().unwrap_or_default();
             want.sort_unstable();
             let revised = distinct_diagnostics(dump, cell, &want)
-                .or_else(|| composed_fanout_diagnostics(dump, cell, &want));
+                .or_else(|| composed_fanout_diagnostics(dump, cell, &want))
+                .or_else(|| outer_join_diagnostics(dump, cell, &want));
             if let Some(lines) = &revised {
                 want = lines.iter().map(String::as_str).collect();
             }

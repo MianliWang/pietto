@@ -7696,19 +7696,24 @@ reads both names as one value of the key (see below).
   call there, adds the JOIN's own input in this way; both spellings prove the
   same. In an INNER JOIN's `on` it may also add an earlier input, such as the
   FROM input when the equality matches its key to the JOIN's input.
-- A LEFT JOIN's `on` adds an earlier input whose key it matches, and a RIGHT
-  JOIN's `on` adds its own input, only for a `count`, `sum`, `avg` or
-  `stddev` whose argument is a field, or a `let` name of one, of an input the
-  JOIN NULL-extends (the LEFT JOIN's own input; an earlier input of the RIGHT
-  JOIN), or of an input whose INNER or LEFT JOIN `on` equates one of its
-  fields with a field of such an input, which then finds no match either.
-  Such an aggregate skips the one row the JOIN keeps for each row without a
-  match, where the match does not hold. So
+- A RIGHT JOIN's `on` also adds an earlier input whose key it matches: a row
+  that this JOIN keeps without a match has only None there. So
+  `from customers right join orders on orders.customer_id == customers.id`
+  grouped by `customers.region` admits `sum(orders.amount)`.
+- A LEFT JOIN's `on` adds an earlier input whose key it matches, and the `on`
+  of a RIGHT or FULL JOIN adds that JOIN's own input, only for an aggregate
+  that reads none of the rows the JOIN keeps there without a match, where the
+  match does not hold: the LEFT JOIN's rows without its own input, and the
+  RIGHT or FULL JOIN's rows without an earlier one. Pietto decides this from
+  values, by the one proof that single files and projects share (below): the
+  argument, a field or an expression, is None in those rows, WHERE is never
+  true there, or a later JOIN drops them. So
   `from customers left join orders on orders.customer_id == customers.id`
   grouped by `customers.region` admits `sum(orders.amount)`,
-  `count(orders.id)` and `avg(orders.amount)`, and the RIGHT spelling
-  `from orders right join customers on ...` admits `sum(orders.amount)`;
-  adding `left join items on items.order_id == orders.id` also admits
+  `sum(-orders.amount)`, `count(orders.id)` and `avg(orders.amount)`, and the
+  spellings `from orders right join customers on ...` and
+  `from orders full join customers on ...` admit them too; adding
+  `left join items on items.order_id == orders.id` to the first also admits
   `sum(items.qty)`. An argument that is not None there, as
   `count(coalesce(orders.amount, 0))` or `count(customers.id)`, is
   refused.
@@ -7722,14 +7727,14 @@ reads both names as one value of the key (see below).
   and `is not None` adds nothing either.
 
 The set must then contain the FROM input and every JOIN input; the relation of
-an `any` or `not any` filter is never one. FULL and CROSS JOINs add no
-dependencies, a RIGHT JOIN adds only the one above, and neither does an
-equality or a call under `or` or `not`. Keys are taken from source shapes and
-from the GROUP BY keys of a grouped table or query, never inferred through
-other tables or queries. Outer NULL extension does not justify a FULL
-dependency: one NULL left part may match several preserved rows. Group
-protection uses the source's never-None key so a NULL-extended part remains
-one fixed value within a group.
+an `any` or `not any` filter is never one. A CROSS JOIN adds no dependency,
+and neither does an equality or a call under `or` or `not`. Keys are taken
+from source shapes and from the GROUP BY keys of a grouped table or query,
+never inferred through other tables or queries. A FULL JOIN whose `on` matches
+the key of an earlier input adds that input only in rows that a later INNER or
+RIGHT JOIN matched by a key of the FULL JOIN's own input, as described for
+projects below. Group protection uses the source's never-None key so a
+NULL-extended part remains one fixed value within a group.
 
 PIE-S2381 names the JOINs that may repeat the aggregate's rows, as a
 project's PIE-S2333 does, and the remedies that can close the rule: matching a
@@ -7739,14 +7744,12 @@ filters rows, or aggregating in a separate query first. Every PIE-S2381 message
 then names the two-level route below, whatever its remedies; a project's
 PIE-S2333 cause does not name it, but the same route closes it. Where the `on` of a
 LEFT JOIN already matches the key of an earlier input, or that of a RIGHT
-JOIN the key of its own input, the missing piece is not the key: the
+or FULL JOIN the key of its own input, the missing piece is not the key: the
 aggregate reads the rows that JOIN keeps without a match, and the remedy says
 ``read no row that JOIN orders keeps without a match`` instead. Where the
-aggregate already reads none of those rows (its argument is a field of an
-input that is None on each of them, also through a later FULL JOIN's `on`),
-the missing piece is a proof a single file does not make, and the input is
-not named. A single file does not name an input whose key only the `on` of
-FULL JOINs, or of RIGHT JOINs from their own inputs, matches; it then names
+aggregate already reads none of those rows, another JOIN repeats its rows, and
+a single file does not name that input. An input whose key only the `on` of
+FULL JOINs after it matches is not named either; the refusal then names
 only the last two remedies. In both modes, a LEFT JOIN whose input WHERE
 keeps NULL-extended on every row (`where payments.id is None`) is not named as
 repeating, and its `on` does not count as matching a key: with
@@ -7863,8 +7866,10 @@ outputs. ORDER BY after an ungrouped aggregate is PIE-S2334 even when fan-out
 is safe. This rule does not widen the existing aggregate argument/type domain
 or any window contract beyond the admitted window families.
 
-In an explicit-module project, an aggregate over one input must not silently
-count that input several times because another JOIN side can match repeatedly.
+The proofs that follow hold in a single file too, but where the text names a
+project alone. In an explicit-module project, an aggregate over one input must
+not silently count that input several times because another JOIN side can match
+repeatedly.
 Every boundary that can multiply its rows needs the existing exact fan-out proof.
 An all-non-null unique group key of the other side can supply a group proof;
 a mandatory positive equality to a matching declared unique key can supply a
@@ -7973,7 +7978,7 @@ such arithmetic without a range proof. A project takes nothing else from
 WHERE and HAVING.
 Where a FULL JOIN's `on` already matches the
 key of an earlier input,
-which nothing proves, a refusal names only the last two remedies; where it
+which proves nothing by itself, a refusal names only the last two remedies; where it
 matches the key of its own input, it names the rows that JOIN keeps without a
 match, as for RIGHT. A single file matches the keys
 a source's shape declares and the GROUP BY keys of a grouped table or query. A project takes these
@@ -8032,6 +8037,25 @@ or a later JOIN drops them). One that reads only such rows, because WHERE is
 never true where the right input's never-None fields are not None (as in
 `where orders.id is None`), reads one row per left row, so its left side
 determines the right input.
+
+A FULL JOIN keeps the rows without a match of both sides, so its `on` matching
+a key of an earlier input proves nothing by itself: several of its own rows may
+stand beside one all-`None` left part. Where the `on` of a later INNER or
+RIGHT JOIN matches a key of the FULL JOIN's own input, that input is not
+`None` in the rows it matched, so there the match holds. After
+`from customers full join orders on orders.customer_id == customers.id` and
+`inner join items on items.order_id == orders.id`, `sum(items.qty)` grouped by
+`customers.region` is accepted; the JOINs between the two must each give a
+left row at most one row.
+
+One `on` may tie its JOIN's input to two earlier inputs, a JOIN triangle. In a
+row that an INNER or RIGHT JOIN matched, each key match holds by itself, so
+after `from items`, `cross join customers` and
+`inner join orders on items.order_id == orders.id and orders.customer_id == customers.id`
+an item has one order, and that order one customer: `sum(items.qty)` is
+accepted, while `sum(orders.amount)`, which the items repeat, is refused. A
+LEFT JOIN with this `on` keeps an item without such an order beside every
+customer, so `sum(items.qty)` over it is refused.
 
 `count()` counts joined rows and needs no input-row fan-out proof, and neither
 do `min`, `max` and `count_distinct`, which depend only on the set of values

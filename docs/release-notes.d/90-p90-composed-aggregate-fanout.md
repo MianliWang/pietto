@@ -21,12 +21,10 @@ alone, and a failure is PIE-S2381 at that aggregate with the message of the
 plain aggregate, such as `sum(ord.cid)` alone. `count()`, `min`, `max` and
 `count_distinct` stay exempt there. This is a correctness repair: a program
 that `emit-sql` wrote before may now fail `check`, also where the rule's
-proof falls short and the result was right, as for the plain aggregate,
-such as after a FULL JOIN that matches a key. In a generated corpus of
-40,952 single-file relations, 28 right programs are newly refused: 20 that
-projects refuse too, with PIE-S2333, and 8 FULL JOIN programs that projects
-admit. In a single file, the plain aggregates of all 28 were already
-refused.
+proof falls short and the result was right, as for the plain aggregate. In a
+generated corpus of 40,952 single-file relations, 20 right programs are newly
+refused. Projects refuse them too, with PIE-S2333, and in a single file their
+plain aggregates were already refused.
 
 A program that `check` already refused may now also report PIE-S2381 at such
 an aggregate, beside the other errors of its relation, as the plain aggregate

@@ -1964,6 +1964,14 @@ pub type _Dependency = (
     crate::_project::project_completed_semantics::_Factors,
 );
 
+/// One refused aggregate of `_fanout_clause`: the factors it reads, its own dependencies and the
+/// positions of its `unmatched_only_joins`.
+type _Seed = (
+    _Factors,
+    Vec<_Dependency>,
+    std::collections::BTreeSet<usize>,
+);
+
 /// py: `_project/project_completed_semantics.py:1359`
 pub const _REPEATED_ROWS: &str = "an aggregate may read rows that a JOIN repeats";
 
@@ -1998,25 +2006,35 @@ pub fn _fanout_clause(
     let joins = &region.region.joins;
     let final_grain = &first.final_grain;
     let r#final: _Factors = final_grain.active.iter().cloned().collect();
-    // Each refused aggregate's seed with the dependencies only it may use.
-    let seeds: Vec<(_Factors, Vec<_Dependency>)> = risky
-        .iter()
-        .map(|linkage| {
-            let own = crate::_project::project_joined_aggregation::orphan_free_dependencies(
-                ast,
-                &linkage.aggregate,
-            )?
+    // Each refused aggregate's seed with the dependencies only it may use and the LEFT JOINs
+    // that keep every row it reads without a match (`unmatched_only_joins`); without
+    // `unmatched_only`, as though there were none of these.
+    let seeds_of = |unmatched_only: bool| -> Result<Vec<_Seed>, pyvalue::PyError> {
+        use crate::_project::project_joined_aggregation as aggregation;
+        risky
             .iter()
-            .map(|fact| {
-                (
-                    fact.determinants.iter().cloned().collect(),
-                    fact.dependents.iter().cloned().collect(),
-                )
+            .map(|linkage| {
+                let aggregate = &linkage.aggregate;
+                let own = aggregation::own_dependencies(ast, aggregate, unmatched_only)?
+                    .iter()
+                    .map(|fact| {
+                        (
+                            fact.determinants.iter().cloned().collect(),
+                            fact.dependents.iter().cloned().collect(),
+                        )
+                    })
+                    .collect();
+                let unmatched = if unmatched_only {
+                    aggregation::unmatched_only_joins(ast, aggregate)?
+                } else {
+                    BTreeSet::new()
+                };
+                let seed = linkage.combined_seed.factors.iter().cloned().collect();
+                Ok((seed, own, unmatched))
             })
-            .collect();
-            Ok((linkage.combined_seed.factors.iter().cloned().collect(), own))
-        })
-        .collect::<Result<_, pyvalue::PyError>>()?;
+            .collect()
+    };
+    let seeds = seeds_of(true)?;
     let closure =
         |factors: &_Factors, extra: &[_Dependency]| -> Result<_Factors, pyvalue::PyError> {
             let mut current = factors.clone();
@@ -2197,7 +2215,7 @@ pub fn _fanout_clause(
             .iter()
             .flat_map(|name| inputs[name.as_str()].1.iter().cloned())
             .collect();
-        for (seed, own) in &seeds {
+        for (seed, own, _) in &seeds {
             if !r#final.is_subset(&closure(&seed.union(&protected).cloned().collect(), own)?) {
                 return Ok(false);
             }
@@ -2247,41 +2265,58 @@ pub fn _fanout_clause(
         picked.clear();
     }
 
-    let mut repeating = Vec::new();
-    for join in joins {
-        if disconnected.iter().any(|item| Arc::ptr_eq(item, join)) {
-            if risky
-                .iter()
-                .flat_map(|linkage| &linkage.multiplicity_exposures)
-                .any(|exposure| Arc::ptr_eq(&exposure.join, join))
-            {
-                repeating.push(join);
-            }
-            continue;
-        }
-        'edges: for (_, source, target) in
-            edges.iter().filter(|(edge, _, _)| Arc::ptr_eq(edge, join))
-        {
-            if source.is_empty() || target.is_empty() {
+    // The JOINs that may repeat what these aggregates read, and whether one that matches
+    // nothing is left out.
+    let repeating_joins = |seeds: &[_Seed]| -> Result<(Vec<&Arc<Join>>, bool), pyvalue::PyError> {
+        let (mut repeating, mut left_out) = (Vec::new(), false);
+        for (position, join) in joins.iter().enumerate() {
+            if disconnected.iter().any(|item| Arc::ptr_eq(item, join)) {
+                if risky
+                    .iter()
+                    .flat_map(|linkage| &linkage.multiplicity_exposures)
+                    .any(|exposure| Arc::ptr_eq(&exposure.join, join))
+                {
+                    repeating.push(join);
+                }
                 continue;
             }
-            // An INNER or LEFT JOIN whose `on` matches a unique key of its target joins each
-            // row it reads at most once: it repeats none of the rows the aggregate reads on its
-            // earlier side. A RIGHT or FULL JOIN also keeps target rows without a match.
-            let at_most_one = matches!(join.kind, AuthoredJoinKind::Inner | AuthoredJoinKind::Left)
-                && crate::_project::project_current_joins::current_forward_at_most_one(
-                    &join.condition,
-                );
-            for (seed, own) in &seeds {
-                let reached = closure(seed, own)?;
-                let (read_source, read_target) =
-                    (source.is_subset(&reached), target.is_subset(&reached));
-                if read_source != read_target && !(read_source && at_most_one) {
-                    repeating.push(join);
-                    break 'edges;
+            'edges: for (_, source, target) in
+                edges.iter().filter(|(edge, _, _)| Arc::ptr_eq(edge, join))
+            {
+                if source.is_empty() || target.is_empty() {
+                    continue;
+                }
+                // An INNER or LEFT JOIN whose `on` matches a unique key of its target joins each
+                // row it reads at most once: it repeats none of the rows the aggregate reads on
+                // its earlier side. A RIGHT or FULL JOIN also keeps target rows without a match.
+                let at_most_one =
+                    matches!(join.kind, AuthoredJoinKind::Inner | AuthoredJoinKind::Left)
+                        && crate::_project::project_current_joins::current_forward_at_most_one(
+                            &join.condition,
+                        );
+                for (seed, own, unmatched_only) in seeds {
+                    let reached = closure(seed, own)?;
+                    let (read_source, read_target) =
+                        (source.is_subset(&reached), target.is_subset(&reached));
+                    if read_source != read_target && !(read_source && at_most_one) {
+                        if unmatched_only.contains(&position) {
+                            left_out = true;
+                            continue;
+                        }
+                        repeating.push(join);
+                        break 'edges;
+                    }
                 }
             }
         }
+        Ok((repeating, left_out))
+    };
+    let (mut repeating, left_out) = repeating_joins(&seeds)?;
+    // A JOIN that matches nothing repeats at most its own row of NULLs. Where no other JOIN is
+    // named, these aggregates are judged again without the rule that any input determines that
+    // row, so it is named only for one that reads the row.
+    if repeating.is_empty() && left_out {
+        (repeating, _) = repeating_joins(&seeds_of(false)?)?;
     }
     let repeated: Vec<String> = repeating
         .iter()
@@ -2299,17 +2334,8 @@ pub fn _fanout_clause(
         // its own input), the match holds only on rows the JOIN matched: the aggregate reads the
         // rows it keeps without a match. Nothing proves a FULL JOIN's match of an earlier
         // input's key, so an input only such JOINs match is not named. A LEFT JOIN that keeps
-        // every row a refused aggregate reads without a match (`unmatched_only_joins`) matches
-        // nothing there and proves no key.
-        let mut unmatched_only = BTreeSet::new();
-        for linkage in risky {
-            unmatched_only.extend(
-                crate::_project::project_joined_aggregation::unmatched_only_joins(
-                    ast,
-                    &linkage.aggregate,
-                )?,
-            );
-        }
+        // every row a refused aggregate reads without a match matches nothing there and proves
+        // no key.
         let mut to_match: Vec<String> = Vec::new();
         let mut unmatched: BTreeSet<usize> = BTreeSet::new();
         for name in &picked {
@@ -2319,7 +2345,7 @@ pub fn _fanout_clause(
                 .iter()
                 .enumerate()
                 .filter(|(position, join)| {
-                    !unmatched_only.contains(position)
+                    !seeds.iter().any(|(_, _, only)| only.contains(position))
                         && join
                             .condition
                             .key_matches

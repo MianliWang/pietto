@@ -1642,6 +1642,31 @@ def test_an_aggregate_over_one_source_checks_no_declared_key(
     assert got == [{"ok": True, "n": 2}]
 
 
+def test_a_sum_over_a_join_triangle_reads_each_order_once(tmp_path: Path) -> None:
+    """One `on` that ties the JOIN's input to two earlier ones gives an order
+    one customer and that customer one buyer, though every buyer stands
+    beside every order before it."""
+    pa = _engine()
+    body = (
+        "table result:\n    from orders\n    cross join buyers\n"
+        "    inner join customers on orders.amount == customers.id "
+        "and customers.id == buyers.id\n"
+        "    select:\n        total = sum(orders.amount)\n"
+        "        n = count(orders.id)\n"
+    )
+    query = joined(tmp_path / "p", body)
+    handle = execution.execute(
+        query,
+        route="duckdb_arrow",
+        access=_inputs(pa, "orders", "customers"),
+        premise=None,
+    )
+    with handle as result:
+        rows = [r for batch in result for r in pa.record_batch(batch).to_pylist()]
+    amounts = [o[1] for o in ROWS if o[1] in {c[0] for c in CUSTOMERS}]
+    assert rows == [{"total": sum(amounts), "n": len(amounts)}]
+
+
 def _joined_result(pa: Any, query: Any, access: Any) -> list[Any]:
     handle = execution.execute(
         query,

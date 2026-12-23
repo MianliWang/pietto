@@ -5470,7 +5470,7 @@ pub fn _current_orphan_dependencies(
         &joins,
         &mut |nulls, maybe| unread.unread(ast, nulls, maybe),
         &mut grouped_holder,
-        Some(&mut |nulls, maybe| held.held(ast, nulls, maybe)),
+        &mut |nulls, maybe| held.held(ast, nulls, maybe),
     )
 }
 

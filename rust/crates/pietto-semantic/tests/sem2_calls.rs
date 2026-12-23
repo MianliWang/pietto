@@ -978,6 +978,7 @@ fn replay_join_fanout(doc: &Doc, args: &Value, out: &Value) -> (String, String) 
         &info,
         &type_symbols,
         &schemas,
+        &IndexMap::new(),
         &lets,
         &expansions,
         &calls,
@@ -1973,6 +1974,21 @@ fn composed_fanout(source: &str, name: &str, expected: &str, actual: &str) -> bo
             )
 }
 
+/// A call of `analyzer::OUTER_JOIN_SCRIPT` that the fan-out rule now answers with a project's
+/// proof of its outer JOINs.
+fn outer_join_fanout(source: &str, name: &str, expected: &str, actual: &str) -> bool {
+    let line = |text: &str| {
+        let (_, rest) = text.split_once(", line=")?;
+        rest.split_once(',')?.0.parse().ok()
+    };
+    source == crate::analyzer::OUTER_JOIN_SCRIPT
+        && name == "join_fanout.join_fanout_diagnostics"
+        && line(expected).is_some_and(|line| {
+            crate::analyzer::outer_join_diagnostic(expected, line)
+                .map_or(actual == "[]", |text| text == actual)
+        })
+}
+
 fn replay_calls() {
     let only = std::env::var("PIETTO_SEM_ONLY").ok();
     let data = vectors::oracle_text("PIETTO_SEM_CALLS", "sem2_calls.jsonl.zst");
@@ -2017,7 +2033,10 @@ fn replay_calls() {
                     (String::from("(no panic)"), format!("panic: {message}"))
                 }
             };
-            if expected == actual || composed_fanout(&source, &name, &expected, &actual) {
+            if expected == actual
+                || composed_fanout(&source, &name, &expected, &actual)
+                || outer_join_fanout(&source, &name, &expected, &actual)
+            {
                 entry.1 += 1;
                 if expected != "[]" && expected != "[] []" {
                     entry.2 += 1;

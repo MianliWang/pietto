@@ -116,11 +116,7 @@ pub enum NameExprOrCallExpr {
     CallExpr(pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::CallExpr>),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum NameExprOrDottedNameExpr {
-    NameExpr(pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::NameExpr>),
-    DottedNameExpr(pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::DottedNameExpr>),
-}
+pub use pietto_semantic::py::NameExprOrDottedNameExpr;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProjectAggregateResultFactOrProjectAggregateLeafFact {

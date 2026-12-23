@@ -3162,3 +3162,36 @@ contracts name the text columns that ordinary schemas use. The
   pinned versions, once a comparison with the integration host has passed.
   The owner approved this in the same answer. Their results are development
   evidence only, never Gate 2 or CI.
+
+## One outer-JOIN proof for single files and projects, 2026-12-21
+
+The owner approved decision sheet v4, Q40, option A, on 2026-12-21 in
+Toronto (recorded 2026-12-22T03:54:20Z): "approve all your recommendations".
+
+- A single file keeps its own proof that an aggregate over JOIN rows reads
+  each input row once, and takes beside it the whole proof that projects
+  use, for plain and composed aggregates alike: an aggregate of the many side
+  of a FULL JOIN, of an expression over the many side of a LEFT or RIGHT JOIN,
+  and of the own side of a RIGHT JOIN. Both modes run one function,
+  `orphan_free_dependencies` of `pietto-semantic`.
+- Projects take the JOIN triangle that only single files admitted: one `on`
+  that ties the JOIN's input to two earlier ones, each through a key. The
+  same function also gives them the own side of a FULL JOIN where a later INNER
+  or RIGHT JOIN equates a key of it with a key of its own input.
+- The modes still differ where the proof comes from something only one of
+  them reads. An aggregate over an asof JOIN, one whose proof is a relationship
+  call in WHERE, and some of a one-row query after an outer JOIN, such as a
+  LEFT JOIN whose input WHERE keeps None, stay with single files. One whose
+  proof is a unique key that a query passes on, or that a query gives one row,
+  stays with projects.
+- The rule stays conservative. An aggregate of the side that a JOIN repeats
+  and an `on` that matches no unique key stay refused in both modes, and no
+  "group key fixes the multiplicity" rule is added: D73.11 is unchanged.
+- This replaces, in "Single-file JOIN MVP — approved scope (2026-10-20)",
+  the sentence that RIGHT, FULL and an `on` by itself give no dependency
+  (`RIGHT/FULL、CROSS 与纯 ON 不提供依赖`); a CROSS JOIN still gives none. The
+  other sentences of that entry stand, as D76.05 (b) does: a composed
+  aggregate means what the two-query route gives.
+- It ships in the same `0.2.x` release as the check of aggregates inside a
+  composition (K5), so no release refuses the FULL JOIN programs that K5
+  alone would refuse.

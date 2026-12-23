@@ -604,6 +604,7 @@ fn fanout_codes(
         &model.relation_joins[query],
         &model.type_symbols,
         &model.source_row_schemas,
+        &model.relation_row_schemas,
         &indexmap::IndexMap::new(),
         &model.type_expansions,
         &[call],

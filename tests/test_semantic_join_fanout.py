@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+import time
 
 import pytest
 
@@ -183,6 +184,28 @@ query fa14:
     inner join b2 on ord_cust(b2, cust) and b2.id != 5
     select:
         mn = min(b2.id)
+query fa15:
+    from customers
+    let r = regions
+    inner join r on r.id >= customers.region_id
+    let o = orders
+    right join o on order_customer(o, customers)
+    group by r.id
+    select:
+        rid = r.id
+        n = count(o.id)
+query fa16:
+    from cust
+    let b2 = cust
+    right join b2 on referral(b2, cust)
+    select:
+        n = count(b2.id)
+query fa17:
+    from orders_x
+    let c = customers
+    right join c on ox_customer(orders_x, c)
+    select:
+        n = count(c.id)
 query fr1:
     from customers
     let o = orders
@@ -254,22 +277,6 @@ query fr9:
     cross join w
     select:
         n = count(customers.vip or w.rush)
-query fr10:
-    from customers
-    let r = regions
-    inner join r on r.id >= customers.region_id
-    let o = orders
-    right join o on order_customer(o, customers)
-    group by r.id
-    select:
-        rid = r.id
-        n = count(o.id)
-query fr14:
-    from cust
-    let b2 = cust
-    right join b2 on referral(b2, cust)
-    select:
-        n = count(b2.id)
 query fr15:
     from customers
     let o = orders_x
@@ -283,12 +290,6 @@ query fr16:
     inner join l on ship_order(ships, l)
     select:
         n = count(ships.id)
-query fr17:
-    from orders_x
-    let c = customers
-    right join c on ox_customer(orders_x, c)
-    select:
-        n = count(c.id)
 query count_only:
     from orders
     let r = regions
@@ -467,6 +468,9 @@ _ADMITTED = (
     "fa12",
     "fa13",
     "fa14",
+    "fa15",
+    "fa16",
+    "fa17",
     "count_only",
     "chain_admitted",
     "let_admitted",
@@ -488,8 +492,10 @@ def test_an_aggregate_whose_inputs_determine_every_input_row_is_admitted(
     joined side (fa4 and a chain). Strict group keys (fa3, fa7, fa8 and a
     renamed key), `count()` (fa1, fa5), `let` arguments, and the hidden SEMI
     or ANTI JOIN of a JOIN-prefix `[not] any` (fa12, semi_not_factor), which
-    repeats no row, need no proof. A `string_agg` value that reads customers
-    passes whatever its internal `order by` key reads."""
+    repeats no row, need no proof. A RIGHT `on` proves the earlier rows whose
+    key it matches for an aggregate of the joined side (fa15, fa16, fa17). A
+    `string_agg` value that reads customers passes whatever its internal
+    `order by` key reads."""
 
     assert fanout.fanout(query) == ()
 
@@ -539,27 +545,21 @@ _REFUSED = (
     # A query carries no declared key in a single file.
     ("fr4", "count(orders.id)", _repeated("JOIN c")),
     ("fr5", "sum(orders.amount)", _repeated("JOIN t")),
-    # A RIGHT call proves its own input only where its earlier side is not
-    # NULL-extended: a NULL-extended row of one side determines no row of the
-    # other, and these aggregates read such rows.
+    # A RIGHT or FULL call proves its own input only where its earlier side is
+    # not NULL-extended: a NULL-extended row of one side determines no row of
+    # the other, and these aggregates read such rows.
     ("fr6", "count(r.id)", _repeated("JOIN c and JOIN r", _unmatched("JOIN c"))),
     ("fr7", "count(r.id)", _repeated("JOIN c", _unmatched("JOIN c"))),
-    # A single file proves nothing from a FULL call, so it names no input.
-    ("fr8", "count(r.id)", _repeated("JOIN c", _OTHERS)),
+    ("fr8", "count(r.id)", _repeated("JOIN c", _unmatched("JOIN c"))),
     (
         "fr9",
         "count(customers.vip or w.rush)",
         _repeated("JOIN r", _unmatched("JOIN r")),
     ),
-    # A single file proves nothing from a RIGHT JOIN's match of an earlier
-    # input's key, so that input is not named.
-    ("fr10", "count(o.id)", _repeated("JOIN r and JOIN o", _OTHERS)),
-    ("fr14", "count(b2.id)", _repeated("JOIN b2", _OTHERS)),
     # A nullable key protects no group, and the equality matches no key of o.
     ("fr15", "count(customers.id)", _repeated("JOIN o", _match("o"))),
     # A composite key covered only in part.
     ("fr16", "count(ships.id)", _repeated("JOIN l", _match("l"))),
-    ("fr17", "count(c.id)", _repeated("JOIN c", _OTHERS)),
     ("chain_refused", "count(r.id)", _repeated("JOIN r", _match("orders"))),
     # The argument reads r through two `let` names, and the group key is a
     # renamed field that is no key (the equality matches no key of customers).
@@ -831,10 +831,7 @@ def test_ordered_value_key_cannot_prove_the_value_is_not_repeated(
 # Where both modes refuse an aggregate for fan-out, the single-file message is
 # the project's cause clause: the JOINs that repeat its rows and the inputs
 # whose keys the remedy matches; the project accepts the refusals in which
-# single files are stricter. A project proves a FULL JOIN's own input for an
-# aggregate that reads no row it keeps without a match, which a single file
-# does not, so there the single file names only the other remedies.
-_SINGLE_REMEDY = {"fr8": _OTHERS}
+# single files are stricter.
 _SAME_REMEDY = (
     ("fr1", "JOIN o", _match("o")),
     ("fr2", "JOIN c", _match("orders")),
@@ -857,11 +854,10 @@ _SAME_REMEDY = (
     ("ordered_from_value", "JOIN o", _match("o")),
     ("delimiter_from_customer", "JOIN r", _match("customers")),
 )
-# The project proves RIGHT JOINs and JOINs to a query that the bounded
-# single-file rule deliberately leaves unproven; it carries the key of
-# customers through the query `named_customers`, which the hand-written
-# equality of fr4 matches.
-_STRICTER = ("fr4", "fr5", "fr10", "fr14", "fr17")
+# The project proves JOINs to a query that the bounded single-file rule
+# deliberately leaves unproven: it carries the key of customers through the
+# query `named_customers`, which the hand-written equality of fr4 matches.
+_STRICTER = ("fr4", "fr5")
 
 
 def test_fanout_messages_are_the_project_cause_clause(
@@ -880,8 +876,7 @@ def test_fanout_messages_are_the_project_cause_clause(
     for query, joins, remedy in _SAME_REMEDY:
         message = _repeated(joins, remedy)
         assert clauses[query] == "a" + message[1:]
-        single = _repeated(joins, _SINGLE_REMEDY.get(query, remedy))
-        assert {item.message for item in fanout.fanout(query)} == {single}
+        assert {item.message for item in fanout.fanout(query)} == {message}
     for query in (*_STRICTER, *_ADMITTED):
         assert query not in clauses
 
@@ -916,9 +911,12 @@ def test_analyzer_keeps_each_aggregate_and_self_binding_separate(
 
 
 @pytest.mark.parametrize("grouped", ("r", "c"))
-def test_refined_left_subtree_cannot_determine_an_earlier_cross_input(
+def test_a_left_join_matching_two_earlier_inputs_determines_them_once_matched(
     grouped: str,
 ) -> None:
+    """Its `on` equates a key of the CROSS JOIN's input to its own field, and
+    the later INNER JOIN keeps no row that it left without a match."""
+
     source = (
         _FANOUT_SOURCE.split("query named_customers:")[0]
         + f"""query refined:
@@ -934,20 +932,36 @@ def test_refined_left_subtree_cannot_determine_an_earlier_cross_input(
         n = count(orders.id)
 """
     )
-    result = check(source, "fanout-refined.pietto")
-    expected = (
-        []
-        if grouped == "r"
-        else [
-            (
-                "PIE-S2381",
-                _repeated("JOIN r and JOIN c", _unmatched("JOIN c")),
-                source.splitlines().index("        n = count(orders.id)") + 1,
-                13,
+    assert located(check(source, "fanout-refined.pietto").diagnostics) == []
+
+
+def test_the_aggregates_of_a_relation_share_what_where_and_on_prove() -> None:
+    """Each aggregate asks the same of WHERE and of every `on` for each pair of
+    JOINs. Answered anew each time, 40 aggregates cost about 30 times what one
+    costs; shared, a few times."""
+
+    def seconds(aggregates: int) -> float:
+        source = (
+            "shape S:\n    id: Int\n    a: Int | None\n    pk = unique(id)\n"
+            'source s: S = postgres.table("s")\nquery q:\n    from s\n'
+            + "".join(
+                f"    let t{n} = s\n    full join t{n} on t{n}.id == "
+                f"{f't{n - 1}' if n else 's'}.id\n"
+                for n in range(20)
             )
-        ]
-    )
-    assert located(result.diagnostics) == expected
+            + "    where t0.a is None"
+            + "".join(f" or s.a > {n}" for n in range(200))
+            + "\n    select:\n"
+            + "".join(f"        v{n} = sum(t9.a + {n})\n" for n in range(aggregates))
+        )
+        start = time.process_time()
+        diagnostics = check(source).diagnostics
+        used = time.process_time() - start
+        assert [item.code for item in diagnostics] == ["PIE-S2381"] * aggregates
+        return used
+
+    # Windows counts this clock in steps of 1/64 s, so one check can read as 0.
+    assert seconds(40) < 10 * max(1 / 64, *(seconds(1) for _ in range(3)))
 
 
 def test_an_asof_join_repeats_no_earlier_row_but_may_repeat_a_joined_one() -> None:

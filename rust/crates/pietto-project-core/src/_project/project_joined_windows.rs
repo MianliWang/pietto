@@ -83,32 +83,6 @@ fn direct_leaf(expression: Expr) -> Option<NameExprOrDottedNameExpr> {
     }
 }
 
-fn from_semantic_leaf(
-    leaf: &pietto_semantic::py::NameExprOrDottedNameExpr,
-) -> NameExprOrDottedNameExpr {
-    match *leaf {
-        pietto_semantic::py::NameExprOrDottedNameExpr::NameExpr(id) => {
-            NameExprOrDottedNameExpr::NameExpr(id)
-        }
-        pietto_semantic::py::NameExprOrDottedNameExpr::DottedNameExpr(id) => {
-            NameExprOrDottedNameExpr::DottedNameExpr(id)
-        }
-    }
-}
-
-fn to_semantic_leaf(
-    leaf: &NameExprOrDottedNameExpr,
-) -> pietto_semantic::py::NameExprOrDottedNameExpr {
-    match *leaf {
-        NameExprOrDottedNameExpr::NameExpr(id) => {
-            pietto_semantic::py::NameExprOrDottedNameExpr::NameExpr(id)
-        }
-        NameExprOrDottedNameExpr::DottedNameExpr(id) => {
-            pietto_semantic::py::NameExprOrDottedNameExpr::DottedNameExpr(id)
-        }
-    }
-}
-
 /// A navigation or frame-value operand that is a direct field reference.
 fn direct_value_leaf(
     value: &pietto_semantic::py::NameExprOrDottedNameExprOrLiteralExprOrParameterRefExpr,
@@ -1408,12 +1382,12 @@ pub fn _dependency_inputs(
     let partitions = analysis
         .partition_bindings()
         .iter()
-        .map(|binding| from_semantic_leaf(&binding.expression))
+        .map(|binding| binding.expression.clone())
         .collect();
     let orders = analysis
         .order_bindings()
         .iter()
-        .map(|binding| from_semantic_leaf(&binding.expression(ast)))
+        .map(|binding| binding.expression(ast))
         .collect();
     vec![
         (WindowDependencyRole::RelationInput, relation_input),
@@ -1507,7 +1481,7 @@ pub fn _report_ambiguous_reads(
                     "PIE-S2335",
                     &format!(
                         "Ambiguous field: {}; write {}",
-                        semantic_joins::_text(ast, &to_semantic_leaf(expression)),
+                        semantic_joins::_text(ast, expression),
                         semantic_joins::_or_names(&names)
                     ),
                 );

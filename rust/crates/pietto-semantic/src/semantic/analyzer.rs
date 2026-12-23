@@ -1168,6 +1168,7 @@ pub fn _analyze(
                 info,
                 &type_symbols,
                 &source_row_schemas,
+                &relation_row_schemas,
                 relation_let_expressions.get(definition).unwrap_or(&no_lets),
                 &type_expansions,
                 &relationship_calls,

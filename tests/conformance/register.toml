@@ -8508,6 +8508,29 @@ reproducer = "tests/test_sql_grouped.py::test_a_float_sum_and_avg_fail_instead_o
 reason = "A MySQL project emits sum and avg of a Float, which were BLOCKED with PIE-B1004 float_aggregate_finite_result_proof_missing (float_aggregate_range_proof_missing since Q12), as guarded totals that fail with error 1690 outside binary64. The two cells' projects (V_aggregate_blocked/sum_float and avg_float) are VERIFIED on every surface: emission, batch, output directory, bundle and compile API."
 
 [[row]]
+id = "RG-Q40-1"
+category = "KNOWN_DIFFERENCE"
+between = "anchor~current"
+cells = [
+    "file.check::json::harvest-file/00c04cf7e07b1ab9.pietto::E0",
+    "file.check::json::harvest-file/c74fc43ea85e85d4.pietto::E0",
+    "file.check::json::inline/4afd0fdb63170420.pietto::E0",
+    "file.check::text::harvest-file/00c04cf7e07b1ab9.pietto::E0",
+    "file.check::text::harvest-file/c74fc43ea85e85d4.pietto::E0",
+    "file.check::text::inline/4afd0fdb63170420.pietto::E0",
+    "file.emit-sql.mysql::json::harvest-file/00c04cf7e07b1ab9.pietto::E0",
+    "file.emit-sql.mysql::json::harvest-file/c74fc43ea85e85d4.pietto::E0",
+    "file.emit-sql.mysql::json::inline/4afd0fdb63170420.pietto::E0",
+    "file.emit-sql.postgres::json::harvest-file/00c04cf7e07b1ab9.pietto::E0",
+    "file.emit-sql.postgres::json::harvest-file/c74fc43ea85e85d4.pietto::E0",
+    "file.emit-sql.postgres::json::inline/4afd0fdb63170420.pietto::E0",
+]
+match = { count = 12, ids_sha256 = "e68d3a3592b6b95e4686f3930c0a82e2bfd0fa58c743f363c87fcb2214dc2b09" }
+approved = { by = "lead", record = "c1 landing dispatch trainy1 2026-12-22: approved for the integration tree (lane outagg, sheet v4 Q40 option A, rounds 1-3, b-outagg/register-rows.toml)" }
+reproducer = "tests/test_semantic_join_fanout.py::test_an_aggregate_whose_inputs_determine_every_input_row_is_admitted"
+reason = "A single file now also proves, as a project does, that an aggregate over an outer JOIN reads each input row once (Q40; docs/decisions.md, One outer-JOIN proof for single files and projects). harvest-file/00c04cf7e07b1ab9 sums the FROM side of a FULL JOIN of orders to itself on its key, and harvest-file/c74fc43ea85e85d4 counts orders after a LEFT JOIN whose `on` relates two earlier inputs and an INNER JOIN on its key: 0.2.3 refused both with PIE-S2381 (exit 1), and both now check with exit 0 and emit PostgreSQL SQL; for MySQL they still exit 1, now with PIE-B1000 for their postgres sources. inline/4afd0fdb63170420 keeps exit 1: three of its RIGHT JOIN relations (lines 246, 252 and 271) are no longer refused, and the refusal at line 228 also names the remedy `read no row that JOIN c keeps without a match`, as a project's does. Each newly emitted form gives the once-per-row answer on PostgreSQL 18.6, MySQL 8.4.12, DuckDB 2.0.1 and SQLite 3.53.1. No emitted SQL of a program that 0.2.3 accepted changes."
+
+[[row]]
 id = "RG-R-01"
 category = "R-OPEN"
 between = "anchor~current"

@@ -18,8 +18,8 @@ use std::sync::{Arc, LazyLock};
 
 use indexmap::{IndexMap, IndexSet};
 use pietto_ast::ast_nodes::{
-    Ast, CallExpr, Definition, Expr, GroupByClause, GroupByItem, Id, LiteralValue, NameExpr,
-    NameOrDotted, NodeId, SatisfyingClause, SelectItem,
+    Ast, CallExpr, Definition, Expr, GroupByClause, GroupByItem, Id, NameExpr, NameOrDotted,
+    NodeId, SatisfyingClause, SelectItem,
 };
 use pietto_ast::codec::encode_document;
 use pietto_diag::errors::{Diagnostic, Severity};
@@ -33,6 +33,14 @@ use pietto_semantic::semantic::expressions::{
     infer_row_expression, query_parameter_value_type, resolved_comparison_value_type,
 };
 use pietto_semantic::semantic::group_by as semantic_group_by;
+use pietto_semantic::semantic::join_rows::{
+    self, _merge_bounds, _only_null, _unknown, Answer, Bounds, JoinSide, KeyMatch, RegionJoin,
+    SourceMatch, always_null, needs_key_matches, null_extensible, written_answer,
+};
+pub use pietto_semantic::semantic::join_rows::{
+    _held, Atom, IntConst, LeafKey, Literal, Shape, UseKey, UseSet, Values, expression_values,
+    never_true, written_values,
+};
 use pietto_semantic::semantic::model::{RowSchema, TypeKind, ValueType, ValueTypeKind};
 use pietto_semantic::semantic::satisfying as semantic_satisfying;
 
@@ -215,19 +223,6 @@ fn _key(key: NameOrDotted) -> NameExprOrDottedNameExpr {
     }
 }
 
-fn _semantic_name(
-    name: &NameExprOrDottedNameExpr,
-) -> pietto_semantic::py::NameExprOrDottedNameExpr {
-    match *name {
-        NameExprOrDottedNameExpr::NameExpr(id) => {
-            pietto_semantic::py::NameExprOrDottedNameExpr::NameExpr(id)
-        }
-        NameExprOrDottedNameExpr::DottedNameExpr(id) => {
-            pietto_semantic::py::NameExprOrDottedNameExpr::DottedNameExpr(id)
-        }
-    }
-}
-
 /// `definition.group_by_clause`.
 fn _group_by_clause(ast: &Ast, definition: &TableDefOrQueryDef) -> Option<Id<GroupByClause>> {
     match definition {
@@ -358,11 +353,7 @@ pub fn _direct_read_diagnostic(
             .refused_computed_names(ast)
             .contains(&ast.get(*id).name)
     {
-        return semantic_group_by::_unknown_field_diagnostic(
-            ast,
-            &_semantic_name(expression),
-            computed_hint,
-        );
+        return semantic_group_by::_unknown_field_diagnostic(ast, expression, computed_hint);
     }
     if let [
         ProjectJoinedNamespaceReferenceResolution::ProjectScalarReferenceResolution(resolution),
@@ -370,7 +361,7 @@ pub fn _direct_read_diagnostic(
     {
         return joined_read_diagnostic(ast, &input_filter.namespace, resolution);
     }
-    semantic_group_by::_unknown_field_diagnostic(ast, &_semantic_name(expression), "")
+    semantic_group_by::_unknown_field_diagnostic(ast, expression, "")
 }
 
 /// py: `_project/project_joined_aggregation.py:222`
@@ -1035,7 +1026,7 @@ pub fn _build_group_keys(
                     ProjectJoinedGroupKeyIssueKind::DuplicateEffectiveField,
                     resolutions,
                     Some(duplicate.clone()),
-                    semantic_group_by::_duplicate_group_key_diagnostic(ast, &_semantic_name(&key)),
+                    semantic_group_by::_duplicate_group_key_diagnostic(ast, &key),
                 )?);
                 continue;
             }
@@ -1054,7 +1045,7 @@ pub fn _build_group_keys(
             let (kind, diagnostic) = if computed {
                 (
                     ProjectJoinedGroupKeyIssueKind::ComputedLetExpression,
-                    semantic_group_by::_unknown_field_diagnostic(ast, &_semantic_name(&key), ""),
+                    semantic_group_by::_unknown_field_diagnostic(ast, &key, ""),
                 )
             } else {
                 (
@@ -1064,7 +1055,7 @@ pub fn _build_group_keys(
                         input_filter,
                         &key,
                         &resolutions,
-                        &semantic_group_by::computed_key_hint(ast, &_semantic_name(&key)),
+                        &semantic_group_by::computed_key_hint(ast, &key),
                     ),
                 )
             };
@@ -1106,7 +1097,7 @@ pub fn _build_group_keys(
                 ProjectJoinedGroupKeyIssueKind::DuplicateEffectiveField,
                 resolutions,
                 Some(duplicate.clone()),
-                semantic_group_by::_duplicate_group_key_diagnostic(ast, &_semantic_name(&key)),
+                semantic_group_by::_duplicate_group_key_diagnostic(ast, &key),
             )?);
             continue;
         }
@@ -2662,7 +2653,7 @@ pub fn _composition_output(
                         } else {
                             semantic_group_by::_non_grouped_projection_diagnostic(
                                 ast,
-                                &_semantic_name(&reference),
+                                &reference,
                                 input_field.is_some_and(|field| {
                                     semantic_aggregates::is_supported_extrema_argument(
                                         &field.scalar_field.value_type,
@@ -3000,15 +2991,12 @@ fn _stage_outputs(
                 if reads_let {
                     (Kind::LetReadProjection, None)
                 } else if field_semantics.is_none() {
-                    let name = semantic_group_by::_field_text(ast, &_semantic_name(&reference));
+                    let name = semantic_group_by::_field_text(ast, &reference);
                     // As a single file's `grouped_let_select_hint`: a key that
                     // names it reports it instead.
                     let keyed = _group_by_clause(ast, &definition).is_some_and(|clause| {
                         ast.get(clause).items.iter().any(|key| {
-                            semantic_group_by::_field_text(
-                                ast,
-                                &_semantic_name(&_key(ast.get(*key).key)),
-                            ) == name
+                            semantic_group_by::_field_text(ast, &_key(ast.get(*key).key)) == name
                         })
                     });
                     (
@@ -3030,7 +3018,7 @@ fn _stage_outputs(
                         Kind::NonGroupedFieldProjection,
                         Some(semantic_group_by::_non_grouped_projection_diagnostic(
                             ast,
-                            &_semantic_name(&reference),
+                            &reference,
                             field_semantics.as_ref().is_some_and(|field| {
                                 semantic_aggregates::is_supported_extrema_argument(
                                     &field.scalar_field.value_type,
@@ -3392,694 +3380,6 @@ pub fn _argument_factors(
     )
 }
 
-/// py: `_project/project_joined_aggregation.py:2225`
-pub fn _null_propagating_call(name: &str) -> bool {
-    use pietto_semantic::semantic::catalog::{BUILTIN_FUNCTIONS, CIVIL_DATE_PART_NAMES};
-    BUILTIN_FUNCTIONS.contains_key(name)
-        || CIVIL_DATE_PART_NAMES.contains(&name)
-        || matches!(name, "sign" | "months_between" | "concat")
-}
-
-/// An Int constant of `expression_values` (Python's unbounded `int`): sign and canonical
-/// decimal digits.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct IntConst {
-    negative: bool,
-    digits: String,
-}
-impl IntConst {
-    /// The value of a literal `int`.
-    pub fn from_pyint(value: &pyvalue::PyInt) -> Self {
-        Self::from_decimal(&value.decimal_unlimited())
-    }
-    /// A canonical decimal (`-` then digits, no leading zeros) or an `i64`.
-    pub fn from_decimal(text: &str) -> Self {
-        let (negative, digits) = match text.strip_prefix('-') {
-            Some(digits) => (true, digits),
-            None => (false, text),
-        };
-        let digits = digits.trim_start_matches('0');
-        let digits = if digits.is_empty() { "0" } else { digits };
-        Self {
-            negative: negative && digits != "0",
-            digits: digits.to_owned(),
-        }
-    }
-    /// `-self`.
-    pub fn neg(&self) -> Self {
-        Self {
-            negative: !self.negative && self.digits != "0",
-            digits: self.digits.clone(),
-        }
-    }
-    /// The decimal text Python's `str()` gives.
-    pub fn decimal(&self) -> String {
-        if self.negative {
-            format!("-{}", self.digits)
-        } else {
-            self.digits.clone()
-        }
-    }
-}
-impl Ord for IntConst {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        let magnitude = self
-            .digits
-            .len()
-            .cmp(&other.digits.len())
-            .then_with(|| self.digits.cmp(&other.digits));
-        match (self.negative, other.negative) {
-            (false, false) => magnitude,
-            (true, true) => magnitude.reverse(),
-            (true, false) => std::cmp::Ordering::Less,
-            (false, true) => std::cmp::Ordering::Greater,
-        }
-    }
-}
-impl PartialOrd for IntConst {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-/// py: `_project/project_joined_aggregation.py:2229`: one thing an expression can be in the
-/// rows asked about: `_NULL`, `True`, `False`, `("int", n)` or `_VALUE`.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum Atom {
-    Null,
-    Bool(bool),
-    Int(IntConst),
-    Value,
-}
-
-/// A `frozenset` of [`Atom`]s.
-pub type Values = BTreeSet<Atom>;
-
-/// py: `_project/project_joined_aggregation.py:2235`
-pub fn _only_null() -> Values {
-    BTreeSet::from([Atom::Null])
-}
-
-/// py: `_project/project_joined_aggregation.py:2236`
-pub fn _unknown() -> Values {
-    BTreeSet::from([Atom::Null, Atom::Bool(true), Atom::Bool(false), Atom::Value])
-}
-
-fn _bools(values: &[bool]) -> Values {
-    values.iter().map(|value| Atom::Bool(*value)).collect()
-}
-
-/// py: `_project/project_joined_aggregation.py:2237`
-pub const _COMPARISONS: [&str; 6] = ["==", "!=", "<", "<=", ">", ">="];
-
-/// py: `_project/project_joined_aggregation.py:2238`
-pub fn _flipped(operator: &str) -> Option<&'static str> {
-    match operator {
-        "==" => Some("=="),
-        "<" => Some(">"),
-        "<=" => Some(">="),
-        ">" => Some("<"),
-        ">=" => Some("<="),
-        _ => None,
-    }
-}
-
-/// py: `_project/project_joined_aggregation.py:2241`
-///
-/// The SQL truth values a condition of these values can take.
-pub fn _truths(values: &Values) -> Values {
-    let mut out = Values::new();
-    for atom in values {
-        match atom {
-            Atom::Null | Atom::Bool(_) => {
-                out.insert(atom.clone());
-            }
-            _ => out.extend(_bools(&[true, false])),
-        }
-    }
-    out
-}
-
-/// py: `_project/project_joined_aggregation.py:2253`
-pub fn always_null(values: &Values) -> bool {
-    *values == _only_null()
-}
-
-/// py: `_project/project_joined_aggregation.py:2257`
-pub fn never_true(values: &Values) -> bool {
-    !_truths(values).contains(&Atom::Bool(true))
-}
-
-/// py: `_project/project_joined_aggregation.py:2261`
-pub fn _compared(operator: &str, left: &Atom, right: &Atom) -> Checked<Vec<Atom>> {
-    Ok(match (left, right) {
-        (Atom::Null, _) | (_, Atom::Null) => vec![Atom::Null],
-        (Atom::Int(a), Atom::Int(b)) => vec![Atom::Bool(match operator {
-            "==" => a == b,
-            "!=" => a != b,
-            "<" => a < b,
-            "<=" => a <= b,
-            ">" => a > b,
-            ">=" => a >= b,
-            _ => return Err(value_error("Invalid comparison operator.")),
-        })],
-        (Atom::Bool(a), Atom::Bool(b)) if matches!(operator, "==" | "!=") => {
-            vec![Atom::Bool((a == b) == (operator == "=="))]
-        }
-        _ => vec![Atom::Bool(true), Atom::Bool(false)],
-    })
-}
-
-/// py: `_project/project_joined_aggregation.py:2281`
-pub fn _comparison(operator: &str, left: &Values, right: &Values) -> Checked<Values> {
-    let mut values = Values::new();
-    for a in left {
-        for b in right {
-            values.extend(_compared(operator, a, b)?);
-        }
-    }
-    Ok(values)
-}
-
-/// py: `_project/project_joined_aggregation.py:2287`
-pub fn _logical(token: &str, left: &Values, right: &Values) -> Values {
-    let mut out = Values::new();
-    for a in _truths(left) {
-        for b in _truths(right) {
-            let atom = if token == "and" && (a == Atom::Bool(false) || b == Atom::Bool(false)) {
-                Atom::Bool(false)
-            } else if token == "or" && (a == Atom::Bool(true) || b == Atom::Bool(true)) {
-                Atom::Bool(true)
-            } else if a == Atom::Null || b == Atom::Null {
-                Atom::Null
-            } else {
-                Atom::Bool(token == "and")
-            };
-            out.insert(atom);
-        }
-    }
-    out
-}
-
-/// py: `_project/project_joined_aggregation.py:2300`
-pub fn _constant(values: &Values) -> Option<IntConst> {
-    match values.iter().collect::<Vec<_>>().as_slice() {
-        [Atom::Int(value)] => Some(value.clone()),
-        _ => None,
-    }
-}
-
-/// py: `_project/project_joined_aggregation.py:2308`
-///
-/// What an operation (compiled operator names) can be, from what each operand can be, by
-/// the SQL rules: three-valued `and`, `or` and `not`; `is null` and its negation; a
-/// comparison of two Int or two Bool constants is decided; `between` as two comparisons;
-/// `in ()` is FALSE and `not in ()` TRUE; a conditional takes each branch its condition
-/// allows; `coalesce` its first non-NULL operand; `nullif` is NULL when its first operand is
-/// or both read the same field (`same_reads`); a sign, arithmetic, a cast and another
-/// builtin are NULL with an operand that is, and else may be NULL (a quotient or remainder
-/// also with operands that are not); anything else may be anything.
-pub fn operation_values(
-    role: &str,
-    token: &str,
-    operands: &[Values],
-    same_reads: bool,
-) -> Checked<Values> {
-    let valid = match role {
-        "not" | "unary" | "null_test" | "cast" => operands.len() == 1,
-        "binary" | "comparison" => operands.len() == 2,
-        "membership" => !operands.is_empty(),
-        _ => true,
-    };
-    if !valid {
-        return Err(value_error("Invalid operand count in aggregate evidence."));
-    }
-    let nulled = operands.iter().any(always_null);
-    if role == "not" {
-        return Ok(_truths(&operands[0])
-            .into_iter()
-            .map(|truth| match truth {
-                Atom::Bool(value) => Atom::Bool(!value),
-                other => other,
-            })
-            .collect());
-    }
-    if role == "binary" && matches!(token, "and" | "or") {
-        return Ok(_logical(token, &operands[0], &operands[1]));
-    }
-    if role == "null_test" {
-        let value = &operands[0];
-        let mut nulls = Values::new();
-        if value.contains(&Atom::Null) {
-            nulls.insert(Atom::Bool(token == "is_null"));
-        }
-        if value.iter().any(|atom| *atom != Atom::Null) {
-            nulls.insert(Atom::Bool(token != "is_null"));
-        }
-        return Ok(nulls);
-    }
-    if role == "comparison" && _COMPARISONS.contains(&token) {
-        return _comparison(token, &operands[0], &operands[1]);
-    }
-    if role == "between" {
-        let [value, lower, upper] = operands else {
-            return Err(value_error("between requires three operands"));
-        };
-        return Ok(_logical(
-            "and",
-            &_comparison(">=", value, lower)?,
-            &_comparison("<=", value, upper)?,
-        ));
-    }
-    if role == "membership" {
-        if operands.len() == 1 {
-            return Ok(_bools(&[token == "not_in"]));
-        }
-        let (value, options) = (&operands[0], &operands[1..]);
-        if always_null(value) {
-            return Ok(_only_null());
-        }
-        let found = _constant(value);
-        let listed: Vec<_> = options.iter().map(_constant).collect();
-        if let Some(found) = found.filter(|_| listed.iter().all(Option::is_some)) {
-            return Ok(_bools(&[listed.contains(&Some(found)) == (token == "in")]));
-        }
-        let maybe = value.contains(&Atom::Null)
-            || options.iter().any(|option| option.contains(&Atom::Null));
-        let mut out = _bools(&[true, false]);
-        if maybe {
-            out.insert(Atom::Null);
-        }
-        return Ok(out);
-    }
-    if role == "conditional" {
-        let [when_true, condition, when_false] = operands else {
-            return Err(value_error("a conditional has three operands"));
-        };
-        let truths = _truths(condition);
-        let mut out = if truths.contains(&Atom::Bool(true)) {
-            when_true.clone()
-        } else {
-            Values::new()
-        };
-        if truths.iter().any(|truth| *truth != Atom::Bool(true)) {
-            out.extend(when_false.iter().cloned());
-        }
-        return Ok(out);
-    }
-    if role == "scalar_call" && token == "coalesce" && !operands.is_empty() {
-        let mut out = Values::new();
-        for operand in operands {
-            out.extend(operand.iter().filter(|atom| **atom != Atom::Null).cloned());
-            if !operand.contains(&Atom::Null) {
-                return Ok(out);
-            }
-        }
-        out.insert(Atom::Null);
-        return Ok(out);
-    }
-    if role == "scalar_call" && token == "nullif" && operands.len() == 2 {
-        let (first, second) = (&operands[0], &operands[1]);
-        let compared = _comparison("==", first, second)?;
-        if always_null(first) || same_reads || compared == _bools(&[true]) {
-            return Ok(_only_null());
-        }
-        if compared == _bools(&[false]) {
-            return Ok(first.clone());
-        }
-        let mut out = first.clone();
-        out.insert(Atom::Null);
-        return Ok(out);
-    }
-    let operator_role = matches!(role, "unary" | "binary" | "comparison" | "cast");
-    if nulled && (operator_role || (role == "scalar_call" && _null_propagating_call(token))) {
-        return Ok(_only_null());
-    }
-    if role == "unary"
-        && matches!(token, "-" | "+")
-        && let Some(constant) = _constant(&operands[0])
-    {
-        let value = if token == "-" {
-            constant.neg()
-        } else {
-            constant
-        };
-        return Ok(BTreeSet::from([Atom::Int(value)]));
-    }
-    if operator_role {
-        let maybe = matches!(token, "/" | "%")
-            || operands.iter().any(|operand| operand.contains(&Atom::Null));
-        let mut out = BTreeSet::from([Atom::Value]);
-        if maybe {
-            out.insert(Atom::Null);
-        }
-        return Ok(out);
-    }
-    if role == "scalar_call" && _null_propagating_call(token) {
-        return Ok(BTreeSet::from([Atom::Value, Atom::Null]));
-    }
-    Ok(_unknown())
-}
-
-/// A field's kept interval: `(lo, lo_open, hi, hi_open)`.
-pub type Bound = (Option<IntConst>, bool, Option<IntConst>, bool);
-
-/// py: `_project/project_joined_aggregation.py:2389`
-///
-/// The interval of a field that `field operator constant` keeps.
-pub fn _bound(operator: &str, constant: IntConst) -> Checked<Bound> {
-    Ok(match operator {
-        ">" => (Some(constant), true, None, false),
-        ">=" => (Some(constant), false, None, false),
-        "<" => (None, false, Some(constant), true),
-        "<=" => (None, false, Some(constant), false),
-        "==" => (Some(constant.clone()), false, Some(constant), false),
-        _ => return Err(value_error("Invalid comparison operator.")),
-    })
-}
-
-/// py: `_project/project_joined_aggregation.py:2401`
-pub fn _meet(first: &Bound, second: &Bound) -> Bound {
-    let (mut lo, mut lo_open, mut hi, mut hi_open) = first.clone();
-    let (other_lo, other_lo_open, other_hi, other_hi_open) = second;
-    if let Some(other) = other_lo
-        && lo.as_ref().is_none_or(|lo| other >= lo)
-    {
-        lo_open = *other_lo_open || (lo.as_ref() == Some(other) && lo_open);
-        lo = Some(other.clone());
-    }
-    if let Some(other) = other_hi
-        && hi.as_ref().is_none_or(|hi| other <= hi)
-    {
-        hi_open = *other_hi_open || (hi.as_ref() == Some(other) && hi_open);
-        hi = Some(other.clone());
-    }
-    (lo, lo_open, hi, hi_open)
-}
-
-/// py: `_project/project_joined_aggregation.py:2413`
-pub fn _empty(bound: &Bound) -> bool {
-    match bound {
-        (Some(lo), lo_open, Some(hi), hi_open) => lo > hi || (lo == hi && (*lo_open || *hi_open)),
-        _ => false,
-    }
-}
-
-/// The identity of a JOIN input use in a leaf key: the `Arc` address of the current
-/// `ProjectIRJoinInputUseOccurrence`, or of the compiled use's `CompiledIRReference`.
-pub type UseKey = usize;
-
-/// `(use, field position)`: the field a read reads.
-pub type LeafKey = (UseKey, i64);
-
-/// A frozenset of uses (`nulls`, `maybe`).
-pub type UseSet = BTreeSet<UseKey>;
-
-/// Kept bounds of one answer.
-pub type Bounds = HashMap<LeafKey, Bound>;
-
-/// An `expression_values` answer: what a node can be, the field it reads, the bounds it
-/// keeps.
-pub type Answer = (Values, Option<LeafKey>, Option<Bounds>);
-
-fn _merge_bounds(bounds: &mut Bounds, other: Option<&Bounds>) {
-    for (key, bound) in other.into_iter().flatten() {
-        let merged = match bounds.get(key) {
-            Some(existing) => _meet(existing, bound),
-            None => bound.clone(),
-        };
-        bounds.insert(*key, merged);
-    }
-}
-
-/// py: `_project/project_joined_aggregation.py:2422`
-///
-/// The fields that conditions with these `expression_values` answers, TRUE together, hold
-/// to one Int constant each.
-pub fn _held(answers: &[Answer]) -> HashSet<LeafKey> {
-    let mut bounds = Bounds::new();
-    for (_, _, kept) in answers {
-        _merge_bounds(&mut bounds, kept.as_ref());
-    }
-    bounds
-        .into_iter()
-        .filter(|(_, (lo, lo_open, hi, hi_open))| {
-            lo.is_some() && lo == hi && !(*lo_open || *hi_open)
-        })
-        .map(|(key, _)| key)
-        .collect()
-}
-
-/// A literal's value as `expression_values` reads it.
-#[derive(Clone, Debug)]
-pub enum Literal {
-    None,
-    Bool(bool),
-    Int(IntConst),
-    Other,
-}
-
-/// One `expression_values` node shape (`describe(node)`).
-#[derive(Clone, Debug)]
-pub enum Shape<K> {
-    /// `("leaf", values, key)`.
-    Leaf(Values, Option<LeafKey>),
-    /// `("pass", node)`.
-    Pass(K),
-    /// `("literal", value)`.
-    Literal(Literal),
-    /// `("operation", role, token, operands)`.
-    Operation(&'static str, String, Vec<K>),
-    /// `("unknown",)`.
-    Unknown,
-}
-
-/// py: `_project/project_joined_aggregation.py:2437`
-///
-/// What `root` can be, without recursion. A condition that compares one field with an Int
-/// constant, or lists one in `in`, keeps the field's bounds; an `and` whose conjuncts keep
-/// bounds that no value satisfies together is never TRUE. `memo` keeps each node's answer
-/// for the caller.
-pub fn expression_values<K: Clone + Eq + std::hash::Hash>(
-    root: &K,
-    describe: &mut dyn FnMut(&K) -> Checked<Shape<K>>,
-    memo: &mut HashMap<K, Answer>,
-) -> Checked<Values> {
-    let mut active = HashSet::new();
-    let mut pending = vec![(root.clone(), None)];
-    while let Some((node, expanded)) = pending.pop() {
-        if memo.contains_key(&node) {
-            continue;
-        }
-        let ready = expanded.is_some();
-        // Only a previously unseen node is described. Shared descendants
-        // hit memo above and cycles fail before spending another visit.
-        if !ready && !active.insert(node.clone()) {
-            return Err(value_error("Cyclic aggregate expression evidence."));
-        }
-        let shape = match expanded {
-            Some(shape) => shape,
-            None => describe(&node)?,
-        };
-        let children: &[K] = match &shape {
-            Shape::Pass(child) => std::slice::from_ref(child),
-            Shape::Operation(role, _, operands)
-                if !(*role == "membership" && operands.len() == 1) =>
-            {
-                operands
-            }
-            _ => &[],
-        };
-        if !children.is_empty() && !ready {
-            // Keep the original shape for evaluation, without cloning the operand table.
-            let parent = pending.len();
-            pending.extend(children.iter().rev().map(|child| (child.clone(), None)));
-            pending.insert(parent, (node, Some(shape)));
-            continue;
-        }
-        active.remove(&node);
-        let answer = match shape {
-            Shape::Leaf(values, key) => (values, key, None),
-            Shape::Literal(value) => {
-                let values = match value {
-                    Literal::None => _only_null(),
-                    Literal::Bool(value) => _bools(&[value]),
-                    Literal::Int(value) => BTreeSet::from([Atom::Int(value)]),
-                    Literal::Other => BTreeSet::from([Atom::Value]),
-                };
-                (values, None, None)
-            }
-            Shape::Pass(child) => memo
-                .get(&child)
-                .cloned()
-                .ok_or_else(|| value_error("Missing aggregate pass-through value."))?,
-            Shape::Operation(role, ref token, ref nodes) => {
-                let token = token.as_str();
-                let mut answers: Vec<Answer> = children
-                    .iter()
-                    .map(|child| {
-                        memo.get(child)
-                            .cloned()
-                            .ok_or_else(|| value_error("Missing aggregate operand."))
-                    })
-                    .collect::<Checked<_>>()?;
-                // Empty membership ignores its operand. A zero-argument scalar
-                // call has the value algebra's one empty input (including coalesce).
-                if (role == "membership" && nodes.len() == 1)
-                    || (role == "scalar_call" && nodes.is_empty())
-                {
-                    answers.push((Values::new(), None, None));
-                }
-                let keys: Vec<_> = answers.iter().map(|answer| answer.1).collect();
-                let operands: Vec<Values> = answers.iter().map(|answer| answer.0.clone()).collect();
-                let same_reads = keys.len() == 2 && keys[0].is_some() && keys[0] == keys[1];
-                let mut values = operation_values(role, token, &operands, same_reads)?;
-                let mut bounds = None;
-                if role == "comparison"
-                    && let Some(flipped) = _flipped(token)
-                {
-                    let ((left, left_key, _), (right, right_key, _)) = (&answers[0], &answers[1]);
-                    if let (Some(key), Some(constant)) = (left_key, _constant(right)) {
-                        bounds = Some(Bounds::from([(*key, _bound(token, constant)?)]));
-                    } else if let (Some(key), Some(constant)) = (right_key, _constant(left)) {
-                        bounds = Some(Bounds::from([(*key, _bound(flipped, constant)?)]));
-                    }
-                } else if role == "membership" && token == "in" && answers.len() == 2 {
-                    if let (Some(key), Some(constant)) = (answers[0].1, _constant(&answers[1].0)) {
-                        bounds = Some(Bounds::from([(key, _bound("==", constant)?)]));
-                    }
-                } else if role == "binary" && token == "and" {
-                    let mut merged = answers[0].2.clone().unwrap_or_default();
-                    _merge_bounds(&mut merged, answers[1].2.as_ref());
-                    if merged.values().any(_empty) {
-                        values.remove(&Atom::Bool(true));
-                    }
-                    bounds = (!merged.is_empty()).then_some(merged);
-                }
-                (values, None, bounds)
-            }
-            Shape::Unknown => (_unknown(), None, None),
-        };
-        memo.insert(node, answer);
-    }
-    memo.get(root)
-        .map(|item| item.0.clone())
-        .ok_or_else(|| value_error("Missing root aggregate value."))
-}
-
-/// A field read's values and the field it reads (`leaf(name)`).
-pub type Leaf<'a> = dyn FnMut(NameExprOrDottedNameExpr) -> Checked<(Values, Option<LeafKey>)> + 'a;
-
-/// py: `_project/project_joined_aggregation.py:2521`
-///
-/// `expression_values` shape of one written expression.
-pub fn _syntax(ast: &Ast, node: Expr, leaf: &mut Leaf<'_>) -> Checked<Shape<Expr>> {
-    let operation = |role: &'static str, token: &str, operands: Vec<Expr>| {
-        Shape::Operation(role, token.to_owned(), operands)
-    };
-    Ok(match node {
-        Expr::NameExpr(id) => {
-            let (values, key) = leaf(NameExprOrDottedNameExpr::NameExpr(id))?;
-            Shape::Leaf(values, key)
-        }
-        Expr::DottedNameExpr(id) => {
-            let (values, key) = leaf(NameExprOrDottedNameExpr::DottedNameExpr(id))?;
-            Shape::Leaf(values, key)
-        }
-        Expr::LiteralExpr(id) => Shape::Literal(match &ast.get(id).value {
-            LiteralValue::None => Literal::None,
-            LiteralValue::Bool(value) => Literal::Bool(*value),
-            LiteralValue::Int(value) => Literal::Int(IntConst::from_pyint(value)),
-            _ => Literal::Other,
-        }),
-        Expr::BinaryExpr(id) => {
-            let item = ast.get(id);
-            operation("binary", &item.operator, vec![item.left, item.right])
-        }
-        Expr::UnaryExpr(id) => {
-            let item = ast.get(id);
-            let role = if item.operator == "not" {
-                "not"
-            } else {
-                "unary"
-            };
-            operation(role, &item.operator, vec![item.operand])
-        }
-        Expr::ComparisonExpr(id) => {
-            let item = ast.get(id);
-            operation("comparison", &item.operator, vec![item.left, item.right])
-        }
-        Expr::IsNullExpr(id) => {
-            let item = ast.get(id);
-            let token = if item.negated {
-                "is_not_null"
-            } else {
-                "is_null"
-            };
-            operation("null_test", token, vec![item.value])
-        }
-        Expr::BetweenExpr(id) => {
-            let item = ast.get(id);
-            operation(
-                "between",
-                "between",
-                vec![item.value, item.lower, item.upper],
-            )
-        }
-        Expr::MembershipExpr(id) => {
-            let item = ast.get(id);
-            let token = if item.negated { "not_in" } else { "in" };
-            let mut operands = vec![item.value];
-            operands.extend(item.options.iter().copied());
-            operation("membership", token, operands)
-        }
-        Expr::ConditionalExpr(id) => {
-            let item = ast.get(id);
-            operation(
-                "conditional",
-                "if_else",
-                vec![item.when_true, item.condition, item.when_false],
-            )
-        }
-        Expr::CastExpr(id) => {
-            let item = ast.get(id);
-            let token = format!("int_to_{}", ast.get(item.target).name.to_lowercase());
-            operation("cast", &token, vec![item.value])
-        }
-        Expr::CallExpr(id) => match ast.get(id).callee {
-            NameOrDotted::NameExpr(name) => operation(
-                "scalar_call",
-                &ast.get(name).name,
-                ast.get(id).arguments.clone(),
-            ),
-            NameOrDotted::DottedNameExpr(_) => Shape::Unknown,
-        },
-        _ => Shape::Unknown,
-    })
-}
-
-/// py: `_project/project_joined_aggregation.py:2558`
-///
-/// The `expression_values` answer of a written expression: what it can be, the field it
-/// reads and the bounds it keeps; `leaf(name)` gives a name's values and the field it reads.
-pub fn written_answer(ast: &Ast, expression: Expr, leaf: &mut Leaf<'_>) -> Checked<Answer> {
-    let mut memo = HashMap::new();
-    expression_values(
-        &expression,
-        &mut |node: &Expr| _syntax(ast, *node, leaf),
-        &mut memo,
-    )?;
-    memo.remove(&expression)
-        .ok_or_else(|| value_error("Missing root aggregate value."))
-}
-
-/// py: `_project/project_joined_aggregation.py:2579`
-///
-/// What a written expression can be (`written_answer`).
-pub fn written_values(ast: &Ast, expression: Expr, leaf: &mut Leaf<'_>) -> Checked<Values> {
-    Ok(written_answer(ast, expression, leaf)?.0)
-}
-
 /// LET answers of `_namespace_leaf`, by `(id(value), nulls, maybe)`.
 pub type _KnownLetAnswers = HashMap<(usize, UseSet, UseSet), (Values, Option<LeafKey>)>;
 
@@ -4373,223 +3673,134 @@ pub fn _held_key(
         )
 }
 
-/// `(introducing use, source occurrence, target occurrence, field pairs, no extra ON)` of
-/// `_predicate_source_match`; occurrences are identity keys.
-pub type _SourceMatch = (UseKey, usize, usize, Vec<(i64, i64)>, bool);
-
-/// py: `_project/project_joined_aggregation.py:2724`
-///
-/// One JOIN of an aggregate's region: its kind, whether each left row matches at most one
-/// right row, its left and right inputs (grain, introduction), the inputs of its left side,
-/// its right input, whether its condition is never TRUE where some inputs are all
-/// NULL-extended (given the inputs an earlier JOIN may NULL-extend), and the earlier inputs
-/// it pins: its relationship or its `on` equalities match a key of each one, so a right row
-/// matches at most one row of it. `holds_one(held)` is whether fields held to one value each
-/// cover a key of its right input.
+/// One JOIN of an aggregate's region for the shared rule, with its left and right inputs
+/// (grain, introduction).
 pub struct _RegionJoin<'a> {
-    pub kind: &'static str,
-    pub forward_one: bool,
     pub left: (Arc<ProjectIRProvidedIntrinsicGrain>, IntroductionUse),
     pub right: (Arc<ProjectIRProvidedIntrinsicGrain>, IntroductionUse),
-    pub left_inputs: UseSet,
-    pub target: UseKey,
-    pub rejects: Box<dyn Fn(&UseSet, &UseSet) -> Checked<bool> + 'a>,
-    pub pins: UseSet,
-    /// Introducing use, exact source domains, complete field pairs, and no extra ON.
-    pub source_match: Option<_SourceMatch>,
-    pub holds_one: Option<Box<dyn Fn(&HashSet<LeafKey>) -> bool + 'a>>,
-    /// An INNER or LEFT `on` that matches every GROUP BY key of a grouped right input
-    /// (`current_grouped_key_match`), which the JOIN's grain leaves out.
-    pub grouped_one: bool,
+    pub join: RegionJoin<'a>,
 }
 
-fn _union(set: &UseSet, more: impl IntoIterator<Item = UseKey>) -> UseSet {
-    let mut out = set.clone();
-    out.extend(more);
-    out
-}
-
-/// py: `_project/project_joined_aggregation.py:2750`
-///
-/// The dependencies that hold on the rows one aggregate reads and that
-/// `project_ir_joins._grain` leaves out (see the Python docstring for the full law: the
-/// left-to-right dependency of each RIGHT or FULL JOIN whose orphans the aggregate does not
-/// read, a LEFT JOIN's mirror, and a grouped right input's `on` key match).
+/// The dependencies of [`join_rows::orphan_free_dependencies`] on the factors of the final
+/// grain, those that `project_ir_joins._grain` leaves out.
 pub fn resolved_orphan_free_dependencies(
     final_grain: &Arc<ProjectIRProvidedIntrinsicGrain>,
     joins: &[_RegionJoin<'_>],
     unread: &mut dyn FnMut(&UseSet, &UseSet) -> Checked<bool>,
     grouped_holder: &mut dyn FnMut(UseKey) -> Checked<bool>,
-    mut held: Option<&mut dyn FnMut(&UseSet, &UseSet) -> Checked<HashSet<LeafKey>>>,
+    held: &mut dyn FnMut(&UseSet, &UseSet) -> Checked<HashSet<LeafKey>>,
 ) -> Checked<Vec<Arc<ProjectGrainDependencyFact>>> {
-    let factors = |side: &(Arc<ProjectIRProvidedIntrinsicGrain>, IntroductionUse)| {
-        _localized_input_factors(&side.0, &side.1, final_grain)
-    };
-    let extensible = _extensible(joins);
-    let last = extensible
-        .last()
-        .ok_or_else(|| value_error("Missing final null-extension state."))?
-        .clone();
-    // Orphans of JOIN `position`, those with JOIN `holder`'s input NULL; `bounded` also
-    // accepts orphans of one right row (RIGHT and FULL).
-    let mut unread_orphans = |unread: &mut dyn FnMut(&UseSet, &UseSet) -> Checked<bool>,
-                              position: usize,
-                              nulls: &UseSet,
-                              holder: Option<usize>,
-                              bounded: bool|
-     -> Checked<bool> {
-        let mut nulls = nulls.clone();
-        for (index, join) in joins.iter().enumerate().skip(position + 1) {
-            let (first_match, later_match) = (&joins[position].source_match, &join.source_match);
-            if let (0, true, Some(first), Some(later)) = (
-                position,
-                matches!(join.kind, "inner" | "semi"),
-                first_match,
-                later_match,
-            ) {
-                let mut reversed: Vec<_> = first.3.iter().map(|(a, b)| (*b, *a)).collect();
-                let mut pairs = later.3.clone();
-                reversed.sort_unstable();
-                pairs.sort_unstable();
-                if first.4
-                    && later.0 == joins[position].target
-                    && (later.1, later.2) == (first.2, first.1)
-                    && pairs == reversed
-                {
-                    // A reversed match in the same source cannot exist on its orphan.
-                    return Ok(true);
-                }
-            }
-            if Some(index) == holder {
-                if matches!(join.kind, "inner" | "right") {
-                    return Ok(true);
-                }
-                nulls.insert(join.target);
-            } else if (join.rejects)(&nulls, &extensible[index])? {
-                if matches!(join.kind, "inner" | "semi" | "right") {
-                    return Ok(true);
-                }
-                if matches!(join.kind, "left" | "full") {
-                    nulls.insert(join.target);
-                }
-            }
-        }
-        if unread(&nulls, &last)? {
-            return Ok(true);
-        }
-        // WHERE holds a key of the right input to one value: one orphan at most.
-        Ok(bounded
-            && match (held.as_mut(), &joins[position].holds_one) {
-                (Some(held), Some(holds_one)) => holds_one(&held(&nulls, &last)?),
-                _ => false,
-            })
-    };
-    let mut dependencies = Vec::new();
-    let fact = |determinants: Vec<ProjectGrainFactorIdentity>,
-                dependents: Vec<ProjectGrainFactorIdentity>| {
-        let fact = ProjectGrainDependencyFact {
-            determinants,
-            dependents,
-        };
-        fact.__post_init__();
-        Arc::new(fact)
-    };
     // The side of each named input: the FROM input and every JOIN's own input.
     let mut sides: HashMap<UseKey, &(Arc<ProjectIRProvidedIntrinsicGrain>, IntroductionUse)> =
         joins
             .iter()
-            .map(|join| (join.target, &join.right))
+            .map(|item| (item.join.target, &item.right))
             .collect();
     if let Some(first) = joins.first()
-        && first.left_inputs.len() == 1
-        && let Some(input) = first.left_inputs.iter().next()
+        && first.join.left_inputs.len() == 1
+        && let Some(input) = first.join.left_inputs.iter().next()
     {
         sides.insert(*input, &first.left);
     }
-    for (position, join) in joins.iter().enumerate() {
-        if join.grouped_one {
-            let (left, right) = (factors(&join.left)?, factors(&join.right)?);
-            if !left.is_empty() && !right.is_empty() {
-                dependencies.push(fact(left, right));
-            }
-        }
-        if join.kind == "left" {
-            let right = factors(&join.right)?;
-            if !right.is_empty()
-                && unread_orphans(unread, position, &UseSet::from([join.target]), None, false)?
-            {
-                for pin in &join.pins {
-                    let Some(side) = sides.get(pin) else {
-                        continue;
-                    };
-                    let pinned = factors(side)?;
-                    if !pinned.is_empty() {
-                        dependencies.push(fact(right.clone(), pinned));
-                    }
-                }
-            }
-            let left = factors(&join.left)?;
-            let mut maybe = last.clone();
-            maybe.remove(&join.target);
-            if !right.is_empty() && !left.is_empty() && unread(&UseSet::new(), &maybe)? {
-                dependencies.push(fact(left, right));
-            }
+    // A side without a factor, such as an input of one row, gives no dependency.
+    let factors = |side: JoinSide| -> Checked<Option<Vec<ProjectGrainFactorIdentity>>> {
+        let side = match side {
+            JoinSide::Left(position) => joins.get(position).map(|item| &item.left),
+            JoinSide::Input(input) => sides.get(&input).copied(),
+        };
+        let Some(side) = side else {
+            return Ok(None);
+        };
+        let factors = _localized_input_factors(&side.0, &side.1, final_grain)?;
+        Ok((!factors.is_empty()).then_some(factors))
+    };
+    let rule: Vec<_> = joins.iter().map(|item| &item.join).collect();
+    let key_matches = needs_key_matches(&rule);
+    let mut dependencies = Vec::new();
+    for item in
+        join_rows::orphan_free_dependencies(&rule, unread, grouped_holder, held, key_matches)?
+            .dependencies
+    {
+        let Some(dependents) = factors(JoinSide::Input(item.dependent))? else {
             continue;
-        }
-        if !matches!(join.kind, "right" | "full") || !join.forward_one {
-            continue;
-        }
-        let (determinants, dependents) = (factors(&join.left)?, factors(&join.right)?);
-        if determinants.is_empty() || dependents.is_empty() {
-            continue;
-        }
-        if unread_orphans(unread, position, &join.left_inputs, None, true)? {
-            dependencies.push(fact(determinants, dependents));
-            continue;
-        }
-        let mut reached = UseSet::from([join.target]);
-        for (index, later) in joins.iter().enumerate().skip(position + 1) {
-            if !matches!(later.kind, "inner" | "left" | "right" | "full")
-                || later.pins.is_disjoint(&reached)
-            {
-                continue;
+        };
+        // One fact for each choice of an input for every key field.
+        let mut choices: Vec<Vec<Vec<ProjectGrainFactorIdentity>>> = vec![Vec::new()];
+        for any in &item.determinants {
+            let mut sides = Vec::new();
+            for side in any {
+                sides.extend(factors(*side)?);
             }
-            reached.insert(later.target);
-            let holder = factors(&later.right)?;
-            if !holder.is_empty()
-                && unread_orphans(unread, position, &join.left_inputs, Some(index), true)?
-            {
-                let determinants = if grouped_holder(later.target)? {
-                    determinants.clone()
-                } else {
-                    let mut combined = determinants.clone();
-                    combined.extend(holder);
-                    _ordered_factors(&final_grain.active, &combined)?
-                };
-                dependencies.push(fact(determinants, dependents.clone()));
+            // shortcut: past 64 choices a further key field keeps its first input, raise it
+            // when a real `on` equates each field of one key with several inputs.
+            if choices.len() > 1 && choices.len() * sides.len() > 64 {
+                sides.truncate(1);
             }
+            choices = choices
+                .iter()
+                .flat_map(|chosen| {
+                    sides
+                        .iter()
+                        .map(|side| chosen.iter().chain([side]).cloned().collect())
+                })
+                .collect();
+        }
+        for chosen in choices {
+            let determinants = match &chosen[..] {
+                [only] => only.clone(),
+                several => _ordered_factors(&final_grain.active, &several.concat())?,
+            };
+            let fact = ProjectGrainDependencyFact {
+                determinants,
+                dependents: dependents.clone(),
+            };
+            fact.__post_init__();
+            dependencies.push(Arc::new(fact));
         }
     }
     Ok(dependencies)
 }
 
-/// py: `_project/project_joined_aggregation.py:2912`
-///
-/// The inputs that a JOIN before each JOIN, and then any JOIN, may NULL-extend.
-pub fn _extensible(joins: &[_RegionJoin<'_>]) -> Vec<UseSet> {
-    let mut extensible = Vec::new();
-    let mut maybe = UseSet::new();
-    for join in joins {
-        extensible.push(maybe.clone());
-        if matches!(join.kind, "left" | "full") {
-            maybe.insert(join.target);
-        }
-        if matches!(join.kind, "right" | "full") {
-            maybe = _union(&maybe, join.left_inputs.iter().copied());
+/// The keys that the equalities of one `on` match, as [`RegionJoin::key_matches`] holds them:
+/// for each input, given with its properties, the inputs that each field of a key equals.
+fn _key_matches(
+    equalities: &[[(UseKey, i64); 2]],
+    inputs: &[(UseKey, &Arc<ProjectIROutputRelationalProperties>)],
+) -> Vec<KeyMatch> {
+    let mut matches = Vec::new();
+    for (input, properties) in inputs {
+        for key in &properties.keys {
+            let fields: Vec<Vec<UseKey>> = key
+                .determinants
+                .iter()
+                .map(|class| {
+                    let mut others = Vec::new();
+                    for [left, right] in equalities {
+                        for (own, other) in [(left, right), (right, left)] {
+                            if own.0 == *input
+                                && other.0 != *input
+                                && class
+                                    .members
+                                    .iter()
+                                    .any(|item| item.field_position == own.1)
+                                && !others.contains(&other.0)
+                            {
+                                others.push(other.0);
+                            }
+                        }
+                    }
+                    others
+                })
+                .collect();
+            if !fields.is_empty() && fields.iter().all(|others| !others.is_empty()) {
+                matches.push(KeyMatch {
+                    input: *input,
+                    fields,
+                });
+            }
         }
     }
-    extensible.push(maybe);
-    extensible
+    matches
 }
 
 /// py: `_project/project_joined_aggregation.py:2926`
@@ -4612,7 +3823,7 @@ fn _use_key(use_: &Arc<ProjectIRJoinInputUseOccurrence>) -> UseKey {
 pub fn _predicate_source_match(
     region: &Arc<ProjectCurrentJoinRegion>,
     condition: &Arc<ProjectJoinCondition>,
-) -> Checked<Option<_SourceMatch>> {
+) -> Checked<Option<SourceMatch>> {
     let equalities = &condition.mandatory_equalities;
     let distinct: HashSet<_> = equalities.iter().map(|item| item.comparison).collect();
     if condition.mode != "M3"
@@ -4806,6 +4017,22 @@ pub fn _region_join<'a>(
             }
         }
     }
+    let mut equalities = Vec::new();
+    for equality in &condition.mandatory_equalities {
+        let side = |field: &Arc<ProjectJoinConditionField>| {
+            Ok((
+                _use_key(&region.introduction(&field.binding)?),
+                field.input_field.field_position(),
+            ))
+        };
+        equalities.push([side(&equality.left)?, side(&equality.right)?]);
+    }
+    let inputs = condition
+        .match_inputs
+        .iter()
+        .map(|(binding, properties)| Ok((_use_key(&region.introduction(binding)?), properties)))
+        .collect::<Checked<Vec<_>>>()?;
+    let key_matches = _key_matches(&equalities, &inputs);
     // Every independently proven prior input key remains an exact pin.
     for proof in &condition.key_matches {
         if !Arc::ptr_eq(&proof.binding, target_binding) {
@@ -4816,28 +4043,34 @@ pub fn _region_join<'a>(
     let target_key = _use_key(target);
     let left_count = join.left_input.fields.len();
     Ok(_RegionJoin {
-        kind: join.kind.value(),
-        forward_one: current_forward_at_most_one(condition),
         left,
         right,
-        left_inputs: join
-            .output
-            .row_shape
-            .fields
-            .get(..left_count)
-            .ok_or_else(|| value_error("Current JOIN lost its left fields."))?
-            .iter()
-            .map(|field| _use_key(&field.introduction_use))
-            .collect(),
-        target: target_key,
-        rejects: Box::new(rejects),
-        pins,
-        source_match: _predicate_source_match(region, condition)?,
-        holds_one: Some(Box::new(move |held: &HashSet<LeafKey>| {
-            _held_key(target_output.as_ref(), target_key, held)
-        })),
-        grouped_one: matches!(join.kind, AuthoredJoinKind::Inner | AuthoredJoinKind::Left)
-            && current_grouped_key_match(join),
+        join: RegionJoin {
+            kind: join.kind.value(),
+            // An INNER or LEFT JOIN's own rows say it, but for a grouped right input.
+            forward_one: if matches!(join.kind, AuthoredJoinKind::Inner | AuthoredJoinKind::Left) {
+                current_grouped_key_match(join)
+            } else {
+                current_forward_at_most_one(condition)
+            },
+            left_inputs: join
+                .output
+                .row_shape
+                .fields
+                .get(..left_count)
+                .ok_or_else(|| value_error("Current JOIN lost its left fields."))?
+                .iter()
+                .map(|field| _use_key(&field.introduction_use))
+                .collect(),
+            target: target_key,
+            rejects: Box::new(rejects),
+            pins,
+            source_match: _predicate_source_match(region, condition)?,
+            holds_one: Box::new(move |held: &HashSet<LeafKey>| {
+                _held_key(target_output.as_ref(), target_key, held)
+            }),
+            key_matches,
+        },
     })
 }
 
@@ -4859,6 +4092,16 @@ fn _field_values_of(
 pub fn orphan_free_dependencies(
     ast: &Ast,
     aggregate: &Arc<ProjectJoinedAggregateOccurrence>,
+) -> Checked<Vec<Arc<ProjectGrainDependencyFact>>> {
+    own_dependencies(ast, aggregate, true)
+}
+
+/// [`orphan_free_dependencies`]; without `unmatched_only`, it leaves out that any input determines
+/// the row of NULLs which a JOIN of [`unmatched_only_joins`] adds.
+pub fn own_dependencies(
+    ast: &Ast,
+    aggregate: &Arc<ProjectJoinedAggregateOccurrence>,
+    unmatched_only: bool,
 ) -> Checked<Vec<Arc<ProjectGrainDependencyFact>>> {
     let input_filter = &aggregate.input_filter;
     let region = input_filter.joined_semantics.multifact_region();
@@ -4910,9 +4153,11 @@ pub fn orphan_free_dependencies(
     resolved_orphan_free_dependencies(
         &region.final_properties.relational.grain,
         &joins,
-        &mut |nulls, maybe| unread.unread(ast, nulls, maybe),
+        &mut |nulls, maybe| {
+            Ok((unmatched_only || !nulls.is_empty()) && unread.unread(ast, nulls, maybe)?)
+        },
         &mut grouped_holder,
-        Some(&mut |nulls, maybe| held.held(ast, nulls, maybe)),
+        &mut |nulls, maybe| held.held(ast, nulls, maybe),
     )
 }
 
@@ -4938,11 +4183,11 @@ pub fn unmatched_only_joins(
         .map(|join| _region_join(ast, &region.region, join))
         .collect::<Checked<_>>()?;
     let mut unread = current_unread(input_filter, arguments[0]);
-    let maybe = _extensible(&joins)
+    let maybe = null_extensible(&joins.iter().map(|item| &item.join).collect::<Vec<_>>())
         .pop()
         .ok_or_else(|| value_error("Missing final null-extension state."))?;
     let mut unmatched = BTreeSet::new();
-    for (position, join) in joins.iter().enumerate() {
+    for (position, _RegionJoin { join, .. }) in joins.iter().enumerate() {
         let mut without = maybe.clone();
         without.remove(&join.target);
         if join.kind == "left" && unread.unread(ast, &UseSet::new(), &without)? {
@@ -7856,7 +7101,7 @@ pub fn _compiled_predicate_source_match(
     )))
 }
 
-/// `_RegionJoin.kind` as a static string (the kinds the orphan law tests).
+/// `RegionJoin.kind` as a static string (the kinds the orphan law tests).
 fn _static_kind(kind: &str) -> &'static str {
     match kind {
         "inner" => "inner",
@@ -8068,21 +7313,35 @@ pub fn compiled_orphan_free_dependencies(
         return Ok(Vec::new());
     }
     let schema_records = _schema_records(records);
-    // Only an outer JOIN, or an INNER or LEFT JOIN onto a grouped input
-    // (`grouped_one`), gives an aggregate a dependency back.
+    // Only an outer JOIN, an INNER or LEFT JOIN onto a grouped input, or one whose
+    // `on` may close a triangle gives an aggregate a dependency back.
     let mut relevant = false;
     for join in &region.joins {
         let record = join.record();
         relevant = match _field_str(record, "kind")? {
             "left" | "right" | "full" => true,
-            "inner" => compiled_grouped_input(
-                &schema_records,
-                _field_addresses(record, "inputs")?
+            "inner" => {
+                let right = _field_addresses(record, "inputs")?
                     .get(1)
-                    .ok_or_else(invalid_dependency)?,
-            )
-            .map_err(|_| invalid_dependency())?
-            .is_some(),
+                    .cloned()
+                    .ok_or_else(invalid_dependency)?;
+                let mut related = HashSet::new();
+                for equality in predicate_equalities(&schema_records, record)
+                    .map_err(|_| invalid_dependency())?
+                {
+                    for operand in _field_addresses(equality, "operands")? {
+                        if let Some((input, _)) = answers.origin(&operand)?
+                            && input != right
+                        {
+                            related.insert(input);
+                        }
+                    }
+                }
+                related.len() > 1
+                    || compiled_grouped_input(&schema_records, &right)
+                        .map_err(|_| invalid_dependency())?
+                        .is_some()
+            }
             _ => false,
         };
         if relevant {
@@ -8137,6 +7396,7 @@ pub fn compiled_orphan_free_dependencies(
                 reads.iter().map(|(_, ordinal)| *ordinal).collect(),
             );
         }
+        let mut matched: Vec<[_CompiledOrigin; 2]> = Vec::new();
         // Only an equality that keeps a key's distinctions pins (PL.134).
         for equality in
             predicate_equalities(&schema_records, record).map_err(|_| invalid_dependency())?
@@ -8147,6 +7407,9 @@ pub fn compiled_orphan_free_dependencies(
                 .collect::<Checked<_>>()?;
             if sides.len() != 2 {
                 return Err(invalid_dependency());
+            }
+            if let [Some(left), Some(right)] = &sides[..] {
+                matched.push([left.clone(), right.clone()]);
             }
             for (own, other) in [(&sides[0], &sides[1]), (&sides[1], &sides[0])] {
                 if let (Some(own), Some(other)) = (own, other)
@@ -8196,6 +7459,7 @@ pub fn compiled_orphan_free_dependencies(
             .iter()
             .filter_map(|(a, b)| a.as_ref().zip(b.as_ref()))
             .collect();
+        matched.extend(pairs.iter().map(|(a, b)| [(*a).clone(), (*b).clone()]));
         if !pairs.is_empty()
             && pairs.len() == correspondence.len()
             && pairs
@@ -8245,6 +7509,23 @@ pub fn compiled_orphan_free_dependencies(
             })
             .transpose()?;
         let target = answers.key(&right_address)?;
+        let matched = matched
+            .iter()
+            .map(|[a, b]| Ok([(answers.key(&a.0)?, a.1), (answers.key(&b.0)?, b.1)]))
+            .collect::<Checked<Vec<_>>>()?;
+        let left_inputs: UseSet = earlier
+            .iter()
+            .map(|use_| answers.key(use_))
+            .collect::<Checked<_>>()?;
+        let inputs: Vec<_> = left_inputs
+            .iter()
+            .chain([&target])
+            .filter_map(|key| {
+                let (_, use_) = region.uses.get_index(*key)?;
+                Some((*key, use_.producer.relational()))
+            })
+            .collect();
+        let key_matches = _key_matches(&matched, &inputs);
         let held_properties = right_properties.clone();
         let rejects = move |nulls: &UseSet, maybe: &UseSet| {
             for address in &equalities {
@@ -8257,11 +7538,18 @@ pub fn compiled_orphan_free_dependencies(
                 None => false,
             })
         };
+        // An INNER or LEFT JOIN's own rows say it, but for a grouped right input.
+        let forward_one = match kind {
+            "right" | "full" => {
+                compiled_forward_at_most_one(&schema_records, record, &right_properties)
+            }
+            "inner" | "left" => {
+                compiled_grouped_key_match(&schema_records, record, &right_properties)
+            }
+            _ => Ok(false),
+        }
+        .map_err(|_| invalid_dependency())?;
         entries.push(_RegionJoin {
-            kind: _static_kind(kind),
-            forward_one: matches!(kind, "right" | "full")
-                && compiled_forward_at_most_one(&schema_records, record, &right_properties)
-                    .map_err(|_| invalid_dependency())?,
             left: (
                 left.producer.relational().grain.clone(),
                 IntroductionUse::CompiledGrainUse(left.clone()),
@@ -8270,20 +7558,19 @@ pub fn compiled_orphan_free_dependencies(
                 right_properties.grain.clone(),
                 IntroductionUse::CompiledGrainUse(right.clone()),
             ),
-            left_inputs: earlier
-                .iter()
-                .map(|use_| answers.key(use_))
-                .collect::<Checked<_>>()?,
-            target,
-            rejects: Box::new(rejects),
-            pins,
-            source_match,
-            holds_one: Some(Box::new(move |held: &HashSet<LeafKey>| {
-                _held_key(Some(&held_properties), target, held)
-            })),
-            grouped_one: matches!(kind, "inner" | "left")
-                && compiled_grouped_key_match(&schema_records, record, &right_properties)
-                    .map_err(|_| invalid_dependency())?,
+            join: RegionJoin {
+                kind: _static_kind(kind),
+                forward_one,
+                left_inputs,
+                target,
+                rejects: Box::new(rejects),
+                pins,
+                source_match,
+                holds_one: Box::new(move |held: &HashSet<LeafKey>| {
+                    _held_key(Some(&held_properties), target, held)
+                }),
+                key_matches,
+            },
         });
     }
     let mut predicates: Vec<Address> = Vec::new();
@@ -8338,7 +7625,7 @@ pub fn compiled_orphan_free_dependencies(
         &entries,
         &mut unread,
         &mut grouped_holder,
-        Some(&mut held),
+        &mut held,
     )
 }
 
@@ -8355,7 +7642,7 @@ pub fn _never_all(answers: &[Answer]) -> bool {
         }
         _merge_bounds(&mut bounds, kept.as_ref());
     }
-    bounds.values().any(_empty)
+    bounds.values().any(join_rows::_empty)
 }
 
 /// py: `_project/project_joined_aggregation.py:5391`
@@ -9133,6 +8420,8 @@ pub fn verify_compiled_aggregate_evidence(
 
 #[cfg(test)]
 mod tests {
+    use pietto_semantic::semantic::join_rows::_bound;
+
     use super::*;
 
     #[test]

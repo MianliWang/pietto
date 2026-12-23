@@ -2055,7 +2055,9 @@ def test_a_value_that_excludes_unmatched_rows_restores_the_match_proof(
     one customer at most. Satisfiable or `or`-ed bounds, a TRUE constant, a
     test that the preserved side passes and a value held for a field other
     than a customer key still read such rows of two customers, which the CROSS
-    JOIN repeats; the conservative neighbours stay refused too."""
+    JOIN repeats; the conservative neighbours stay refused too. A LEFT JOIN
+    whose input is None in every row the aggregate reads repeats none of them,
+    so no refusal names it."""
 
     cases = _VALUE_PROOF_CASES
     source = _NULLING_HEADER + "".join(
@@ -2074,14 +2076,13 @@ def test_a_value_that_excludes_unmatched_rows_restores_the_match_proof(
     expected = [
         (
             "PIE-S2333",
-            f"{_UNAVAILABLE}{name} (an aggregate may read rows repeated by "
-            f"{'JOIN c and JOIN r' if 'left join r' in body else 'JOIN c'}; "
+            f"{_UNAVAILABLE}{name} (an aggregate may read rows repeated by JOIN c; "
             "read no row that JOIN c keeps without a match, use `any(...)` for an "
             "input that only filters rows, or aggregate in a separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it)",
             lines.index(f"query {name}:") + 1,
             1,
         )
-        for name, (body, status) in cases.items()
+        for name, (_, status) in cases.items()
         if status != _ADMITTED
     ]
     if actual != expected:
@@ -3352,10 +3353,9 @@ def test_handwritten_on_equalities_prove_exactly_what_relationship_calls_prove(
     """Only required positive equalities count, however their field reads are
     spelled (bare, qualified, or through an inlined scalar def), and a declared
     key must be matched in full: both spellings report the same diagnostics in
-    both modes, and both modes follow one rule. A single file proves a RIGHT
-    JOIN for `sum(orders.amount)`, which is None on the customers it keeps
-    without a match, naming those rows where its `on` matches the key, and
-    keeps refusing FULL, naming only the other remedies there."""
+    both modes, and both modes follow one rule. Both prove a RIGHT and a FULL
+    JOIN too for `sum(orders.amount)`, which is None on the customers they
+    keep without a match."""
 
     for kind in ("inner", "left", "right", "full"):
         observed = []
@@ -3375,14 +3375,8 @@ def test_handwritten_on_equalities_prove_exactly_what_relationship_calls_prove(
             "PIE-S2381",
             "error",
             "An aggregate may read rows repeated by JOIN customers; "
-            + (
-                "match a unique key of customers in `on`, "
-                if not proved
-                else ""
-                if kind == "full"
-                else "read no row that JOIN customers keeps without a match, "
-            )
-            + "use `any(...)` for an input that only filters rows, or aggregate "
+            "match a unique key of customers in `on`, "
+            "use `any(...)` for an input that only filters rows, or aggregate "
             "in a separate query first" + _ROUTE,
             25,
             47,
@@ -3400,7 +3394,7 @@ def test_handwritten_on_equalities_prove_exactly_what_relationship_calls_prove(
                 for diagnostic in diagnostics
             ]
 
-        single_proved = proved and kind in ("inner", "left", "right")
+        expected = [] if proved else [fanout]
         # PIE-S2385 names the first `on` conjunct PostgreSQL's FULL JOIN cannot
         # take, a relationship call read as its body.
         tokens, detail = (
@@ -3436,10 +3430,9 @@ def test_handwritten_on_equalities_prove_exactly_what_relationship_calls_prove(
                 )
                 assert facts(diagnostics) == [
                     ("PIE-S2385", "warning", warning, 23, column),
-                    fanout,
+                    *expected,
                 ]
         else:
-            expected = [] if single_proved else [fanout]
             assert facts(handwritten_single) == expected
             assert facts(called_single) == expected
         assert [item[0] for item in handwritten_project] == (
@@ -3522,8 +3515,8 @@ def test_handwritten_on_equality_keeps_the_key_conditions_of_the_call(
     """The proof conditions stay those of the call: an equality never matches
     None, so a unique key with a nullable field still bounds the match; no
     declared key proves nothing; a self join on its own key proves its at most
-    one row. Single files prove RIGHT for `sum(orders.amount)`, which is None on
-    the rows it keeps without a match, and keep refusing FULL."""
+    one row. Both modes prove RIGHT and FULL too for `sum(orders.amount)`,
+    which is None on the rows they keep without a match."""
 
     for kind in ("inner", "left", "right", "full"):
         observed = []
@@ -3543,10 +3536,7 @@ def test_handwritten_on_equality_keeps_the_key_conditions_of_the_call(
             )
         assert observed[0] == observed[1], kind
         single, project = observed[0]
-        single_proved = proved and kind in ("inner", "left", "right")
-        assert [item[0] for item in single] == (
-            [] if single_proved else ["PIE-S2381"]
-        ), kind
+        assert [item[0] for item in single] == ([] if proved else ["PIE-S2381"]), kind
         assert [item[0] for item in project] == ([] if proved else ["PIE-S2333"]), kind
 
 
@@ -5150,6 +5140,129 @@ _JOINED_PROOFS: dict[str, tuple[str, tuple[str, ...], str | None]] = {
         ("sum(items.qty)",),
         "JOIN payments; " + _keyed("payments"),
     ),
+    # A FULL JOIN keeps rows of both sides without a match: a customer without
+    # orders is None in every orders field, and each order is read once.
+    "full_many_side_from_its_matched_key": (
+        "query q:\n    from orders\n"
+        "    full join customers on orders.customer_id == customers.id\n"
+        "    group by:\n        customers.region\n"
+        "    select:\n        region = customers.region\n"
+        "        revenue = sum(orders.amount)\n"
+        "        share = coalesce(sum(orders.amount), 0) + count(orders.id)\n",
+        (),
+        None,
+    ),
+    "full_repeated_side": (
+        "query q:\n    from orders\n"
+        "    full join customers on orders.customer_id == customers.id\n"
+        "    group by:\n        orders.note\n"
+        "    select:\n        note = orders.note\n"
+        "        regions = coalesce(sum(customers.region), 0)\n",
+        ("sum(customers.region)",),
+        "JOIN customers; " + _keyed("orders"),
+    ),
+    "full_match_of_no_key": (
+        "query q:\n    from orders\n"
+        "    full join customers on orders.customer_id == customers.region\n"
+        "    group by:\n        customers.region\n"
+        "    select:\n        region = customers.region\n"
+        "        revenue = sum(orders.amount)\n",
+        ("sum(orders.amount)",),
+        "JOIN customers; " + _keyed("customers"),
+    ),
+    # An expression is None on each row that the JOIN keeps without a match
+    # where an operand of it is.
+    **{
+        f"{kind}_expression_of_the_many_side": (
+            f"query q:\n    from {left}\n"
+            f"    {kind} join {right} on orders.customer_id == customers.id\n"
+            "    let twice = orders.amount * 2\n"
+            "    group by:\n        customers.region\n"
+            "    select:\n        region = customers.region\n"
+            "        negated = sum(-orders.amount)\n"
+            "        product = coalesce(sum(orders.amount * orders.note), 0)\n"
+            "        doubled = sum(twice) + 1\n",
+            (),
+            None,
+        )
+        for kind, left, right in (
+            ("left", "customers", "orders"),
+            ("right", "orders", "customers"),
+        )
+    },
+    # Its own side of a RIGHT JOIN: each order has at most one customer, also
+    # where it has none.
+    "right_own_side": (
+        "query q:\n    from customers\n"
+        "    right join orders on orders.customer_id == customers.id\n"
+        "    group by:\n        customers.region\n"
+        "    select:\n        region = customers.region\n"
+        "        n_orders = count(orders.id)\n"
+        "        revenue = coalesce(sum(orders.amount), 0)\n",
+        (),
+        None,
+    ),
+    "right_own_side_repeated": (
+        "query q:\n    from orders\n"
+        "    right join customers on orders.customer_id == customers.id\n"
+        "    select:\n        n_customers = count(customers.id)\n",
+        ("count(customers.id)",),
+        "JOIN customers; " + _keyed("orders"),
+    ),
+    # One `on` relates two earlier inputs: an item has one order, and that
+    # order one customer.
+    "inner_join_triangle": (
+        "query q:\n    from items\n    cross join customers\n"
+        "    inner join orders on items.order_id == orders.id "
+        "and orders.customer_id == customers.id\n"
+        "    group by:\n        customers.region\n"
+        "    select:\n        region = customers.region\n"
+        "        total_qty = sum(items.qty)\n"
+        "        n_items = coalesce(count(items.id), 0)\n",
+        (),
+        None,
+    ),
+    "inner_join_triangle_repeated_side": (
+        "query q:\n    from items\n    cross join customers\n"
+        "    inner join orders on items.order_id == orders.id "
+        "and orders.customer_id == customers.id\n"
+        "    group by:\n        customers.region\n"
+        "    select:\n        region = customers.region\n"
+        "        revenue = sum(orders.amount)\n",
+        ("sum(orders.amount)",),
+        "JOIN customers and JOIN orders; " + _keyed("items"),
+    ),
+    # Only orders with items are left, and each has at most one customer.
+    "inner_join_on_the_own_key_of_a_full_join": (
+        "query q:\n    from customers\n"
+        "    full join orders on orders.customer_id == customers.id\n"
+        "    inner join items on items.order_id == orders.id\n"
+        "    group by:\n        customers.region\n"
+        "    select:\n        region = customers.region\n"
+        "        total_qty = sum(items.qty)\n",
+        (),
+        None,
+    ),
+    "inner_join_of_two_keys_after_a_full_join": (
+        "query q:\n    from customers\n"
+        "    full join orders on orders.customer_id == customers.id\n"
+        "    inner join items on items.id == orders.id\n"
+        "    group by:\n        customers.region\n"
+        "    select:\n        region = customers.region\n"
+        "        total = sum(orders.amount)\n",
+        (),
+        None,
+    ),
+    "full_join_after_a_full_join": (
+        "query q:\n    from items\n"
+        "    full join orders on items.order_id == orders.id\n"
+        "    full join customers on orders.customer_id == customers.id\n"
+        "    group by:\n        customers.region\n"
+        "    select:\n        region = customers.region\n"
+        "        total_qty = sum(items.qty)\n",
+        (),
+        None,
+    ),
     # A hand-written WHERE equality still proves nothing.
     "cross_join_with_a_where_equality": (
         "query q:\n    from orders\n    cross join customers\n"
@@ -5435,6 +5548,20 @@ _JOINED_PROOFS: dict[str, tuple[str, tuple[str, ...], str | None]] = {
         ("sum(orders.amount)",),
         "JOIN orders; " + _keyed("paid_rows"),
     ),
+    # `any(...)` before a JOIN filters the rows and is no input of them.
+    **{
+        f"never_matched_input_after_{name}{more and '_and_a_repeating_join'}": (
+            f"query q:\n    from orders\n    where {test}(c.id == orders.customer_id "
+            "for c in customers)\n"
+            "    left join payments on payments.order_id == orders.id\n"
+            f"{more}    where payments.id is None\n"
+            "    select:\n        total = sum(orders.amount)\n",
+            ("sum(orders.amount)",) if more else (),
+            "JOIN items; " + _keyed("items") if more else None,
+        )
+        for name, test in (("any", "any"), ("not_any", "not any"))
+        for more in ("", "    left join items on items.order_id == orders.id\n")
+    },
     "grouped_query_in_from": (
         _PAID_PER_ORDER + "query q:\n    from paid_per_order\n"
         "    inner join orders on orders.id == paid_per_order.order_id\n"
@@ -5455,10 +5582,12 @@ def test_joined_aggregates_admit_exactly_their_proved_rows(
     aggregate of the many side of a LEFT or RIGHT JOIN whose `on` matches the
     other side's key (its NULL-extended row is NULL in the argument, also
     through a later `on` that ties the argument's input to it), an anti-join
-    through a never-None field tested `is None` at the top of WHERE, and a
-    JOIN whose `on` matches every output that selects a GROUP BY key of a
-    grouped query, and the two-level route of a refused average; each real
-    fan-out neighbour stays refused with the same clause."""
+    through a never-None field tested `is None` at the top of WHERE, an
+    aggregate of the many side of a FULL JOIN, of an expression over it and of
+    the own side of a RIGHT JOIN, a JOIN whose `on` relates two earlier
+    inputs, and a JOIN whose `on` matches every output that selects a GROUP BY
+    key of a grouped query, and the two-level route of a refused average; each
+    real fan-out neighbour stays refused with the same clause."""
 
     body, calls, clause = _JOINED_PROOFS[name]
     source = _JOINED_ROWS + body
@@ -5498,6 +5627,82 @@ def test_joined_aggregates_admit_exactly_their_proved_rows(
             )
         ]
     )
+
+
+_LINES_WITHOUT_ORDER = (
+    "    from lines\n    left join orders on orders.id == lines.order_id\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("joins", "call", "cause"),
+    [
+        pytest.param(
+            _LINES_WITHOUT_ORDER,
+            "count(orders.amount)",
+            "repeated by JOIN orders",
+            id="of_that_input",
+        ),
+        pytest.param(
+            _LINES_WITHOUT_ORDER
+            + "    left join payments on payments.id == orders.id\n",
+            "count(payments.paid)",
+            "repeated by JOIN orders",
+            id="of_an_input_that_determines_it",
+        ),
+        pytest.param(
+            _LINES_WITHOUT_ORDER
+            + "    left join payments on payments.order_id == orders.customer_id "
+            "or payments.channel == 3\n",
+            "count(payments.paid)",
+            "repeated by JOIN payments",
+            id="of_an_input_whose_on_reads_it",
+        ),
+        pytest.param(
+            "    from items\n    left join orders on orders.id == items.order_id\n"
+            "    cross join customers\n",
+            "sum(customers.region)",
+            f"that a JOIN repeats; match a unique key of items in `on`, {_OTHERS_REMEDY}",
+            id="of_an_input_beside_it",
+        ),
+    ],
+)
+def test_a_never_matched_join_is_named_only_for_an_aggregate_that_reads_its_row(
+    joins: str, call: str, cause: str, tmp_path: Path
+) -> None:
+    """Under `orders.id is None` the LEFT JOIN gives every row the same row of
+    NULLs: it repeats that row and nothing else."""
+
+    source = (
+        _JOINED_ROWS + "query lines:\n    from items\n    select:\n"
+        "        order_id = items.order_id\n"
+        f"query q:\n{joins}    where orders.id is None\n    select:\n        n = {call}\n"
+    )
+    assert _fanout_check(tmp_path, "never_matched", source) == [
+        ("PIE-S2333", f"{_UNAVAILABLE}q (an aggregate may read rows {cause}{_ROUTE})")
+    ]
+
+
+def test_an_outer_join_relating_two_earlier_inputs_keeps_its_unmatched_rows(
+    tmp_path: Path,
+) -> None:
+    """A LEFT JOIN of the triangle keeps an item without such an order beside
+    every customer, so the sum would read it once for each of them: both
+    modes refuse it, naming the rows that JOIN keeps without a match."""
+
+    source = (
+        _JOINED_ROWS + "query q:\n    from items\n    cross join customers\n"
+        "    left join orders on items.order_id == orders.id "
+        "and orders.customer_id == customers.id\n"
+        "    select:\n        total_qty = sum(items.qty)\n"
+    )
+    remedy = f"; read no row that JOIN orders keeps without a match, {_OTHERS_REMEDY}"
+    ((code, message, *_),) = _single_file_check(source)
+    assert code == "PIE-S2381"
+    assert remedy in message
+    ((code, message),) = _fanout_check(tmp_path, "outer", source)
+    assert code == "PIE-S2333"
+    assert remedy in message
 
 
 # A grouped query whose GROUP BY key `order_id` is selected under each
