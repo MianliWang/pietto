@@ -45,6 +45,8 @@ pub const _EXIT_USAGE_ERROR: i64 = 2;
 pub const _FORMAT_TEXT: &str = "text";
 /// py: `cli.py:58`
 pub const _FORMAT_JSON: &str = "json";
+/// `explain --lineage --format openlineage`.
+pub const _FORMAT_OPENLINEAGE: &str = "openlineage";
 /// py: `cli.py:59`
 pub const _ENABLED_SQL_DIALECTS: &[&str] = &["postgres", "mysql", "sqlite"];
 /// py: `cli.py:60`
@@ -1025,9 +1027,43 @@ fn _configure_emit_sql_parser(parser: &mut ArgumentParser) {
     _add_set_argument(parser);
 }
 
-/// py: `cli.py:412`
+/// py: `cli.py:412`; native: `--lineage`, its `--module` and `--uses`, and the `openlineage`
+/// format.
 fn _configure_explain_parser(parser: &mut ArgumentParser) {
-    _configure_check_parser(parser);
+    parser.add_argument(
+        Arg::positional("path")
+            .type_(PATH)
+            .nargs(Nargs::Optional)
+            .help("Pietto source file"),
+    );
+    parser.add_argument(
+        Arg::option(&["--project"])
+            .type_(PROJECT_ROOT_ARGUMENT)
+            .help("explicit Pietto project root"),
+    );
+    parser.add_argument(
+        Arg::option(&["--format"])
+            .choices(&[_FORMAT_TEXT, _FORMAT_JSON, _FORMAT_OPENLINEAGE])
+            .default(Some(Value::Str(_FORMAT_TEXT.into())))
+            .help("output format"),
+    );
+    parser.add_argument(check_mode_argument());
+    _add_set_argument(parser);
+    parser.add_argument(
+        Arg::option(&["--lineage"])
+            .store_true()
+            .help("report the column lineage of each table and query"),
+    );
+    parser.add_argument(
+        Arg::option(&["--module"])
+            .metavar("MODULE")
+            .help("with --lineage --project: one project-relative module"),
+    );
+    parser.add_argument(
+        Arg::option(&["--uses"])
+            .metavar("SOURCE.FIELD")
+            .help("with --lineage: every output and row role that reads this source field"),
+    );
 }
 
 /// py: `cli.py:431`
@@ -1807,6 +1843,30 @@ fn _run_explain_command(namespace: &Namespace) -> Out<i64> {
         _print_explain_usage_error(&repeated);
         return Ok(_EXIT_USAGE_ERROR);
     }
+    let lineage = ns_bool(namespace, "lineage");
+    let module = ns_str(namespace, "module");
+    let uses = ns_str(namespace, "uses");
+    if !lineage && (module.is_some() || uses.is_some() || output_format == _FORMAT_OPENLINEAGE) {
+        _print_explain_usage_error("--module, --uses and --format openlineage need --lineage");
+        return Ok(_EXIT_USAGE_ERROR);
+    }
+    if module.is_some() && project_root.is_none() {
+        _print_explain_usage_error("--module needs --project");
+        return Ok(_EXIT_USAGE_ERROR);
+    }
+    if uses.is_some() && output_format == _FORMAT_OPENLINEAGE {
+        _print_explain_usage_error("--uses and --format openlineage are mutually exclusive");
+        return Ok(_EXIT_USAGE_ERROR);
+    }
+    if lineage {
+        return match (project_root, path) {
+            (Some(root), _) => _run_project_lineage(&root, &output_format, module, uses),
+            (None, Some(path)) => {
+                _run_file_lineage(&path, &output_format, check_mode, &settings, uses)
+            }
+            (None, None) => unreachable!("explain requires a path or --project"),
+        };
+    }
     if let Some(root) = project_root {
         return _run_project_relation_columns(&root, &output_format);
     }
@@ -1817,12 +1877,245 @@ fn _run_explain_command(namespace: &Namespace) -> Out<i64> {
 /// py: `cli.py:1381`
 fn _print_explain_usage_error(message: impl Into<PyStr>) {
     _write_stderr_py(&pycat!(
-        "usage: pietto explain [-h] [--project PROJECT] [--format {text,json}] \
-         [--check-mode {loose,checked,strict}] [--set NAME=VALUE] [path]\n\
+        "usage: pietto explain [-h] [--project PROJECT] [--format {text,json,openlineage}] \
+         [--check-mode {loose,checked,strict}] [--set NAME=VALUE] [--lineage] \
+         [--module MODULE] [--uses SOURCE.FIELD] [path]\n\
          pietto explain: error: ",
         _escape_cli_text_py(&message.into()),
         "\n"
     ));
+}
+
+/// `explain --lineage PATH`: the `pietto.lineage.v1` document of one file's check.
+fn _run_file_lineage(
+    path: &PyStr,
+    output_format: &str,
+    check_mode: Option<CheckMode>,
+    settings: &[(PyStr, PyStr)],
+    uses: Option<PyStr>,
+) -> Out<i64> {
+    use pietto_metadata::_metadata::lineage::{
+        FileFacts, Leaf, LineageBuilder, LineageFacts, Namespace, Place, file_relations,
+    };
+    use pietto_metadata::_metadata::lineage_document::{Body, LineageDocument, readers};
+    let document = |diagnostics: &[Arc<Diagnostic>], cli_errors, body| LineageDocument {
+        mode: "file",
+        path: Some(path.clone()),
+        diagnostics: diagnostics
+            .iter()
+            .map(|item| cli_json::diagnostic_to_json_dict(item, Some(StrOrPath::Path(path))))
+            .collect(),
+        cli_errors,
+        body,
+        ids: std::collections::HashMap::new(),
+    };
+    let parse_result = match parse_file(path) {
+        Ok(result) => result,
+        Err(error) => {
+            let message = _cli_error_message(&read_failure(error), Some(path));
+            if output_format == _FORMAT_JSON {
+                let error =
+                    cli_json::cli_error_to_json_dict(&path_error("file_read", message, path));
+                _write_stdout_bytes(&pietto_metadata::_metadata::lineage_document::lineage_json(
+                    &document(&[], vec![error], Body::Failed),
+                ))?;
+            } else {
+                _print_cli_error(path, &message);
+            }
+            return Ok(_EXIT_USAGE_ERROR);
+        }
+    };
+    let mut diagnostics = parse_result.diagnostics;
+    let failed = |diagnostics: &[Arc<Diagnostic>], code: i64| -> Out<i64> {
+        if output_format == _FORMAT_JSON {
+            _write_stdout_bytes(&pietto_metadata::_metadata::lineage_document::lineage_json(
+                &document(diagnostics, Vec::new(), Body::Failed),
+            ))?;
+        } else {
+            _render_diagnostics(diagnostics, path);
+        }
+        Ok(code)
+    };
+    if _has_errors(&diagnostics) {
+        return failed(&diagnostics, _EXIT_DIAGNOSTIC_ERROR);
+    }
+    let Some(script) = parse_result.ast else {
+        return failed(&diagnostics, _EXIT_DIAGNOSTIC_ERROR);
+    };
+    let mut nodes = parse_result.nodes;
+    let script = match _with_settings(&mut nodes, script, settings) {
+        Ok(script) => script,
+        Err(message) => {
+            _print_explain_usage_error(message);
+            return Ok(_EXIT_USAGE_ERROR);
+        }
+    };
+    let analysed = analyse(nodes, script, check_mode, true);
+    diagnostics.extend(analysed.semantic.diagnostics.iter().cloned());
+    if _has_errors(&diagnostics) {
+        return failed(&diagnostics, _EXIT_DIAGNOSTIC_ERROR);
+    }
+    let ast = &analysed.nodes;
+    let facts = FileFacts { ast, script };
+    let mut builder = LineageBuilder::new(ast, &facts);
+    let built: Result<Vec<_>, _> = file_relations(ast, script)
+        .into_iter()
+        .map(|node| builder.relation(node, &Place::default()))
+        .collect();
+    let refused = |message: String| -> Out<i64> {
+        if output_format == _FORMAT_JSON {
+            _write_stdout_bytes(&pietto_metadata::_metadata::lineage_document::lineage_json(
+                &document(
+                    &diagnostics,
+                    vec![pietto_metadata::_metadata::lineage_document::cli_error(
+                        "usage", &message,
+                    )],
+                    Body::Failed,
+                ),
+            ))?;
+        } else {
+            _render_diagnostics(&diagnostics, path);
+            _print_explain_usage_error(message);
+        }
+        Ok(_EXIT_USAGE_ERROR)
+    };
+    let body = match (built, uses) {
+        (Err(incomplete), _) => {
+            let message =
+                pietto_metadata::_metadata::lineage_document::incomplete_message(&incomplete);
+            if output_format == _FORMAT_JSON {
+                _write_stdout_bytes(&pietto_metadata::_metadata::lineage_document::lineage_json(
+                    &document(
+                        &diagnostics,
+                        vec![pietto_metadata::_metadata::lineage_document::cli_error(
+                            "internal_lineage_incomplete",
+                            &message,
+                        )],
+                        Body::Failed,
+                    ),
+                ))?;
+            } else {
+                _render_diagnostics(&diagnostics, path);
+                _write_stderr_py(&pycat!(
+                    "pietto explain: error: ",
+                    _escape_cli_text(&message),
+                    "\n"
+                ));
+            }
+            return Ok(_EXIT_USAGE_ERROR);
+        }
+        (Ok(relations), None) => Body::Relations(relations),
+        (Ok(relations), Some(spec)) => {
+            let spec = spec.as_str().unwrap_or_default().to_owned();
+            let Some((source, field)) = spec.split_once('.') else {
+                return refused(format!("--uses {spec} is not SOURCE.FIELD"));
+            };
+            let found = facts
+                .lookup(&Place::default(), Namespace::Relation, source)
+                .filter(|found| {
+                    // A source without a shape accepts every field name.
+                    matches!(
+                        ast.node(found.node),
+                        pietto_ast::ast_nodes::Node::SourceDef(_)
+                    ) && facts
+                        .source_fields(found)
+                        .is_none_or(|fields| fields.iter().any(|name| name == field))
+                });
+            let Some(found) = found else {
+                return refused(format!(
+                    "--uses {spec}: no source {source} has a field {field}"
+                ));
+            };
+            let leaf = Arc::new(Leaf {
+                place: found.place,
+                source: source.to_owned(),
+                field: field.to_owned(),
+            });
+            let found = readers(&relations, &leaf);
+            Body::Uses(leaf, found)
+        }
+    };
+    let document = LineageDocument {
+        ids: builder.ids(),
+        ..document(&diagnostics, Vec::new(), body)
+    };
+    if output_format != _FORMAT_JSON {
+        _render_diagnostics(&diagnostics, path);
+    }
+    _write_lineage(&document, output_format)?;
+    Ok(0)
+}
+
+/// A successful document in the requested format.
+fn _write_lineage(
+    document: &pietto_metadata::_metadata::lineage_document::LineageDocument,
+    output_format: &str,
+) -> Out<()> {
+    use pietto_metadata::_metadata::lineage_document::{
+        Body, lineage_json, lineage_openlineage, lineage_readers_text, lineage_text,
+    };
+    match (&document.body, output_format) {
+        (_, _FORMAT_JSON) => _write_stdout_bytes(&lineage_json(document)),
+        (Body::Relations(relations), _FORMAT_OPENLINEAGE) => {
+            _write_stdout_bytes(&lineage_openlineage(relations, &_package_version()))
+        }
+        (Body::Relations(relations), _) => _write_lines(&lineage_text(relations)),
+        (Body::Uses(leaf, readers), _) => _write_lines(&lineage_readers_text(leaf, readers)),
+        (Body::Failed, _) => Ok(()),
+    }
+}
+
+/// Text lines, each escaped as CLI text, each ending in a newline.
+fn _write_lines(text: &str) -> Out<()> {
+    let lines: Vec<PyStr> = text
+        .lines()
+        .map(|line| pycat!(_escape_cli_text(line), "\n"))
+        .collect();
+    _write_stdout_py(&PyStr::join("", &lines))
+}
+
+/// `explain --lineage --project`: the `pietto.lineage.v1` document of a project.
+fn _run_project_lineage(
+    root: &PyStr,
+    output_format: &str,
+    module: Option<PyStr>,
+    uses: Option<PyStr>,
+) -> Out<i64> {
+    use pietto_metadata::_metadata::lineage_document::lineage_json;
+    let uses = match uses.as_ref().map(|spec| spec.as_str()) {
+        Some(None) => {
+            _print_explain_usage_error("--uses must be UTF-8 text");
+            return Ok(_EXIT_USAGE_ERROR);
+        }
+        Some(Some(spec)) => Some(spec.to_owned()),
+        None => None,
+    };
+    let result = pietto_project::_project_explain::lineage::build_project_lineage(
+        &os_path(root)?,
+        module.as_ref(),
+        uses.as_deref(),
+    );
+    if output_format == _FORMAT_JSON {
+        _write_stdout_bytes(&lineage_json(&result.document))?;
+        return Ok(result.exit_code);
+    }
+    for error in &result.check.cli_errors {
+        _print_project_error(error);
+    }
+    _render_diagnostics(&result.check.diagnostics, &PyStr::from("."));
+    if let Some((kind, message)) = &result.refusal {
+        if kind == "usage" {
+            _print_explain_usage_error(message.as_str());
+        } else {
+            _write_stderr_py(&pycat!(
+                "pietto explain: error: ",
+                _escape_cli_text(message),
+                "\n"
+            ));
+        }
+    }
+    _write_lineage(&result.document, output_format)?;
+    Ok(result.exit_code)
 }
 
 /// py: `cli.py:1421` — `pietto.project-relation-columns.v1` as JSON, or as text with the errors

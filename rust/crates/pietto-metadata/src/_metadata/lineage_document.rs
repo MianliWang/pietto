@@ -1,0 +1,631 @@
+//! The `pietto.lineage.v1` document of either mode: canonical JSON, text and the OpenLineage
+//! column lineage facet, and the readers of one source field (`--uses`).
+#![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::sync::Arc;
+
+use pietto_ast::ast_nodes::NodeId;
+use pietto_cli_text::cli_json::_location_to_json_dict;
+use pietto_diag::errors::SourceLocation;
+use pyvalue::PyStr;
+use pyvalue::json::{DumpsOptions, Key, Value, dumps};
+
+use crate::_metadata::lineage::{
+    FORMAT, Hop, Incomplete, Leaf, Place, Read, Relation, Role, Row, Target, Transform,
+};
+
+/// One output or relation-level role that reaches a field (`--uses`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reader {
+    pub place: Place,
+    pub kind: String,
+    pub name: String,
+    pub output: Option<String>,
+    /// A value's transform, or a row's role.
+    pub how: Result<Transform, Role>,
+    pub location: Arc<SourceLocation>,
+}
+
+/// What a lineage command reports: the relations, or the readers of one field.
+#[derive(Clone, Debug)]
+pub enum Body {
+    Relations(Vec<Arc<Relation>>),
+    Uses(Arc<Leaf>, Vec<Reader>),
+    /// The check failed, or the input was refused.
+    Failed,
+}
+
+/// One `pietto.lineage.v1` document.
+#[derive(Clone, Debug)]
+pub struct LineageDocument {
+    /// `file` or `project`.
+    pub mode: &'static str,
+    /// File mode: the path as given.
+    pub path: Option<PyStr>,
+    /// The check's diagnostics and CLI errors in their existing object shapes.
+    pub diagnostics: Vec<Value>,
+    pub cli_errors: Vec<Value>,
+    pub body: Body,
+    /// Each read's id within its relation.
+    pub ids: HashMap<NodeId, i64>,
+}
+
+impl LineageDocument {
+    pub fn ok(&self) -> bool {
+        self.cli_errors.is_empty() && !matches!(self.body, Body::Failed)
+    }
+}
+
+/// A CLI error of the document: a refused command line (`usage`) or a builder defect
+/// (`internal_lineage_incomplete`).
+pub fn cli_error(kind: &str, message: &str) -> Value {
+    object(vec![
+        ("kind", text(kind)),
+        ("message", text(message)),
+        ("path", Value::Null),
+    ])
+}
+
+/// The message of `internal_lineage_incomplete`.
+pub fn incomplete_message(incomplete: &Incomplete) -> String {
+    format!(
+        "Column lineage could not place every read, a defect in Pietto; please report it: {}",
+        incomplete.0
+    )
+}
+
+fn object(pairs: Vec<(&str, Value)>) -> Value {
+    Value::Object(
+        pairs
+            .into_iter()
+            .map(|(key, value)| (Key::Str(PyStr::from(key)), value))
+            .collect(),
+    )
+}
+
+fn text(value: &str) -> Value {
+    Value::Str(PyStr::from(value))
+}
+
+fn optional(value: Option<&PyStr>) -> Value {
+    value.map_or(Value::Null, |value| Value::Str(value.clone()))
+}
+
+fn location(location: &SourceLocation) -> Value {
+    _location_to_json_dict(Some(location), None)
+}
+
+fn package(place: &Place) -> Value {
+    place.package.as_ref().map_or(Value::Null, |package| {
+        object(vec![
+            ("namespace", text(&package.namespace)),
+            ("name", text(&package.name)),
+            ("version", text(&package.version)),
+        ])
+    })
+}
+
+fn leaf(leaf: &Leaf) -> Value {
+    object(vec![
+        ("module", optional(leaf.place.module.as_ref())),
+        ("package", package(&leaf.place)),
+        ("source", text(&leaf.source)),
+        ("field", text(&leaf.field)),
+    ])
+}
+
+fn hops(hops: &[Hop], ids: &HashMap<NodeId, i64>) -> Value {
+    Value::Array(
+        hops.iter()
+            .map(|hop| {
+                object(vec![
+                    ("hop", text(hop.kind.value())),
+                    ("name", text(&hop.name)),
+                    ("module", optional(hop.place.module.as_ref())),
+                    ("package", package(&hop.place)),
+                    ("location", location(&hop.location)),
+                    (
+                        "read",
+                        hop.read
+                            .and_then(|node| ids.get(&node))
+                            .map_or(Value::Null, |id| Value::Int((*id).into())),
+                    ),
+                    ("output", hop.output.as_deref().map_or(Value::Null, text)),
+                ])
+            })
+            .collect(),
+    )
+}
+
+fn row(row: &Row, ids: &HashMap<NodeId, i64>) -> Value {
+    let mut pairs = vec![
+        ("role", text(row.role.value())),
+        ("leaf", leaf(&row.leaf)),
+        ("hops", hops(&row.hops, ids)),
+        ("location", location(&row.location)),
+    ];
+    if let Some((kind, relationship)) = &row.join {
+        pairs.push(("join_kind", text(kind)));
+        pairs.push((
+            "relationship",
+            relationship.as_ref().map_or(Value::Null, |relationship| {
+                object(vec![
+                    ("module", optional(relationship.place.module.as_ref())),
+                    ("name", text(&relationship.name)),
+                ])
+            }),
+        ));
+    }
+    object(pairs)
+}
+
+fn target(target: &Target) -> Value {
+    match target {
+        Target::Source(found) => object(vec![
+            ("kind", text("source")),
+            ("module", optional(found.place.module.as_ref())),
+            ("package", package(&found.place)),
+            ("source", text(&found.source)),
+            ("field", text(&found.field)),
+        ]),
+        Target::Relation {
+            place,
+            relation,
+            output,
+        } => object(vec![
+            ("kind", text("relation")),
+            ("module", optional(place.module.as_ref())),
+            ("package", package(place)),
+            ("relation", text(relation)),
+            ("output", text(output)),
+        ]),
+        Target::Let(name) => object(vec![("kind", text("let")), ("name", text(name))]),
+        Target::Parameter(name) => object(vec![("kind", text("parameter")), ("name", text(name))]),
+        Target::Unknown(reason) => {
+            object(vec![("kind", text("unknown")), ("reason", text(reason))])
+        }
+    }
+}
+
+fn read(id: usize, read: &Read) -> Value {
+    object(vec![
+        ("id", Value::Int((id as i64).into())),
+        ("location", location(&read.location)),
+        ("target", target(&read.target)),
+    ])
+}
+
+fn relation(relation: &Relation, ids: &HashMap<NodeId, i64>) -> Value {
+    let outputs = relation
+        .outputs
+        .iter()
+        .enumerate()
+        .map(|(position, output)| {
+            object(vec![
+                ("name", output.name.as_deref().map_or(Value::Null, text)),
+                ("position", Value::Int((position as i64).into())),
+                ("location", location(&output.location)),
+                (
+                    "values",
+                    Value::Array(
+                        output
+                            .values
+                            .iter()
+                            .map(|value| {
+                                object(vec![
+                                    ("leaf", value.leaf.as_deref().map_or(Value::Null, leaf)),
+                                    ("transform", text(value.transform.value())),
+                                    (
+                                        "function",
+                                        value.function.as_deref().map_or(Value::Null, text),
+                                    ),
+                                    ("hops", hops(&value.hops, ids)),
+                                    ("location", location(&value.location)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
+                (
+                    "rows",
+                    Value::Array(output.rows.iter().map(|item| row(item, ids)).collect()),
+                ),
+            ])
+        })
+        .collect();
+    object(vec![
+        ("module", optional(relation.place.module.as_ref())),
+        ("package", package(&relation.place)),
+        ("kind", text(&relation.kind)),
+        ("name", text(&relation.name)),
+        ("location", location(&relation.location)),
+        (
+            "reads",
+            Value::Array(
+                relation
+                    .reads
+                    .iter()
+                    .enumerate()
+                    .map(|(id, item)| read(id, item))
+                    .collect(),
+            ),
+        ),
+        ("outputs", Value::Array(outputs)),
+        (
+            "rows",
+            Value::Array(relation.rows.iter().map(|item| row(item, ids)).collect()),
+        ),
+    ])
+}
+
+fn reader(reader: &Reader) -> Value {
+    let (key, how) = match reader.how {
+        Ok(transform) => ("transform", transform.value()),
+        Err(role) => ("role", role.value()),
+    };
+    object(vec![
+        ("module", optional(reader.place.module.as_ref())),
+        ("package", package(&reader.place)),
+        ("kind", text(&reader.kind)),
+        ("name", text(&reader.name)),
+        ("output", reader.output.as_deref().map_or(Value::Null, text)),
+        (key, text(how)),
+        ("location", location(&reader.location)),
+    ])
+}
+
+/// The canonical bytes of a document: sorted keys, no spaces, ASCII, one final newline.
+pub fn lineage_json(document: &LineageDocument) -> Vec<u8> {
+    let mut pairs = vec![
+        ("format", text(FORMAT)),
+        ("ok", Value::Bool(document.ok())),
+        ("mode", text(document.mode)),
+        ("diagnostics", Value::Array(document.diagnostics.clone())),
+        ("cli_errors", Value::Array(document.cli_errors.clone())),
+    ];
+    if document.mode == "file" {
+        pairs.push(("path", optional(document.path.as_ref())));
+    }
+    match &document.body {
+        Body::Relations(relations) => pairs.push((
+            "relations",
+            Value::Array(
+                relations
+                    .iter()
+                    .map(|item| relation(item, &document.ids))
+                    .collect(),
+            ),
+        )),
+        Body::Uses(field, readers) => {
+            pairs.push(("uses", self::leaf(field)));
+            pairs.push((
+                "readers",
+                Value::Array(readers.iter().map(reader).collect()),
+            ));
+        }
+        Body::Failed => pairs.push(("relations", Value::Null)),
+    }
+    canonical(&object(pairs))
+}
+
+fn canonical(document: &Value) -> Vec<u8> {
+    let options = DumpsOptions {
+        ensure_ascii: true,
+        sort_keys: true,
+        allow_nan: false,
+        compact: true,
+    };
+    // A document holds only str, int, bool and null values, which always serialize.
+    let text = dumps(document, &options)
+        .ok()
+        .and_then(|text| text.as_str().map(str::to_owned))
+        .unwrap_or_default();
+    let mut bytes = text.into_bytes();
+    bytes.push(b'\n');
+    bytes
+}
+
+/// Where a row role sits in its relation's text: where it is authored, or, for a role an input
+/// carries in, the clause that introduces the input.
+fn at(row: &Row) -> &Arc<SourceLocation> {
+    match row.hops.first() {
+        Some(hop) if hop.read.is_none() => &hop.location,
+        _ => &row.location,
+    }
+}
+
+/// Every reader of `field` among `relations`, in their order and then in source order.
+pub fn readers(relations: &[Arc<Relation>], field: &Leaf) -> Vec<Reader> {
+    let mut readers = Vec::new();
+    for relation in relations {
+        let mut found: Vec<Reader> = Vec::new();
+        let reader = |output: Option<&str>, how, location: &Arc<SourceLocation>| Reader {
+            place: relation.place.clone(),
+            kind: relation.kind.clone(),
+            name: relation.name.clone(),
+            output: output.map(str::to_owned),
+            how,
+            location: Arc::clone(location),
+        };
+        for output in &relation.outputs {
+            for value in &output.values {
+                if value.leaf.as_deref() == Some(field) {
+                    let location = &value.location;
+                    found.push(reader(
+                        output.name.as_deref(),
+                        Ok(value.transform),
+                        location,
+                    ));
+                }
+            }
+            for item in &output.rows {
+                if *item.leaf == *field {
+                    found.push(reader(output.name.as_deref(), Err(item.role), at(item)));
+                }
+            }
+        }
+        for item in &relation.rows {
+            if *item.leaf == *field {
+                found.push(reader(None, Err(item.role), at(item)));
+            }
+        }
+        found.sort_by_key(|item| (item.location.line, item.location.column));
+        readers.extend(found);
+    }
+    readers
+}
+
+fn lossy(text: &PyStr) -> String {
+    String::from_utf8_lossy(text.as_surrogatepass_bytes()).into_owned()
+}
+
+fn leaf_text(leaf: &Leaf, place: &Place) -> String {
+    match &leaf.place.module {
+        Some(module) if leaf.place.module != place.module => {
+            format!("{}/{}.{}", lossy(module), leaf.source, leaf.field)
+        }
+        _ => format!("{}.{}", leaf.source, leaf.field),
+    }
+}
+
+/// Entries joined by `; `, or `none`.
+fn listed(entries: &[String]) -> String {
+    if entries.is_empty() {
+        return "none".to_owned();
+    }
+    entries.join("; ")
+}
+
+fn via(hops: &[Hop]) -> String {
+    if hops.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<String> = hops
+        .iter()
+        .map(|hop| format!("{} {}", hop.kind.value(), hop.name))
+        .collect();
+    format!(" via {}", parts.join(", "))
+}
+
+fn row_text(row: &Row, place: &Place) -> String {
+    let role = match &row.join {
+        Some((kind, Some(relationship))) => format!("join {kind} {}", relationship.name),
+        Some((kind, None)) => format!("join {kind}"),
+        None => row.role.value().to_owned(),
+    };
+    format!("{role}: {}{}", leaf_text(&row.leaf, place), via(&row.hops))
+}
+
+/// The text form: one block per relation, one line per output, one `rows:` line.
+pub fn lineage_text(relations: &[Arc<Relation>]) -> String {
+    let mut out = String::new();
+    for relation in relations {
+        match &relation.place.module {
+            Some(module) => {
+                let _ = writeln!(out, "{} {} {}", lossy(module), relation.kind, relation.name);
+            }
+            None => {
+                let _ = writeln!(out, "{} {}", relation.kind, relation.name);
+            }
+        }
+        for (position, output) in relation.outputs.iter().enumerate() {
+            let values: Vec<String> = output
+                .values
+                .iter()
+                .map(|value| {
+                    let how = match &value.function {
+                        Some(function) => format!("{}({function})", value.transform.value()),
+                        None => value.transform.value().to_owned(),
+                    };
+                    match &value.leaf {
+                        Some(leaf) => format!(
+                            "{how}: {}{}",
+                            leaf_text(leaf, &relation.place),
+                            via(&value.hops)
+                        ),
+                        None => format!("{how}{}", via(&value.hops)),
+                    }
+                })
+                .chain(output.rows.iter().map(|row| row_text(row, &relation.place)))
+                .collect();
+            let name = output
+                .name
+                .clone()
+                .unwrap_or_else(|| format!("#{position}"));
+            let _ = writeln!(out, "  {name} <- {}", listed(&values));
+        }
+        let rows: Vec<String> = relation
+            .rows
+            .iter()
+            .map(|row| row_text(row, &relation.place))
+            .collect();
+        let _ = writeln!(out, "  rows: {}", listed(&rows));
+    }
+    out
+}
+
+/// The text form of `--uses`: the field, then one line per reader.
+pub fn lineage_readers_text(field: &Leaf, readers: &[Reader]) -> String {
+    let mut out = format!("uses {}\n", leaf_text(field, &Place::default()));
+    for reader in readers {
+        let how = match reader.how {
+            Ok(transform) => transform.value(),
+            Err(role) => role.value(),
+        };
+        let owner = match &reader.place.module {
+            Some(module) => format!("{} {} {}", lossy(module), reader.kind, reader.name),
+            None => format!("{} {}", reader.kind, reader.name),
+        };
+        let output = reader
+            .output
+            .as_deref()
+            .map_or_else(String::new, |output| format!(".{output}"));
+        let _ = writeln!(
+            out,
+            "{owner}{output} {how} {}:{}",
+            reader.location.line, reader.location.column
+        );
+    }
+    out
+}
+
+fn openlineage_kind(how: Result<Transform, Role>) -> (&'static str, &'static str) {
+    match how {
+        Ok(Transform::Identity | Transform::Rename) | Err(Role::SetBranch) => {
+            ("DIRECT", "IDENTITY")
+        }
+        Ok(Transform::Computed | Transform::Literal | Transform::Window) => {
+            ("DIRECT", "TRANSFORMATION")
+        }
+        Ok(Transform::Aggregate) => ("DIRECT", "AGGREGATION"),
+        Ok(Transform::Conditional) => ("INDIRECT", "CONDITIONAL"),
+        Err(Role::Join) => ("INDIRECT", "JOIN"),
+        Err(Role::Filter | Role::Having | Role::Qualify | Role::Exists | Role::In) => {
+            ("INDIRECT", "FILTER")
+        }
+        Err(Role::Group | Role::Distinct) => ("INDIRECT", "GROUP_BY"),
+        Err(Role::Order | Role::LimitOrder) => ("INDIRECT", "SORT"),
+        Err(Role::WindowPartition | Role::WindowOrder) => ("INDIRECT", "WINDOW"),
+    }
+}
+
+/// The input fields of one output or of the dataset: one per leaf, in first-read order, each
+/// with its distinct transformations in first-use order.
+fn input_fields(entries: Vec<(&Leaf, Result<Transform, Role>)>) -> Value {
+    let mut fields: Vec<(&Leaf, Vec<(&'static str, &'static str)>)> = Vec::new();
+    for (leaf, how) in entries {
+        let kind = openlineage_kind(how);
+        match fields.iter_mut().find(|(seen, _)| *seen == leaf) {
+            Some((_, kinds)) => {
+                if !kinds.contains(&kind) {
+                    kinds.push(kind);
+                }
+            }
+            None => fields.push((leaf, vec![kind])),
+        }
+    }
+    Value::Array(
+        fields
+            .into_iter()
+            .map(|(leaf, kinds)| {
+                let name = match &leaf.place.module {
+                    Some(module) => format!("{}/{}", lossy(module), leaf.source),
+                    None => leaf.source.clone(),
+                };
+                object(vec![
+                    ("namespace", text("pietto")),
+                    ("name", text(&name)),
+                    ("field", text(&leaf.field)),
+                    (
+                        "transformations",
+                        Value::Array(
+                            kinds
+                                .into_iter()
+                                .map(|(kind, subtype)| {
+                                    object(vec![("type", text(kind)), ("subtype", text(subtype))])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                ])
+            })
+            .collect(),
+    )
+}
+
+/// The OpenLineage column lineage dataset facet of each relation, as one JSON array.
+pub fn lineage_openlineage(relations: &[Arc<Relation>], version: &str) -> Vec<u8> {
+    let facets = relations
+        .iter()
+        .map(|relation| {
+            let name = match &relation.place.module {
+                Some(module) => format!(
+                    "{}/{}/{}",
+                    lossy(module),
+                    relation.kind,
+                    relation.name
+                ),
+                None => format!("{}/{}", relation.kind, relation.name),
+            };
+            let fields = Value::Object(
+                relation
+                    .outputs
+                    .iter()
+                    .filter_map(|output| Some((output.name.as_deref()?, output)))
+                    .map(|(name, output)| {
+                        let entries = output
+                            .values
+                            .iter()
+                            .filter_map(|value| {
+                                value.leaf.as_deref().map(|leaf| (leaf, Ok(value.transform)))
+                            })
+                            .chain(output.rows.iter().map(|row| (&*row.leaf, Err(row.role))))
+                            .collect();
+                        (
+                            Key::Str(PyStr::from(name)),
+                            object(vec![("inputFields", input_fields(entries))]),
+                        )
+                    })
+                    .collect(),
+            );
+            let dataset = input_fields(
+                relation
+                    .rows
+                    .iter()
+                    .map(|row| (&*row.leaf, Err(row.role)))
+                    .collect(),
+            );
+            object(vec![
+                (
+                    "dataset",
+                    object(vec![("namespace", text("pietto")), ("name", text(&name))]),
+                ),
+                (
+                    "facets",
+                    object(vec![(
+                        "columnLineage",
+                        object(vec![
+                            (
+                                "_producer",
+                                text(&format!(
+                                    "https://github.com/MianliWang/pietto/tree/v{version}"
+                                )),
+                            ),
+                            (
+                                "_schemaURL",
+                                text(
+                                    "https://openlineage.io/spec/facets/1-2-0/ColumnLineageDatasetFacet.json#/$defs/ColumnLineageDatasetFacet",
+                                ),
+                            ),
+                            ("fields", fields),
+                            ("dataset", dataset),
+                        ]),
+                    )]),
+                ),
+            ])
+        })
+        .collect();
+    canonical(&Value::Array(facets))
+}

@@ -8,7 +8,9 @@ implements the artifact without changing parser, semantic, IR, SQL, CLI JSON v1,
 package, runtime, or database behavior. Text and JSON are derived from the same
 normalized metadata fact boundary. The check mode adds no field; under `strict`
 a mode-dependent diagnostic is an error and yields the semantic failure
-envelope.
+envelope. Column lineage through JOINs, with value and row roles, is the
+parallel document of `explain --lineage` ([column lineage v1](lineage-v1.md));
+this artifact gains no field from it.
 
 ## 2. Artifact Identity And Version Domain
 

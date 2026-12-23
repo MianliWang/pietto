@@ -1,0 +1,302 @@
+# Column lineage v1
+
+`pietto explain --lineage` reports, for every table and query, what each
+output column's value reads, which reads decide the rows, and the path from
+each read to the source fields it reaches, through JOINs, lets, relation
+lets, upstream tables and queries, imported modules and packages. It reads
+the text as the author wrote it, in a project module as in a single file,
+and only the names `check` resolved: it needs no dialect, no emission
+contract and no database, and a query that a target refuses still has
+lineage. The JSON document is `pietto.lineage.v1`.
+
+```text
+pietto explain --lineage PATH [--check-mode MODE] [--set NAME=VALUE] [--uses SOURCE.FIELD] [--format text|json|openlineage]
+pietto explain --lineage --project ROOT [--module MODULE] [--uses SOURCE.FIELD] [--format text|json|openlineage]
+```
+
+The Python call `pietto.compiler.lineage(path=None, *, project=None,
+module=None, uses=None)` returns the bytes that
+`explain --lineage ... --format json` prints.
+
+## Status
+
+The format, its text form, the OpenLineage form and `pietto.compiler.lineage`
+are kept alpha ([alpha surfaces](compatibility-policy-v1.md#alpha-surfaces)):
+a `0.2.x` release may add members, roles, transforms, hop kinds and `unknown`
+reasons, and each change is listed in the release notes. The
+[Semantic Metadata Artifact v1](semantic-metadata-artifact-v1.md) of
+`explain` without `--lineage` stays frozen; single-file `explain` still
+refuses JOIN relations there (`PIE-I1000`) and points here.
+
+## Scope and exit codes
+
+| Input | Relations |
+| --- | --- |
+| a file | its tables and queries, in declaration order |
+| `--project ROOT` | the tables and queries of the root package's modules, in the order `emit-sql --project --all` emits them |
+| `--project ROOT --module M` | the tables and queries of module `M`, which may be a dependency package's module |
+| `--uses SOURCE.FIELD` | no relations: the readers of that field among every table and query of the file, or of the whole project tree with its dependency packages |
+
+`--module`, `--uses` and `--format openlineage` need `--lineage`; `--module`
+needs `--project`; `--uses` and `--format openlineage` exclude each other.
+`--check-mode` and `--set` keep their file meaning. A project reads as
+`explain --project` reads it ([dispatch](project-relation-columns-v1.md#dispatch)):
+a `schema_version = 2` project or a `schema_version = 4` package root.
+
+Exit 0 when the check passes, 1 when the source has errors (the document then
+holds the diagnostics and `relations: null`), 2 for a usage or input error:
+an unreadable file, a project configuration error, a `--module` that names no
+module, a `--uses` that is not `SOURCE.FIELD` or names no source field. A
+`--uses` source declared by more than one module is refused with every
+candidate module listed; `--module` chooses one.
+
+## Document
+
+Canonical JSON: keys sorted, no spaces, ASCII (other characters as `\u`
+escapes), one final newline.
+
+| Field | Value |
+| --- | --- |
+| `format` | `"pietto.lineage.v1"` |
+| `ok` | `true` when the check passed and the lineage was built |
+| `mode` | `"file"` or `"project"` |
+| `path` | file mode only: the path as given |
+| `diagnostics` | the check's diagnostics in their existing objects: [CLI JSON v1](cli-json-v1.md) in file mode, [project JSON v2](project-cli-json-v2.md#diagnostic-object) in project mode; warnings are kept |
+| `cli_errors` | `{kind, message, path}` objects: the command's own (`file_read`, `usage`, `internal_lineage_incomplete`) and, in project mode, those `check --project` reports |
+| `relations` | relation objects, or `null` when the check fails or the input is refused |
+| `uses`, `readers` | with `--uses`, in place of `relations`: the field and its readers |
+
+### Relation object
+
+| Field | Value |
+| --- | --- |
+| `module` | project-relative module path; `null` in file mode |
+| `package` | `{namespace, name, version}` of the declaring package, `null` outside packages |
+| `kind` | `"table"` or `"query"` |
+| `name` | declaration name |
+| `location` | the declaration |
+| `reads` | every authored read of the relation's own text, its relation lets included, exactly once, in source order |
+| `outputs` | output objects in select order |
+| `rows` | the relation's row roles, in source order |
+
+A location is `{path, line, column, end_line, end_column}`, as in a
+diagnostic; in project mode `path` is the project-relative module path.
+
+### Reads
+
+A read is one authored occurrence of a name that reads a value: an input
+field, a value `let`, a query parameter, an output of an upstream relation or
+of the relation itself, a `scalar` or `in` read of a relation column, a
+captured field. A relation name (after `from`, `join`, `in`, `for ... in`),
+a row argument of a relationship call, a function name, a constant and an
+enum member read no value and are not reads. Each read is
+`{id, location, target}`; `id` is its position in `reads`. A `target` is:
+
+| `kind` | Other fields |
+| --- | --- |
+| `source` | `module`, `package`, `source`, `field` |
+| `relation` | `module`, `package`, `relation`, `output`: a table, query or relation `let`, or the relation itself (`order by total`) |
+| `let` | `name` |
+| `parameter` | `name` |
+| `unknown` | `reason` |
+
+`unknown` names a read whose origin is no source field:
+`table_function_field_unrepresentable` (a field of a table-function input),
+`collection_field_unrepresentable` (a field of an Unnest element or of a
+`for` over a collected field), `relation_field_unrepresentable` (a name that
+no output of a table or query names, which the check admits only when that
+relation reads a source without a shape, so its row is unknown) or
+`membership_column_unrepresentable` (an `in` test of a relation that has no
+single known column, which emission refuses). Such a read reaches no leaf.
+
+The builder fails closed: a read it cannot place makes the document
+`ok: false` with one CLI error of kind `internal_lineage_incomplete` (a
+defect in Pietto; please report it) and exit 2, never a document that leaves
+a read out.
+
+### Output object
+
+| Field | Value |
+| --- | --- |
+| `name` | output column name; `null` for a computed item without an alias (PIE-S2304) |
+| `position` | 0-based select position |
+| `location` | the select item |
+| `values` | the source-field leaves of the value, in read order: one per read (in a set operation, per operand), leaf and transform, however many paths lead from the read to the leaf |
+| `rows` | the output's own row roles: `window_partition`, `window_order`, the `order` of an ordered aggregate and the rows of a relation that a `scalar` read or a `collect` reads |
+
+A value is `{leaf, transform, function, hops, location}`. `location` is the
+authored read where the path starts; a set operation's column starts at the
+operand that brings the value in. An output that reaches no source field
+has values with `leaf: null`: one for each aggregate or window call that
+reads no field (`count()`, `row_number()`, at the call), with its
+`function`, and one for each output without a leaf of another table, query
+or relation let that it reads, with that output's transform and function and
+the hop into it; with none of these (a literal, a parameter) it has one
+`literal` value at the output. An output with an `unknown` read and no leaf has no
+value.
+
+| `transform` | The leaf's value |
+| --- | --- |
+| `identity` | flows unchanged into a column of the same name |
+| `rename` | flows unchanged into a column of another name |
+| `computed` | is an operand of an expression |
+| `aggregate` | is summarized by the aggregate `function` |
+| `window` | is an argument of the window `function` |
+| `conditional` | only decides a branch or a generator's test |
+| `literal` | no leaf |
+
+Along a path the stronger dependency wins: `conditional`, then `aggregate`,
+then `window`, then `computed`; `identity` or `rename` is decided by the
+output's name and the leaf's field. `function` is the outermost function of
+the winning kind.
+
+A leaf is `{module, package, source, field}`.
+
+A hop is `{hop, name, module, package, location, read, output}`, from the
+output towards the leaf; the leaf's own read adds no hop. `hops` lists the
+hops of the value's paths in the relation's own text, the value lets and
+relation lets they pass, and last the table or query they enter, which ends
+the list: the path inside another table or query is that relation's own (its
+object in the document, or with `--module`). The hop into it names in
+`output` the output of that relation the path reads, by its name there, and
+the path goes on at that output's `values` or `rows` with the same leaf: a
+reader follows every hop, relation by relation, to the leaf, while the
+document grows with the program. `output` is `null` for a row role that the
+entered relation's own `rows` hold, where the path goes on, and on a `let` or
+`relation_let` hop, whose path goes on in the same list. Where several paths
+lead from one read to one leaf, each of their hops is listed once.
+
+| `hop` | Enters |
+| --- | --- |
+| `let` | a value `let` of the same relation |
+| `relation_let` | a relation `let` of the same declaration |
+| `upstream` | a table or query of the same module |
+| `import` | a table or query of another module of the same package |
+| `package` | a table or query of another package |
+
+A recursive `let` is entered as the `let` written: the layers the check
+generates for it add no hop. `location` is where the path leaves the current
+text: the read it passes
+(`read` is that read's id in the relation whose text holds it), or, for a
+row role that an input carries in, the FROM, JOIN, set operand or test that
+introduces the input (`read: null`).
+
+### Row roles
+
+A row is `{role, leaf, hops, location}`, `location` where the role is
+authored or, for a role that another table or query carries in, the FROM,
+JOIN, set operand or test that introduces it; a `join` row also has `join_kind`
+(`inner`, `left`, `right`, `full`, `cross`, or `asof_` and the kind) and
+`relationship`, `{module, name}` of the relationship whose body holds the
+read, or `null` for a read of the ON predicate itself. Each read of a
+relationship's body is a row of its own, at the call.
+
+| `role` | The read decides |
+| --- | --- |
+| `join` | a JOIN's match |
+| `filter` | a WHERE |
+| `group` | a GROUP BY key |
+| `having` | a `having` (`satisfying`) test |
+| `qualify` | a QUALIFY test |
+| `distinct` | the rows `select distinct` keeps: every leaf of every output, at the `distinct` keyword |
+| `order` | an ORDER BY key |
+| `limit_order` | an ORDER BY key of a relation that ends in LIMIT |
+| `exists` | an `any(...)` or `exists` test |
+| `in` | an `in` test against a relation |
+| `set_branch` | a set operation: every column of each operand |
+| `window_partition`, `window_order` | an output's window |
+
+A relation's rows include the row roles of the tables, queries and relation
+lets it reads, each with a hop to it, so that a query over a joined and
+filtered query reports those JOINs and filters; those of another table or
+query come as one row per role, leaf and clause that introduces it. A
+relation's plain ORDER BY reaches no reader but a `collect` of it, whose
+value keeps that order; an output's window and the order of an ordered
+aggregate do, in the `rows` of each output that reads it. The rows of a
+relation that an `any`, `exists` or `in` test reads come in as `exists` or
+`in`, and those of a relation that a `scalar` read or a `collect` reads come
+into that output's `rows` in their own roles, each at the test, read or
+`collect` (`read: null`). A read of a value, a let or an output in a clause
+has that clause's role for each leaf it reaches. Rows of one role, leaf and
+location whose paths start with the same hop, whichever output it names, or
+with no hop, are one row with the hops of each: a read that reaches a leaf
+both as a value and through a row of its own (a collected value and the
+order it keeps, a window's value and its order) gives one row, and so do
+outputs of `select distinct` that read one leaf alike.
+
+## Readers (`--uses`)
+
+`uses` is the resolved `{module, package, source, field}`. `readers` lists
+every value and row role of every table and query that reaches it, in
+project authority order and then source order, as
+`{module, package, kind, name, output, transform | role, location}`: a value
+names its `output` and `transform`, an output's row its `output` and
+`role`, and a relation row `output: null` and its `role`. `location` is in
+the reader's own text: the read where a value's path starts, where a row
+role is authored, or, for a role an input carries in, the clause that
+introduces the input (for a `scalar` or `in` read, the read).
+
+## Text form
+
+One block per relation: `[module] kind name`, then one line per output,
+`name <- transform[(function)]: source.field via hop name, ...; ...` (a
+value without a leaf is `transform[(function)] via ...`), and one
+`rows:` line, `role: source.field via ...; ...` (`join kind relationship:`
+for a JOIN); an empty list is `none`. A leaf of another module is written
+`module/source.field`. With `--uses`: the line `uses source.field`, then one
+line per reader, `[module] kind name[.output] transform-or-role line:column`.
+Diagnostics and errors go to stderr, as `check` writes them.
+
+## OpenLineage form
+
+`--format openlineage` prints one JSON array, one entry per relation, the
+column lineage dataset facet of OpenLineage 1-2-0:
+`{"dataset": {"namespace": "pietto", "name": "<module>/<kind>/<name>"},
+"facets": {"columnLineage": {"_producer", "_schemaURL", "fields", "dataset"}}}`.
+`fields` maps each named output to its `inputFields`, `dataset` lists the
+relation rows' fields; an input field is `{namespace: "pietto", name:
+"<module>/<source>", field, transformations}`, one per leaf with each distinct
+transformation once (in file mode without the `<module>/`):
+
+| Lineage | OpenLineage `type`/`subtype` |
+| --- | --- |
+| `identity`, `rename`, `set_branch` | `DIRECT`/`IDENTITY` |
+| `computed`, `literal`, `window` | `DIRECT`/`TRANSFORMATION` |
+| `aggregate` | `DIRECT`/`AGGREGATION` |
+| `conditional` | `INDIRECT`/`CONDITIONAL` |
+| `join` | `INDIRECT`/`JOIN` |
+| `filter`, `having`, `qualify`, `exists`, `in` | `INDIRECT`/`FILTER` |
+| `group`, `distinct` | `INDIRECT`/`GROUP_BY` |
+| `order`, `limit_order` | `INDIRECT`/`SORT` |
+| `window_partition`, `window_order` | `INDIRECT`/`WINDOW` |
+
+Pietto writes the facet only; sending it to a lineage server is the
+caller's pipeline.
+
+## Example
+
+```pietto
+relationship OrderCustomer(order: Order, customer: Customer):
+    order.customer_id == customer.id
+
+query region_sales:
+    from orders
+    let buyer = customers
+    inner join buyer on OrderCustomer(orders, buyer)
+    where orders.amount > 0
+    group by buyer.region
+    select:
+        region = buyer.region
+        sales = sum(orders.amount)
+    order by sales desc
+```
+
+```text
+query region_sales
+  region <- identity: customers.region
+  sales <- aggregate(sum): orders.amount
+  rows: join inner OrderCustomer: orders.customer_id; join inner OrderCustomer: customers.id; filter: orders.amount; group: customers.region; order: orders.amount
+```
+
+`--uses orders.amount` lists three readers: the filter, the `sales` value
+(`aggregate`) and the ORDER BY key that reads `sales`.

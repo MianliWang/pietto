@@ -25,6 +25,8 @@ mod forge_l5fp_pkg2;
 mod key_transfer;
 #[path = "let_visibility.rs"]
 mod let_visibility;
+#[path = "lineage.rs"]
+mod lineage;
 #[path = "package_check.rs"]
 mod package_check;
 #[path = "package_resolution.rs"]

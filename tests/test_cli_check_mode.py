@@ -25,6 +25,14 @@ USAGE = (
     " [--check-mode {{loose,checked,strict}}] [--set NAME=VALUE] [path]\n"
     "pietto {command}: error: --check-mode and --project are mutually exclusive\n"
 )
+# explain also takes the lineage options and format.
+EXPLAIN_USAGE = (
+    "usage: pietto explain [-h] [--project PROJECT]"
+    " [--format {text,json,openlineage}] [--check-mode {loose,checked,strict}]"
+    " [--set NAME=VALUE] [--lineage] [--module MODULE] [--uses SOURCE.FIELD]"
+    " [path]\npietto explain: error: --check-mode and --project are mutually"
+    " exclusive\n"
+)
 
 
 def _write(tmp_path: Path, header: str = "") -> Path:
@@ -293,7 +301,8 @@ def test_check_mode_with_project_is_a_usage_error(
 
     assert cli.main(argv) == 2
 
-    assert capsys.readouterr() == ("", USAGE.format(command=command))
+    usage = EXPLAIN_USAGE if command == "explain" else USAGE.format(command=command)
+    assert capsys.readouterr() == ("", usage)
 
 
 @pytest.mark.parametrize("presentation", ["text", "json"])

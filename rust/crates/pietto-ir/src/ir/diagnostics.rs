@@ -12,7 +12,7 @@
 )] // Python names kept (RS-6)
 
 /// py: `ir/diagnostics.py:9`
-pub const _JOIN_EXPLAIN_MESSAGE: &str = "Single-file explain does not describe JOIN relations yet: Semantic Metadata Artifact v1 has one input per relation; use emit-sql to see their SQL";
+pub const _JOIN_EXPLAIN_MESSAGE: &str = "Single-file explain does not describe JOIN relations yet: Semantic Metadata Artifact v1 has one input per relation; use explain --lineage to see their column lineage or emit-sql to see their SQL";
 
 /// py: `ir/diagnostics.py:15`
 pub fn missing_semantic_fact_diagnostic(

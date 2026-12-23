@@ -122,6 +122,32 @@ pub struct ProjectRelationColumnsResult {
 /// one schema 2 project. Native only: of a schema-4 package root, those of its root package's
 /// modules; schema version 1 is refused.
 pub fn build_project_relation_columns(root: &Path) -> Arc<ProjectRelationColumnsResult> {
+    let (ast, completed, parsed, diagnostics, related) = match checked_project(root) {
+        Ok(checked) => checked,
+        Err(result) => return result,
+    };
+    match _relations(&ast, &completed, parsed.package_compilation.as_deref()) {
+        Ok(relations) => _result(0, &diagnostics, &related, &[], Some(&relations)),
+        Err(_Unavailable) => _result(2, &diagnostics, &related, &[_unavailable()], None),
+    }
+}
+
+/// A schema 2 project or a schema-4 package root whose check `explain --project` passed: its
+/// arena, completed semantics, parse result, diagnostics and their related locations. Otherwise
+/// the failed view, which carries the exit code, diagnostics and errors `check --project` reports.
+pub type CheckedProject = (
+    Ast,
+    Arc<ProjectConcreteCompletedSemanticResult>,
+    Arc<pietto_project_core::_project::model::ProjectParseCheckResult>,
+    Vec<Arc<Diagnostic>>,
+    RelatedLocations,
+);
+
+/// The check `explain --project` runs (see [`CheckedProject`]).
+///
+/// # Errors
+/// The failed view of a project that does not check.
+pub fn checked_project(root: &Path) -> Result<CheckedProject, Arc<ProjectRelationColumnsResult>> {
     let mut ast = Ast::new();
     // 0.2.3's Python frames at `load_project_config` on the `explain --project` path, kept as the
     // depth threshold: the console script, `main`, `_main`, `_run_explain_command`,
@@ -138,7 +164,13 @@ pub fn build_project_relation_columns(root: &Path) -> Arc<ProjectRelationColumns
     let mut related =
         module_related_locations(&Either::ProjectParseCheckResult(Arc::clone(&parsed)));
     if !parsed.errors.is_empty() {
-        return _result(2, &parsed.diagnostics, &related, &parsed.errors, None);
+        return Err(_result(
+            2,
+            &parsed.diagnostics,
+            &related,
+            &parsed.errors,
+            None,
+        ));
     }
     if parsed.compilation_mode != ProjectCompilationMode::ExplicitModules {
         // Schema version 1 stops after its selection, before any source is read, and is refused
@@ -153,10 +185,10 @@ pub fn build_project_relation_columns(root: &Path) -> Arc<ProjectRelationColumns
                 .to_owned(),
             path: Some(PyStr::from("pietto.toml")),
         });
-        return _result(2, &[], &RelatedLocations::new(), &[flat], None);
+        return Err(_result(2, &[], &RelatedLocations::new(), &[flat], None));
     }
     if !parsed.ok() {
-        return _result(1, &parsed.diagnostics, &related, &[], None);
+        return Err(_result(1, &parsed.diagnostics, &related, &[], None));
     }
     // Python's `except RecursionError`, with the related locations its try had set.
     let recursion = |ast: &Ast, related: &RelatedLocations| {
@@ -175,10 +207,16 @@ pub fn build_project_relation_columns(root: &Path) -> Arc<ProjectRelationColumns
     }) {
         Ok(semantic) => semantic,
         Err(error) if error.kind == PyErrorKind::RecursionError => {
-            return recursion(&ast, &related);
+            return Err(recursion(&ast, &related));
         }
         Err(error) if matches!(error.kind, PyErrorKind::TypeError | PyErrorKind::ValueError) => {
-            return _result(2, &parsed.diagnostics, &related, &[_unavailable()], None);
+            return Err(_result(
+                2,
+                &parsed.diagnostics,
+                &related,
+                &[_unavailable()],
+                None,
+            ));
         }
         Err(error) => panic!("{error}"),
     };
@@ -191,10 +229,18 @@ pub fn build_project_relation_columns(root: &Path) -> Arc<ProjectRelationColumns
     });
     let (completed, ok, found) = match completed {
         Err(error) if error.kind == PyErrorKind::RecursionError => {
-            return recursion(&ast, &related);
+            return Err(recursion(&ast, &related));
         }
         // The completion returns only RecursionError: this is a TypeError or ValueError.
-        Err(_) => return _result(2, &parsed.diagnostics, &related, &[_unavailable()], None),
+        Err(_) => {
+            return Err(_result(
+                2,
+                &parsed.diagnostics,
+                &related,
+                &[_unavailable()],
+                None,
+            ));
+        }
         Ok(ProjectCompletedSemanticResult::ProjectConcreteCompletedSemanticResult(completed)) => {
             let (ok, found) = (completed.ok, completed.diagnostics.clone());
             (Some(completed), ok, found)
@@ -214,12 +260,9 @@ pub fn build_project_relation_columns(root: &Path) -> Arc<ProjectRelationColumns
         .into_iter()
         .collect();
     let Some(completed) = completed.filter(|_| ok) else {
-        return _result(1, &diagnostics, &related, &[], None);
+        return Err(_result(1, &diagnostics, &related, &[], None));
     };
-    match _relations(&ast, &completed, parsed.package_compilation.as_deref()) {
-        Ok(relations) => _result(0, &diagnostics, &related, &[], Some(&relations)),
-        Err(_Unavailable) => _result(2, &diagnostics, &related, &[_unavailable()], None),
-    }
+    Ok((ast, completed, parsed, diagnostics, related))
 }
 
 /// py: `_project_explain/relation_columns.py:180`: the tables and queries that emit-sql --project

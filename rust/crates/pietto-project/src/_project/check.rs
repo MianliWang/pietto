@@ -1980,7 +1980,7 @@ pub fn _def_imports(
 
 /// A parsed input with only its path and script (the dataclass defaults for the rest);
 /// `callable_view` is `check._callable_view(script)`.
-fn _parsed_input(path: PyStr, script: Id<Script>, callable_view: bool) -> ProjectParsedInput {
+pub fn _parsed_input(path: PyStr, script: Id<Script>, callable_view: bool) -> ProjectParsedInput {
     ProjectParsedInput {
         path,
         script,

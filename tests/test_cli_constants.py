@@ -31,7 +31,12 @@ CHECK_USAGE = (
     " [--check-mode {loose,checked,strict}] [--set NAME=VALUE] [path]\n"
     "pietto check: error: "
 )
-EXPLAIN_USAGE = CHECK_USAGE.replace("pietto check", "pietto explain")
+EXPLAIN_USAGE = (
+    "usage: pietto explain [-h] [--project PROJECT]"
+    " [--format {text,json,openlineage}] [--check-mode {loose,checked,strict}]"
+    " [--set NAME=VALUE] [--lineage] [--module MODULE] [--uses SOURCE.FIELD]"
+    " [path]\npietto explain: error: "
+)
 EMIT_USAGE = (
     "usage: pietto emit-sql [-h] --dialect {postgres,mysql,sqlite} [--output OUTPUT]"
     " [--format {text,json}] [--check-mode {loose,checked,strict}]"

@@ -505,8 +505,14 @@ def test_batch_keeps_every_outcome_and_rejects_an_empty_match(tmp_path: Path) ->
 
 
 def test_the_frozen_names_signatures_and_fields_are_exact() -> None:
-    # The freeze inventory of 0.2.3: a later compatible addition updates it.
-    assert compiler.__all__ == ("SqlEmission", "compile_all_sql", "compile_sql")
+    # The freeze inventory of 0.2.3 and the alpha lineage(): a later compatible
+    # addition updates it.
+    assert compiler.__all__ == (
+        "SqlEmission",
+        "compile_all_sql",
+        "compile_sql",
+        "lineage",
+    )
     assert [
         str(inspect.signature(call, eval_str=True))
         for call in (compile_sql, compile_all_sql)

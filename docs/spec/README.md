@@ -23,7 +23,7 @@ when upgrading.
 | --- | --- |
 | Source and project structure | [Language](../language.md) · [Modules, packages and emission](../project-package.md) · [Configuration](pietto-config-v1.md) · [Offline contracts](contract-snapshot-v1.md) |
 | Automation | [CLI JSON](cli-json-v1.md) · [Project CLI JSON](project-cli-json-v2.md) · [Diagnostic codes](diagnostics.md) |
-| Metadata | [Semantic artifact](semantic-metadata-artifact-v1.md) · [Relation columns](project-relation-columns-v1.md) |
+| Metadata | [Semantic artifact](semantic-metadata-artifact-v1.md) · [Relation columns](project-relation-columns-v1.md) · [Column lineage](lineage-v1.md) |
 | Python | [Compilation](python-compile-api-v1.md) · [Execution, results and jobs](../execution.md) · [Data exchange](../interop.md) |
 | Local analysis | [DuckDB over Arrow](duckdb-arrow-route-v1.md) · [SQLite files](sqlite-project-v1.md) |
 | Editors | [LSP guide](../editor-lsp.md) · [Diagnostics protocol](lsp-diagnostics-v1.md) · [Editor facts](lsp-editor-facts-v1.md) |

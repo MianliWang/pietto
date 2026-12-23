@@ -518,7 +518,7 @@ source keys refined later are not proofs. See [single-file JOINs](../language.md
 
 | Code | Meaning |
 |---|---|
-| `PIE-I1000` | Missing or inconsistent semantic fact required for declaration or expression IR lowering, including missing resolved JOIN facts/field reads and failed structural JOIN invariants. An admitted single-file QUALIFY is lowered from its typed predicate and complete selected/input bindings; it is not an IR refusal. Single-file `explain` reports once per JOIN relation in file order, at stage `ir`: `Single-file explain does not describe JOIN relations yet: Semantic Metadata Artifact v1 has one input per relation; use emit-sql to see their SQL`. This is an explain-format boundary, not a refusal of JOIN SQL lowering |
+| `PIE-I1000` | Missing or inconsistent semantic fact required for declaration or expression IR lowering, including missing resolved JOIN facts/field reads and failed structural JOIN invariants. An admitted single-file QUALIFY is lowered from its typed predicate and complete selected/input bindings; it is not an IR refusal. Single-file `explain` reports once per JOIN relation in file order, at stage `ir`: `Single-file explain does not describe JOIN relations yet: Semantic Metadata Artifact v1 has one input per relation; use explain --lineage to see their column lineage or emit-sql to see their SQL`. This is an explain-format boundary, not a refusal of JOIN SQL lowering |
 
 ## Backend Diagnostics
 

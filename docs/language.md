@@ -8252,6 +8252,8 @@ hand-built or unavailable shapes. Stable reviewed SQL bytes are owned by the
 CLI JSON contracts are [CLI JSON v1](spec/cli-json-v1.md),
 [project JSON v2](spec/project-cli-json-v2.md), and
 [Semantic Metadata Artifact v1](spec/semantic-metadata-artifact-v1.md).
+`pietto explain --lineage` reports each table's and query's column lineage,
+JOINs included, in both modes ([column lineage](spec/lineage-v1.md)).
 
 ## Parameterized Decimal domain (Phase67 Slice06)
 

@@ -28,6 +28,7 @@ pietto-project-base = { path = "../pietto-project-base" }
 pietto-project-core = { path = "../pietto-project-core" }
 pietto-diag = { path = "../pietto-diag" }
 pietto-package = { path = "../pietto-package" }
+pietto-metadata = { path = "../pietto-metadata" }
 pyvalue = { path = "../pyvalue" }
 
 [dev-dependencies]
@@ -35,6 +36,7 @@ pietto-project-core = { path = "../pietto-project-core", features = ["forge-hook
 # Forge ports drive races through this crate's re-checks (`path_trust::seam`).
 pietto-project-base = { path = "../pietto-project-base", features = ["forge-hooks"] }
 ruzstd = { version = "=0.9.1", default-features = false, features = ["std"] }
+pietto-ir = { path = "../pietto-ir" }
 regex = "=1.13.2"
 
 [[test]]

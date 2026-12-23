@@ -242,6 +242,28 @@ a dependency's enum or shape names the dependency module's path. Other
 explain for explicit-module projects remains a
 [roadmap](roadmap.md#project-mode-follow-up) item.
 
+### Column lineage
+
+`pietto explain --lineage --project ROOT [--module MODULE]` reports, for each
+table and query, what every output column reads and which reads decide the
+rows, through JOINs, lets, relation lets, upstream queries, imports and
+packages; `--uses SOURCE.FIELD` lists every output and row role of the whole
+tree, dependency packages included, that reads one source field. It reads
+only what `check --project` resolved, so it needs no dialect or emission
+contract:
+
+```text
+$ pietto explain --lineage --project shop --uses orders.amount
+uses models/sources.pietto/orders.amount
+models/queries.pietto query region_sales filter 7:11
+models/queries.pietto query region_sales.sales aggregate 11:21
+```
+
+The JSON form, `pietto.lineage.v1`, the OpenLineage form and
+`pietto.compiler.lineage(...)` are defined by the
+[column lineage contract](spec/lineage-v1.md); the same command reads a single
+file without `--project`.
+
 ## Laying out a package-root project
 
 A `schema_version = 4` project names one package, the root package, whose

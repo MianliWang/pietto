@@ -120,6 +120,13 @@ each owner take longer as the project grows.
   refuse it with PIE-R1004 `PACKAGE_ROOT_ENTRY` before any effect (a DuckDB or
   SQLite query's `export_bundle` keeps its route's detail).
 - A single file is compiled with the CLI, `pietto emit-sql FILE --dialect ...`.
+- `pietto.compiler.lineage(path=None, *, project=None, module=None, uses=None)`
+  returns the `bytes` of `pietto explain --lineage ... --format json` for one
+  file or one project, `pietto.lineage.v1`; it is alpha and outside this
+  frozen interface ([column lineage](lineage-v1.md)). It raises `TypeError`
+  unless exactly one of `path` and `project` is given, for `module` without
+  `project` and for an argument that is not a `str` (a path may be an
+  `os.PathLike[str]`).
 - `pietto.sql.emit_postgres_sql`, which took IR input and had no MySQL
   counterpart, was retired in `0.2.4`
   ([Python surface](compatibility-policy-v1.md#python-surface-and-module-boundary)).

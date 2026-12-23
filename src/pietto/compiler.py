@@ -8,7 +8,9 @@
         document = json.loads(emission.document)
 
 compile_all_sql() is the ``--all`` batch. Each call returns the status and the
-exact stdout bytes of that command with the same arguments. A wrong Python
+exact stdout bytes of that command with the same arguments. lineage() returns
+the bytes of ``pietto explain --lineage ... --format json`` (alpha,
+docs/spec/lineage-v1.md). A wrong Python
 argument type raises TypeError and a document that cannot be encoded raises
 UnicodeEncodeError; every other outcome is a returned document, and an
 unexpected internal error propagates unchanged. A call reads
@@ -24,7 +26,7 @@ from dataclasses import dataclass
 
 from pietto import _native
 
-__all__ = ("SqlEmission", "compile_all_sql", "compile_sql")
+__all__ = ("SqlEmission", "compile_all_sql", "compile_sql", "lineage")
 
 # The command's exit codes (docs/spec/python-compile-api-v1.md).
 _STATUSES = {0: "VERIFIED", 1: "BLOCKED", 2: "INPUT_REJECTED"}
@@ -104,3 +106,34 @@ def _emit(project: str | os.PathLike[str], *flags: str, **options: str) -> SqlEm
         arguments, shutil.get_terminal_size().columns
     )
     return SqlEmission(_STATUSES[exit_code], stdout)
+
+
+def lineage(
+    path: str | os.PathLike[str] | None = None,
+    *,
+    project: str | os.PathLike[str] | None = None,
+    module: str | None = None,
+    uses: str | None = None,
+) -> bytes:
+    """The ``pietto.lineage.v1`` document of one file or one project, as
+    ``pietto explain --lineage ... --format json`` prints it, final newline
+    included; ``uses`` (``SOURCE.FIELD``) reports that field's readers."""
+    if (path is None) == (project is None):
+        raise TypeError("lineage() takes exactly one of path and project")
+    if module is not None and project is None:
+        raise TypeError("module needs project")
+    arguments = ["explain", "--lineage", "--format=json"]
+    for key, value in (("project", project), ("module", module), ("uses", uses)):
+        if value is None:
+            continue
+        text = os.fspath(value) if key == "project" else value
+        if not isinstance(text, str):
+            raise TypeError(f"{key} must be a str")
+        arguments.append(f"--{key}=" + str.__str__(text))
+    if path is not None:
+        text = os.fspath(path)
+        if not isinstance(text, str):
+            raise TypeError("path must be a str or os.PathLike[str] path")
+        arguments += ["--", str.__str__(text)]
+    _, chunks = _native.cli_main(arguments, shutil.get_terminal_size().columns, None)
+    return b"".join(data for kind, data, _ in chunks if kind != 2)

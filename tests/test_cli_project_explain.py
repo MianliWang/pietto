@@ -38,8 +38,25 @@ def test_explain_parser_enforces_file_xor_project_and_exact_formats(
     help_output = capsys.readouterr()
     assert "usage: pietto explain" in help_output.out
     assert "--project PROJECT" in help_output.out
-    assert "--format {text,json}" in help_output.out
+    assert "--format {text,json,openlineage}" in help_output.out
+    assert "--lineage" in help_output.out and "--uses SOURCE.FIELD" in help_output.out
     assert help_output.err == ""
+
+    # The lineage options need --lineage; --module needs --project.
+    for argv, message in (
+        (["--format", "openlineage"], "need --lineage"),
+        (["--uses", "items.id"], "need --lineage"),
+        (["--lineage", "--module", "a.pietto"], "--module needs --project"),
+        (
+            ["--lineage", "--uses", "items.id", "--format", "openlineage"],
+            "--uses and --format openlineage are mutually exclusive",
+        ),
+    ):
+        assert cli.main(["explain", str(source), *argv]) == 2
+        refused = capsys.readouterr()
+        assert refused.out == ""
+        assert refused.err.startswith("usage: pietto explain")
+        assert message in refused.err
 
     assert cli.main(["explain", str(source)]) == 0
     file_mode = capsys.readouterr()
