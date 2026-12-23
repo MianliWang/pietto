@@ -367,6 +367,11 @@ single-field `count_distinct` apply to single-file SQLite queries over
 one typed SQLite source. They keep the single-file BINARY premise.
 Single files also admit filtered counts, group tests and ordered `string_agg`.
 They use a literal suffix for `ends_with` and compare the full byte strings.
+JOINs, arithmetic, `sum` and the `avg` of a `Float` follow the
+[SQLite single-file rules](../language.md#sqlite-single-files). A file has no
+`int_range`, so its SQL checks each `Int` operation and the `Int` `sum` at
+run time, where project SQL needs a range proof. Its `Float` results carry
+the [checks](#checked-float-results) of project SQL.
 They exclude `lpad`, `like` and `not like` on text columns and require
 literal text inputs for `len` and `substr` and a literal search term for
 `replace`. The single-file database premises allow embedded NUL in a
@@ -387,15 +392,7 @@ where the table has a column so named or, in `where`, beside an output so
 named. By the owner's ruling (PL.54) this changes published
 single-file bytes and the reviewed single-file golden; a statement without a
 `Bool` literal keeps its bytes. Single-file SQL keeps B1's premises, the
-`BINARY` collation among them, and writes no `COLLATE`. A
-file has no contract and no `int_range`, so `sum` of an `Int` stays refused
-with its `PIE-B1000` reason, unchanged. The new single-file refusals keep the
-existing `PIE-B1000` text, `SQLite SQL emission is not implemented for
-RelationIR: <name>. <reason>`, with these reasons (*derived*):
-
-| Form | Reason |
-| --- | --- |
-| `avg` of a `Float` field | `SQLite aggregate avg supports only Int fields` |
+`BINARY` collation among them, and writes no `COLLATE`.
 
 A relation refused before with the reason `... no having yet`,
 `... no aggregate count_distinct yet` or `... no aggregate avg yet` now

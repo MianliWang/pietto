@@ -35,9 +35,9 @@ pub fn _exists_keyword(kind: JoinKindIR) -> Option<&'static str> {
 
 /// py: `sql/joins.py:39`: what one SQL target lends the shared JOIN algorithm.
 #[derive(Clone, Copy)]
-pub struct JoinTarget {
+pub struct JoinTarget<'a> {
     pub name: &'static str,
-    pub render: fn(&ExpressionIR) -> SqlResultOf<String>,
+    pub render: &'a dyn Fn(&ExpressionIR) -> SqlResultOf<String>,
     /// The exception class the target raises, as a constructor.
     pub error: fn(String) -> SqlError,
     pub refuse_condition: fn(&ExpressionIR) -> SqlResultOf<()>,
@@ -52,7 +52,7 @@ fn postgres_error(message: String) -> SqlError {
 /// py: `sql/joins.py:50`
 pub const POSTGRESQL: JoinTarget = JoinTarget {
     name: "PostgreSQL",
-    render: render_expression_sql,
+    render: &render_expression_sql,
     error: postgres_error,
     refuse_condition: refuse_text_null_condition,
     native_full: true,
@@ -326,7 +326,7 @@ fn mysql_target_error(message: String) -> SqlError {
 /// py: `sql/joins.py:58`
 pub const MYSQL: JoinTarget = JoinTarget {
     name: "MySQL",
-    render: crate::sql::mysql_expressions::render_mysql_expression,
+    render: &crate::sql::mysql_expressions::render_mysql_expression,
     error: mysql_target_error,
     refuse_condition: mysql_refuse_condition,
     native_full: false,

@@ -822,8 +822,9 @@ and [DuckDB projects](spec/duckdb-arrow-route-v1.md#admission).
 `pietto emit-sql FILE --dialect sqlite` writes SQLite SQL for one file, as
 text or as [CLI JSON v1](spec/cli-json-v1.md) with `"dialect": "sqlite"`. It
 covers a flat subset: a table or query that reads one `sqlite.table` source
-directly, with `where`, `select`, `order by`, `limit`, `group by`, `having`
-and the aggregates `count`, `count_distinct`, `min`, `max` and `avg`, over
+or a JOIN of such sources directly, with `where`, `select`, `order by`,
+`limit`, `group by`, `having` and the aggregates `count`, `count_distinct`,
+`min`, `max`, `sum` and `avg`, over
 `Int`, `Text`, `Bool` and `Float` fields. A `Bytes` field can be selected
 directly, tested for NULL or compared to another `Bytes` field with
 `==` or `!=`. It cannot supply a grouping, DISTINCT or ordering key.
@@ -831,6 +832,9 @@ The other expressions are fields, literals, a comparison (`==`, `!=`, `<`, `<=`,
 values of one type, inclusive ranges, `in` and `not in` lists of the same
 type, `and`, `or`, `not`, `is None` and `is not None`. A NULL list item
 preserves SQL's three-valued logic. An empty list matches no value.
+Arithmetic is `+`, `-` and `*` of two `Int` values, `+`, `-`, `*` and `/`
+where at least one of the two is a `Float`, unary `-` and `abs`. Write
+`Float(a) / b` for the quotient of two `Int` values.
 Use `x if flag else y`, `coalesce`, `nullif` and `same_value` on values
 of a single type. A missing flag chooses `y`. `concat`, `trim`, `contains`
 and `starts_with` accept text fields. A search treats `%` and `_` as
@@ -843,11 +847,12 @@ SQLite `lower` and `upper` change ASCII letters only. For example,
 `lower("ÉCOLE")` returns `"École"` and `upper("école")` returns `"éCOLE"`.
 For a comparison that must ignore accents or Unicode case, use a column
 normalized under the rules you need.
-A filtered count, group `any` and `all`, and ordered `string_agg` follow
-the [SQLite aggregate rules](spec/sqlite-project-v1.md#aggregate-inputs-and-integer-sums).
+A filtered count or sum, group `any` and `all`, and ordered `string_agg`
+follow the [SQLite aggregate rules](spec/sqlite-project-v1.md#aggregate-inputs-and-integer-sums).
 `select distinct` accepts direct fields, with only visible ORDER keys.
-`count_distinct` takes any of these four field types, `avg` an `Int`
-field, and `min` and `max` an `Int` or `Float` field, as `check` refuses one
+`count_distinct` takes any of these four field types, and `sum`, `avg`,
+`min` and `max` an `Int` or `Float` field or `+`, `-` and `*` of such fields
+and literals, as `check` refuses one
 of a `Text` or `Bool` field on every target
 ([Aggregates](#aggregates-and-grouping)). A GROUP BY or ORDER BY key is a
 field, and in a relation with an aggregate an ORDER BY key is a selected
@@ -857,10 +862,7 @@ each key and aggregate itself, never its output name. The SQL writes a
 `Bool` literal as `1` or `0`, never as `TRUE` or `FALSE`, which SQLite reads
 as a column of that name, in any letter case, when the table has one, and in
 WHERE and HAVING also as an output so named. Use `sign(n)`, `Text(n)` and
-`Float(n)` with an `Int` operand. Unary `+` accepts both numeric types.
-Unary `-` accepts an `Int` literal through the signed minimum, or a
-`Float` expression. `abs` accepts `Float` here. Negating an unknown
-`Int` may exceed signed 64 bits at the minimum.
+`Float(n)` with an `Int` operand.
 `sqlite.table("users")` names one bare table; a string with a dot, which
 would name a schema or an attached database, fails `check` with PIE-S2306 at
 the string (see [Sources and relations](#sources-and-relations)). The SQL
@@ -868,12 +870,52 @@ quotes every name in backticks and writes every field with its table name,
 as in `` `users`.`id` ``, so that a column the table lacks fails the
 statement: SQLite would read a double-quoted name that names no column as
 text, and a bare name in WHERE, GROUP BY or ORDER BY can name an output.
+
+An INNER, LEFT, RIGHT, FULL or CROSS JOIN follows the rules of
+[single-file JOINs](#single-file-joins). An `on` holds the expressions of a
+`where`, and each input is a `sqlite.table` source, which may be read more
+than once. A FULL JOIN takes only equalities of `Int` fields, as on the other
+targets:
+
+```pietto
+shape Item:
+    order_id: Int
+    qty: Int
+    price: Float
+
+shape Order:
+    id: Int
+    region: Text
+    order_key = unique(id)
+
+source items: Item = sqlite.table("items")
+
+source orders: Order = sqlite.table("orders")
+
+query sales:
+    from items
+    let o = orders
+    inner join o on o.id == items.order_id
+    group by o.region
+    select:
+        region = o.region
+        units = sum(items.qty)
+        revenue = sum(items.qty * items.price)
+```
+
+After a JOIN the SQL names each input by its binding,
+``FROM `items` AS `items` INNER JOIN `orders` AS `o` ON ...``, and
+writes every field with that name. SQLite takes `o` and `O` for one name, so
+the second of two such bindings is written `O_2`. SQLite joins at most 64
+tables, and more are refused.
+
 Every other form fails `emit-sql` with PIE-B1000, `SQLite SQL emission is not
 implemented for RelationIR: <name>. <reason>`, in the existing backend order:
-among them binary arithmetic, a comparison of an `Int` with a `Float`,
-`sum` and every aggregate not named above,
-`avg` of a `Float` field, a table or query that reads another, `Decimal`, `Date`,
-`Timestamp`, `UUID` and nested values, JOINs, windows, other function
+among them `/` of two `Int` values, `%`, a comparison of an `Int` with a
+`Float`, arithmetic over an aggregate, every aggregate not named above, a
+table or query that reads another, alone or in a JOIN, an asof JOIN, a
+relation `any(...)`, `Decimal`, `Date`,
+`Timestamp`, `UUID` and nested values, windows, other function
 calls, and every table and query of a file that
 declares a top-level constant, which `--set` needs. A project's SQLite SQL
 has rules of its own ([SQLite projects](#sqlite-projects)). For a single file
@@ -898,9 +940,11 @@ Under these premises the SQL means what the rules of this page say, with
 these SQLite facts:
 
 - **Int.** The whole signed 64-bit range is kept, compares and is a `min` or
-  `max` exactly, both extremes included. Binary arithmetic is refused. SQLite turns
-  a signed 64-bit overflow into a `REAL` value and gives NULL for a zero
-  divisor.
+  `max` exactly, both extremes included. SQLite itself turns an operation
+  that leaves signed 64 bits into a `REAL` value. The SQL tests each result,
+  so such a statement fails with SQLite's `integer overflow`, as PostgreSQL's
+  fails: `qty + 1` is
+  ``CASE TYPEOF(`t`.`qty` + 1) WHEN 'real' THEN ABS(-9223372036854775807 - 1) ELSE `t`.`qty` + 1 END``.
 - **Text.** Values compare, order and group by their UTF-8 bytes, which is
   Unicode code point order: `"A" < "Z" < "a"`, `"a"` and `"A"` are different
   values, and so are a precomposed `"é"` and an `"e"` followed by a combining
@@ -912,8 +956,28 @@ these SQLite facts:
   SQLite stores `-0.0` as `0.0`. Unary minus uses `-1.0 * x` and
   `abs(x)` uses `ABS(x) + 0.0` to preserve the [Float rules](#float-values)
   even at zero. SQLite's own `-x` can lose the negative zero, and its
-  `ABS` retains a negative zero. General binary arithmetic stays refused
-  because SQLite can turn a `Float` overflow into infinity.
+  `ABS` retains a negative zero. `+`, `-`, `*`, `/`, `sum` and `avg` carry the
+  [checks of project SQL](spec/sqlite-project-v1.md#checked-float-results).
+  SQLite itself returns an infinity past the finite range, `0.0` for an
+  underflow and NULL for a zero divisor. The statement fails there instead,
+  with `bad JSON path: 'Pietto Float overflow'`, `'Pietto Float underflow'` or
+  `'Pietto Float division by zero'`. An `Int` operand beside a `Float` is
+  converted to binary64.
+- **Checks.** `x if test else y` runs the branch that it takes, `and` and `or`
+  do not run a right side when the left one decides the result, and a range
+  `lo <= v <= hi` does not run `hi` when `v` is below `lo`. So
+  `1.0 / x if x != 0.0 else None` never fails with a zero divisor, and neither
+  does `x != 0.0 and 1.0 / x > 0.5` or `0.5 <= x <= 1.0 / x` as a value. The
+  items of an `in` list and the operands of a comparison may all run. The parts
+  that `and` joins at the top of a `where` or an `on` have no fixed order, as in
+  PostgreSQL, and a range there is two parts. Put the guard inside one part:
+  `where (1.0 / x > 0.5 if x != 0.0 else False)`.
+  Each database also decides which rows it computes. A statement with a
+  `limit` that drops the failing row, for example, can fail on PostgreSQL and
+  give rows on SQLite, or the other way round.
+- **Depth.** Each check repeats its operands. SQLite reads at most 1,000
+  levels in one expression, and a checked operation takes three, so a chain of
+  more than about 320 operations is refused.
 - **Order.** The language leaves the place of NULL in an order to the target,
   and SQLite's own default puts NULL first in ascending order. SQLite SQL
   writes `NULLS LAST` after every ascending key and `NULLS FIRST` after every
@@ -926,6 +990,15 @@ these SQLite facts:
   `Text` above compare them, 0 over no rows. `min` and `max` keep their
   argument's type and give NULL over no rows or over only NULL values. A
   `group by` over no rows gives no rows, and NULL keys form one group.
+- **Sum.** SQLite's own `sum` of integers fails as soon as a partial sum
+  leaves signed 64 bits, even where the total fits. The SQL adds the high and
+  the low 32 bits of the values apart, so the `sum` of an `Int` is exact in
+  any row order and fails with `integer overflow` only where the total itself
+  leaves signed 64 bits, as on PostgreSQL. This holds for up to 2^31 - 1 rows
+  in a group. Past that the statement may fail, but never gives a wrong
+  total. A `Float` `sum` uses SQLite's compensated summation. It fails where
+  its running total leaves the finite range, which the order of the rows can
+  decide, as on PostgreSQL.
 - **Average.** `avg` of an `Int` is written `AVG(CAST(x AS REAL))`, so the
   values are cast to binary64 before they are averaged, as on PostgreSQL and
   MySQL; it gives a `Float`, NULL over no rows or over only NULL values.
@@ -933,7 +1006,10 @@ these SQLite facts:
   from PostgreSQL's and MySQL's average of the same values in its last bits,
   or by more when large values cancel: SQLite gives 1/3 for 1, 2^53 and
   -2^53, where summation from left to right gives 0. The language leaves the
-  summation of a binary64 average to the target.
+  summation of a binary64 average to the target. `avg` of a `Float` is the
+  checked `AVG(x)`. PostgreSQL's also fails where the sum of the squared
+  distances from the mean leaves the finite range, and SQLite's gives the
+  average there.
 
 These rules hold on one measured SQLite library, which its version, source id
 and compile options identify together. A version number alone is not that
@@ -1181,7 +1257,7 @@ value.
   whether and when PostgreSQL fails such a statement depends on the
   execution plan: a value that the plan may leave uncomputed, such as that of
   a `let` that no output reads or of a WHERE condition beside another, need
-  not fail it. Project SQL on SQLite [checks each
+  not fail it. SQLite SQL of a project or a single file [checks each
   result](spec/sqlite-project-v1.md#checked-float-results) and fails the
   same statements. Project SQL on MySQL fails the same statements in
   [E4's cell](#mysql-float-arithmetic-cell) and
@@ -4464,7 +4540,7 @@ where MySQL computes the quotient as a DECIMAL, as in `amount * 1.0 /
 quantity`, the test still computes in DOUBLE and the quotient keeps the digits
 that MySQL gives it, also where those are all zero. DuckDB project SQL writes
 the same three checks ([arithmetic](spec/duckdb-arrow-route-v1.md#arithmetic)),
-and so does SQLite project SQL ([checked `Float`
+and so does SQLite SQL, of a project or a single file ([checked `Float`
 results](spec/sqlite-project-v1.md#checked-float-results)).
 Which rows a target computes stays its choice, as for a
 [Float product](#float-values).

@@ -280,12 +280,14 @@ determines which forms can pass checking.
 | `where`, `select`, `order by`, `limit` over `Int`, `Text`, `Bool` and `Float` fields, with fields, unsigned literals, `==`, `!=`, `<`, `<=`, `>` and `>=` between two values of one type, `and`, `or`, `not`, `is None` and `is not None` | yes; a `Bool` literal is `1` or `0`, and every ascending key ends with `NULLS LAST` and every descending key with `NULLS FIRST` | [SQLite single files](language.md#sqlite-single-files) |
 | Direct `Bytes` reads, NULL tests and `==` or `!=` on two `Bytes` fields | yes, using `BLOB` columns | [SQLite single files](language.md#sqlite-single-files) |
 | `select distinct` on direct fields, inclusive ranges and `in` or `not in` lists of one type | yes, also for nullable fields | [SQLite single files](language.md#sqlite-single-files) |
-| `group by` fields, `count`, `count_distinct` of an `Int`, `Text`, `Bool` or `Float` field, `min` and `max` of an `Int` or `Float` field or of a `let` that renames one, and `avg` of an `Int` field | yes; `avg` is `AVG(CAST(x AS REAL))`, whose last bits, or more when values cancel, may differ from PostgreSQL's and MySQL's; `max(w)` after `let w = qty` writes ``MAX(`orders`.`qty`)``, which is not in `0.2.2` | [SQLite single files](language.md#sqlite-single-files) |
+| `group by` fields, `count`, `count_distinct` of an `Int`, `Text`, `Bool` or `Float` field, `min` and `max` of an `Int` or `Float` field or of a `let` that renames one, and `avg` of an `Int` field | yes; that `avg` is `AVG(CAST(x AS REAL))`, whose last bits, or more when values cancel, may differ from PostgreSQL's and MySQL's; `max(w)` after `let w = qty` writes ``MAX(`orders`.`qty`)``, which is not in `0.2.2` | [SQLite single files](language.md#sqlite-single-files) |
 | `having` over selected `group by` keys and aggregates | yes; HAVING writes each key and aggregate, never an output name | [SQLite single files](language.md#sqlite-single-files) |
 | A `let` that renames a `group by` field, selected beside `count()` | yes; the SQL of the query with the field in its place; a SQLite project passes `check --project` and is BLOCKED PIE-B1003 `query_shape_not_admitted` | [Aggregates](language.md#aggregates-and-grouping) |
 | `min`, `max` of a `Text` or `Bool` field | check PIE-S2314 | [Aggregates](language.md#aggregates-and-grouping) |
-| `sign(n)`, `Text(n)` and `Float(n)` over `Int`, unary `+`, `-` on integer literals or `Float`, `abs` on `Float` | yes | [SQLite single files](language.md#sqlite-single-files) |
-| Binary arithmetic, unary `-` and `abs` of an `Int` field | refused PIE-B1000 | [SQLite single files](language.md#sqlite-single-files) |
+| `sum` of an `Int` or `Float`, `avg` of a `Float`, a filtered `sum`, and `+`, `-` and `*` in the argument of an aggregate | yes; the `sum` of an `Int` is exact, or `integer overflow` where the total leaves signed 64 bits, and a `Float` one fails past the finite range | [SQLite single files](language.md#sqlite-single-files) |
+| `sign(n)`, `Text(n)` and `Float(n)` over `Int`, unary `+` and `-`, `abs` | yes | [SQLite single files](language.md#sqlite-single-files) |
+| `+`, `-` and `*` of two `Int` values; `+`, `-`, `*` and `/` where at least one of the two is a `Float` | yes; a result outside signed 64 bits, a `Float` overflow or underflow and a `Float` division by zero fail the statement, as on PostgreSQL | [SQLite single files](language.md#sqlite-single-files) |
+| `/` of two `Int` values, `%`, and arithmetic over an aggregate, such as `sum(a) * 2` | refused PIE-B1000 | [SQLite single files](language.md#sqlite-single-files) |
 | An `Int` literal above 9223372036854775807 | check PIE-S2364 | [Expressions](language.md#expressions) |
 | A comparison of an `Int` with a `Float` | refused PIE-B1000 | [SQLite single files](language.md#sqlite-single-files) |
 | Conditionals, `coalesce`, `nullif`, `same_value` | yes for one value type | [SQLite single files](language.md#sqlite-single-files) |
@@ -294,8 +296,9 @@ determines which forms can pass checking.
 | `ends_with` with a literal suffix, group `any` and `all`, filtered count and ordered `string_agg` | yes | [SQLite single files](language.md#sqlite-single-files) |
 | Other function calls, relation `any(...)` reads, a standalone `None` literal (such as `n = None` in `select`) | refused PIE-B1000 | [SQLite single files](language.md#sqlite-single-files) |
 | `== None`, `!= None` | check PIE-S2105 | [Expressions](language.md#expressions) |
-| An ordinary `sum` or `avg` of a `Float` field, and other aggregates outside the rows above | refused PIE-B1000 | [SQLite single files](language.md#sqlite-single-files) |
-| A table or query that reads another; JOINs; windows and `qualify` | refused PIE-B1000 | [SQLite single files](language.md#sqlite-single-files) |
+| INNER, LEFT, RIGHT, FULL and CROSS JOINs of up to 64 `sqlite.table` sources | yes; an `on` holds the expressions of a `where`, and that of a FULL JOIN only equalities of `Int` fields | [SQLite single files](language.md#sqlite-single-files) |
+| Aggregates outside the rows above | refused PIE-B1000 | [SQLite single files](language.md#sqlite-single-files) |
+| A table or query that reads another, alone or in a JOIN; an asof JOIN; windows and `qualify` | refused PIE-B1000 | [SQLite single files](language.md#sqlite-single-files) |
 | A read of a `Decimal`, `Date`, `Timestamp` or `UUID` field | refused PIE-B1000 | [SQLite single files](language.md#sqlite-single-files) |
 | Every table and query of a file that declares a top-level constant | refused PIE-B1000 | [SQLite single files](language.md#sqlite-single-files) |
 

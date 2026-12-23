@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -71,7 +72,7 @@ def test_refusals_keep_backend_order_and_the_other_artifacts(
     path.write_text(
         HEADER
         + "query first_ok:\n    from users\n    select:\n        id\n\n"
-        + "query bad:\n    from users\n    select:\n        x = id + 1\n\n"
+        + "query bad:\n    from users\n    select:\n        x = id % 2\n\n"
         + "table second_ok:\n    from users\n    where active\n"
         + "    select:\n        name\n    limit 0\n\n"
         + "query worse:\n    from users\n    select:\n        amount\n",
@@ -235,3 +236,223 @@ def test_text_calls_require_their_nul_guarantees(
     assert cli.main(["emit-sql", str(path), "--dialect", "sqlite"]) == 1
     captured = capsys.readouterr()
     assert "PIE-B1000" in captured.err and not captured.out
+
+
+_ITEMS = """shape Item:
+    order_id: Int
+    qty: Int
+    f: Float
+    g: Float | None
+    seen: Timestamp
+
+shape Order:
+    id: Int
+    region: Text
+    at: Timestamp
+    order_key = unique(id)
+
+source items: Item = sqlite.table("items")
+source orders: Order = sqlite.table("orders")
+
+"""
+_OVERFLOW = "ABS(-9223372036854775807 - 1)"
+_FINITE = "BETWEEN -1.7976931348623157e308 AND 1.7976931348623157e308"
+
+
+def _emit(tmp_path: Path, capsys: Any, body: str) -> tuple[str, str]:
+    """The SQL of the file's last relation, or the reason of its refusal."""
+    path = tmp_path / "items.pietto"
+    path.write_text(_ITEMS + body, encoding="utf-8")
+    code = cli.main(["emit-sql", str(path), "--dialect", "sqlite", "--format=json"])
+    document = json.loads(capsys.readouterr().out)
+    assert code == (0 if document["ok"] else 1)
+    if document["ok"]:
+        return document["artifacts"][-1]["sql"], ""
+    codes = {d["code"] for d in document["diagnostics"] if d["severity"] == "error"}
+    assert codes == {"PIE-B1000"}, document
+    return "", document["diagnostics"][-1]["message"].split(". ", maxsplit=1)[1]
+
+
+def test_a_join_names_its_inputs_and_checks_sums_and_arithmetic(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rows = """query q:
+    from items
+    let o = orders
+    left join o on o.id == items.order_id and items.qty * 2 > 4
+    select:
+        twice = items.qty * 2
+        total = items.f + items.g
+        region = o.region
+    order by items.qty
+"""
+    qty, f, g = ("`items`.`qty`", "`items`.`f`", "`items`.`g`")
+    twice = f"CASE TYPEOF({qty} * 2) WHEN 'real' THEN {_OVERFLOW} ELSE {qty} * 2 END"
+    assert _emit(tmp_path, capsys, rows)[0] == (
+        "SELECT\n"
+        f"    {twice} AS `twice`,\n"
+        f"    CASE WHEN ({f} + {g}) {_FINITE} THEN {f} + {g}"
+        f" ELSE JSON_EXTRACT('{{}}', CASE WHEN ({f} + {g}) IS NOT NULL"
+        " THEN 'Pietto Float overflow' END) END AS `total`,\n"
+        "    `o`.`region` AS `region`\n"
+        "FROM `items` AS `items`\n"
+        "LEFT JOIN `orders` AS `o`"
+        f" ON (`o`.`id` = `items`.`order_id`) AND (({twice}) > 4)\n"
+        "ORDER BY\n    `items`.`qty` ASC NULLS LAST"
+    )
+    groups = """query q:
+    from items
+    let o = orders
+    inner join o on o.id == items.order_id
+    group by o.region
+    select:
+        region = o.region
+        units = sum(items.qty)
+        paid = sum(items.f)
+        mean = avg(items.f)
+"""
+    top = f"SUM({qty} >> 32) + (SUM({qty} & 4294967295) >> 32)"
+
+    def checked(total: str) -> str:
+        return (
+            f"CASE WHEN {total} {_FINITE} THEN {total} ELSE JSON_EXTRACT('{{}}',"
+            f" CASE WHEN COUNT({f}) > 0 THEN 'Pietto Float overflow' END) END"
+        )
+
+    assert _emit(tmp_path, capsys, groups)[0] == (
+        "SELECT\n"
+        "    `o`.`region` AS `region`,\n"
+        f"    CASE WHEN {top} BETWEEN -2147483648 AND 2147483647"
+        f" THEN (({top}) << 32) | (SUM({qty} & 4294967295) & 4294967295)"
+        f" WHEN SUM({qty} >> 32) IS NOT NULL THEN {_OVERFLOW} END AS `units`,\n"
+        f"    {checked(f'SUM({f})')} AS `paid`,\n"
+        f"    {checked(f'AVG({f})')} AS `mean`\n"
+        "FROM `items` AS `items`\n"
+        "INNER JOIN `orders` AS `o`"
+        " ON `o`.`id` = `items`.`order_id`\n"
+        "GROUP BY\n    `o`.`region`"
+    )
+
+
+def test_a_check_beside_and_or_or_waits_for_the_left_side(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """SQLite computes both sides of an AND or OR, and both bounds of a BETWEEN, that is a value.
+    The top parts of a condition stay plain, and so does each of them without a check."""
+    body = """query q:
+    from items
+    where qty > 0 and qty * 2 > 4 and 1 <= qty <= order_id * 2
+    select:
+        both = qty > 0 and qty * 2 > 4
+        one = qty > 0 or abs(qty) + 1 > 4
+        range = 1 <= qty <= order_id * 2
+        plain = qty > 0 and 1 <= order_id <= 4
+"""
+    qty, order = ("`items`.`qty`", "`items`.`order_id`")
+    positive = f"({qty} > 0)"
+    twice = f"((CASE TYPEOF({qty} * 2) WHEN 'real' THEN {_OVERFLOW} ELSE {qty} * 2 END) > 4)"
+    size = (
+        f"((CASE TYPEOF((ABS({qty})) + 1) WHEN 'real' THEN {_OVERFLOW}"
+        f" ELSE (ABS(NULLIF({qty}, -9223372036854775807 - 1))) + 1 END) > 4)"
+    )
+    upper = (
+        f"(CASE TYPEOF({order} * 2) WHEN 'real' THEN {_OVERFLOW} ELSE {order} * 2 END)"
+    )
+    assert _emit(tmp_path, capsys, body)[0] == (
+        "SELECT\n"
+        f"    CASE WHEN {positive} = 0 THEN 0 ELSE {positive} AND {twice} END AS `both`,\n"
+        f"    CASE WHEN {positive} <> 0 THEN 1 ELSE {positive} OR {size} END AS `one`,\n"
+        f"    CASE {qty} BETWEEN 1 AND NULL WHEN 0 THEN 0"
+        f" ELSE {qty} BETWEEN 1 AND {upper} END AS `range`,\n"
+        f"    {positive} AND ({order} BETWEEN 1 AND 4) AS `plain`\n"
+        "FROM `items`\n"
+        f"WHERE ({positive} AND {twice}) AND ({qty} BETWEEN 1 AND {upper})"
+    )
+
+
+def test_a_nested_operation_checks_each_operand_once(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A repeat of a checked operand is plain, so the SQL of a chain grows with the square of
+    its length and not with a power of two."""
+    sizes = []
+    for terms in (50, 100, 200):
+        for field, check in (("qty", "TYPEOF("), ("f", "JSON_EXTRACT(")):
+            body = f"query q:\n    from items\n    select x = {' + '.join([field] * terms)}\n"
+            sql, _ = _emit(tmp_path, capsys, body)
+            assert sql.count(check) == terms - 1
+            sizes.append(len(sql))
+    assert sizes[4] < 5 * sizes[2] and sizes[5] < 5 * sizes[3]
+
+
+def test_bindings_that_sqlite_reads_as_one_name_are_renamed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    body = """query q:
+    from items
+    let O = orders
+    let o = orders
+    inner join O on O.id == items.order_id
+    inner join o on o.id == O.id
+    select first = O.region, second = o.region
+"""
+    sql, _ = _emit(tmp_path, capsys, body)
+    assert "INNER JOIN `orders` AS `O` ON `O`.`id` = `items`.`order_id`" in sql
+    assert "INNER JOIN `orders` AS `o_2` ON `o_2`.`id` = `O`.`id`" in sql
+    assert "`O`.`region` AS `first`,\n    `o_2`.`region` AS `second`" in sql
+
+
+_YET = "SQLite single-file SQL has no {} yet"
+_NO_RELATION = (
+    "SQLite single-file SQL reads a sqlite.table source directly; "
+    "a table or query that reads another is not supported yet"
+)
+
+
+@pytest.mark.parametrize(
+    ("body", "reason"),
+    [
+        ("select x = qty / 2", _YET.format("Int / Int")),
+        ("select x = qty % 2", _YET.format("Int % Int")),
+        ("select x = f % 2.0", _YET.format("Float % Float")),
+        ("select x = sum(qty) * 2", _YET.format("aggregate inside an expression")),
+        (
+            "let o = orders\n    asof left join o on o.id == items.order_id and items.seen >= o.at\n"
+            "    select x = o.id",
+            _YET.format("asof JOIN"),
+        ),
+        (
+            "where any(o.id == items.order_id for o in orders)\n    select qty",
+            _YET.format("`any(...)` read"),
+        ),
+        (
+            "let o = named\n    left join o on o.id == items.order_id\n"
+            "    select x = o.id",
+            _NO_RELATION,
+        ),
+        (
+            "let o = orders\n    full join o on o.id * 2 == items.order_id\n"
+            "    select x = o.id",
+            "SQLite FULL JOIN",
+        ),
+        (
+            "".join(f"let o{n} = orders\n    " for n in range(64))
+            + "".join(f"cross join o{n}\n    " for n in range(64))
+            + "select x = items.qty",
+            "SQLite joins at most 64 tables in one SELECT",
+        ),
+        (
+            f"select x = {' + '.join(['qty'] * 340)}",
+            "SQLite reads at most 1000 levels in one expression, and each checked "
+            "operation takes three; write a shorter expression",
+        ),
+    ],
+)
+def test_forms_outside_the_subset_are_refused_by_name(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], body: str, reason: str
+) -> None:
+    named = "query named:\n    from orders\n    select id\n\n"
+    sql, message = _emit(
+        tmp_path, capsys, f"{named}query q:\n    from items\n    {body}\n"
+    )
+    assert not sql and message.startswith(reason), message

@@ -115,6 +115,31 @@ fn refused_float_windows(id: &str, old: String) -> String {
     text
 }
 
+/// SQLite writes JOINs now. Each JOIN of these 0.2.3 dumps stays refused for another reason,
+/// most of them for a source of another connector.
+fn refused_joins(old: &str) -> String {
+    const JOIN: &str = "SQLite single-file SQL has no JOIN yet";
+    const ANY: &str = "SQLite single-file SQL has no `any(...)` read yet";
+    let mut text = old.to_owned();
+    for (name, reason) in [
+        (
+            "order_prices",
+            "SQLite single-file SQL has no asof JOIN yet",
+        ),
+        ("kinds", ANY),
+        ("semi_reader", ANY),
+        ("anti_reader", ANY),
+        ("regions_and_ordering_customers", ANY),
+        (
+            "c_t",
+            "SQLite single-file SQL reads a sqlite.table source directly; a table or query that reads another is not supported yet",
+        ),
+    ] {
+        text = text.replace(&format!(": {name}. {JOIN}"), &format!(": {name}. {reason}"));
+    }
+    text.replace(JOIN, "SQLite relation emission requires sqlite.table(Text)")
+}
+
 /// `str(error)` with its class, as the dump records an exception a backend raised.
 fn raised(error: &pietto_sql::sql::render::SqlError) -> String {
     format!("{:?}: {}", error.kind, error.message)
@@ -188,6 +213,7 @@ fn compare(
             None if label.starts_with("mysql") => {
                 refused_float_windows(s_ref(get(&record, "id")), oracle_text(expected))
             }
+            None if label == "sqlite" => refused_joins(&oracle_text(expected)),
             None => oracle_text(expected),
         };
         let actual = match actual {

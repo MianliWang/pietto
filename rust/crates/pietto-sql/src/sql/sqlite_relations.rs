@@ -1,16 +1,20 @@
 //! Mirror of `pietto.sql.sqlite_relations` (`src/pietto/sql/sqlite_relations.py`, 402 lines;
 //! Pietto 191f0eed): SQLite rendering of one flat single-file relation SELECT (D78.01, PL.47),
-//! every field qualified with the table name; each other form raises `SqliteRenderError`.
+//! every field qualified with the table name, or after a JOIN with its input's name; each other
+//! form raises `SqliteRenderError`.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use pietto_ir::ir::model::{
-    AggregateCallIR, CallIR, ExpressionIR, FieldId, NullabilityIR, OrderDirectionIR, OrderItemIR,
-    ProjectionIR, RelationIR, SourceIR, StaticValue, SymbolId, TypeKindIR, TypeRefIR,
-    aggregate_call_contract,
+    AggregateCallIR, BetweenIR, BinaryIR, CallIR, ExpressionIR, FieldId, FieldRefIR, JoinKindIR,
+    NullabilityIR, OrderDirectionIR, OrderItemIR, ProjectionIR, RelationIR, SourceIR, StaticValue,
+    SymbolId, TypeKindIR, TypeRefIR, aggregate_call_contract,
 };
 
-use crate::sql::relations::{Sources, select_keyword};
+use crate::sql::joins::{JoinTarget, render_join_sql};
+use crate::sql::postgres::OUTPUT_LIMIT_BYTES;
+use crate::sql::relations::{Sources, casefold, generated, relation_expressions, select_keyword};
 use crate::sql::render::{SqlError, SqlResultOf};
 use crate::sql::sqlite_render::{quote_identifier, render_literal, sqlite_error};
 
@@ -66,17 +70,113 @@ fn typed_or_null(expression: &ExpressionIR, expected: &str) -> bool {
     null_literal(expression) || expression.value_type().canonical_name == expected
 }
 
-/// py: `sql/sqlite_relations.py:78`: one relation of the subset as a SELECT over its source.
-pub fn render_sqlite_relation(relation: &RelationIR, sources: &Sources) -> SqlResultOf<String> {
-    if !relation.inputs.is_empty() || !relation.joins.is_empty() {
-        return Err(_unsupported("JOIN"));
-    }
-    let Some(source) = sources.get(&relation.source.target) else {
-        return Err(sqlite_error(
-            "SQLite single-file SQL reads a sqlite.table source directly; a table or query that reads another is not supported yet",
-        ));
+/// The most tables that SQLite joins, and the most levels that it reads in one expression.
+const TABLES: usize = 64;
+const LEVELS: usize = 1000;
+/// `abs` of the least integer: SQLite's own `integer overflow`.
+const OVERFLOW: &str = "ABS(-9223372036854775807 - 1)";
+const FINITE: &str = "BETWEEN -1.7976931348623157e308 AND 1.7976931348623157e308";
+
+/// The levels of the SQL of `expression`, or a few more.
+fn levels(expression: &ExpressionIR) -> usize {
+    let own = match expression {
+        ExpressionIR::BinaryIR(node) if lookup(_CONNECTIVES, &node.operator).is_none() => 3,
+        ExpressionIR::BinaryIR(node) if checked(&node.right) => 2,
+        ExpressionIR::BetweenIR(range) if checked(&range.upper) => 2,
+        ExpressionIR::UnaryIR(node) if node.operator == "-" => 3,
+        ExpressionIR::CallIR(call) if call.callee == "concat" => {
+            let n = call.arguments.len();
+            n.min(n.max(1).ilog2() as usize + 2)
+        }
+        ExpressionIR::CallIR(_) => 2,
+        _ => 1,
     };
-    let statement = _Statement::new(source, &relation.source.name)?;
+    let nested = expression.nested_expressions();
+    own + nested.into_iter().map(levels).max().unwrap_or(0)
+}
+
+/// Whether the SQL of `expression` holds a check, so that it can fail the statement.
+fn checked(expression: &ExpressionIR) -> bool {
+    let int = expression.value_type().canonical_name == "Int";
+    let own = match expression {
+        ExpressionIR::BinaryIR(node) => lookup(_CONNECTIVES, &node.operator).is_none(),
+        ExpressionIR::UnaryIR(node) => {
+            int && node.operator == "-" && !matches!(node.operand, ExpressionIR::LiteralIR(_))
+        }
+        ExpressionIR::CallIR(call) => int && call.callee == "abs",
+        ExpressionIR::AggregateCallIR(call) => match call.function.as_str() {
+            "sum" | "filtered_sum" => true,
+            "avg" => (call.arguments.iter()).any(|x| x.value_type().canonical_name == "Float"),
+            _ => false,
+        },
+        _ => false,
+    };
+    own || expression.nested_expressions().into_iter().any(checked)
+}
+
+/// py: `sql/sqlite_relations.py:78`: one relation of the subset as a SELECT over its source or
+/// a JOIN of sources.
+pub fn render_sqlite_relation(relation: &RelationIR, sources: &Sources) -> SqlResultOf<String> {
+    for join in &relation.joins {
+        if join.latest.is_some() {
+            return Err(_unsupported("asof JOIN"));
+        }
+        if matches!(join.kind, JoinKindIR::Semi | JoinKindIR::Anti) {
+            return Err(_unsupported("`any(...)` read"));
+        }
+    }
+    if relation.inputs.len() > TABLES {
+        return Err(sqlite_error(format!(
+            "SQLite joins at most {TABLES} tables in one SELECT"
+        )));
+    }
+    let source = |target: &Arc<SymbolId>| {
+        sources.get(target).ok_or_else(|| {
+            sqlite_error(
+                "SQLite single-file SQL reads a sqlite.table source directly; a table or query that reads another is not supported yet",
+            )
+        })
+    };
+    let inputs = if relation.joins.is_empty() {
+        vec![Input::new(
+            source(&relation.source.target)?,
+            &relation.source.name,
+            None,
+        )?]
+    } else {
+        // SQLite compares names without regard to ASCII case.
+        let mut names: BTreeSet<String> = relation
+            .inputs
+            .iter()
+            .map(|i| casefold(&i.binding))
+            .collect();
+        let mut taken = BTreeSet::new();
+        (relation.inputs.iter())
+            .map(|input| {
+                let binding = &input.binding;
+                let name = if taken.insert(casefold(binding)) {
+                    binding.clone()
+                } else {
+                    generated((2..).map(|n| format!("{binding}_{n}")), &mut names)
+                };
+                Input::new(source(&input.target)?, binding, Some(&name))
+            })
+            .collect::<SqlResultOf<Vec<_>>>()?
+    };
+    let statement = _Statement {
+        inputs: &inputs,
+        plain: false,
+    };
+    // An aggregate with its checks takes fewer than 20 levels, and SQLite joins each `on` to the
+    // WHERE condition with an AND.
+    if relation_expressions(relation)
+        .iter()
+        .any(|expression| levels(expression) + relation.joins.len() > LEVELS - 20)
+    {
+        return Err(sqlite_error(format!(
+            "SQLite reads at most {LEVELS} levels in one expression, and each checked operation takes three; write a shorter expression"
+        )));
+    }
     if relation.qualify.is_some() {
         return Err(_unsupported("qualify"));
     }
@@ -126,12 +226,22 @@ pub fn render_sqlite_relation(relation: &RelationIR, sources: &Sources) -> SqlRe
             .map(|sql| format!("    {sql}"))
             .collect::<Vec<_>>()
             .join(",\n"),
-        format!("FROM {}", statement.table),
     ];
+    let tables: Vec<String> = inputs.iter().map(|input| input.table.clone()).collect();
+    let target = JoinTarget {
+        name: "SQLite",
+        render: &|expression| statement.condition(expression, false, None),
+        error: |message| sqlite_error(message),
+        // SQLite takes a NULL where it takes a Boolean.
+        refuse_condition: |_| Ok(()),
+        native_full: true,
+        quote: |name| quote_identifier(name, "input identifier"),
+    };
+    lines.extend(render_join_sql(relation, &tables, &target, None, false, false)?.0);
     if let Some(filter) = &relation.filter {
         lines.push(format!(
             "WHERE {}",
-            statement.expression(&filter.expression, false, None)?
+            statement.condition(&filter.expression, false, None)?
         ));
     }
     if !group_sql.is_empty() {
@@ -155,7 +265,7 @@ pub fn render_sqlite_relation(relation: &RelationIR, sources: &Sources) -> SqlRe
         }
         lines.push(format!(
             "HAVING {}",
-            statement.expression(condition, false, Some(&group_fields))?
+            statement.condition(condition, false, Some(&group_fields))?
         ));
     }
     if !relation.order_by.is_empty() {
@@ -209,16 +319,18 @@ pub fn render_sqlite_relation(relation: &RelationIR, sources: &Sources) -> SqlRe
     Ok(lines.join("\n"))
 }
 
-/// py: `sql/sqlite_relations.py:174`: the one source a statement reads, and how it renders
-/// expressions.
-pub struct _Statement {
-    pub table: String,
+/// One table that a statement reads.
+struct Input {
     symbol: Arc<SymbolId>,
     binding: String,
+    /// The table as FROM or a JOIN writes it, and the name that qualifies its fields.
+    table: String,
+    name: String,
 }
 
-impl _Statement {
-    pub fn new(source: &SourceIR, binding: &str) -> SqlResultOf<Self> {
+impl Input {
+    /// `alias` names the table in a JOIN; elsewhere the SQL writes the table's own name.
+    fn new(source: &SourceIR, binding: &str, alias: Option<&str>) -> SqlResultOf<Self> {
         let connector = &source.connector;
         let name = match connector.arguments.as_slice() {
             [StaticValue::Str(name)] if connector.name == "sqlite.table" => name,
@@ -231,11 +343,49 @@ impl _Statement {
         if name.contains('.') {
             return Err(sqlite_error("SQLite table name must be one bare <table>"));
         }
+        let table = quote_identifier(name, "table identifier")?;
+        let (table, name) = match alias {
+            None => (table.clone(), table),
+            Some(alias) => {
+                let alias = quote_identifier(alias, "input identifier")?;
+                (format!("{table} AS {alias}"), alias)
+            }
+        };
         Ok(Self {
-            table: quote_identifier(name, "table identifier")?,
             symbol: source.symbol.clone(),
             binding: binding.to_owned(),
+            table,
+            name,
         })
+    }
+}
+
+/// py: `sql/sqlite_relations.py:174`: the tables a statement reads, and how it renders
+/// expressions.
+#[derive(Clone, Copy)]
+struct _Statement<'a> {
+    inputs: &'a [Input],
+    /// Write arithmetic without its checks, in the repeats of a checked value.
+    plain: bool,
+}
+
+impl _Statement<'_> {
+    /// The field that `reference` reads, and its input: the only one, or after a JOIN the one
+    /// it names.
+    fn field<'r>(&self, reference: &'r FieldRefIR) -> SqlResultOf<(&'r Arc<FieldId>, &Input)> {
+        let joined = self.inputs.len() > 1;
+        (reference.field.as_ref())
+            .filter(|field| field.input.is_some() == joined)
+            .and_then(|field| {
+                let ordinal = usize::try_from(field.input.unwrap_or(0)).ok()?;
+                Some((field, self.inputs.get(ordinal)?))
+            })
+            .filter(|(field, input)| {
+                field.owner.as_ref() == Some(&input.symbol)
+                    && (reference.qualifier.is_empty() && !joined
+                        || reference.qualifier == [input.binding.clone()])
+            })
+            .ok_or_else(|| sqlite_error("SQLite single-file SQL reads only fields of its source"))
     }
 
     /// One SELECT item; `group_fields` holds the GROUP BY fields of an aggregated relation,
@@ -316,6 +466,50 @@ impl _Statement {
         self.render_value(expression, nested, keys, false)
     }
 
+    /// An inclusive range. SQLite computes both bounds of a BETWEEN that is a value. In a
+    /// `guarded` one the CASE keeps the checks of the upper bound from a row below the lower one:
+    /// a range to NULL is 0 there and NULL elsewhere.
+    fn between(
+        &self,
+        range: &BetweenIR,
+        guarded: bool,
+        keys: Option<&[Arc<FieldId>]>,
+    ) -> SqlResultOf<String> {
+        let above = |statement: &Self| {
+            let value = statement.expression(&range.value, true, keys)?;
+            let lower = statement.comparison_operand(&range.value, &range.lower, keys)?;
+            Ok(format!("{value} BETWEEN {lower} AND"))
+        };
+        let checks = above(self)?;
+        let upper = self.comparison_operand(&range.value, &range.upper, keys)?;
+        if !guarded || self.plain || !checked(&range.upper) {
+            return Ok(format!("{checks} {upper}"));
+        }
+        let plain = above(&self.unchecked())?;
+        Ok(format!(
+            "CASE {checks} NULL WHEN 0 THEN 0 ELSE {plain} {upper} END"
+        ))
+    }
+
+    /// The condition of a WHERE, ON or HAVING. Its top ANDs and ranges stay plain: SQLite reads
+    /// each part by itself, through an index where one fits, in an order of its own.
+    fn condition(
+        &self,
+        expression: &ExpressionIR,
+        nested: bool,
+        keys: Option<&[Arc<FieldId>]>,
+    ) -> SqlResultOf<String> {
+        match expression {
+            ExpressionIR::BinaryIR(node) if node.operator == "and" => {
+                let left = self.condition(&node.left, true, keys)?;
+                let right = self.condition(&node.right, true, keys)?;
+                finished(format!("{left} AND {right}"), nested)
+            }
+            ExpressionIR::BetweenIR(range) => finished(self.between(range, false, keys)?, nested),
+            _ => self.expression(expression, nested, keys),
+        }
+    }
+
     fn render_value(
         &self,
         expression: &ExpressionIR,
@@ -328,21 +522,7 @@ impl _Statement {
                 return self._aggregate(call);
             }
             ExpressionIR::FieldRefIR(reference) => {
-                let field = match &reference.field {
-                    Some(field)
-                        if field.owner.as_ref() == Some(&self.symbol)
-                            && field.input.is_none()
-                            && (reference.qualifier.is_empty()
-                                || reference.qualifier == [self.binding.clone()]) =>
-                    {
-                        field
-                    }
-                    _ => {
-                        return Err(sqlite_error(
-                            "SQLite single-file SQL reads only fields of its source",
-                        ));
-                    }
-                };
+                let (field, input) = self.field(reference)?;
                 if !(bytes_field
                     && reference.value_type.canonical_kind == TypeKindIR::Builtin
                     && reference.value_type.canonical_name == "Bytes")
@@ -355,7 +535,7 @@ impl _Statement {
                     ));
                 }
                 let column = quote_identifier(&field.name, "column identifier")?;
-                return Ok(format!("{}.{column}", self.table));
+                return Ok(format!("{}.{column}", input.name));
             }
             ExpressionIR::LiteralIR(literal) => {
                 if !matches!(literal.value, StaticValue::None) {
@@ -378,12 +558,7 @@ impl _Statement {
                 };
                 format!("{left} {operator} {right}")
             }
-            ExpressionIR::BetweenIR(range) => {
-                let value = self.expression(&range.value, true, keys)?;
-                let lower = self.comparison_operand(&range.value, &range.lower, keys)?;
-                let upper = self.comparison_operand(&range.value, &range.upper, keys)?;
-                format!("{value} BETWEEN {lower} AND {upper}")
-            }
+            ExpressionIR::BetweenIR(range) => self.between(range, true, keys)?,
             ExpressionIR::MembershipIR(test) => {
                 let value = self.expression(&test.value, true, keys)?;
                 if test.options.is_empty() {
@@ -397,14 +572,25 @@ impl _Statement {
                 let operator = if test.negated { "NOT IN" } else { "IN" };
                 format!("{value} {operator} ({})", options.join(", "))
             }
-            ExpressionIR::BinaryIR(binary) => {
-                let Some(operator) = lookup(_CONNECTIVES, &binary.operator) else {
-                    return Err(_unsupported("arithmetic"));
-                };
-                let left = self.expression(&binary.left, true, keys)?;
-                let right = self.expression(&binary.right, true, keys)?;
-                format!("{left} {operator} {right}")
-            }
+            ExpressionIR::BinaryIR(binary) => match lookup(_CONNECTIVES, &binary.operator) {
+                Some(operator) => {
+                    let left = self.expression(&binary.left, true, keys)?;
+                    let right = self.expression(&binary.right, true, keys)?;
+                    if self.plain || !checked(&binary.right) {
+                        format!("{left} {operator} {right}")
+                    } else {
+                        // SQLite computes both sides of an AND or OR that is a value. The CASE
+                        // keeps the checks of the right one from a row that the left one decides.
+                        let plain = self.unchecked().expression(&binary.left, true, keys)?;
+                        let decided = match operator {
+                            "AND" => "= 0 THEN 0",
+                            _ => "<> 0 THEN 1",
+                        };
+                        format!("CASE WHEN {left} {decided} ELSE {plain} {operator} {right} END")
+                    }
+                }
+                None => self.arithmetic(binary, keys)?,
+            },
             ExpressionIR::UnaryIR(unary) => {
                 let arg = &unary.operand;
                 match (
@@ -421,11 +607,10 @@ impl _Statement {
                     {
                         format!("-{n}")
                     }
-                    _ => {
-                        return Err(sqlite_error(
-                            "SQLite single-file SQL cannot prove that negating this Int stays in signed 64 bits",
-                        ));
+                    ("-", "Int") => {
+                        self.int(|statement| Ok(format!("-{}", statement.option(arg, keys)?)))?
                     }
+                    (operator, tag) => return Err(_unsupported(&format!("{operator} {tag}"))),
                 }
             }
             ExpressionIR::CastIR(cast) => {
@@ -473,7 +658,7 @@ impl _Statement {
             ExpressionIR::CallIR(call) => self.scalar(call, keys)?,
             other => return Err(_unsupported(_forms(other))),
         };
-        Ok(if nested { format!("({sql})") } else { sql })
+        finished(sql, nested)
     }
 
     /// Only allow a bare NULL where its enclosing expression supplies the type.
@@ -484,12 +669,93 @@ impl _Statement {
         self.expression(arg, true, keys)
     }
 
+    /// An `Int` operation. SQLite turns a result outside signed 64 bits into a REAL without an
+    /// error. The operands run their own checks in the first read of `value`.
+    fn int(&self, value: impl Fn(&Self) -> SqlResultOf<String>) -> SqlResultOf<String> {
+        let checked = value(self)?;
+        if self.plain {
+            return Ok(checked);
+        }
+        let plain = value(&self.unchecked())?;
+        Ok(format!(
+            "CASE TYPEOF({checked}) WHEN 'real' THEN {OVERFLOW} ELSE {plain} END"
+        ))
+    }
+
+    fn unchecked(&self) -> Self {
+        Self {
+            plain: true,
+            ..*self
+        }
+    }
+
+    /// Arithmetic of two numbers with the checks of PostgreSQL's operators. For a `Float` result
+    /// SQLite returns an infinity past the finite range, a zero for a product or quotient that
+    /// underflows and NULL for a zero divisor.
+    fn arithmetic(&self, binary: &BinaryIR, keys: Option<&[Arc<FieldId>]>) -> SqlResultOf<String> {
+        let operator = binary.operator.as_str();
+        let operands = [&binary.left, &binary.right];
+        let of = |names: &[&str]| {
+            operands
+                .iter()
+                .all(|operand| names.iter().any(|name| typed_or_null(operand, name)))
+        };
+        let sides = |statement: &Self| -> SqlResultOf<_> {
+            let [left, right] = operands.map(|operand| statement.option(operand, keys));
+            Ok((left?, right?))
+        };
+        match (binary.value_type.canonical_name.as_str(), operator) {
+            ("Int", "+" | "-" | "*") if of(&["Int"]) => {
+                return self.int(|statement| {
+                    let (left, right) = sides(statement)?;
+                    Ok(format!("{left} {operator} {right}"))
+                });
+            }
+            ("Float", "+" | "-" | "*" | "/") if of(&["Int", "Float"]) => {}
+            _ => {
+                let [left, right] = operands.map(|operand| &operand.value_type().canonical_name);
+                return Err(_unsupported(&format!("{left} {operator} {right}")));
+            }
+        }
+        let checked = sides(self)?;
+        if self.plain {
+            return Ok(format!("{} {operator} {}", checked.0, checked.1));
+        }
+        let plain = sides(&self.unchecked())?;
+        let (left, right) = &plain;
+        let value = format!("({left} {operator} {right})");
+        // The sum of two finite values is NULL only for a NULL operand. It runs the checks
+        // inside each operand once, left to right. The rest repeats plain values.
+        let operands = if checked == plain {
+            String::new()
+        } else {
+            format!("({} + {}) IS NULL THEN NULL WHEN ", checked.0, checked.1)
+        };
+        let underflow = format!("{value} = 0 THEN 'Pietto Float underflow' WHEN ");
+        let (kept, causes) = match operator {
+            "*" => (
+                format!(" AND ({value} <> 0 OR {left} = 0 OR {right} = 0)"),
+                underflow,
+            ),
+            "/" => (
+                format!(" AND ({value} <> 0 OR {left} = 0)"),
+                format!(
+                    "{right} = 0 AND {left} IS NOT NULL THEN 'Pietto Float division by zero' WHEN {underflow}"
+                ),
+            ),
+            _ => (String::new(), String::new()),
+        };
+        Ok(format!(
+            "CASE WHEN {operands}{value} {FINITE}{kept} THEN {left} {operator} {right} ELSE JSON_EXTRACT('{{}}', CASE WHEN {causes}{value} IS NOT NULL THEN 'Pietto Float overflow' END) END"
+        ))
+    }
+
     fn scalar(&self, call: &CallIR, keys: Option<&[Arc<FieldId>]>) -> SqlResultOf<String> {
         let name = call.callee.as_str();
         let refused = || _unsupported(&format!("function {name}"));
         let args = call.arguments.as_slice();
         let admitted = match (name, args) {
-            ("abs", [arg]) => arg.value_type().canonical_name == "Float",
+            ("abs", [arg]) => matches!(arg.value_type().canonical_name.as_str(), "Float" | "Int"),
             ("sign", [arg]) => arg.value_type().canonical_name == "Int",
             ("coalesce", [_, _, ..]) => {
                 args.len() <= 1000
@@ -520,6 +786,12 @@ impl _Statement {
             .collect::<SqlResultOf<Vec<_>>>()?;
         Ok(match name {
             "sign" => format!("SIGN({})", sql[0]),
+            // ABS of the least integer fails with SQLite's own `integer overflow`. A plain repeat
+            // must not fail, as SQLite computes it for a row that takes another branch.
+            "abs" if call.value_type.canonical_name == "Int" && self.plain => {
+                format!("ABS(NULLIF({}, -9223372036854775807 - 1))", sql[0])
+            }
+            "abs" if call.value_type.canonical_name == "Int" => format!("ABS({})", sql[0]),
             "abs" => format!("ABS({}) + 0.0", sql[0]),
             "coalesce" => format!("COALESCE({})", sql.join(", ")),
             "nullif" => format!("NULLIF({}, {})", sql[0], sql[1]),
@@ -602,12 +874,30 @@ impl _Statement {
             ));
         }
         if expression.order_by.is_empty()
-            && matches!(function, "filtered_count" | "group_any" | "group_all")
+            && matches!(
+                function,
+                "sum" | "filtered_sum" | "filtered_count" | "group_any" | "group_all"
+            )
         {
             if !aggregate_call_contract(function, arguments, &expression.value_type, &[], false) {
                 return Err(sqlite_error(format!(
                     "SQLite aggregate {function} violates its IR contract"
                 )));
+            }
+            if function == "sum" {
+                return self.sum(&expression.value_type, |statement| {
+                    statement.expression(&arguments[0], true, None)
+                });
+            }
+            if function == "filtered_sum" {
+                let sum = self.sum(&expression.value_type, |statement| {
+                    Ok(format!(
+                        "CASE WHEN {} THEN {} END",
+                        statement.expression(&arguments[1], false, None)?,
+                        statement.expression(&arguments[0], false, None)?
+                    ))
+                })?;
+                return Ok(format!("COALESCE({sum}, 0)"));
             }
             let test = self.expression(&arguments[0], false, None)?;
             return Ok(if function == "filtered_count" {
@@ -664,14 +954,19 @@ impl _Statement {
             return Ok(format!("COUNT(DISTINCT {argument_sql})"));
         }
         if function == "avg" {
-            if argument_type != "Int" {
-                return Err(sqlite_error(
-                    "SQLite aggregate avg supports only Int fields",
-                ));
-            }
             if !builtin("Float", NullabilityIR::Nullable) {
                 return Err(sqlite_error(
                     "SQLite aggregate avg violates its IR contract",
+                ));
+            }
+            if argument_type == "Float" {
+                return self.accumulated("AVG", |statement| {
+                    statement.expression(argument, false, None)
+                });
+            }
+            if argument_type != "Int" {
+                return Err(sqlite_error(
+                    "SQLite aggregate avg supports only Int and Float fields",
                 ));
             }
             // The language casts an Int to the target's binary64 before averaging.
@@ -692,6 +987,50 @@ impl _Statement {
             lookup(_EXTREMA, function).expect("an extremum")
         ))
     }
+
+    /// A `sum` of the row values that `value` writes, NULL where there is none. SQLite's own
+    /// integer sum fails as soon as a partial sum leaves signed 64 bits. The sums of the high
+    /// and the low 32 bits hold every partial sum, so this one is exact or, where the total
+    /// itself leaves 64 bits, `integer overflow`.
+    fn sum(
+        &self,
+        value_type: &TypeRefIR,
+        value: impl Fn(&Self) -> SqlResultOf<String>,
+    ) -> SqlResultOf<String> {
+        if value_type.canonical_name != "Int" {
+            return self.accumulated("SUM", value);
+        }
+        // Both sums read every row, so one of them runs the checks of the value.
+        let high = format!("SUM({} >> 32)", value(self)?);
+        let low = format!("SUM({} & 4294967295)", value(&self.unchecked())?);
+        let top = format!("{high} + ({low} >> 32)");
+        Ok(format!(
+            "CASE WHEN {top} BETWEEN -2147483648 AND 2147483647 THEN (({top}) << 32) | ({low} & 4294967295) WHEN {high} IS NOT NULL THEN {OVERFLOW} END"
+        ))
+    }
+
+    /// A `Float` `sum` or `avg`. Its input is finite, so an infinity, or NULL where there was a
+    /// value to add, is an overflow.
+    fn accumulated(
+        &self,
+        function: &str,
+        value: impl Fn(&Self) -> SqlResultOf<String>,
+    ) -> SqlResultOf<String> {
+        let total = format!("{function}({})", value(self)?);
+        let counted = value(&self.unchecked())?;
+        Ok(format!(
+            "CASE WHEN {total} {FINITE} THEN {total} ELSE JSON_EXTRACT('{{}}', CASE WHEN COUNT({counted}) > 0 THEN 'Pietto Float overflow' END) END"
+        ))
+    }
+}
+
+fn finished(sql: String, nested: bool) -> SqlResultOf<String> {
+    if sql.len() > OUTPUT_LIMIT_BYTES {
+        return Err(sqlite_error(
+            "One expression exceeds the 64 MiB output limit, as each checked operation repeats its operands; write a shorter expression",
+        ));
+    }
+    Ok(if nested { format!("({sql})") } else { sql })
 }
 
 // Keep nested calls logarithmic in arity for SQLite's expression-depth limit.

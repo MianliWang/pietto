@@ -2668,6 +2668,110 @@ _FILE_TEXT = (
         "nul-in-text",
     ),
 )
+# A single file tests at run time what a project proves from a range, so the arithmetic,
+# `sum` and `avg` cells hold there too, but for the ones that break the declared range.
+_FILE_ARITHMETIC = tuple(
+    replace(cell, name="file-" + cell.name.removeprefix("project-"), arguments=None)
+    for cell in (*_PROJECT_T4_CELLS, *_FLOAT_CELLS)
+    if cell.arguments == ()
+    and "premise" not in cell.name
+    and _W not in cell.program
+    and " for o in t)" not in cell.program  # a relation `any(...)`
+) + (
+    # SQLite's own `sum` fails on the partial sums of these values, in one order or both.
+    *(
+        _Cell(
+            f"file-{fixture}",
+            _q("select s = sum(n)"),
+            ("s",),
+            ((total,),),
+            False,
+            fixture,
+        )
+        for fixture, total in (
+            ("sum-mixed", INT_MAX),
+            ("sum-mixed-reversed", INT_MAX),
+            ("sum-down", INT_MIN),
+            ("rows", 21),
+        )
+    ),
+    _Cell(
+        "file-filtered-sums",
+        _q(
+            _b(
+                "select",
+                "s = sum(i.n for i in group if i.b and i.id > 1)",
+                "none = sum(i.n for i in group if i.id < 0)",
+                "d = sum(i.id for i in group if i.id * 2 > 10)",
+            )
+        ),
+        ("s", "none", "d"),
+        ((14, 0, 30),),
+        False,
+    ),
+    _Cell(
+        "file-int-beside-float",
+        _q(
+            "where id > 4",
+            _b("select", "id", "s = id + x", "m = x * id", "d = 1 / Float(id)"),
+        ),
+        ("id", "s", "m", "d"),
+        (
+            (5, None, None, 1 / 5),
+            (6, 8.5, 15.0, 1 / 6),
+            (7, 9.5, 17.5, 1 / 7),
+            (8, None, None, 1 / 8),
+            (9, 10.0, 9.0, 1 / 9),
+        ),
+        False,
+    ),
+    _Cell(
+        "file-checks-that-no-row-reaches",
+        _q(
+            "where id < 3",
+            _b(
+                "select",
+                "id",
+                "up = n + 1 if n < 0 else 0",
+                "down = n - 1 if n > 0 else 0",
+                "over = 9223372036854775807 + n if n < 0 else None",
+            ),
+        ),
+        ("id", "up", "down", "over"),
+        ((1, INT_MIN + 1, 0, -1), (2, 0, INT_MAX - 1, None)),
+        False,
+    ),
+    # SQLite computes both sides of an AND or OR, and both bounds of a BETWEEN, that is a value.
+    _Cell(
+        "file-guards",
+        _q(
+            "where n > 5 or n + 1 > 0 or n < 0 or n is None",
+            _b(
+                "select",
+                "id",
+                "low = n < 0 and n + 1 < 0",
+                "high = n > 5 or n + 1 > 0",
+                "ratio = n != 0 and 1.0 / Float(n) > 0.5",
+                "size = (n > -5 and abs(n) > 5) or n + 1 < 0",
+                "seen = (n > 5 or n + 1 > 0) is not None",
+                "near = 0.1 <= abs(x) <= 1.0 / x",
+            ),
+        ),
+        ("id", "low", "high", "ratio", "size", "seen", "near"),
+        (
+            (1, 1, 0, 0, 1, 1, 0),
+            (2, 0, 1, 0, 1, 1, 0),
+            (3, 0, 1, 0, 0, 1, 0),
+            (4, None, None, None, None, 0, 0),
+            (5, 0, 1, 0, 1, 1, None),
+            (6, 0, 1, 0, 1, 1, 0),
+            (7, 0, 1, 0, 1, 1, 0),
+            (8, None, None, None, None, 0, None),
+            (9, 0, 1, 1, 0, 1, 1),
+        ),
+        False,
+    ),
+)
 _CELLS = (
     _LAW_CELLS
     + _PREMISES
@@ -2675,6 +2779,7 @@ _CELLS = (
     + _BOOL_NAME_CELLS
     + _FILE_PREDICATES
     + _FILE_TEXT
+    + _FILE_ARITHMETIC
 )
 
 
@@ -3290,6 +3395,74 @@ def test_each_join_cell_matches_its_prewritten_oracle(
     _judge(cell, sql, record)
 
 
+# JOINs that a project refuses and a single file writes, over the `join` tables.
+_FILE_JOINS = (
+    _join_cell(
+        "right",
+        _jq(
+            "right join r on t.n == r.k and t.id != 6",
+            _b("select", "t.id", "r.k", "s = t.id + r.v"),
+        ),
+        ("id", "k", "s"),
+        (3, 0, 23),
+        (5, 7, 15),
+        (7, 7, 17),
+        (9, 1, 39),
+        (None, 99, None),
+        (None, -1, None),
+    ),
+    _join_cell(
+        "full",
+        _jq("full join r on t.id == r.k", _b("select", "t.id", "r.k")),
+        ("id", "k"),
+        *((i, i if i in (1, 7) else None) for i in range(1, 10)),
+        *((None, k) for k in (0, 99, -1)),
+    ),
+    _join_cell(
+        "cross",
+        _jq(
+            "cross join r",
+            "where t.id * r.k > 100",
+            _b("select", "t.id", "p = t.id * r.k"),
+        ),
+        ("id", "p"),
+        *((i, i * 99) for i in range(2, 10)),
+    ),
+    _join_cell(
+        "on-arithmetic",
+        _jq("left join r on t.id + 1 == r.k * 1 + 1", _b("select", "t.id", "r.v")),
+        ("id", "v"),
+        (1, 30),
+        (7, 10),
+        *((i, None) for i in (2, 3, 4, 5, 6, 8, 9)),
+    ),
+    # SQLite reads `P` and `p` as one name.
+    _join_cell(
+        "names-that-differ-only-in-case",
+        _jq(
+            "inner join P on P.id == t.id",
+            "inner join p on p.id == P.id + 1",
+            _b("select", "t.id", "a = P.id", "b = p.id"),
+            lets=("P = t", "p = t"),
+        ),
+        ("id", "a", "b"),
+        *((i, i, i + 1) for i in range(1, 9)),
+    ),
+)
+
+
+@pytest.mark.parametrize(
+    "cell", (*_JOIN_BASE, *_FILE_JOINS), ids=lambda cell: cell.name
+)
+def test_each_join_cell_holds_in_a_single_file(cell: _Cell, native: _Native) -> None:
+    sql = _emit(cell.program)
+    if not native.qualified:
+        return
+    record = _join_run(cell.fixture, sql)
+    native.observe("file_join", [cell.program, cell.fixture, sql, repr(record.rows)])
+    _judge(cell, sql, record)
+
+
 # `any(...)` cells (an EXISTS that reads `u` or `t` again) and a JOIN on a
 # relationship call, over the `join` tables; those that compare `Text` run
 # again on `join-nocase`, with the same oracle.
@@ -3808,6 +3981,42 @@ _ZERO_DIVISOR = "1.0 / 0.0 if any(o.id == t.id for o in t) else 1.0"
 
 
 @pytest.mark.parametrize(
+    ("value", "fixture"),
+    [
+        ("n + 1", "arith-broken"),
+        ("n - 1", "arith-broken"),
+        ("n * n", "arith-square-broken"),
+        ("-n", "arith-broken"),
+        ("abs(n)", "arith-broken"),
+        ("9223372036854775807 + n if n > 0 else 0", "rows"),
+        ("n > 0 and n + 1 > 0", "rows"),
+        ("n + 1 > 0 and n < 0", "rows"),
+        ("(n + 1) * 0", "arith-broken"),
+        ("coalesce(n - 1, 0)", "arith-broken"),
+        ("sum(n)", "sum-over"),
+        ("sum(n)", "sum-under"),
+        ("sum(n * n)", "arith-square-over"),
+        ("sum(n + 1)", "arith-broken"),
+        ("max(n * n)", "arith-square-broken"),
+        ("sum(i.n for i in group if i.b)", "sum-over"),
+    ],
+)
+def test_an_int_result_outside_signed_64_bits_fails_in_a_single_file(
+    value: str, fixture: str, native: _Native
+) -> None:
+    """SQLite answers a REAL for the operations and fails its own `sum` only by the order of
+    the rows. The emitted SQL fails wherever the exact result leaves signed 64 bits."""
+
+    sql = _emit(_q(f"select v = {value}"))
+    if not native.qualified:
+        return
+    with pytest.raises(sqlite3.OperationalError) as failed:
+        _run(fixture, sql)
+    native.observe("int_failure", [value, fixture, sql, str(failed.value)])
+    assert (failed.value.sqlite_errorname, str(failed.value)) == _OVERFLOW[2:]
+
+
+@pytest.mark.parametrize(
     ("value", "fixture", "cause"),
     [
         ("sum(x)", "float-maxima", "overflow"),
@@ -3842,13 +4051,18 @@ def test_a_float_result_that_postgresql_refuses_fails_with_its_cause(
     instead, and the `sqlite_file` route reads the cause in the message."""
 
     cell = _Cell(value, _q(f"select v = {value}"), ("v",), (), False, arguments=())
-    sql = project_emit(cell)["sql"]
+    statements = [project_emit(cell)["sql"]]
+    if _W not in value and " for o in t)" not in value:
+        statements.append(_emit(cell.program))
     if not native.qualified:
         return
-    with pytest.raises(sqlite3.OperationalError) as failed:
-        _run(fixture, sql)
-    native.observe("float_failure", [value, fixture, sql, str(failed.value)])
-    assert str(failed.value) == f"bad JSON path: 'Pietto Float {cause}'"
+    messages = []
+    for sql in statements:
+        with pytest.raises(sqlite3.OperationalError) as failed:
+            _run(fixture, sql)
+        messages.append(str(failed.value))
+    native.observe("float_failure", [value, fixture, statements, messages])
+    assert set(messages) == {f"bad JSON path: 'Pietto Float {cause}'"}
 
 
 def test_a_sliding_window_sum_can_fail_where_every_frame_fits(
