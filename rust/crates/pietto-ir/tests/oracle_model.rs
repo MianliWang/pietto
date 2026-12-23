@@ -170,3 +170,25 @@ fn validators_reject_with_python_messages() {
         "shorthand frame IR requires an effective CURRENT ROW end"
     );
 }
+
+/// A number written with a dot keeps its digits, and equals and hashes as its binary64.
+#[test]
+fn a_written_number_equals_its_binary64() {
+    use pietto_ir::ir::model::StaticValue;
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+
+    let written = |digits: &str| {
+        StaticValue::Decimal(pyvalue::decimal::PyDecimal::from_literal(digits).expect("digits"))
+    };
+    let hash = |value: &StaticValue| BuildHasherDefault::<DefaultHasher>::default().hash_one(value);
+    for (left, right) in [
+        (written("0.10"), written("0.1")),
+        (written("0.10"), StaticValue::Float(0.1)),
+        (written("2.0"), StaticValue::Int(2)),
+        (written("0.1000000000000000055"), StaticValue::Float(0.1)),
+    ] {
+        assert_eq!(left, right);
+        assert_eq!(hash(&left), hash(&right), "{left:?}");
+    }
+    assert_ne!(written("0.10"), written("0.11"));
+}

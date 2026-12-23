@@ -1,5 +1,5 @@
 //! Differential test of the DuckDB emission table laws against the oracle dump
-//! (`tools/emit2/dump_duckdb_laws.py`): `suggestion` (raises included), `_fits`, `_NUMBER`.
+//! (`tools/emit2/dump_duckdb_laws.py`): `suggestion` (raises included) and `_fits`.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -89,9 +89,6 @@ fn duckdb_table_laws_match_the_oracle() {
                 duck::_fits(name.as_deref(), &line[2], decimal)
                     == matches!(line[4], Value::Bool(true))
             }
-            "number" => {
-                duck::_NUMBER(&text(&line[1]).unwrap()) == matches!(line[2], Value::Bool(true))
-            }
             other => panic!("unknown vector {other}"),
         };
         if !equal {
@@ -105,5 +102,5 @@ fn duckdb_table_laws_match_the_oracle() {
         failures.len(),
         &failures[..failures.len().min(5)]
     );
-    assert!(cases > 8_000, "{cases}");
+    assert!(cases > 6_000, "{cases}");
 }

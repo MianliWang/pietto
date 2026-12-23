@@ -126,6 +126,7 @@ fn literal_py(value: &pietto_ast::ast_nodes::LiteralValue) -> R<PyValue> {
         L::Bool(b) => PyValue::Bool(*b),
         L::Int(i) => PyValue::Int(i.clone()),
         L::Float(f) => PyValue::Float(*f),
+        L::Decimal(d) => PyValue::Float(d.to_f64()),
         L::Str(t) => PyValue::Str(pyvalue::PyStr::from(t.as_str())),
         // shortcut: date literals never reach a compiled literal record (Python compares them
         // unequal to every scalar); upgrade if a site holds one.

@@ -4525,7 +4525,7 @@ pub const _NO_DECIMAL_FLOAT_FORM: &str =
 /// such reads deep at most (a binding that reads itself is reported where it is bound).
 fn _float_literal(ast: &Ast, expression: Expr, lets: Option<&NameExprs>, hops: usize) -> bool {
     match expression {
-        Expr::LiteralExpr(id) => matches!(ast.get(id).value, LiteralValue::Float(_)),
+        Expr::LiteralExpr(id) => ast.get(id).value.binary64().is_some(),
         Expr::UnaryExpr(id) => _float_literal(ast, ast.get(id).operand, lets, hops),
         Expr::NameExpr(id) => {
             hops > 0
@@ -7511,7 +7511,7 @@ pub fn resolved_literal_value_type(value: &LiteralValue) -> Arc<ValueType> {
         LiteralValue::Bool(_) => "Bool",
         LiteralValue::Str(_) => "Text",
         LiteralValue::Int(_) => "Int",
-        LiteralValue::Float(_) => "Float",
+        LiteralValue::Float(_) | LiteralValue::Decimal(_) => "Float",
         LiteralValue::DateTime(_) => "Timestamp", // a read of a Timestamp constant
         LiteralValue::Date(_) => "Date",          // a read of a Date constant
         LiteralValue::None => return unknown(),
@@ -8044,6 +8044,7 @@ pub fn _type_argument_text(ast: &Ast, argument: Id<TypeArgument>) -> String {
         Expr::LiteralExpr(id) => match &ast.get(id).value {
             LiteralValue::Int(value) => value.decimal_unlimited(),
             LiteralValue::Float(value) => pyvalue::float::repr(*value),
+            LiteralValue::Decimal(value) => pyvalue::float::repr(value.to_f64()),
             _ => "...".to_owned(),
         },
         _ => "...".to_owned(),

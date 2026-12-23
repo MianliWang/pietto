@@ -12,6 +12,7 @@ use crate::frames_bases::{BASES, DEEPEST_BASE};
 use crate::json::J;
 use crate::tokens::*;
 use pyvalue::PyInt;
+use pyvalue::decimal::PyDecimal;
 
 mod recursive;
 pub use recursive::{WALK_LAYERS, walk_layer};
@@ -2787,13 +2788,12 @@ impl<'c, 'a> B<'c, 'a> {
         }
         let clean: String = text.chars().filter(|c| *c != '_').collect();
         if clean.contains('.') {
-            let v: f64 = clean
-                .parse()
-                .map_err(|_| e("Numeric literal cannot be represented safely."))?;
-            if !v.is_finite() {
+            let v = PyDecimal::from_literal(&clean)
+                .ok_or_else(|| e("Numeric literal cannot be represented safely."))?;
+            if !v.to_f64().is_finite() {
                 return Err(e("Numeric literal must be finite."));
             }
-            return Ok(J::Float(v));
+            return Ok(J::Decimal(v));
         }
         PyInt::from_decimal(false, &clean)
             .map(J::Int)

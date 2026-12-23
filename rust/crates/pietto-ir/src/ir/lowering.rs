@@ -129,6 +129,7 @@ pub(crate) fn static_value(value: &LiteralValue) -> StaticValue {
                 .expect("an IR int literal fits i128 (PIE-S2364)"),
         ),
         LiteralValue::Float(value) => StaticValue::Float(*value),
+        LiteralValue::Decimal(value) => StaticValue::Decimal(value.clone()),
         LiteralValue::Str(value) => StaticValue::Str(value.clone()),
         LiteralValue::Date(date) => StaticValue::Date(
             i32::from(date.year),

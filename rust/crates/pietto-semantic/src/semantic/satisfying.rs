@@ -856,7 +856,7 @@ pub fn _literal_value_type(ast: &Ast, expression: Id<LiteralExpr>) -> Arc<ValueT
         LiteralValue::Bool(_) => "Bool",
         LiteralValue::Str(_) => "Text",
         LiteralValue::Int(_) => "Int",
-        LiteralValue::Float(_) => "Float",
+        LiteralValue::Float(_) | LiteralValue::Decimal(_) => "Float",
         _ => return Arc::clone(&_UNKNOWN_VALUE_TYPE),
     };
     _builtin_value_type(name, EffectiveNullability::NonNull)

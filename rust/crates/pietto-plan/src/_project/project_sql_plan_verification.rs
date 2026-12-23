@@ -10948,7 +10948,8 @@ pub fn _literal_schema(
         } else if known.is_none() {
             Some(Why::TypeUnavailable)
         } else if let Some(tag) = tag {
-            if matches!((tag, value), (ProjectSQLLiteralTag::Float, LiteralValue::Float(x)) if !x.is_finite())
+            if tag == ProjectSQLLiteralTag::Float
+                && value.binary64().is_some_and(|x| !x.is_finite())
             {
                 Some(Why::Nonfinite)
             } else if !same_value(tag, value, value) {

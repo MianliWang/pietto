@@ -2261,7 +2261,7 @@ impl Builder<'_> {
                         let Expr::LiteralExpr(l) = self.values.expression(q).expression() else {
                             return None;
                         };
-                        if !matches!(ast.get(l).value, LiteralValue::Float(0.5)) {
+                        if ast.get(l).value.binary64() != Some(0.5) {
                             return None;
                         }
                         field

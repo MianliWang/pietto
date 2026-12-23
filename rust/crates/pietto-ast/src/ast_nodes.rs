@@ -23,6 +23,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use pyvalue::PyInt;
+use pyvalue::decimal::PyDecimal;
 
 use crate::inline_argument::InlinedArgument;
 use crate::window_identity::WindowFunctionIdentity;
@@ -579,8 +580,9 @@ macro_rules! category {
 pub(crate) use category;
 
 /// The value of a [`LiteralExpr`]: `str | int | float | bool | date | None`
-/// (`date` includes `datetime`). Parsed source writes only the first four
-/// and `None`; a read of a `Date` or `Timestamp` constant holds the others.
+/// (`date` includes `datetime`), and the digits of a number written with a dot.
+/// Parsed source writes `str`, `int`, `Decimal`, `bool` and `None`; a read of a
+/// constant and a bound value hold the others.
 #[derive(Clone, Debug)]
 pub enum LiteralValue {
     /// `None`.
@@ -591,12 +593,28 @@ pub enum LiteralValue {
     Int(PyInt),
     /// `float`.
     Float(f64),
+    /// A number written with a dot, its digits and scale as written: `0.10` is (10, 2).
+    /// Its type is `Float`, and its value [`LiteralValue::binary64`].
+    Decimal(PyDecimal),
     /// `str`.
     Str(String),
     /// `datetime.date`.
     Date(Date),
     /// `datetime.datetime` (naive).
     DateTime(DateTime),
+}
+
+impl LiteralValue {
+    /// The value of a literal of type `Float`: for written digits, the nearest binary64,
+    /// ties to even.
+    #[must_use]
+    pub fn binary64(&self) -> Option<f64> {
+        match self {
+            Self::Float(value) => Some(*value),
+            Self::Decimal(value) => Some(value.to_f64()),
+            _ => None,
+        }
+    }
 }
 
 /// A `datetime.date`.

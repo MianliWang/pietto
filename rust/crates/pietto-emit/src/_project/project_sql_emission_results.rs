@@ -833,11 +833,10 @@ pub fn _same_order_expression(
                 (V::None, V::None) => true,
                 (V::Bool(a), V::Bool(b)) => a == b,
                 (V::Int(a), V::Int(b)) => a == b,
-                (V::Float(a), V::Float(b)) => a == b,
                 (V::Str(a), V::Str(b)) => a == b,
                 (V::Date(a), V::Date(b)) => a == b,
                 (V::DateTime(a), V::DateTime(b)) => a == b,
-                _ => false,
+                (a, b) => a.binary64().is_some_and(|a| b.binary64() == Some(a)),
             }
         }
         (X::ParameterRefExpr(l), X::ParameterRefExpr(r)) => {
@@ -1597,8 +1596,7 @@ pub fn build_result_body(
                 let literal_equal = match &ast.get(value.literal).value {
                     V::Int(i) => i.decimal_unlimited() == value.value.to_string(),
                     V::Bool(b) => i64::from(*b) == value.value,
-                    V::Float(f) => *f == value.value as f64,
-                    _ => false,
+                    literal => literal.binary64() == Some(value.value as f64),
                 };
                 if authored != Some(value.clause)
                     || ast.get(value.clause).expression

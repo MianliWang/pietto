@@ -1156,6 +1156,7 @@ impl Enc for ast::LiteralValue {
             Self::Bool(flag) => flag.enc(e, depth),
             Self::Int(number) => e.integer(number.decimal_unlimited()),
             Self::Float(number) => number.enc(e, depth),
+            Self::Decimal(number) => number.to_f64().enc(e, depth),
             Self::Str(text) => e.text(text),
             // `datetime.date` is no `_ADAPTERS` class.
             Self::Date(_) | Self::DateTime(_) => e.unsupported_ref(),

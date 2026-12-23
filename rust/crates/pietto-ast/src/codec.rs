@@ -7,7 +7,8 @@
 //! then `"$inlined": [...]` for an expression with inlined arguments; its id
 //! is its position in the preorder of first visits, and a later visit is
 //! `{"$ref": id}`. A [`Span`] is `[path, line, column, end_line, end_column,
-//! occurrence]`; a `date`/`datetime` is `{"date": iso}`/`{"datetime": iso}`;
+//! occurrence]`; a `date`/`datetime` is `{"date": iso}`/`{"datetime": iso}`,
+//! and a number written with a dot is `{"decimal": digits}`;
 //! a tuple is an array and an enum member its value. Reading is strict: any
 //! other key, order or type is an error, so a document that reads back
 //! writes the same bytes.
@@ -17,6 +18,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use pyvalue::PyStr;
+use pyvalue::decimal::PyDecimal;
 use pyvalue::json::{self, DumpsOptions, Key, Value};
 use pyvalue::json_read::{self, Hooks};
 
@@ -485,6 +487,9 @@ impl Field for LiteralValue {
             Self::Bool(flag) => Value::Bool(*flag),
             Self::Int(number) => Value::Int(number.clone()),
             Self::Float(number) => Value::Float(*number),
+            Self::Decimal(number) => {
+                Value::Object(vec![(key("decimal"), text(&number.format_f()))])
+            }
             Self::Str(value) => text(value),
             Self::Date(date) => Value::Object(vec![(key("date"), text(&date.isoformat()))]),
             Self::DateTime(moment) => {
@@ -509,7 +514,19 @@ impl Field for LiteralValue {
                     DateTime::from_isoformat(as_text(iso)?)
                         .ok_or_else(|| CodecError::new("bad datetime"))?,
                 ),
-                _ => return Err(CodecError::new("a literal object is one date or datetime")),
+                [(Key::Str(tag), digits)] if tag.as_str() == Some("decimal") => {
+                    let digits = as_text(digits)?;
+                    Self::Decimal(
+                        PyDecimal::from_literal(digits)
+                            .filter(|number| number.format_f() == digits)
+                            .ok_or_else(|| CodecError::new("bad decimal"))?,
+                    )
+                }
+                _ => {
+                    return Err(CodecError::new(
+                        "a literal object is one date, datetime or decimal",
+                    ));
+                }
             },
             Value::Array(_) => return Err(CodecError::new("a literal is never an array")),
         })

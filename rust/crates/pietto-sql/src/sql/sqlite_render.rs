@@ -37,6 +37,7 @@ pub fn render_literal(value: &StaticValue) -> SqlResultOf<String> {
             sqlite_error("SQLite Float literal must be finite and unsigned"),
         ),
         StaticValue::Float(value) => Ok(pyvalue::float::repr(*value)),
+        StaticValue::Decimal(value) => render_literal(&StaticValue::Float(value.to_f64())),
         StaticValue::Str(value) => {
             _validate_text(value, "string literal")?;
             Ok(format!("'{}'", value.replace('\'', "''")))

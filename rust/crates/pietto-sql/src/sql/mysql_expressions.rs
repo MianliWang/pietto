@@ -1021,7 +1021,9 @@ pub fn _numeric_aggregate_argument_shape(
         ExpressionIR::AggregateCallIR(_) if allow_grouped_aggregate => (typed, true, false),
         ExpressionIR::LiteralIR(literal) => match literal.value {
             StaticValue::Int(_) if expression_type == "Int" => (typed, false, true),
-            StaticValue::Float(_) if expression_type == "Float" => (typed, false, true),
+            StaticValue::Float(_) | StaticValue::Decimal(_) if expression_type == "Float" => {
+                (typed, false, true)
+            }
             _ => NONE,
         },
         ExpressionIR::UnaryIR(unary) => {

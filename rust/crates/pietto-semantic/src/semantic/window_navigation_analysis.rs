@@ -1093,6 +1093,7 @@ pub fn _is_bounded_value_expression(
                 | LiteralValue::Str(_)
                 | LiteralValue::Int(_)
                 | LiteralValue::Float(_)
+                | LiteralValue::Decimal(_)
         ),
         _ => false,
     }

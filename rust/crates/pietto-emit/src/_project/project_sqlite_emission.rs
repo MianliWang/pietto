@@ -2966,7 +2966,8 @@ impl Checker<'_> {
                 .collect();
             // Rows are checked independently by rules 9 and 9b. Never
             // admit an aggregate as an argument to another aggregate.
-            let admitted = aggregate.order_by.is_empty() != matches!(function.as_str(), "string_agg" | "first" | "last")
+            let admitted = aggregate.order_by.is_empty()
+                != matches!(function.as_str(), "string_agg" | "first" | "last")
                 && whole.contains(&id_of(aggregate))
                 && arguments.iter().all(|arg| {
                     view.admitted(arg) && !matches!(arg, E::ProjectSQLResultReference(_))
@@ -2999,7 +3000,9 @@ impl Checker<'_> {
                         _tag(value).as_deref() == Some("Int")
                             && view.direct(value).is_some()
                             && arguments.get(1).is_none_or(|q| {
-                                matches!(literal_of(self.ast, q), Some(LiteralValue::Float(f)) if (0.0..=1.0).contains(f))
+                                literal_of(self.ast, q)
+                                    .and_then(LiteralValue::binary64)
+                                    .is_some_and(|f| (0.0..=1.0).contains(&f))
                             })
                     }
                     ("count_distinct", [_, ..]) => {

@@ -2571,8 +2571,9 @@ pub fn _fixing_literal(ast: &Ast, tag: Option<&str>, expression: Expr) -> bool {
             };
             match &ast.get(id).value {
                 LiteralValue::Int(value) => below_2_53(value),
-                LiteralValue::Float(value) => value.abs() < 9_007_199_254_740_992.0,
-                _ => false,
+                value => value
+                    .binary64()
+                    .is_some_and(|value| value.abs() < 9_007_199_254_740_992.0),
             }
         }
         Some("Int") => _int_literal(ast, expression).is_some(),

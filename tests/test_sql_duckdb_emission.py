@@ -1943,25 +1943,26 @@ def test_typed_literals_are_cast_to_their_types(tmp_path: Path, case: str) -> No
 
 
 @pytest.mark.parametrize(
-    "literal,expected",
+    "literal,cast",
     (
-        ("5", ("VERIFIED", TYPED_SELECT + "\"c3\" < CAST('5' AS DECIMAL(1,0))")),
-        ("0.5", ("BLOCKED", [("PIE-B1003", "duckdb_filter_not_admitted")])),
+        ("5", "CAST('5' AS DECIMAL(1,0))"),
+        ("0.5", "CAST('0.5' AS DECIMAL(1,1))"),
+        ("1_000.50", "CAST('1000.50' AS DECIMAL(6,2))"),
+        ("-0.120", "CAST('-0.120' AS DECIMAL(3,3))"),
     ),
 )
-def test_an_inlined_literal_beside_a_decimal_needs_no_text_or_is_refused(
-    tmp_path: Path, literal: str, expected: tuple[str, Any]
+def test_a_literal_of_an_inlined_def_keeps_its_digits_beside_a_decimal(
+    tmp_path: Path, literal: str, cast: str
 ) -> None:
-    """An `Int` literal of a def body is its exact value; a `Float` one is
-    refused, since its inlined copy has the call's span, not its text."""
+    """The inlined copy has the call's span, and still the digits of the def body."""
     body = (
         f"def cheap(c: Decimal | None) -> Bool | None:\n    return c < {literal}\n\n"
-        "table result:\n    from orders\n    where cheap(cost)\n"
+        "def low(c: Decimal | None) -> Bool | None:\n    return cheap(c)\n\n"
+        "table result:\n    from orders\n    where low(cost)\n"
         "    select:\n        id\n"
     )
     status, document = emit(_typed(tmp_path / "p", body), body)
-    observed = document["sql"] if status == "VERIFIED" else blockers(document)
-    assert (status, observed) == expected
+    assert (status, document["sql"]) == ("VERIFIED", f'{TYPED_SELECT}"c3" < {cast}')
 
 
 def test_typed_parameters_are_cast_to_their_types(tmp_path: Path) -> None:

@@ -216,35 +216,6 @@ pub static _JOINED_SHAPES: LazyLock<Vec<Vec<Vec<&'static str>>>> = LazyLock::new
 /// py: `_project/project_duckdb_emission.py:155`
 pub const _FILTERS: &[&str] = &["row_filter", "result_filter"];
 
-/// py: `_project/project_duckdb_emission.py:157`: `_NUMBER.fullmatch(text) is not None` for
-/// `[0-9](?:_?[0-9])*(?:\.[0-9](?:_?[0-9])*)?`, a number literal as the grammar writes it.
-pub fn _NUMBER(text: &str) -> bool {
-    fn digits(bytes: &[u8], mut i: usize) -> Option<usize> {
-        if !bytes.get(i)?.is_ascii_digit() {
-            return None;
-        }
-        i += 1;
-        loop {
-            match bytes.get(i) {
-                Some(b) if b.is_ascii_digit() => i += 1,
-                Some(b'_') if bytes.get(i + 1).is_some_and(u8::is_ascii_digit) => i += 2,
-                _ => return Some(i),
-            }
-        }
-    }
-    let bytes = text.as_bytes();
-    let Some(mut i) = digits(bytes, 0) else {
-        return false;
-    };
-    if bytes.get(i) == Some(&b'.') {
-        match digits(bytes, i + 1) {
-            Some(end) => i = end,
-            None => return false,
-        }
-    }
-    i == bytes.len()
-}
-
 /// py: `_project/project_duckdb_emission.py:159`
 pub const _RESULTS: &[&[&str]] = &[
     &[],
@@ -2009,51 +1980,19 @@ impl<'a> _Values<'a> {
         )))
     }
     /// py: line 903
-    /// The exact decimal number that a number literal writes: an `Int` literal's value, a
-    /// `Float` literal's source text; None when its span does not hold exactly that number, as
-    /// for an inlined def body, whose copy has the call's span.
+    /// The exact decimal number that a number literal writes: an `Int` literal's value or the
+    /// digits of a `Float` literal.
     pub fn digits(&self, literal: &ProjectSQLLiteral) -> Option<PyDecimal> {
-        let node = self.ast.get(literal.expression);
-        if let LiteralValue::Int(int) = &node.value {
-            let text = int.decimal_unlimited();
-            let (negative, digits) = match text.strip_prefix('-') {
-                Some(digits) => (true, digits),
-                None => (false, text.as_str()),
-            };
-            return PyDecimal::from_tuple(negative, digits, 0);
-        }
-        let span = &node.span;
-        let result = &self.plan.scope.completed.semantic_result;
-        let texts: Vec<&str> = result
-            .trusted_source_snapshots
-            .iter()
-            .filter_map(|snapshot| {
-                let (path, text) = snapshot_text(snapshot);
-                (span.path.as_deref() == Some(&path)).then_some(text)
-            })
-            .collect();
-        if texts.len() != 1 || span.line != span.end_line {
-            return None;
-        }
-        let text = texts[0].strip_prefix('\u{feff}').unwrap_or(texts[0]);
-        let lines = split_lines(text);
-        if !(0 < span.line && span.line as usize <= lines.len()) {
-            return None;
-        }
-        let line: Vec<char> = lines[span.line as usize - 1].chars().collect();
-        let (start, end) = py_slice(
-            line.len(),
-            i64::from(span.column) - 1,
-            i64::from(span.end_column) - 1,
-        );
-        let text: String = line[start..end].iter().collect();
-        if !_NUMBER(&text) {
-            return None;
-        }
-        let cleaned = text.replace('_', "");
-        let number = PyDecimal::from_literal(&cleaned)?;
-        match node.value {
-            LiteralValue::Float(value) if cleaned.parse::<f64>() == Ok(value) => Some(number),
+        match &self.ast.get(literal.expression).value {
+            LiteralValue::Int(int) => {
+                let text = int.decimal_unlimited();
+                let (negative, digits) = match text.strip_prefix('-') {
+                    Some(digits) => (true, digits),
+                    None => (false, text.as_str()),
+                };
+                PyDecimal::from_tuple(negative, digits, 0)
+            }
+            LiteralValue::Decimal(number) => Some(number.clone()),
             _ => None,
         }
     }
@@ -2175,7 +2114,7 @@ fn literal_type(value: &LiteralValue) -> &'static str {
         LiteralValue::None => "NoneType",
         LiteralValue::Bool(_) => "bool",
         LiteralValue::Int(_) => "int",
-        LiteralValue::Float(_) => "float",
+        LiteralValue::Float(_) | LiteralValue::Decimal(_) => "float",
         LiteralValue::Str(_) => "str",
         LiteralValue::Date(_) => "date",
         LiteralValue::DateTime(_) => "datetime",
@@ -2194,6 +2133,7 @@ fn py_value(value: &LiteralValue) -> PyValue {
         LiteralValue::Bool(flag) => PyValue::Bool(*flag),
         LiteralValue::Int(int) => PyValue::Int(int.clone()),
         LiteralValue::Float(float) => PyValue::Float(*float),
+        LiteralValue::Decimal(number) => PyValue::Float(number.to_f64()),
         LiteralValue::Str(text) => PyValue::Str(PyStr::from(text.as_str())),
         LiteralValue::Date(d) => PyValue::Date(date(d)),
         LiteralValue::DateTime(t) => PyValue::Datetime(Datetime {
@@ -2219,6 +2159,7 @@ fn negated(value: &LiteralValue) -> PyValue {
             PyValue::Int(int.expect("decimal digits"))
         }
         LiteralValue::Float(float) => PyValue::Float(-float),
+        LiteralValue::Decimal(number) => PyValue::Float(-number.to_f64()),
         _ => unreachable!("only Int and Float literals take a sign"),
     }
 }
@@ -2228,49 +2169,6 @@ fn copy_negate(value: &PyDecimal) -> PyDecimal {
     let (sign, digits, exponent) = value.as_tuple();
     let digits: String = digits.iter().map(|d| char::from(b'0' + d)).collect();
     PyDecimal::from_tuple(sign == 0, &digits, exponent).expect("decimal digits")
-}
-
-/// (path, source text) of a trusted source.
-fn snapshot_text(snapshot: &ProjectSource) -> (PyStr, &str) {
-    match snapshot {
-        ProjectSource::ProjectTrustedSourceSnapshot(s) => (s.path(), s.source_text.as_str()),
-        ProjectSource::ProjectOverlaySource(s) => (s.path(), s.source_text.as_str()),
-    }
-}
-
-/// `re.split(r"\r\n|\r|\n", text)`.
-fn split_lines(text: &str) -> Vec<&str> {
-    let mut lines = Vec::new();
-    let (bytes, mut start, mut i) = (text.as_bytes(), 0, 0);
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\r' => {
-                lines.push(&text[start..i]);
-                i += if bytes.get(i + 1) == Some(&b'\n') {
-                    2
-                } else {
-                    1
-                };
-                start = i;
-            }
-            b'\n' => {
-                lines.push(&text[start..i]);
-                i += 1;
-                start = i;
-            }
-            _ => i += 1,
-        }
-    }
-    lines.push(&text[start..]);
-    lines
-}
-
-/// The bounds of Python's `sequence[start:stop]` over a sequence of `len` items.
-fn py_slice(len: usize, start: i64, stop: i64) -> (usize, usize) {
-    let len = len as i64;
-    let clamp = |n: i64| (if n < 0 { (n + len).max(0) } else { n.min(len) }) as usize;
-    let (start, stop) = (clamp(start), clamp(stop));
-    (start, stop.max(start))
 }
 
 /// py: `_project/project_duckdb_emission.py:961`
@@ -5002,23 +4900,6 @@ pub fn execution_facts(ast: &Ast, template: &DuckDBTemplate) -> Raises<Arc<DuckD
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn source_lines_split_as_python_re_split() {
-        assert_eq!(split_lines("a\r\nb\rc\nd"), ["a", "b", "c", "d"]);
-        assert_eq!(split_lines("a\n"), ["a", ""]);
-        assert_eq!(split_lines(""), [""]);
-        assert_eq!(split_lines("\r\r\n"), ["", "", ""]);
-    }
-
-    #[test]
-    fn slices_clamp_as_python() {
-        assert_eq!(py_slice(5, 1, 3), (1, 3));
-        assert_eq!(py_slice(5, 3, 1), (3, 3));
-        assert_eq!(py_slice(5, 2, 99), (2, 5));
-        assert_eq!(py_slice(5, -1, 5), (4, 5));
-        assert_eq!(py_slice(5, -9, -9), (0, 0));
-    }
 
     #[test]
     fn left_joined_fields_follow_the_last_join_at_or_before_them() {

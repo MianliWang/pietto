@@ -65,6 +65,7 @@ pub fn static_str(value: &StaticValue) -> String {
         StaticValue::Bool(value) => if *value { "True" } else { "False" }.to_owned(),
         StaticValue::Int(value) => value.to_string(),
         StaticValue::Float(value) => pyvalue::float::repr(*value),
+        StaticValue::Decimal(value) => pyvalue::float::repr(value.to_f64()),
         StaticValue::Date(year, month, day) => StaticValue::date_isoformat(*year, *month, *day),
         StaticValue::DateTime(value) => StaticValue::datetime_str(value),
         StaticValue::Str(value) => value.clone(),

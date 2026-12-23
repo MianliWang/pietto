@@ -57,9 +57,45 @@ fn parsed_numbers_keep_their_values_across_the_tree_boundary() {
         })
         .collect();
     assert!(
-        matches!(values.as_slice(), [LiteralValue::Float(x), LiteralValue::Int(n)]
-        if x.to_bits() == 2f64.powi(-25).to_bits() && n.decimal_unlimited() == digits)
+        matches!(values.as_slice(), [x @ LiteralValue::Decimal(_), LiteralValue::Int(n)]
+        if x.binary64().map(f64::to_bits) == Some(2f64.powi(-25).to_bits())
+            && n.decimal_unlimited() == digits)
     );
+}
+
+#[test]
+fn a_number_with_a_dot_keeps_its_written_digits() {
+    use pietto_ast::ast_nodes::{LiteralExpr, LiteralValue};
+
+    let long = format!("0.{}1", "0".repeat(4093));
+    for (written, digits, scale, value) in [
+        ("0.10", "0.10", 2, 0.1),
+        ("0.1", "0.1", 1, 0.1),
+        ("007.50", "7.50", 2, 7.5),
+        ("1_000.000_1", "1000.0001", 4, 1000.0001),
+        ("0.00000001", "0.00000001", 8, 1e-8),
+        (
+            "9007199254740993.0",
+            "9007199254740993.0",
+            1,
+            9_007_199_254_740_992.0,
+        ),
+        (long.as_str(), long.as_str(), 4094, 0.0),
+    ] {
+        let result = parse_source(&format!("x: Float = {written}\n"), None);
+        assert!(result.diagnostics.is_empty(), "{written}");
+        let found = result
+            .nodes
+            .ids()
+            .find_map(|raw| result.nodes.cast::<LiteralExpr>(raw))
+            .map(|id| &result.nodes.get(id).value);
+        let Some(literal @ LiteralValue::Decimal(number)) = found else {
+            panic!("{written}: {found:?}");
+        };
+        assert_eq!(number.format_f(), digits);
+        assert_eq!(number.as_tuple().2, -scale, "{written}");
+        assert_eq!(literal.binary64(), Some(value), "{written}");
+    }
 }
 
 #[test]

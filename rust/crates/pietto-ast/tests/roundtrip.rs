@@ -149,6 +149,28 @@ fn reading_is_strict() {
 }
 
 #[test]
+fn a_number_with_a_dot_is_its_digits() {
+    let document = |digits: &str| {
+        format!(
+            "{{\"pietto-ast\":1,\"root\":{{\"$\":\"LiteralExpr\",\"span\":[null,1,1,1,2,0],\"value\":{{\"decimal\":{digits}}}}}}}\n"
+        )
+    };
+    for digits in [
+        "0.10",
+        "0.1",
+        "1000.0001",
+        "0.00000000000000000000000000001",
+    ] {
+        let text = document(&format!("\"{digits}\""));
+        assert_eq!(round_trip(digits, &text), Ok(()));
+    }
+    // Digits that no literal writes back, and a number in place of the digits.
+    for digits in ["\"00.1\"", "\"1e2\"", "\".5\"", "\"nan\"", "\"\"", "0.1"] {
+        assert!(decode_document(&document(digits)).is_err(), "{digits}");
+    }
+}
+
+#[test]
 fn inlined_arguments_and_sharing() {
     let path =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/handmade-script.ast.json");

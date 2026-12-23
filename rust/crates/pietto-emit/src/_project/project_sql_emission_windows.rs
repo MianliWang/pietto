@@ -2660,6 +2660,7 @@ pub fn static_text(value: &pietto_ast::ast_nodes::LiteralValue) -> String {
         L::Bool(flag) => if *flag { "True" } else { "False" }.to_owned(),
         L::Int(number) => number.decimal_unlimited(),
         L::Float(number) => pyvalue::float::repr(*number),
+        L::Decimal(number) => pyvalue::float::repr(number.to_f64()),
         L::Str(text) => text.clone(),
         L::Date(_) | L::DateTime(_) => unreachable!("a record scalar is never a date"),
     }

@@ -28,6 +28,8 @@ pub enum StaticValue {
     Bool(bool),
     Int(i128),
     Float(f64),
+    /// A number written with a dot, its digits as written; its value is `binary64`.
+    Decimal(pyvalue::decimal::PyDecimal),
     Str(String),
     /// `datetime.date` as (year, month, day).
     Date(i32, u32, u32),
@@ -39,7 +41,14 @@ impl StaticValue {
         match self {
             Self::Bool(value) => Some(f64::from(u8::from(*value))),
             Self::Int(value) => Some(*value as f64),
+            _ => self.binary64(),
+        }
+    }
+    /// The value of a literal of type `Float`: for written digits, the nearest binary64.
+    pub fn binary64(&self) -> Option<f64> {
+        match self {
             Self::Float(value) => Some(*value),
+            Self::Decimal(value) => Some(value.to_f64()),
             _ => None,
         }
     }
@@ -1747,7 +1756,7 @@ pub fn aggregate_call_contract(
             && builtin_in(&arguments[0], &["Int", "Float"])
             && arguments[1..].iter().all(|fraction| {
                 matches!(fraction, ExpressionIR::LiteralIR(literal)
-                    if matches!(literal.value, StaticValue::Float(value) if (0.0..=1.0).contains(&value)))
+                    if literal.value.binary64().is_some_and(|value| (0.0..=1.0).contains(&value)))
             })
             && has("Float", Nullable);
     }
@@ -2069,7 +2078,7 @@ pub fn _aggregate_window_numeric_argument_shape(
     match expression {
         ExpressionIR::LiteralIR(literal) => (
             matches!(literal.value, StaticValue::Int(_)) && expression_type == "Int"
-                || matches!(literal.value, StaticValue::Float(_)) && expression_type == "Float",
+                || literal.value.binary64().is_some() && expression_type == "Float",
             false,
             true,
         ),

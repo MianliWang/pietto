@@ -327,10 +327,9 @@ pub fn _source_value(ast: &Ast, type_name: &str, expression: Expr) -> Option<_Va
             _int64(Some(&signed)).then_some(LiteralValue::Int(signed))
         }
         ("Int", _) => None,
-        ("Float", LiteralValue::Float(float)) => {
-            Some(LiteralValue::Float(if negative { -float } else { *float }))
-        }
-        ("Float", _) => None,
+        ("Float", value) => value
+            .binary64()
+            .map(|float| LiteralValue::Float(if negative { -float } else { float })),
         ("Text", LiteralValue::Str(_)) => Some(value.clone()),
         (_, LiteralValue::Str(text)) => _temporal(type_name, text),
         _ => None,

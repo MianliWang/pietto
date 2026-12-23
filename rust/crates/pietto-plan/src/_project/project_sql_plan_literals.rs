@@ -456,7 +456,7 @@ pub struct ProjectSQLFixedLiteralValue {
     pub r#ref: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
     pub slot: std::sync::Arc<crate::_project::project_sql_plan_literals::ProjectSQLLiteralSlot>,
     pub tag: crate::_project::project_sql_plan_literals::ProjectSQLLiteralTag,
-    /// `bool | int | str | float` (never `None` or a date).
+    /// `bool | int | str | float`, or a `float`'s written digits (never `None` or a date).
     pub value: LiteralValue,
 }
 impl PartialEq for ProjectSQLFixedLiteralValue {
@@ -1203,9 +1203,7 @@ pub fn classify(
     else {
         return Ok(Some(Why::NonBuiltin));
     };
-    if let (ProjectSQLLiteralTag::Float, LiteralValue::Float(x)) = (tag, value)
-        && !x.is_finite()
-    {
+    if tag == ProjectSQLLiteralTag::Float && value.binary64().is_some_and(|x| !x.is_finite()) {
         return Ok(Some(Why::Nonfinite));
     }
     if !same_value(tag, value, value) {
@@ -1228,9 +1226,10 @@ pub fn same_value(
         (T::Int, LiteralValue::Int(a), LiteralValue::Int(b)) => a == b,
         (T::Text, LiteralValue::Str(a), LiteralValue::Str(b)) => a == b,
         // Finite floats have equal `hex()` exactly when their bits are equal.
-        (T::Float, LiteralValue::Float(a), LiteralValue::Float(b)) => {
-            a.is_finite() && b.is_finite() && a.to_bits() == b.to_bits()
-        }
+        (T::Float, a, b) => match (a.binary64(), b.binary64()) {
+            (Some(a), Some(b)) => a.is_finite() && b.is_finite() && a.to_bits() == b.to_bits(),
+            _ => false,
+        },
         _ => false,
     }
 }

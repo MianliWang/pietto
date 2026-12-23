@@ -301,11 +301,11 @@ fn test_signed_zero_payload_corruption_does_not_fold_unary_minus() {
     let original = (values.iter())
         .find(|v| {
             v.tag == Tag::Float
-                && matches!(v.value, LiteralValue::Float(x) if x == 0.0)
+                && v.value.binary64() == Some(0.0)
                 && v.slot.site.position.role == R::Select
         })
         .expect("a zero");
-    assert!(matches!(original.value, LiteralValue::Float(x) if x.to_bits() == 0));
+    assert_eq!(original.value.binary64().map(f64::to_bits), Some(0));
     let bad = graft_arc!(original, value = LiteralValue::Float(-0.0));
     let envelope = graft!(
         plan.fixed_envelope,

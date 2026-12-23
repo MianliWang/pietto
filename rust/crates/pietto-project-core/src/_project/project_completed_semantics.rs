@@ -7896,6 +7896,7 @@ fn _window_default(
             LiteralValue::Int(number) => number.decimal_unlimited(),
             LiteralValue::Bool(flag) => if *flag { "True" } else { "False" }.to_owned(),
             LiteralValue::Float(number) => pyvalue::float::repr(*number),
+            LiteralValue::Decimal(number) => pyvalue::float::repr(number.to_f64()),
             // resolved_arguments yields only None, int and str literals.
             _ => return Err(SchemaError::Python("TypeError")),
         }),

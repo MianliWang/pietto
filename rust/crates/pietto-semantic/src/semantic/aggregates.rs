@@ -1137,7 +1137,7 @@ pub fn _numeric_literal_argument_shape(ast: &Ast, expression: Expr) -> (bool, bo
         Expr::LiteralExpr(id) => (
             matches!(
                 ast.get(id).value,
-                LiteralValue::Int(_) | LiteralValue::Float(_)
+                LiteralValue::Int(_) | LiteralValue::Float(_) | LiteralValue::Decimal(_)
             ),
             false,
             true,
@@ -1223,10 +1223,7 @@ pub fn quantile_fraction_diagnostic(
     }
     let fraction = arguments[1];
     let float = match fraction {
-        Expr::LiteralExpr(id) => match ast.get(id).value {
-            LiteralValue::Float(value) => Some(value),
-            _ => None,
-        },
+        Expr::LiteralExpr(id) => ast.get(id).value.binary64(),
         _ => None,
     };
     let message = match float {
@@ -1762,7 +1759,7 @@ fn _fields_joined(
         Expr::LiteralExpr(id) => (
             matches!(
                 ast.get(id).value,
-                LiteralValue::Int(_) | LiteralValue::Float(_)
+                LiteralValue::Int(_) | LiteralValue::Float(_) | LiteralValue::Decimal(_)
             ),
             false,
         ),

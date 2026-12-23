@@ -63,6 +63,9 @@ pub fn render_literal(value: &StaticValue) -> SqlResultOf<String> {
             }
             pyvalue::float::repr(*value)
         }
+        StaticValue::Decimal(value) => {
+            return render_literal(&StaticValue::Float(value.to_f64()));
+        }
         // MySQL types the literal by its digits; a Timestamp is DATETIME(6).
         StaticValue::DateTime(value) => format!(
             "TIMESTAMP '{}{}'",

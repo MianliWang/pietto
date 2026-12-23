@@ -982,6 +982,7 @@ impl<'a, E: ExecArtifactPort> _Export<'a, E> {
                 L::Bool(b) => ("Bool", ScalarValue::Bool(*b)),
                 L::Int(i) => ("Int", ScalarValue::Int(pyint(i)?)),
                 L::Float(f) => ("Float", ScalarValue::Float(*f)),
+                L::Decimal(d) => ("Float", ScalarValue::Float(d.to_f64())),
                 L::Str(t) => ("Text", ScalarValue::Str(t.clone())),
                 _ => return fail("COMPILED_EXPORT_LITERAL"),
             };

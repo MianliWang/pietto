@@ -218,6 +218,9 @@ pub fn fixed_literal(ast: &Ast, expression: Expr) -> (bool, ProjectValuesLiteral
             LiteralValue::Bool(value) => return (true, ProjectValuesLiteral::Bool(*value)),
             LiteralValue::Int(value) => return (true, ProjectValuesLiteral::Int(value.clone())),
             LiteralValue::Float(value) => return (true, ProjectValuesLiteral::Float(*value)),
+            LiteralValue::Decimal(value) => {
+                return (true, ProjectValuesLiteral::Float(value.to_f64()));
+            }
             LiteralValue::Str(value) => return (true, ProjectValuesLiteral::Str(value.clone())),
             // A date value is only a single-file constant read, never a
             // project cell (`isinstance(value, date)` holds for a datetime too).
@@ -229,16 +232,14 @@ pub fn fixed_literal(ast: &Ast, expression: Expr) -> (bool, ProjectValuesLiteral
             if (minus || unary.operator == "+")
                 && let Expr::LiteralExpr(operand) = unary.operand
             {
-                match &ast.get(operand).value {
-                    LiteralValue::Int(value) => {
-                        let value = if minus { negated(value) } else { value.clone() };
-                        return (true, ProjectValuesLiteral::Int(value));
-                    }
-                    LiteralValue::Float(value) => {
-                        let value = if minus { -*value } else { *value };
-                        return (true, ProjectValuesLiteral::Float(value));
-                    }
-                    _ => {}
+                let literal = &ast.get(operand).value;
+                if let LiteralValue::Int(value) = literal {
+                    let value = if minus { negated(value) } else { value.clone() };
+                    return (true, ProjectValuesLiteral::Int(value));
+                }
+                if let Some(value) = literal.binary64() {
+                    let value = if minus { -value } else { value };
+                    return (true, ProjectValuesLiteral::Float(value));
                 }
             }
         }

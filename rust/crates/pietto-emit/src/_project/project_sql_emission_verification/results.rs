@@ -180,11 +180,10 @@ pub fn _same_order_expression(ast: &Ast, left: Expr, right: Expr) -> Result<bool
                 (L::None, L::None) => true,
                 (L::Bool(a), L::Bool(b)) => a == b,
                 (L::Int(a), L::Int(b)) => a == b,
-                (L::Float(a), L::Float(b)) => a == b,
                 (L::Str(a), L::Str(b)) => a == b,
                 (L::Date(a), L::Date(b)) => a == b,
                 (L::DateTime(a), L::DateTime(b)) => a == b,
-                _ => false,
+                (a, b) => a.binary64().is_some_and(|a| b.binary64() == Some(a)),
             }
         }
         // Matching only: one header parameter is one value, never a new use.
@@ -702,8 +701,7 @@ pub fn _verify_result_body(
                 let literal_equal = match &ast.get(value.literal).value {
                     V::Int(i) => i.decimal_unlimited() == value.value.to_string(),
                     V::Bool(b) => i64::from(*b) == value.value,
-                    V::Float(f) => *f == value.value as f64,
-                    _ => false,
+                    literal => literal.binary64() == Some(value.value as f64),
                 };
                 let image = body.limit.as_ref().ok_or("static limit")?;
                 if !image.limit.is(value)

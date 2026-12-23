@@ -4,6 +4,7 @@
 )]
 //! The builder's generic tree [`J`] and its `pietto-ast-1` document value.
 
+use pyvalue::decimal::PyDecimal;
 use pyvalue::json::{Key, Value};
 use pyvalue::{PyInt, PyStr};
 
@@ -12,7 +13,8 @@ pub enum J {
     Null,
     Bool(bool),
     Int(PyInt),
-    Float(f64),
+    /// A number written with a dot.
+    Decimal(PyDecimal),
     Str(String),
     /// A Python `str` that may hold a lone surrogate (a source path).
     Path(pyvalue::PyStr),
@@ -40,9 +42,10 @@ impl J {
 
 /// The builder's tree as the `pietto-ast-1` document value
 /// (`tools/oracle-dumps/dump_ast.py`): `{"$": class, ...}` nodes, a `Span` as
-/// its six values in field order, an enum member as its value, numbers as their
-/// parsed values. Keep the tree in memory: the AST is as deep as the source's flat
-/// chains, past what a JSON reader that counts Python frames reads.
+/// its six values in field order, an enum member as its value, an int as its
+/// value and a number with a dot as `{"decimal": digits}`. Keep the tree in
+/// memory: the AST is as deep as the source's flat chains, past what a JSON
+/// reader that counts Python frames reads.
 pub fn ast_value(root: &J) -> Value {
     Value::Object(vec![
         (key("pietto-ast"), Value::Int(PyInt::from(1))),
@@ -59,7 +62,10 @@ fn node_value(v: &J) -> Value {
         J::Null => Value::Null,
         J::Bool(b) => Value::Bool(*b),
         J::Int(n) => Value::Int(n.clone()),
-        J::Float(n) => Value::Float(*n),
+        J::Decimal(n) => Value::Object(vec![(
+            key("decimal"),
+            Value::Str(PyStr::from(n.format_f().as_str())),
+        )]),
         J::Str(text) => Value::Str(PyStr::from(text.as_str())),
         J::Path(text) => Value::Str(text.clone()),
         J::Arr(items) => Value::Array(items.iter().map(node_value).collect()),

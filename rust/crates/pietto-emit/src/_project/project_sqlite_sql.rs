@@ -605,6 +605,9 @@ pub fn literal_text(value: &LiteralValue, negated: bool) -> Option<String> {
         LiteralValue::Float(float) => {
             (float.is_finite() && float.is_sign_positive()).then(|| pyvalue::float::repr(*float))
         }
+        LiteralValue::Decimal(number) => {
+            literal_text(&LiteralValue::Float(number.to_f64()), negated)
+        }
         // A Rust `String` always encodes to UTF-8.
         LiteralValue::Str(text) if !text.contains('\0') => {
             Some(format!("'{}'", text.replace('\'', "''")))
@@ -1683,7 +1686,7 @@ pub fn ast_rules_hold(
                     || (matches!(function, "median" | "quantile")
                         && (!matches!(&n.argument, Some(E::SQLiteColumn(_)))
                             || n.second_argument.as_ref().is_some_and(|q| {
-                                !matches!(q, E::SQLiteLiteral(l) if matches!(l.value, LiteralValue::Float(x) if (0.0..=1.0).contains(&x)))
+                                !matches!(q, E::SQLiteLiteral(l) if l.value.binary64().is_some_and(|x| (0.0..=1.0).contains(&x)))
                             })))
                     || (function == "count_distinct"
                         && n.second_argument.is_some()

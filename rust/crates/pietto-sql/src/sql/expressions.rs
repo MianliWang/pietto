@@ -1299,7 +1299,7 @@ pub fn _numeric_aggregate_argument_shape(
         }
         ExpressionIR::LiteralIR(literal) => match literal.value {
             StaticValue::Int(_) if expression_type == "Int" => (Some(expression_type), false, true),
-            StaticValue::Float(_) if expression_type == "Float" => {
+            StaticValue::Float(_) | StaticValue::Decimal(_) if expression_type == "Float" => {
                 (Some(expression_type), false, true)
             }
             _ => none,

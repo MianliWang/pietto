@@ -80,6 +80,7 @@ use pietto_project_core::py::ProjectCompletedOutputFieldOrProjectRowEquivalenceI
 use pietto_semantic::semantic::existence_generators::{AnyUseInfo, AnyValueInfo};
 use pietto_semantic::semantic::model::RelationshipCallInfo;
 use pyvalue::PyError;
+use pyvalue::decimal::PyDecimal;
 use pyvalue::json;
 use pyvalue::json_read::{self, Hooks};
 
@@ -3299,6 +3300,17 @@ fn authored(
                         ));
                     }
                     J::Object(out)
+                }
+                // A number written with a dot has the value of its binary64.
+                Some("decimal") => {
+                    let J::Str(digits) = tag else {
+                        return Err(not_closed());
+                    };
+                    let value = digits
+                        .as_str()
+                        .and_then(PyDecimal::from_literal)
+                        .ok_or_else(not_closed)?;
+                    authored(&J::Float(value.to_f64()), None, nodes, module_path, false)?
                 }
                 // A date or datetime literal: not a closed AST value.
                 _ => return Err(not_closed()),

@@ -311,6 +311,10 @@ impl<'a> _Projection<'a> {
         let next = depth + 1;
         match value {
             Expr::LiteralExpr(id) => {
+                let float = |raw: f64| {
+                    doc(pure::require(raw.is_finite(), "NUMBER"))?;
+                    Ok::<_, Raise>(("Float", text(pyvalue::float::hex(raw))))
+                };
                 let (kind, item) = match &ast.get(id).value {
                     LiteralValue::Int(raw) => {
                         // `str(raw)`: past 4300 digits a plain ValueError, never a category.
@@ -319,10 +323,8 @@ impl<'a> _Projection<'a> {
                         })?;
                         ("Int", text(&digits))
                     }
-                    LiteralValue::Float(raw) => {
-                        doc(pure::require(raw.is_finite(), "NUMBER"))?;
-                        ("Float", text(pyvalue::float::hex(*raw)))
-                    }
+                    LiteralValue::Float(raw) => float(*raw)?,
+                    LiteralValue::Decimal(raw) => float(raw.to_f64())?,
                     LiteralValue::Bool(raw) => ("Bool", Value::Bool(*raw)),
                     LiteralValue::Str(raw) => ("Text", text(raw)),
                     LiteralValue::None => ("Null", Value::Null),

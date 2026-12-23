@@ -64,3 +64,32 @@ fn same_order_expression_matches_the_oracle() {
     eprintln!("order_expressions: {equal} / {cells} equal");
     assert_eq!(equal, cells);
 }
+
+/// Numbers that differ only in their written digits have one value, so they are one expression.
+#[test]
+fn numbers_of_one_value_are_one_order_expression() {
+    use pietto_emit::_project::project_sql_emission_results as builder;
+
+    let parsed = parse_source(
+        "query q:\n    from t\n    select:\n        a = x + 0.1\n        b = x + 0.10\n        c = x + 0.11\n",
+        None,
+    );
+    let ast = &parsed.nodes;
+    let Some(Definition::QueryDef(query)) = ast
+        .get(parsed.ast.expect("a script"))
+        .definitions
+        .last()
+        .copied()
+    else {
+        panic!("a query")
+    };
+    let items = &ast.get(query).select_items;
+    let [a, b, c] = [0, 1, 2].map(|at| ast.get(items[at]).expression);
+    for (other, same) in [(b, true), (c, false)] {
+        assert_eq!(_same_order_expression(ast, a, other).ok(), Some(same));
+        assert_eq!(
+            builder::_same_order_expression(ast, a, other).ok(),
+            Some(same)
+        );
+    }
+}

@@ -121,6 +121,9 @@ pub fn render_literal(value: &StaticValue) -> SqlResultOf<String> {
             }
             pyvalue::float::repr(*value)
         }
+        StaticValue::Decimal(value) => {
+            return render_literal(&StaticValue::Float(value.to_f64()));
+        }
         StaticValue::DateTime(value) => {
             format!("TIMESTAMP '{}'", StaticValue::datetime_str(value))
         }

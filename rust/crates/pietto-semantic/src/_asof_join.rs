@@ -1026,6 +1026,7 @@ pub fn _render(ast: &Ast, node: Expr) -> Option<String> {
                 Some(value.repr().unwrap_or_else(|error| panic!("{error}")))
             }
             LiteralValue::Float(value) => Some(pyvalue::float::repr(*value)),
+            LiteralValue::Decimal(value) => Some(pyvalue::float::repr(value.to_f64())),
             LiteralValue::Date(value) => Some(value.isoformat()),
             LiteralValue::DateTime(value) => Some(value.isoformat().replacen('T', " ", 1)),
         },
