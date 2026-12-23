@@ -3,6 +3,7 @@
 from contextlib import closing
 import hashlib
 from pathlib import Path
+import re
 import sqlite3
 
 import pytest
@@ -38,12 +39,13 @@ PROJECT = ["--project", ".", "--module", "main.pietto", "--name", "planned"]
 
 
 def check_name(table: str, column: str) -> str:
-    """A MySQL Bool CHECK's name: `<table>_chk_<column>`, the table without its
-    namespace; past 64 characters, or for a column that starts with `chk_` or
-    holds `_chk_`, the column's first 47 characters and 16 hex digits of the
-    SHA-256 of `table.column`."""
-    if len(table) + len(column) <= 59 and "_chk_" not in f"_{column}":
-        return f"{table}_chk_{column}"
+    """A MySQL Bool CHECK's name: `<table>_chk_<n>`, the table without its
+    namespace, n being 100000000 plus the first 7 hex digits of the SHA-256 of
+    the column's name; for a table of more than 50 characters, the column's
+    first 47 characters and 16 hex digits of the SHA-256 of `table.column`."""
+    if len(table) <= 50:
+        digest = hashlib.sha256(column.encode()).hexdigest()
+        return f"{table}_chk_{100_000_000 + int(digest[:7], 16)}"
     digest = hashlib.sha256(f"{table}.{column}".encode()).hexdigest()
     return f"{column[:47]}_{digest[:16]}"
 
@@ -84,10 +86,10 @@ def test_change_statement_order_quoting_and_evidence(tmp_path: Path, dialect: st
         "postgres": (' COLLATE "C"', "", ""),
         "mysql": (
             " CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin",
-            ' CONSTRAINT "sales_chk_active" CHECK ("active" IN (0, 1))',
+            f' CONSTRAINT "{check_name("sales", "active")}" CHECK ("active" IN (0, 1))',
             "",
         ),
-        "duckdb": ("", "", ""),
+        "duckdb": (' COLLATE "C"', "", ""),
         "sqlite": ("", ' CHECK ("active" IN (0, 1))', " STRICT"),
     }[dialect]
     expected = [
@@ -179,22 +181,21 @@ def test_change_renames_a_mysql_bool_column_through_its_named_check(tmp_path: Pa
         assert all(" CHECK" not in sql for sql in renames), renames
 
 
-def test_change_names_a_mysql_bool_check_after_its_table_and_column(tmp_path: Path):
-    """A CHECK name is unique in a MySQL schema (error 3822). `<table>_chk_<column>`
-    has the form of MySQL's own names, which `RENAME TABLE` carries to the new
-    table name, so the same create applies again after the table is archived.
-    Two tables never share a name: not `t6736` and `t40792`, whose eight-digit
-    hashes did, nor `a` with `chk_x` and `a_chk` with `x`. A name that would pass
-    64 characters takes the hashed form."""
-    wide, wider = "b" * 55, "c" * 56
+def test_change_names_a_mysql_bool_check_by_its_table_and_a_number(tmp_path: Path):
+    """A CHECK name is unique in a MySQL schema (error 3822). `<table>_chk_<n>` is
+    the form of MySQL's own names, which both of its table renames carry to the
+    new table name: `RENAME TABLE` keeps what follows `_chk_`, and an `ALTER
+    TABLE` that also changes the table keeps a number alone, so column names in
+    its place all became `<new>_chk_0`. The same create then applies again after
+    the table is archived. Two tables never share a name, nor do two columns of
+    one table in a change, not even `c17439` and `c24164`, whose own numbers are
+    equal. A table of more than 50 characters takes the hashed form."""
+    wide, wider = "b" * 50, "c" * 51
     source = f"""change names:
     create table events:
         id: Int
         done: Bool
-    create table t6736:
-        flag: Bool
-    create table t40792:
-        flag: Bool
+        seen: Bool
     create table a:
         chk_x: Bool
     create table a_chk:
@@ -203,34 +204,38 @@ def test_change_names_a_mysql_bool_check_after_its_table_and_column(tmp_path: Pa
         flag: Bool
     create table {wider}:
         flag: Bool
+    create table pairs:
+        c17439: Bool
+        c24164: Bool
+    alter table pairs add column c9: Bool | None
+    alter table pairs rename column c24164 to c24165
+    alter table pairs rename column c9 to c24164
+    drop table pairs
+    create table pairs:
+        c24164: Bool
 """
     cli.source(tmp_path, source)
     args = ("main.pietto", "--name", "names", "--dialect", "mysql")
     run = cli.run("emit-change", *args, cwd=tmp_path)
     assert run.code == 0, run.out
     names = [
-        step["sql"].split("CONSTRAINT `")[1].split("`")[0]
+        re.findall("(?:CONSTRAINT|DROP CHECK) `([^`]*)`", step["sql"])
         for step in run.json["statements"]
     ]
-
-    def hashed(table: str, column: str) -> str:
-        digest = hashlib.sha256(f"{table}.{column}".encode()).hexdigest()
-        return f"{column}_{digest[:16]}"
-
     assert names == [
-        "events_chk_done",
-        "t6736_chk_flag",
-        "t40792_chk_flag",
-        hashed("a", "chk_x"),
-        "a_chk_chk_x",
-        f"{wide}_chk_flag",
-        hashed(wider, "flag"),
+        ["events_chk_272768976", "events_chk_219572372"],
+        [check_name("a", "chk_x")],
+        [check_name("a_chk", "x")],
+        [check_name(wide, "flag")],
+        ["flag_d7985f2172de3f80"],
+        ["pairs_chk_306692016", "pairs_chk_306692017"],
+        [check_name("pairs", "c9")],
+        ["pairs_chk_306692017", check_name("pairs", "c24165")],
+        [check_name("pairs", "c9"), "pairs_chk_306692017"],
+        [],
+        ["pairs_chk_306692016"],
     ]
-    assert len(set(names)) == len(names) and max(map(len, names)) == 64
-    # MySQL 8.4 renames a CHECK whose name starts with `events_chk_` with its
-    # table, where it kept a hashed name and refused the second create.
-    archived = "events_2025" + names[0].removeprefix("events")
-    assert archived == "events_2025_chk_done" and archived not in names
+    assert max(len(name) for step in names for name in step) == 64
 
 
 REVIEWS = ("Review", "review", "REVIEW", "R\u00e9view", "Review ")
@@ -267,14 +272,15 @@ def test_change_text_equality_touches_only_the_code_point_equal_row(
     """Text that a change declares compares and orders by code point on every
     target, as Pietto's `==` does: the update and the delete touch "Review" and
     not "review", "REVIEW", "Réview" or "Review ". The same SQL also touched
-    the first three on MySQL while the column took the server's collation."""
+    the first three on MySQL while the column took the server's collation, and
+    the first two on DuckDB while it took the session's `default_collation`."""
     cli.source(tmp_path, TICKETS)
     args = ("main.pietto", "--name", "reviews", "--dialect", dialect)
     run = cli.run("emit-change", *args, cwd=tmp_path)
     assert run.code == 0, run.out
     if dialect == "duckdb":
         duckdb = pytest.importorskip("duckdb", reason="the pinned duckdb runs the SQL")
-        connection = duckdb.connect()
+        connection = duckdb.connect(config={"default_collation": "nocase"})
     else:
         connection = sqlite3.connect(":memory:", isolation_level=None)
     with closing(connection):

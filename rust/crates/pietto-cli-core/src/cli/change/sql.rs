@@ -4,12 +4,15 @@ use pietto_syntax::change::{
     Action, Column, Filter, Kind, Literal, Name, Predicate, Relation, Statement, Value,
 };
 use pyvalue::{
-    hashlib::sha256_hexdigest,
+    hashlib::{sha256_digest, sha256_hexdigest},
     json::{Key, Value as Json},
 };
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 pub(super) struct Target<'a>(pub(super) &'a str);
+
+/// The MySQL CHECKs of the Bool columns that a change declared: the column by table and number.
+type Checks = BTreeMap<(String, u32), String>;
 
 impl Target<'_> {
     /// PostgreSQL looks in its own `pg_catalog`, where every name starts with `pg_`, before the
@@ -32,28 +35,42 @@ impl Target<'_> {
 
     /// Text compares by code point on every target, as Pietto's `==` does. MySQL and SQLite
     /// store a Bool as an integer, so a CHECK keeps other writers to 0 and 1.
-    fn column(&self, table: &Name, column: &Column) -> String {
+    fn column(&self, table: &Relation, column: &Column, checks: &mut Checks) -> String {
         let name = self.quote(&column.name);
         let ty = match (self.0, column.kind) {
             ("sqlite", Kind::Int | Kind::Bool) => "INTEGER",
             (_, Kind::Int) => "BIGINT",
             (_, Kind::Bool) => "BOOLEAN",
-            ("postgres", Kind::Text) => "TEXT COLLATE \"C\"",
+            ("postgres" | "duckdb", Kind::Text) => "TEXT COLLATE \"C\"",
             ("mysql", Kind::Text) => "TEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin",
             (_, Kind::Text) => "TEXT",
         };
         let null = if column.nullable { "" } else { " NOT NULL" };
         let check = match (self.0, column.kind) {
-            ("mysql", Kind::Bool) => format!(" {}", self.bool_check(table, &column.name)),
+            ("mysql", Kind::Bool) => format!(" {}", self.bool_check(table, &column.name, checks)),
             ("sqlite", Kind::Bool) => format!(" CHECK ({name} IN (0, 1))"),
             _ => String::new(),
         };
         format!("{name} {ty}{null}{check}")
     }
 
-    /// MySQL's Bool CHECK, named by `check_name`.
-    fn bool_check(&self, table: &Name, column: &Name) -> String {
-        let name = check_name(table, column);
+    fn table(&self, table: &Relation) -> String {
+        let name = self.quote(&table.name);
+        match &table.namespace {
+            None => name,
+            Some(schema) => format!("{}.{name}", self.quote(schema)),
+        }
+    }
+
+    /// MySQL's Bool CHECK, under the first number from the column's own that the change has not
+    /// given to another column of the table.
+    fn bool_check(&self, table: &Relation, column: &Name, checks: &mut Checks) -> String {
+        let mut key = (self.table(table), check_number(column));
+        while checks.contains_key(&key) {
+            key.1 += 1;
+        }
+        let name = check_name(&table.name, column, key.1);
+        checks.insert(key, column.text.clone());
         format!("CONSTRAINT {name} CHECK ({} IN (0, 1))", self.quote(column))
     }
 
@@ -78,26 +95,17 @@ impl Target<'_> {
     }
 
     pub(super) fn emit(&self, steps: &[Statement]) -> Vec<Json> {
-        // The Bool columns this change declared, by table and column, for a MySQL rename.
-        let mut bools = BTreeSet::new();
+        let mut checks = Checks::new();
         steps
             .iter()
-            .map(|s| self.statement(s, &mut bools))
+            .map(|s| self.statement(s, &mut checks))
             .collect()
     }
 
-    fn statement(&self, step: &Statement, bools: &mut BTreeSet<(String, String)>) -> Json {
+    fn statement(&self, step: &Statement, checks: &mut Checks) -> Json {
         let name = self.quote(&step.table.name);
-        let table = match &step.table.namespace {
-            None => name.clone(),
-            Some(schema) => format!("{}.{name}", self.quote(schema)),
-        };
-        let mut declare = |column: &Column| {
-            if column.kind == Kind::Bool {
-                bools.insert((table.clone(), column.name.text.clone()));
-            }
-            self.column(&step.table.name, column)
-        };
+        let table = self.table(&step.table);
+        let mut declare = |column: &Column| self.column(&step.table, column, checks);
         let (kind, sql) = match &step.action {
             Action::Create(fields) => {
                 let fields = fields.iter().map(declare).collect::<Vec<_>>().join(", ");
@@ -114,18 +122,19 @@ impl Target<'_> {
             Action::Rename(from, to) => {
                 let mut rename =
                     format!("RENAME COLUMN {} TO {}", self.quote(from), self.quote(to));
-                if bools.remove(&(table.clone(), from.text.clone())) {
-                    bools.insert((table.clone(), to.text.clone()));
-                    if self.0 == "mysql" {
-                        let drop = check_name(&step.table.name, from);
-                        let add = self.bool_check(&step.table.name, to);
-                        rename = format!("DROP CHECK {drop}, {rename}, ADD {add}");
-                    }
+                let declared = checks
+                    .iter()
+                    .find(|((t, _), column)| *t == table && **column == from.text);
+                if let Some(key) = declared.map(|(key, _)| key.clone()) {
+                    checks.remove(&key);
+                    let drop = check_name(&step.table.name, from, key.1);
+                    let add = self.bool_check(&step.table, to, checks);
+                    rename = format!("DROP CHECK {drop}, {rename}, ADD {add}");
                 }
                 ("rename_column", format!("ALTER TABLE {table} {rename}"))
             }
             Action::Drop => {
-                bools.retain(|(t, _)| *t != table);
+                checks.retain(|(t, _), _| *t != table);
                 ("drop_table", format!("DROP TABLE {table}"))
             }
             Action::Insert(row) => {
@@ -211,18 +220,25 @@ impl Target<'_> {
 }
 
 /// MySQL refuses to rename a column that a CHECK reads, so a rename drops and re-adds the
-/// CHECK by its name, which must be unique in the schema (the table's namespace).
-/// `<table>_chk_<column>` has the form of MySQL's own `<table>_chk_<n>`, which MySQL renames
-/// with the table, so the table can be created again under its old name. A column that starts
-/// with `chk_` or holds `_chk_` could repeat another table's name (`a`.`chk_x`, `a_chk`.`x`);
-/// it, and a name past 64 characters, take the column's first 47 characters and 16 hex digits
-/// of SHA-256 of `table.column`.
-fn check_name(table: &Name, column: &Name) -> String {
+/// CHECK by its name, which must be unique in the schema (the table's namespace). MySQL names a
+/// CHECK `<table>_chk_<n>` itself and gives a CHECK of that form its table's new name: a rename
+/// keeps what follows `_chk_`, but an ALTER TABLE that also changes the table keeps only a
+/// number. So the name ends in one, and the table can be created again under its old name. For a
+/// table of more than 50 characters the name would pass 64; it is the column's first 47
+/// characters and 16 hex digits of SHA-256 of `table.column`.
+fn check_name(table: &Name, column: &Name, number: u32) -> String {
     let (table, column) = (&table.text, &column.text);
-    if table.len() + column.len() <= 59 && !format!("_{column}").contains("_chk_") {
-        return format!("`{table}_chk_{column}`");
+    if table.len() <= 50 {
+        return format!("`{table}_chk_{number}`");
     }
     let digest = sha256_hexdigest(format!("{table}.{column}").as_bytes());
     let prefix = column.get(..47).unwrap_or(column);
     format!("`{prefix}_{}`", digest.get(..16).unwrap_or(&digest))
+}
+
+/// A column's own CHECK number: 100000000, so that it always has nine digits, plus the first 7
+/// hex digits of SHA-256 of its name.
+fn check_number(column: &Name) -> u32 {
+    let [a, b, c, d, ..] = sha256_digest(column.text.as_bytes());
+    100_000_000 + (u32::from_be_bytes([a, b, c, d]) >> 4)
 }
