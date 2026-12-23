@@ -23,8 +23,13 @@ refused too. A bare `Decimal` declares no digits and adds none, so a sum or
 average of a value that reads one, such as `coalesce(plain, a)`, keeps its
 SQL unless the rest of the value already passes these limits, as it does
 for a `Decimal(60, 0)` field `a`; MySQL can still clamp the SQL it keeps
-where the bare field's own digits pass them. These refusals come after every
-other refusal of a relation and say that no MySQL form exists yet.
+where the digits or the decimal places of the bare field's column make the
+value pass them. The limits hold for MySQL's default
+`div_precision_increment` of 4: a session with a larger one can still get a
+clamped average, and the [language
+page](../language.md#aggregates-and-grouping) says which setting is safe.
+These refusals come after every other refusal of a relation and say that no
+MySQL form exists yet.
 
 For `Decimal` sums and averages PostgreSQL, SQLite and project SQL are
 unchanged.

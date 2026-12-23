@@ -356,7 +356,11 @@ def test_join_rows_and_a_query_input_are_refused() -> None:
         "        v = last(plant, order by id)\n"
     )
 
-    join_hint = "join in one query, then group it in another that reads it with `from`"
+    join_hint = (
+        "select `rn = row_number() window(partition by ... order by ...)` with the "
+        "group keys and its order, then keep the rows with `rn == 1` in another "
+        "query that reads this one with `from`"
+    )
     source_hint = (
         "last reads the `unique(...)` keys of a source: read the source with "
         "`from`, not a table or query"

@@ -135,6 +135,54 @@ def test_file_and_project_lineage_agree_on_one_program(tmp_path: Path) -> None:
     )
 
 
+def test_hops_that_differ_in_their_output_are_two_in_json_and_one_in_text(
+    tmp_path: Path,
+) -> None:
+    """Two paths of one read that pass a table at different outputs stay two hops of it in JSON,
+    where the row a `where` keeps names no output; the text, which prints no output, has one."""
+    program = """shape Order:
+    id: Int
+    amount: Int
+
+source orders: Order = postgres.table("shop.orders")
+
+table pair:
+    from orders
+    where amount > 0
+    select:
+        id
+        key = id
+
+query both:
+    union all:
+        from pair
+        from pair
+
+query later:
+    let x:
+        union all:
+            from pair
+            from pair
+    from x
+    let t = id + key
+    select:
+        s = t
+"""
+    root = str(_project(tmp_path, {"main.pietto": program}))
+    code, document = _json("--project", root)
+    assert code == 0
+    both = next(item for item in document["relations"] if item["name"] == "both")
+    assert [
+        (row["role"], [hop["output"] for hop in row["hops"]]) for row in both["rows"]
+    ] == [("filter", [None]), ("set_branch", ["id", "key"])] * 2
+    code, out, _ = _run("explain", "--lineage", "--project", root)
+    assert code == 0
+    assert (
+        "  s <- computed: orders.id via let t, relation_let x, upstream pair, "
+        "upstream pair, relation_let x\n"
+    ) in out
+
+
 def test_hops_name_the_module_of_an_import(tmp_path: Path) -> None:
     _project(
         tmp_path,

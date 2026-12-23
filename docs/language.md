@@ -808,7 +808,7 @@ and [DuckDB projects](spec/duckdb-arrow-route-v1.md#admission).
 | `max(a, b)`, `min(a, b)` ([Expressions](#expressions)) | `CASE WHEN` of `<`/`>` and `IS NOT NULL`; `Int`, `Decimal`, `Float`, `Text`, `Date`, `Timestamp`, `UUID`, `Bool` | as PostgreSQL; a `Bool` result arrives as an integer 0, 1 or NULL, as every computed `Bool` does on MySQL | `Int`, `Decimal`, `Float`, `Text`, `Date`, `Timestamp`, `UUID` as their comparison and conditional are; `Bool` refused (PIE-B1003) | as PostgreSQL project, except `Date`, refused (PIE-B1003) |
 | `lpad(s, width, fill)` ([Expressions](#expressions)) | `CASE WHEN length(s) >= width THEN s ELSE lpad(...) END`; a literal width outside the signed 32-bit range refused (PIE-S2385 at check) | `CASE WHEN CHAR_LENGTH(s) >= width THEN s ELSE LPAD(...) END` | emitted for a width proven in the signed 32-bit range; refused otherwise (PIE-B1002, PIE-B1004) | direct reads and literals with width proven in 0 to 256 |
 | `add_months(d, n)` ([Expressions](#expressions)) | `d + make_interval(years => 8000, months => n)` in a guard, less 8000 years | `DATE_ADD(d, INTERVAL n MONTH)`, `d` in a guard | emitted; a `None` argument refused (PIE-B1003) | as single-file MySQL for a Date and an integer month offset |
-| `quarter`, `weekday`, `day_of_year`, `iso_year`, `iso_week`, `second`, `microsecond`, `months_between`, `add_months` of a `Timestamp`, `date_trunc` units `quarter`, `week` and `second` ([Expressions](#expressions)) | refused (PIE-B1000) | refused (PIE-B1000) | refused (PIE-B1003 `call_signature_not_admitted`; a unit `date_trunc_unit_not_admitted`) | as PostgreSQL project |
+| `quarter`, `weekday`, `day_of_year`, `iso_year`, `iso_week`, `second`, `microsecond`, `months_between`, `add_months` of a `Timestamp`, `date_trunc` units `quarter`, `week` and `second` ([Expressions](#expressions)) | refused (PIE-B1000) | refused (PIE-B1000) | refused (PIE-B1003 `call_signature_not_admitted`; a unit `date_trunc_unit_not_admitted`; an ORDER BY key `order_expression_not_admitted`; in a JOIN `on` `join_on_expression_not_admitted`) | as PostgreSQL project |
 | `now()` ([Expressions](#expressions)) | `(statement_timestamp() AT TIME ZONE 'UTC')`, in SELECT items and WHERE | `UTC_TIMESTAMP(6)`, in SELECT items and WHERE | emitted, compiled and bound as a template | `UTC_TIMESTAMP(6)` in SELECT items and WHERE, including `date_of(now())` |
 | Always-null numbers, D-12 ([Expressions](#expressions)) | typed NULL casts | typed NULL casts | `Int` arithmetic with `None`; `Float` and `Decimal` refused | as PostgreSQL |
 | `Float` equality ([Float values](#float-values)) | comparisons, GROUP BY and direct-column DISTINCT on one source, set forms in projects only | comparisons and GROUP BY. GROUP BY beside a wide `Text` key may split `-0.0` and `0.0` | comparisons, GROUP BY, DISTINCT, ORDER BY, every set form, window `partition by` and `order by`, `string_agg` order keys and FULL JOIN equalities, also over a window `percent_rank` or `cume_dist` result | comparisons with a literal or header parameter, ordering inequalities, `in` and `not in` (a literal list only when its value or all of its options read no row, a read of a let with `capture` lines only as a SELECT item (since `0.1.12`)), `nullif`, relation ORDER BY, single-column DISTINCT on a finite DOUBLE and every set form, that one also over a window `percent_rank` or `cume_dist` result; `==`, `!=` and `same_value` of two `Float` fields in the qualified same-row, JOIN and `not any(...)` forms, and GROUP BY of one to three keys in the qualified one-source forms, of [Float values](#float-values), and `same_value` in the null-safe JOIN statements of [Expressions](#expressions); the other forms refused (PIE-B1003) |
@@ -3116,13 +3116,15 @@ table name that starts with `sqlite_` on SQLite.
   name is `<table>_chk_<n>`, the form of MySQL's own names, as in
   `tickets_chk_305451189`. It holds the table's name without its namespace,
   and `n` is 100000000 plus the first 7 hexadecimal digits of the SHA-256 of
-  the column's name, or the next number that the change has not given to
-  another column of the table. When `RENAME TABLE` or `ALTER TABLE` renames
-  the table, MySQL puts the new table name into the CHECK's name and keeps the
-  number: after `RENAME TABLE tickets TO tickets_2025` the same change can
+  the column's name, or the next number that no other column of the table
+  holds at that point of the change. When `RENAME TABLE` or `ALTER TABLE`
+  renames the table, MySQL puts the new table name into the CHECK's name and
+  keeps the number: after `RENAME TABLE tickets TO tickets_2025` the same change can
   create `tickets` again. MySQL refuses to give such a table a name of more
   than 50 characters, since the CHECK's name would pass 64 (error 1059 or
-  3507).
+  3507). `CREATE TABLE new LIKE tickets` gives the copy's CHECKs the names
+  `new_chk_1`, `new_chk_2` and so on, so it fails for a name of more than 58
+  characters, 57 with ten or more `Bool` columns (error 3507).
 - In a table whose own name has more than 50 characters, a MySQL CHECK's name
   is instead the column's first 47 characters, `_` and the first 16
   hexadecimal digits of the SHA-256 of the table's name without its namespace,
@@ -3130,9 +3132,12 @@ table name that starts with `sqlite_` on SQLite.
   the table again under its old name in the same schema fails (error 3822)
   until the CHECK is dropped. The same error stops a change that adds a `Bool`
   column whose number an earlier change gave to another column of the table,
-  as happens to one pair of names in 268,435,456. A later change that renames
-  a `Bool` column that an earlier change declared fails on MySQL until its
-  CHECK is dropped (`SHOW CREATE TABLE` lists it).
+  as happens to one pair of names in 268,435,456. On MySQL a later change, or a
+  statement of your own, that renames a `Bool` column that an earlier change
+  declared fails until its CHECK is dropped (`SHOW CREATE TABLE` lists it), and
+  a foreign key on the column cannot have `ON UPDATE CASCADE`, `ON UPDATE SET
+  NULL` or `ON DELETE SET NULL` (error 3823), as for any column that a CHECK
+  reads.
 - On MySQL, adding a `Bool` column, and renaming a `Bool` column that the
   change declared, copy the table to check its rows against the CHECK and
   block writes to it until they finish (`ALGORITHM=COPY`, `LOCK=SHARED`).
@@ -5480,8 +5485,8 @@ SELECT item `call_signature_not_admitted` or, for a unit,
 `select_expression_not_admitted` on DuckDB and `expression_not_admitted`
 on SQLite, and elsewhere the detail that position gives, such as
 `filter_predicate_not_admitted` in a DuckDB WHERE, `order_key_not_admitted` in
-a SQLite ORDER BY or `order_expression_not_admitted` in a
-PostgreSQL or MySQL ORDER BY.
+a SQLite ORDER BY, or `order_expression_not_admitted` in the ORDER BY and
+`join_on_expression_not_admitted` in the JOIN `on` of PostgreSQL and MySQL.
 
 A `def lpad` or `def add_months` is PIE-S2398 with a suggestion to rename it
 (see the def section), and a `constraint` or `derive` of either name no longer
@@ -7216,47 +7221,59 @@ target-native DECIMAL form. `avg` remains without a cast except over `Int`. A
 of a `Decimal`, like a MySQL division with a `Decimal` operand, keeps
 `div_precision_increment` more decimal places than its argument: 4 by default,
 so the average of `0.01`, `0.01` and `0.02` is `0.013333` where PostgreSQL
-gives `0.01333333333333333333`. `SET SESSION div_precision_increment = 30`,
-its largest value, gives at least PostgreSQL's 20 places here. The
-`mysql_rows` route sets only the session's time zone and transaction, so it
-runs with the server's setting. `avg(Int)` is a `Float` average on both
-targets: as in project SQL, its argument is cast before averaging (PostgreSQL
-`AVG(CAST(x AS double precision))`, MySQL `AVG(CAST(x AS DOUBLE))`), so the
-target returns a binary64 average instead of its own decimal one.
+gives `0.01333333333333333333`. `SET SESSION div_precision_increment = 18`
+gives PostgreSQL's 20 places here. A larger setting, up to 30, can give a
+wrong value: MySQL keeps at most 65 digits of an average that it stores (over
+a window, or in a CTE, a derived table or a UNION ALL) and clamps a larger one
+without an error. Values with at most 35 digits before the point are safe at
+every setting; for others the setting and their digits together must not pass
+65, so it is at most 27 for a `Decimal(38, 2)`. A division that MySQL stores
+counts the divisor's decimal places too. The `mysql_rows` route sets only the
+session's time zone and transaction, so it runs with the server's setting.
+`avg(Int)` is a `Float` average on both targets: as in project SQL, its
+argument is cast before averaging (PostgreSQL `AVG(CAST(x AS double
+precision))`, MySQL `AVG(CAST(x AS DOUBLE))`), so the target returns a
+binary64 average instead of its own decimal one.
 
 MySQL keeps a `DECIMAL` that it stores in at most 65 digits and clamps a
 larger one without an error: the running total of a grouped `SUM` or `AVG`, a
 window `SUM`, a `SUM` that a CTE, a derived table or a UNION ALL holds, and an
 `AVG`, which has 4 more decimal places than its values. Fewer than 2^63 values
 of at most 46 digits always sum within 65, and an average of values of at most
-61 digits stays within it. So a single-file MySQL `sum` of a `Decimal` whose
-argument has more than 46 digits, with or without `group by` and over a
-window, and a grouped `avg` of one are refused with PIE-B1000, as are an `avg`
-without `group by` and a window `avg` of one with more than 61 digits, and a
-statement that reads a relation with such a sum or average. The argument has
-the `p` digits of a `Decimal(p, s)` field, also through a type alias, 19 for
-an `Int` field, another `Int` call such as `len`, an `Int` `/`, which MySQL
-writes as `DIV`, and a rank such as `rank()`, and as many as an integer
-literal writes. `a * b` has the digits of both sides, `a + b` and `a - b` one
-more than the wider integer part plus the larger scale, and `a % b` the
-narrower integer part plus the larger scale. A `coalesce`, a conditional, and
-a `lag` or `lead` with its default have the widest integer part plus the
-largest scale of their values, where `None` adds nothing. A unary `-`, `abs`,
-`nullif`, `first_value`, `last_value` and `nth_value` have the digits of their
-(first) value, and `round(x, n)` keeps those of `x` when `n` is at least its
-scale, else it has one more integer digit at scale `n`, or 0 for a negative
-`n`. A column of another relation has the digits of the expression that writes
-it, where a `sum` has 19 more than its argument, an `avg` 4 more digits and
-scale, as MySQL's default `div_precision_increment` gives it, a `min` or `max`
-those of its argument, and a `count`, also `count_distinct(a, b)` and `sum(1
-for o in group if t)`, 19. A window `sum` over grouped rows of a grouped `sum`
-counts that sum's argument instead, since its totals are sums of rows. A bare
-`Decimal` field declares no digits and adds none: a sum or average of a value
-that reads one, such as `coalesce(plain, a)`, is refused when the rest of the
-value already passes these limits, as for a `Decimal(60, 0)` field `a`, and
-otherwise keeps its SQL, which MySQL still clamps where the bare field's own
-digits pass them. A sum or average of a value of any other kind is refused
-with PIE-B1000.
+61 digits stays within it. These limits, and those below, hold for the default
+`div_precision_increment` of 4, since Pietto does not see the session's: at a
+setting of `n` a stored average needs values of at most 65 - `n` digits, and a
+`sum` or `avg` of averages needs averages of values of at most 46 - `n`. So a
+single-file MySQL `sum` of a `Decimal` whose argument has more than 46 digits,
+with or without `group by` and over a window, and a grouped `avg` of one are
+refused with PIE-B1000, as are an `avg` without `group by` and a window `avg`
+of one with more than 61 digits, and a statement that reads a relation with
+such a sum or average. The argument has the `p` digits of a `Decimal(p, s)`
+field, also through a type alias, 19 for an `Int` field, another `Int` call
+such as `len`, an `Int` `/`, which MySQL writes as `DIV`, and a rank such as
+`rank()`, and as many as an integer literal writes. `a * b` has the digits of
+both sides, `a + b` and `a - b` one more than the wider integer part plus the
+larger scale, and `a % b` the narrower integer part plus the larger scale. A
+`coalesce`, a conditional, and a `lag` or `lead` with its default have the
+widest integer part plus the largest scale of their values, where `None` adds
+nothing. A unary `-`, `abs`, `nullif`, `first_value`, `last_value` and
+`nth_value` have the digits of their (first) value, and `round(x, n)` keeps
+those of `x` when `n` is at least its scale, else it has one more integer
+digit at scale `n`, or 0 for a negative `n`. A column of another relation has
+the digits of the expression that writes it, where a `sum` has 19 more than
+its argument, an `avg` 4 more digits and scale, as MySQL's default
+`div_precision_increment` gives it, a `min` or `max` those of its argument,
+and a `count`, also `count_distinct(a, b)` and `sum(1 for o in group if t)`,
+19. A window `sum` over grouped rows of a grouped `sum` counts that sum's
+argument instead, since its totals are sums of rows. A bare `Decimal` field
+declares no digits and adds none: a sum or average of a value that reads one,
+such as `coalesce(plain, a)`, is refused when the rest of the value already
+passes these limits, as for a `Decimal(60, 0)` field `a`, and otherwise keeps
+its SQL. MySQL still clamps such a sum or average where the digits or the
+decimal places of the bare field's column make the value pass them, as
+`coalesce(plain, a)` does for a `Decimal(46, 0)` field `a` when the column of
+`plain` is a `DECIMAL(25, 15)`. A sum or average of a value of any other kind
+is refused with PIE-B1000.
 
 `stddev(x)` and `variance(x)` are the sample standard deviation and variance,
 as Python's `statistics.stdev` and `statistics.variance` (pandas `std()` and
@@ -7432,8 +7449,10 @@ also the JSON `suggestion`; a call without `order by` is PIE-S2104 ``expected OR
 BY key; a group's rows have no order: write `first(x, order by k, id)` ``. A
 generator argument (`first(o.x for o in group)`) is PIE-S2334 ``first takes no
 generator; write `first(x, order by k, id)` ``, and over JOIN rows the call is
-PIE-S2334 ``first over JOIN rows is not available yet; join in one query, then group
-it in another that reads it with `from` ``. A call with an error inside it, such as
+PIE-S2334 ``first over JOIN rows is not available yet; select `rn = row_number()
+window(partition by ... order by ...)` with the group keys and its order, then keep
+the rows with `rn == 1` in another query that reads this one with `from` `` (`last`:
+`its order reversed`). A call with an error inside it, such as
 an unknown field of a key, reports that error alone, in a single file and a project
 alike. With a `window`, an internal `order by` is the one PIE-S2104 ``Internal ORDER
 BY is not supported in a window; for one value per group, drop the `window(...)` ``,

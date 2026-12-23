@@ -99,6 +99,9 @@ impl Item {
         line.push_str(self.detail);
         line.push_str(": ");
         line.push_str(&self.note);
+        if self.detail == "source_column_missing" && !self.related.is_empty() {
+            line.push_str(&format!(": {}", self.related.join(", ")));
+        }
         line
     }
 }
@@ -122,7 +125,7 @@ impl<'s> Unmapped<'s> {
     }
 
     /// Lists each relation's columns on its first `source_column_missing` item of `items`, whose
-    /// note says so.
+    /// note says so when there are any.
     pub(crate) fn list(mut self, items: &mut [Item]) {
         for item in items.iter_mut() {
             if item.detail == "source_column_missing"
@@ -135,7 +138,9 @@ impl<'s> Unmapped<'s> {
                     .filter(|c| !common.contains(c.name.as_str()))
                     .map(|c| c.name.clone())
                     .collect();
-                item.note.push_str("; its unmapped columns are related");
+                if !item.related.is_empty() {
+                    item.note.push_str("; its unmapped columns are related");
+                }
             }
         }
     }

@@ -212,7 +212,8 @@ routes read it. It exits 0 when there is
 nothing to report, 1 with findings and 2 on an input error. `--format json`
 prints `{"format": "pietto.contract-check.v1", "ok", "dialect", "contract",
 "snapshot", "diagnostics", "errors", "findings": [...]}` with items of the
-review shape; the text format prints one line per finding.
+review shape; the text format prints one line per finding, which ends with the
+`related` columns of a `source_column_missing`.
 
 | Detail | The snapshot shows |
 |---|---|

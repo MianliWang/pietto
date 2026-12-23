@@ -69,7 +69,19 @@ def test_drift_is_reported_field_by_field(tmp_path: Path):
     assert text.code == 1 and text.err == b""
     assert text.text.splitlines()[0] == (
         "main.pietto: source region: field r_comment: source_column_missing: public.region has "
-        "no column r_comment; its unmapped columns are related"
+        "no column r_comment; its unmapped columns are related: r_note"
+    )
+
+    def only_missing(document: dict) -> None:
+        region = contract.relation(document, "public", "region")
+        region["columns"] = [c for c in region["columns"] if c["name"] != "r_comment"]
+
+    gone = contract.write_snapshot(tmp_path, "postgres", only_missing, name="gone.json")
+    (item,) = contract.check(root, gone, "--format", "json").json["findings"]
+    assert (item["detail"], item["related"], item["note"]) == (
+        "source_column_missing",
+        [],
+        "public.region has no column r_comment",
     )
 
 

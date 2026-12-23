@@ -38,7 +38,14 @@ over any JOIN rows: alone or inside a composition, such a call is PIE-S2334
 that error alone (`first("x", order by k)` was PIE-S2315 and PIE-S2381).
 Before, a plain `first` or `last` over JOIN rows that may repeat its rows
 reported PIE-S2381, whose remedy of matching a key in `on` could not admit
-it.
+it. The hint of that PIE-S2334 now names a route that works in files and
+projects: number the rows with `rn = row_number() window(partition by ...
+order by ...)` and keep those with `rn == 1` in another query. It named a
+second query that groups the joined rows, which PIE-S2104 then refused, since
+no `unique(...)` key proves the order over a query.
 
-Projects do not change: they already refused an aggregate inside a
-composition that a JOIN may repeat, with PIE-S2333.
+Projects already refused an aggregate inside a composition that a JOIN may
+repeat, with PIE-S2333. They now give no fan-out remedy for a `first` or
+`last` that is itself a select item either: PIE-S2334 stands without the
+PIE-S2333 beside it, and a mixed projection reports PIE-S2312 without a
+PIE-S2381 at such a call.

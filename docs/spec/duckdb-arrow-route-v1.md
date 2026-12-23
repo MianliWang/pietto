@@ -162,8 +162,9 @@ JOIN stage that reads such a stage is written `AS MATERIALIZED` too, so
 that DuckDB keeps the written join order there. DuckDB inlines every other
 stage. Each stage selects only the columns that a later stage reads, in
 their order, or its first column when no later stage reads one. A stage
-with `select distinct` or with an `order by` of a value that its `select`
-computes, a set operation other than `union all` and a VALUES source keep
+with `select distinct` or with an `order by` of arithmetic or a call that its
+own `select` computes, not of a window, an aggregate or a `let` that an earlier
+stage computes, a set operation other than `union all` and a VALUES source keep
 all their columns. A repeated reference gets its own binding. The same
 source, width, node and SQL size limits still apply. A backward asof JOIN
 can join the rows of an earlier table or query, such as the first delivery
@@ -268,8 +269,9 @@ are refused before DuckDB can choose a common type.
   `day_of_year`, `iso_year`, `iso_week`, `second` and `microsecond`,
   `months_between`, `add_months` of a `Timestamp` and the `quarter`, `week`
   and `second` units, are `select_expression_not_admitted`, in a `where`
-  `filter_predicate_not_admitted` and as an `order by` key
-  `order_key_not_admitted`.
+  `filter_predicate_not_admitted`, as an `order by` key
+  `order_key_not_admitted` and in a JOIN `on` `query_shape_not_admitted`. The
+  last three hold for `year` and the other calls that a `select` takes too.
   `add_months(day, n)` shifts by an integral
   number of calendar months and clamps the day at month end. DuckDB's own
   dates go on past both ends of Pietto's, so a check, whose `error()` message

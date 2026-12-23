@@ -625,7 +625,9 @@ def test_count_and_set_insensitive_aggregates_are_exempt(fanout: JoinScript) -> 
     ]
 
 
-def test_first_and_last_keep_their_own_join_refusal() -> None:
+def test_first_and_last_keep_their_own_join_refusal(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     """A single file refuses `first` and `last` over any JOIN rows with
     PIE-S2334, so the fan-out rule does not judge them: alone or inside a
     composition, over JOIN rows that may repeat them or not, each is that
@@ -652,7 +654,17 @@ query ordered_matched:
         e = coalesce(first(orders.amount, order by orders.id), 0)
 """
     )
-    hint = "join in one query, then group it in another that reads it with `from`"
+    hint = (
+        "select `rn = row_number() window(partition by ... order by ...)` with the "
+        "group keys and its order{}, then keep the rows with `rn == 1` in another "
+        "query that reads this one with `from`"
+    )
+
+    def refused(call: str) -> str:
+        name = call.split("(")[0]
+        order = " reversed" if name == "last" else ""
+        return f"{name} over JOIN rows is not available yet; {hint.format(order)}"
+
     found = sorted(
         (item.location.line, item.location.column, item.code, item.message)
         for item in check(source, "ordered.pietto").diagnostics
@@ -662,7 +674,7 @@ query ordered_matched:
             (
                 *_at(query, call, source),
                 "PIE-S2334",
-                f"{call.split('(')[0]} over JOIN rows is not available yet; {hint}",
+                refused(call),
             )
             for query, call in (
                 ("ordered_repeated", "first(r.label"),
@@ -680,6 +692,32 @@ query ordered_matched:
             )
         ]
     )
+    # A project states no fan-out remedy for a call that no remedy admits.
+    project = _check(
+        tmp_path,
+        capsys,
+        {
+            "main.pietto": _FANOUT_SOURCE.split("query named_customers:")[0]
+            + """query mixed:
+    from orders
+    let r = regions
+    cross join r
+    select:
+        label = r.label
+        a = first(r.id, order by r.id)
+query alone:
+    from orders
+    let r = regions
+    cross join r
+    group by r.label
+    select:
+        label = r.label
+        a = last(r.id, order by r.id)
+"""
+        },
+    )
+    assert [item[0] for item in project] == ["PIE-S2312", "PIE-S2334"]
+    assert project[1][4] == refused("last")
 
 
 _COMPOSED_SOURCE = (
@@ -816,16 +854,18 @@ def test_ordered_value_key_cannot_prove_the_value_is_not_repeated(
         + "query q:\n    from customers\n    let r = regions\n"
         "    inner join r on customer_region(customers, r)\n"
         "    group by customers.region_id\n"
-        f"    select value = {function}(r.label, order by customers.id)\n"
+        f'    select value = coalesce({function}(r.label, order by customers.id), "")\n'
     )
     # A single file refuses the call over any JOIN rows, without the fan-out
     # rule (test_first_and_last_keep_their_own_join_refusal); a project's rule
     # does not read the order key as the value's input either.
     assert [item.code for item in check(source).diagnostics] == ["PIE-S2334"]
-    assert [item[0] for item in _check(tmp_path, capsys, {"main.pietto": source})] == [
+    ((code, *_, message),) = _check(tmp_path, capsys, {"main.pietto": source})
+    clause = _repeated("JOIN r", _match("customers"))
+    assert (code, message) == (
         "PIE-S2333",
-        "PIE-S2334",
-    ]
+        f"Project relation semantic completion is unavailable: q (a{clause[1:]})",
+    )
 
 
 # Where both modes refuse an aggregate for fan-out, the single-file message is

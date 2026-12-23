@@ -21,7 +21,9 @@ SELECT item is `call_signature_not_admitted` or
 on SQLite; in WHERE, ORDER BY or a window it is the detail of that position.
 
 A wrong argument is PIE-S2104, which names the position and both types, and
-a `Date` beside a `Timestamp` in `months_between` names `date_of(ts)`. A SQL
+a `Date` beside a `Timestamp` in `months_between` names `date_of(ts)`. An
+aggregate over such a call reports it too: `count(year(None + n))` of an `Int`
+`n` was PIE-S2315, which says nothing of the argument's type. A SQL
 or pandas spelling of a part is PIE-S2103 with a hint, also the JSON
 `suggestion`, that names the Pietto part: `dayofweek`, `day_of_week`, `dow`
 and `isodow` name `weekday(x)`, `weekofyear` and `week` name `iso_week(x)`,

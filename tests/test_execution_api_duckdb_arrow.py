@@ -2801,6 +2801,10 @@ STAGED_ROWS = {
         set_read_in_part("except all"),
         [{"ok": ok} for ok, _ in _BY_ID - _BY_AMOUNT],
     ),
+    "intersect_all": (
+        set_read_in_part("intersect all"),
+        [{"ok": ok} for ok, _ in _BY_ID & _BY_AMOUNT],
+    ),
     "ordered_by_fields": (
         _TOP
         + "    select id, amount, note\n    order by amount desc, id\n"

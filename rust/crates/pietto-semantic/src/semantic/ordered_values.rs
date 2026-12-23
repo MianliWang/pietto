@@ -197,16 +197,25 @@ pub fn ordered_value_reported(ast: &Ast, call: Id<CallExpr>, reported: &[Arc<Dia
 }
 
 /// py: `semantic/ordered_values.py:156` — PIE-S2334 at a `first` or `last`
-/// over JOIN rows: its proof reads the `unique(...)` keys of one source.
+/// over JOIN rows: its proof reads the `unique(...)` keys of one source, so
+/// no `first` over a query that joins has one either, and the hint numbers
+/// the rows instead.
 pub fn ordered_value_join_diagnostic(ast: &Ast, call: Id<CallExpr>) -> Arc<Diagnostic> {
+    let name = call_name(ast, call);
+    let order = if name == "last" {
+        "its order reversed"
+    } else {
+        "its order"
+    };
     _diagnostic(
         ast,
         Expr::CallExpr(call),
-        &format!(
-            "{} over JOIN rows is not available yet",
-            call_name(ast, call)
-        ),
-        Some("join in one query, then group it in another that reads it with `from`"),
+        &format!("{name} over JOIN rows is not available yet"),
+        Some(&format!(
+            "select `rn = row_number() window(partition by ... order by ...)` with the group keys \
+             and {order}, then keep the rows with `rn == 1` in another query that reads this one \
+             with `from`"
+        )),
         "PIE-S2334",
     )
 }

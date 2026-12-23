@@ -62,8 +62,8 @@ impl Target<'_> {
         }
     }
 
-    /// MySQL's Bool CHECK, under the first number from the column's own that the change has not
-    /// given to another column of the table.
+    /// MySQL's Bool CHECK, under the first number from the column's own that no other column of the
+    /// table holds at this point of the change.
     fn bool_check(&self, table: &Relation, column: &Name, checks: &mut Checks) -> String {
         let mut key = (self.table(table), check_number(column));
         while checks.contains_key(&key) {

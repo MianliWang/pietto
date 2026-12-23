@@ -10,11 +10,11 @@
 //! authored read the walk does not place, is a defect of this builder: the build fails with
 //! [`Incomplete`], never with a partial document.
 //!
-//! A value or row names its leaf and the hops of its paths in the relation's own text, ending
-//! with the hop into the table or query it reads; the path inside that relation is its own, at
-//! the output the hop names, so every hop is reachable by reference. Paths of one read to one
-//! leaf with one transform are one value, so the document grows with the program, not with the
-//! number of paths through it.
+//! A value or row names its leaf and the hops of its paths in the relation's own text, each path
+//! ending with the hop into the table or query it reads; the path inside that relation is its own,
+//! at the output the hop names, so every hop is reachable by reference. Paths of one read to one
+//! leaf with one transform are one value with the hops of each, so the document grows with the
+//! program, not with the number of paths through it.
 //!
 //! Emission needs only which source fields each output's value reads. The same walk answers
 //! that alone ([`LineageBuilder::field_sets`]): each relation's sets are built once and shared by

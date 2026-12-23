@@ -505,6 +505,15 @@ def test_a_null_number_fits_beside_numbers_as_the_database_reads_it(
         ("add_months(day, None + 1.5)", "add_months", 2, "Int", "Float"),
         ("add_months(at, None + 1.5)", "add_months", 2, "Int", "Float"),
         ("add_months(None / d, 1)", "add_months", 1, "Date or Timestamp", "numeric"),
+        ("year(None + n)", "year", 1, "Date or Timestamp", "Int"),
+        ("quarter(None / d)", "quarter", 1, "Date or Timestamp", "numeric"),
+        (
+            "months_between(day, None + n)",
+            "months_between",
+            2,
+            "Date or Timestamp",
+            "Int",
+        ),
     ],
 )
 def test_aggregate_keeps_the_scalar_error_from_typed_null_arithmetic(
@@ -639,6 +648,7 @@ def test_unknown_row_null_arithmetic_checks_only_the_aggregate_form(
         'substr("x", None + n, 1)',
         'replace(n, None + n, "x")',
         "trim(None + n, n)",
+        "months_between(n, None + n)",
         'abs("x" if (None + n is None) else "y")',
         "trim(d / 2)",
         "trim(abs(d / 2))",

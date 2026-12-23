@@ -1752,7 +1752,7 @@ pub fn _fanout_cause(
     }) else {
         return Ok(String::new());
     };
-    let risky = _fanout_linkages(&aggregation);
+    let risky = _fanout_linkages(ast, &aggregation);
     let clause = if risky.is_empty() {
         _REPEATED_ROWS.to_owned()
     } else {
@@ -1771,18 +1771,28 @@ pub fn _fanout_cause(
 }
 
 /// py: `_project/project_completed_semantics.py:1260`. The aggregates that may read rows a
-/// JOIN repeats, in SELECT order.
+/// JOIN repeats, in SELECT order, but for a `first` or `last` that is a SELECT item: it is
+/// PIE-S2334 over any JOIN rows (`ordered_value_facts`), so no remedy named here admits it.
 pub fn _fanout_linkages(
+    ast: &pietto_ast::ast_nodes::Ast,
     aggregation: &std::sync::Arc<
         crate::_project::project_joined_aggregation::ProjectNonConcreteJoinedAggregation,
     >,
 ) -> Vec<
     std::sync::Arc<crate::_project::project_joined_aggregation::ProjectJoinedAggregateGrainLinkage>,
 > {
+    use pietto_ast::ast_nodes::Expr;
+    use pietto_semantic::semantic::aggregates::ORDERED_VALUE_AGGREGATE_NAMES;
+
     aggregation
         .grain_linkages
         .iter()
-        .filter(|linkage| !linkage.multiplicity_exposures.is_empty())
+        .filter(|linkage| {
+            let aggregate = &linkage.aggregate;
+            !linkage.multiplicity_exposures.is_empty()
+                && !(ORDERED_VALUE_AGGREGATE_NAMES.contains(&aggregate.function_name.as_str())
+                    && ast.get(aggregate.item).expression == Expr::CallExpr(aggregate.call))
+        })
         .cloned()
         .collect()
 }
@@ -1909,7 +1919,7 @@ pub fn _mixed_aggregate_diagnostics(
     let linkages = if read_fails {
         Vec::new()
     } else {
-        _fanout_linkages(&aggregation)
+        _fanout_linkages(ast, &aggregation)
     };
     let mut reported: Vec<Arc<Diagnostic>> = linkages
         .iter()

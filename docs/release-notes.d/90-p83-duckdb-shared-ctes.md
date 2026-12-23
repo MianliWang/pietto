@@ -10,13 +10,17 @@ later stages read it two or more times, or when it is a JOIN stage that
 reads such a stage, which keeps its written join order; DuckDB inlines the
 others. Each stage also selects only the columns that a later stage reads,
 or its first column when none is read. A stage with `select distinct` or
-with an `order by` of a value that its `select` computes, a set operation
-other than `union all` and a VALUES source keep all their columns.
+with an `order by` of arithmetic or a call that its own `select` computes, a
+set operation other than `union all` and a VALUES source keep all their
+columns.
 
 The SQL of staged DuckDB statements changes, and its node count and size
-fall. Rows and diagnostics do not change, but for two cases. The limits on
+fall. Rows and diagnostics do not change, but for three cases. The limits on
 nodes, SQL bytes and artifact bytes apply to the statement as written, so a
-staged statement that was just over one of them can now emit. And a
+staged statement that was just over one of them can now emit. A staged
+statement that ran out of the route's 1 GiB of memory (PIE-R3003
+`OutOfMemoryException`) or of its `seconds` (PIE-R3001) can now return its
+rows, since DuckDB no longer stores each JOIN stage whole. And a
 statement that failed with PIE-R3003 only on a check of a value that no
 result row needs can now return its rows: for example a value of a stage
 that the next stage only counts, or of a row that a later `where` or

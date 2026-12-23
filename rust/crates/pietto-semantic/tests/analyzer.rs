@@ -358,6 +358,17 @@ fn outer_join_diagnostics(dump: &str, cell: &str, lines: &[&str]) -> Option<Vec<
     Some(kept)
 }
 
+/// The PIE-S2334 of a `first` over JOIN rows names a route that works: no `first` over a query
+/// that joins has the unique key that its order needs, but `row_number()` needs none.
+fn first_over_join_diagnostics(dump: &str, cell: &str, lines: &[&str]) -> Option<Vec<String>> {
+    if dump != "inline/8b330852195b82ce.pietto.ast.json" || cell != "A z" {
+        return None;
+    }
+    let old = "join in one query, then group it in another that reads it with `from`";
+    let new = "select `rn = row_number() window(partition by ... order by ...)` with the group keys and its order, then keep the rows with `rn == 1` in another query that reads this one with `from`";
+    Some(lines.iter().map(|line| line.replace(old, new)).collect())
+}
+
 /// These single-file cells gained direct-column DISTINCT. Only the named
 /// clause changes: one inline script has a second, still ineligible DISTINCT.
 fn distinct_diagnostics(dump: &str, cell: &str, lines: &[&str]) -> Option<Vec<String>> {
@@ -519,7 +530,8 @@ fn analyzer_matches_the_oracle() {
             want.sort_unstable();
             let revised = distinct_diagnostics(dump, cell, &want)
                 .or_else(|| composed_fanout_diagnostics(dump, cell, &want))
-                .or_else(|| outer_join_diagnostics(dump, cell, &want));
+                .or_else(|| outer_join_diagnostics(dump, cell, &want))
+                .or_else(|| first_over_join_diagnostics(dump, cell, &want));
             if let Some(lines) = &revised {
                 want = lines.iter().map(String::as_str).collect();
             }

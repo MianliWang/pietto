@@ -2,6 +2,7 @@
 catalog facts it proves are the ones each target enforces."""
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -238,3 +239,33 @@ def test_a_snapshot_lists_each_relation_once(tmp_path: Path):
     )
     assert run.json["errors"][0]["kind"] == "snapshot_format_mismatch"
     assert "public.region is listed twice" in run.json["errors"][0]["message"]
+
+
+def test_the_postgresql_query_reads_the_recorded_catalog(tmp_path: Path):
+    """The query that `snapshot-query` prints, run by the pinned PostgreSQL 18.6 over the DDL of
+    the recorded relations, returns their snapshot. Only where engine-slot postgres holds a slot."""
+    import _pietto_target_conformance_resources as resources
+
+    suffix = os.environ.get("PIETTO_ENGINE_SLOT_POSTGRES_SUFFIX")
+    if not suffix:
+        pytest.skip("no PostgreSQL: run under engine-slot postgres")
+    expected = contract.snapshot("postgres")
+    expected["relations"] = [
+        r for r in expected["relations"] if r["namespace"] != "public"
+    ]
+    schemas = ("--schema", "extra", "--schema", "o'dd\\sch")
+    query = cli.run("contract", "snapshot-query", "--dialect", "postgres", *schemas)
+    assert query.code == 0
+    pins = json.loads((Path(__file__).parent / "phase66_target_pins.json").read_text())
+    postgres = resources.Resources("postgres", pins["targets"]["postgres"], tmp_path)
+    postgres.name += suffix  # engine-slot's containers carry the slot's suffix
+    postgres.network_name = postgres.name + "-network"
+    try:
+        postgres.acquire()
+        with postgres.manager.cursor() as cursor:
+            cursor.execute((contract.FIXTURES / "extra.postgres.sql").read_bytes())
+            ((text,),) = cursor.execute(query.out).fetchall()
+    finally:
+        cleanup = postgres.cleanup()["status"]
+    assert cleanup == "success"
+    assert (json.loads(text) if isinstance(text, str) else text) == expected

@@ -5851,13 +5851,13 @@ pub fn null_arithmetic_argument_diagnostics(
         {
             continue;
         }
-        let Some(signature) = builtin_call_signature(ast, shadows, call) else {
+        let arguments = &ast.get(call).arguments;
+        let signature = builtin_call_signature(ast, shadows, call);
+        let Some(parameters) = _number_parameters(&_callee_name(ast, call), signature.as_deref())
+            .filter(|parameters| parameters.len() == arguments.len())
+        else {
             continue;
         };
-        let arguments = &ast.get(call).arguments;
-        if arguments.len() != signature.parameter_types.len() {
-            continue;
-        }
         let argument_types: Vec<Arc<ValueType>> = arguments
             .iter()
             .map(|argument| value_types.get(argument).cloned().unwrap_or_else(unknown))
@@ -5869,17 +5869,15 @@ pub fn null_arithmetic_argument_diagnostics(
         }
         // The signature and parameters that typed the call, so that the error found is the
         // reported one.
-        let signature = _overload_signature(ast, signature, &argument_types, type_expansions);
-        let mismatch =
-            _builtin_argument_mismatch(ast, call, &signature, &argument_types, type_expansions)
-                .or_else(|| {
-                    _number_argument_mismatch(
-                        ast,
-                        call,
-                        &argument_types,
-                        &_number_parameters(&signature.name, Some(signature.as_ref()))?,
-                    )
-                });
+        let mismatch = match signature {
+            Some(signature) => {
+                let signature =
+                    _overload_signature(ast, signature, &argument_types, type_expansions);
+                _builtin_argument_mismatch(ast, call, &signature, &argument_types, type_expansions)
+            }
+            None => _calendar_argument_mismatch(ast, call, &argument_types, type_expansions),
+        }
+        .or_else(|| _number_argument_mismatch(ast, call, &argument_types, &parameters));
         if let Some((position, diagnostic)) = mismatch
             && reported_errors.contains(&diagnostic)
             && reads_typed_null_arithmetic(arguments[position - 1])
@@ -6950,22 +6948,50 @@ pub fn _civil_date_part_value_type(
         ));
         return unknown();
     }
-    let argument_type = &argument_types[0];
-    if !(_is_canonical_builtin(ast, argument_type, "Date", type_expansions)
-        || _is_canonical_builtin(ast, argument_type, "Timestamp", type_expansions))
+    if let Some((_, mismatch)) =
+        _calendar_argument_mismatch(ast, expression, argument_types, type_expansions)
     {
-        diagnostics.push(_call_diagnostic(
-            ast,
-            expression,
-            "PIE-S2104",
-            &format!(
-                "Invalid argument type for function {name} at position 1: expected Date or Timestamp, got {}",
-                argument_type.resolved_type.name
-            ),
-        ));
+        diagnostics.push(mismatch);
         return unknown();
     }
-    _builtin_value_type("Int", argument_type.nullability)
+    _builtin_value_type("Int", argument_types[0].nullability)
+}
+
+/// The `Date` or `Timestamp` that `argument_type` is.
+fn _civil_name(
+    ast: &Ast,
+    argument_type: &Arc<ValueType>,
+    type_expansions: Option<&TypeExpansions>,
+) -> Option<&'static str> {
+    ["Date", "Timestamp"]
+        .into_iter()
+        .find(|name| _is_canonical_builtin(ast, argument_type, name, type_expansions))
+}
+
+/// The first argument of a calendar part or `months_between` that has another type than the
+/// `Date` or `Timestamp` each argument is, at its position from 1.
+fn _calendar_argument_mismatch(
+    ast: &Ast,
+    expression: Id<CallExpr>,
+    argument_types: &[Arc<ValueType>],
+    type_expansions: Option<&TypeExpansions>,
+) -> Option<(usize, Arc<Diagnostic>)> {
+    let index = argument_types.iter().position(|argument_type| {
+        argument_type.kind == ValueTypeKind::Known
+            && _civil_name(ast, argument_type, type_expansions).is_none()
+    })?;
+    let diagnostic = _call_diagnostic(
+        ast,
+        expression,
+        "PIE-S2104",
+        &format!(
+            "Invalid argument type for function {} at position {}: expected Date or Timestamp, got {}",
+            _callee_name(ast, expression),
+            index + 1,
+            argument_types[index].resolved_type.name
+        ),
+    );
+    Some((index + 1, diagnostic))
 }
 
 /// `months_between(a, b)`, the largest whole `n` with `add_months(a, n) <= b`: an Int of two
@@ -6990,25 +7016,11 @@ pub fn _months_between_value_type(
         ));
         return unknown();
     }
-    let civil = |argument_type: &Arc<ValueType>| {
-        ["Date", "Timestamp"]
-            .into_iter()
-            .find(|name| _is_canonical_builtin(ast, argument_type, name, type_expansions))
-    };
-    for (index, argument_type) in argument_types.iter().enumerate() {
-        if argument_type.kind == ValueTypeKind::Known && civil(argument_type).is_none() {
-            diagnostics.push(_call_diagnostic(
-                ast,
-                expression,
-                "PIE-S2104",
-                &format!(
-                    "Invalid argument type for function months_between at position {}: expected Date or Timestamp, got {}",
-                    index + 1,
-                    argument_type.resolved_type.name
-                ),
-            ));
-            return unknown();
-        }
+    if let Some((_, mismatch)) =
+        _calendar_argument_mismatch(ast, expression, argument_types, type_expansions)
+    {
+        diagnostics.push(mismatch);
+        return unknown();
     }
     let (start, stop) = (&argument_types[0], &argument_types[1]);
     if start.kind == ValueTypeKind::Unknown || stop.kind == ValueTypeKind::Unknown {
@@ -7018,6 +7030,7 @@ pub fn _months_between_value_type(
             _builtin_value_type("Int", EffectiveNullability::Unknown)
         };
     }
+    let civil = |argument_type| _civil_name(ast, argument_type, type_expansions);
     if civil(start) != civil(stop) {
         diagnostics.push(_call_diagnostic(
             ast,

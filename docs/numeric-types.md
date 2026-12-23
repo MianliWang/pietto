@@ -137,7 +137,9 @@ target's result type when saving or transferring this value.
   [Aggregates and grouping](language.md#aggregates-and-grouping) states and
   refuses a sum of one that it does not count. A bare `Decimal` adds no
   digits, so a sum of a value that reads one keeps its `SUM` unless the rest
-  of the value already passes precision 46.
+  of the value already passes precision 46. MySQL can still clamp that sum
+  where the digits or the decimal places of the bare field's column take the
+  value past it.
 - DuckDB uses `Decimal(38, s)`. Even if the final value fits, an
   intermediate sum can overflow and fail the query. Equal-precision,
   equal-scale Decimal fields can also serve as equality keys in
@@ -174,7 +176,12 @@ SELECT MIN(amount) / 3 AS third, AVG(amount) AS mean FROM payments
 On MySQL, check `SELECT @@SESSION.div_precision_increment` in the session
 running the report: a Decimal `AVG` or division keeps that many more decimal
 places than its argument, 4 by default. `SET SESSION div_precision_increment
-= 30`, its largest value, gives at least PostgreSQL's places in the table.
+= 18` gives PostgreSQL's places in the table. Do not simply take 30, the
+largest value: MySQL keeps at most 65 digits of an average or a quotient that
+it stores (over a window, or in a CTE, a derived table or a UNION ALL) and
+clamps a larger one to a wrong value without an error. The setting, the digits
+of the values and, in a division, the decimal places of the divisor together
+must not pass 65: at most 27 for an average of `DECIMAL(38, 2)` values.
 The `mysql_rows` route sets only the time zone and the transaction, so it
 runs with the server's value. On DuckDB, even the whole units can change. Two
 `DECIMAL(24, 2)` amounts of `9007199254740993.01` and

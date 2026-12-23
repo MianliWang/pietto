@@ -108,8 +108,10 @@ def test_change_renames_a_mysql_bool_column_through_its_named_check(tmp_path: Pa
     """MySQL refuses to rename a column that a CHECK reads (error 3959), so
     renaming a Bool column that the change declared drops the CHECK by its name
     of at most 64 characters and adds it again in the same statement, also for
-    one table name in two namespaces. A column of a table that the change did
-    not declare keeps the plain rename."""
+    one table name in two namespaces and for a column renamed twice. A column of
+    a table that the change did not declare, or a Text column with the name of
+    another table's Bool one, keeps the plain rename, and a dropped table takes
+    only its own CHECKs with it."""
     long = "t" * 63
     source = f"""change renamed:
     create table {long}:
@@ -132,6 +134,14 @@ def test_change_renames_a_mysql_bool_column_through_its_named_check(tmp_path: Pa
         flag: Bool
     alter table app.pairs rename column flag to seen
     alter table crm.pairs rename column flag to seen
+    create table tickets:
+        closed: Bool
+    create table notes:
+        closed: Text
+    drop table notes_old
+    alter table notes rename column closed to label
+    alter table tickets rename column closed to done
+    alter table tickets rename column done to finished
 """
     cli.source(tmp_path, source)
 
@@ -174,10 +184,16 @@ def test_change_renames_a_mysql_bool_column_through_its_named_check(tmp_path: Pa
         f"CREATE TABLE `crm`.`pairs` {pairs}",
         rename("app.pairs", "flag", "seen"),
         rename("crm.pairs", "flag", "seen"),
+        f"CREATE TABLE `tickets` (`closed` BOOLEAN NOT NULL {check('tickets', 'closed')})",
+        f"CREATE TABLE `notes` (`closed` {text} NOT NULL)",
+        "DROP TABLE `notes_old`",
+        "ALTER TABLE `notes` RENAME COLUMN `closed` TO `label`",
+        rename("tickets", "closed", "done"),
+        rename("tickets", "done", "finished"),
     ]
     for dialect in ("postgres", "duckdb", "sqlite"):
         renames = [sql for sql in emitted(dialect) if "RENAME" in sql]
-        assert len(renames) == 8
+        assert len(renames) == 11
         assert all(" CHECK" not in sql for sql in renames), renames
 
 
@@ -189,8 +205,9 @@ def test_change_names_a_mysql_bool_check_by_its_table_and_a_number(tmp_path: Pat
     its place all became `<new>_chk_0`. The same create then applies again after
     the table is archived. Two tables never share a name, nor do two columns of
     one table in a change, not even `c17439` and `c24164`, whose own numbers are
-    equal. A table of more than 50 characters takes the hashed form."""
-    wide, wider = "b" * 50, "c" * 51
+    equal. A table of more than 50 characters takes the hashed form,
+    whose hash leaves out its namespace too: a name is unique in one schema."""
+    wide, wider, named = "b" * 50, "c" * 51, "d" * 51
     source = f"""change names:
     create table events:
         id: Int
@@ -200,9 +217,13 @@ def test_change_names_a_mysql_bool_check_by_its_table_and_a_number(tmp_path: Pat
         chk_x: Bool
     create table a_chk:
         x: Bool
+    create table a_chk_1:
+        x: Bool
     create table {wide}:
         flag: Bool
     create table {wider}:
+        flag: Bool
+    create table app.{named}:
         flag: Bool
     create table pairs:
         c17439: Bool
@@ -226,8 +247,10 @@ def test_change_names_a_mysql_bool_check_by_its_table_and_a_number(tmp_path: Pat
         ["events_chk_272768976", "events_chk_219572372"],
         [check_name("a", "chk_x")],
         [check_name("a_chk", "x")],
+        [check_name("a_chk_1", "x")],
         [check_name(wide, "flag")],
         ["flag_d7985f2172de3f80"],
+        [check_name(named, "flag")],
         ["pairs_chk_306692016", "pairs_chk_306692017"],
         [check_name("pairs", "c9")],
         ["pairs_chk_306692017", check_name("pairs", "c24165")],

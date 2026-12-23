@@ -306,8 +306,8 @@ fn value_digits(
                 "sum" => Ok((p + 19, s)),
                 "min" | "max" => Ok((p, s)),
                 // shortcut: AVG's scale at MySQL's default div_precision_increment of 4; a
-                // session with a larger one can clamp a sum or an average of such averages,
-                // until an exact average replaces AVG.
+                // session with a larger one can clamp a sum or an average of such averages, as
+                // docs/language.md says, until an exact average replaces AVG.
                 "avg" => Ok((p + 4, s + 4)),
                 _ => Err(()),
             }

@@ -3030,6 +3030,7 @@ STAGED_FENCES = {
     ),
     "union_distinct": (set_read_in_part("union distinct"), 0),
     "except_all": (set_read_in_part("except all"), 0),
+    "intersect_all": (set_read_in_part("intersect all"), 0),
     "ordered_by_fields": (
         _TOP
         + "    select id, amount, note\n    order by amount desc, id\n"
@@ -3062,7 +3063,7 @@ def test_staged_fences_and_columns_follow_the_reads(tmp_path: Path, case: str) -
         # base and the UNION ALL select only id, the field that the next stage reads.
         assert '"p0" AS MATERIALIZED (SELECT "c0" AS "e0" FROM ' in sql
         assert ' UNION ALL SELECT "e0" AS "e' in sql and sql.count(' AS "e') == 3
-    if case in ("union_distinct", "except_all"):
+    if case in ("union_distinct", "except_all", "intersect_all"):
         # The set compares id and amount, which no later stage reads: it keeps them.
         assert (
             '"s0" AS (SELECT "e0" AS "e4", "e1" AS "e5" FROM "p0"'

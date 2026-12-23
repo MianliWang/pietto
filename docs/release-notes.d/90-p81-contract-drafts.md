@@ -36,8 +36,9 @@ pietto contract check --project . --emission-contract contract.json --against ca
   longer has (with the relation's unmapped columns, never a guessed
   rename), a type the storage does not describe, a NOT NULL, key or
   collation the catalog does not prove, and a shape field the contract
-  leaves out, as a `pietto.contract-check.v1` document or text lines. It
-  exits 1 with findings.
+  leaves out, as a `pietto.contract-check.v1` document or text lines; the
+  line of a missing column ends with the unmapped ones. It exits 1 with
+  findings.
 
 The commands and their documents are [kept alpha](../spec/compatibility-policy-v1.md#alpha-surfaces);
 see [offline contracts](../spec/contract-snapshot-v1.md). Types without a
