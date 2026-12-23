@@ -14,12 +14,26 @@ fn proven_non_null(unit: &SetBody, position: usize) -> bool {
     })
 }
 
+/// Whether the rows of this column can hold `-0.0`, equal to `0.0` and another MySQL key.
+fn holds_zeros(unit: &SetBody, position: usize) -> bool {
+    (unit.columns.get(position)).is_some_and(|column| column.realization.tag == "Float")
+}
+
+/// Whether MySQL reads the set as groups of the rows of all its operands: it compares the two
+/// zeros of a Float by their bits in the table of a set operation.
+pub(super) fn in_groups(unit: &SetBody) -> bool {
+    let keeps_all =
+        unit.kind == SetOperationKind::Union && unit.quantifier == SetOperationQuantifier::All;
+    !keeps_all && (0..unit.columns.len()).any(|position| holds_zeros(unit, position))
+}
+
 impl RowBytes<'_> {
     fn set_operand_select(
         &mut self,
         unit: &SetBody,
         operand: &SetOperandBody,
         numbered: bool,
+        tag: Option<usize>,
     ) -> Check<()> {
         let reference = sub(&operand.operand.r#ref());
         let alias = operand.symbol.name.as_str();
@@ -43,8 +57,9 @@ impl RowBytes<'_> {
             }
             self.syn("alias", &subject, " AS ")?;
             let output = unit.columns.get(position).ok_or("IndexError")?;
-            // A final numbered set names its columns by position inside its derived table.
-            let label = if self.numbered(unit) && unit.r#final {
+            // A final numbered or grouped set names its columns by position inside its
+            // derived table.
+            let label = if (self.numbered(unit) || self.grouped(unit)) && unit.r#final {
                 format!("c{position}")
             } else {
                 output.label.clone()
@@ -61,9 +76,11 @@ impl RowBytes<'_> {
                 self.ident("set_number_scope", &subject, alias)?;
                 self.syn("set_number_qualifier", &subject, ".")?;
                 self.ident("set_number_column", &sub(&column.terminal), &column.name)?;
+                self.set_zero(unit, position, &subject)?;
             }
-            self.syn("set_number_close", &reference, ")")?;
+            self.set_number_close(unit, &reference)?;
         }
+        self.set_tag(&reference, tag)?;
         self.syn("from", &reference, " FROM ")?;
         let mut copied = false;
         match &operand.producer {
@@ -91,12 +108,89 @@ impl RowBytes<'_> {
     /// MySQL's table of an INTERSECT or EXCEPT, which keeps the rows that the set removes.
     fn keeps_removed_rows(&self, unit: &SetBody) -> bool {
         use SetOperationKind::{Except, Intersect};
-        self.family == "mysql" && matches!(unit.kind, Intersect | Except)
+        self.family == "mysql" && matches!(unit.kind, Intersect | Except) && !self.grouped(unit)
     }
 
     /// Whether the copies of the set's rows are numbered.
     fn numbered(&self, unit: &SetBody) -> bool {
-        self.keeps_removed_rows(unit) && unit.quantifier == SetOperationQuantifier::All
+        use SetOperationKind::{Except, Intersect};
+        self.family == "mysql"
+            && matches!(unit.kind, Intersect | Except)
+            && unit.quantifier == SetOperationQuantifier::All
+    }
+
+    fn grouped(&self, unit: &SetBody) -> bool {
+        self.family == "mysql" && in_groups(unit)
+    }
+
+    /// The one key that both zeros have, after a Float column of a grouped set.
+    fn set_zero(&mut self, unit: &SetBody, position: usize, subject: &RenderSubject) -> Check<()> {
+        if self.grouped(unit) && holds_zeros(unit, position) {
+            self.syn("set_zero", subject, " + 0e0")?;
+        }
+        Ok(())
+    }
+
+    fn set_number_close(&mut self, unit: &SetBody, reference: &RenderSubject) -> Check<()> {
+        self.syn("set_number_close", reference, ")")?;
+        if self.grouped(unit) {
+            self.syn("alias", reference, " AS ")?;
+            self.ident("set_number_label", reference, "n")?;
+        }
+        Ok(())
+    }
+
+    fn set_tag(&mut self, reference: &RenderSubject, tag: Option<usize>) -> Check<()> {
+        if let Some(tag) = tag {
+            self.syn("set_tag_open", reference, &format!(", {tag} AS "))?;
+            self.ident("set_tag_label", reference, "s")?;
+        }
+        Ok(())
+    }
+
+    fn set_group_read(&mut self, alias: &str, subject: &RenderSubject, name: &str) -> Check<()> {
+        self.ident("set_group_scope", subject, alias)?;
+        self.syn("set_group_qualifier", subject, ".")?;
+        self.ident("set_group_column", subject, name)
+    }
+
+    /// The groups of the operands' rows, equal in every column and, for ALL, in their number,
+    /// and the tags that a group of the set has: one for each operand of an INTERSECT, and for
+    /// an EXCEPT the first operand's alone.
+    fn set_groups(&mut self, unit: &SetBody, alias: &str) -> Check<()> {
+        let reference = sub(&unit.body.r#ref());
+        self.syn("set_group_open", &reference, " GROUP BY ")?;
+        for (position, column) in unit.columns.iter().enumerate() {
+            let subject = sub(&column.source.r#ref());
+            if position > 0 {
+                self.syn("separator", &subject, ", ")?;
+            }
+            self.set_group_read(alias, &subject, &format!("c{position}"))?;
+            self.set_zero(unit, position, &subject)?;
+        }
+        if self.numbered(unit) {
+            self.syn("separator", &reference, ", ")?;
+            self.set_group_read(alias, &reference, "n")?;
+        }
+        let count = unit.operands.len();
+        let (first, last) = match unit.kind {
+            SetOperationKind::Union => return Ok(()),
+            SetOperationKind::Except => (" HAVING MAX(", ") = 1".to_owned()),
+            SetOperationKind::Intersect => (" HAVING MIN(", format!(") = {count}")),
+        };
+        self.syn("set_having_open", &reference, first)?;
+        self.set_group_read(alias, &reference, "s")?;
+        self.syn("set_having_close", &reference, ") = 1")?;
+        if unit.kind == SetOperationKind::Intersect {
+            for tag in 2..=count {
+                self.syn("set_having_open", &reference, " AND MAX(")?;
+                self.set_group_read(alias, &reference, "s")?;
+                let between = format!(" = {tag}) = 1");
+                let close = if tag < count { &between } else { &last };
+                self.syn("set_having_close", &reference, close)?;
+            }
+        }
+        Ok(())
     }
 
     /// The set's columns, read from its own derived table, with its labels (`outer`) or the
@@ -122,9 +216,16 @@ impl RowBytes<'_> {
             } else {
                 column.label.clone()
             };
+            let member = outer && self.grouped(unit) && holds_zeros(unit, position);
+            if member {
+                self.syn("set_member_open", &subject, "ANY_VALUE(")?;
+            }
             self.ident("set_derived_scope", &subject, alias)?;
             self.syn("set_derived_qualifier", &subject, ".")?;
             self.ident("set_derived_column", &subject, &inner)?;
+            if member {
+                self.syn("set_member_close", &subject, ")")?;
+            }
             self.syn("alias", &subject, " AS ")?;
             let label = if outer { &column.label } else { &inner };
             self.ident("label", &sub(&column.export.r#ref()), label)?;
@@ -137,6 +238,7 @@ impl RowBytes<'_> {
         let all = unit.quantifier == SetOperationQuantifier::All;
         // MySQL loses duplicates of an ALL that outgrows its buffer, but no numbered row.
         let numbered = self.numbered(unit);
+        let grouped = self.grouped(unit);
         // The client scans the final body; any other reader needs a table without them, and
         // the numbers leave neither.
         let alias = format!("u{}", unit.index);
@@ -145,14 +247,18 @@ impl RowBytes<'_> {
         let distinct = self.family == "mysql"
             && unit.kind == SetOperationKind::Union
             && !all
+            && !grouped
             && !unit.r#final
             && (0..unit.columns.len()).any(|position| !proven_non_null(unit, position));
-        let derived = numbered || self.keeps_removed_rows(unit) && !unit.r#final || distinct;
+        let derived =
+            numbered || grouped || self.keeps_removed_rows(unit) && !unit.r#final || distinct;
         if derived {
             self.set_derived_columns(unit, &alias, distinct, true)?;
             self.syn("set_derived_open", &reference, " FROM (")?;
         }
-        let operator = if numbered {
+        let operator = if grouped {
+            " UNION ALL ".to_owned()
+        } else if numbered {
             match unit.kind {
                 SetOperationKind::Intersect => " INTERSECT DISTINCT ".to_owned(),
                 _ => " EXCEPT DISTINCT ".to_owned(),
@@ -167,10 +273,16 @@ impl RowBytes<'_> {
         if count < 2 {
             return Err("ValueError: set arity");
         }
+        // Which operand a row of a grouped set comes from, or that an EXCEPT takes it away.
+        let tag = |position: usize| match unit.kind {
+            SetOperationKind::Intersect if grouped => Some(position + 1),
+            SetOperationKind::Except if grouped => Some(if position == 0 { 1 } else { 2 }),
+            _ => None,
+        };
         if numbered && unit.kind == SetOperationKind::Except && count > 2 {
             // EXCEPT ALL takes away as many copies as its other operands hold together, so
             // one number runs through all of them.
-            self.set_operand_select(unit, &unit.operands[0], true)?;
+            self.set_operand_select(unit, &unit.operands[0], true, tag(0))?;
             self.syn("set_operator", &reference, &operator)?;
             self.syn("set_union_open", &reference, "(")?;
             self.set_derived_columns(unit, &alias, false, false)?;
@@ -188,14 +300,16 @@ impl RowBytes<'_> {
                 self.ident("set_number_scope", &subject, &alias)?;
                 self.syn("set_number_qualifier", &subject, ".")?;
                 self.ident("set_number_column", &subject, &name)?;
+                self.set_zero(unit, position, &subject)?;
             }
-            self.syn("set_number_close", &reference, ")")?;
+            self.set_number_close(unit, &reference)?;
+            self.set_tag(&reference, tag(1))?;
             self.syn("set_derived_open", &reference, " FROM (")?;
             for (position, operand) in unit.operands.iter().enumerate().skip(1) {
                 if position > 1 {
                     self.syn("set_union_operator", &reference, " UNION ALL ")?;
                 }
-                self.set_operand_select(unit, operand, false)?;
+                self.set_operand_select(unit, operand, false, None)?;
             }
             self.syn("set_derived_close", &reference, ") AS ")?;
             self.ident("set_derived_alias", &reference, &alias)?;
@@ -204,10 +318,10 @@ impl RowBytes<'_> {
             for _ in 0..count - 2 {
                 self.syn("set_fold_open", &reference, "(")?;
             }
-            self.set_operand_select(unit, &unit.operands[0], numbered)?;
+            self.set_operand_select(unit, &unit.operands[0], numbered, tag(0))?;
             for (position, operand) in unit.operands.iter().enumerate().skip(1) {
                 self.syn("set_operator", &reference, &operator)?;
-                self.set_operand_select(unit, operand, numbered)?;
+                self.set_operand_select(unit, operand, numbered, tag(position))?;
                 if position < count - 1 {
                     self.syn("set_fold_close", &reference, ")")?;
                 }
@@ -216,6 +330,9 @@ impl RowBytes<'_> {
         if derived {
             self.syn("set_derived_close", &reference, ") AS ")?;
             self.ident("set_derived_alias", &reference, &alias)?;
+        }
+        if grouped {
+            self.set_groups(unit, &alias)?;
         }
         if derived && self.keeps_removed_rows(unit) {
             let every_row = " LIMIT 18446744073709551615";

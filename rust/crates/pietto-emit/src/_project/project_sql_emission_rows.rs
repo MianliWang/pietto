@@ -105,8 +105,6 @@ pub const DISTRIBUTION_FLOAT: &[(&str, &str)] = &[("kind", "float64")];
 
 /// py: `_project/project_sql_emission_rows.py:82`
 pub fn float_carrier(realization: &Realization, family: Option<&str>, distribution: bool) -> bool {
-    #[cfg(test)]
-    let family = family.filter(|_| !crate::_project::seam::FLOAT_CARRIER_ANY_FAMILY.get());
     let storages = match family {
         None => vec![
             dict(&[("kind", "pg_float8")]),

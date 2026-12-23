@@ -218,6 +218,85 @@ def test_mysql_final_numbered_sets_name_their_columns_by_position(tmp_path, form
     assert " AS `K`, " not in document["sql"].split(" FROM ((SELECT ", 1)[1]
 
 
+_FLOAT_SET = """table a:
+    from rows
+    select r = ratio, k = id
+table b:
+    from rows
+    where id > 1
+    select r = ratio, k = id
+table s:
+    {}
+query result:
+    from s
+    select r, k
+"""
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    ("form", "tags", "numbers", "having"),
+    [
+        ("union distinct a, b", [], 0, ""),
+        ("union distinct a, b, a", [], 0, ""),
+        ("intersect distinct a, b", [1, 2], 0, " HAVING MIN(s) = 1 AND MAX(s) = 2"),
+        (
+            "intersect all a, b, a",
+            [1, 2, 3],
+            3,
+            " HAVING MIN(s) = 1 AND MAX(s = 2) = 1 AND MAX(s) = 3",
+        ),
+        ("except distinct a, b, a", [1, 2, 2], 0, " HAVING MAX(s) = 1"),
+        ("except all a, b", [1, 2], 2, " HAVING MAX(s) = 1"),
+        ("except all a, b, a", [1, 2], 2, " HAVING MAX(s) = 1"),
+    ],
+)
+def test_mysql_sets_of_float_rows_are_groups_of_all_their_rows(
+    tmp_path, target, form, tags, numbers, having
+):
+    """MySQL keeps -0.0 and 0.0 apart in the table of a set operation. So a set with a
+    Float column groups the rows of a UNION ALL by `x + 0e0`, one key for both zeros, and
+    shows one of the group's own values; tags say which operands have the row, and ALL
+    numbers the copies. The rows a set removes stay in no table, so no LIMIT keeps them."""
+    item = probe.parameterized_fixture(target, _FLOAT_SET.format(form), protocol=False)
+    _, data = probe.compile_case(
+        tmp_path, item["source"], item["contract"], item["policy"]
+    )
+    document = emission_public.decode_public(data)
+    sql = document["sql"]
+    if target == "postgres":
+        assert form.split(" ", 2)[1].upper() in sql and "GROUP BY" not in sql
+        return
+    assert [int(n) for n in re.findall(r", (\d+) AS `s` FROM ", sql)] == tags
+    assert sql.count("ROW_NUMBER() OVER (PARTITION BY ") == numbers
+    assert sql.count("`c0` + 0e0, ") == numbers + 1
+    number = ", `u3`.`n`" if numbers else ""
+    test = re.sub(r"\bs\b", "`u3`.`s`", having)
+    assert f") AS `u3` GROUP BY `u3`.`c0` + 0e0, `u3`.`c1`{number}{test})" in sql
+    assert "(SELECT ANY_VALUE(`u3`.`c0`) AS `c0`, `u3`.`c1` AS `c1` FROM (" in sql
+    assert not re.search(r"INTERSECT|EXCEPT|UNION DISTINCT|LIMIT|IF\(TRUE", sql)
+    changes = [(" + 0e0", "      "), ("ANY_VALUE(`u3`", "      MIN(`u3`")]
+    changes += [(", 2 AS `s`", ", 1 AS `s`"), (" HAVING ", " WHERE  ")] if tags else []
+    for before, after in changes:
+        assert before in sql
+        changed = {**document, "sql": sql.replace(before, after, 1)}
+        with pytest.raises(ValueError):
+            emission_public.decode_public(probe.encoded(changed))
+
+
+def test_mysql_set_without_a_float_keeps_its_own_operation(tmp_path):
+    item = probe.parameterized_fixture(
+        "mysql",
+        _FLOAT_SET.format("intersect distinct a, b").replace("r = ratio", "r = id > 1"),
+        protocol=False,
+    )
+    _, data = probe.compile_case(
+        tmp_path, item["source"], item["contract"], item["policy"]
+    )
+    sql = emission_public.decode_public(data)["sql"]
+    assert " INTERSECT DISTINCT " in sql and "GROUP BY" not in sql
+
+
 _HINT = b"/*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ "
 
 

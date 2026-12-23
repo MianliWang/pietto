@@ -155,6 +155,7 @@ const RULES: &str = r#"
 32 32 6 2 6 SELECT "v" + "v" AS "v", RANK() OVER "x" AS "r" FROM @ WINDOW "w" AS (PARTITION BY "v" + "v"), "x" AS ("w" ORDER BY "w") | SELECT 1 AS "one" FROM @ WHERE "v" > 0
 3 3 6 1 6 SELECT "v" + "v" AS "v", RANK() OVER "w" AS "r" FROM @ WINDOW "w" AS (ORDER BY "w") | SELECT 1 AS "one" FROM @ WHERE "v" > 0
 4 4 6 0 6 SELECT MAX("v" + "v") AS "v" FROM @ | SELECT 1 AS "one" FROM @ WHERE "v" > 0
+4 4 6 0 6 SELECT ANY_VALUE("v" + "v") AS "v" FROM @ GROUP BY "v" + 0 | SELECT 1 AS "one" FROM @ WHERE "v" > 0
 3 3 6 0 6 SELECT "v" + "v" AS "v" FROM @ LIMIT 5 | SELECT 1 AS "one" FROM @ WHERE "v" > 0
 4 32 6 0 182 SELECT "a"."v" + "b"."v" AS "v" FROM @ AS "a" JOIN @ AS "b" ON TRUE | SELECT 1 AS "one" FROM @ WHERE "v" > 0
 33 33 6 0 16 SELECT "v" + "v" AS "v" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" JOIN @ AS "b" ON "a"."id" = "b"."v"

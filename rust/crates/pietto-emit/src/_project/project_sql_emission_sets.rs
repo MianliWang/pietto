@@ -352,9 +352,11 @@ pub fn resolved_column_realization(
     {
         return Err(("PIE-B1003", "set_row_types_not_admitted"));
     }
+    // R2 has its own statement of a set, which nothing has qualified over MySQL's Float.
+    let family = (!rows::extended_expressions("mysql")).then_some("postgres");
     if tag == "Float"
         && (kind, quantifier) != (SetOperationKind::Union, SetOperationQuantifier::All)
-        && !rows::float_carrier(first, Some("postgres"), true)
+        && !rows::float_carrier(first, family, true)
     {
         return Err(("PIE-B1003", "set_row_types_not_admitted"));
     }

@@ -609,7 +609,8 @@ column still goes below the step, except below a LIMIT or where it tests an
 aggregate. It goes below a window only where it tests a key of the PARTITION BY
 of every window of the step. It goes into each operand of a set operation, so
 it counts once for each, but on PostgreSQL not into an `except` and on MySQL
-only into a `union`. On the nullable side `t` of an outer join it stops at the
+only into a `union` or a set of [rows with a Float](#mysql-float-sets), where a
+filter on the Float itself stays above. On the nullable side `t` of an outer join it stops at the
 join, unless the query makes the join an inner one: a test such as `t.v > 1` or
 `not (t.v is None)` does, and so do an inner join on `t` after it and a
 `where any(...)` that tests `t`. As each server simplifies some tests first,
@@ -808,7 +809,7 @@ and [DuckDB projects](spec/duckdb-arrow-route-v1.md#admission).
 | `quarter`, `weekday`, `day_of_year`, `iso_year`, `iso_week`, `second`, `microsecond`, `months_between`, `add_months` of a `Timestamp`, `date_trunc` units `quarter`, `week` and `second` ([Expressions](#expressions)) | refused (PIE-B1000) | refused (PIE-B1000) | refused (PIE-B1003 `call_signature_not_admitted`; a unit `date_trunc_unit_not_admitted`) | as PostgreSQL project |
 | `now()` ([Expressions](#expressions)) | `(statement_timestamp() AT TIME ZONE 'UTC')`, in SELECT items and WHERE | `UTC_TIMESTAMP(6)`, in SELECT items and WHERE | emitted, compiled and bound as a template | `UTC_TIMESTAMP(6)` in SELECT items and WHERE, including `date_of(now())` |
 | Always-null numbers, D-12 ([Expressions](#expressions)) | typed NULL casts | typed NULL casts | `Int` arithmetic with `None`; `Float` and `Decimal` refused | as PostgreSQL |
-| `Float` equality ([Float values](#float-values)) | comparisons, GROUP BY and direct-column DISTINCT on one source, set forms in projects only | comparisons and GROUP BY. GROUP BY beside a wide `Text` key may split `-0.0` and `0.0` | comparisons, GROUP BY, DISTINCT, ORDER BY, every set form, window `partition by` and `order by`, `string_agg` order keys and FULL JOIN equalities, also over a window `percent_rank` or `cume_dist` result | comparisons with a literal or header parameter, ordering inequalities, `in` and `not in` (a literal list only when its value or all of its options read no row, a read of a let with `capture` lines only as a SELECT item (since `0.1.12`)), `nullif`, relation ORDER BY, single-column DISTINCT on a finite DOUBLE and UNION ALL; `==`, `!=` and `same_value` of two `Float` fields in the qualified same-row, JOIN and `not any(...)` forms, and GROUP BY of one to three keys in the qualified one-source forms, of [Float values](#float-values), and `same_value` in the null-safe JOIN statements of [Expressions](#expressions); the other forms refused (PIE-B1003) |
+| `Float` equality ([Float values](#float-values)) | comparisons, GROUP BY and direct-column DISTINCT on one source, set forms in projects only | comparisons and GROUP BY. GROUP BY beside a wide `Text` key may split `-0.0` and `0.0` | comparisons, GROUP BY, DISTINCT, ORDER BY, every set form, window `partition by` and `order by`, `string_agg` order keys and FULL JOIN equalities, also over a window `percent_rank` or `cume_dist` result | comparisons with a literal or header parameter, ordering inequalities, `in` and `not in` (a literal list only when its value or all of its options read no row, a read of a let with `capture` lines only as a SELECT item (since `0.1.12`)), `nullif`, relation ORDER BY, single-column DISTINCT on a finite DOUBLE and every set form, that one also over a window `percent_rank` or `cume_dist` result; `==`, `!=` and `same_value` of two `Float` fields in the qualified same-row, JOIN and `not any(...)` forms, and GROUP BY of one to three keys in the qualified one-source forms, of [Float values](#float-values), and `same_value` in the null-safe JOIN statements of [Expressions](#expressions); the other forms refused (PIE-B1003) |
 | JOIN aggregates without fan-out ([Aggregates](#aggregates-and-grouping)) | accepted | accepted | accepted | accepted; `sum(Int)` stays PIE-B1004 outside the guarded `SUM` of the [MySQL project sum(Int) forms](#mysql-project-sumint-forms), the S03 JOIN and two-level forms and MC's JOIN families among them |
 | Top-level constants and `--set` ([Top-level constants](#top-level-constants)) | literals; `DATE '...'`, `TIMESTAMP '...'` | as PostgreSQL; a `Timestamp` always with six fractional digits, a `DATETIME(6)` | refused (PIE-S2392) | refused (PIE-S2392) |
 | Project aggregate arguments ([Aggregates](#aggregates-and-grouping)): `count`/`count_distinct` of `Text`, `Bool`, `Float`, `Decimal`; `min`/`max` of `Float`, `Decimal`; `sum`/`avg` of `Float`; a row expression argument (`sum(qty * 2)`) | emitted (unchanged) | emitted (unchanged) | emitted, also an argument holding a scalar call over JOIN rows (`count(lower(r.label))`); direct `sum(Decimal(p, s))` emits as checked `numeric(p + 19, s)` only for `p + 19 <= 65`; Decimal `avg` and other Decimal sum shapes stay PIE-B1004 | as PostgreSQL for a single finite DOUBLE in `count_distinct` and for signed integer arithmetic such as `sum(qty * 2)`. Float `sum` and `avg` lack a finite-result proof. Decimal `sum` requires a single whole-source sum, a non-null unique `Int` key and `p <= 43`. A direct `sum(Int)` needs a [guarded form](#mysql-project-sumint-forms) |
@@ -1374,9 +1375,8 @@ keeps PIE-B1003
 nullable `Text` key, other keys or key orders, another select item or
 clause, and a window `percent_rank` or `cume_dist` result. MySQL emits
 DISTINCT over a single finite DOUBLE and `count_distinct(x)` over such a
-field. A composite key containing a Float, UNION DISTINCT over a Float
-and a Float window key stay refused. A statement of these
-forms that emission refuses for another reason reports the blockers it has
+field. A composite key containing a Float and a Float window key stay
+refused. A statement of these forms that emission refuses for another reason reports the blockers it has
 without the forms, this PIE-B1003 included.
 
 <a id="mysql-float-arithmetic-cell"></a>A MySQL project emits `Float` `+`,
@@ -2331,12 +2331,10 @@ give one exactly when either side, both sides, or only the left side is present.
 NULL is equivalent to NULL, and Float rows compare by Float equality
 (`-0.0 == 0.0`; see [Float values](#float-values)). Only UNION ALL needs no
 row equivalence, allowing matching concrete Any/Bytes/Json types. The other
-five forms reject these types. On PostgreSQL project emission admits every
-Float set form, a window `percent_rank` or `cume_dist` result included. On
-MySQL it keeps UNION ALL only for such a result, and it refuses Float INTERSECT
-and EXCEPT (MySQL compares `-0.0` and `0.0` as different values there) and
-UNION DISTINCT (MySQL kept them apart beside a wide key), and keeps UNION
-ALL. MySQL 8.4 keeps the rows that an INTERSECT or EXCEPT removes in the
+five forms reject these types. Project emission admits every Float set form on
+PostgreSQL and MySQL, a window `percent_rank` or `cume_dist` result included.
+[On MySQL](#mysql-float-sets) such a set, but for UNION ALL, is written as
+groups. MySQL 8.4 keeps the rows that an INTERSECT or EXCEPT removes in the
 table of the set, where a second reader or an index lookup finds them, and
 stores a NULL as `0` or `''` where the column is non-null in another operand.
 So a MySQL relation that is such a set copies it, in a CTE that ends with
@@ -2362,6 +2360,31 @@ MySQL's table of a UNION DISTINCT finds no NULL, so a MySQL relation that is a
 `union distinct` and may hold a None is SELECT DISTINCT over the UNION ALL of
 its operands; MySQL reads it as fast, but for a JOIN or `in` that reads a large
 set, which can take up to twice as long.
+
+<a id="mysql-float-sets"></a>MySQL compares `-0.0` and `0.0` as different
+values in an INTERSECT or EXCEPT, and can keep them apart in a UNION DISTINCT
+beside a wide key. So a MySQL project writes a `union distinct`, `intersect` or
+`except` whose rows hold a Float without that operator: it groups the UNION ALL
+of the operands by `x + 0e0`, one key for both zeros, and by every other
+column. `intersect distinct a, b` over rows `x`, `k` is
+
+```sql
+SELECT ANY_VALUE(u2.c0) AS x, u2.c1 AS k
+FROM ((SELECT o0.c0 AS c0, o0.c1 AS c1, 1 AS s FROM p0 AS o0)
+      UNION ALL
+      (SELECT o1.c0 AS c0, o1.c1 AS c1, 2 AS s FROM p1 AS o1)) AS u2
+GROUP BY u2.c0 + 0e0, u2.c1
+HAVING MIN(u2.s) = 1 AND MAX(u2.s) = 2
+```
+
+where `s` says which operand a row comes from. `except distinct` keeps the
+groups with `HAVING MAX(s) = 1`, where every operand after the first has
+`2 AS s`; `union distinct` has neither `s` nor HAVING. The ALL forms number the
+copies of each row with `ROW_NUMBER() OVER (PARTITION BY x + 0e0, k) AS n` and
+group by `n` too. A Float column shows the value of some member of its group,
+as on PostgreSQL, so a class of `-0.0` and `0.0` can show either. Such a set
+needs no copy behind a LIMIT, and a filter on a column that is no Float goes
+into each operand.
 Project emission keeps an `Int` set column only when its operands have
 one physical width, and refuses one whose operands differ with PIE-B1002
 `set_column_storage_mismatch`, with one MySQL exception: a
@@ -2879,7 +2902,7 @@ copy computes the relation again, so the statement can take up to about twice
 the time.
 
 `emit-sql` refuses a statement that reads such a relation more than twice, an
-`intersect` or `except` relation twice, twice a relation whose SQL holds a
+`intersect` or `except` relation whose rows hold no Float twice, twice a relation whose SQL holds a
 parameter, which a copy would repeat, or twice a relation that picks among
 tied rows, by a `limit` or a `row_number`, `ntile`, `lag`, `lead`,
 `first_value`, `last_value` or `nth_value` window or a `rows` frame in it or

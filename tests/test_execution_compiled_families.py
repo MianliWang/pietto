@@ -674,6 +674,25 @@ def test_a_slot_below_not_replays(tmp_path, target, clauses, slots):
         )
 
 
+@pytest.mark.parametrize("policy", ("preserve", "bind-safe"))
+@pytest.mark.parametrize("form", ("intersect all a, b", "except all a, b, a"))
+def test_a_mysql_set_of_float_rows_loads_and_is_not_recovered(tmp_path, form, policy):
+    """No native qualification has run R2's own statement of such a set."""
+    import _pietto_sql_emission as probe
+
+    body = (
+        "table a:\n    from rows\n    select r = ratio, k = id\n"
+        "table b:\n    from rows\n    where id > 1\n    select r = ratio, k = id\n"
+        f"query result:\n    {form}\n"
+    )
+    item = probe.parameterized_fixture("mysql", body)
+    probe.write_case(tmp_path, item["source"])
+    (tmp_path / "contract.json").write_text(item["contract"], encoding="utf-8")
+    query, bundle = _assert_replays(tmp_path, "query", "result", policy)
+    source = json.loads(item["contract"])["sources"][0]
+    _assert_order_unqualified(tmp_path, query, bundle, source)
+
+
 def _assert_order_unqualified(tmp_path, query, bundle, source):
     """Both R2 entry points must reject the form before opening the workspace."""
     from pietto import execution

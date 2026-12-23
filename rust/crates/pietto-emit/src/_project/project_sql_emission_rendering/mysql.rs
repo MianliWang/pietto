@@ -269,8 +269,8 @@ pub(super) fn mysql_copies(units: &[Unit], w: &_Writer<'_>) -> HashSet<Unit> {
             .any(|j| found.tied.contains(j));
         !tied
             && match &ctes[i] {
-                // INTERSECT and EXCEPT copies lose rows too: r4-matrix-b.json.
-                Unit::Set(set) => set.kind == SetOperationKind::Union,
+                // Copies of MySQL's own INTERSECT and EXCEPT lose rows too: r4-matrix-b.json.
+                Unit::Set(set) => set.kind == SetOperationKind::Union || sets::mysql_grouped(set),
                 // A placeholder binds one value once.
                 _ => !found.parameters.contains(&i),
             }

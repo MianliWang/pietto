@@ -350,6 +350,35 @@ fn run(variable: &str, name: &str) {
             assert_eq!(found, Err("window Text default"), "{line}");
             equal += 1;
         } else if text(name) == "resolved_set_column_realization"
+            && field(expected, "message") == Some(&s("set comparison domain"))
+            && let inputs = items(&args[3]).iter().map(r).collect::<Vec<_>>()
+            && inputs
+                .iter()
+                .all(|r| crate::aggregation_oracle::float_in_sets(r))
+        {
+            // MySQL groups the rows of a set with a Float column by one key of both zeros.
+            let kind = match text(&args[0]).as_str() {
+                "UNION" => SetOperationKind::Union,
+                "INTERSECT" => SetOperationKind::Intersect,
+                _ => SetOperationKind::Except,
+            };
+            let answer = match crate::aggregation_oracle::float_set(kind, &inputs) {
+                _ if items(&args[4]).contains(&Value::Bool(true)) => {
+                    Err("set equivalence evidence")
+                }
+                None if inputs.iter().any(|r| r.storage != inputs[0].storage) => Err("set storage"),
+                None => Err("set domain"),
+                Some(state) if state != nullable(&args[2]) => Err("set nullability"),
+                Some(state) => {
+                    let (storage, domain) = (inputs[0].storage.clone(), inputs[0].domain.clone());
+                    Ok(encode(&Realization::new(
+                        "Float", storage, state, domain, None,
+                    )))
+                }
+            };
+            assert_eq!(found, answer, "{line}");
+            equal += 1;
+        } else if text(name) == "resolved_set_column_realization"
             && let [index] = items(&args[3])
             && let input = r(index)
             && input.domain.get("max_characters") == Some(&Value::Null)

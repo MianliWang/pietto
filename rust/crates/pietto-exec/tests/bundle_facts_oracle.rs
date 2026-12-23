@@ -110,6 +110,24 @@ fn admitted_mysql(id: &str) -> Option<Value> {
             "34099c20818894e80c4e0e6960d6148dbc78d8f57d428805a0ba08aa112a91ce",
             "00cc3476877e40aefdf5c9af540809c9dd1cff02de7abb1b2f2848abd12d1dcb",
         ),
+        "project/F_float_values/fe_all/mysql" => (
+            "query",
+            46455,
+            "eef388c8c66d2f4c641411d509fc4203bcc052dc0cd5505bfc0c735e46b46bc3",
+            "1c3d8f3b6ddcb021a4cc9eb8b5737b8dda81cf40188703403f8d538a45ecf2aa",
+        ),
+        "project/F_float_values/fi_negative/mysql" => (
+            "query",
+            34184,
+            "065d37b592db02834c0120a3c28bd84e1d30d2e787a2ed47fda9a98fe2b2b19f",
+            "f82f1c1ae2750d693fae8ee3173da0dc266a9bf4968640b02992baf2f635ac6b",
+        ),
+        "project/F_float_values/fv_union/mysql" => (
+            "query",
+            15239,
+            "2fae9a38557147fbe7db5163e880e5e8958ba272c42ac0c856b46e774fbe37c8",
+            "b27bf81440fd0c2d44ae750e527a1ed1be697955771c7abb4786c691ca9dd69f",
+        ),
         _ => return None,
     };
     let json = format!(

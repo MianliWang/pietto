@@ -48,12 +48,7 @@ pub fn resolved_set_column_realization(
     {
         return Err("set comparison domain");
     }
-    if tag == "Float"
-        && !union_all
-        && !reads
-            .iter()
-            .all(|r| _float_carrier(r, Some("postgres"), true))
-    {
+    if tag == "Float" && !union_all && !reads.iter().all(|r| _float_carrier(r, None, true)) {
         return Err("set comparison domain");
     }
     if !union_all && equivalence_reasons.iter().any(Option::is_some) {

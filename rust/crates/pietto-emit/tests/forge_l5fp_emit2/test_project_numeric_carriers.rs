@@ -899,7 +899,9 @@ fn test_float_equivalence_admits_postgres_keys_and_order_each_finite() {
             (Kind::Intersect, Quantifier::All),
             (Kind::Except, Quantifier::Distinct),
         ] {
-            let expected = admitted || (kind, quantifier) == (Kind::Union, Quantifier::All);
+            let expected = admitted
+                || matches!(name, "my" | "my_distribution")
+                || (kind, quantifier) == (Kind::Union, Quantifier::All);
             let built = setting::resolved_column_realization(
                 kind,
                 quantifier,

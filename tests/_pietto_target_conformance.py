@@ -764,10 +764,8 @@ def verify_emission_generation(value, target, expected, members):
                     "hidden_strict_fd": "PIE-B1003",
                     # Slice11: R22 refuses a physical representation mismatch
                     # at emission (arity and logical type mismatches stay
-                    # upstream semantic rejections). Phase72: MySQL refuses a
-                    # Float INTERSECT/EXCEPT at the set body.
+                    # upstream semantic rejections).
                     "physical_mismatch": "PIE-B1002",
-                    "float_intersect_all": "PIE-B1003",
                     # Phase70 S15: MySQL refuses generate_series, joined or not.
                     "ascending": "PIE-B1003",
                     "joined": "PIE-B1003",

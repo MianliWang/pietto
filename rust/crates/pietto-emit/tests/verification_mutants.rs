@@ -708,6 +708,47 @@ fn row_verifier_refuses_a_mysql_union_distinct_that_may_hold_null() {
     refuses_rewritten_tokens("verification_union_distinct", body, &splices);
 }
 
+/// MySQL compares the two zeros of a Float by their bits in its own set operations: the groups
+/// that stand for one do not verify when a key keeps the zeros apart, when a tag or its test
+/// makes them another set, when a column of the group is no member's value, or as MySQL's
+/// UNION DISTINCT.
+#[test]
+fn row_verifier_refuses_a_mysql_set_of_floats_of_other_groups() {
+    let table = |name: &str, source: &str| {
+        format!(
+            "table {name}:\n    from {source}\n    select:\n        k = key\n        r = percent_rank() window(order by id)\n"
+        )
+    };
+    let (a, b) = (table("a", "rows"), table("b", "others"));
+    let body = |set: &str| format!("{a}{b}query result:\n    {set}\n");
+    let union = ("set_operator", Some(" UNION ALL "), " UNION DISTINCT ");
+    for (set, splice) in [
+        ("union distinct a, b", ("set_zero", None, "")),
+        ("union distinct a, b", ("set_member_open", None, "MIN(")),
+        ("union distinct a, b", union),
+        (
+            "intersect distinct a, b",
+            ("set_tag_open", Some(", 2 AS "), ", 1 AS "),
+        ),
+        (
+            "intersect distinct a, b, a",
+            ("set_having_close", Some(" = 2) = 1"), " = 3) = 1"),
+        ),
+        (
+            "intersect distinct a, b",
+            ("set_having_open", Some(" HAVING MIN("), " HAVING MAX("),
+        ),
+        ("except distinct a, b", ("set_having_close", None, ") = 2")),
+        ("intersect all a, b", ("set_zero", None, "")),
+        (
+            "except all a, b, b",
+            ("set_number_open", None, ", RANK() OVER (PARTITION BY "),
+        ),
+    ] {
+        refuses_rewritten_tokens("verification_float_set", &body(set), &[splice]);
+    }
+}
+
 /// Phase88 88A (J3): the emission verifier's rewritten-site role over the rows with
 /// `"role": "rewritten_site"` (kept by hand): the owner's statement emitted again from its
 /// request carrying each rewrite of `cases`: no records, and R1's own certificates (its form at

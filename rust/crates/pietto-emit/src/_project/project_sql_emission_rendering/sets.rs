@@ -9,6 +9,7 @@ pub fn _set_operand_select(
     unit: &SetBody,
     operand: &SetOperandBody,
     numbered: bool,
+    tag: Option<usize>,
 ) -> Raises<()> {
     let reference = Subject::from(&operand.operand.r#ref());
     let alias = operand.symbol.name.as_str();
@@ -47,7 +48,7 @@ pub fn _set_operand_select(
             w.syntax(", NULL)", "set_nullable_close", &subject)?;
         }
         w.syntax(" AS ", "alias", &subject)?;
-        let label = if numbered_set(w, unit) {
+        let label = if numbered_set(w, unit) || grouped_set(w, unit) {
             inner_label(unit, output)
         } else {
             output.label.clone()
@@ -64,8 +65,9 @@ pub fn _set_operand_select(
                 terminal,
             )
         });
-        set_number(w, &reference, alias, reads)?;
+        set_number(w, unit, &reference, alias, reads)?;
     }
+    set_tag(w, &reference, tag)?;
     w.syntax(" FROM ", "from", &reference)?;
     match &operand.producer {
         Producer::Source(bound) => {
@@ -94,12 +96,31 @@ pub fn _set_operand_select(
 /// Whether MySQL computes this set as an INTERSECT or EXCEPT, in a table that keeps the
 /// removed rows beside a hidden counter.
 fn mysql_counted(w: &_Writer<'_>, unit: &SetBody) -> bool {
-    w.family() == "mysql" && unit.kind != SetOperationKind::Union
+    w.family() == "mysql" && unit.kind != SetOperationKind::Union && !grouped_set(w, unit)
 }
 
 /// Whether MySQL SQL numbers the copies of the rows of this set.
 fn numbered_set(w: &_Writer<'_>, unit: &SetBody) -> bool {
-    mysql_counted(w, unit) && unit.quantifier == SetOperationQuantifier::All
+    w.family() == "mysql"
+        && unit.kind != SetOperationKind::Union
+        && unit.quantifier == SetOperationQuantifier::All
+}
+
+/// Whether MySQL SQL writes this set as a GROUP BY of the UNION ALL of its operands. MySQL's own
+/// UNION DISTINCT, INTERSECT and EXCEPT can keep `-0.0` and `0.0` apart, and over `x + 0e0`
+/// they show `0.0` for rows that all hold `-0.0`: b-sheet4/r2/engines/sets.txt.
+fn grouped_set(w: &_Writer<'_>, unit: &SetBody) -> bool {
+    w.family() == "mysql" && mysql_grouped(unit)
+}
+
+/// `grouped_set` in a MySQL statement.
+pub(super) fn mysql_grouped(unit: &SetBody) -> bool {
+    (unit.kind, unit.quantifier) != (SetOperationKind::Union, SetOperationQuantifier::All)
+        && unit.columns.iter().any(|column| float_column(column))
+}
+
+fn float_column(column: &SetColumn) -> bool {
+    column.realization.tag == "Float"
 }
 
 /// The name of a set column inside its derived table: a final set's labels can differ only in
@@ -119,9 +140,11 @@ fn may_be_null(column: &SetColumn) -> bool {
     })
 }
 
-/// A last column without a name, which nothing reads: the number of each row among its equals.
+/// A last column, the number of each row among its equals. It has a name in a grouped set alone,
+/// where the GROUP BY reads it.
 fn set_number<'a>(
     w: &mut _Writer<'_>,
+    unit: &SetBody,
     reference: &Subject,
     alias: &str,
     reads: impl Iterator<Item = (&'a str, Subject, Subject)>,
@@ -131,15 +154,83 @@ fn set_number<'a>(
         "set_number_open",
         reference,
     )?;
-    for (position, (name, subject, terminal)) in reads.enumerate() {
+    let grouped = grouped_set(w, unit);
+    for (position, ((name, subject, terminal), column)) in reads.zip(&unit.columns).enumerate() {
         if position > 0 {
             w.syntax(", ", "separator", &subject)?;
         }
         w.identifier(alias, "set_number_scope", &subject)?;
         w.syntax(".", "set_number_qualifier", &subject)?;
         w.identifier(name, "set_number_column", &terminal)?;
+        if grouped && float_column(column) {
+            w.syntax(CANONICAL_ZERO, "set_zero", &subject)?;
+        }
     }
-    w.syntax(")", "set_number_close", reference)
+    w.syntax(")", "set_number_close", reference)?;
+    if grouped {
+        w.syntax(" AS ", "alias", reference)?;
+        w.identifier(SET_NUMBER, "set_number_label", reference)?;
+    }
+    Ok(())
+}
+
+/// What makes `-0.0` and `0.0` one key of a MySQL temporary table or sort.
+const CANONICAL_ZERO: &str = " + 0e0";
+/// The columns of a grouped set beside its own `c0`, `c1`, ...: the operand of each row, and the
+/// number of the row among its equals there.
+const SET_TAG: &str = "s";
+const SET_NUMBER: &str = "n";
+
+/// `, <operand> AS s`, the last column of a grouped INTERSECT or EXCEPT operand.
+fn set_tag(w: &mut _Writer<'_>, reference: &Subject, tag: Option<usize>) -> Raises<()> {
+    let Some(tag) = tag else { return Ok(()) };
+    w.syntax(&format!(", {tag} AS "), "set_tag_open", reference)?;
+    w.identifier(SET_TAG, "set_tag_label", reference)
+}
+
+/// `GROUP BY` every column of a grouped set, and what the tags of its groups must be.
+fn set_group(w: &mut _Writer<'_>, unit: &SetBody, alias: &str) -> Raises<()> {
+    let reference = Subject::from(&unit.body.r#ref());
+    let read = |w: &mut _Writer<'_>, name: &str, subject: &Subject| {
+        w.identifier(alias, "set_group_scope", subject)?;
+        w.syntax(".", "set_group_qualifier", subject)?;
+        w.identifier(name, "set_group_column", subject)
+    };
+    w.syntax(" GROUP BY ", "set_group_open", &reference)?;
+    for (position, column) in unit.columns.iter().enumerate() {
+        let subject = Subject::from(&column.source.r#ref());
+        if position > 0 {
+            w.syntax(", ", "separator", &subject)?;
+        }
+        read(w, &inner_label(unit, column), &subject)?;
+        if float_column(column) {
+            w.syntax(CANONICAL_ZERO, "set_zero", &subject)?;
+        }
+    }
+    if numbered_set(w, unit) {
+        w.syntax(", ", "separator", &reference)?;
+        read(w, SET_NUMBER, &reference)?;
+    }
+    let last = unit.operands.len();
+    let tests = match unit.kind {
+        SetOperationKind::Union => Vec::new(),
+        SetOperationKind::Except => vec![("MAX(", ") = 1".to_owned())],
+        // A row of every operand: the first tag, each between and the last.
+        SetOperationKind::Intersect => (1..=last)
+            .map(|tag| match tag {
+                1 => ("MIN(", ") = 1".to_owned()),
+                _ if tag == last => ("MAX(", format!(") = {last}")),
+                _ => ("MAX(", format!(" = {tag}) = 1")),
+            })
+            .collect(),
+    };
+    for (position, (open, close)) in tests.iter().enumerate() {
+        let word = if position == 0 { " HAVING " } else { " AND " };
+        w.syntax(&format!("{word}{open}"), "set_having_open", &reference)?;
+        read(w, SET_TAG, &reference)?;
+        w.syntax(close, "set_having_close", &reference)?;
+    }
+    Ok(())
 }
 
 /// `SELECT [DISTINCT ]<alias>.<column> AS <label>, ...`: the columns of a set from a derived
@@ -161,9 +252,17 @@ fn set_derived_columns(
             w.syntax(", ", "separator", &subject)?;
         }
         let inner = inner_label(unit, column);
+        // A Float column is no GROUP BY key itself: the group shows one of its values.
+        let member = outer && grouped_set(w, unit) && float_column(column);
+        if member {
+            w.syntax("ANY_VALUE(", "set_member_open", &subject)?;
+        }
         w.identifier(alias, "set_derived_scope", &subject)?;
         w.syntax(".", "set_derived_qualifier", &subject)?;
         w.identifier(&inner, "set_derived_column", &subject)?;
+        if member {
+            w.syntax(")", "set_member_close", &subject)?;
+        }
         w.syntax(" AS ", "alias", &subject)?;
         let export = Subject::from(&column.export.r#ref());
         w.identifier(if outer { &column.label } else { &inner }, "label", &export)?;
@@ -179,6 +278,7 @@ pub fn _set_select(w: &mut _Writer<'_>, unit: &SetBody) -> Raises<()> {
     // MySQL forgets that a row stood there more than once when the set outgrows its buffer, so
     // ALL numbers equal rows and compares the numbers with DISTINCT.
     let numbered = numbered_set(w, unit);
+    let grouped = grouped_set(w, unit);
     // Only a full scan of that table skips the removed rows; a second reader, an index lookup
     // and a one-row read do not. So a CTE selects from the set as a derived table, and MySQL's
     // largest LIMIT, which keeps every row, makes MySQL give the CTE a plain table of its own.
@@ -188,23 +288,32 @@ pub fn _set_select(w: &mut _Writer<'_>, unit: &SetBody) -> Raises<()> {
         && unit.kind == SetOperationKind::Union
         && unit.quantifier == SetOperationQuantifier::Distinct
         && !unit.r#final
+        && !grouped
         && unit.columns.iter().any(|column| may_be_null(column));
-    let derived = counted && (numbered || !unit.r#final) || distinct;
+    let derived = counted && (numbered || !unit.r#final) || distinct || grouped;
     let alias = format!("u{}", unit.index);
     if derived {
         set_derived_columns(w, unit, &alias, distinct, true)?;
         w.syntax(" FROM (", "set_derived_open", &reference)?;
     }
-    let quantifier = match (numbered, distinct) {
-        (true, _) => SetOperationQuantifier::Distinct,
-        (_, true) => SetOperationQuantifier::All,
-        _ => unit.quantifier,
+    let (kind, quantifier) = match (numbered, distinct) {
+        _ if grouped => (SetOperationKind::Union, SetOperationQuantifier::All),
+        (true, _) => (unit.kind, SetOperationQuantifier::Distinct),
+        (_, true) => (unit.kind, SetOperationQuantifier::All),
+        _ => (unit.kind, unit.quantifier),
     };
-    let operator = format!(" {} ", setting::operator_spelling(unit.kind, quantifier));
+    let operator = format!(" {} ", setting::operator_spelling(kind, quantifier));
+    // The operands that an EXCEPT takes away share a tag.
+    let tag = |position: usize| match unit.kind {
+        _ if !grouped => None,
+        SetOperationKind::Union => None,
+        SetOperationKind::Intersect => Some(position),
+        SetOperationKind::Except => Some(position.min(2)),
+    };
     let (first, others) = (unit.operands.split_first()).ok_or_else(|| unrenderable("empty set"))?;
     if numbered && unit.kind == SetOperationKind::Except && others.len() > 1 {
         // `a - b - c` takes the duplicates of b and those of c away: both are numbered as one.
-        _set_operand_select(w, unit, first, true)?;
+        _set_operand_select(w, unit, first, true, tag(1))?;
         w.syntax(&operator, "set_operator", &reference)?;
         w.syntax("(", "set_union_open", &reference)?;
         set_derived_columns(w, unit, &alias, false, false)?;
@@ -215,13 +324,14 @@ pub fn _set_select(w: &mut _Writer<'_>, unit: &SetBody) -> Raises<()> {
             let subject = Subject::from(&column.source.r#ref());
             (name.as_str(), subject.clone(), subject)
         });
-        set_number(w, &reference, &alias, reads)?;
+        set_number(w, unit, &reference, &alias, reads)?;
+        set_tag(w, &reference, tag(2))?;
         w.syntax(" FROM (", "set_derived_open", &reference)?;
         for (position, operand) in others.iter().enumerate() {
             if position > 0 {
                 w.syntax(" UNION ALL ", "set_union_operator", &reference)?;
             }
-            _set_operand_select(w, unit, operand, false)?;
+            _set_operand_select(w, unit, operand, false, None)?;
         }
         w.syntax(") AS ", "set_derived_close", &reference)?;
         w.identifier(&alias, "set_derived_alias", &reference)?;
@@ -230,10 +340,10 @@ pub fn _set_select(w: &mut _Writer<'_>, unit: &SetBody) -> Raises<()> {
         for _ in 1..others.len() {
             w.syntax("(", "set_fold_open", &reference)?;
         }
-        _set_operand_select(w, unit, first, numbered)?;
+        _set_operand_select(w, unit, first, numbered, tag(1))?;
         for (position, operand) in others.iter().enumerate() {
             w.syntax(&operator, "set_operator", &reference)?;
-            _set_operand_select(w, unit, operand, numbered)?;
+            _set_operand_select(w, unit, operand, numbered, tag(position + 2))?;
             if position + 1 < others.len() {
                 w.syntax(")", "set_fold_close", &reference)?;
             }
@@ -242,6 +352,9 @@ pub fn _set_select(w: &mut _Writer<'_>, unit: &SetBody) -> Raises<()> {
     if derived {
         w.syntax(") AS ", "set_derived_close", &reference)?;
         w.identifier(&alias, "set_derived_alias", &reference)?;
+    }
+    if grouped {
+        set_group(w, unit, &alias)?;
     }
     if derived && counted {
         w.syntax(

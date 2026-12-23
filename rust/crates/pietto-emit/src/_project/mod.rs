@@ -51,7 +51,5 @@ pub(crate) mod seam {
         pub(crate) static NO_FLOAT_MEMBERSHIPS: Cell<bool> = const { Cell::new(false) };
         /// `sql_ast.ORDERED_INLINE_READ_TARGETS` patched to `{"postgres", "mysql"}`.
         pub(crate) static ORDERED_INLINE_READ_EVERYWHERE: Cell<bool> = const { Cell::new(false) };
-        /// `rows.float_carrier` patched to ignore its `family`.
-        pub(crate) static FLOAT_CARRIER_ANY_FAMILY: Cell<bool> = const { Cell::new(false) };
     }
 }

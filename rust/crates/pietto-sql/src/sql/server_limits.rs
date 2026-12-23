@@ -35,6 +35,7 @@ const JOIN_COPIES: u64 = 10;
 const SUBQUERY_NODES: u64 = 100;
 
 const AGGREGATES: &[&[u8]] = &[
+    b"ANY_VALUE",
     b"ARRAY_AGG",
     b"AVG",
     b"COUNT",

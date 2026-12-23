@@ -94,9 +94,10 @@ class _Mysql(_State):
         """Whether the statement reads a CTE that MySQL stores in one temporary table with
         more than one row more than once, once each merged CTE stands in its readers, but
         through two copies of its SQL: a read through a merged CTE counts once for each read
-        of it, and a copy is a read where it stands. A copied CTE is a UNION or holds no
-        parameter, and nothing reads it by name. MySQL 8.4.12 loses rows of a second read of
-        such a table once it leaves memory; it computes each copy apart."""
+        of it, and a copy is a read where it stands. A copied CTE is a UNION, a set read as
+        groups or holds no parameter, and nothing reads it by name. MySQL 8.4.12 loses
+        rows of a second read of such a table once it leaves memory; it computes each copy
+        apart."""
 
         def stored(name):
             body = self.row_ctes[name]

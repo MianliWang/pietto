@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from _pietto_sql_emission import _need, _pg_float_key, encoded
+from _pietto_sql_emission import _float_set_key, _need, encoded
 from _pietto_sql_emission_state import _State
 
 
@@ -28,7 +28,7 @@ class _Sets(_State):
         _need(
             tag in {"Int", "Bool", "Text", "Decimal"}
             or (union_all and tag == "Float")
-            or (tag == "Float" and all(_pg_float_key(r["realization"]) for r in reads))
+            or (tag == "Float" and all(_float_set_key(r["realization"]) for r in reads))
             or (kind == "union" and tag == "Timestamp"),
             "SET comparison domain",
         )
@@ -150,6 +150,54 @@ class _Sets(_State):
         """
         _need(block["kind"] == "set_body", "SET body scope")
         own_table = f"u{len(self.row_ctes)}"
+        # The Float columns that a grouped set shows by ANY_VALUE and compares by
+        # `x + 0e0`, each list as a SELECT list, a PARTITION BY or the GROUP BY has it.
+        members, zeros = [], []
+
+        def zeroed(subject):
+            """Whether the column just read is compared by its canonical zero."""
+            if self.peek() != "set_zero":
+                return False
+            self.take("syntax", "set_zero", " + 0e0", subject)
+            return True
+
+        def tagged(reference):
+            """The tag that ends an operand's SELECT list, if it has one."""
+            if self.peek() != "set_tag_open":
+                return None
+            _, text = self.take("syntax", "set_tag_open", None, reference)
+            self.take("identifier", "set_tag_label", "s", reference)
+            number = text.removeprefix(", ").removesuffix(" AS ")
+            _need(number.isdecimal() and text == f", {number} AS ", "SET tag")
+            return int(number)
+
+        def grouped_by():
+            """The GROUP BY and the HAVING of a set read as groups of its rows."""
+            if self.peek() != "set_group_open":
+                return None
+            self.take("syntax", "set_group_open", " GROUP BY ", block)
+
+            def read():
+                token, _ = self.take("identifier", "set_group_scope", own_table)
+                subject = token["subject"]
+                self.take("syntax", "set_group_qualifier", ".", subject)
+                _, name = self.take("identifier", "set_group_column", None, subject)
+                return subject, name
+
+            keys, found, tests = [read()], [], []
+            found.append(zeroed(keys[-1][0]))
+            while self.peek() == "separator":
+                separator, _ = self.take("syntax", "separator", ", ")
+                keys.append(read())
+                _need(separator["subject"] == keys[-1][0], "SET group separator")
+                found.append(zeroed(keys[-1][0]))
+            while self.peek() == "set_having_open":
+                _, opening = self.take("syntax", "set_having_open", None, block)
+                _need(read() == (block, "s"), "SET HAVING reads the tag")
+                _, closing = self.take("syntax", "set_having_close", None, block)
+                tests.append(opening + "s" + closing)
+            zeros.append(found)
+            return keys, "".join(tests)
 
         def derived_columns():
             """The columns of a SELECT from a derived table of the SET."""
@@ -157,11 +205,15 @@ class _Sets(_State):
             if self.peek() == "distinct":
                 self.take("syntax", "distinct", "DISTINCT ", block)
                 distinct[0] = True
-            found = []
+            found, shown = [], []
+            members.append(shown)
             while True:
                 separator = None
                 if found:
                     separator, _ = self.take("syntax", "separator", ", ")
+                member = self.peek() == "set_member_open"
+                if member:
+                    self.take("syntax", "set_member_open", "ANY_VALUE(")
                 token, _ = self.take("identifier", "set_derived_scope", own_table)
                 subject = token["subject"]
                 _need(
@@ -170,6 +222,9 @@ class _Sets(_State):
                 )
                 self.take("syntax", "set_derived_qualifier", ".", subject)
                 _, name = self.take("identifier", "set_derived_column", None, subject)
+                if member:
+                    self.take("syntax", "set_member_close", ")", subject)
+                shown.append(member)
                 self.take("syntax", "alias", " AS ", subject)
                 token, label = self.take("identifier", "label")
                 found.append((subject, name, label, token["subject"]))
@@ -182,7 +237,8 @@ class _Sets(_State):
                 return None
             opening = ", ROW_NUMBER() OVER (PARTITION BY "
             self.take("syntax", "set_number_open", opening, reference)
-            found = []
+            found, canonical = [], []
+            zeros.append(canonical)
             while True:
                 separator = None
                 if found:
@@ -196,12 +252,18 @@ class _Sets(_State):
                 self.take("syntax", "set_number_qualifier", ".", subject)
                 token, name = self.take("identifier", "set_number_column")
                 found.append((subject, scope, name, token["subject"]))
+                canonical.append(zeroed(subject))
                 if self.peek() != "separator":
                     break
             self.take("syntax", "set_number_close", ")", reference)
+            named = self.peek() == "alias"
+            if named:
+                self.take("syntax", "alias", " AS ", reference)
+                self.take("identifier", "set_number_label", "n", reference)
+            labelled.append(named)
             return found
 
-        derived, distinct = [], [False]
+        derived, distinct, labelled = [], [False], []
         if self.peek() == "select":
             derived = derived_columns()
             self.take("syntax", "set_derived_open", " FROM (", block)
@@ -255,6 +317,7 @@ class _Sets(_State):
                 if self.peek() != "separator":
                     break
             numbers = numbered_by(reference)
+            tag = tagged(reference)
             self.take("syntax", "from", " FROM ", reference)
             reads = []
             copied = None
@@ -332,11 +395,12 @@ class _Sets(_State):
                 "reads": reads,
                 "scan": scan,
                 "numbered": numbers is not None,
+                "tag": tag,
             }
 
         operands.append(operand_select())
         closed = 0
-        union = None
+        union, taken = None, None
         while self.peek() == "set_operator":
             token, text = self.take("syntax", "set_operator")
             _need(token["subject"] == block, "SET operator subject")
@@ -348,6 +412,7 @@ class _Sets(_State):
                 self.take("syntax", "set_union_open", "(", block)
                 held, distinct[0] = distinct[0], False
                 union = derived_columns(), numbered_by(block)
+                taken = tagged(block)
                 _need(not distinct[0], "SET numbered union without DISTINCT")
                 distinct[0] = held
                 self.take("syntax", "set_derived_open", " FROM (", block)
@@ -369,10 +434,11 @@ class _Sets(_State):
         assert operator is not None
         folds = count - 2 if union is None else 0
         _need(opened == folds and closed == folds, "explicit left-fold grouping")
-        limited = False
+        limited, groups = False, None
         if derived:
             self.take("syntax", "set_derived_close", ") AS ", block)
             self.take("identifier", "set_derived_alias", own_table, block)
+            groups = grouped_by()
             limited = self.peek() == "set_derived_limit"
             if limited:
                 every_row = " LIMIT 18446744073709551615"
@@ -385,13 +451,65 @@ class _Sets(_State):
             "SET operator spelling",
         )
         kind, quantifier = spelled[0].lower(), spelled[1].lower()
-        removing = self.family == "mysql" and kind != "union"
+        width = len(operands[0]["columns"])
+        if groups is not None:
+            # MySQL keeps the two zeros of a Float apart in its own UNION DISTINCT,
+            # INTERSECT and EXCEPT, so it groups the rows of a UNION ALL: the tags of a
+            # group say which operands have its row, and the number of each row among its
+            # equals keeps the copies of an ALL apart.
+            _need(self.family == "mysql", "SET groups are MySQL's")
+            _need(operator == " UNION ALL ", "SET groups read a UNION ALL")
+            every = "".join(f" AND MAX(s = {i}) = 1" for i in range(2, count))
+            kind = {
+                "": "union",
+                " HAVING MAX(s) = 1": "except",
+                f" HAVING MIN(s) = 1{every} AND MAX(s) = {count}": "intersect",
+            }.get(groups[1], "")
+            _need(kind, "SET HAVING")
+            tags = [item["tag"] for item in operands]
+            alone = [1] + ([2] * (count - 1) if union is None else [None] * (count - 1))
+            _need(
+                tags
+                == {
+                    "union": [None] * count,
+                    "except": alone,
+                    "intersect": [*range(1, count + 1)],
+                }[kind]
+                and taken == (None if union is None else 2),
+                "SET tags",
+            )
+            quantifier = "all" if operands[0]["numbered"] else "distinct"
+            _need(
+                groups[0]
+                == [
+                    *(
+                        (
+                            self.ref("set_column", self.row_counts["set_column"] + i),
+                            f"c{i}",
+                        )
+                        for i in range(width)
+                    ),
+                    *([(block, "n")] if quantifier == "all" else []),
+                ],
+                "SET groups compare every column",
+            )
+        else:
+            _need(taken is None, "SET tag without groups")
+            _need(all(item["tag"] is None for item in operands), "SET tag, no groups")
+        _need(set(labelled) <= {groups is not None}, "SET number label")
+        removing = self.family == "mysql" and kind != "union" and groups is None
         # MySQL loses duplicates of an INTERSECT ALL or EXCEPT ALL that outgrows its
         # buffer, so DISTINCT compares rows that a number tells from their equals. What
         # several operands take away adds up, so EXCEPT numbers them as one.
         numbered = [item["numbered"] for item in operands]
         if any(numbered):
-            _need(removing and quantifier == "distinct", "SET numbered family")
+            _need(
+                groups is not None
+                and kind != "union"
+                or removing
+                and quantifier == "distinct",
+                "SET numbered family",
+            )
             quantifier = "all"
             alone = kind == "except" and count > 2
             _need(
@@ -402,7 +520,6 @@ class _Sets(_State):
         else:
             _need(union is None, "SET union without numbers")
             _need(not removing or quantifier == "distinct", "SET ALL without numbers")
-        width = len(operands[0]["columns"])
         _need(
             width > 0 and all(len(item["columns"]) == width for item in operands),
             "SET positional arity",
@@ -412,6 +529,7 @@ class _Sets(_State):
         unique = (
             self.family == "mysql"
             and kind == "union"
+            and groups is None
             and not final
             and any(
                 set(self.set_states([item["reads"][i] for item in operands])) != {False}
@@ -439,7 +557,7 @@ class _Sets(_State):
         # derived table does (MySQL takes labels that differ in case for one name), and
         # the SELECT from that table gives the labels.
         labels = inner
-        if final and any(numbered):
+        if final and (any(numbered) or groups is not None):
             _need(inner == positions, "SET derived positions")
             if len(derived) == width:
                 labels = [label for _, _, label, _ in derived]
@@ -455,7 +573,10 @@ class _Sets(_State):
             for i in range(width)
         ]
         copied = removing and (any(numbered) or not final)
-        _need(derived == (own if copied or distinct[0] else []), "SET derived table")
+        _need(
+            derived == (own if copied or distinct[0] or groups is not None else []),
+            "SET derived table",
+        )
         _need(limited == copied, "SET derived LIMIT")
         _need(
             union
@@ -508,10 +629,32 @@ class _Sets(_State):
         encoding = [
             i for i in self.statements if self.premises[i]["key"] == "client_encoding"
         ]
-        outgoing, columns = [], []
+        outgoing, columns, floats = [], [], []
         for position in range(width):
             reads = [item["reads"][position] for item in operands]
             realization = self.set_realization(kind, quantifier, reads)
+            # Every column of a grouped set stands in its GROUP BY, a Float one by its
+            # canonical zero, so the set shows a member of the group for it.
+            zero = realization["tag"] == "Float"
+            _need(
+                groups is not None
+                or not zero
+                or self.family != "mysql"
+                or (kind, quantifier) == ("union", "all"),
+                "MySQL groups the rows of a Float set",
+            )
+            _need(
+                all(item[position] == (zero and groups is not None) for item in zeros),
+                "SET canonical zero",
+            )
+            _need(
+                all(
+                    item[position] == (zero and groups is not None and place == 0)
+                    for place, item in enumerate(members)
+                ),
+                "SET member",
+            )
+            floats.append(zero)
             # Such a table reads a NULL as 0 or '' where MySQL takes another operand's
             # column for NOT NULL, so each operand's column is nullable or none is.
             needed = removing and set(self.set_states(reads)) != {False}
@@ -605,6 +748,7 @@ class _Sets(_State):
                     "origin": None,
                 }
             )
+        _need(groups is None or any(floats), "SET groups without a Float")
         if final:
             _need(len(self.document["columns"]) == width, "published SET columns")
         if (kind, quantifier) != ("union", "all"):
@@ -637,7 +781,8 @@ class _Sets(_State):
             "helpers": 0,
             "set": True,
             "stored": True,
-            "union": kind == "union",
+            # Whether two copies of its SQL may stand for a CTE read twice.
+            "union": kind == "union" or groups is not None,
         }
         self.row_bodies.append(body)
         return body

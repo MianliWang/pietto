@@ -164,7 +164,10 @@ pub(super) fn verify(
             }
             seen.is_disjoint(&tied)
                 && match &ctes[i] {
-                    Unit::Set(set) => set.kind == pietto_ast::ast_nodes::SetOperationKind::Union,
+                    Unit::Set(set) => {
+                        set.kind == pietto_ast::ast_nodes::SetOperationKind::Union
+                            || sets::in_groups(set)
+                    }
                     _ => !parameters.contains(&i),
                 }
         };

@@ -879,7 +879,7 @@ table, as in ``p2 (c0) AS (SELECT u2.c0 AS c0 FROM ((...) EXCEPT DISTINCT
 `syntax` roles `set_derived_open` (` FROM (`), `set_derived_qualifier` (`.`),
 `set_derived_close` (`) AS `) and `set_derived_limit` (the LIMIT) with the
 `identifier` roles `set_derived_scope`, `set_derived_column` and
-`set_derived_alias`. In every MySQL INTERSECT and EXCEPT, a column that is not
+`set_derived_alias`. In every such INTERSECT and EXCEPT, a column that is not
 proven non-null in each operand is read as `IF(TRUE, o0.c0, NULL)` in all of
 them, with the `syntax` roles `set_nullable_open` (`IF(TRUE, `) and
 `set_nullable_close` (`, NULL)`). The column's storage, nullability and domain
@@ -898,6 +898,29 @@ roles `set_union_open` (`(`), `set_union_operator` (` UNION ALL `) and
 operand may give as NULL is ``SELECT DISTINCT u2.c0 AS c0 FROM ((o0) UNION ALL
 (o1)) AS u2``: the derived roles without `set_derived_limit`, and `distinct`
 (`DISTINCT `).
+
+A MySQL set other than UNION ALL with a `Float` column has none of these
+operators, copies and nullable reads: it is [groups](../language.md#mysql-float-sets)
+of a UNION ALL of its operands, a final one too, as in ``SELECT
+ANY_VALUE(u2.c0) AS x, u2.c1 AS k FROM ((SELECT o0.c0 AS c0, o0.c1 AS c1, 1 AS
+s FROM p0 AS o0) UNION ALL (SELECT o1.c0 AS c0, o1.c1 AS c1, 2 AS s FROM p1 AS
+o1)) AS u2 GROUP BY u2.c0 + 0e0, u2.c1 HAVING MIN(u2.s) = 1 AND MAX(u2.s) = 2``.
+It has the derived roles without `set_derived_limit`, and these additive ones.
+The `syntax` roles `set_member_open` (`ANY_VALUE(`) and `set_member_close`
+(`)`) stand around a Float column of the outer SELECT, and `set_zero`
+(` + 0e0`) after a Float column in the GROUP BY and in each PARTITION BY. Each
+operand of an INTERSECT and EXCEPT ends with the `syntax` role `set_tag_open`
+(`, 1 AS `) and the `identifier` role `set_tag_label` (`s`): the operands of an
+INTERSECT have the tags 1, 2, ..., and those of an EXCEPT 1 and then 2. In an
+INTERSECT ALL or EXCEPT ALL the number has a name, the `syntax` role `alias`
+(` AS `) and the `identifier` role `set_number_label` (`n`). The GROUP BY has the
+`syntax` roles `set_group_open` (` GROUP BY `) and `set_group_qualifier` (`.`) and
+the `identifier` roles `set_group_scope` and `set_group_column`, also for each
+read of a tag, which stands between the `syntax` roles `set_having_open`
+(` HAVING MIN(`, ` HAVING MAX(` or ` AND MAX(`) and `set_having_close` (`) = 1`,
+`) = 2` or, for the operands between the first and the last of an INTERSECT,
+` = 2) = 1`). The `kind` and `quantifier` of the set and its columns do not
+change.
 
 A MySQL CROSS or INNER JOIN of a let with `capture` lines and a `limit` ends in
 ` WHERE NULLIF(m.c, m.c) IS NULL` over the first column of the let, which every
@@ -1528,13 +1551,12 @@ equality (`-0.0 == 0.0`) on PostgreSQL, in every set form included; after
 key and a FULL JOIN equality there. On MySQL, comparisons with a literal or a
 header parameter, ordering inequalities, `in` and `not in` (a literal list
 only when its value or all of its options read no row), `nullif`, relation
-ORDER BY and UNION ALL emit, and, since `0.1.12`, so do a Float GROUP BY key in
+ORDER BY and every set form emit, and, since `0.1.12`, so do a Float GROUP BY key in
 the one-source forms and an `==`, `!=` or `same_value` between two row reads
 in the same-row and JOIN forms that
 [Float values](../language.md#float-values) lists; every other Float GROUP
-BY, DISTINCT, UNION DISTINCT, INTERSECT, EXCEPT and `==`, `!=` or
-`same_value` between two row reads is BLOCKED with `PIE-B1003`. A window
-`percent_rank`/`cume_dist` result compares on both targets; after `0.1.10`
-PostgreSQL also takes it as a DISTINCT, GROUP BY, ORDER and window key and
-in the equivalence set forms, which MySQL keeps BLOCKED. A merged row shows
+BY, DISTINCT and `==`, `!=` or `same_value` between two row reads is BLOCKED with `PIE-B1003`. A window
+`percent_rank`/`cume_dist` result compares on both targets; both
+take it in every set form; after `0.1.10` PostgreSQL also takes it as a
+DISTINCT, GROUP BY, ORDER and window key, which MySQL keeps BLOCKED. A merged row shows
 the value of some member of its class.

@@ -138,23 +138,3 @@ fn test_the_verifier_refuses_a_mysql_ordered_scalar_read_on_its_own() {
         pairs(&[("PIE-B1008", "internal_plan_ast_correspondence")])
     );
 }
-
-/// tests/test_sql_set_forms.py::test_the_verifier_refuses_a_mysql_float_intersect_on_its_own
-#[test]
-fn test_the_verifier_refuses_a_mysql_float_intersect_on_its_own() {
-    let (_, calls) = cases(
-        FIXTURE,
-        "test_sql_set_forms",
-        "test_the_verifier_refuses_a_mysql_float_intersect_on_its_own",
-    )
-    .swap_remove(0);
-    // The builder's carrier test made to accept either family's Float: the MySQL Float
-    // INTERSECT unit reaches the verifier, whose own set-column twin refuses it.
-    let _patched = Patched::new(&seam::FLOAT_CARRIER_ANY_FAMILY);
-    let case = build_case(&calls[0]);
-    assert!(case.outcome.status == "BLOCKED" && case.outcome.artifact.is_none());
-    assert_eq!(
-        blockers(&case),
-        pairs(&[("PIE-B1008", "internal_plan_ast_correspondence")])
-    );
-}

@@ -355,6 +355,16 @@ FLOAT_ON_BOTH_TARGETS = frozenset(
         "fd_negative",
         "fd_positive",
         "fv_distinct",
+        # MySQL groups the rows of a set by the one key of both zeros.
+        "fu_left_right",
+        "fu_negative",
+        "fi_distinct",
+        "fi_all",
+        "fi_negative",
+        "fe_distinct",
+        "fe_all",
+        "fe_rows_all",
+        "fv_union",
         # Phase77 S07: the GROUP BY of one Float field is a cell.
         "fg_ratio",
     }
@@ -589,6 +599,16 @@ def _pg_float_key(realization) -> bool:
         realization["tag"] == "Float"
         and realization["storage"] == {"kind": "pg_float8"}
         and realization["domain"] == {"kind": "float64"}
+    )
+
+
+def _float_set_key(realization) -> bool:
+    """A Float that a set operation compares: PostgreSQL's (_pg_float_key) or
+    MySQL's DOUBLE of either domain, which MySQL groups by `x + 0e0`."""
+    return _pg_float_key(realization) or (
+        realization["tag"] == "Float"
+        and realization["storage"] == {"kind": "my_double"}
+        and realization["domain"] in (FINITE_FLOAT, {"kind": "float64"})
     )
 
 
@@ -5667,6 +5687,7 @@ def source_files(source):
 MIGRATED_TO_SUCCESS = (
     # Phase77 S07: the GROUP BY of one Float field is a cell.
     ("V_aggregate_blocked", "float_key"),
+    ("V_set_blocked", "float_intersect_all"),
     ("V_result_blocked", "float_distinct"),
     ("V_result_blocked", "order_expression"),
     ("L_emission_blocked", "where_later"),
@@ -5793,16 +5814,14 @@ PER_TARGET_STATUS = {
         ("L_relation_collect", variant): {"postgres": "VERIFIED", "mysql": "BLOCKED"}
         for variant in COLLECT_VARIANTS
     },
-    # Phase72 Lane E (Branch B): MySQL keeps Float GROUP BY, UNION
-    # DISTINCT and `==` between two row reads refused (it kept -0.0 and 0.0
-    # apart beside a wide key) outside the Phase77 S06 and S07 cells, and
-    # refuses Float INTERSECT/EXCEPT. PostgreSQL emits each of
+    # Phase72 Lane E (Branch B): MySQL keeps Float GROUP BY and `==` between
+    # two row reads refused (it kept -0.0 and 0.0 apart beside a wide key)
+    # outside the Phase77 S06 and S07 cells. PostgreSQL emits each of
     # these programs (relation ORDER is open on both, FLOAT_ON_BOTH_TARGETS).
     **{
         key: {"postgres": "VERIFIED", "mysql": "BLOCKED"}
         for key in (
             ("V_row_blocked", "float_comparison"),
-            ("V_set_blocked", "float_intersect_all"),
             *(
                 (FLOAT_CASE, variant)
                 for variant in VARIANTS[FLOAT_CASE]
