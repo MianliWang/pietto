@@ -441,10 +441,10 @@ def fanout() -> JoinScript:
     return join_script(_FANOUT_SOURCE)
 
 
-def _at(query: str, needle: str) -> tuple[int, int]:
+def _at(query: str, needle: str, source: str = _FANOUT_SOURCE) -> tuple[int, int]:
     """The 1-based line and column of the first `needle` inside a query."""
 
-    lines = _FANOUT_SOURCE.split("\n")
+    lines = source.split("\n")
     start = lines.index(f"query {query}:")
     for number, line in enumerate(lines[start:], start + 1):
         if needle in line:
@@ -625,6 +625,156 @@ def test_count_and_set_insensitive_aggregates_are_exempt(fanout: JoinScript) -> 
     ]
 
 
+def test_first_and_last_keep_their_own_join_refusal() -> None:
+    """A single file refuses `first` and `last` over any JOIN rows with
+    PIE-S2334, so the fan-out rule does not judge them: alone or inside a
+    composition, over JOIN rows that may repeat them or not, each is that
+    PIE-S2334 at its call, never PIE-S2381, whose remedies could not admit
+    it. The rule still judges every other aggregate of the relation."""
+
+    source = (
+        _FANOUT_SOURCE.split("query named_customers:")[0]
+        + """query ordered_repeated:
+    from orders
+    let r = regions
+    cross join r
+    select:
+        a = first(r.label, order by r.id)
+        b = coalesce(first(r.id, order by r.label), 0)
+        c = lower(last(r.label, order by r.id))
+        d = last(orders.amount, order by orders.id) + 1
+        s = sum(r.id)
+query ordered_matched:
+    from orders
+    let customer = customers
+    inner join customer on order_customer(orders, customer)
+    select:
+        e = coalesce(first(orders.amount, order by orders.id), 0)
+"""
+    )
+    hint = "join in one query, then group it in another that reads it with `from`"
+    found = sorted(
+        (item.location.line, item.location.column, item.code, item.message)
+        for item in check(source, "ordered.pietto").diagnostics
+    )
+    assert found == sorted(
+        [
+            (
+                *_at(query, call, source),
+                "PIE-S2334",
+                f"{call.split('(')[0]} over JOIN rows is not available yet; {hint}",
+            )
+            for query, call in (
+                ("ordered_repeated", "first(r.label"),
+                ("ordered_repeated", "first(r.id"),
+                ("ordered_repeated", "last(r.label"),
+                ("ordered_repeated", "last(orders.amount"),
+                ("ordered_matched", "first(orders.amount"),
+            )
+        ]
+        + [
+            (
+                *_at("ordered_repeated", "sum(r.id)", source),
+                "PIE-S2381",
+                _repeated("JOIN r", _match("orders")),
+            )
+        ]
+    )
+
+
+_COMPOSED_SOURCE = (
+    _FANOUT_SOURCE.split("query named_customers:")[0]
+    + """query fc1:
+    from customers
+    let o = orders
+    inner join o on o.customer_id == customers.id
+    group by customers.name
+    select:
+        name = customers.name
+        share = count(customers.id) * 100 / count()
+query fc2:
+    from orders
+    let r = regions
+    cross join r
+    select:
+        total = coalesce(sum(orders.amount), 0)
+        unmatched = 10 - (count() - count(orders.id))
+        gap = -(sum(orders.amount) % 3) - sum(r.id)
+query fc3:
+    from orders
+    let r = regions
+    cross join r
+    select:
+        label = r.label
+        total = 1 + sum(orders.amount)
+query fca1:
+    from orders
+    let customer = customers
+    inner join customer on order_customer(orders, customer)
+    group by customer.id
+    select:
+        cid = customer.id
+        total = coalesce(sum(orders.amount), 0) + count(orders.id)
+query fca2:
+    from orders
+    let r = regions
+    cross join r
+    select:
+        n = count() * 2
+        spread = max(r.id) - min(r.id)
+        labels = count_distinct(r.label) + 0
+"""
+)
+
+
+def test_an_aggregate_inside_a_composition_needs_the_same_proof(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An aggregate that a scalar composition wraps (`coalesce(sum(x), 0)`,
+    `sum(x) % 3`, `count(x) * 100 / count()`) reads the JOIN rows as one alone
+    does: each that may read repeated rows is PIE-S2381 at its call, in select
+    order, with the plain aggregate's message, which is the cause a project's
+    PIE-S2333 names, also beside the PIE-S2312 of a mixed projection, as a
+    project reports it there; `count()`, `min`, `max` and `count_distinct`
+    stay exempt there, and an aggregate whose inputs determine every input row
+    passes."""
+
+    composed = join_script(_COMPOSED_SOURCE)
+    first = _repeated("JOIN o", _match("o"))
+    assert located(composed.fanout("fc1")) == [
+        ("PIE-S2381", first, *_at("fc1", "count(customers.id)", _COMPOSED_SOURCE))
+    ]
+    assert located(composed.fanout("fc2")) == [
+        (
+            "PIE-S2381",
+            _repeated("JOIN r", _match(key)),
+            *_at("fc2", call, _COMPOSED_SOURCE),
+        )
+        for call, key in (
+            ("sum(orders.amount), 0", "r"),
+            ("count(orders.id)", "r"),
+            ("sum(orders.amount) % 3", "r"),
+            ("sum(r.id)", "orders"),
+        )
+    ]
+    mixed = located(composed.fanout("fc3"))
+    assert mixed == [
+        (
+            "PIE-S2381",
+            _repeated("JOIN r", _match("r")),
+            *_at("fc3", "sum(", _COMPOSED_SOURCE),
+        )
+    ]
+    assert composed.fanout("fca1") == composed.fanout("fca2") == ()
+    project = _check(tmp_path, capsys, {"main.pietto": _COMPOSED_SOURCE})
+    codes = ["PIE-S2333", "PIE-S2333", "PIE-S2312", "PIE-S2381"]
+    assert [item[0] for item in project] == codes
+    assert project[0][4] == (
+        f"Project relation semantic completion is unavailable: fc1 (a{first[1:]})"
+    )
+    assert [(item[0], item[4], *item[2:4]) for item in project[3:]] == mixed
+
+
 @pytest.mark.parametrize(
     ("join", "value", "remedy"),
     (
@@ -668,7 +818,10 @@ def test_ordered_value_key_cannot_prove_the_value_is_not_repeated(
         "    group by customers.region_id\n"
         f"    select value = {function}(r.label, order by customers.id)\n"
     )
-    assert [item.code for item in check(source).diagnostics] == ["PIE-S2381"]
+    # A single file refuses the call over any JOIN rows, without the fan-out
+    # rule (test_first_and_last_keep_their_own_join_refusal); a project's rule
+    # does not read the order key as the value's input either.
+    assert [item.code for item in check(source).diagnostics] == ["PIE-S2334"]
     assert [item[0] for item in _check(tmp_path, capsys, {"main.pietto": source})] == [
         "PIE-S2333",
         "PIE-S2334",

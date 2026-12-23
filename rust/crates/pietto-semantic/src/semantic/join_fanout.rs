@@ -27,7 +27,8 @@ use pietto_diag::errors::{Diagnostic, Severity};
 use crate::py::{SourceDefOrTableDefOrQueryDef, TableDefOrQueryDef};
 use crate::semantic::aggregates::{
     AVG_AGGREGATE_NAME, COUNT_AGGREGATE_NAME, COUNT_DISTINCT_AGGREGATE_NAME,
-    FLOAT_STATISTIC_AGGREGATE_NAMES, MAX_AGGREGATE_NAME, MIN_AGGREGATE_NAME, SUM_AGGREGATE_NAME,
+    FLOAT_STATISTIC_AGGREGATE_NAMES, MAX_AGGREGATE_NAME, MIN_AGGREGATE_NAME,
+    ORDERED_VALUE_AGGREGATE_NAMES, SUM_AGGREGATE_NAME, aggregate_composition_leaves,
     child_expressions, semantic_aggregate_call_name,
 };
 use crate::semantic::model::{
@@ -120,7 +121,7 @@ fn field_read(info: &RelationJoinsInfo, node: Expr) -> Option<&Arc<JoinFieldRef>
 }
 
 /// py: `semantic/join_fanout.py:105` — one PIE-S2381 per refused aggregate
-/// call, in select order.
+/// call, one inside a scalar composition included, in select order.
 pub fn join_fanout_diagnostics(
     ast: &Ast,
     definition: &TableDefOrQueryDef,
@@ -178,23 +179,31 @@ pub fn join_fanout_diagnostics(
     );
     let mut diagnostics = Vec::new();
     let select_items = of_definition!(ast, definition, |b| b.select_items.clone());
-    for item in select_items {
-        let item = ast.get(item);
-        let Some(name) = semantic_aggregate_call_name(ast, item.expression) else {
+    // An aggregate inside a composition reads the same JOIN rows as one alone.
+    let leaves = select_items
+        .iter()
+        .map(|&item| ast.get(item))
+        .filter(|item| item.alias.is_some())
+        .flat_map(|item| aggregate_composition_leaves(ast, item.expression).unwrap_or_default());
+    for leaf in leaves {
+        let Some(name) = semantic_aggregate_call_name(ast, leaf) else {
             continue;
         };
-        let Expr::CallExpr(call) = item.expression else {
+        let Expr::CallExpr(call) = leaf else {
             continue;
         };
-        if item.alias.is_none() {
-            continue;
-        }
         let arguments = &ast.get(call).arguments;
         if name == COUNT_AGGREGATE_NAME && arguments.is_empty() {
             // count() counts JOIN rows by definition.
             continue;
         }
         if _SET_INSENSITIVE.contains(&name.as_str()) {
+            continue;
+        }
+        if ORDERED_VALUE_AGGREGATE_NAMES.contains(&name.as_str()) {
+            // A single file refuses `first` and `last` over any JOIN rows (PIE-S2334 of
+            // ordered_values.rs), so no remedy here could admit them; judge them again once a
+            // single file admits them over JOIN rows, as a project does.
             continue;
         }
         let mut seed = _argument_inputs(ast, call, info, let_expressions);

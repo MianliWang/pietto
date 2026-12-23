@@ -299,6 +299,26 @@ fn guarded(run: impl FnOnce() -> Vec<String>) -> Result<Vec<String>, Option<Stri
 
 type Run<'a> = (&'a str, Result<Vec<String>, Option<String>>);
 
+/// The fan-out rule of a single file now holds an aggregate inside a scalar composition to the
+/// proof of the aggregate alone: in this script `total = 1 + sum(customers.id)`, after a JOIN of
+/// `regions`, whose shape declares no key, gains the PIE-S2381 that `sum(customers.id)` alone gets,
+/// beside the PIE-S2312 of its mixed projection (`sem2_calls` replays the same call).
+pub(crate) const COMPOSED_FANOUT_MESSAGE: &str = "An aggregate may read rows repeated by JOIN region; match a unique key of region in `on`, use `any(...)` for an input that only filters rows, or aggregate in a separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it";
+
+fn composed_fanout_diagnostics(dump: &str, cell: &str, lines: &[&str]) -> Option<Vec<String>> {
+    if dump != "inline/68aea242a6bee353.pietto.ast.json" || cell != "A a" || lines.len() != 2 {
+        return None;
+    }
+    let last = lines[1].strip_prefix("A a 00001 ")?;
+    Some(vec![
+        lines[0].to_owned(),
+        format!(
+            "A a 00001 PIE-S2381|error|{COMPOSED_FANOUT_MESSAGE}|inline/68aea242a6bee353.pietto|77:21:77:38|None"
+        ),
+        format!("A a 00002 {last}"),
+    ])
+}
+
 /// These single-file cells gained direct-column DISTINCT. Only the named
 /// clause changes: one inline script has a second, still ineligible DISTINCT.
 fn distinct_diagnostics(dump: &str, cell: &str, lines: &[&str]) -> Option<Vec<String>> {
@@ -458,7 +478,8 @@ fn analyzer_matches_the_oracle() {
             count.0 += 1;
             let mut want: Vec<&str> = cells.get(cell).cloned().unwrap_or_default();
             want.sort_unstable();
-            let revised = distinct_diagnostics(dump, cell, &want);
+            let revised = distinct_diagnostics(dump, cell, &want)
+                .or_else(|| composed_fanout_diagnostics(dump, cell, &want));
             if let Some(lines) = &revised {
                 want = lines.iter().map(String::as_str).collect();
             }

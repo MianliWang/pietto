@@ -1960,6 +1960,19 @@ fn sem2_calls_match_the_oracle() {
     replay_calls();
 }
 
+/// The one call where the fan-out rule now refuses an aggregate inside a scalar composition that
+/// the 0.2.3 oracle passed (`analyzer::COMPOSED_FANOUT_MESSAGE`).
+fn composed_fanout(source: &str, name: &str, expected: &str, actual: &str) -> bool {
+    source == "inline/68aea242a6bee353.pietto"
+        && name == "join_fanout.join_fanout_diagnostics"
+        && expected == "[]"
+        && actual
+            == format!(
+                "[\"Diagnostic(code='PIE-S2381', severity=<Severity.ERROR: 'error'>, message='{}', location=SourceLocation(path='inline/68aea242a6bee353.pietto', line=77, column=21, end_line=77, end_column=38), suggestion=None)\"]",
+                crate::analyzer::COMPOSED_FANOUT_MESSAGE
+            )
+}
+
 fn replay_calls() {
     let only = std::env::var("PIETTO_SEM_ONLY").ok();
     let data = vectors::oracle_text("PIETTO_SEM_CALLS", "sem2_calls.jsonl.zst");
@@ -2004,7 +2017,7 @@ fn replay_calls() {
                     (String::from("(no panic)"), format!("panic: {message}"))
                 }
             };
-            if expected == actual {
+            if expected == actual || composed_fanout(&source, &name, &expected, &actual) {
                 entry.1 += 1;
                 if expected != "[]" && expected != "[] []" {
                     entry.2 += 1;

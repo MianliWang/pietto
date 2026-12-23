@@ -7136,9 +7136,13 @@ A single-file aggregate over JOIN rows must not read rows that a JOIN may
 repeat. `count()` without an argument counts joined rows and needs no proof.
 `min`, `max` and `count_distinct` need none either: each depends only on the
 set of non-None values a group holds, and a JOIN that repeats a row only
-repeats a value already in that set. Every other aggregate must pass the
-following conservative rule; a failure is PIE-S2381 at the aggregate call in
-every check mode.
+repeats a value already in that set. `first` and `last` are not checked
+here: over any JOIN rows they are PIE-S2334 (above). Every other aggregate
+must pass the following conservative rule; a failure is PIE-S2381 at the
+aggregate call in every check mode. An aggregate that a scalar composition
+wraps, such as the `sum` of `coalesce(sum(x), 0)`, `sum(x) % 3` or
+`sum(x) * 100 / count()`, reads the same JOIN rows and passes or fails the
+rule as it would alone.
 
 Start with the inputs the aggregated value reads, following `let` values.
 An internal `order by` key or the delimiter of `string_agg` contributes no
