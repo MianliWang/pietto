@@ -2939,7 +2939,7 @@ approval.
   crate. The owner accepted this reading on 2026-12-21 at about 15:16Z.
 - Windows builds keep the prebuilt NASM objects that aws-lc-sys ships, as
   ring shipped its own; the lock's checksum pins them with the crate.
-- The owner approved, on 2026-12-21 at about 08:15Z, a fast-forward push
+- The owner approved, on 2026-12-21 by 08:12Z, a fast-forward push
   of this batch after its local Gate 2, with natural CI on its head.
   Versions stay `0.2.x`. A release still needs its own approval of scope,
   bytes and channel (PL.154 (1)).

@@ -786,6 +786,7 @@ mod adbc_pending {
                         phase: "cleanup".to_owned(),
                         kind: "TimeoutError".to_owned(),
                         sqlstate: None,
+                        detail: None,
                     }))
                 }),
                 ..self.owner.outcome()

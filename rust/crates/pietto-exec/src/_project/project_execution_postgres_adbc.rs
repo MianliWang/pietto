@@ -237,9 +237,6 @@ pub struct PostgresADBCExecution {
     _delivery: &'static str,
     _cleanup: &'static str,
     _primary: Option<ExecutionFailure>,
-    /// The primary failure is a read past `max_bytes` at the transaction's end, before COMMIT:
-    /// `complete` raises it as such (PIE-R3004), not as a failed COMMIT (PIE-R3006).
-    _finalization_limit: bool,
     duplicate_key: Option<RelationKey>,
     control: Arc<AdbcControl>,
     _timer: Option<Timer>,
@@ -356,7 +353,6 @@ impl PostgresADBCExecution {
             _delivery: "NOT_STARTED",
             _cleanup: "NOT_STARTED",
             _primary: None,
-            _finalization_limit: false,
             duplicate_key: None,
             control: Arc::new(AdbcControl::new()),
             _timer: None,
@@ -1207,8 +1203,8 @@ impl PostgresADBCExecution {
         self.set_source("EOF");
         self._delivery = "COMPLETE";
         self._finish(true);
-        if self._finalization_limit {
-            return Err(exec("EXECUTION_RESOURCE_LIMIT"));
+        if let Some(limit) = self._primary.as_ref().and_then(ExecutionFailure::detail) {
+            return Err(exec(limit));
         }
         if self._primary.is_some() || !self.control.lock().cleanup_errors.is_empty() {
             return Err(exec("EXECUTION_FINALIZATION"));
@@ -1411,6 +1407,7 @@ impl PostgresADBCExecution {
                             phase: "control_join".to_owned(),
                             kind: "TimeoutError".to_owned(),
                             sqlstate: None,
+                            detail: None,
                         },
                     )));
                 s.transaction = "UNKNOWN";
@@ -1475,7 +1472,6 @@ impl PostgresADBCExecution {
                     Err(error) => {
                         self.set_transaction("UNKNOWN");
                         if self._primary.is_none() {
-                            self._finalization_limit = error == exec("EXECUTION_RESOURCE_LIMIT");
                             self._primary = Some(failure(&error, "transaction"));
                         } else {
                             self.cleanup_error(failure(&error, "transaction"));

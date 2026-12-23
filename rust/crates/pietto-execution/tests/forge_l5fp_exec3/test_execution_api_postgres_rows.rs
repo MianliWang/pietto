@@ -45,6 +45,7 @@ fn failure_record(phase: &str, kind: &str, sqlstate: Option<&str>) -> ExecutionF
         phase: phase.to_owned(),
         kind: kind.to_owned(),
         sqlstate: sqlstate.map(str::to_owned),
+        detail: None,
     }))
 }
 
@@ -579,6 +580,37 @@ fn test_a_finalization_failure_keeps_the_identity_the_owner_recorded() {
     let (in_close, _) = stubbed_with(vec![Step::Batch(2), Step::Eof], record(), &[]);
     within(&in_close, || in_close.__next__()).expect("one batch");
     let o = outcome(&in_close);
+    assert_eq!(o.primary.as_ref(), Some(&expected));
+    assert_eq!(
+        (o.end.as_str(), o.source.as_str(), o.transaction.as_str()),
+        ("FAILED", "EARLY_CLOSE", "UNKNOWN")
+    );
+}
+
+/// A cleanup read past `max_bytes` in `close()` before the end raises nothing: the outcome reports
+/// the budget's refusal, not a failed ROLLBACK (PIE-R3006).
+#[test]
+fn a_cleanup_read_past_max_bytes_is_the_budget_refusal() {
+    let limit = "EXECUTION_RESOURCE_LIMIT";
+    let record = ExecutionFailure::ExecutionFailureBase(Arc::new(ExecutionFailureBase {
+        phase: "transaction".to_owned(),
+        kind: "ExecutionError".to_owned(),
+        sqlstate: None,
+        detail: Some(limit),
+    }));
+    let (handle, _) = stubbed_with(vec![Step::Batch(2), Step::Eof], Some(record), &[]);
+    within(&handle, || handle.__next__()).expect("one batch");
+    let o = outcome(&handle);
+    let expected = Failure {
+        detail: Some(limit.to_owned()),
+        ..public_failure(
+            "PIE-R3004",
+            "RESOURCE_LIMIT",
+            Some("transaction"),
+            None,
+            Some("ExecutionError"),
+        )
+    };
     assert_eq!(o.primary.as_ref(), Some(&expected));
     assert_eq!(
         (o.end.as_str(), o.source.as_str(), o.transaction.as_str()),

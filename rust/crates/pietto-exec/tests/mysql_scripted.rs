@@ -1685,6 +1685,20 @@ fn context_read_counts_under_max_bytes() {
     }
 }
 
+/// The smallest `max_bytes` under which an attempt `passes`.
+fn smallest_budget(passes: impl Fn(i64) -> bool) -> i64 {
+    let (mut over, mut enough) = (1, ExecutionLimits::default().max_bytes);
+    while enough - over > 1 {
+        let mid = over + (enough - over) / 2;
+        if passes(mid) {
+            enough = mid;
+        } else {
+            over = mid;
+        }
+    }
+    enough
+}
+
 /// The epoch read before COMMIT counts under `max_bytes` as the other qualifying reads do: one
 /// byte below the smallest budget that completes, only that last read crosses it, and the attempt
 /// ends after its delivered batch with `EXECUTION_RESOURCE_LIMIT` (PIE-R3004), never
@@ -1708,15 +1722,7 @@ fn the_epoch_read_before_commit_counts_under_max_bytes() {
         };
         (end, owner.outcome(), server.queries(0))
     };
-    let (mut over, mut complete) = (1, ExecutionLimits::default().max_bytes);
-    while complete - over > 1 {
-        let mid = over + (complete - over) / 2;
-        if attempt(mid).0.is_ok() {
-            complete = mid;
-        } else {
-            over = mid;
-        }
-    }
+    let complete = smallest_budget(|max_bytes| attempt(max_bytes).0.is_ok());
     let (end, o, queries) = attempt(complete);
     assert_eq!(end, Ok(()));
     assert_eq!(
@@ -1735,6 +1741,51 @@ fn the_epoch_read_before_commit_counts_under_max_bytes() {
     );
     assert!(o.cleanup_failures.is_empty(), "{o:?}");
     assert!(!queries.iter().any(|q| q == "COMMIT"), "{queries:#?}");
+}
+
+/// The epoch read before an early close's ROLLBACK counts under `max_bytes` too: one byte below
+/// the smallest budget whose early close stops without a failure, nothing is raised, ROLLBACK is
+/// never sent, and the primary failure carries the budget's word, which the public outcome
+/// reports as PIE-R3004, not as a failed ROLLBACK (PIE-R3006). The first batch holds every row:
+/// a close with rows unread drops the connection and reads nothing.
+#[test]
+fn the_epoch_read_of_an_early_close_counts_under_max_bytes() {
+    let artifact = bag();
+    let attempt = |max_bytes: i64| {
+        let server = Server::start(world(&artifact), healthy());
+        let limits = ExecutionLimits {
+            max_bytes,
+            ..ExecutionLimits::default()
+        };
+        let mut owner = owner(&artifact, server.port, limits);
+        let first = owner.__next__().map(|b| b.is_some());
+        owner.close();
+        (
+            first.map_err(|e| raised(&e)),
+            owner.outcome(),
+            server.queries(0),
+        )
+    };
+    let enough = smallest_budget(|max_bytes| attempt(max_bytes).1.primary.is_none());
+    let (first, o, queries) = attempt(enough);
+    assert_eq!((first, o.transaction.as_str()), (Ok(true), "ROLLBACK_ACK"));
+    assert_eq!(queries.last().map(String::as_str), Some("ROLLBACK"));
+    let (first, o, queries) = attempt(enough - 1);
+    assert_eq!(first, Ok(true));
+    assert_eq!(
+        (o.source.as_str(), o.transaction.as_str(), o.rows),
+        ("EOF", "UNKNOWN", 2)
+    );
+    assert_eq!(
+        mysql_failure(o.primary.as_ref()).map(|f| (f.0, f.1)),
+        Some(("transaction".to_owned(), "ExecutionError".to_owned()))
+    );
+    assert_eq!(
+        o.primary.as_ref().and_then(ExecutionFailure::detail),
+        Some("EXECUTION_RESOURCE_LIMIT")
+    );
+    assert!(o.cleanup_failures.is_empty(), "{o:?}");
+    assert!(!queries.iter().any(|q| q == "ROLLBACK"), "{queries:#?}");
 }
 
 // ---- test_execution_mysql_source.py ----

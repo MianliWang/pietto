@@ -849,6 +849,7 @@ fn compiled_owner_facts() {
             phase: phase.to_owned(),
             kind: kind.to_owned(),
             sqlstate: None,
+            detail: None,
         }))
     };
     let outcome = ExecutionOutcome {

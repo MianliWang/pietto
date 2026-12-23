@@ -39,6 +39,8 @@ pub struct MySQLFailure {
     pub kind: String,
     pub sqlstate: Option<String>,
     pub vendor_code: Option<i64>,
+    /// As `ExecutionFailureBase`'s.
+    pub detail: Option<&'static str>,
 }
 
 /// What a MySQL attempt raises: Pietto's own exception (class and code), or the driver's
@@ -113,11 +115,13 @@ pub fn failure(error: &MySQLError, phase: &str) -> ExecutionFailure {
             error.errno.map(i64::from),
         ),
     };
+    let limit = "EXECUTION_RESOURCE_LIMIT";
     ExecutionFailure::MySQLFailure(std::sync::Arc::new(MySQLFailure {
         phase: phase.to_owned(),
         kind,
         sqlstate,
         vendor_code: code,
+        detail: (*error == exec(limit)).then_some(limit),
     }))
 }
 

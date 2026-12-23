@@ -673,6 +673,7 @@ pub(crate) fn execution_failure(phase: &str, kind: &str) -> ExecutionFailure {
         phase: phase.to_owned(),
         kind: kind.to_owned(),
         sqlstate: None,
+        detail: None,
     }))
 }
 

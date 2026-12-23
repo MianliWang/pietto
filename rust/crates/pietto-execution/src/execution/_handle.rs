@@ -151,14 +151,19 @@ pub fn _end(
 }
 
 /// py: `execution/_handle.py:137`. `record` is the owner's primary failure record
-/// `(phase, sqlstate when it is a str, kind)`.
+/// `(phase, sqlstate when it is a str, kind)` and `limit` its word for a read past `max_bytes`,
+/// which is PIE-R3004 in any phase.
 pub fn _primary(
     record: Option<(Option<&str>, Option<&str>, Option<&str>)>,
+    limit: Option<&str>,
     recorded: Option<&Failure>,
 ) -> Option<Failure> {
     let (phase, sqlstate, kind) = record?;
     if let Some(recorded) = recorded {
         return Some(recorded.clone());
+    }
+    if limit.is_some() {
+        return Some(failure("PIE-R3004", limit, phase, sqlstate, kind));
     }
     let code = match phase {
         Some("consumer") => "PIE-R3007",
@@ -736,7 +741,8 @@ pub fn _outcome(
 ) -> Outcome {
     let facts = owner.attempt_facts();
     let o = &facts.outcome;
-    let primary = _primary(o.primary.as_ref().map(record), recorded);
+    let limit = o.primary.as_ref().and_then(ExecutionFailure::detail);
+    let primary = _primary(o.primary.as_ref().map(record), limit, recorded);
     // A check that found the deadline passed before the timer fired ended the attempt at that
     // same deadline.
     let deadline = facts.deadline || primary.as_ref().is_some_and(|p| p.code == "PIE-R3001");

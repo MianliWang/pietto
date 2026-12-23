@@ -1700,8 +1700,12 @@ rows, 1 MiB, 1,048,576 rows and 64 MiB. `batch_rows` is at most 4096 and
 `max_bytes` includes the route's qualifying profile and catalog reads plus every
 delivered batch, including one you have closed. A batch that would cross a bound
 is refused whole (`PIE-R3004`); it is never truncated, and batches already
-delivered remain valid. Only `outcome.end == "COMPLETE"` means every row was
-delivered.
+delivered remain valid. On `postgres_rows`, `postgres_adbc` and `mysql_rows` the
+read before `COMMIT`, or before the `ROLLBACK` of an early `close()`, counts
+too: past the bound the attempt ends `FAILED` with `PIE-R3004` in phase
+`transaction` and sends neither. An early `close()` does not raise it;
+`outcome.primary` reports it. Only `outcome.end == "COMPLETE"` means every row
+was delivered.
 
 On the PostgreSQL and MySQL routes one batch holds at most 64 Arrow fields,
 and a collected field counts once for itself and once for each of its child

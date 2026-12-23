@@ -225,10 +225,12 @@ pub fn failure(error: &OwnerError, phase: &str) -> ExecutionFailure {
         OwnerError::Raised(raised) => (raised.class.to_owned(), None),
         OwnerError::Driver(error) => (error.class.to_owned(), error.sqlstate.clone()),
     };
+    let limit = "EXECUTION_RESOURCE_LIMIT";
     ExecutionFailure::ExecutionFailureBase(Arc::new(ExecutionFailureBase {
         phase: phase.to_owned(),
         kind,
         sqlstate,
+        detail: (*error == exec(limit)).then_some(limit),
     }))
 }
 
@@ -605,9 +607,6 @@ pub struct PostgresExecution {
     _delivery: &'static str,
     _cleanup: &'static str,
     _primary: Option<ExecutionFailure>,
-    /// The primary failure is a read past `max_bytes` at the transaction's end, before COMMIT:
-    /// `complete` raises it as such (PIE-R3004), not as a failed COMMIT (PIE-R3006).
-    _finalization_limit: bool,
     duplicate_key: Option<RelationKey>,
     _timer: Option<Timer>,
     pub control_events: Vec<(&'static str, Fact)>,
@@ -718,7 +717,6 @@ impl PostgresExecution {
             _delivery: "NOT_STARTED",
             _cleanup: "NOT_STARTED",
             _primary: None,
-            _finalization_limit: false,
             duplicate_key: None,
             _timer: None,
             control_events: Vec::new(),
@@ -1591,8 +1589,8 @@ impl PostgresExecution {
         self.set_source("EOF");
         self._delivery = "COMPLETE";
         self._finish(true);
-        if self._finalization_limit {
-            return Err(exec("EXECUTION_RESOURCE_LIMIT"));
+        if let Some(limit) = self._primary.as_ref().and_then(ExecutionFailure::detail) {
+            return Err(exec(limit));
         }
         if self._primary.is_some() || !self.control.lock().cleanup_errors.is_empty() {
             *phase = "finalization";
@@ -1985,7 +1983,6 @@ impl PostgresExecution {
                     Err(error) => {
                         self.set_transaction("UNKNOWN");
                         if self._primary.is_none() {
-                            self._finalization_limit = error == exec("EXECUTION_RESOURCE_LIMIT");
                             self._primary = Some(failure(&error, "transaction"));
                         } else {
                             self.cleanup_error(failure(&error, "transaction"));
@@ -2015,6 +2012,7 @@ impl PostgresExecution {
                         phase: "control_join".to_owned(),
                         kind: "TimeoutError".to_owned(),
                         sqlstate: None,
+                        detail: None,
                     },
                 )));
             }

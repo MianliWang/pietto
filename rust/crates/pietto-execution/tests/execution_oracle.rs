@@ -1187,12 +1187,13 @@ fn execution_matches_the_oracle() {
             "primary" => {
                 let recorded = errors::failure("PIE-R3001", None, None, None, None);
                 let got = match get(&line, "in") {
-                    Json::Null => pietto_execution::execution::_handle::_primary(None, None),
+                    Json::Null => pietto_execution::execution::_handle::_primary(None, None, None),
                     input => {
                         let input = items(input);
                         let phase = opt(&input[0]);
                         pietto_execution::execution::_handle::_primary(
                             Some((phase.as_deref(), Some("57014"), Some("OSError"))),
+                            None,
                             flag(&input[1]).then_some(&recorded),
                         )
                     }

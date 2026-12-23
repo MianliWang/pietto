@@ -217,6 +217,7 @@ fn failure((phase, kind): (&str, &str)) -> ExecutionFailure {
         phase: phase.to_owned(),
         kind: kind.to_owned(),
         sqlstate: None,
+        detail: None,
     }))
 }
 

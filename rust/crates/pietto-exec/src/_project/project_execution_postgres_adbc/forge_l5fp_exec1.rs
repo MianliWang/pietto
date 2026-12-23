@@ -102,6 +102,7 @@ fn test_adbc_cleanup_timeout_is_publicly_terminal_until_explicit_retry() {
         phase: "original_failure".to_owned(),
         kind: "ValueError".to_owned(),
         sqlstate: None,
+        detail: None,
     }));
     owner._primary = Some(original.clone());
 

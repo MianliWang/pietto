@@ -246,9 +246,6 @@ pub struct MySQLExecution {
     _delivery: &'static str,
     _cleanup: &'static str,
     _primary: Option<ExecutionFailure>,
-    /// The primary failure is a read past `max_bytes` at the transaction's end, before COMMIT:
-    /// `complete` raises it as such (PIE-R3004), not as a failed COMMIT (PIE-R3006).
-    _finalization_limit: bool,
     duplicate_key: Option<RelationKey>,
     pub guard_events: Vec<(&'static str, Vec<Native>)>,
     pub session_id: Option<i64>,
@@ -362,7 +359,6 @@ impl MySQLExecution {
             _delivery: "NOT_STARTED",
             _cleanup: "NOT_STARTED",
             _primary: None,
-            _finalization_limit: false,
             duplicate_key: None,
             guard_events: Vec::new(),
             session_id: None,
@@ -1139,8 +1135,8 @@ impl MySQLExecution {
         self.set_source("EOF");
         self._delivery = "COMPLETE";
         self._finish(true);
-        if self._finalization_limit {
-            return Err(exec("EXECUTION_RESOURCE_LIMIT"));
+        if let Some(limit) = self._primary.as_ref().and_then(ExecutionFailure::detail) {
+            return Err(exec(limit));
         }
         if self._primary.is_some() || !self.shared.state().cleanup_errors.is_empty() {
             return Err(exec("EXECUTION_FINALIZATION"));
@@ -1335,7 +1331,6 @@ impl MySQLExecution {
                     Err(error) => {
                         self.set_transaction("UNKNOWN");
                         if self._primary.is_none() {
-                            self._finalization_limit = error == exec("EXECUTION_RESOURCE_LIMIT");
                             self._primary = Some(failure(&error, "transaction"));
                         } else {
                             shared.cleanup_error(failure(&error, "transaction"));

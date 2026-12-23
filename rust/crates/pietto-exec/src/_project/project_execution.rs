@@ -963,13 +963,25 @@ pub enum ExecutionFailure {
     MySQLFailure(std::sync::Arc<crate::_project::project_execution_mysql_native::MySQLFailure>),
     ExecutionFailureBase(std::sync::Arc<ExecutionFailureBase>),
 }
-impl ExecutionFailure {}
+impl ExecutionFailure {
+    /// The record's `detail`.
+    #[must_use]
+    pub fn detail(&self) -> Option<&'static str> {
+        match self {
+            Self::MySQLFailure(f) => f.detail,
+            Self::ExecutionFailureBase(f) => f.detail,
+        }
+    }
+}
 /// The base class's own instances.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ExecutionFailureBase {
     pub phase: String,
     pub kind: String,
     pub sqlstate: Option<String>,
+    /// `EXECUTION_RESOURCE_LIMIT` for a read past `max_bytes`, the budget's refusal (PIE-R3004)
+    /// in any phase; no other failure has a word here.
+    pub detail: Option<&'static str>,
 }
 
 /// py: `_project/project_execution.py:689`

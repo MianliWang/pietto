@@ -25,8 +25,9 @@ use std::sync::{Arc, OnceLock};
 use pietto_emit::_project::project_sql_emission_cli::{_emit_owner, _prepare_emission_context};
 use pietto_emit::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome;
 use pietto_exec::_project::project_execution::{
-    CompiledExecution, ExecutionLimits, ExecutionRequest, PIN_CHECK, PostgresADBCDeploymentPremise,
-    PostgresAccess, prepare_compiled_execution, prepare_execution,
+    CompiledExecution, ExecutionFailure, ExecutionLimits, ExecutionOutcome, ExecutionRequest,
+    PIN_CHECK, PostgresADBCDeploymentPremise, PostgresAccess, prepare_compiled_execution,
+    prepare_execution,
 };
 use pietto_exec::_project::project_execution_postgres::{
     OwnerError, PostgresControl, PostgresExecution,
@@ -2006,19 +2007,23 @@ fn keyed_template() -> Arc<ExecutionTemplate> {
     prepare_live_template(&artifact_in(dir), None, None, &supported()).expect("a template")
 }
 
-/// Open an owner, read every batch and close it: the rows read, or the raise.
-macro_rules! read_all {
-    ($owner:expr) => {{
+/// Open an owner, read at most `$batches` batches and close it: the rows read, or the raise, and
+/// the outcome.
+macro_rules! read_batches {
+    ($owner:expr, $batches:expr) => {{
         let mut owner = $owner.expect("an owner");
         let mut rows = 0;
         let result = owner.open().and_then(|()| {
-            while let Some(batch) = owner.__next__()? {
+            for _ in 0..$batches {
+                let Some(batch) = owner.__next__()? else {
+                    break;
+                };
                 rows += batch._batch.as_ref().map_or(0, |b| b.num_rows());
             }
             Ok(rows)
         });
         owner.close();
-        result.map_err(|e| raised(&e))
+        (result.map_err(|e| raised(&e)), owner.outcome())
     }};
 }
 
@@ -2035,16 +2040,23 @@ fn keyed_attempt(
     } else {
         Vec::new()
     };
-    keyed_attempt_under(route, on, found, limits())
+    let (read, _, sql) = keyed_attempt_under(route, on, found, limits(), usize::MAX);
+    (read, sql)
 }
 
-/// [`keyed_attempt`] under `limits`, whose key scan finds the rows `found`.
+/// [`keyed_attempt`] under `limits`, whose key scan finds the rows `found`, closed after at most
+/// `batches` batches, with its outcome.
 fn keyed_attempt_under(
     route: &str,
     on: bool,
     found: Vec<Vec<Cell>>,
     limits: Arc<ExecutionLimits>,
-) -> (Result<usize, (String, String)>, Vec<String>) {
+    batches: usize,
+) -> (
+    Result<usize, (String, String)>,
+    ExecutionOutcome,
+    Vec<String>,
+) {
     let template = keyed_template();
     let artifact = template.artifact.clone();
     let adbc = route == "postgres_adbc";
@@ -2076,21 +2088,30 @@ fn keyed_attempt_under(
             );
             w
         },
-        |_: &mut Session, _: &str, _: &[Option<String>]| None,
+        // pietto-drivers deallocates its prepared statements after a ROLLBACK, as psycopg does.
+        |_: &mut Session, sql: &str, _: &[Option<String>]| {
+            (sql == "DEALLOCATE ALL").then(|| Reply::Command(sql.to_owned()))
+        },
     );
     let a = access(server.port);
     let schemas = vec![RELATION.0.to_owned(), "pg_catalog".to_owned()];
     let supported = supported();
-    let got = if adbc {
-        read_all!(prepare_postgres_adbc_attempt(
-            &template, a, schemas, on, limits, "stable", None, None, &supported
-        ))
+    let (read, outcome) = if adbc {
+        read_batches!(
+            prepare_postgres_adbc_attempt(
+                &template, a, schemas, on, limits, "stable", None, None, &supported
+            ),
+            batches
+        )
     } else {
-        read_all!(prepare_attempt(
-            &template, a, route, schemas, on, limits, "stable", None, None, &supported
-        ))
+        read_batches!(
+            prepare_attempt(
+                &template, a, route, schemas, on, limits, "stable", None, None, &supported
+            ),
+            batches
+        )
     };
-    (got, server.sql())
+    (read, outcome, server.sql())
 }
 
 /// Off, an attempt sends no scan, even over a duplicate. On, it sends `scan` (the key scan and
@@ -2158,6 +2179,20 @@ fn verify_keys_scans_last_as_a_postgres_adbc_attempt_opens() {
     keyed_statement_order("postgres_adbc", &[KEY_SCAN]);
 }
 
+/// The smallest `max_bytes` under which an attempt `passes`.
+fn smallest_budget(passes: impl Fn(i64) -> bool) -> i64 {
+    let (mut over, mut enough) = (1, ExecutionLimits::default().max_bytes);
+    while enough - over > 1 {
+        let mid = over + (enough - over) / 2;
+        if passes(mid) {
+            enough = mid;
+        } else {
+            over = mid;
+        }
+    }
+    enough
+}
+
 /// The context read before COMMIT counts under `max_bytes` as the other qualifying reads do: one
 /// byte below the smallest budget that completes, only that last read crosses it, and the
 /// attempt on `route` ends after its rows with `EXECUTION_RESOURCE_LIMIT` (PIE-R3004), never
@@ -2168,21 +2203,13 @@ fn context_read_before_commit_counts_under_max_bytes(route: &str) {
             max_bytes,
             ..ExecutionLimits::default()
         };
-        keyed_attempt_under(route, false, Vec::new(), Arc::new(limits))
+        keyed_attempt_under(route, false, Vec::new(), Arc::new(limits), usize::MAX)
     };
-    let (mut over, mut complete) = (1, ExecutionLimits::default().max_bytes);
-    while complete - over > 1 {
-        let mid = over + (complete - over) / 2;
-        if attempt(mid).0.is_ok() {
-            complete = mid;
-        } else {
-            over = mid;
-        }
-    }
-    let (rows, sql) = attempt(complete);
+    let complete = smallest_budget(|max_bytes| attempt(max_bytes).0.is_ok());
+    let (rows, _, sql) = attempt(complete);
     assert_eq!(rows, Ok(2), "{sql:#?}");
     assert!(sql.iter().any(|s| s == "COMMIT"), "{sql:#?}");
-    let (refused, refused_sql) = attempt(complete - 1);
+    let (refused, _, refused_sql) = attempt(complete - 1);
     assert_eq!(
         refused,
         Err(exec("EXECUTION_RESOURCE_LIMIT")),
@@ -2213,7 +2240,73 @@ fn the_adbc_context_read_before_commit_counts_under_max_bytes() {
     context_read_before_commit_counts_under_max_bytes("postgres_adbc");
 }
 
-/// A key-scan cell longer than the whole `max_bytes`, which off `postgres_rows` is the only bound
+/// The context read before an early close's ROLLBACK counts under `max_bytes` too: one byte below
+/// the smallest budget whose early close stops without a failure, nothing is raised, ROLLBACK is
+/// never sent, and the primary failure carries the budget's word, which the public outcome
+/// reports as PIE-R3004, not as a failed ROLLBACK (PIE-R3006).
+fn context_read_of_an_early_close_counts_under_max_bytes(route: &str) {
+    let attempt = |max_bytes| {
+        let limits = ExecutionLimits {
+            max_bytes,
+            ..ExecutionLimits::default()
+        };
+        keyed_attempt_under(route, false, Vec::new(), Arc::new(limits), 1)
+    };
+    let enough = smallest_budget(|max_bytes| attempt(max_bytes).1.primary.is_none());
+    let (rows, o, sql) = attempt(enough);
+    assert_eq!(
+        (rows, o.transaction.as_str()),
+        (Ok(2), "ROLLBACK_ACK"),
+        "{o:?}"
+    );
+    let (rows, o, refused_sql) = attempt(enough - 1);
+    assert_eq!(rows, Ok(2), "{refused_sql:#?}");
+    assert_eq!(
+        (o.source.as_str(), o.transaction.as_str()),
+        ("EARLY_CLOSE", "UNKNOWN")
+    );
+    let Some(ExecutionFailure::ExecutionFailureBase(primary)) = &o.primary else {
+        panic!("no primary failure: {o:?}");
+    };
+    assert_eq!(
+        (
+            primary.phase.as_str(),
+            primary.kind.as_str(),
+            primary.detail
+        ),
+        (
+            "transaction",
+            "ExecutionError",
+            Some("EXECUTION_RESOURCE_LIMIT")
+        )
+    );
+    assert!(o.cleanup_failures.is_empty(), "{o:?}");
+    // The same statements up to the context read that ROLLBACK follows, then none.
+    let rollback = (sql.iter().position(|s| s == "ROLLBACK")).expect("ROLLBACK");
+    assert_eq!(sql[rollback - 1], CONTEXT_SQL);
+    assert_eq!(refused_sql, sql[..rollback]);
+}
+
+#[cfg(unix)] // the route needs the null character device
+#[test]
+fn the_context_read_of_an_early_close_counts_under_max_bytes() {
+    if crate::forge::rerun_clean() {
+        return;
+    }
+    context_read_of_an_early_close_counts_under_max_bytes("postgres_rows");
+}
+
+/// The same on `postgres_adbc`, whose reads count as the driver returns them.
+#[test]
+#[ignore = "needs PIETTO_ADBC_LIBRARY (adbc-driver-postgresql 1.13.0)"]
+fn the_adbc_context_read_of_an_early_close_counts_under_max_bytes() {
+    if crate::forge::rerun_clean() {
+        return;
+    }
+    context_read_of_an_early_close_counts_under_max_bytes("postgres_adbc");
+}
+
+/// A key-scan cell longer than the whole `max_bytes`, which on `postgres_rows` is the only bound
 /// of that read, is that budget's `EXECUTION_RESOURCE_LIMIT` (PIE-R3004), never R2's
 /// `REFINEMENT_RESOURCE_LIMIT` (PIE-R3999 at the attempt): the budget lets every earlier read
 /// pass, and the scan's one row holds a text one byte longer than it.
@@ -2228,10 +2321,11 @@ fn a_key_scan_cell_longer_than_max_bytes_is_the_budget_refusal() {
         max_bytes,
         ..ExecutionLimits::default()
     });
-    let (read, sql) = keyed_attempt_under("postgres_rows", true, Vec::new(), limits.clone());
+    let attempt =
+        |found| keyed_attempt_under("postgres_rows", true, found, limits.clone(), usize::MAX);
+    let (read, _, sql) = attempt(Vec::new());
     assert_eq!(read, Ok(2), "{sql:#?}");
     let long = "x".repeat(usize::try_from(max_bytes).expect("a length") + 1);
-    let (refused, sql) =
-        keyed_attempt_under("postgres_rows", true, vec![vec![text(&long)]], limits);
+    let (refused, _, sql) = attempt(vec![vec![text(&long)]]);
     assert_eq!(refused, Err(exec("EXECUTION_RESOURCE_LIMIT")), "{sql:#?}");
 }

@@ -550,6 +550,7 @@ impl pietto_execution::execution::_handle::OwnerMethods for TimedOutCleanup {
                 phase: phase.to_owned(),
                 kind: kind.to_owned(),
                 sqlstate: None,
+                detail: None,
             }))
         };
         pietto_execution::execution::_handle::AttemptFacts {

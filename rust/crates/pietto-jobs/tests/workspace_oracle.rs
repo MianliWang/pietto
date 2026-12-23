@@ -7360,6 +7360,7 @@ impl pietto_exec::_project::project_execution::CompiledOwner for FakeOwner {
                 phase: phase.to_owned(),
                 kind: kind.to_owned(),
                 sqlstate: None,
+                detail: None,
             }))
         };
         pietto_exec::_project::project_execution::ExecutionOutcome {

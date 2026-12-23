@@ -38,11 +38,14 @@ the cleanup's own read is then refused. Such values include MySQL's default
 `mysql_rows`, a catalog value on `postgres_rows`, a key-scan value, which is
 new with `verify_keys`, and a guard statement's argument, such as a long text
 parameter. `0.2.3` gave the unclassified PIE-R3999 for a catalog value, for a
-guard statement's argument and for that text, where it also rolled the attempt
-back. The read just before COMMIT, the epoch read of `mysql_rows` and the
-context read of `postgres_rows` and `postgres_adbc`, now also fails the attempt
-with PIE-R3004 when it crosses `max_bytes`, after the delivered batches and
-without COMMIT (`0.2.3`: PIE-R3006).
+guard statement's argument, for a session-context value on `mysql_rows`
+(measured at budgets of 1 to 32 bytes) and for that text, where it also rolled
+the attempt back. The read just before COMMIT, the epoch read of `mysql_rows`
+and the context read of `postgres_rows` and `postgres_adbc`, now also fails the
+attempt with PIE-R3004 when it crosses `max_bytes`, after the delivered batches
+and without COMMIT. The same read before the ROLLBACK of an early `close()`
+raises nothing, sends no ROLLBACK, and is `outcome.primary` PIE-R3004
+(`0.2.3`: PIE-R3006 for both).
 
 Other targets, and MySQL statements without such a value behind an outer JOIN
 or a second read of such a relation, keep their SQL.
