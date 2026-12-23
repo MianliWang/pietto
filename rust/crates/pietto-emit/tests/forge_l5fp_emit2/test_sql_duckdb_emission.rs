@@ -763,7 +763,10 @@ fn test_a_forged_artifact_is_refused() {
             status_and_blockers(&document),
             (
                 "BLOCKED".into(),
-                vec![("PIE-B1008".into(), "artifact_correspondence".into())]
+                vec![(
+                    "PIE-B1008".into(),
+                    "internal_artifact_correspondence".into()
+                )]
             ),
             "{forgery}"
         );

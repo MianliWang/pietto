@@ -76,6 +76,7 @@ use crate::_project::project_duckdb_sql::{
     int_bounds, literal_decimal, literal_holds, node_count, nonzero_divisor, null, render, written,
 };
 use crate::_project::project_sql_emission_aggregation::{is_source_definition, operator_kind};
+use crate::_project::project_sql_emission_ast::SOURCE_PREMISES;
 use crate::_project::project_sql_emission_contract::{
     self as contract, Blocker, BlockerSubject, CODES, InputError, MAX_NODES, MAX_PARAMETERS,
     Premise, PremiseScope, ResourceLimits, blocked_stage_span,
@@ -271,7 +272,7 @@ pub const _AGGREGATES: &[(&str, &[&[&str]])] = &[
 /// py: `_project/project_duckdb_emission.py:168`
 pub static _SUGGESTIONS: LazyLock<Vec<(&'static str, String)>> = LazyLock::new(|| {
     let mut table = vec![(
-        "target_release_not_reviewed",
+        "target_release_mismatch",
         format!("the reviewed duckdb release is \"{RELEASE}\""),
     )];
     table.extend(SUGGESTION_TEXTS.iter().map(|(k, v)| (*k, (*v).to_owned())));
@@ -280,77 +281,71 @@ pub static _SUGGESTIONS: LazyLock<Vec<(&'static str, String)>> = LazyLock::new(|
 
 const SUGGESTION_TEXTS: &[(&str, &str)] = &[
     (
-        "literal_policy_not_admitted_on_target",
+        "literal_policy_not_admitted",
         "DuckDB emission takes --literal-policy preserve only",
     ),
     (
-        "rewrite_rules_not_admitted_on_target",
+        "rewrite_rules_not_admitted",
         "DuckDB emission takes --rewrite-rules off only; rewrite rules are reviewed for PostgreSQL 18.6",
     ),
     (
-        "premise_not_admitted_on_target",
+        "premise_not_admitted",
         "remove this premise; the DuckDB route does not use it",
     ),
     (
-        "duckdb_relation_shape_not_admitted",
+        "query_shape_not_admitted",
         "DuckDB emission admits duckdb.arrow source reads joined by cross joins or by inner, left, right or full joins on \
          equalities of fields of one type, such as inner join customers on orders.customer_id \
          == customers.id, then where, group by, having, select, order by and limit; \
          asof joins take a backward time test and optional equality keys. Use matching Decimal precision and scale for join keys. Try simple projections in each block of a window, set operation or derived relation",
     ),
     (
-        "duckdb_source_count_not_admitted",
+        "source_count_not_admitted",
         "read one or more duckdb.arrow sources; the DuckDB route runs one query over the Arrow \
          tables passed to execute()",
     ),
     (
-        "duckdb_projection_not_admitted",
+        "select_expression_not_admitted",
         "select source fields directly, or group by keys and aggregates of fields, such as \
          select: customer, total = sum(amount), or add, subtract or multiply two Int or two \
          Float values, one at least a field or key, such as net = price - discount; for a \
          scalar projection use a supported call such as year(day) or len(note)",
     ),
     (
-        "duckdb_arithmetic_range_not_proved",
-        "narrow the int_range of each Int field this value reads so that every result fits a \
-         signed 64-bit integer; DuckDB emission proves Int arithmetic from those ranges and \
-         literals, and an Int parameter may hold any signed 64-bit value",
-    ),
-    (
-        "duckdb_aggregate_not_admitted",
+        "aggregate_not_admitted",
         "use count(), count(field), count_distinct of fields, sum or avg of an Int or Float field, Float variance, pvariance, stddev or pstdev, or min or max of an Int, Float, \
          Decimal, Date or Timestamp field. With one source read and no joins, sum also \
          accepts a Decimal field. For conditional totals use sum(o.amount for o in group if o.paid). For ordered values use first, last or string_agg with order by",
     ),
     (
-        "duckdb_grouping_not_admitted",
+        "group_key_not_admitted",
         "group by source fields, such as group by customer; to group by a computed value, name it \
          with let or select it in an earlier query and group by that name; a query with a JOIN \
          groups by fields only, so select its rows in one query and group them in the next",
     ),
     (
-        "duckdb_filter_not_admitted",
+        "filter_predicate_not_admitted",
         "compare fields or selected outputs with literals or query parameters of the same type, \
          and join the tests with and, or and not, such as where amount >= min_amount and note \
          is not None",
     ),
     (
-        "duckdb_order_not_admitted",
+        "order_key_not_admitted",
         "order by a source field or selected output. For a simple Int key, \
          select amount and use order by -amount",
     ),
     (
-        "duckdb_text_literal_nul_not_admitted",
+        "text_literal_nul_not_admitted",
         "remove NUL from the Text literal; DuckDB emission writes no NUL into SQL text",
     ),
     (
-        "duckdb_parameter_not_admitted",
+        "parameter_not_admitted",
         "declare non-null Int, Text, Bool, Float, Date, Timestamp or Decimal(p, s) parameters, \
          p at most 38, and read each one in a where or having comparison or in selected \
          arithmetic",
     ),
     (
-        "duckdb_field_type_not_admitted",
+        "field_type_not_admitted",
         "DuckDB emission reads Int, Text, Bool, Float, Date, Timestamp, UUID, Bytes and Json fields and \
          Decimal(p, s) fields with p at most 38",
     ),
@@ -359,15 +354,15 @@ const SUGGESTION_TEXTS: &[(&str, &str)] = &[
         "use the relation namespace \"arrow\"; the DuckDB route reads registered Arrow tables",
     ),
     (
-        "duckdb_arrow_key_mismatch",
+        "contract_relation_mismatch",
         "make the contract relation name equal the duckdb.arrow key",
     ),
     (
-        "nullability_mismatch",
+        "contract_nullability_mismatch",
         "set nullable to false for a non-null field and true for an optional one",
     ),
     (
-        "physical_storage_or_domain_mismatch",
+        "contract_storage_mismatch",
         "use the DuckDB storage and domain of the field's logical type",
     ),
 ];
@@ -382,10 +377,10 @@ pub fn suggestion(code: &str, detail: &str) -> String {
     for (key, value) in PREMISES {
         // canonical({"key": key, "scope": "statement", "value": value}): sorted, compact, ASCII.
         let premise = format!(r#"{{"key":"{key}","scope":"statement","value":"{value}"}}"#);
-        if detail == format!("{key}_declaration_missing") {
+        if detail == format!("{key}_premise_missing") {
             return format!("add {premise} to \"environment\"");
         }
-        if detail == format!("{key}_declaration_mismatch") || detail == format!("{key}_mismatch") {
+        if detail == format!("{key}_premise_mismatch") {
             return format!("the reviewed duckdb value is {premise}");
         }
     }
@@ -2203,36 +2198,24 @@ impl<'a> _Rules<'a> {
         let premises = &contract.premises;
         if let Some(premise) = conflicts(premises).first() {
             let subject = BlockerSubject::Premise(premise.clone());
-            rules.fail(
-                1.0,
-                "PIE-B1005",
-                "inconsistent_declared_scope",
-                subject,
-                None,
-            );
+            rules.fail(1.0, "PIE-B1005", "declared_scope_conflict", subject, None);
         }
         if contract.release != RELEASE {
-            let detail = "target_release_not_reviewed";
+            let detail = "target_release_mismatch";
             rules.fail(2.0, "PIE-B1003", detail, BlockerSubject::Other, None);
         }
         if policy.value() != "preserve_literals" {
-            let detail = "literal_policy_not_admitted_on_target";
+            let detail = "literal_policy_not_admitted";
             rules.fail_at(3.0, "PIE-B1003", detail);
         }
         if rewrites {
-            let detail = "rewrite_rules_not_admitted_on_target";
+            let detail = "rewrite_rules_not_admitted";
             rules.fail_at(3.1, "PIE-B1003", detail);
         }
         for premise in premises {
             if NOT_ADMITTED.contains(&premise.key.as_str()) {
                 let subject = BlockerSubject::Premise(premise.clone());
-                rules.fail(
-                    4.0,
-                    "PIE-B1003",
-                    "premise_not_admitted_on_target",
-                    subject,
-                    None,
-                );
+                rules.fail(4.0, "PIE-B1003", "premise_not_admitted", subject, None);
             }
         }
         let plan = match &checked.plan {
@@ -2246,7 +2229,7 @@ impl<'a> _Rules<'a> {
                         .and_then(|site| blocked_stage_span(ast, site))
                         .or_else(|| ast.node(owner_definition(&first.owner)).span().cloned()),
                 };
-                let detail = "duckdb_relation_shape_not_admitted";
+                let detail = "query_shape_not_admitted";
                 rules.fail(5.0, "PIE-B1003", detail, BlockerSubject::Other, location);
                 return Ok(rules);
             }
@@ -2507,14 +2490,14 @@ impl<'a> _Rules<'a> {
                 }
                 _ => self.statement.clone(),
             };
-            let detail = "duckdb_relation_shape_not_admitted";
+            let detail = "query_shape_not_admitted";
             self.fail(5.0, "PIE-B1003", detail, BlockerSubject::Other, site);
         }
         let mut ordered = plan.sources.clone();
         ordered.sort_by_key(|s| declaration_key(ast, s));
         self.ordered = ordered;
         if self.ordered.is_empty() {
-            self.fail_at(6.0, "PIE-B1003", "duckdb_source_count_not_admitted");
+            self.fail_at(6.0, "PIE-B1003", "source_count_not_admitted");
         }
     }
     /// py: line 1092
@@ -2542,7 +2525,7 @@ impl<'a> _Rules<'a> {
                     || node.as_ref().is_some_and(|v| data_column(&v.tag))))
                 || (port.is_none() && !matches!(owner, Some(Owner::Aggregate(_))) && node.is_none())
             {
-                let detail = "duckdb_projection_not_admitted";
+                let detail = "select_expression_not_admitted";
                 failures.push((7.0, detail, rule_subject(subject), location));
             } else if let Some(node) = &node
                 && matches!(node.operator.as_str(), "//" | "%")
@@ -2555,7 +2538,7 @@ impl<'a> _Rules<'a> {
             {
                 failures.push((
                     7.0,
-                    "duckdb_projection_not_admitted",
+                    "select_expression_not_admitted",
                     rule_subject(subject),
                     location,
                 ));
@@ -2566,7 +2549,7 @@ impl<'a> _Rules<'a> {
         for aggregate in &aggregates {
             if values.aggregate(aggregate).is_none() {
                 let site = self.aggregate_site(aggregate);
-                let detail = "duckdb_aggregate_not_admitted";
+                let detail = "aggregate_not_admitted";
                 failures.push((7.1, detail, rule_subject(&aggregate.r#ref), site));
             }
         }
@@ -2575,7 +2558,7 @@ impl<'a> _Rules<'a> {
         for key in &keys {
             if values.key(key).is_none() {
                 let site = self.key_site(key);
-                let detail = "duckdb_grouping_not_admitted";
+                let detail = "group_key_not_admitted";
                 failures.push((7.2, detail, rule_subject(&key.r#ref), site));
             }
         }
@@ -2595,14 +2578,14 @@ impl<'a> _Rules<'a> {
             };
             if !admitted {
                 let site = filter_site_span(ast, filter);
-                let detail = "duckdb_filter_not_admitted";
+                let detail = "filter_predicate_not_admitted";
                 failures.push((8.0, detail, rule_subject(&filter.r#ref), site));
             }
         }
         for item in &plan.order_items {
             if values.order(item, &outputs)?.is_none() {
                 let span = Some(ast.get(item.source.item).span.clone());
-                let detail = "duckdb_order_not_admitted";
+                let detail = "order_key_not_admitted";
                 failures.push((8.1, detail, rule_subject(&item.r#ref), span));
             }
         }
@@ -2622,7 +2605,7 @@ impl<'a> _Rules<'a> {
             .collect();
         nul.sort_by_key(|(_, span)| _key(span));
         if let Some((r#ref, span)) = nul.first() {
-            let detail = "duckdb_text_literal_nul_not_admitted";
+            let detail = "text_literal_nul_not_admitted";
             failures.push((8.2, detail, rule_subject(r#ref), Some((*span).clone())));
         }
         for (rule, detail, subject, location) in failures {
@@ -2709,7 +2692,7 @@ impl<'a> _Rules<'a> {
             problem = Some(self.statement.clone());
         }
         if let Some(location) = problem {
-            let detail = "duckdb_parameter_not_admitted";
+            let detail = "parameter_not_admitted";
             self.fail(9.0, "PIE-B1003", detail, BlockerSubject::Other, location);
         }
         let mut sources = plan.sources.clone();
@@ -2725,13 +2708,7 @@ impl<'a> _Rules<'a> {
             }
         }
         for (subject, span) in refused {
-            self.fail(
-                10.0,
-                "PIE-B1003",
-                "duckdb_field_type_not_admitted",
-                subject,
-                span,
-            );
+            self.fail(10.0, "PIE-B1003", "field_type_not_admitted", subject, span);
         }
         Ok(())
     }
@@ -2755,9 +2732,9 @@ impl<'a> _Rules<'a> {
         ] {
             let found: Vec<&Arc<Premise>> = statement.iter().filter(|p| p.key == key).collect();
             if needed && found.is_empty() {
-                self.fail_at(rule, "PIE-B1004", &format!("{key}_declaration_missing"));
+                self.fail_at(rule, "PIE-B1004", &format!("{key}_premise_missing"));
             } else if needed && !premise_is(&found[0].value, key) {
-                self.fail_at(rule, "PIE-B1005", &format!("{key}_declaration_mismatch"));
+                self.fail_at(rule, "PIE-B1005", &format!("{key}_premise_mismatch"));
             }
         }
         let window_reads = plan
@@ -2781,7 +2758,7 @@ impl<'a> _Rules<'a> {
             })
             .sum();
         if self.reads.len() as i64 + window_reads + repeated > limits.parameters {
-            self.fail_at(15.0, "PIE-B1007", "parameter_occurrence_limit");
+            self.fail_at(15.0, "PIE-B1007", "parameter_occurrence_limit_exceeded");
         }
         let columns = limits.columns;
         if plan
@@ -2794,7 +2771,7 @@ impl<'a> _Rules<'a> {
                 None => self.values().nodes()? > limits.nodes,
             }
         {
-            self.fail_at(16.0, "PIE-B1007", "generated_structure_limit");
+            self.fail_at(16.0, "PIE-B1007", "generated_structure_limit_exceeded");
         }
         Ok(())
     }
@@ -2809,11 +2786,11 @@ impl<'a> _Rules<'a> {
         for issue in &request.issues {
             match issue.value() {
                 "profile_target_family_or_release_mismatch" => {
-                    let detail = "target_evidence_scope_conflict";
+                    let detail = "target_profile_conflict";
                     self.fail(11.0, "PIE-B1005", detail, BlockerSubject::Other, None);
                 }
                 "profile_composition_blocked" => {
-                    let detail = "original_profile_composition_unresolved";
+                    let detail = "requirement_profile_conflict";
                     self.fail(12.0, "PIE-B1006", detail, BlockerSubject::Other, None);
                 }
                 _ => {}
@@ -2831,13 +2808,13 @@ impl<'a> _Rules<'a> {
                 .any(|state| matches!(state.value(), "exact_negative" | "conflicting_facts"))
             {
                 let subject = rule_subject(&aspect.entry.subject);
-                let detail = "negative_original_target_evidence";
+                let detail = "requirement_conflict";
                 self.fail(17.0, "PIE-B1006", detail, subject, None);
             }
         }
         for obligation in &report.report.summary.enforcement_required {
             let subject = rule_subject(&obligation.entry.subject);
-            let detail = "original_enforcement_not_fulfilled";
+            let detail = "requirement_enforcement_missing";
             self.fail(18.0, "PIE-B1006", detail, subject, None);
         }
         self.assessment = Some(assessment);
@@ -2883,7 +2860,7 @@ impl<'a> _Rules<'a> {
                 .filter_map(|(_, port)| port.evidence().field_def)
                 .map(|d| Some(ast.get(d).span.clone()))
                 .collect();
-            let detail = "complete_ordered_source_schema_required";
+            let detail = "contract_fields_mismatch";
             self.fail_related(21.0, "PIE-B1001", detail, subject(), at.clone(), related);
         }
         if entry.namespace != "arrow" {
@@ -2894,7 +2871,7 @@ impl<'a> _Rules<'a> {
             self.fail(
                 23.0,
                 "PIE-B1001",
-                "duckdb_arrow_key_mismatch",
+                "contract_relation_mismatch",
                 subject(),
                 at.clone(),
             );
@@ -2906,11 +2883,10 @@ impl<'a> _Rules<'a> {
             .filter(|p| matches!(&p.scope, PremiseScope::Source(o) if Arc::ptr_eq(o, &entry.owner)))
             .cloned()
             .collect();
-        for (rule, key) in [(24.0, "row_domain_matches"), (25.0, "read_only_object")] {
-            let values: Vec<_> = owned.iter().filter(|p| p.key == key).collect();
+        for (rule, (key, detail)) in [24.0, 25.0].into_iter().zip(SOURCE_PREMISES) {
+            let values: Vec<_> = owned.iter().filter(|p| p.key == *key).collect();
             if values.is_empty() || values.iter().any(|p| p.value != b"true") {
-                let detail = format!("{key}_declaration_required");
-                self.fail(rule, "PIE-B1001", &detail, subject(), at.clone());
+                self.fail(rule, "PIE-B1001", detail, subject(), at.clone());
             }
         }
         let clients: Vec<Arc<Premise>> = self
@@ -2921,7 +2897,7 @@ impl<'a> _Rules<'a> {
             .cloned()
             .collect();
         if clients.is_empty() {
-            let detail = "client_encoding_declaration_missing";
+            let detail = "client_encoding_premise_missing";
             self.fail(26.0, "PIE-B1004", detail, subject(), at.clone());
         } else if clients
             .iter()
@@ -2930,7 +2906,7 @@ impl<'a> _Rules<'a> {
             self.fail(
                 26.0,
                 "PIE-B1005",
-                "client_encoding_mismatch",
+                "client_encoding_premise_mismatch",
                 subject(),
                 at.clone(),
             );
@@ -2963,18 +2939,12 @@ impl<'a> _Rules<'a> {
             let declared = get(&field.representation, "nullable");
             if !matches!((nullable, declared), (Some(n), Some(Value::Bool(d))) if n == *d) {
                 let (s, l) = place();
-                self.fail(27.0, "PIE-B1002", "nullability_mismatch", s, l);
+                self.fail(27.0, "PIE-B1002", "contract_nullability_mismatch", s, l);
             }
             let decimal = self.values().decimals.get(port.r#ref()).copied().flatten();
             if !_fits(_type_name(port).as_deref(), &field.representation, decimal) {
                 let (s, l) = place();
-                self.fail(
-                    28.0,
-                    "PIE-B1002",
-                    "physical_storage_or_domain_mismatch",
-                    s,
-                    l,
-                );
+                self.fail(28.0, "PIE-B1002", "contract_storage_mismatch", s, l);
             }
             let sites: Vec<ProjectSQLSite> = self
                 .values()
@@ -4460,11 +4430,11 @@ pub fn emit_duckdb_sql(
     if !ast_rules_hold(&select, values.width, &_labels(&plan))
         || (select.stages.is_none() && select.nodes() != values.nodes()?)
     {
-        return blocked("PIE-B1008", "plan_ast_correspondence");
+        return blocked("PIE-B1008", "internal_plan_ast_correspondence");
     }
     let (sql, tokens) = render(&select);
     if sql.len() as i64 > rules.limits.sql_bytes {
-        return blocked("PIE-B1007", "sql_byte_limit");
+        return blocked("PIE-B1007", "sql_byte_limit_exceeded");
     }
     let build = |document: Vec<u8>| DuckDBArtifact {
         checked: checked.clone(),
@@ -4479,10 +4449,10 @@ pub fn emit_duckdb_sql(
     };
     let artifact = build(_document(ast, &build(Vec::new()))?);
     if !verify_artifact(ast, &artifact)? {
-        return blocked("PIE-B1008", "artifact_correspondence");
+        return blocked("PIE-B1008", "internal_artifact_correspondence");
     }
     if artifact.document.len() as i64 > rules.limits.artifact_bytes {
-        return blocked("PIE-B1007", "public_artifact_byte_limit");
+        return blocked("PIE-B1007", "artifact_byte_limit_exceeded");
     }
     let mut outcome = DuckDBEmission::new("VERIFIED", diagnostics);
     outcome.artifact = Some(Arc::new(artifact));
@@ -4510,7 +4480,7 @@ pub fn serialize_duckdb_emission(ast: &Ast, outcome: &DuckDBEmission) -> Raises<
         let mut blocked = DuckDBEmission::new("BLOCKED", &outcome.diagnostics);
         blocked.blockers = vec![Arc::new(Blocker::new(
             "PIE-B1008",
-            "artifact_correspondence",
+            "internal_artifact_correspondence",
             BlockerSubject::Other,
             None,
         ))];

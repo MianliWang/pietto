@@ -321,7 +321,7 @@ pub fn realize_collect(
         || target.source.is_some()
         || export.plan_ref() != collect.export_ref()
     {
-        return Err(refused("collect_read_drift"));
+        return Err(refused("internal_collect_read_drift"));
     }
     let unit = match &target.producer {
         Producer::Unit(Unit::Result(unit))
@@ -330,7 +330,7 @@ pub fn realize_collect(
         {
             unit
         }
-        _ => return Err(refused("collect_terminal_without_order")),
+        _ => return Err(refused("internal_collect_terminal_without_order")),
     };
     let order = unit.order.as_ref().expect("checked above");
     if children.is_empty()
@@ -341,7 +341,7 @@ pub fn realize_collect(
             .zip(children)
             .any(|(column, child)| result_column_parts(column).0.plan_ref() != *child)
     {
-        return Err(refused("collect_children_drift"));
+        return Err(refused("internal_collect_children_drift"));
     }
     // Python reads `project_sql_emission_ast.identifier_valid` at call time (test seam).
     #[cfg(feature = "forge-hooks")]
@@ -365,7 +365,7 @@ pub fn realize_collect(
     for index in 0..children.len() as i64 {
         let Some(read) = crate::_project::project_sql_emission_rows::block_column(target, index)
         else {
-            return Err(refused("collect_children_drift"));
+            return Err(refused("internal_collect_children_drift"));
         };
         sources.push(read.0);
     }
@@ -373,12 +373,12 @@ pub fn realize_collect(
     let width = children.len() as i64;
     let (ordinal, wrapper, reads) = if unit.distinct.is_none() {
         let Some(ordinal) = &unit.ordinal else {
-            return Err(refused("collect_terminal_without_ordinal"));
+            return Err(refused("internal_collect_terminal_without_ordinal"));
         };
         (ordinal.clone(), None, sources.clone())
     } else {
         if unit.ordinal.is_some() {
-            return Err(refused("collect_ordinal_inside_distinct"));
+            return Err(refused("internal_collect_ordinal_inside_distinct"));
         }
         let wrapper = SQLSymbol::new(0, collect_ref.clone(), format!("d{n}"));
         let mut keys = Vec::new();
@@ -391,7 +391,7 @@ pub fn realize_collect(
                 .map(|(index, _)| index)
                 .collect();
             let [at] = visible[..] else {
-                return Err(refused("collect_order_key_not_visible"));
+                return Err(refused("internal_collect_order_key_not_visible"));
             };
             keys.push((item.clone(), sources[at].clone(), item.direction.clone()));
         }
@@ -513,7 +513,7 @@ pub fn carry_group(
 ) -> Arc<ResultGroupColumn> {
     let group = original_group(&read.group)
         .filter(|group| read.arrays.len() == group.collect.child_refs().len())
-        .unwrap_or_else(|| panic!("ValueError: collect_read_drift"));
+        .unwrap_or_else(|| panic!("ValueError: internal_collect_read_drift"));
     let label = if r#final {
         export.name().to_owned()
     } else {

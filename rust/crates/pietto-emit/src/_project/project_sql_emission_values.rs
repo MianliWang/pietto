@@ -328,7 +328,7 @@ pub fn build_values_unit(
     {
         return Err(problem(
             "PIE-B1001",
-            "values_inventory_drift",
+            "internal_values_inventory_drift",
             &body.r#ref,
             None,
         ));
@@ -366,7 +366,7 @@ pub fn build_values_unit(
         {
             return Err(problem(
                 "PIE-B1001",
-                "values_column_inventory_drift",
+                "internal_values_column_inventory_drift",
                 &column.r#ref,
                 None,
             ));
@@ -377,7 +377,7 @@ pub fn build_values_unit(
         else {
             return Err(problem(
                 "PIE-B1002",
-                "values_cell_representation",
+                "values_cell_unrepresentable",
                 &column.r#ref,
                 Some(ast.get(authored.columns[ordinal]).span.clone()),
             ));
@@ -488,7 +488,7 @@ pub fn _function_unit(
     if r#final || columns.len() != 1 {
         return Err(problem(
             "PIE-B1003",
-            "table_function_not_admitted_on_target",
+            "table_function_not_admitted",
             &body.r#ref,
             Some(authored.span.clone()),
         ));
@@ -510,7 +510,7 @@ pub fn _function_unit(
     {
         return Err(problem(
             "PIE-B1001",
-            "values_column_inventory_drift",
+            "internal_values_column_inventory_drift",
             &column.r#ref,
             None,
         ));

@@ -32,6 +32,8 @@ mod contract_checks;
 mod cube_export;
 #[path = "dbt_export.rs"]
 mod dbt_export;
+#[path = "details.rs"]
+mod details;
 #[path = "duckdb_laws_oracle.rs"]
 mod duckdb_laws_oracle;
 #[path = "duckdb_sql.rs"]

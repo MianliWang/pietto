@@ -118,8 +118,8 @@ pub(super) fn limited(unit: &Unit) -> bool {
 }
 
 /// Blocker details of `mysql_repeated_read`.
-pub const MYSQL_STORED_READ_TWICE: &str = "mysql_stored_relation_read_twice";
-pub const MYSQL_EVERY_ROW_READ_TWICE: &str = "mysql_every_row_relation_read_twice";
+pub const MYSQL_STORED_READ_TWICE: &str = "relation_read_limit_exceeded";
+pub const MYSQL_EVERY_ROW_READ_TWICE: &str = "outer_relation_read_limit_exceeded";
 
 /// Whether MySQL stores a CTE unit in a temporary table instead of merging it into its readers:
 /// None when it merges it, else whether the table can hold more than one row. `limited` is a

@@ -7455,7 +7455,7 @@ pub fn derive_compiled_semantics(
                             && _compiled_nullsafe_cell(port, records, &r)?.is_none()
                         {
                             // A JOIN `on` `same_value` emits only in a cell.
-                            Err(("PIE-B1003", "match_condition_not_in_row_domain"))
+                            Err(("PIE-B1003", "join_on_expression_not_admitted"))
                         } else {
                             resolved
                         }

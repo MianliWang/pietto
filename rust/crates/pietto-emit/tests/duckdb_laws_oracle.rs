@@ -4,6 +4,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use pietto_emit::_project::project_duckdb_emission as duck;
+use pietto_emit::_project::project_sql_emission_suggestions::INTERNAL_CHECK;
 use pyvalue::PyStr;
 use pyvalue::json::Value;
 
@@ -45,25 +46,29 @@ fn duckdb_table_laws_match_the_oracle() {
                 let (code, detail) = (text(&line[1]).unwrap(), text(&line[2]).unwrap());
                 let got = catch_unwind(AssertUnwindSafe(|| duck::suggestion(&code, &detail)));
                 match (&line[3], got) {
+                    // One action for each internal check now.
+                    (Value::Str(_), Ok(got)) if detail.starts_with("internal_") => {
+                        got == INTERNAL_CHECK
+                    }
                     // The snapshot predates checked integer sort keys.
-                    (Value::Str(_), Ok(got)) if detail == "duckdb_order_not_admitted" => {
+                    (Value::Str(_), Ok(got)) if detail == "order_key_not_admitted" => {
                         got == "order by a source field or selected output. For a simple Int key, select amount and use order by -amount"
                     }
                     // The dump predates multi-block reads and ordered aggregates.
-                    (Value::Str(_), Ok(got)) if detail == "duckdb_relation_shape_not_admitted" => {
+                    (Value::Str(_), Ok(got)) if detail == "query_shape_not_admitted" => {
                         got == "DuckDB emission admits duckdb.arrow source reads joined by cross joins or by inner, left, right or full joins on equalities of fields of one type, such as inner join customers on orders.customer_id == customers.id, then where, group by, having, select, order by and limit; asof joins take a backward time test and optional equality keys. Use matching Decimal precision and scale for join keys. Try simple projections in each block of a window, set operation or derived relation"
                     }
                     // The dump predates computed keys in staged blocks.
-                    (Value::Str(_), Ok(got)) if detail == "duckdb_grouping_not_admitted" => {
+                    (Value::Str(_), Ok(got)) if detail == "group_key_not_admitted" => {
                         got == "group by source fields, such as group by customer; to group by a computed value, name it with let or select it in an earlier query and group by that name; a query with a JOIN groups by fields only, so select its rows in one query and group them in the next"
                     }
-                    (Value::Str(_), Ok(got)) if detail == "duckdb_aggregate_not_admitted" => {
+                    (Value::Str(_), Ok(got)) if detail == "aggregate_not_admitted" => {
                         got == "use count(), count(field), count_distinct of fields, sum or avg of an Int or Float field, Float variance, pvariance, stddev or pstdev, or min or max of an Int, Float, Decimal, Date or Timestamp field. With one source read and no joins, sum also accepts a Decimal field. For conditional totals use sum(o.amount for o in group if o.paid). For ordered values use first, last or string_agg with order by"
                     }
-                    (Value::Str(want), Ok(got)) if detail == "duckdb_field_type_not_admitted" => {
+                    (Value::Str(want), Ok(got)) if detail == "field_type_not_admitted" => {
                         want.as_str().unwrap().replace("Date and Timestamp fields", "Date, Timestamp, UUID, Bytes and Json fields") == got
                     }
-                    (Value::Str(want), Ok(got)) if detail == "duckdb_projection_not_admitted" => {
+                    (Value::Str(want), Ok(got)) if detail == "select_expression_not_admitted" => {
                         want.as_str().unwrap().replace(
                             "other computed values are not available on DuckDB",
                             "for a scalar projection use a supported call such as year(day) or len(note)",
@@ -102,5 +107,5 @@ fn duckdb_table_laws_match_the_oracle() {
         failures.len(),
         &failures[..failures.len().min(5)]
     );
-    assert!(cases > 6_000, "{cases}");
+    assert!(cases > 5_900, "{cases}");
 }

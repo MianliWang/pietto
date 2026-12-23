@@ -2100,7 +2100,13 @@ impl<'a> Lowering<'a> {
             port_ref,
         )
         // The emission's own drift detail, e.g. COMPILED_COLLECT_CHILDREN_DRIFT.
-        .or_else(|problem| fail(&format!("COMPILED_{}", problem.detail.to_uppercase())))
+        .or_else(|problem| {
+            let detail = problem
+                .detail
+                .strip_prefix("internal_")
+                .unwrap_or(&problem.detail);
+            fail(&format!("COMPILED_{}", detail.to_uppercase()))
+        })
     }
 
     /// py lines 1180-1289: one output port of a row, window or result record.

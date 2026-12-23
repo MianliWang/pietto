@@ -776,7 +776,7 @@ fn test_every_admitted_r2_family_reconstructs_its_specification() {
     for cell in cells.iter().filter(|c| !c.excluded) {
         let label = format!("{}/{}/{}", cell.target, cell.group, cell.id);
         if cell.target == "mysql" && refused_on_mysql.contains(&cell.id.as_str()) {
-            let blocker = ("PIE-B1003", "mysql_stored_relation_read_twice");
+            let blocker = ("PIE-B1003", "relation_read_limit_exceeded");
             let blockers = vec![(blocker.0.to_owned(), blocker.1.to_owned())];
             let refusal = super::families::refusal(cell);
             assert_eq!(refusal, ("BLOCKED".to_owned(), blockers), "{label}");

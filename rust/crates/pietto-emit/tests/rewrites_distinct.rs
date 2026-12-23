@@ -501,7 +501,7 @@ fn the_rewritten_site_role_refuses_every_unproven_r3_record() {
         if !verified {
             assert_eq!(
                 refused,
-                [("PIE-B1008", "rewritten_site_correspondence")],
+                [("PIE-B1008", "internal_rewritten_site_correspondence")],
                 "{name}"
             );
         }

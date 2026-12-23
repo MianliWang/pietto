@@ -65,7 +65,7 @@ also admit calculations with runtime overflow checks.
 | Projection | Without `group by` or an aggregate: direct reads of source fields. With either: direct reads of `group by` keys and the aggregates `count()`, `count(f)`, `count_distinct` of one or more direct fields, `sum(f)` of an `Int` or `Float` field `f` or, with exactly one source read and no JOINs, a `Decimal(p, s)` field `f`, `avg` of an `Int` or `Float`, `stddev`, `pstdev`, `variance` and `pvariance` of a `Float`, and `min(f)` and `max(f)` of an `Int`, `Float`, `Date`, `Timestamp` or `Decimal` field `f`, each over a direct read of a source field. Also arithmetic ([below](#arithmetic)): `a + b`, `a - b`, `a * b`, `-a` and `+a` over `Int`, `Float` or exact Decimal operands, and integer `/` and `%` with a divisor proved nonzero, each operand a direct read of a source field (of a `group by` key, when the statement groups or aggregates), a literal, a signed literal as the literals row states (`price * -2.0`) or a parameter, and one at least a read: `-1.5` and `1 + 2` stay constants, refused as `1.5` is. In a grouped query the language refuses a parameter there (PIE-S2355). The [scalar expressions](#scalar-expressions) below are also admitted. Other computed values and aggregates including `avg` of a `Decimal` and `sum` of a `Decimal` over JOIN rows stay refused; for computed inputs to aggregates and windows see [Multiple stages](#multiple-stages). |
 | Grouping | Each `group by` key is a direct read of a source field, optional or required. `Bytes`, `Json` and `UUID` are excluded. NULL keys form one group, and a `Float` key puts `-0.0` and `0.0` in one group (see [Float values](../language.md#float-values)). The number of keys has no limit of its own beyond `columns` and `nodes`. |
 | Order and limit | With `distinct`, every order key must be among the selected values. Each `order by` key is ascending or descending. `Bytes`, `Json` and `UUID` are excluded. In a query without `group by` or an aggregate, order by a source field or a simple `Int` key as described below. A key on another renamed output such as `order by label` after `label = note` for a Text field leaves the plan unavailable under rule 5. In a grouped query it is a selected `group by` key or aggregate: the language admits only a selected output there (PIE-S2321), and an arithmetic output, such as `order by r` after `r = price * 2.0`, is a computed key, which rule 8a refuses. With an aggregate and no `group by` the language refuses any `order by` (PIE-S2333). The `limit` is the static non-negative `Int` that the language takes, from 0 to 2^63−1 (PIE-S2307; PIE-S2355 for a parameter). |
-| Parameter | Any number of declared parameters, each optional or required `Int`, `Text`, `Bool`, `Float`, `Date`, `Timestamp`, `UUID` or `Decimal(p, s)` with `p` at most 38, each read at least once in an admitted predicate, direct projection or computation; one parameter may be read several times. A `Decimal` parameter compares only with a `Decimal` of its precision and scale, the law of PostgreSQL's `decimal_comparison_parameter_conflict` (here rule 8). Values bind through the existing exact binding (`execute(parameters=...)`, PIE-R1006). |
+| Parameter | Any number of declared parameters, each optional or required `Int`, `Text`, `Bool`, `Float`, `Date`, `Timestamp`, `UUID` or `Decimal(p, s)` with `p` at most 38, each read at least once in an admitted predicate, direct projection or computation; one parameter may be read several times. A `Decimal` parameter compares only with a `Decimal` of its precision and scale, the law of PostgreSQL's `decimal_comparison_parameters_conflict` (here rule 8). Values bind through the existing exact binding (`execute(parameters=...)`, PIE-R1006). |
 | Columns | Source and result fields are `Int`, `Text`, `Bool`, finite `Float`, `Date`, `Timestamp`, `UUID`, `Bytes`, `Json` or `Decimal(p, s)` with `p` at most 38, its precision and scale written in the field's type or the alias it uses, each with its compiled nullability, in source order. A plain `Decimal`, a `Decimal` with `p` above 38 and every other type are refused (rule 10). A `left join` makes the joined read nullable, a `right join` makes all earlier reads nullable and a `full join` does both. An arithmetic value is nullable when an operand is an optional parameter, a field declared optional or a field that a JOIN makes nullable; it takes no proof from an `inner join`'s `on`, which can make a direct read of the same field non-null (*derived*). |
 | Literal policy | `preserve` only. |
 | Entry points | `pietto check --project`; `pietto emit-sql --project ... --dialect duckdb`, with or without `--all`; `compile_sql`, `compile_all_sql` and `compile_query` with `dialect="duckdb"`; `execute(route="duckdb_arrow")`, from `0.2.5` for a query of a package-root project too, whose `export_bundle` stays `DUCKDB_BUNDLE_ENTRY` as for every DuckDB query. |
@@ -267,9 +267,9 @@ are refused before DuckDB can choose a common type.
   the [language](../language.md#expressions), the parts `quarter`, `weekday`,
   `day_of_year`, `iso_year`, `iso_week`, `second` and `microsecond`,
   `months_between`, `add_months` of a `Timestamp` and the `quarter`, `week`
-  and `second` units, are `duckdb_projection_not_admitted`, in a `where`
-  `duckdb_filter_not_admitted` and as an `order by` key
-  `duckdb_order_not_admitted`.
+  and `second` units, are `select_expression_not_admitted`, in a `where`
+  `filter_predicate_not_admitted` and as an `order by` key
+  `order_key_not_admitted`.
   `add_months(day, n)` shifts by an integral
   number of calendar months and clamps the day at month end. DuckDB
   converts the offset to a signed 32-bit month count. These calls compose
@@ -455,10 +455,10 @@ values. Everything else keeps the rules of
 
 | Member | DuckDB value |
 | --- | --- |
-| `target` | `{"family": "duckdb", "release": "2.0.1"}` (D79.05, D79.32). The family must equal `--dialect`, or the command fails with `emission_contract_schema`; another release, `2.0.0` included, is BLOCKED with `PIE-B1003` `target_release_not_reviewed`. |
-| `sources[].relation` | *Derived:* `{"namespace": "arrow", "name": KEY}`. Another namespace is BLOCKED with `PIE-B1001` `source_identifier_unrepresentable`; a name other than the connector's key with `PIE-B1001` `duckdb_arrow_key_mismatch`. |
+| `target` | `{"family": "duckdb", "release": "2.0.1"}` (D79.05, D79.32). The family must equal `--dialect`, or the command fails with `emission_contract_schema`; another release, `2.0.0` included, is BLOCKED with `PIE-B1003` `target_release_mismatch`. |
+| `sources[].relation` | *Derived:* `{"namespace": "arrow", "name": KEY}`. Another namespace is BLOCKED with `PIE-B1001` `source_identifier_unrepresentable`; a name other than the connector's key with `PIE-B1001` `contract_relation_mismatch`. |
 | `sources[].scan` | `"arrow_registration"` (D79.05). It is the only DuckDB value, and it is refused on the other families: either mismatch fails with `emission_contract_schema` at `sources/N/scan`. |
-| `sources[].fields[].column` | The name of the field of the caller's Arrow table that the source field reads, matched exactly at execution. Every shape field is described once, in shape order, as on the other targets (`complete_ordered_source_schema_required`). |
+| `sources[].fields[].column` | The name of the field of the caller's Arrow table that the source field reads, matched exactly at execution. Every shape field is described once, in shape order, as on the other targets (`contract_fields_mismatch`). |
 | `MAX_PARAMETERS` | *Derived:* 65,535, the D70.07 placeholder ceiling, in place of the DuckDB-specific value that D79.05 expected. DuckDB `2.0.0` and `2.0.1` showed no ceiling of their own at or below 262,144: each prepared and bound 262,144 positional parameters in one statement. |
 
 Each source field's `representation` (*derived*):
@@ -478,8 +478,8 @@ Each source field's `representation` (*derived*):
 
 `nullable` is `false` for a non-null field and `true` for an optional one. A
 `nullable` that does not fit the field is BLOCKED with `PIE-B1002`
-`nullability_mismatch`, and a storage or domain that does not fit its logical
-type with `PIE-B1002` `physical_storage_or_domain_mismatch`, the details the
+`contract_nullability_mismatch`, and a storage or domain that does not fit its logical
+type with `PIE-B1002` `contract_storage_mismatch`, the details the
 other targets use. A `Text` group or order key is compared by its bytes,
 which is what `C` names: DuckDB `2.0.1` uses byte order by default
 (`'B' < 'a'`, `'é' > 'z'`) and also accepts it as `COLLATE c`.
@@ -500,7 +500,7 @@ another value with `PIE-B1005`, as today. The field premises (`value_domain`,
 `encoding`, `collation`, `padding`, `comparison_prefix_bytes`) stay optional
 and must agree with the field's domain. `identifier_case`,
 `session_sql_mode` and `session_time_zone` are BLOCKED on a DuckDB contract
-with `PIE-B1003` `premise_not_admitted_on_target`, once, at the first such
+with `PIE-B1003` `premise_not_admitted`, once, at the first such
 declaration (see [compile refusals](#compile-refusals)): B1 SQL names only
 Pietto-owned identifiers and reads no session mode or time zone.
 
@@ -1176,7 +1176,7 @@ A DuckDB emission reports only the blockers of the table below, and no other
 `PIE-B10xx` detail (*derived*). A contract that breaks its schema is still
 `INPUT_REJECTED` with `emission_contract_schema` and has no blockers.
 
-- Rules 1–29, with rule 3a after rule 3, rules 7a, 7b and 7c after rule 7
+- Rules 1–29, with rule 3a after rule 3, rules 7a and 7b after rule 7
   and rules 8a and 8b after rule 8, are checked together. The document lists one blocker for each rule
   that fails, in rule order, and none for a rule that holds.
 - A rule that fails at several sites reports the first one only: source and
@@ -1184,7 +1184,7 @@ A DuckDB emission reports only the blockers of the table below, and no other
   order, and premises in contract order (`environment`, then each source's
   `premises`, in `sources` order).
 - A rule whose subject is absent holds: rule 7a needs an aggregate, 7b a
-  `group by`, 7c `Int` arithmetic, 8a an `order by`, 8b a `Text` literal,
+  `group by`, 8a an `order by`, 8b a `Text` literal,
   rule 8 a `where` or a `having`, rule 13 those or a computation, rule 14 a
   parameter read, and rules 21–29 a
   contract entry for the read source. Rule 8 reports the first failing
@@ -1193,7 +1193,7 @@ A DuckDB emission reports only the blockers of the table below, and no other
   order, that is optional, of another type or read nowhere, else the
   statement.
 - When the plan is unavailable, rule 5 reports at the plan's first blocker,
-  and rules 6–29, 7a, 7b, 7c, 8a and 8b included, are not checked.
+  and rules 6–29, 7a, 7b, 8a and 8b included, are not checked.
 - A statement whose [stages](#multiple-stages) the builder reaches and
   refuses, and that one stage refuses too, reports one blocker for the
   refused node, at that node's own site: the innermost expression that is
@@ -1233,52 +1233,51 @@ that premise detail with the DuckDB value of the premise table in it.
 
 | # | Code | Detail | Fails when | Site | Suggestion |
 | ---: | --- | --- | --- | --- | --- |
-| 1 | `PIE-B1005` | `inconsistent_declared_scope` | Two declarations of one premise key in one scope have different values | The later declaration | Existing |
-| 2 | `PIE-B1003` | `target_release_not_reviewed` | `target.release` is not `"2.0.1"` | None, as today | `the reviewed duckdb release is "2.0.1"` |
-| 3 | `PIE-B1003` | `literal_policy_not_admitted_on_target` | The literal policy is not `preserve` | The statement | `DuckDB emission takes --literal-policy preserve only` |
-| 3a | `PIE-B1003` | `rewrite_rules_not_admitted_on_target` | `--rewrite-rules` ([rewrite rules](../language.md#rewrite-rules)) is not `off` | The statement | `DuckDB emission takes --rewrite-rules off only; rewrite rules are reviewed for PostgreSQL 18.6` |
-| 4 | `PIE-B1003` | `premise_not_admitted_on_target` | An `identifier_case`, `session_sql_mode` or `session_time_zone` premise is declared | The declaration | `remove this premise; the DuckDB route does not use it` |
-| 5 | `PIE-B1003` | `duckdb_relation_shape_not_admitted` | The plan is unavailable, or the statement has a stage beyond those of the relational shape above, a JOIN that the JOINs row does not admit included | The first such stage, an admitted JOIN excepted: a `where` of `any(...)` before or between the JOINs at its test, any other `any(...)` at the `any(...)` itself | `DuckDB emission admits duckdb.arrow source reads joined by cross joins or by inner, left, right or full joins on equalities of fields of one type, such as inner join customers on orders.customer_id == customers.id, then where, group by, having, select, order by and limit; asof joins take a backward time test and optional equality keys. Use matching Decimal precision and scale for join keys. Try simple projections in each block of a window, set operation or derived relation` |
-| 6 | `PIE-B1003` | `duckdb_source_count_not_admitted` | The statement reads no physical source and has no admitted VALUES plan | The statement | `read one or more duckdb.arrow sources; the DuckDB route runs one query over the Arrow tables passed to execute()` |
-| 7 | `PIE-B1003` | `duckdb_projection_not_admitted` | A result field is neither a direct read of a source field (of a `group by` key, when the statement groups or aggregates), an aggregate call nor an admitted computation as the projection row above states | The result field; in stages the refused node | `select source fields directly, or group by keys and aggregates of fields, such as select: customer, total = sum(amount), or add, subtract or multiply two Int or two Float values, one at least a field or key, such as net = price - discount; for a scalar projection use a supported call such as year(day) or len(note)` |
-| 7a | `PIE-B1003` | `duckdb_aggregate_not_admitted` | An aggregate is outside [Multiple stages](#multiple-stages) and is not `count()`, `count(f)`, `count_distinct` of one or more direct fields, `sum(f)` of an `Int` or `Float` field or (one source read and no JOINs) a `Decimal(p, s)` field, a [floating aggregate](#floating-aggregates), or `min(f)` or `max(f)` of an `Int`, `Float`, `Date`, `Timestamp` or `Decimal` field, over a direct read of a source field | The aggregate call | `use count(), count(field), count_distinct of fields, sum or avg of an Int or Float field, Float variance, pvariance, stddev or pstdev, or min or max of an Int, Float, Decimal, Date or Timestamp field. With one source read and no joins, sum also accepts a Decimal field. For conditional totals use sum(o.amount for o in group if o.paid). For ordered values use first, last or string_agg with order by` |
-| 7b | `PIE-B1003` | `duckdb_grouping_not_admitted` | A `group by` key is not a direct read of a source field, nor in [stages](#multiple-stages) a value of a key type that an earlier block or `let` computes | The key | `group by source fields, such as group by customer; to group by a computed value, name it with let or select it in an earlier query and group by that name; a query with a JOIN groups by fields only, so select its rows in one query and group them in the next` |
-| 7c | `PIE-B1003` | `duckdb_arithmetic_range_not_proved` | Reserved for historical refusals. Admitted expressions now check overflow at execution | The result field | `narrow the int_range of each Int field this value reads so that every result fits a signed 64-bit integer; DuckDB emission proves Int arithmetic from those ranges and literals, and an Int parameter may hold any signed 64-bit value` |
-| 8 | `PIE-B1003` | `duckdb_filter_not_admitted` | The `where` or the `having` is not built as the predicates row above states | The `where`, or the `having` | `compare fields or selected outputs with literals or query parameters of the same type, and join the tests with and, or and not, such as where amount >= min_amount and note is not None` |
-| 8a | `PIE-B1003` | `duckdb_order_not_admitted` | An `order by` key is outside the forms allowed under [Admission](#admission) | The key | `order by a source field or selected output. For a simple Int key, select amount and use order by -amount` |
-| 8b | `PIE-B1003` | `duckdb_text_literal_nul_not_admitted` | A `Text` literal that the statement reads holds NUL | The literal | `remove NUL from the Text literal; DuckDB emission writes no NUL into SQL text` |
-| 9 | `PIE-B1003` | `duckdb_parameter_not_admitted` | A declared parameter is not `Int`, `Text`, `Bool`, `Float`, `Date`, `Timestamp`, `UUID` or `Decimal(p, s)` with `p` at most 38, or is read nowhere or outside an admitted predicate, direct projection or computation | The parameter declaration, or the statement | `declare non-null Int, Text, Bool, Float, Date, Timestamp or Decimal(p, s) parameters, p at most 38, and read each one in a where or having comparison or in selected arithmetic` |
-| 10 | `PIE-B1003` | `duckdb_field_type_not_admitted` | A field of a read source is not established as `Int`, `Text`, `Bool`, `Float`, `Date`, `Timestamp`, `UUID`, `Bytes`, `Json` or `Decimal(p, s)` with `p` at most 38, optional or not | The source field | `DuckDB emission reads Int, Text, Bool, Float, Date, Timestamp, UUID, Bytes and Json fields and Decimal(p, s) fields with p at most 38` |
-| 11 | `PIE-B1005` | `target_evidence_scope_conflict` | As on the other targets | As today | Existing |
-| 12 | `PIE-B1006` | `original_profile_composition_unresolved` | As on the other targets | As today | Existing |
-| 13 | `PIE-B1004`; `PIE-B1005` | `operator_environment_declaration_missing`; `operator_environment_declaration_mismatch` | The statement-scope premise is missing; it has another value than `"builtin_only"` | The statement | By the premise rule |
-| 14 | `PIE-B1004`; `PIE-B1005` | `parameter_protocol_declaration_missing`; `parameter_protocol_declaration_mismatch` | The statement-scope premise is missing; it has another value than `"duckdb_prepared"` | The statement | By the premise rule |
-| 15 | `PIE-B1007` | `parameter_occurrence_limit` | The placeholders that the SQL writes, one for each entry of `parameter_uses` and so with the repeats of the `Float` checks, exceed the `parameters` limit | The statement | Existing |
-| 16 | `PIE-B1007` | `generated_structure_limit` | A read source or the result has more columns than the `columns` limit, or the SQL AST that the adapter will build has more nodes than `nodes`, counted from the plan | The statement | Existing |
-| 17 | `PIE-B1006` | `negative_original_target_evidence` | As on the other targets | As today | Existing |
-| 18 | `PIE-B1006` | `original_enforcement_not_fulfilled` | As on the other targets | As today | Existing |
+| 1 | `PIE-B1005` | `declared_scope_conflict` | Two declarations of one premise key in one scope have different values | The later declaration | Existing |
+| 2 | `PIE-B1003` | `target_release_mismatch` | `target.release` is not `"2.0.1"` | None, as today | `the reviewed duckdb release is "2.0.1"` |
+| 3 | `PIE-B1003` | `literal_policy_not_admitted` | The literal policy is not `preserve` | The statement | `DuckDB emission takes --literal-policy preserve only` |
+| 3a | `PIE-B1003` | `rewrite_rules_not_admitted` | `--rewrite-rules` ([rewrite rules](../language.md#rewrite-rules)) is not `off` | The statement | `DuckDB emission takes --rewrite-rules off only; rewrite rules are reviewed for PostgreSQL 18.6` |
+| 4 | `PIE-B1003` | `premise_not_admitted` | An `identifier_case`, `session_sql_mode` or `session_time_zone` premise is declared | The declaration | `remove this premise; the DuckDB route does not use it` |
+| 5 | `PIE-B1003` | `query_shape_not_admitted` | The plan is unavailable, or the statement has a stage beyond those of the relational shape above, a JOIN that the JOINs row does not admit included | The first such stage, an admitted JOIN excepted: a `where` of `any(...)` before or between the JOINs at its test, any other `any(...)` at the `any(...)` itself | `DuckDB emission admits duckdb.arrow source reads joined by cross joins or by inner, left, right or full joins on equalities of fields of one type, such as inner join customers on orders.customer_id == customers.id, then where, group by, having, select, order by and limit; asof joins take a backward time test and optional equality keys. Use matching Decimal precision and scale for join keys. Try simple projections in each block of a window, set operation or derived relation` |
+| 6 | `PIE-B1003` | `source_count_not_admitted` | The statement reads no physical source and has no admitted VALUES plan | The statement | `read one or more duckdb.arrow sources; the DuckDB route runs one query over the Arrow tables passed to execute()` |
+| 7 | `PIE-B1003` | `select_expression_not_admitted` | A result field is neither a direct read of a source field (of a `group by` key, when the statement groups or aggregates), an aggregate call nor an admitted computation as the projection row above states | The result field; in stages the refused node | `select source fields directly, or group by keys and aggregates of fields, such as select: customer, total = sum(amount), or add, subtract or multiply two Int or two Float values, one at least a field or key, such as net = price - discount; for a scalar projection use a supported call such as year(day) or len(note)` |
+| 7a | `PIE-B1003` | `aggregate_not_admitted` | An aggregate is outside [Multiple stages](#multiple-stages) and is not `count()`, `count(f)`, `count_distinct` of one or more direct fields, `sum(f)` of an `Int` or `Float` field or (one source read and no JOINs) a `Decimal(p, s)` field, a [floating aggregate](#floating-aggregates), or `min(f)` or `max(f)` of an `Int`, `Float`, `Date`, `Timestamp` or `Decimal` field, over a direct read of a source field | The aggregate call | `use count(), count(field), count_distinct of fields, sum or avg of an Int or Float field, Float variance, pvariance, stddev or pstdev, or min or max of an Int, Float, Decimal, Date or Timestamp field. With one source read and no joins, sum also accepts a Decimal field. For conditional totals use sum(o.amount for o in group if o.paid). For ordered values use first, last or string_agg with order by` |
+| 7b | `PIE-B1003` | `group_key_not_admitted` | A `group by` key is not a direct read of a source field, nor in [stages](#multiple-stages) a value of a key type that an earlier block or `let` computes | The key | `group by source fields, such as group by customer; to group by a computed value, name it with let or select it in an earlier query and group by that name; a query with a JOIN groups by fields only, so select its rows in one query and group them in the next` |
+| 8 | `PIE-B1003` | `filter_predicate_not_admitted` | The `where` or the `having` is not built as the predicates row above states | The `where`, or the `having` | `compare fields or selected outputs with literals or query parameters of the same type, and join the tests with and, or and not, such as where amount >= min_amount and note is not None` |
+| 8a | `PIE-B1003` | `order_key_not_admitted` | An `order by` key is outside the forms allowed under [Admission](#admission) | The key | `order by a source field or selected output. For a simple Int key, select amount and use order by -amount` |
+| 8b | `PIE-B1003` | `text_literal_nul_not_admitted` | A `Text` literal that the statement reads holds NUL | The literal | `remove NUL from the Text literal; DuckDB emission writes no NUL into SQL text` |
+| 9 | `PIE-B1003` | `parameter_not_admitted` | A declared parameter is not `Int`, `Text`, `Bool`, `Float`, `Date`, `Timestamp`, `UUID` or `Decimal(p, s)` with `p` at most 38, or is read nowhere or outside an admitted predicate, direct projection or computation | The parameter declaration, or the statement | `declare non-null Int, Text, Bool, Float, Date, Timestamp or Decimal(p, s) parameters, p at most 38, and read each one in a where or having comparison or in selected arithmetic` |
+| 10 | `PIE-B1003` | `field_type_not_admitted` | A field of a read source is not established as `Int`, `Text`, `Bool`, `Float`, `Date`, `Timestamp`, `UUID`, `Bytes`, `Json` or `Decimal(p, s)` with `p` at most 38, optional or not | The source field | `DuckDB emission reads Int, Text, Bool, Float, Date, Timestamp, UUID, Bytes and Json fields and Decimal(p, s) fields with p at most 38` |
+| 11 | `PIE-B1005` | `target_profile_conflict` | As on the other targets | As today | Existing |
+| 12 | `PIE-B1006` | `requirement_profile_conflict` | As on the other targets | As today | Existing |
+| 13 | `PIE-B1004`; `PIE-B1005` | `operator_environment_premise_missing`; `operator_environment_premise_mismatch` | The statement-scope premise is missing; it has another value than `"builtin_only"` | The statement | By the premise rule |
+| 14 | `PIE-B1004`; `PIE-B1005` | `parameter_protocol_premise_missing`; `parameter_protocol_premise_mismatch` | The statement-scope premise is missing; it has another value than `"duckdb_prepared"` | The statement | By the premise rule |
+| 15 | `PIE-B1007` | `parameter_occurrence_limit_exceeded` | The placeholders that the SQL writes, one for each entry of `parameter_uses` and so with the repeats of the `Float` checks, exceed the `parameters` limit | The statement | Existing |
+| 16 | `PIE-B1007` | `generated_structure_limit_exceeded` | A read source or the result has more columns than the `columns` limit, or the SQL AST that the adapter will build has more nodes than `nodes`, counted from the plan | The statement | Existing |
+| 17 | `PIE-B1006` | `requirement_conflict` | As on the other targets | As today | Existing |
+| 18 | `PIE-B1006` | `requirement_enforcement_missing` | As on the other targets | As today | Existing |
 | 19 | `PIE-B1001` | `source_family_mismatch` | A read source is not a `duckdb.arrow` source | The source | Existing |
 | 20 | `PIE-B1001` | `source_mapping_missing` | A read source has no contract entry | The source | Existing |
-| 21 | `PIE-B1001` | `complete_ordered_source_schema_required` | The entry does not describe every shape field once, in shape order; `related` lists the fields left out or out of order, as today | The source | Existing |
+| 21 | `PIE-B1001` | `contract_fields_mismatch` | The entry does not describe every shape field once, in shape order; `related` lists the fields left out or out of order, as today | The source | Existing |
 | 22 | `PIE-B1001` | `source_identifier_unrepresentable` | `relation.namespace` is not `"arrow"` | The source | `use the relation namespace "arrow"; the DuckDB route reads registered Arrow tables` |
-| 23 | `PIE-B1001` | `duckdb_arrow_key_mismatch` | `relation.name` is not the connector's key | The source | `make the contract relation name equal the duckdb.arrow key` |
-| 24 | `PIE-B1001` | `row_domain_matches_declaration_required` | The premise is missing or not `true` | The source | Existing |
-| 25 | `PIE-B1001` | `read_only_object_declaration_required` | The premise is missing or not `true` | The source | Existing |
-| 26 | `PIE-B1004`; `PIE-B1005` | `client_encoding_declaration_missing`; `client_encoding_mismatch` | The premise is missing; it has another value than `"UTF8"` | The source | By the premise rule |
-| 27 | `PIE-B1002` | `nullability_mismatch` | A field's `nullable` does not fit the field | The source field | `set nullable to false for a non-null field and true for an optional one` |
-| 28 | `PIE-B1002` | `physical_storage_or_domain_mismatch` | A field's `storage` or `domain` is not its logical type's row of the representation table | The source field | `use the DuckDB storage and domain of the field's logical type` |
+| 23 | `PIE-B1001` | `contract_relation_mismatch` | `relation.name` is not the connector's key | The source | `make the contract relation name equal the duckdb.arrow key` |
+| 24 | `PIE-B1001` | `row_domain_premise_missing` | The premise is missing or not `true` | The source | Existing |
+| 25 | `PIE-B1001` | `read_only_premise_missing` | The premise is missing or not `true` | The source | Existing |
+| 26 | `PIE-B1004`; `PIE-B1005` | `client_encoding_premise_missing`; `client_encoding_premise_mismatch` | The premise is missing; it has another value than `"UTF8"` | The source | By the premise rule |
+| 27 | `PIE-B1002` | `contract_nullability_mismatch` | A field's `nullable` does not fit the field | The source field | `set nullable to false for a non-null field and true for an optional one` |
+| 28 | `PIE-B1002` | `contract_storage_mismatch` | A field's `storage` or `domain` is not its logical type's row of the representation table | The source field | `use the DuckDB storage and domain of the field's logical type` |
 | 29 | `PIE-B1005` | `field_domain_premise_mismatch` | A field premise disagrees with the field's `domain` | The source field | Existing |
-| 30 | `PIE-B1008` | `plan_ast_correspondence` | The SQL AST breaks a rule of [SQL](#sql) or does not correspond to the plan | None | Existing |
-| 31 | `PIE-B1007` | `sql_byte_limit` | The rendered SQL exceeds `sql_bytes` | None | Existing |
-| 32 | `PIE-B1008` | `artifact_correspondence` | The artifact verifier refuses the document | None | Existing |
-| 33 | `PIE-B1007` | `public_artifact_byte_limit` | The public document exceeds `artifact_bytes` | None | Existing |
+| 30 | `PIE-B1008` | `internal_plan_ast_correspondence` | The SQL AST breaks a rule of [SQL](#sql) or does not correspond to the plan | None | Existing |
+| 31 | `PIE-B1007` | `sql_byte_limit_exceeded` | The rendered SQL exceeds `sql_bytes` | None | Existing |
+| 32 | `PIE-B1008` | `internal_artifact_correspondence` | The artifact verifier refuses the document | None | Existing |
+| 33 | `PIE-B1007` | `artifact_byte_limit_exceeded` | The public document exceeds `artifact_bytes` | None | Existing |
 | 34 | `PIE-B1008` | `internal_lineage_mismatch` | The plan and the statement's [column lineage](lineage-v1.md#check-in-project-emission) name different source fields for one output | The statement | `The column lineage and the plan of this statement name different source fields for one output, a defect in Pietto. Please report this code and detail with the statement; no edit of the contract or of the generated SQL repairs it.` |
 
 The suggestions are those the owner agreed to for B2 (PL.47, PL.50): those of
 rules 5 and 7, the only DuckDB texts that said "yet", drop it, and those of
 rules 5 and 7–10 name the forms B2 opens. Tier 2 rewrites those of rules 7,
-7a, 9 and 10 to name the types and the arithmetic it opens, and adds rule
-7c's, which the owner approved as previewed (PL.47, D79.26); and it
+7a, 9 and 10 to name the types and the arithmetic it opens, which the owner
+approved as previewed (PL.47, D79.26); and it
 rewrites those of rules 5, 6 and 22 for several sources and their JOINs,
 which the owner approved as previewed (PL.47, D79.29). Rule
 16 counts the nodes of every form: the statement and its relation, a value
@@ -1654,9 +1653,8 @@ The second tier's types applied these with their code:
 
 The second tier's arithmetic applied these with its code:
 
-- `docs/spec/diagnostics.md`: the `PIE-B1003` row names rule 7c's detail
-  in rule order, and the `PIE-R3003` row the two `Float` details and the
-  underflow's hint on `duckdb_arrow`.
+- `docs/spec/diagnostics.md`: the `PIE-R3003` row names the two `Float`
+  details and the underflow's hint on `duckdb_arrow`.
 - `docs/execution.md`: the query and failure items of its DuckDB Arrow
   route section, and what its support-matrix row leaves unqualified.
 - `docs/interop.md`: the sentence on what DuckDB SQL computes, which names
@@ -1713,7 +1711,7 @@ This table records the decisions at the time of Phase79.
 
 | Item | Owner | Latest point |
 | --- | --- | --- |
-| The D79.01 refusal mapping, the D79.04 `-0.0` admission and this page's *derived* rows, stated as inform: the `arrow` namespace; the storage and domain spellings; the premises and `premise_not_admitted_on_target`; the domain check at capture, and examining only the table fields that source fields name; Pietto-owned identifiers; admitting `--all` and `compile_all_sql`; `MAX_PARAMETERS` 65,535 in place of the DuckDB value that D79.05 expected; `columns` 4,096, the MySQL value; the settings beyond D79.06 (`allow_extension_repositories`, `allow_persistent_secrets`, the two progress-bar settings and the four `arrow_*` settings) and the fixed `threads` 1 and `memory_limit` 256 MiB; the closed order of compile refusals with its reused details, including the codes outside D79.01's list (`PIE-B1002`, `PIE-B1004` to `PIE-B1008`, and `PIE-R2001`, `PIE-R2002` with the existing driver details) | The lead | Before this page binds. Closed: stated to the owner on 2026-11-11, before S01 bound and S04 sealed; they stand with this page's derived items (D79.12; the B1 audit's [route deferrals](../phases/phase-79/completion-audit.md#route-deferrals-due-at-b1)) |
+| The D79.01 refusal mapping, the D79.04 `-0.0` admission and this page's *derived* rows, stated as inform: the `arrow` namespace; the storage and domain spellings; the premises and `premise_not_admitted`; the domain check at capture, and examining only the table fields that source fields name; Pietto-owned identifiers; admitting `--all` and `compile_all_sql`; `MAX_PARAMETERS` 65,535 in place of the DuckDB value that D79.05 expected; `columns` 4,096, the MySQL value; the settings beyond D79.06 (`allow_extension_repositories`, `allow_persistent_secrets`, the two progress-bar settings and the four `arrow_*` settings) and the fixed `threads` 1 and `memory_limit` 256 MiB; the closed order of compile refusals with its reused details, including the codes outside D79.01's list (`PIE-B1002`, `PIE-B1004` to `PIE-B1008`, and `PIE-R2001`, `PIE-R2002` with the existing driver details) | The lead | Before this page binds. Closed: stated to the owner on 2026-11-11, before S01 bound and S04 sealed; they stand with this page's derived items (D79.12; the B1 audit's [route deferrals](../phases/phase-79/completion-audit.md#route-deferrals-due-at-b1)) |
 | Whether `duckdb.arrow` changes the built-in catalog (D76.12) | The lead, at S02 | Before the B1 batch push. Closed before that push: it does not, since no input of the extension's language sync changes, so B1 needs no extension sync (D79.16) |
 | The release-note fragment `79-s01-duckdb-arrow-route.md` describes B1 as the batch delivers it. Each later slice checks and edits its own lines there and adds no second B1 fragment: S03 the emission and blocker lines, S04 the execute, capture and session lines, S05 the install and pin line, S07 the qualified platforms after S06. The batch audit compares the fragment with this page | Each slice; the batch audit | Before each slice seals; the B1 batch audit. Closed: the batch audit of 2026-11-14 compared the fragment with this page and found one low, the sentence on PostgreSQL and MySQL output, which the first documentation commit after the push scoped to this route |
 | B2's *derived* rows, stated as inform: the `Float` group key, `avg(Int)` and `sum` and `avg` of a `Float` left refused, the `Text` literal with NUL refused, predicates limited to comparisons of a read with a literal or a parameter (no comparison of two reads or of an `Int` with a `Float`, and no bare `Bool` test), a unary `-` on a number literal admitted as a signed literal since the project has no constants, the read-back of `default_collation` in place of `COLLATE`, qualified names, the literal and parameter spellings, the new `physical_type` values, the check order of the capture, no limit on the number of group keys, and T02's document columns of group keys and aggregates ([SQL](#sql)) | The lead | Before T02 seals. Missed: T02 sealed first. The lead's status report to the owner of 2026-11-16 named the item overdue and listed part of it, and by the lead's record the lead stated the list to the owner at about 08:30Z that day, before B2's batch Gate 2 (the [B2 audit](../phases/phase-79/b2-completion-audit.md#route-items-due-at-b2)). Settled: recorded by D79.31 in the [decision record](../decisions.md), before the `0.2.2` release commit |

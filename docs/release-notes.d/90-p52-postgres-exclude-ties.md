@@ -8,7 +8,7 @@ value of a wrong row, or failed with SQLSTATE XX000.
 
 PostgreSQL SQL is now refused for the frames where that can happen: PIE-B1000
 in a single file, and PIE-B1003 in a project with a detail such as
-`window_first_value_exclude_ties_approved_non_support_on_postgres`. Write
+`window_first_value_exclude_ties_not_admitted`. Write
 `exclude group` instead, which keeps the same rows over such a frame. The
 [language page](../language.md#windows) lists the frames.
 

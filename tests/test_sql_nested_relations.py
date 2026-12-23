@@ -169,7 +169,7 @@ def test_a_checked_collect_program_is_blocked_at_each_read(
     ] == [
         (
             "PIE-B1003",
-            "collect_not_admitted_on_target",
+            "collect_not_admitted",
             {"kind": "collect", "position": position},
             location,
         )
@@ -181,7 +181,7 @@ def test_a_checked_collect_program_is_blocked_at_each_read(
     assert code == 1 and out == ""
     assert text.splitlines()[0] == "pietto.sql-emission.v1 BLOCKED"
     assert [line for line in text.splitlines() if line.startswith("blocker")] == [
-        "blocker PIE-B1003 UNSUPPORTED_RULE: collect_not_admitted_on_target "
+        "blocker PIE-B1003 UNSUPPORTED_RULE: collect_not_admitted "
         f"({path}:{line}:{column})"
         for path, line, column in READS[shape]
     ]
@@ -405,7 +405,7 @@ def test_mysql_refuses_the_collect_that_a_list_operation_reads(tmp_path, capsys)
             (item["location"]["line"], item["location"]["column"]),
         )
         for item in document["blockers"]
-    ] == [("PIE-B1003", "collect_not_admitted_on_target", (21, 18))]
+    ] == [("PIE-B1003", "collect_not_admitted", (21, 18))]
     with pytest.raises(execution.CompileRejected) as error:
         execution.compile_query(
             root,
@@ -462,19 +462,19 @@ def test_a_table_function_refusal_precedes_the_collect_refusal(
         return
     details = [item["subject"]["detail"] for item in document["blockers"]]
     assert details == [
-        "table_function_not_admitted_on_target",
-        "collect_not_admitted_on_target",
+        "table_function_not_admitted",
+        "collect_not_admitted",
     ]
 
 
-_COLLECT = ("collect_not_admitted_on_target", "collect", "main.pietto", 21, 18)
+_COLLECT = ("collect_not_admitted", "collect", "main.pietto", 21, 18)
 # Each Unnest shape's refusals, in source order: the parent's Collect read,
 # then each Unnest let.
 REFUSALS = {
     **{
         shape: [
             _COLLECT,
-            ("unnest_not_admitted_on_target", "unnest", "main.pietto", line, 5),
+            ("unnest_not_admitted", "unnest", "main.pietto", line, 5),
         ]
         for shape, line in (
             ("unnest_cross", 24),
@@ -494,20 +494,20 @@ REFUSALS = {
     },
     "unnest_two_bodies": [
         _COLLECT,
-        ("unnest_not_admitted_on_target", "unnest", "main.pietto", 24, 5),
-        ("unnest_not_admitted_on_target", "unnest", "main.pietto", 30, 5),
+        ("unnest_not_admitted", "unnest", "main.pietto", 24, 5),
+        ("unnest_not_admitted", "unnest", "main.pietto", 30, 5),
     ],
     "unnest_imported": [
-        ("unnest_not_admitted_on_target", "unnest", "main.pietto", 6, 5),
-        ("collect_not_admitted_on_target", "collect", "parent.pietto", 21, 18),
+        ("unnest_not_admitted", "unnest", "main.pietto", 6, 5),
+        ("collect_not_admitted", "collect", "parent.pietto", 21, 18),
     ],
     "unnest_language": [
-        ("collect_not_admitted_on_target", "collect", "main.pietto", 20, 25),
-        ("unnest_not_admitted_on_target", "unnest", "main.pietto", 23, 5),
+        ("collect_not_admitted", "collect", "main.pietto", 20, 25),
+        ("unnest_not_admitted", "unnest", "main.pietto", 23, 5),
     ],
     "unnest_inner_nullable": [
-        ("collect_not_admitted_on_target", "collect", "main.pietto", 19, 18),
-        ("unnest_not_admitted_on_target", "unnest", "main.pietto", 22, 5),
+        ("collect_not_admitted", "collect", "main.pietto", 19, 18),
+        ("unnest_not_admitted", "unnest", "main.pietto", 22, 5),
     ],
 }
 
@@ -549,7 +549,7 @@ def test_a_checked_unnest_program_is_blocked_at_each_let(
     if shape == "unnest_beside_series" and dialect == "mysql":
         # The table-function refusal precedes every nested one (D70.05).
         assert document["blockers"][0]["subject"]["detail"] == (
-            "table_function_not_admitted_on_target"
+            "table_function_not_admitted"
         )
         document["blockers"] = document["blockers"][1:]
     # Each kind's references count in source order within a module.
@@ -610,7 +610,7 @@ def test_compile_query_refuses_an_unnest_program_with_the_command_document(
         )
     assert error.value.status == "BLOCKED"
     assert json.loads(error.value.emission) == json.loads(out)
-    assert "unnest_not_admitted_on_target" in out
+    assert "unnest_not_admitted" in out
 
 
 @pytest.mark.parametrize(
@@ -662,8 +662,8 @@ TIMESTAMP_CROSS = {
         + "    cross join o\n    select:\n        id = parent.id\n"
         + "        total = o.total\n",
         [
-            ("collect_not_admitted_on_target", "collect", 22, 18),
-            ("unnest_not_admitted_on_target", "unnest", 25, 5),
+            ("collect_not_admitted", "collect", 22, 18),
+            ("unnest_not_admitted", "unnest", 25, 5),
         ],
     ),
     "collect": (
@@ -671,12 +671,12 @@ TIMESTAMP_CROSS = {
         + "        order by id\n    from rows\n    cross join orders\n    select:\n"
         + "        id = rows.id\n        at = orders.created_at\n"
         + "        nested = collect children\n",
-        [("collect_not_admitted_on_target", "collect", 21, 18)],
+        [("collect_not_admitted", "collect", 21, 18)],
     ),
 }
 # On PostgreSQL the selected query's Collect read is admitted, so the flat
 # scalar-meaning refusal of the Timestamp JOIN port is the statement's one.
-TIMESTAMP_FLAT = ("PIE-B1003", "scalar_meaning_requires_field_projection")
+TIMESTAMP_FLAT = ("PIE-B1003", "field_meaning_not_admitted")
 
 
 @pytest.mark.parametrize("dialect", ("postgres", "mysql"))
@@ -935,8 +935,8 @@ def test_mysql_refuses_a_captured_collect_beside_a_table_function_once(
     document = json.loads(out)
     # F-2: never also the correlated ORDER/LIMIT read refusal at the Collect.
     assert [item["subject"]["detail"] for item in document["blockers"]] == [
-        "table_function_not_admitted_on_target",
-        "collect_not_admitted_on_target",
+        "table_function_not_admitted",
+        "collect_not_admitted",
     ]
 
 
@@ -1161,7 +1161,7 @@ def test_a_nested_key_is_compared_by_each_carrier_on_postgres_only(
     assert [
         (b["code"], b["subject"]["detail"], b["location"]["line"])
         for b in mysql["blockers"]
-    ] == [("PIE-B1003", "collect_not_admitted_on_target", 23)]
+    ] == [("PIE-B1003", "collect_not_admitted", 23)]
 
 
 # A carried nested field beside a scalar after `where`, without JOIN inputs or
@@ -1192,4 +1192,4 @@ def test_a_carried_nested_field_stays_blocked_beside_any_reader(
     assert [
         (b["code"], b["subject"]["detail"], b["location"]["line"])
         for b in document["blockers"]
-    ] == [("PIE-B1003", "expression_evidence_unavailable", line)]
+    ] == [("PIE-B1003", "expression_evidence_missing", line)]

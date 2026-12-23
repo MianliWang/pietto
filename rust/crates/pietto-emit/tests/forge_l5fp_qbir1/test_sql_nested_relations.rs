@@ -241,12 +241,12 @@ fn test_realize_collect_refuses_a_terminal_it_cannot_sequence() {
     let refused = [
         // The flat terminal, never rebuilt with its ordinal.
         (
-            "collect_terminal_without_ordinal",
+            "internal_collect_terminal_without_ordinal",
             collected.realize(0, Some(&flat), None),
         ),
         // The let's projection stage instead of its terminal.
         (
-            "collect_terminal_without_order",
+            "internal_collect_terminal_without_order",
             collected.realize(
                 0,
                 Some(&target_with_producer(
@@ -257,11 +257,11 @@ fn test_realize_collect_refuses_a_terminal_it_cannot_sequence() {
             ),
         ),
         (
-            "collect_children_drift",
+            "internal_collect_children_drift",
             with_record(graft!(record, children = Vec::new())),
         ),
         (
-            "collect_read_drift",
+            "internal_collect_read_drift",
             with_record(graft!(record, r#use = collected.records[1].r#use.clone())),
         ),
     ];
@@ -568,7 +568,7 @@ fn test_a_nested_group_is_carried_whole_and_never_compared() {
     let problem = built.expect_err("refused");
     assert_eq!(
         (problem.code.as_str(), problem.detail.as_str()),
-        ("PIE-B1001", "order_over_nested_group")
+        ("PIE-B1001", "internal_order_over_nested_group")
     );
 }
 
@@ -738,7 +738,7 @@ fn test_a_distinct_parent_over_a_nested_group_is_a_structural_drift() {
     .expect_err("refused");
     assert_eq!(
         (problem.code.as_str(), problem.detail.as_str()),
-        ("PIE-B1001", "distinct_over_nested_group")
+        ("PIE-B1001", "internal_distinct_over_nested_group")
     );
 }
 
@@ -851,7 +851,10 @@ fn test_physical_columns_and_lateral_nodes_count_against_the_limits() {
             let blockers: Vec<_> = (outcome.blockers.iter())
                 .map(|b| (b.code.as_str(), b.detail.as_str()))
                 .collect();
-            assert_eq!(blockers, [("PIE-B1007", "generated_structure_limit")]);
+            assert_eq!(
+                blockers,
+                [("PIE-B1007", "generated_structure_limit_exceeded")]
+            );
         }
     }
     for (nodes, status) in [(query.nodes, "VERIFIED"), (query.nodes - 1, "BLOCKED")] {
@@ -1046,7 +1049,10 @@ fn test_a_corrupted_nested_artifact_is_never_published() {
             .collect();
         assert_eq!(
             blockers,
-            [("PIE-B1008".to_owned(), "artifact_correspondence".to_owned())],
+            [(
+                "PIE-B1008".to_owned(),
+                "internal_artifact_correspondence".to_owned()
+            )],
             "{corruption}"
         );
     }

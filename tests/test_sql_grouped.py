@@ -170,7 +170,7 @@ def test_a_set_column_whose_width_awaits_a_binding(tmp_path, target):
         assert text["max_characters"] is None
         return
     assert [(b["code"], b["subject"]["detail"]) for b in result["blockers"]] == [
-        ("PIE-B1002", "set_column_physical_representation_mismatch")
+        ("PIE-B1002", "set_column_storage_mismatch")
     ]
 
 
@@ -269,14 +269,14 @@ RENAMED_KEY_BESIDE_MYSQL_CELLS = {
         "rows",
         ("let g = k", "group by k", "select:", "    g", "    s = sum(c)"),
         ("group by k", "select:", "    g = k", "    s = sum(c)"),
-        ("PIE-B1004", "sum_int_aggregate_range_proof_missing"),
+        ("PIE-B1004", "sum_range_proof_missing"),
     ),
     "e4b_count_of_a_sign": (
         "e4bc_world",
         "csrc",
         ("let h = g", "group by g", "select:", "    h", "    n = count(-x)"),
         ("group by g", "select:", "    h = g", "    n = count(-x)"),
-        ("PIE-B1003", "unary_sign_requires_int_operand"),
+        ("PIE-B1003", "sign_operand_type_mismatch"),
     ),
     # 78-11: P09's `let` name inside the count's sign beside the renamed key.
     "e4b_count_of_a_let_sign": (
@@ -291,14 +291,14 @@ RENAMED_KEY_BESIDE_MYSQL_CELLS = {
             "    n = count(-t)",
         ),
         ("group by g", "select:", "    h = g", "    n = count(-x)"),
-        ("PIE-B1003", "unary_sign_requires_int_operand"),
+        ("PIE-B1003", "sign_operand_type_mismatch"),
     ),
     "s07_float_key": (
         "e4bc_world",
         "csrc",
         ("let z = u", "group by u", "select:", "    z", "    n = count()"),
         ("group by u", "select:", "    z = u", "    n = count()"),
-        ("PIE-B1003", "group_key_type_outside_reviewed_comparison_domain"),
+        ("PIE-B1003", "group_key_type_not_admitted"),
     ),
 }
 
@@ -891,10 +891,10 @@ def test_mysql_counts_and_narrow_window_results(tmp_path, variant):
 @pytest.mark.parametrize(
     "expression, detail",
     [
-        ("count_distinct(label, ratio)", "count_distinct_tuple_not_admitted_on_target"),
-        ("count_distinct(flag, amount)", "count_distinct_tuple_not_admitted_on_target"),
-        ("variance(rid)", "variance_int_not_admitted_on_target"),
-        ("stddev(rid)", "stddev_int_not_admitted_on_target"),
+        ("count_distinct(label, ratio)", "count_distinct_tuple_not_admitted"),
+        ("count_distinct(flag, amount)", "count_distinct_tuple_not_admitted"),
+        ("variance(rid)", "variance_int_not_admitted"),
+        ("stddev(rid)", "stddev_int_not_admitted"),
     ],
 )
 def test_mysql_counts_do_not_expand_other_function_domains(
@@ -917,7 +917,7 @@ def test_mysql_float_window_overflow_needs_independent_proof(tmp_path, function)
     result = document(emit_source(tmp_path, "mysql", body))
     assert result["status"] == "BLOCKED"
     assert [(b["code"], b["subject"]["detail"]) for b in result["blockers"]] == [
-        ("PIE-B1004", "float_aggregate_finite_result_proof_missing")
+        ("PIE-B1004", "float_aggregate_range_proof_missing")
     ]
 
 
@@ -1013,7 +1013,7 @@ def test_mysql_double_distinct_requires_a_single_key(tmp_path):
     body = "query result:\n    from agg\n    select distinct ratio, label\n"
     refused = document(emit_source(tmp_path / "wide", "mysql", body))
     assert [b["subject"]["detail"] for b in refused["blockers"]] == [
-        "distinct_field_comparison_domain_unsupported"
+        "distinct_field_not_admitted"
     ]
 
 

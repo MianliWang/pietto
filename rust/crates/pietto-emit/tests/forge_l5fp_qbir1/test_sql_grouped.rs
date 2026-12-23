@@ -303,7 +303,7 @@ fn test_a_refused_s03_statement_reports_main_blockers_from_a_later_check() {
         located(&case),
         [(
             "PIE-B1004".to_owned(),
-            "sum_int_aggregate_range_proof_missing".to_owned(),
+            "sum_range_proof_missing".to_owned(),
             22,
             9
         )]
@@ -329,14 +329,14 @@ fn seen_blockers(
 /// line count before group.h's body (`stage2/prep/l5fp-qbir1/grouped_tables.py`).
 const RELEASE: (&str, &str, &str, Option<i64>, Option<i64>) = (
     "PIE-B1003",
-    "target_release_not_reviewed",
+    "target_release_mismatch",
     "the reviewed mysql release is \"8.4.12\"",
     None,
     None,
 );
 const MAIN: (&str, &str, &str, Option<i64>, Option<i64>) = (
     "PIE-B1003",
-    "group_key_type_outside_reviewed_comparison_domain",
+    "group_key_type_not_admitted",
     "Use a reviewed direct projection or grouping/order/set form with matching carriers, or keep \
      this declaration in check/plan; do not widen equality or coerce operands to force emission.",
     Some(4),

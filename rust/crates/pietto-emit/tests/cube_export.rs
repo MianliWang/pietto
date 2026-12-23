@@ -356,7 +356,7 @@ fn mapped_sources_require_exactly_the_shape_in_ordinal_order() {
                 .stderr
                 .as_str()
                 .expect("text")
-                .contains("complete_ordered_source_schema_required")
+                .contains("contract_fields_mismatch")
         );
         let result = export(&root, None, Some("source"), None);
         refused(

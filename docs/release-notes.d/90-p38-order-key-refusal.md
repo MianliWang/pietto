@@ -12,7 +12,7 @@ query report:
 ```
 
 These entries now return `PIE-B1003` with the detail
-`order_expression_requires_established_port`, as for other computed keys
+`order_expression_not_admitted`, as for other computed keys
 that have no matching output. A key bound with `let`, such as
 `let newest = -amount` followed by `order by newest, id`, emits as before.
 Ordering by a plain field is unchanged.

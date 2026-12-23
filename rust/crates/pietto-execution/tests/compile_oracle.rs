@@ -135,21 +135,21 @@ fn duckdb_expectations(input: &str, want: &mut Vec<(&str, Json)>) {
         return;
     };
     let sha = match cell {
-        "C22/A1" => "0419a866cfa6dac102d652ae55ada9ad28a74212c0f391ea7393c6e50ed0078b",
-        "C22/A2" => "721ac4f42809cb8c9501a69b0f3e0f545fd1e32adda51fe78bb4a3e60cb6b2ce",
+        "C22/A1" => "c6509d4d3581f58c237d0fdc3d329bf4c06f8c54e3ba57b3814ef4290b15a3d4",
+        "C22/A2" => "07e14cc965f3f57de32c6aa09941d6a325d249ecd13d8e28ce6d953066de401a",
         // A3 gives both nested additions a BIGINT conversion before use.
         "C22/A3" => "36773c3157610e57d87ee5b3807c7c8da37d1b0e7dcfa7a04ffad28108842020",
-        "C22/A4" => "1fd59b90bef6be809227449bc3aa7fc30b35b0bae29a3be95d7f61286e57d4bb",
-        "C22/B1" => "1fd59b90bef6be809227449bc3aa7fc30b35b0bae29a3be95d7f61286e57d4bb",
+        "C22/A4" => "6e5a8ef85cafacaad3f7678052c2a2d6db24039354e14542316356a19c5ea2b4",
+        "C22/B1" => "6e5a8ef85cafacaad3f7678052c2a2d6db24039354e14542316356a19c5ea2b4",
         // T1's stage, read once, is inlined and selects only the fields read later.
         "C22/T1" => "008d7fad52e379858cd5fcde7d116f91e98b7caf6e0d81226f7e745085a49d26",
         "C22/T2" => "bc9436a2d73e625c7a763fc72fa51e9bb9cb1b1849bf11f68f7866feb7562347",
-        "C22/T3" => "709df4b8ee2d74c22cfa02c57659e41210a104e1f19eb287eafdc3f9790621fc",
+        "C22/T3" => "b52a04f286f60e3d90d54f89e7431ce7b6a6ca7a2eedb3c86267f4d6f72c88e2",
         "C24/division-forward" => {
             "06da1225612fdd6735278a85d3cd55379ebba232c895af78606a9ff2d98402b2"
         }
         "C23/field-beyond-38-digits-forward" => {
-            "af80dee0efc6effe352073a0697a9606ac68bc88303af530a5b35df941bc02e8"
+            "68d206633bb1a457961af31e0494f697ebdcd5451f4a503238d1c4f52bfc1ae5"
         }
         "C24/inf-minus-inf-forward" => {
             "804d3aea2452c52c5ceb9ad41e0739420428d8ed472053204c79dbf149368510"
@@ -164,7 +164,7 @@ fn duckdb_expectations(input: &str, want: &mut Vec<(&str, Json)>) {
         "C24/int-param-forward" => {
             "b6d6f032c66cd1479f86ca2a39f8c803ca09c2d161819be73a0631eca7df16bf"
         }
-        "C24/mixed-forward" => "239a5667307ee4cbde57ed6d648bdea899138411c38caa2bca3d2c8ee783d5ee",
+        "C24/mixed-forward" => "3b1dd95092fbc0bc23799f6668cb90797dc2ea5cb9bf766048a9829f9fd585c3",
         "C23/sum-decimal-forward" => {
             "58e2e826d602ed4e1483b2ab7aed9bd04eaf02b9b850e70806a90ee5e87db649"
         }
@@ -175,10 +175,10 @@ fn duckdb_expectations(input: &str, want: &mut Vec<(&str, Json)>) {
             "d4eee773b6f1f37a371b41be6de57a688414da6f85443d56aa4fdd0b4bd961a4"
         }
         "C26/right-join-nul-forward" => {
-            "fdc221bac15435600ea6c7d12a485eb2638a2f61e710a63fdb79532804b4ad45"
+            "9c09e1c73f99e8f450739be884776cbac5605827241d102e324f172d844bf07b"
         }
         "C26/right-join-parameter-forward" => {
-            "f6776785d315a1537eca53327e172cf3892aab020ae0aa78b0d292b02b78409a"
+            "808c0480058e9b1740b65ab6e3c46b02e2f0ce0091b2172c1836404e382f9eaa"
         }
         _ => return,
     };

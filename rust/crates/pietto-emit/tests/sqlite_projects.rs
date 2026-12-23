@@ -184,7 +184,7 @@ fn replay(var: &str, fixture: &str) -> usize {
         let mut expected_stdout = s(get(outcome, "stdout"));
         if fixture == "sqlite_projects" {
             expected_stdout = super::sqlite_emission::current_suggestions(&expected_stdout);
-        } else if expected_stdout.contains("full_join_equality_outside_reviewed_int_domain") {
+        } else if expected_stdout.contains("full_join_operand_type_not_admitted") {
             expected_stdout = expected_stdout.replace(
                 "Use the documented JOIN kind and direct equality domain for this target, or keep this JOIN in check/plan. Arbitrary ON expressions and MySQL FULL JOIN are not admitted.",
                 "A FULL JOIN `on` takes only equalities, joined by `and`, between Int or Float fields of its two sides that have one stored type. Put a test over one side in the key of that side, in a query or `let` block that the JOIN reads, such as `k = id if region == 3 else None`. Write any other FULL JOIN as a `union all` of a `left join` on its condition and of the rows of `o` without a match; docs/project-package.md#a-full-join-as-a-union-all shows it.",
@@ -207,7 +207,7 @@ fn replay(var: &str, fixture: &str) -> usize {
         // The capture predates these admissions. Verify each newly emitted
         // statement and its complete ordered result against the original query.
         if fixture == "sqlite_projects"
-            && expected.1.contains("sqlite_aggregate_not_admitted")
+            && expected.1.contains("aggregate_not_admitted")
             && expected.1.contains("int_arithmetic_range_proof_missing")
             && s(get(get(&record, "files"), "main.pietto"))
                 .ends_with("        c = count(amount + 1)\n")

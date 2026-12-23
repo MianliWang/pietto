@@ -134,23 +134,23 @@ fn representation_and_premise_laws_match_the_oracle() {
                 ("resolved_representation_problem", "AttributeError" | "KeyError") => {
                     assert_eq!(
                         got,
-                        loads(r#"["PIE-B1002","physical_storage_or_domain_mismatch"]"#),
+                        loads(r#"["PIE-B1002","contract_storage_mismatch"]"#),
                         "{raw}"
                     );
                 }
                 (route, "JSONDecodeError") => {
                     let detail = match route {
                         "field_premise_problems" => "field_domain_premise_mismatch",
-                        "naming_premise_problems" => "identifier_case_declaration_mismatch",
-                        "source_premise_problems" => "client_encoding_mismatch",
+                        "naming_premise_problems" => "identifier_case_premise_mismatch",
+                        "source_premise_problems" => "client_encoding_premise_mismatch",
                         "operator_premise_problems"
                             if premises(&args[0])
                                 .iter()
                                 .any(|p| p.key == "operator_environment" && p.value == b"{") =>
                         {
-                            "operator_environment_declaration_mismatch"
+                            "operator_environment_premise_mismatch"
                         }
-                        "operator_premise_problems" => "parameter_protocol_declaration_mismatch",
+                        "operator_premise_problems" => "parameter_protocol_premise_mismatch",
                         _ => panic!("{raw}"),
                     };
                     assert!(

@@ -116,7 +116,7 @@ fn test_real_unproved_prepares_pending_without_old_verified_authority() {
         let details: Vec<&str> = (original.blockers.iter())
             .map(|b| b.detail.as_str())
             .collect();
-        assert_eq!(details, ["original_enforcement_not_fulfilled"], "{target}");
+        assert_eq!(details, ["requirement_enforcement_missing"], "{target}");
         let guarded = prepare_guarded(&ast, &checked, contract.as_bytes(), None, None)
             .unwrap_or_else(|e| panic!("{target}: {e:?}"));
         assert!(verify_preparation(&guarded).is_ok(), "{target}");
@@ -334,7 +334,7 @@ fn test_pending_preparation_refuses_a_stage_without_fields() {
     thread_local! {
         static ZERO: Arc<Blocker> = Arc::new(Blocker::new(
             "PIE-B1003",
-            "zero_column_stage_not_admitted_on_target",
+            "stage_columns_missing",
             BlockerSubject::Other,
             None,
         ));

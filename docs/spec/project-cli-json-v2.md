@@ -137,7 +137,7 @@ The argument rules are:
   reports it as an unrecognized argument, a VERIFIED result's text output with
   `v1` gains the line `rewrite_rules: v1` after its `literal_policy:` line, no
   JSON document gains a member, and a MySQL, DuckDB or SQLite emission with
-  `v1` is BLOCKED with PIE-B1003 `rewrite_rules_not_admitted_on_target`;
+  `v1` is BLOCKED with PIE-B1003 `rewrite_rules_not_admitted`;
 - a directory supplied as positional `path` remains a single-file input error,
   not an implicit project request;
 - project mode performs no parent-directory discovery;
@@ -488,15 +488,17 @@ Project `emit-sql` does not produce this schema. Its output is the closed
 or the v2 document below; the `mode: "project"` JSON v2 envelope applies to
 `check` only.
 
-A `BLOCKED` document lists each blocker once, at its first position: a
-blocker equal to an earlier one in code, reason, subject, location and related
-locations is not repeated. Each blocker additionally has a required nonempty
-UTF-8 `suggestion` string, shared verbatim with its text `hint:`. The owner
-approved this additive failure-document revision after 0.1.6: BLOCKED bytes
-change and older strict readers must be upgraded. VERIFIED documents and
-`cli_errors` gain no field. Existing v1/v2 format names, blocker codes, subjects,
-locations, ordering and first-occurrence deduplication remain unchanged. A batch
-embeds the exact current single-owner document, including these suggestions.
+[Detail words](diagnostics.md#detail-words) explains the words of a blocker's
+`subject.detail`. A `BLOCKED` document lists each blocker once, at its first
+position: a blocker equal to an earlier one in code, reason, subject, location
+and related locations is not repeated. Each blocker additionally has a required
+nonempty UTF-8 `suggestion` string, shared verbatim with its text `hint:`. The
+owner approved this additive failure-document revision after 0.1.6: BLOCKED
+bytes change and older strict readers must be upgraded. VERIFIED documents and
+`cli_errors` gain no field. Existing v1/v2 format names, blocker codes,
+subjects, locations, ordering and first-occurrence deduplication remain
+unchanged. A batch embeds the exact current single-owner document, including
+these suggestions.
 
 A generated requirement's `evidence` may end with
 `{"overflow": "target_checked_signed64_narrowing"}`. It marks a PostgreSQL
@@ -633,14 +635,14 @@ proved finite result refuses a document with this evidence. The additive
 `aggregate_result_cast_open`/`aggregate_result_cast_close` pair; the
 aggregate `spelling` is `VAR_SAMP` for `stddev` and `variance` and `VAR_POP`
 (additive) for `pvariance` and `pstdev`. The additive blocker details are
-`variance_int_not_admitted_on_target`, `pvariance_int_not_admitted_on_target`
-and `pstdev_int_not_admitted_on_target` (PIE-B1003),
-`variance_argument_outside_reviewed_int_domain`,
-`pvariance_argument_outside_reviewed_int_domain` and
-`pstdev_argument_outside_reviewed_int_domain` (PIE-B1003, unreachable after
-check), and `variance_result_logical_type_or_argument_drift`,
-`pvariance_result_logical_type_or_argument_drift` and
-`pstdev_result_logical_type_or_argument_drift` (PIE-B1002, internal).
+`variance_int_not_admitted`, `pvariance_int_not_admitted`
+and `pstdev_int_not_admitted` (PIE-B1003),
+`variance_argument_type_not_admitted`,
+`pvariance_argument_type_not_admitted` and
+`pstdev_argument_type_not_admitted` (PIE-B1003, unreachable after
+check), and `internal_variance_result_logical_type_or_argument_drift`,
+`internal_pvariance_result_logical_type_or_argument_drift` and
+`internal_pstdev_result_logical_type_or_argument_drift` (PIE-B1002, internal).
 
 In a PostgreSQL or MySQL final `order_item`, a supported sign or calculation
 on a visible `Int` adds the syntax ranges `order_math_open` and
@@ -701,7 +703,7 @@ WHEN TRUE THEN `) and `aggregate_evaluate_close` (` END`) inside its
 
 After `0.1.10`, a project `Float / Float` or `Float % Float` that is not
 emitted is BLOCKED with the additive PIE-B1003 detail
-`float_division_not_realized` or `float_remainder_exact_binary64_not_realized`,
+`float_division_not_admitted` or `float_remainder_not_admitted`,
 located as `binary_operator_not_admitted` is and with its suggestion: a MySQL
 one (a `Float %` outside the `0.1.12` (Phase77 S15) cell that the
 [language page](../language.md) states), and a PostgreSQL one with an operand whose carrier is not the reviewed
@@ -709,9 +711,9 @@ finite `pg_float8` carrier, such as a `percent_rank` or `cume_dist` result
 read from another relation, whose window distribution carrier is admitted for
 comparisons but not for `/` or `%`. On either target, one with an operand
 refused on its own reports that operand's refusal instead, as the operand
-alone reports it: PIE-B1003 `unary_sign_requires_int_operand` for MySQL
+alone reports it: PIE-B1003 `sign_operand_type_mismatch` for MySQL
 `-ratio / ratio` and `-ratio % ratio`, and PIE-B1003
-`float_literal_operands_required` for `(f * 2.0) / 2.0` over such a result `f`.
+`float_operand_not_admitted` for `(f * 2.0) / 2.0` over such a result `f`.
 Both literal policies refuse it alike. In `0.1.10` such a `/` was BLOCKED with
 `binary_operator_not_admitted`, and a `Float %` failed `check --project` with
 PIE-S2105, which the BLOCKED `emit-sql --project` document carried as a
@@ -1102,7 +1104,7 @@ additive `ranges` roles are the
 (`)`), `list_where` (` WHERE `) and `list_close` (`), 0) END` after a `sum`,
 `) END` after an `any`). A consumer that closes these sets refuses such a
 document. No MySQL document has one: the Collect read is refused first
-(PIE-B1003 `collect_not_admitted_on_target`).
+(PIE-B1003 `collect_not_admitted`).
 
 In `--format text` the nested field is one record line of the `columns`
 block, like any other column.

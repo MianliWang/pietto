@@ -1065,6 +1065,20 @@ mod _native {
         Ok(codes)
     }
 
+    /// The registry of the public detail words: word to its PIE-B codes, PIE-R codes, reports
+    /// and parameter names.
+    #[pyfunction]
+    fn _detail_words(py: Python<'_>) -> PyResult<Bound<'_, pyo3::types::PyDict>> {
+        let words = pyo3::types::PyDict::new(py);
+        for entry in pietto_diag::details::WORDS {
+            words.set_item(
+                entry.word,
+                (entry.compile, entry.run, entry.reports, entry.params),
+            )?;
+        }
+        Ok(words)
+    }
+
     /// `str()` of the package's `Failure`: the code, its category and the explanation for its
     /// detail, then the context; `KeyError` for a code that is not a PIE-R code.
     #[pyfunction]

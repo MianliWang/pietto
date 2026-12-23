@@ -499,7 +499,7 @@ fn the_pipelines_own_failures_keep_their_presentation() {
         1,
         &[
             "pietto.sql-emission.v1 BLOCKED",
-            "blocker PIE-B1002 REPRESENTATION: nullability_mismatch (m.pietto:2:5)\n  hint: Use an expression whose result fits its actual source carrier, logical type and nullability. Keep unsupported expressions in check/plan; changing the contract or forcing a cast does not establish that proof.",
+            "blocker PIE-B1002 REPRESENTATION: contract_nullability_mismatch (m.pietto:2:5)\n  hint: Use an expression whose result fits its actual source carrier, logical type and nullability. Keep unsupported expressions in check/plan; changing the contract or forcing a cast does not establish that proof.",
         ],
     );
     let selector = export(

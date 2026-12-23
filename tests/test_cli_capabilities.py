@@ -100,7 +100,7 @@ def test_check_and_emission_are_separate_per_target(tmp_path: Path) -> None:
     _project(tmp_path, "mysql", BODY.replace("==", "<"))
     result = _report(tmp_path, "mysql", "BLOCKED", True, "unsupported")
     assert [b["detail"] for b in result["sql_emission"]["blockers"]] == [
-        "mysql_full_join_approved_non_support"
+        "full_join_not_admitted"
     ]
     _project(tmp_path, "mysql", BODY.replace("full join", "inner join"))
     _report(tmp_path, "mysql", "VERIFIED", True, None)
@@ -137,7 +137,7 @@ def test_local_targets_report_the_actual_contract_and_limits(
     (blocker,) = result["sql_emission"]["blockers"]
     assert (blocker["code"], blocker["detail"]) == (
         "PIE-B1007",
-        "generated_structure_limit",
+        "generated_structure_limit_exceeded",
     )
 
 
@@ -166,10 +166,10 @@ def test_only_explicit_non_support_counts(
     blockers = result["sql_emission"]["blockers"]
     assert (blockers[0]["code"], blockers[0]["detail"]) == (
         "PIE-B1003",
-        "target_release_not_reviewed",
+        "target_release_mismatch",
     )
     if dialect == "mysql":
-        assert blockers[1]["detail"] == "mysql_full_join_approved_non_support"
+        assert blockers[1]["detail"] == "full_join_not_admitted"
 
 
 def test_missing_field_keeps_related_locations(tmp_path: Path) -> None:

@@ -158,9 +158,6 @@ fn test_real_unfulfilled_obligation_is_refused_before_connect() {
     let blockers: Vec<_> = (outcome.blockers.iter())
         .map(|b| (b.code.as_str(), b.detail.as_str()))
         .collect();
-    assert_eq!(
-        blockers,
-        [("PIE-B1006", "original_enforcement_not_fulfilled")]
-    );
+    assert_eq!(blockers, [("PIE-B1006", "requirement_enforcement_missing")]);
     assert!(!enforced.is_empty() && enforced.iter().all(|&e| e));
 }

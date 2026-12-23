@@ -1337,7 +1337,7 @@ programs (`closed`, `captured`, `topk`, `ties`, `hidden_nullable_key`, `siblings
 `distinct_let`, `grouped_let`, `parent_order_limit`, `text_quoting`, `int4_child`,
 `decimal_child`) over three relations that `cases.collect_setup` loads on PostgreSQL only.
 PostgreSQL emits and executes each one; MySQL refuses each Collect read with one
-`PIE-B1003 collect_not_admitted_on_target`, so no MySQL relation is loaded and no MySQL
+`PIE-B1003 collect_not_admitted`, so no MySQL relation is loaded and no MySQL
 query is submitted. Each PostgreSQL result is checked against the literal oracle
 (`_pietto_execution_nested_oracle`), which states the expected values from the authored
 rows and a hand-written model of each program, never from Pietto's SQL. Tied rows have no

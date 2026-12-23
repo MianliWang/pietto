@@ -139,13 +139,13 @@ def test_a_project_checks_each_form_and_blocks_its_sql(
 ) -> None:
     document = _project(tmp_path, target, _body(form))
     detail = {
-        "duckdb": "duckdb_projection_not_admitted",
-        "sqlite": "sqlite_expression_not_admitted",
+        "duckdb": "select_expression_not_admitted",
+        "sqlite": "expression_not_admitted",
     }.get(
         target,
-        "date_trunc_unit_not_a_static_supported_text"
+        "date_trunc_unit_not_admitted"
         if form in UNITS
-        else "scalar_call_signature_not_admitted",
+        else "call_signature_not_admitted",
     )
     assert (document["status"], document["diagnostics"], document["artifact"]) == (
         "BLOCKED",
@@ -165,47 +165,47 @@ def test_a_project_checks_each_form_and_blocks_its_sql(
         (
             "postgres",
             "    where quarter(d) == 1\n    select:\n        id\n",
-            ["scalar_call_signature_not_admitted"],
+            ["call_signature_not_admitted"],
         ),
         (
             "postgres",
             "    select:\n        id\n    order by:\n        quarter(d)\n",
-            ["order_expression_requires_established_port"],
+            ["order_expression_not_admitted"],
         ),
         (
             "mysql",
             '    select:\n        id\n    order by:\n        date_trunc("week", ts)\n',
-            ["order_expression_requires_established_port"],
+            ["order_expression_not_admitted"],
         ),
         (
             "duckdb",
             "    where quarter(d) == 1\n    select:\n        id\n",
-            ["duckdb_filter_not_admitted"],
+            ["filter_predicate_not_admitted"],
         ),
         (
             "duckdb",
             "    select:\n        id\n    order by:\n        quarter(d)\n",
-            ["duckdb_order_not_admitted"],
+            ["order_key_not_admitted"],
         ),
         (
             "duckdb",
             "    select:\n        r = row_number() window(partition by quarter(d) order by id)\n",
-            ["duckdb_projection_not_admitted"],
+            ["select_expression_not_admitted"],
         ),
         (
             "sqlite",
             "    where quarter(d) == 1\n    select:\n        id\n",
-            ["sqlite_expression_not_admitted"],
+            ["expression_not_admitted"],
         ),
         (
             "sqlite",
             "    select:\n        id\n    order by:\n        quarter(d)\n",
-            ["sqlite_order_not_admitted"],
+            ["order_key_not_admitted"],
         ),
         (
             "sqlite",
             "    select:\n        r = row_number() window(partition by quarter(d) order by id)\n",
-            ["sqlite_window_not_admitted", "sqlite_expression_not_admitted"],
+            ["window_not_admitted", "expression_not_admitted"],
         ),
     ],
     ids=(

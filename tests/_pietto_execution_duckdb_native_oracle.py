@@ -637,7 +637,7 @@ def _overflowed(spec):
 
 def _statement(sub, spec):
     if sub in cases.REFUSED:
-        return _blocked(spec, "duckdb_text_literal_nul_not_admitted", TEXT_8B)
+        return _blocked(spec, "text_literal_nul_not_admitted", TEXT_8B)
     order = sub.rsplit(" ", 1)[1]
     out, overflowed = _evaluate(spec, cases.rows_of(spec["table"], order))
     if sub not in cases.EITHER:
@@ -673,7 +673,7 @@ def _blocked(spec, detail, suggestion, site=None, code="PIE-B1003"):
     output, or rule 8b at the literal that holds NUL."""
     if site is not None:
         pass
-    elif detail == "duckdb_projection_not_admitted":
+    elif detail == "select_expression_not_admitted":
         raw = next(item[1] for _label, item in spec["select"] if item[0] == "raw")
         site = _site(spec, raw, 0)
     else:
@@ -934,36 +934,36 @@ def _refusal(cell, sub, spec):
     select = next((i[1] for _l, i in spec["select"] if i[0] == "raw"), None)
     if name == "parameter unread":
         return _blocked(
-            spec, "duckdb_parameter_not_admitted", TEXT_9, _site(spec, "m: Int", 0)
+            spec, "parameter_not_admitted", TEXT_9, _site(spec, "m: Int", 0)
         )
     if name == "field beyond 38 digits":
         site = _site(spec, "big: Decimal(39, 2)", 0)
         return _blockers(
             [
-                ["PIE-B1003", "duckdb_field_type_not_admitted", site, TEXT_10],
+                ["PIE-B1003", "field_type_not_admitted", site, TEXT_10],
                 [
                     "PIE-B1002",
-                    "physical_storage_or_domain_mismatch",
+                    "contract_storage_mismatch",
                     site,
                     TEXT_B1002,
                 ],
             ]
         )
     if name in ("right join parameter", "right join nul"):
-        joined = ["PIE-B1003", "duckdb_relation_shape_not_admitted", None, TEXT_5]
+        joined = ["PIE-B1003", "query_shape_not_admitted", None, TEXT_5]
         joined[2] = _site(spec, line, 0)
         if name == "right join parameter":
-            other = ["duckdb_parameter_not_admitted", _whole(spec), TEXT_9]
+            other = ["parameter_not_admitted", _whole(spec), TEXT_9]
         else:
             other = [
-                "duckdb_text_literal_nul_not_admitted",
+                "text_literal_nul_not_admitted",
                 _site(spec, '"a\0b"', 0),
                 TEXT_8B,
             ]
         return _blockers([joined, ["PIE-B1003", *other]])
     if cell == "C23" and name == "sum decimal":
         return _blocked(
-            spec, "duckdb_aggregate_not_admitted", TEXT_7A, _site(spec, "sum(cost)", 0)
+            spec, "aggregate_not_admitted", TEXT_7A, _site(spec, "sum(cost)", 0)
         )
     if cell == "C23":
         clause = (
@@ -972,14 +972,14 @@ def _refusal(cell, sub, spec):
             else "where " + cases.render(spec["where"])
         )
         return _blocked(
-            spec, "duckdb_filter_not_admitted", TEXT_8, _site(spec, clause, 0)
+            spec, "filter_predicate_not_admitted", TEXT_8, _site(spec, clause, 0)
         )
     if cell == "C24" and name in ("range", "int param"):
         return _blocked(
-            spec, "duckdb_arithmetic_range_not_proved", TEXT_7C, _site(spec, select, 0)
+            spec, "int_arithmetic_not_admitted", TEXT_7C, _site(spec, select, 0)
         )
     if cell == "C24":
-        return _blocked(spec, "duckdb_projection_not_admitted", TEXT_7)
+        return _blocked(spec, "select_expression_not_admitted", TEXT_7)
     if name == "namespace":
         source = 'source customers: Customer = duckdb.arrow("customers")'
         return _blocked(
@@ -989,9 +989,7 @@ def _refusal(cell, sub, spec):
             _site(spec, source, 0),
             "PIE-B1001",
         )
-    return _blocked(
-        spec, "duckdb_relation_shape_not_admitted", TEXT_5, _site(spec, line, 0)
-    )
+    return _blocked(spec, "query_shape_not_admitted", TEXT_5, _site(spec, line, 0))
 
 
 BINDING = {
@@ -1314,7 +1312,7 @@ def _b2():
     cells = _t2()
     for cell, subs in cases.B2.items():
         if cell == "C22":
-            detail = "duckdb_projection_not_admitted"
+            detail = "select_expression_not_admitted"
             cells[cell] = {sub: _blocked(s, detail, TEXT_7) for sub, s in subs.items()}
         elif cell == "C21":
             cells[cell] = {sub: _capacity(sub, s) for sub, s in subs.items()}

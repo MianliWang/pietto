@@ -448,10 +448,7 @@ fn test_each_reader_refuses_first_or_last_forged_past_the_class() {
             "{name}"
         );
         let count = body.matches("first(").count() + body.matches("last(").count();
-        let blocker = (
-            "PIE-B1003".to_owned(),
-            "first_last_not_admitted_on_target".to_owned(),
-        );
+        let blocker = ("PIE-B1003".to_owned(), "first_last_not_admitted".to_owned());
         assert_eq!(
             issues(&refusal(body), "blockers"),
             vec![blocker; count],

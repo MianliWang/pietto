@@ -134,7 +134,7 @@ def test_mysql_values_do_not_admit_a_table_function(tmp_path):
         )
     assert refused.value.status == "BLOCKED"
     document = json.loads(refused.value.emission)
-    assert ("PIE-B1003", "table_function_not_admitted_on_target") in [
+    assert ("PIE-B1003", "table_function_not_admitted") in [
         (b["code"], b["subject"]["detail"]) for b in document["blockers"]
     ]
 

@@ -368,14 +368,14 @@ source rows: Row = {target}.table("rows")
 @pytest.mark.parametrize(
     "target,step,held,detail",
     (
-        ("postgres", DOUBLED, 15, "merged_expression_exceeds_target_resource_limit"),
-        ("mysql", DOUBLED, 15, "merged_expression_exceeds_target_resource_limit"),
+        ("postgres", DOUBLED, 15, "merged_expression_limit_exceeded"),
+        ("mysql", DOUBLED, 15, "merged_expression_limit_exceeded"),
         ("postgres", COPIED, 64, None),
-        ("mysql", COPIED, 63, "mysql_select_nesting_exceeds_target_resource_limit"),
-        ("mysql", JOINED, 11, "mysql_relation_copies_exceed_target_resource_limit"),
-        ("postgres", BETWEEN, 13, "merged_expression_exceeds_target_resource_limit"),
+        ("mysql", COPIED, 63, "select_nesting_limit_exceeded"),
+        ("mysql", JOINED, 11, "relation_copy_limit_exceeded"),
+        ("postgres", BETWEEN, 13, "merged_expression_limit_exceeded"),
         ("mysql", BETWEEN, 13, None),
-        ("mysql", NULLIF, 15, "merged_expression_exceeds_target_resource_limit"),
+        ("mysql", NULLIF, 15, "merged_expression_limit_exceeded"),
         ("postgres", NULLIF, 15, None),
     ),
 )
@@ -421,7 +421,7 @@ def test_a_server_limit_is_reported_for_a_query_of_the_wider_mysql_forms(
 
     # The grouped query is two SELECTs.
     assert blockers(62) == []
-    assert blockers(63) == ["mysql_select_nesting_exceeds_target_resource_limit"]
+    assert blockers(63) == ["select_nesting_limit_exceeded"]
 
 
 def united(head, steps, where):
@@ -558,9 +558,7 @@ source rows: Row = {target}.table("rows")
         tmp_path / "project", text(project_head), item["contract"]
     )
     (blocker,) = json.loads(document)["blockers"]
-    assert blocker["subject"]["detail"] == (
-        "merged_expression_exceeds_target_resource_limit"
-    )
+    assert blocker["subject"]["detail"] == ("merged_expression_limit_exceeded")
 
 
 @pytest.mark.parametrize("target", ("postgres", "mysql"))

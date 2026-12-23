@@ -428,7 +428,9 @@ def test_order_keys_predicates_and_the_limit_count_toward_the_nodes(
         status, emitted = emit(root, body)
         assert status == expected
         if status == "BLOCKED":
-            assert blockers(emitted) == [("PIE-B1007", "generated_structure_limit")]
+            assert blockers(emitted) == [
+                ("PIE-B1007", "generated_structure_limit_exceeded")
+            ]
 
 
 def test_joins_and_arithmetic_count_toward_the_nodes(tmp_path: Path) -> None:
@@ -453,7 +455,9 @@ def test_joins_and_arithmetic_count_toward_the_nodes(tmp_path: Path) -> None:
             status, emitted = emit(root, body)
             assert status == expected, (name, limit)
             if status == "BLOCKED":
-                assert blockers(emitted) == [("PIE-B1007", "generated_structure_limit")]
+                assert blockers(emitted) == [
+                    ("PIE-B1007", "generated_structure_limit_exceeded")
+                ]
 
 
 # Arithmetic: id ranges over [-5, 5] and amount over [0, 1000], so
@@ -565,7 +569,7 @@ def test_int_boundaries_and_zero_divisors(tmp_path: Path) -> None:
         body = _selected("x = " + value)
         status, doc = emit(write(tmp_path / str(k), body, contract()), body)
         assert status == "BLOCKED"
-        assert ("PIE-B1003", "duckdb_projection_not_admitted") in blockers(doc)
+        assert ("PIE-B1003", "select_expression_not_admitted") in blockers(doc)
 
 
 def test_aggregate_guards_repeat_the_argument_origin(tmp_path: Path) -> None:
@@ -593,7 +597,7 @@ def test_integer_statistics_do_not_round_inputs_to_double(
     status, doc = emit(write(tmp_path / "p", body, contract()), body)
     assert (status, blockers(doc)) == (
         "BLOCKED",
-        [("PIE-B1003", "duckdb_aggregate_not_admitted")],
+        [("PIE-B1003", "aggregate_not_admitted")],
     )
 
 
@@ -693,7 +697,7 @@ def test_scalar_projection_requires_direct_exact_inputs(
     )
     status, doc = emit(root, body)
     assert status == "BLOCKED"
-    assert blockers(doc) == [("PIE-B1003", "duckdb_projection_not_admitted")]
+    assert blockers(doc) == [("PIE-B1003", "select_expression_not_admitted")]
 
 
 # Each refused value is on line 14, after `id`, but the aggregate's on 13. A
@@ -714,7 +718,7 @@ ARITHMETIC_REFUSALS = {
 def test_unadmitted_arithmetic_is_blocked(tmp_path: Path, case: str) -> None:
     body = ARITHMETIC_REFUSALS[case]
     status, document = emit(write(tmp_path / "p", body, _bounded()), body)
-    detail = "duckdb_projection_not_admitted"
+    detail = "select_expression_not_admitted"
     assert (status, blockers(document)) == ("BLOCKED", [("PIE-B1003", detail)])
     (blocker,) = document["blockers"]
     assert blocker["suggestion"] == B2_SUGGESTIONS[detail]
@@ -759,7 +763,7 @@ def test_median_uses_integer_images_and_rejects_other_interpolation(
         body = f"table result:\n    from orders\n    select v = {expr}\n"
         status, doc = emit(write(tmp_path / f"q{i}", body, contract()), body)
         assert status == "BLOCKED"
-        assert blockers(doc) == [("PIE-B1003", "duckdb_aggregate_not_admitted")]
+        assert blockers(doc) == [("PIE-B1003", "aggregate_not_admitted")]
 
 
 @pytest.mark.parametrize(
@@ -813,9 +817,9 @@ def test_decimal_arithmetic_is_refused_at_the_result_field(
     the unsupported operation reads keeps the independent rule 9 blocker."""
     body = _selected(f"t = {value}", parameters)
     status, document = emit(_typed(tmp_path / "p", body), body)
-    expected = [("PIE-B1003", "duckdb_projection_not_admitted")]
+    expected = [("PIE-B1003", "select_expression_not_admitted")]
     if parameters:
-        expected.append(("PIE-B1003", "duckdb_parameter_not_admitted"))
+        expected.append(("PIE-B1003", "parameter_not_admitted"))
     assert (status, blockers(document)) == ("BLOCKED", expected)
     location = document["blockers"][0]["location"]
     assert (location["line"], location["column"]) == (14, 9)
@@ -838,7 +842,7 @@ def test_arithmetic_over_a_field_of_another_domain_is_rule_28s(
     status, emitted = emit(write(tmp_path / "p", body, document), body)
     assert (status, blockers(emitted)) == (
         "BLOCKED",
-        [("PIE-B1002", "physical_storage_or_domain_mismatch")],
+        [("PIE-B1002", "contract_storage_mismatch")],
     )
 
 
@@ -861,7 +865,9 @@ def test_the_parameter_limit_counts_each_written_placeholder(
         if status == "VERIFIED":
             assert len(emitted["parameter_uses"]) == placeholders
         else:
-            assert blockers(emitted) == [("PIE-B1007", "parameter_occurrence_limit")]
+            assert blockers(emitted) == [
+                ("PIE-B1007", "parameter_occurrence_limit_exceeded")
+            ]
 
 
 def test_a_parameter_read_in_arithmetic_and_where_is_one_placeholder(
@@ -889,9 +895,7 @@ def test_arithmetic_needs_the_operator_environment(tmp_path: Path) -> None:
     ]
     body = _selected("t = amount + id")
     status, emitted = emit(write(tmp_path / "p", body, document), body)
-    assert blockers(emitted) == [
-        ("PIE-B1004", "operator_environment_declaration_missing")
-    ]
+    assert blockers(emitted) == [("PIE-B1004", "operator_environment_premise_missing")]
 
 
 def _change(document: dict[str, Any], path: str, value: object) -> dict[str, Any]:
@@ -930,7 +934,7 @@ def test_the_byte_limits_admit_exactly_their_bytes(tmp_path: Path) -> None:
     status, emitted = limited("sql_bytes", len(sql) - 1)
     assert (status, blockers(json.loads(emitted))) == (
         "BLOCKED",
-        [("PIE-B1007", "sql_byte_limit")],
+        [("PIE-B1007", "sql_byte_limit_exceeded")],
     )
     # The document holds the limit itself; a limit of as many digits keeps
     # its size.
@@ -942,7 +946,7 @@ def test_the_byte_limits_admit_exactly_their_bytes(tmp_path: Path) -> None:
     status, emitted = limited("artifact_bytes", size - 1)
     assert (status, blockers(json.loads(emitted))) == (
         "BLOCKED",
-        [("PIE-B1007", "public_artifact_byte_limit")],
+        [("PIE-B1007", "artifact_byte_limit_exceeded")],
     )
 
 
@@ -965,10 +969,10 @@ def test_a_later_sources_refusals_come_before_the_first_sources_rule_27(
     assert (status, blockers(emitted)) == (
         "BLOCKED",
         [
-            ("PIE-B1006", "negative_original_target_evidence"),
+            ("PIE-B1006", "requirement_conflict"),
             ("PIE-B1001", "source_family_mismatch"),
             ("PIE-B1001", "source_mapping_missing"),
-            ("PIE-B1002", "nullability_mismatch"),
+            ("PIE-B1002", "contract_nullability_mismatch"),
         ],
     )
     assert [b["location"]["line"] for b in emitted["blockers"][1:]] == [9, 9, 4]
@@ -978,7 +982,7 @@ def _joined(tmp_path: Path, body: str) -> tuple[str, dict[str, Any]]:
     return emit(write(tmp_path / "p", body, joined_contract(), JOINED_HEADER), body)
 
 
-SHAPE_REFUSED = ("PIE-B1003", "duckdb_relation_shape_not_admitted")
+SHAPE_REFUSED = ("PIE-B1003", "query_shape_not_admitted")
 
 
 @pytest.mark.parametrize(
@@ -1026,7 +1030,7 @@ def test_a_let_read_inside_an_aggregate_argument_over_join_rows_is_rule_5(
     assert not emitted["diagnostics"]
     assert (status, blockers(emitted)) == (
         "BLOCKED",
-        [SHAPE_REFUSED, ("PIE-B1003", "duckdb_aggregate_not_admitted")],
+        [SHAPE_REFUSED, ("PIE-B1003", "aggregate_not_admitted")],
     )
     assert [b["location"]["line"] for b in emitted["blockers"]] == [22, 24]
 
@@ -1044,13 +1048,13 @@ def test_a_refused_join_is_rule_5_beside_rules_9_and_8b(
         (
             "query result(least: Int):",
             "customers.id == least",
-            "duckdb_parameter_not_admitted",
+            "parameter_not_admitted",
             (19, 1),
         ),
         (
             "table result:",
             'customers.name == "a\x00b"',
-            "duckdb_text_literal_nul_not_admitted",
+            "text_literal_nul_not_admitted",
             (21, 81),
         ),
     ):
@@ -1130,7 +1134,7 @@ def test_an_any_filter_is_rule_5_at_the_any(
         (code, detail, (b["location"]["line"], b["location"]["column"]))
         for (code, detail), b in zip(blockers(emitted), emitted["blockers"])
     ]
-    filtered = [("PIE-B1003", "duckdb_filter_not_admitted", (where, 5))]
+    filtered = [("PIE-B1003", "filter_predicate_not_admitted", (where, 5))]
     assert (status, found) == (
         "BLOCKED",
         [(*SHAPE_REFUSED, site), *(filtered if where else [])],
@@ -1296,7 +1300,9 @@ def test_asof_is_duckdb_asof_over_the_latest_keys_and_times_then_a_join_back(
         status, emitted = _asof(tmp_path, body, limit)
         if limit == 28:
             assert status == "BLOCKED"
-            assert blockers(emitted) == [("PIE-B1007", "generated_structure_limit")]
+            assert blockers(emitted) == [
+                ("PIE-B1007", "generated_structure_limit_exceeded")
+            ]
             continue
         assert status == "VERIFIED", emitted
         sql = emitted["sql"]
@@ -1543,9 +1549,9 @@ def test_a_field_of_another_type_is_refused_at_the_field(
     status, emitted = emit(
         write(tmp_path / "p", PROJECTION, document, header), PROJECTION
     )
-    expected = [("PIE-B1002", "physical_storage_or_domain_mismatch")]
+    expected = [("PIE-B1002", "contract_storage_mismatch")]
     if logical != "UUID":
-        expected.insert(0, ("PIE-B1003", "duckdb_field_type_not_admitted"))
+        expected.insert(0, ("PIE-B1003", "field_type_not_admitted"))
     assert (status, blockers(emitted)) == ("BLOCKED", expected)
     assert [b["location"]["line"] for b in emitted["blockers"]] == [7] * len(expected)
 
@@ -1556,15 +1562,15 @@ def test_a_field_of_another_type_is_refused_at_the_field(
         # Fields 0 and 2 break rule 27; the first in shape order is the site.
         (
             {"0/nullable": True, "2/nullable": False},
-            [("PIE-B1002", "nullability_mismatch", 2)],
+            [("PIE-B1002", "contract_nullability_mismatch", 2)],
         ),
         # Rule 28 at field 0 is found before rule 27 at field 1, and listed
         # after it.
         (
             {"0/storage/kind": "arrow_string", "1/nullable": True},
             [
-                ("PIE-B1002", "nullability_mismatch", 3),
-                ("PIE-B1002", "physical_storage_or_domain_mismatch", 2),
+                ("PIE-B1002", "contract_nullability_mismatch", 3),
+                ("PIE-B1002", "contract_storage_mismatch", 2),
             ],
         ),
     ),
@@ -1585,7 +1591,7 @@ def test_field_rules_report_their_first_field_in_rule_order(
 
 
 B2_SUGGESTIONS = {
-    "duckdb_relation_shape_not_admitted": (
+    "query_shape_not_admitted": (
         "DuckDB emission admits duckdb.arrow source reads joined by cross joins or"
         " by inner, left, right or full joins on equalities of fields of one type, such as inner join"
         " customers on orders.customer_id == customers.id, then where, group"
@@ -1594,7 +1600,7 @@ B2_SUGGESTIONS = {
         " Use matching Decimal precision and scale for join keys."
         " Try simple projections in each block of a window, set operation or derived relation"
     ),
-    "duckdb_source_count_not_admitted": (
+    "source_count_not_admitted": (
         "read one or more duckdb.arrow sources; the DuckDB route runs one query"
         " over the Arrow tables passed to execute()"
     ),
@@ -1602,44 +1608,44 @@ B2_SUGGESTIONS = {
         'use the relation namespace "arrow"; the DuckDB route reads registered'
         " Arrow tables"
     ),
-    "duckdb_projection_not_admitted": (
+    "select_expression_not_admitted": (
         "select source fields directly, or group by keys and aggregates of"
         " fields, such as select: customer, total = sum(amount), or add,"
         " subtract or multiply two Int or two Float values, one at least a"
         " field or key, such as net = price - discount; for a scalar projection use a"
         " supported call such as year(day) or len(note)"
     ),
-    "duckdb_aggregate_not_admitted": (
+    "aggregate_not_admitted": (
         "use count(), count(field), count_distinct of fields, sum or avg of an Int or Float field, Float variance, pvariance, stddev or pstdev, or min or max of an Int,"
         " Float, Decimal, Date or Timestamp field. With one source read and no"
         " joins, sum also accepts a Decimal field."
         " For conditional totals use sum(o.amount for o in group if o.paid)."
         " For ordered values use first, last or string_agg with order by"
     ),
-    "duckdb_grouping_not_admitted": (
+    "group_key_not_admitted": (
         "group by source fields, such as group by customer; to group by a computed"
         " value, name it with let or select it in an earlier query and group by that"
         " name; a query with a JOIN groups by fields only, so select its rows in one"
         " query and group them in the next"
     ),
-    "duckdb_filter_not_admitted": (
+    "filter_predicate_not_admitted": (
         "compare fields or selected outputs with literals or query parameters of"
         " the same type, and join the tests with and, or and not, such as where"
         " amount >= min_amount and note is not None"
     ),
-    "duckdb_order_not_admitted": (
+    "order_key_not_admitted": (
         "order by a source field or selected output. For a simple Int key,"
         " select amount and use order by -amount"
     ),
-    "duckdb_text_literal_nul_not_admitted": (
+    "text_literal_nul_not_admitted": (
         "remove NUL from the Text literal; DuckDB emission writes no NUL into SQL text"
     ),
-    "duckdb_parameter_not_admitted": (
+    "parameter_not_admitted": (
         "declare non-null Int, Text, Bool, Float, Date, Timestamp or Decimal(p, s)"
         " parameters, p at most 38, and read each one in a where or having"
         " comparison or in selected arithmetic"
     ),
-    "duckdb_field_type_not_admitted": (
+    "field_type_not_admitted": (
         "DuckDB emission reads Int, Text, Bool, Float, Date, Timestamp, UUID, Bytes and Json fields"
         " and Decimal(p, s) fields with p at most 38"
     ),
@@ -1651,9 +1657,7 @@ def test_a_field_out_of_shape_order_names_the_misplaced_fields(tmp_path: Path) -
     fields = document["sources"][0]["fields"]
     fields[0], fields[1] = fields[1], fields[0]
     status, emitted = emit(write(tmp_path / "p", PROJECTION, document), PROJECTION)
-    assert blockers(emitted) == [
-        ("PIE-B1001", "complete_ordered_source_schema_required")
-    ]
+    assert blockers(emitted) == [("PIE-B1001", "contract_fields_mismatch")]
     related = emitted["blockers"][0]["related"]
     assert [r["line"] for r in related] == [2, 3]  # id and amount
 
@@ -1680,14 +1684,12 @@ def test_an_expression_scoped_field_premise_must_agree(tmp_path: Path) -> None:
 def test_bind_safe_and_other_families_are_blocked(tmp_path: Path) -> None:
     root = write(tmp_path / "p", PROJECTION, contract())
     status, document = emit(root, PROJECTION, policy="bind-safe")
-    assert blockers(document) == [
-        ("PIE-B1003", "literal_policy_not_admitted_on_target")
-    ]
+    assert blockers(document) == [("PIE-B1003", "literal_policy_not_admitted")]
     header = HEADER + 'source rows: Order = postgres.table("orders")\n'
     body = PROJECTION.replace("from orders", "from rows")
     root = write(tmp_path / "rows", body, contract(), header)
     assert blockers(emit(root, body)[1]) == [
-        ("PIE-B1006", "negative_original_target_evidence"),
+        ("PIE-B1006", "requirement_conflict"),
         ("PIE-B1001", "source_family_mismatch"),
         ("PIE-B1001", "source_mapping_missing"),
     ]
@@ -1848,22 +1850,22 @@ def test_filter_and_parameter_refusals_report_their_sites(tmp_path: Path) -> Non
             PROJECTION.replace(
                 "    select:", '    where note == "x" or note == "a\x00b"\n    select:'
             ),
-            ("PIE-B1003", "duckdb_text_literal_nul_not_admitted"),
+            ("PIE-B1003", "text_literal_nul_not_admitted"),
             (12, 34),
         ),
         (
             filtered(">", "min_amount: Int, b: Int | None, c: Int"),
-            ("PIE-B1003", "duckdb_parameter_not_admitted"),
+            ("PIE-B1003", "parameter_not_admitted"),
             (10, 31),
         ),
         (
             filtered(">", "c: Text, min_amount: Int"),
-            ("PIE-B1003", "duckdb_parameter_not_admitted"),
+            ("PIE-B1003", "parameter_not_admitted"),
             (10, 14),
         ),
         (
             filtered(">=") + "        unsupported = amount * (id + min_amount)\n",
-            ("PIE-B1003", "duckdb_parameter_not_admitted"),
+            ("PIE-B1003", "parameter_not_admitted"),
             (10, 1),
         ),
     )
@@ -2010,7 +2012,7 @@ source orders: Line = duckdb.arrow("orders")
     assert accepted["sql"].endswith(' WHERE "c0" = CAST($1 AS DECIMAL(38,38))')
     (use,) = accepted["parameter_uses"]
     assert (use["physical_type"], use["server_index"]) == ("duckdb_decimal", 1)
-    parameter = ("PIE-B1003", "duckdb_parameter_not_admitted")
+    parameter = ("PIE-B1003", "parameter_not_admitted")
     optional = compare("Decimal(38, 38) | None")
     assert optional["status"] == "VERIFIED"
     assert optional["parameters"][0]["nullable"]
@@ -2081,7 +2083,7 @@ def test_a_join_with_a_proven_key_still_refuses_a_decimal_sum(tmp_path: Path) ->
     assert not document["diagnostics"]
     assert (status, blockers(document)) == (
         "BLOCKED",
-        [("PIE-B1003", "duckdb_aggregate_not_admitted")],
+        [("PIE-B1003", "aggregate_not_admitted")],
     )
 
 
@@ -2131,7 +2133,7 @@ def test_a_contract_cannot_supply_missing_or_unsupported_decimal_evidence(
         (
             "sum",
             "select total = sum(cost)",
-            ("PIE-B1003", "duckdb_aggregate_not_admitted"),
+            ("PIE-B1003", "aggregate_not_admitted"),
         ),
         (
             "join",
@@ -2146,13 +2148,13 @@ def test_a_contract_cannot_supply_missing_or_unsupported_decimal_evidence(
             "BLOCKED",
             [
                 first,
-                ("PIE-B1003", "duckdb_field_type_not_admitted"),
-                ("PIE-B1002", "physical_storage_or_domain_mismatch"),
+                ("PIE-B1003", "field_type_not_admitted"),
+                ("PIE-B1002", "contract_storage_mismatch"),
             ],
         )
 
 
-FILTER = [("PIE-B1003", "duckdb_filter_not_admitted")]
+FILTER = [("PIE-B1003", "filter_predicate_not_admitted")]
 TYPED_REFUSALS = {
     **{
         name: (f"where {where}", "", FILTER)
@@ -2183,7 +2185,7 @@ TYPED_REFUSALS = {
     "window_avg_of_a_decimal": (
         "select:\n        id\n        m = avg(cost) window(order by id)",
         "",
-        [("PIE-B1003", "duckdb_relation_shape_not_admitted")],
+        [("PIE-B1003", "query_shape_not_admitted")],
     ),
     # A `having` compares the tier 1 types only (HAVING_TYPES).
     "having_on_a_date_output": (
@@ -2214,13 +2216,13 @@ TYPED_REFUSALS = {
     "avg_of_a_decimal": (
         "group by day\n    select:\n        day\n        mean = avg(cost)",
         "",
-        [("PIE-B1003", "duckdb_aggregate_not_admitted")],
+        [("PIE-B1003", "aggregate_not_admitted")],
     ),
     # A Decimal quotient has no type, so the statement has no plan.
     "decimal_division": (
         "where cost / 2 > big",
         "",
-        [("PIE-B1003", "duckdb_relation_shape_not_admitted")],
+        [("PIE-B1003", "query_shape_not_admitted")],
     ),
 }
 
@@ -2258,7 +2260,7 @@ def test_a_typed_representation_must_fit_its_field(
     status, emitted = emit(_typed(tmp_path / "p", body, document), body)
     assert (status, blockers(emitted)) == (
         "BLOCKED",
-        [("PIE-B1002", "physical_storage_or_domain_mismatch")],
+        [("PIE-B1002", "contract_storage_mismatch")],
     )
 
 
@@ -2358,8 +2360,8 @@ def test_optional_uuid_filter_numbers_reads_in_sql_order(tmp_path: Path) -> None
         assert sql[span["start"] : span["end"]] == f"${server}".encode()
     assert [len(p["reads"]) for p in emitted["parameters"]] == [4, 2]
     for key, source in (
-        ("filter", "    where chosen is None\n    select id"),
-        ("projection", "    select missing = chosen is None"),
+        ("filter_predicate", "    where chosen is None\n    select id"),
+        ("select_expression", "    select missing = chosen is None"),
     ):
         other = f"query result(chosen: Int | None):\n    from orders\n{source}\n"
         status, emitted = emit(
@@ -2367,8 +2369,8 @@ def test_optional_uuid_filter_numbers_reads_in_sql_order(tmp_path: Path) -> None
         )
         assert status == "BLOCKED"
         assert blockers(emitted) == [
-            ("PIE-B1003", f"duckdb_{key}_not_admitted"),
-            ("PIE-B1003", "duckdb_parameter_not_admitted"),
+            ("PIE-B1003", f"{key}_not_admitted"),
+            ("PIE-B1003", "parameter_not_admitted"),
         ]
 
 
@@ -2404,7 +2406,7 @@ def test_uuid_reads_and_parameters_keep_their_physical_contract(tmp_path: Path) 
         )
         assert (status, blockers(emitted)) == (
             "BLOCKED",
-            [("PIE-B1002", "physical_storage_or_domain_mismatch")],
+            [("PIE-B1002", "contract_storage_mismatch")],
         )
         rep[key] = original
 
@@ -2412,14 +2414,17 @@ def test_uuid_reads_and_parameters_keep_their_physical_contract(tmp_path: Path) 
 @pytest.mark.parametrize(
     "tail,details",
     (
-        ("select uid\n    order by uid", ["order"]),
-        ("select distinct uid", ["projection"]),
-        ("group by uid\n    select uid, n = count()", ["projection", "grouping"]),
+        ("select uid\n    order by uid", ["order_key"]),
+        ("select distinct uid", ["select_expression"]),
+        (
+            "group by uid\n    select uid, n = count()",
+            ["select_expression", "group_key"],
+        ),
         ("select n = count_distinct(uid)", ["aggregate"]),
-        ("select x = coalesce(uid, other)", ["projection"]),
+        ("select x = coalesce(uid, other)", ["select_expression"]),
         (
             "let r = orders\n    inner join r on r.other == orders.other\n    select orders.id",
-            ["relation_shape"],
+            ["query_shape"],
         ),
     ),
 )
@@ -2431,7 +2436,7 @@ def test_uuid_does_not_enable_blob_operations(
     status, emitted = emit(write(tmp_path / "p", body, document, UUID_HEADER), body)
     assert status == "BLOCKED"
     assert blockers(emitted) == [
-        ("PIE-B1003", f"duckdb_{detail}_not_admitted") for detail in details
+        ("PIE-B1003", f"{detail}_not_admitted") for detail in details
     ]
 
 
@@ -2484,7 +2489,7 @@ def test_data_columns_retain_distinct_domains_through_projection(
         )
         assert (status, blockers(emitted)) == (
             "BLOCKED",
-            [("PIE-B1002", "physical_storage_or_domain_mismatch")],
+            [("PIE-B1002", "contract_storage_mismatch")],
         )
 
 
@@ -2661,7 +2666,7 @@ def test_typed_values_need_no_physical_source(tmp_path: Path, direct: bool) -> N
     root = write(tmp_path / "width", body, document, header="")
     status, doc = emit(root, body)
     assert status == "BLOCKED"
-    assert blockers(doc) == [("PIE-B1007", "generated_structure_limit")]
+    assert blockers(doc) == [("PIE-B1007", "generated_structure_limit_exceeded")]
 
 
 _BASE = "table base:\n    from orders\n    select id, amount, note, ok, price\n\n"
@@ -2802,22 +2807,22 @@ def _site(root: Path, text: str) -> tuple[int, int]:
 STAGED_REFUSALS = {
     "invalid_date": (
         'where day >= "2024-02-30"\n    select id',
-        "duckdb_filter_not_admitted",
+        "filter_predicate_not_admitted",
         'day >= "2024-02-30"',
     ),
     "unequal_decimals": (
         "select id, x = coalesce(cost, big)",
-        "duckdb_projection_not_admitted",
+        "select_expression_not_admitted",
         "coalesce(cost, big)",
     ),
     "nul_text": (
         'where Text(id) == "a\x00b"\n    select id',
-        "duckdb_text_literal_nul_not_admitted",
+        "text_literal_nul_not_admitted",
         '"a\x00b"',
     ),
     "decimal_sum_across_stages": (
         "group by day\n    select day, total = sum(cost)",
-        "duckdb_aggregate_not_admitted",
+        "aggregate_not_admitted",
         "sum(cost)",
     ),
 }
@@ -2852,7 +2857,7 @@ def test_a_decimal_sum_reads_no_value_that_an_earlier_block_computes(
     status, document = emit(root, body)
     assert (status, blockers(document)) == (
         "BLOCKED",
-        [("PIE-B1003", "duckdb_aggregate_not_admitted")],
+        [("PIE-B1003", "aggregate_not_admitted")],
     )
     location = document["blockers"][0]["location"]
     assert (location["line"], location["column"]) == _site(root, "sum(c)")
@@ -2885,7 +2890,9 @@ def test_staged_sources_filters_and_structure_limits(tmp_path: Path) -> None:
         status, emitted = emit(root, body)
         assert status == expected
         if expected == "BLOCKED":
-            assert blockers(emitted) == [("PIE-B1007", "generated_structure_limit")]
+            assert blockers(emitted) == [
+                ("PIE-B1007", "generated_structure_limit_exceeded")
+            ]
     status, emitted = emit(write(tmp_path / "wide", body, contract()), body)
     assert status == "VERIFIED", emitted
     assert 'CAST(CAST("c1" AS HUGEINT) + CAST(1 AS BIGINT) AS BIGINT)' in emitted["sql"]
@@ -2894,9 +2901,7 @@ def test_staged_sources_filters_and_structure_limits(tmp_path: Path) -> None:
         item for item in missing["environment"] if item["key"] != "operator_environment"
     ]
     status, emitted = emit(write(tmp_path / "missing", body, missing), body)
-    assert blockers(emitted) == [
-        ("PIE-B1004", "operator_environment_declaration_missing")
-    ]
+    assert blockers(emitted) == [("PIE-B1004", "operator_environment_premise_missing")]
 
 
 def test_any_without_a_join_reads_the_bound_inner_and_outer_columns(
@@ -2919,7 +2924,7 @@ def test_joined_string_agg_preserves_order_keys_on_the_staged_route(
 """
     status, doc = _joined(tmp_path / "flat", body)
     assert status == "BLOCKED" and "sql" not in doc
-    assert blockers(doc) == [("PIE-B1003", "duckdb_aggregate_not_admitted")]
+    assert blockers(doc) == [("PIE-B1003", "aggregate_not_admitted")]
 
     staged = body.replace("table result:", "table labels:")
     staged += """
@@ -3155,7 +3160,7 @@ def test_unsupported_duckdb_order_cannot_fall_back_to_the_field(
     body = f"query result:\n    from orders\n    select id, amount, price\n    order by {key}\n"
     status, document = emit(write(tmp_path / "p", body, contract()), body)
     assert status == "BLOCKED"
-    assert blockers(document) == [("PIE-B1003", "duckdb_order_not_admitted")]
+    assert blockers(document) == [("PIE-B1003", "order_key_not_admitted")]
 
 
 def test_checked_int_filter_without_sort_retains_the_checked_cast(
@@ -3182,4 +3187,4 @@ def test_computed_order_does_not_widen_where(
     )
     status, document = emit(write(tmp_path / "p", body, contract()), body)
     assert status == "BLOCKED" and "sql" not in document
-    assert ("PIE-B1003", "duckdb_filter_not_admitted") in blockers(document)
+    assert ("PIE-B1003", "filter_predicate_not_admitted") in blockers(document)

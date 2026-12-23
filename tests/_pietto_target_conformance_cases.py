@@ -351,9 +351,9 @@ def retained_expectation(variant):
 
 
 def check_retained_refusal(document, variant):
-    details = ["collect_not_admitted_on_target"] * 2
+    details = ["collect_not_admitted"] * 2
     if variant == "unnest":
-        details.append("unnest_not_admitted_on_target")
+        details.append("unnest_not_admitted")
     if document["status"] != "BLOCKED" or Counter(
         (b["code"], b["subject"]["detail"]) for b in document["blockers"]
     ) != Counter(("PIE-B1003", detail) for detail in details):

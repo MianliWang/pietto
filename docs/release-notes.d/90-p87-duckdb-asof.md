@@ -15,7 +15,7 @@ nothing. At 100 × 1,000,000, 26,244 × 20,666, 980,000 × 20,666 and
 
 An asof JOIN is also admitted in a JOIN stage, over the rows of an earlier
 table or query ([Multiple stages](../spec/duckdb-arrow-route-v1.md#multiple-stages)),
-where it was PIE-B1003 `duckdb_relation_shape_not_admitted`: the first
+where it was PIE-B1003 `query_shape_not_admitted`: the first
 delivery of each event and the latest rate of its currency are now one
 statement.
 

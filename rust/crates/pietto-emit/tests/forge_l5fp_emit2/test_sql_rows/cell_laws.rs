@@ -496,7 +496,7 @@ fn test_the_mysql_sum_cell_law_refuses_each_edited_input() {
                     (
                         "my_smallint",
                         true,
-                        Some(("PIE-B1004", "sum_int_aggregate_range_proof_missing")),
+                        Some(("PIE-B1004", "sum_range_proof_missing")),
                     ),
                 ] {
                     let mut edited = (*realization).clone();
@@ -532,7 +532,7 @@ fn test_the_mysql_sum_cell_law_refuses_each_edited_input() {
                     problem,
                     Some((
                         "PIE-B1002".to_owned(),
-                        "sum_result_logical_type_or_argument_drift".to_owned()
+                        "internal_sum_result_logical_type_or_argument_drift".to_owned()
                     ))
                 );
                 for (function, nullable, refusal) in [
@@ -993,7 +993,7 @@ fn test_the_mysql_float_arithmetic_laws_refuse_each_edited_carrier() {
         };
         assert_eq!(
             binary(false).expect_err("unmarked"),
-            ("PIE-B1003", "float_literal_operands_required")
+            ("PIE-B1003", "float_operand_not_admitted")
         );
         let realized = binary(true).expect("a marked cell");
         assert_eq!(realized.storage, kind("my_double"));

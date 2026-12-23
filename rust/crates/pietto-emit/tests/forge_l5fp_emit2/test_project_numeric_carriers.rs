@@ -263,7 +263,7 @@ fn test_decimal_carrier_boundaries_fail_closed() {
                 &direct,
             )
         };
-        let outside = ("PIE-B1002", "decimal_result_outside_physical_range");
+        let outside = ("PIE-B1002", "decimal_result_out_of_range");
         assert_eq!(refused(product(65, 0, 1, 0)), outside);
         let scaled = product(35, 15, 30, 16);
         if family == "postgres" {
@@ -293,7 +293,7 @@ fn test_decimal_carrier_boundaries_fail_closed() {
             refused(binary(
                 family, "+", "Decimal", false, &left, &integer, &direct
             )),
-            ("PIE-B1004", "decimal_source_carrier_missing")
+            ("PIE-B1004", "decimal_field_storage_missing")
         );
     }
 }
@@ -311,7 +311,7 @@ fn test_same_scale_decimal_parameters_stay_refused_in_both_realizers() {
         refused(binary(
             "postgres", "+", "Decimal", false, &left, &right, &options
         )),
-        ("PIE-B1003", "decimal_direct_source_operands_required")
+        ("PIE-B1003", "decimal_operand_not_admitted")
     );
     assert_refused(
         verified(
@@ -384,7 +384,7 @@ fn test_parameter_e9_matrix_has_one_live_and_independent_boundary() {
         if !accepted {
             assert_eq!(
                 refused(realized),
-                ("PIE-B1003", "decimal_direct_source_operands_required"),
+                ("PIE-B1003", "decimal_operand_not_admitted"),
                 "{operator} {names:?}"
             );
             assert_refused(checked, "decimal direct source operands");
@@ -427,7 +427,7 @@ fn test_finite_float_literal_carriers_are_reconstructed_and_overflow_refused() {
             };
             assert_eq!(
                 refused(binary(family, "*", "Float", false, &left, &right, &huge)),
-                ("PIE-B1002", "float_result_not_finite")
+                ("PIE-B1002", "float_result_out_of_range")
             );
             let fields = verified(
                 family,
@@ -454,7 +454,7 @@ fn test_a_bigint_range_wholly_outside_signed_64_stays_refused() {
     let none = Options::default();
     assert_eq!(
         refused(binary("postgres", "+", "Int", false, &top, &one, &none)),
-        ("PIE-B1002", "arithmetic_outside_physical_range")
+        ("PIE-B1002", "arithmetic_result_out_of_range")
     );
     assert_refused(
         verified(
@@ -541,7 +541,7 @@ fn test_decimal_int_product_uses_its_own_digits_bound() {
                 if precision + digits > 65 {
                     assert_eq!(
                         refused(realized),
-                        ("PIE-B1002", "decimal_result_outside_physical_range")
+                        ("PIE-B1002", "decimal_result_out_of_range")
                     );
                     assert_refused(checked, "outside physical range");
                     continue;
@@ -604,7 +604,7 @@ fn test_decimal_product_rejects_forged_integer_physical_bounds() {
             if !accepted {
                 assert_eq!(
                     refused(realized),
-                    ("PIE-B1004", "decimal_source_carrier_missing"),
+                    ("PIE-B1004", "decimal_field_storage_missing"),
                     "{bounds:?} {origin}"
                 );
                 assert_refused(checked, "decimal source carrier");
@@ -886,7 +886,7 @@ fn test_float_equivalence_admits_postgres_keys_and_order_each_finite() {
         assert_eq!(admissible("postgres").is_none(), admitted, "{name}");
         assert_eq!(
             admissible("mysql"),
-            Some(("PIE-B1003", "mysql_full_join_approved_non_support"))
+            Some(("PIE-B1003", "full_join_not_admitted"))
         );
         assert_eq!(
             verification::_float_carrier(&value, Some("postgres"), false),
@@ -924,7 +924,7 @@ fn test_float_equivalence_admits_postgres_keys_and_order_each_finite() {
             } else {
                 assert_eq!(
                     built.expect_err("refused"),
-                    ("PIE-B1003", "set_row_equivalence_domain_unsupported")
+                    ("PIE-B1003", "set_row_types_not_admitted")
                 );
                 assert_refused(checked, "set comparison domain");
             }

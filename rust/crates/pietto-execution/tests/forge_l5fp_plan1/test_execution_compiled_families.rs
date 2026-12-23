@@ -515,7 +515,7 @@ fn test_mysql_live_verifier_rejection_never_returns_sql() {
             assert_eq!(status, "BLOCKED");
             assert_eq!(
                 paired::blockers(&document),
-                [("PIE-B1008".to_owned(), "forced".to_owned())],
+                [("PIE-B1008".to_owned(), "internal_forced".to_owned())],
                 "{form}"
             );
             assert!(!std::str::from_utf8(&document).unwrap().contains("\"sql\":"));

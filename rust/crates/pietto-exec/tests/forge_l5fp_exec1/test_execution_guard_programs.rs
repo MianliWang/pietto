@@ -296,10 +296,7 @@ fn test_a_guarded_correlated_float_membership_is_refused_on_mysql() {
     let blockers: Vec<(&str, &str)> = (error.blockers.iter())
         .map(|b| (b.code.as_str(), b.detail.as_str()))
         .collect();
-    assert_eq!(
-        blockers,
-        [("PIE-B1003", "membership_type_pair_not_admitted")]
-    );
+    assert_eq!(blockers, [("PIE-B1003", "membership_types_not_admitted")]);
 }
 
 /// tests/test_execution_guard_programs.py::test_two_direct_boundaries_reject_complete_coordinated_grafts_without_builder

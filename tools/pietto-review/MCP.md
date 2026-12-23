@@ -94,8 +94,8 @@ produce `PIE-B1003`. Read the returned limitation and blocker together.
 
 | `blockers[].detail` | `sql_emission.limitation` | Interpretation |
 | --- | --- | --- |
-| `mysql_full_join_approved_non_support` | `unsupported` | This join form has an explicit restriction. |
-| `target_release_not_reviewed` | `unknown` | The selected target release lacks qualification. |
+| `full_join_not_admitted` | `unsupported` | This join form has an explicit restriction. |
+| `target_release_mismatch` | `unknown` | The selected target release lacks qualification. |
 
 The summary carries the CLI exit code, counts, recognized compiler
 diagnostic codes and severities, and numeric source positions. File

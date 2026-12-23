@@ -285,14 +285,14 @@ pub(super) struct Refusal {
 impl Refusal {
     fn new(rule: f64, subject: &IdRef, location: Option<Span>) -> Self {
         let detail = match (rule * 10.0).round() as u32 {
-            70 => "duckdb_projection_not_admitted",
-            71 => "duckdb_aggregate_not_admitted",
-            72 => "duckdb_grouping_not_admitted",
-            80 => "duckdb_filter_not_admitted",
-            81 => "duckdb_order_not_admitted",
-            82 => "duckdb_text_literal_nul_not_admitted",
-            160 => "generated_structure_limit",
-            _ => "duckdb_relation_shape_not_admitted",
+            70 => "select_expression_not_admitted",
+            71 => "aggregate_not_admitted",
+            72 => "group_key_not_admitted",
+            80 => "filter_predicate_not_admitted",
+            81 => "order_key_not_admitted",
+            82 => "text_literal_nul_not_admitted",
+            160 => "generated_structure_limit_exceeded",
+            _ => "query_shape_not_admitted",
         };
         Self {
             rule,

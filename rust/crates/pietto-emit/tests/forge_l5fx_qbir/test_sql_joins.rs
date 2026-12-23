@@ -64,7 +64,7 @@ fn test_a_narrowing_its_own_on_does_not_prove_is_blocked() {
         // null_rejected_ports(...) -> frozenset(): the port is not proved.
         assert_eq!(
             port_realization(port, &column.read, true, false).err(),
-            Some(("PIE-B1002", "join_output_nullability_drift")),
+            Some(("PIE-B1002", "internal_join_output_nullability_drift")),
             "{id}"
         );
     }
@@ -130,7 +130,7 @@ fn test_a_float_membership_between_two_row_reads_is_postgres_only() {
             located(&case),
             [(
                 "PIE-B1003".to_owned(),
-                "membership_type_pair_not_admitted".to_owned(),
+                "membership_types_not_admitted".to_owned(),
                 Some(location)
             )],
             "{id}"

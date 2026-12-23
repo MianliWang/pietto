@@ -32,7 +32,7 @@ def test_mysql_g7_test_literals_stay_under_bind_safe_literals(tmp_path, form):
         blocked = json.loads(mysql)
         assert blocked["status"] == "BLOCKED"
         assert [(b["code"], b["subject"]["detail"]) for b in blocked["blockers"]] == [
-            ("PIE-B1004", "sum_int_aggregate_range_proof_missing")
+            ("PIE-B1004", "sum_range_proof_missing")
         ] * body.count("= sum(")
         return
     mysql = emission_public.decode_public(mysql)

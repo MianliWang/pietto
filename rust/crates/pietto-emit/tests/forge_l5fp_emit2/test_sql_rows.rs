@@ -198,7 +198,7 @@ fn test_a_refused_mysql_cell_query_reports_main_blockers_from_any_check() {
     let only = &failed.outcome.blockers[0];
     assert_eq!(
         (only.code.as_str(), only.detail.as_str()),
-        ("PIE-B1008", PLAN)
+        ("PIE-B1008", "internal_plan_ast_correspondence")
     );
     assert!(only.location.is_none());
 }
@@ -214,12 +214,7 @@ fn test_a_refused_mysql_remainder_query_reports_main_blockers_from_a_later_check
     assert_eq!(all.len(), 1);
     assert_eq!(
         numeric_blockers(&refused_late(&all[0].1[0])),
-        numeric(&[(
-            "PIE-B1003",
-            "float_remainder_exact_binary64_not_realized",
-            19,
-            9
-        )])
+        numeric(&[("PIE-B1003", "float_remainder_not_admitted", 19, 9)])
     );
 }
 
@@ -366,7 +361,10 @@ fn test_a_foreign_match_port_is_rejected_by_the_applicability_check() {
         let codes: Vec<(&str, &str)> = problems.iter().map(|(c, d, _, _)| (*c, *d)).collect();
         assert_eq!(
             codes,
-            [("PIE-B1001", "match_reference_outside_pre_match_scope")],
+            [(
+                "PIE-B1001",
+                "internal_match_reference_outside_pre_match_scope"
+            )],
             "{id}"
         );
         assert!(Arc::ptr_eq(&problems[0].2, &foreign.r#ref), "{id}");

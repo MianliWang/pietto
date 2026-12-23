@@ -8,5 +8,6 @@
 #![forbid(unsafe_code)]
 #![forbid(clippy::disallowed_types, clippy::disallowed_methods)]
 
+pub mod details;
 pub mod errors;
 pub mod generated;

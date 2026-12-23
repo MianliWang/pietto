@@ -614,7 +614,7 @@ pub fn function_identity(ast: &Ast, window: &ProjectSQLWindow) -> Option<String>
 /// non-promised window identity keeps.
 pub fn unsupported_function(function: Option<&str>) -> (&'static str, &'static str) {
     let _ = function;
-    ("PIE-B1003", "window_function_not_promised_in_phase66")
+    ("PIE-B1003", "window_function_not_admitted")
 }
 
 /// py: `_project/project_sql_emission_windows.py:454`: R16: IGNORE NULLS and FROM LAST stay
@@ -624,16 +624,10 @@ pub fn unsupported_modifier(
 ) -> Option<(String, String)> {
     let modifiers = modifiers?;
     if modifiers.null_treatment == Some(WindowNullTreatment::IgnoreNulls) {
-        return problem(
-            "PIE-B1003",
-            "window_ignore_nulls_approved_non_support_in_phase66",
-        );
+        return problem("PIE-B1003", "window_ignore_nulls_not_admitted");
     }
     if modifiers.nth_direction == Some(WindowNthDirection::FromLast) {
-        return problem(
-            "PIE-B1003",
-            "window_from_last_approved_non_support_in_phase66",
-        );
+        return problem("PIE-B1003", "window_from_last_not_admitted");
     }
     None
 }
@@ -648,20 +642,16 @@ pub fn frame_problem(frame: Option<&WindowFrameSpec>, target: &str) -> Option<(S
     let frame = frame?;
     let unit = frame.unit.as_str();
     let Some((_, targets)) = FRAME_UNIT_TARGETS.iter().find(|(u, _)| *u == unit) else {
-        return problem("PIE-B1003", "window_frame_unit_not_promised_in_phase66");
+        return problem("PIE-B1003", "window_frame_unit_not_admitted");
     };
     if !targets.contains(&target) {
-        return problem(
-            "PIE-B1003",
-            &format!("window_frame_{unit}_approved_non_support_on_{target}"),
-        );
+        return problem("PIE-B1003", &format!("window_frame_{unit}_not_admitted"));
     }
     match frame.exclusion {
         None | Some(WindowFrameExclusion::NoOthers) => None,
-        Some(exclusion) if !EXCLUSION_TARGETS(exclusion).contains(&target) => problem(
-            "PIE-B1003",
-            &format!("window_frame_exclusion_approved_non_support_on_{target}"),
-        ),
+        Some(exclusion) if !EXCLUSION_TARGETS(exclusion).contains(&target) => {
+            problem("PIE-B1003", "window_frame_exclusion_not_admitted")
+        }
         Some(_) => None,
     }
 }
@@ -700,7 +690,7 @@ pub fn excluded_ties_problem(
     }
     problem(
         "PIE-B1003",
-        &format!("window_{function}_exclude_ties_approved_non_support_on_{target}"),
+        &format!("window_{function}_exclude_ties_not_admitted"),
     )
 }
 
@@ -716,14 +706,14 @@ pub fn offset_range_problem(
         return None;
     }
     let [order] = orders else {
-        return problem("PIE-B1003", "offset_range_requires_exactly_one_order_key");
+        return problem("PIE-B1003", "range_frame_key_count_mismatch");
     };
     let realization = order.read.realization();
     if realization.tag != "Int" {
-        return problem("PIE-B1003", "offset_range_requires_a_signed_int_order_key");
+        return problem("PIE-B1003", "range_frame_key_type_not_admitted");
     }
     if !matches!(realization.nullable, BoolOrStr::Bool(false)) {
-        return problem("PIE-B1003", "offset_range_requires_a_non_null_order_key");
+        return problem("PIE-B1003", "range_frame_nullable_key_not_admitted");
     }
     None
 }
@@ -754,10 +744,10 @@ pub fn range_arithmetic_problem(
     let storage = rows::signed_range(&realization.storage);
     let proof = rows::proven_int_bounds(realization);
     let (Some(storage), Some((low, high))) = (storage, proof) else {
-        return problem("PIE-B1004", "window_range_arithmetic_evidence_missing");
+        return problem("PIE-B1004", "window_range_arithmetic_proof_missing");
     };
     if low < storage.0 || high > storage.1 {
-        return problem("PIE-B1002", "window_range_key_domain_out_of_storage_range");
+        return problem("PIE-B1002", "window_range_key_out_of_range");
     }
     for (kind, offset) in offsets {
         // ASC PRECEDING and DESC FOLLOWING look below the key; the other two above.
@@ -769,7 +759,7 @@ pub fn range_arithmetic_problem(
         if i128::from(low) + sign * offset < i128::from(I64_MIN)
             || i128::from(high) + sign * offset > i128::from(I64_MAX)
         {
-            return problem("PIE-B1002", "window_range_boundary_out_of_signed64_range");
+            return problem("PIE-B1002", "window_range_boundary_out_of_range");
         }
     }
     None
@@ -821,10 +811,7 @@ pub fn _frame_identity(
 /// windows in one SELECT.
 pub fn resource_problem(target: &str, count: i64) -> Option<(String, String)> {
     if target == "mysql" && count > MYSQL_WINDOW_LIMIT {
-        return problem(
-            "PIE-B1005",
-            "mysql_window_count_exceeds_target_resource_limit",
-        );
+        return problem("PIE-B1005", "window_count_limit_exceeded");
     }
     None
 }
@@ -1057,10 +1044,10 @@ pub fn parameter_argument(
     let family = family.filter(|f| STRUCTURAL_COUNT_STORAGE.iter().any(|(k, _)| k == f));
     let (Some(family), Some(parameter), Some(r#use)) = (family, item.parameter.as_ref(), r#use)
     else {
-        return refuse("PIE-B1008", "native_occurrence_allocation");
+        return refuse("PIE-B1008", "internal_native_occurrence_allocation");
     };
     if !matches!(&r#use.parameter, Some(Parameter::Project(p)) if Arc::ptr_eq(p, parameter)) {
-        return refuse("PIE-B1008", "native_occurrence_allocation");
+        return refuse("PIE-B1008", "internal_native_occurrence_allocation");
     }
     let tag = parameter.tag.as_str();
     let nullable = parameter.value_type.nullability == EffectiveNullability::Nullable;
@@ -1078,15 +1065,15 @@ pub fn parameter_argument(
             _ => None,
         };
         if fact != Some(item.expression.raw()) || tag != "Int" || nullable {
-            return refuse("PIE-B1004", "window_count_parameter_evidence_missing");
+            return refuse("PIE-B1004", "window_count_parameter_missing");
         }
         count_realization(family, role, false, None).expect("the unbound interval always exists")
     } else if role == "default" && tag != "Int" {
-        return refuse("PIE-B1003", "window_default_literal_kind_not_realized_yet");
+        return refuse("PIE-B1003", "window_default_not_admitted");
     } else if role == "value" && !matches!(tag, "Int" | "Float") {
-        return refuse("PIE-B1003", "window_parameter_value_kind_not_realized_yet");
+        return refuse("PIE-B1003", "window_parameter_not_admitted");
     } else if !matches!(role, "value" | "default") {
-        return refuse("PIE-B1003", "window_argument_role_not_realized_yet");
+        return refuse("PIE-B1003", "window_argument_not_admitted");
     } else {
         rows::parameter_realization(family, tag, nullable, false, &PyValue::None, None)
             .unwrap_or_else(|raised| panic!("{}: {}", raised.class, raised.message))
@@ -1146,7 +1133,10 @@ pub fn independent_arguments(
                         .and_then(|input| available.get(&rows::PlanRef::Project(input.clone())))
                 });
                 let Some(read) = read else {
-                    return refuse("PIE-B1001", "window_value_outside_pre_window_input");
+                    return refuse(
+                        "PIE-B1001",
+                        "internal_window_value_outside_pre_window_input",
+                    );
                 };
                 realized.push(Arc::new(WindowArgument {
                     read: Some(read.clone()),
@@ -1163,13 +1153,13 @@ pub fn independent_arguments(
                     {
                         value.decimal_unlimited()
                     }
-                    _ => return refuse("PIE-B1004", "window_offset_static_evidence_missing"),
+                    _ => return refuse("PIE-B1004", "window_offset_static_value_missing"),
                 }
             }
             "default" => {
                 let fact = navigation.map(|n| n.default_fact());
                 let Some(fact) = fact.filter(|f| f.expression.is_some()) else {
-                    return refuse("PIE-B1004", "window_default_static_evidence_missing");
+                    return refuse("PIE-B1004", "window_default_static_value_missing");
                 };
                 if fact.always_null {
                     "NULL".to_owned()
@@ -1189,23 +1179,23 @@ pub fn independent_arguments(
                         )
                     });
                     let Some(literal) = literal else {
-                        return refuse("PIE-B1003", "window_default_literal_kind_not_realized_yet");
+                        return refuse("PIE-B1003", "window_default_not_admitted");
                     };
                     literal
                 }
             }
             "bucket" => match &policy.bucket_count {
                 Some(count) if *count > PyInt::from(0) => count.decimal_unlimited(),
-                _ => return refuse("PIE-B1004", "window_bucket_static_evidence_missing"),
+                _ => return refuse("PIE-B1004", "window_bucket_static_value_missing"),
             },
             "position" => {
                 let fact = policy.frame_value.as_ref().and_then(position_fact);
                 match fact.and_then(|f| f.effective_value.as_ref()) {
                     Some(value) if *value > PyInt::from(0) => value.decimal_unlimited(),
-                    _ => return refuse("PIE-B1004", "window_position_static_evidence_missing"),
+                    _ => return refuse("PIE-B1004", "window_position_static_value_missing"),
                 }
             }
-            _ => return refuse("PIE-B1003", "window_argument_role_not_realized_yet"),
+            _ => return refuse("PIE-B1003", "window_argument_not_admitted"),
         };
         realized.push(Arc::new(WindowArgument {
             literal: Some(literal),
@@ -1235,27 +1225,30 @@ pub fn _specification(
     let mut partitions = Vec::new();
     for (binding, read) in &reads.partition {
         let Some(read) = read else {
-            return refuse("PIE-B1001", "window_partition_outside_pre_window_input");
+            return refuse(
+                "PIE-B1001",
+                "internal_window_partition_outside_pre_window_input",
+            );
         };
         if !partition_key_admitted(read.realization(), target) {
-            return refuse(
-                "PIE-B1002",
-                "window_partition_comparison_domain_unsupported",
-            );
+            return refuse("PIE-B1002", "window_partition_key_not_admitted");
         }
         partitions.push((binding.clone().into(), read.clone()));
     }
     let mut orders = Vec::new();
     for (position, (binding, read)) in reads.order.iter().enumerate() {
         let Some(read) = read else {
-            return refuse("PIE-B1001", "window_order_outside_pre_window_input");
+            return refuse(
+                "PIE-B1001",
+                "internal_window_order_outside_pre_window_input",
+            );
         };
         if !order_key_admitted(read.realization(), target) {
-            return refuse("PIE-B1002", "window_order_comparison_domain_unsupported");
+            return refuse("PIE-B1002", "window_order_key_not_admitted");
         }
         let direction = binding.effective_direction.as_str();
         if !matches!(direction, "asc" | "desc") {
-            return refuse("PIE-B1004", "window_order_direction_evidence_missing");
+            return refuse("PIE-B1004", "window_order_direction_missing");
         }
         orders.push(Arc::new(WindowOrderItem {
             position: i64::try_from(position).expect("an ORDER position fits i64"),
@@ -1296,7 +1289,7 @@ pub fn _frame(
         return Ok((None, Vec::new()));
     };
     let (Some(start), Some(end)) = (resolved.start, resolved.end) else {
-        return refuse("PIE-B1004", "window_frame_bound_evidence_missing");
+        return refuse("PIE-B1004", "window_frame_bound_missing");
     };
     let mut bounds = Vec::new();
     let mut offsets = Vec::new();
@@ -1318,11 +1311,11 @@ pub fn _frame(
         };
         let literal = _integer_literal(value.as_ref());
         let (Some(suffix), Some(literal)) = (suffix, literal) else {
-            return refuse("PIE-B1004", "window_frame_offset_evidence_missing");
+            return refuse("PIE-B1004", "window_frame_offset_missing");
         };
         let offset = literal_int(&literal);
         if offset < 0 {
-            return refuse("PIE-B1004", "window_frame_offset_evidence_missing");
+            return refuse("PIE-B1004", "window_frame_offset_missing");
         }
         bounds.push((kind.to_owned(), format!("{literal} {suffix}")));
         offsets.push((kind.to_owned(), offset));
@@ -1340,7 +1333,7 @@ pub fn _frame(
             .iter()
             .any(|(_, offset)| *offset > i128::from(I64_MAX))
     {
-        refused = problem("PIE-B1002", "window_frame_offset_out_of_signed64_range");
+        refused = problem("PIE-B1002", "window_frame_offset_out_of_range");
     }
     match refused {
         Some(refused) => Err(refused),
@@ -1378,7 +1371,7 @@ pub fn build_stage(
     if occurrences.len() != exports.len() {
         return Err(blocker(
             "PIE-B1001",
-            "window_export_denominator",
+            "internal_window_export_denominator",
             &block.r#ref,
             None,
         ));
@@ -1393,7 +1386,7 @@ pub fn build_stage(
         if !Arc::ptr_eq(&export.source, &window.r#ref) {
             return Err(blocker(
                 "PIE-B1001",
-                "window_result_port_drift",
+                "internal_window_result_port_drift",
                 &window.r#ref,
                 None,
             ));
@@ -1409,10 +1402,10 @@ pub fn build_stage(
         if AGGREGATE.contains(&function.as_str())
             && (!rows::extended_expressions(target) || !aggregate_target(target, &function))
         {
-            return Err(fail(aggregate_target_problem(target)));
+            return Err(fail(owned("PIE-B1003", "window_aggregate_not_admitted")));
         }
         let Some(policy) = policies.get(&window.r#ref) else {
-            return Err(fail(owned("PIE-B1004", "window_policy_evidence_missing")));
+            return Err(fail(owned("PIE-B1004", "window_policy_missing")));
         };
         if let Some(modifier) = unsupported_modifier(policy.modifiers.as_deref()) {
             return Err(fail(modifier));
@@ -1468,10 +1461,7 @@ pub fn build_stage(
         let (_, arity) = ARITY.iter().find(|(k, _)| *k == function).expect("ARITY");
         let length = i64::try_from(items.len()).expect("fits i64");
         if !(arity[0] <= length && length <= arity[1]) || items.len() != window.arguments.len() {
-            return Err(fail(owned(
-                "PIE-B1003",
-                "window_argument_signature_not_admitted",
-            )));
+            return Err(fail(owned("PIE-B1003", "window_signature_not_admitted")));
         }
         let realized = independent_arguments(
             ast,
@@ -1512,22 +1502,16 @@ pub fn build_stage(
             }
             .expect("TypeError: an int structural count");
             if *number > PyInt::from(i32_max()) {
-                return Err(fail(owned(
-                    "PIE-B1002",
-                    "postgres_window_structural_argument_out_of_int32_range",
-                )));
+                return Err(fail(owned("PIE-B1002", "window_argument_out_of_range")));
             }
         }
         let position = position_base + i64::try_from(offset).expect("fits i64");
         let label = format!("c{position}");
         let Some(anchor) = result_anchor(&specification, &realized) else {
-            return Err(fail(owned("PIE-B1004", "window_result_anchor_missing")));
+            return Err(fail(owned("PIE-B1004", "window_key_missing")));
         };
         let Some(retained) = result_value(window) else {
-            return Err(fail(owned(
-                "PIE-B1004",
-                "window_result_logical_type_evidence_missing",
-            )));
+            return Err(fail(owned("PIE-B1004", "window_result_type_missing")));
         };
         if AGGREGATE.contains(&function.as_str())
             && let Some(problem) = aggregate_argument_problem(target, &function, &realized)
@@ -1590,14 +1574,6 @@ fn owned(code: &str, detail: &str) -> Refusal {
     (code.to_owned(), detail.to_owned())
 }
 
-/// py: `_project/project_sql_emission_windows.py:1103`
-pub fn aggregate_target_problem(target: &str) -> (String, String) {
-    (
-        "PIE-B1003".to_owned(),
-        format!("window_aggregate_approved_non_support_on_{target}"),
-    )
-}
-
 /// py: `_project/project_sql_emission_windows.py:1109`: the read a result column is built from:
 /// the first ORDER key, else the first PARTITION key or column argument.
 pub fn result_anchor(
@@ -1643,10 +1619,7 @@ pub fn argument_read_problem(
     read: Option<Option<&Realization>>,
 ) -> grouping::Problem {
     let Some(realization) = read else {
-        return problem(
-            "PIE-B1003",
-            "aggregate_argument_not_a_direct_established_field",
-        );
+        return problem("PIE-B1003", "aggregate_argument_not_admitted");
     };
     // A window consumes an established field. Reuse the grouped numeric
     // carrier laws, including PostgreSQL's checked SUM result cast.
@@ -1658,9 +1631,9 @@ pub fn argument_read_problem(
         return problem(
             "PIE-B1004",
             if function == "sum" {
-                "sum_int_aggregate_range_proof_missing"
+                "sum_range_proof_missing"
             } else {
-                "avg_int_range_evidence_missing"
+                "avg_range_proof_missing"
             },
         );
     }
@@ -1680,21 +1653,21 @@ pub fn argument_read_problem(
                 if decimal {
                     "decimal_aggregate_range_proof_missing"
                 } else {
-                    "float_aggregate_finite_result_proof_missing"
+                    "float_aggregate_range_proof_missing"
                 },
             );
         }
         if !valid && matches!(function, "count" | "min" | "max") {
             return problem(
                 "PIE-B1003",
-                &format!("{function}_argument_outside_reviewed_int_domain"),
+                &format!("{function}_argument_type_not_admitted"),
             );
         }
     }
     if function == "count" && matches!(tag, Some("Text" | "Bool")) {
         return problem(
             "PIE-B1003",
-            &format!("{function}_argument_outside_reviewed_int_domain"),
+            &format!("{function}_argument_type_not_admitted"),
         );
     }
     grouping::resolved_argument_problem(
@@ -1836,7 +1809,7 @@ pub fn result_realization(
     let missing = || {
         (
             None,
-            problem("PIE-B1004", "window_value_argument_evidence_missing"),
+            problem("PIE-B1004", "window_value_argument_type_missing"),
         )
     };
     if AGGREGATE.contains(&function) {
@@ -1854,7 +1827,7 @@ pub fn result_realization(
         if tag != "Int" || !matches!(nullable, BoolOrStr::Bool(false)) {
             return (
                 None,
-                problem("PIE-B1002", "window_rank_result_not_non_null_int"),
+                problem("PIE-B1002", "internal_window_rank_result_not_non_null_int"),
             );
         }
         let (storage, bound) = if function == "ntile" {
@@ -1888,7 +1861,7 @@ pub fn result_realization(
         if tag != "Float" {
             return (
                 None,
-                problem("PIE-B1002", "window_distribution_result_not_float"),
+                problem("PIE-B1002", "internal_window_distribution_result_not_float"),
             );
         }
         let storage = FLOAT_STORAGE
@@ -1993,25 +1966,22 @@ pub fn resolved_value_result(
     let (tag, nullable) = (retained.0.as_str(), truthy(&retained.1));
     let refuse = |code: &str, detail: &str| (None, Some((code.to_owned(), detail.to_owned())));
     if tag != carrier.tag {
-        return refuse("PIE-B1002", "window_result_logical_type_drift");
+        return refuse("PIE-B1002", "internal_window_result_logical_type_drift");
     }
     if family == "mysql" && tag == "Bool" {
-        return refuse(
-            "PIE-B1002",
-            "mysql_bool_window_result_representation_not_supported_in_phase66",
-        );
+        return refuse("PIE-B1002", "window_bool_result_not_admitted");
     }
     if tag == "Text" {
         let width = text_default_width(default, family);
         if default.is_some_and(|d| d != "NULL") && width.is_none() {
-            return refuse("PIE-B1003", "window_default_literal_kind_not_realized_yet");
+            return refuse("PIE-B1003", "window_default_not_admitted");
         }
         let mut storage = carrier.storage.clone();
         if family == "mysql"
             && let Some(token) = default.filter(|d| *d != "NULL")
         {
             let Some(length) = mysql_default_length(carrier, token) else {
-                return refuse("PIE-B1003", "window_default_literal_kind_not_realized_yet");
+                return refuse("PIE-B1003", "window_default_not_admitted");
             };
             storage.insert("length".to_owned(), rows::int_value(length));
         }
@@ -2135,10 +2105,10 @@ pub fn resolved_integer_value_result(
     let bound = default == Some(BINDING_DEFAULT);
     let number = if bound { None } else { extra.map(|e| e.0) };
     let (Some(bounds), Some(proof)) = (bounds, proof) else {
-        return refuse("PIE-B1004", "window_value_argument_evidence_missing");
+        return refuse("PIE-B1004", "window_value_argument_type_missing");
     };
     if number.is_some_and(|n| !(i128::from(I64_MIN) <= n && n <= i128::from(I64_MAX))) {
-        return refuse("PIE-B1002", "window_default_integer_out_of_signed64_range");
+        return refuse("PIE-B1002", "window_default_out_of_range");
     }
     let (mut low, mut high) = (i128::from(bounds.0), i128::from(bounds.1));
     let (mut proof_low, mut proof_high) = (i128::from(proof.0), i128::from(proof.1));
@@ -2148,7 +2118,7 @@ pub fn resolved_integer_value_result(
     }
     let storage = if family == "postgres" {
         let Some(mut rank) = PG_INT_ORDER.iter().position(|k| kind_is(k)) else {
-            return refuse("PIE-B1004", "window_value_argument_evidence_missing");
+            return refuse("PIE-B1004", "window_value_argument_type_missing");
         };
         if bound {
             rank = 2;
@@ -2174,16 +2144,13 @@ pub fn resolved_integer_value_result(
             _ => None,
         };
         let Some(mut shown) = display.take() else {
-            return refuse(
-                "PIE-B1002",
-                "mysql_window_integer_result_origin_not_supported_in_phase66",
-            );
+            return refuse("PIE-B1002", "window_int_argument_not_admitted");
         };
         if bound {
             shown = shown.max(21);
         } else if let Some(number) = number {
             if number < 0 {
-                return refuse("PIE-B1003", "window_default_literal_kind_not_realized_yet");
+                return refuse("PIE-B1003", "window_default_not_admitted");
             }
             shown = shown.max(number.to_string().len() as i64 + 1);
         }
@@ -2196,7 +2163,7 @@ pub fn resolved_integer_value_result(
     let storage = rows::dict(&[("kind", storage)]);
     let limits = rows::signed_range(&storage).expect("an Int storage");
     if proof_low < i128::from(limits.0) || proof_high > i128::from(limits.1) {
-        return refuse("PIE-B1002", "window_value_domain_out_of_storage_range");
+        return refuse("PIE-B1002", "window_value_out_of_range");
     }
     let mut domain = rows::dict(&[("kind", "int_range")]);
     domain.insert("min".to_owned(), rows::str_value(&low.to_string()));
@@ -2245,13 +2212,13 @@ pub fn build_projection(
     if !Arc::ptr_eq(&projection.block, &block.r#ref)
         || !Arc::ptr_eq(&projection.export, &export.r#ref)
     {
-        return fail("window_projection_drift");
+        return fail("internal_window_projection_drift");
     }
     let Some(read) = available.get(&rows::PlanRef::Project(projection.input.clone())) else {
-        return fail("window_projection_outside_result_scope");
+        return fail("internal_window_projection_outside_result_scope");
     };
     if read.window.is_none() {
-        return fail("window_projection_reads_non_window_port");
+        return fail("internal_window_projection_reads_non_window_port");
     }
     Ok(Arc::new(WindowProjectionColumn {
         ordinal: position,

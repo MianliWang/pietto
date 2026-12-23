@@ -112,7 +112,7 @@ pub const POLICIES: &[(&str, ProjectSQLLiteralPolicy)] = &[
 pub const REWRITE_RULES: &[&str] = &["off", "v1"];
 
 /// The PIE-B1003 detail of a rule set on a target other than PostgreSQL.
-pub const REWRITE_RULES_REFUSED: &str = "rewrite_rules_not_admitted_on_target";
+pub const REWRITE_RULES_REFUSED: &str = "rewrite_rules_not_admitted";
 
 /// py: `_project/project_sql_emission_cli.py:111`
 pub const KINDS: &[&str] = &["table", "query"];
@@ -1040,8 +1040,7 @@ pub fn query_capabilities(
         } else if dialect == "mysql"
             && blockers.iter().any(|b| {
                 text(at(b, "code")) == "PIE-B1003"
-                    && text(at(at(b, "subject"), "detail"))
-                        == "mysql_full_join_approved_non_support"
+                    && text(at(at(b, "subject"), "detail")) == "full_join_not_admitted"
             })
         {
             string("unsupported")
@@ -1834,7 +1833,7 @@ pub fn _emit_owner_at(
 }
 
 /// A MySQL emission with a rule set: the default's document with one more PIE-B1003 at the
-/// statement, after the contract's `inconsistent_declared_scope` and `target_release_not_reviewed`
+/// statement, after the contract's `declared_scope_conflict` and `target_release_mismatch`
 /// blockers and before every other, as rule 3a follows rules 1-3 on DuckDB and SQLite; alone for
 /// a statement the default verifies. Computed on the default's outcome, so a refused statement
 /// keeps the blockers it reports today. A rejection, or a refusal with no blocker (the recursion
@@ -1861,7 +1860,7 @@ fn _rewrites_refused(
         .take_while(|b| {
             matches!(
                 b.detail.as_str(),
-                "inconsistent_declared_scope" | "target_release_not_reviewed"
+                "declared_scope_conflict" | "target_release_mismatch"
             )
         })
         .count();

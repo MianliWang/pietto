@@ -5135,7 +5135,7 @@ fn test_a_mysql_correlated_order_and_limit_read_is_refused_before_any_route() {
     for needle in [
         "\"code\":\"PIE-B1003\"".to_owned(),
         "\"reason\":\"UNSUPPORTED_RULE\"".to_owned(),
-        "\"detail\":\"mysql_correlated_order_or_limit_read_not_admitted\"".to_owned(),
+        "\"detail\":\"correlated_read_not_admitted\"".to_owned(),
         format!("\"line\":{read_line}"),
         "\"column\":11".to_owned(),
     ] {

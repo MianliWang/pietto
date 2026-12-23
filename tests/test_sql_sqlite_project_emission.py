@@ -78,7 +78,7 @@ def test_other_targets_refuse_a_sqlite_source_as_another_family(
     details = [(b["code"], b["subject"]["detail"]) for b in blockers]
     assert status == "BLOCKED"
     assert ("PIE-B1001", "source_family_mismatch") in details
-    assert ("PIE-B1006", "negative_original_target_evidence") in details
+    assert ("PIE-B1006", "requirement_conflict") in details
 
 
 FILTERED = """query result(m: Int, t: Text | None):
@@ -180,9 +180,7 @@ def test_literal_only_input_has_no_physical_owner_and_keeps_statement_checks(
         }
         status, result = emit(tmp_path / premise["key"], body, reduced, "")
         assert status == "BLOCKED"
-        assert details(result) == [
-            ("PIE-B1004", f"{premise['key']}_declaration_missing")
-        ]
+        assert details(result) == [("PIE-B1004", f"{premise['key']}_premise_missing")]
     for limit in ("columns", "nodes"):
         limited = contract | {
             "environment": contract["environment"]
@@ -190,7 +188,7 @@ def test_literal_only_input_has_no_physical_owner_and_keeps_statement_checks(
         }
         status, result = emit(tmp_path / limit, body, limited, "")
         assert status == "BLOCKED"
-        assert details(result) == [("PIE-B1007", "generated_structure_limit")]
+        assert details(result) == [("PIE-B1007", "generated_structure_limit_exceeded")]
 
 
 @pytest.mark.parametrize("property_name", ("domain", "storage"))
@@ -207,7 +205,7 @@ def test_bytes_need_a_blob_and_a_binary_domain(
         sqlite.BLOB_HEADER,
     )
     assert status == "BLOCKED"
-    assert details(document) == [("PIE-B1002", "physical_storage_or_domain_mismatch")]
+    assert details(document) == [("PIE-B1002", "contract_storage_mismatch")]
 
 
 def test_uuid_fields_and_parameters_share_only_the_uuid_representation(
@@ -235,20 +233,18 @@ def test_uuid_fields_and_parameters_share_only_the_uuid_representation(
             sqlite.UUID_HEADER,
         )
         assert status == "BLOCKED"
-        assert details(document) == [
-            ("PIE-B1002", "physical_storage_or_domain_mismatch")
-        ]
+        assert details(document) == [("PIE-B1002", "contract_storage_mismatch")]
 
 
 @pytest.mark.parametrize(
     ("clause", "detail"),
     [
-        ("select u\n    order by u", "sqlite_order_not_admitted"),
-        ("select distinct u", "sqlite_relation_shape_not_admitted"),
-        ("select b = u < u", "sqlite_expression_not_admitted"),
-        ("select c = count(u)", "sqlite_aggregate_not_admitted"),
-        ("select n = row_number() window(order by u)", "sqlite_window_not_admitted"),
-        ("group by u\n    select u, c = count()", "sqlite_group_key_not_admitted"),
+        ("select u\n    order by u", "order_key_not_admitted"),
+        ("select distinct u", "query_shape_not_admitted"),
+        ("select b = u < u", "expression_not_admitted"),
+        ("select c = count(u)", "aggregate_not_admitted"),
+        ("select n = row_number() window(order by u)", "window_not_admitted"),
+        ("group by u\n    select u, c = count()", "group_key_not_admitted"),
     ],
 )
 def test_uuid_does_not_enable_ordering_or_grouping(
@@ -419,7 +415,7 @@ def test_a_source_that_only_a_table_reads_for_any_is_refused_at_the_any(
     (count,) = (
         b
         for b in document["blockers"]
-        if b["subject"]["detail"] == "sqlite_source_count_not_admitted"
+        if b["subject"]["detail"] == "source_count_not_admitted"
     )
     lines = (sqlite.JOINED_HEADER + "\n" + body).splitlines()
     (line,) = (n for n, text in enumerate(lines) if site in text)
@@ -455,7 +451,7 @@ def test_rule_six_stands_at_the_earliest_any_in_the_text(tmp_path: Path) -> None
     (count,) = (
         b
         for b in result["blockers"]
-        if b["subject"]["detail"] == "sqlite_source_count_not_admitted"
+        if b["subject"]["detail"] == "source_count_not_admitted"
     )
     lines = (header + "\n" + body).splitlines()
     (line,) = (n for n, text in enumerate(lines) if site in text)
@@ -592,7 +588,7 @@ def test_a_text_literal_that_spells_no_civil_value_is_refused(
         tmp_path, body + "    select:\n        id\n", contract, CIVIL_HEADER
     )
     assert status == "BLOCKED"
-    assert details(document) == [("PIE-B1003", "sqlite_expression_not_admitted")]
+    assert details(document) == [("PIE-B1003", "expression_not_admitted")]
 
 
 ANY_POSITIONS = (
@@ -609,16 +605,16 @@ ANY_POSITIONS = (
             "    where known\n    select:\n        id\n",
             False,
             {
-                "sqlite_relation_shape_not_admitted": "read sqlite.table sources or"
+                "query_shape_not_admitted": "read sqlite.table sources or"
                 " VALUES relations, directly or through tables and queries that only"
                 " rename and filter one of them or their JOIN; test any(...) over a"
                 f" sqlite.table source in {ANY_POSITIONS}. Use direct Int, Text, Bool"
                 " or Float fields for DISTINCT and ungrouped input for windows. In"
                 " qualify, compare a selected Int window with an Int literal or"
                 " parameter",
-                "sqlite_source_count_not_admitted": "read one sqlite.table source, or"
+                "source_count_not_admitted": "read one sqlite.table source, or"
                 " join sqlite.table sources",
-                "sqlite_expression_not_admitted": "use same-type comparisons, logical"
+                "expression_not_admitted": "use same-type comparisons, logical"
                 " and NULL tests, supported scalar calls or range-proved Int"
                 " arithmetic; Float arithmetic is refused. Compare a Date or Timestamp"
                 " with a Text literal that spells one value (YYYY-MM-DD, YYYY-MM-DD"
@@ -633,7 +629,7 @@ ANY_POSITIONS = (
             "    select:\n        orders.id\n",
             False,
             {
-                "sqlite_join_not_admitted": "use cross join without on, or compare"
+                "join_condition_not_admitted": "use cross join without on, or compare"
                 " fields of the same type (Int, Text, Bool, Float, Date or Timestamp)"
                 " from the new source and an earlier input, directly or through a"
                 f" relationship. Test any(...) in {ANY_POSITIONS}",
@@ -644,7 +640,7 @@ ANY_POSITIONS = (
             "    select:\n        k\n        n = count_distinct(d)\n",
             True,
             {
-                "sqlite_aggregate_not_admitted": "use count, count_distinct of an Int,"
+                "aggregate_not_admitted": "use count, count_distinct of an Int,"
                 " Text, Bool or Float field, min or max of a number, Date or Timestamp,"
                 " avg or sum of an Int, or a group test or filtered count or sum",
             },
@@ -786,7 +782,7 @@ def test_like_needs_a_lossless_literal_glob(tmp_path: Path, pattern: str) -> Non
     body = f"query result(suffix: Text):\n    from orders\n    where note like {pattern}\n    select id\n"
     status, document = emit(tmp_path, body)
     assert status == "BLOCKED"
-    assert details(document) == [("PIE-B1003", "sqlite_expression_not_admitted")]
+    assert details(document) == [("PIE-B1003", "expression_not_admitted")]
 
 
 def test_suffix_and_like_read_the_subject_once_per_call(tmp_path: Path) -> None:
@@ -842,7 +838,7 @@ def test_a_replacement_read_twice_holds_no_other_one(tmp_path: Path) -> None:
     status, document = emit(tmp_path / "read twice", body.format(value))
     assert (status, details(document)) == (
         "BLOCKED",
-        [("PIE-B1003", "sqlite_expression_not_admitted")],
+        [("PIE-B1003", "expression_not_admitted")],
     )
 
 
@@ -885,7 +881,7 @@ def test_joined_string_agg_keeps_both_inputs_and_requires_a_literal_separator(
         sqlite.JOINED_HEADER,
     )
     assert status == "BLOCKED" and "sql" not in document
-    assert details(document) == [("PIE-B1003", "sqlite_aggregate_not_admitted")]
+    assert details(document) == [("PIE-B1003", "aggregate_not_admitted")]
 
 
 def test_the_document_numbers_and_describes_each_value(tmp_path: Path) -> None:
@@ -1047,19 +1043,19 @@ def _contract(change: str) -> dict[str, Any]:
 @pytest.mark.parametrize(
     ("change", "expected"),
     [
-        ("release", [("PIE-B1003", "target_release_not_reviewed")]),
-        ("identifier_case", [("PIE-B1003", "premise_not_admitted_on_target")]),
-        ("operators", [("PIE-B1004", "operator_environment_declaration_missing")]),
-        ("protocol", [("PIE-B1005", "parameter_protocol_declaration_mismatch")]),
-        ("columns", [("PIE-B1007", "generated_structure_limit")]),
+        ("release", [("PIE-B1003", "target_release_mismatch")]),
+        ("identifier_case", [("PIE-B1003", "premise_not_admitted")]),
+        ("operators", [("PIE-B1004", "operator_environment_premise_missing")]),
+        ("protocol", [("PIE-B1005", "parameter_protocol_premise_mismatch")]),
+        ("columns", [("PIE-B1007", "generated_structure_limit_exceeded")]),
         ("namespace", [("PIE-B1001", "source_identifier_unrepresentable")]),
-        ("mismatch", [("PIE-B1001", "sqlite_table_name_mismatch")]),
-        ("row_domain", [("PIE-B1001", "row_domain_matches_declaration_required")]),
-        ("encoding", [("PIE-B1005", "client_encoding_mismatch")]),
-        ("folded", [("PIE-B1001", "column_identifier_unrepresentable_or_colliding")]),
-        ("nullable", [("PIE-B1002", "nullability_mismatch")]),
-        ("storage", [("PIE-B1002", "physical_storage_or_domain_mismatch")]),
-        ("collation", [("PIE-B1002", "physical_storage_or_domain_mismatch")]),
+        ("mismatch", [("PIE-B1001", "contract_relation_mismatch")]),
+        ("row_domain", [("PIE-B1001", "row_domain_premise_missing")]),
+        ("encoding", [("PIE-B1005", "client_encoding_premise_mismatch")]),
+        ("folded", [("PIE-B1001", "column_identifier_unrepresentable")]),
+        ("nullable", [("PIE-B1002", "contract_nullability_mismatch")]),
+        ("storage", [("PIE-B1002", "contract_storage_mismatch")]),
+        ("collation", [("PIE-B1002", "contract_storage_mismatch")]),
     ],
 )
 def test_contract_refusals(
@@ -1074,14 +1070,14 @@ def test_contract_refusals(
     [
         (
             "query result:\n    from orders\n    select distinct:\n        nothing = note is None\n",
-            [("PIE-B1003", "sqlite_relation_shape_not_admitted", 12)],
+            [("PIE-B1003", "query_shape_not_admitted", 12)],
         ),
         (
             "query result:\n    let recent:\n        from orders\n"
             "        select:\n            id\n        order by id\n"
             "    from orders\n    select:\n        id\n"
             "        recent_orders = collect recent\n",
-            [("PIE-B1003", "sqlite_relation_shape_not_admitted", 16)],
+            [("PIE-B1003", "query_shape_not_admitted", 16)],
         ),
         (
             "query result:\n    from orders\n    where amount + 1 > 3\n"
@@ -1091,14 +1087,14 @@ def test_contract_refusals(
         (
             "query result:\n    from orders\n    where price > 1\n"
             "    select:\n        id\n",
-            [("PIE-B1003", "sqlite_expression_not_admitted", 12)],
+            [("PIE-B1003", "expression_not_admitted", 12)],
         ),
         # Rule 9b sorts after rule 9 and before rule 10, wherever its site.
         (
             "query result(p: Int):\n    from orders\n    select:\n"
             "        v = amount + 1\n        w = p + 1\n",
             [
-                ("PIE-B1003", "sqlite_expression_not_admitted", 14),
+                ("PIE-B1003", "expression_not_admitted", 14),
                 ("PIE-B1004", "int_arithmetic_range_proof_missing", 13),
             ],
         ),
@@ -1115,9 +1111,9 @@ def test_contract_refusals(
             "query result:\n    from orders\n    let d = amount\n"
             "    select:\n        c = count(d + 1)\n",
             [
-                ("PIE-B1003", "sqlite_relation_shape_not_admitted", 12),
-                ("PIE-B1003", "sqlite_expression_not_admitted", 14),
-                ("PIE-B1003", "sqlite_aggregate_not_admitted", 14),
+                ("PIE-B1003", "query_shape_not_admitted", 12),
+                ("PIE-B1003", "expression_not_admitted", 14),
+                ("PIE-B1003", "aggregate_not_admitted", 14),
             ],
         ),
         (
@@ -1125,38 +1121,38 @@ def test_contract_refusals(
             "    select:\n        note\n        c = count() + 1\n"
             "        t = sum(amount)\n",
             [
-                ("PIE-B1003", "sqlite_expression_not_admitted", 16),
-                ("PIE-B1003", "sqlite_aggregate_not_admitted", 16),
-                ("PIE-B1003", "sqlite_projection_not_admitted", 16),
-                ("PIE-B1004", "sum_int_aggregate_range_proof_missing", 17),
+                ("PIE-B1003", "expression_not_admitted", 16),
+                ("PIE-B1003", "aggregate_not_admitted", 16),
+                ("PIE-B1003", "select_expression_not_admitted", 16),
+                ("PIE-B1004", "sum_range_proof_missing", 17),
             ],
         ),
         (
             "query result:\n    from orders\n    group by:\n        note\n"
             "    select:\n        note\n        d = abs(max(id))\n",
             [
-                ("PIE-B1003", "sqlite_expression_not_admitted", 16),
-                ("PIE-B1003", "sqlite_aggregate_not_admitted", 16),
-                ("PIE-B1003", "sqlite_projection_not_admitted", 16),
+                ("PIE-B1003", "expression_not_admitted", 16),
+                ("PIE-B1003", "aggregate_not_admitted", 16),
+                ("PIE-B1003", "select_expression_not_admitted", 16),
             ],
         ),
         (
             "query result:\n    from orders\n    group by:\n        note\n"
             "    select:\n        note\n        a = avg(price)\n"
             "        d = count_distinct(price)\n        s = sum(price)\n",
-            [("PIE-B1003", "sqlite_aggregate_not_admitted", 16)],
+            [("PIE-B1003", "aggregate_not_admitted", 16)],
         ),
         (
             "query result:\n    from orders\n    select:\n        id\n"
             '        m = matches(note, "a")\n',
-            [("PIE-B1003", "sqlite_expression_not_admitted", 14)],
+            [("PIE-B1003", "expression_not_admitted", 14)],
         ),
         # A `let` that renames a GROUP BY field passes `check --project`, and
         # SQLite emission admits no `let` stage.
         (
             "query result:\n    from orders\n    let who = note\n    group by note\n"
             "    select:\n        who\n        n = count()\n",
-            [("PIE-B1003", "sqlite_relation_shape_not_admitted", 12)],
+            [("PIE-B1003", "query_shape_not_admitted", 12)],
         ),
     ],
 )
@@ -1327,7 +1323,7 @@ def test_sum_needs_an_int_range_on_one_side_of_zero(
     (blocker,) = document["blockers"]
     assert (blocker["code"], blocker["subject"]["detail"]) == (
         "PIE-B1004",
-        "sum_int_aggregate_range_proof_missing",
+        "sum_range_proof_missing",
     )
     assert blocker["location"]["line"] == 16
     assert blocker["suggestion"] == (
@@ -1347,7 +1343,7 @@ def test_a_sum_over_an_unfitting_field_has_no_range_rule(tmp_path: Path) -> None
     status, refused = emit(tmp_path, body, document)
     assert (status, details(refused)) == (
         "BLOCKED",
-        [("PIE-B1002", "physical_storage_or_domain_mismatch")],
+        [("PIE-B1002", "contract_storage_mismatch")],
     )
 
 
@@ -1489,7 +1485,7 @@ def test_int_arithmetic_needs_every_bound_inside_signed_64_bits(
         (
             "sum(amount - id)",
             ROOT,
-            [("PIE-B1004", "sum_int_aggregate_range_proof_missing")],
+            [("PIE-B1004", "sum_range_proof_missing")],
         ),
         # Each row's argument too: SQLite sums a REAL without an error.
         (
@@ -1550,9 +1546,7 @@ def test_sum_uses_non_null_unique_key_domains_for_all_partial_sums(
         status, result = emit(tmp_path / name, body, document, header)
         assert status == ("VERIFIED" if ok else "BLOCKED"), result
         if not ok:
-            assert details(result) == [
-                ("PIE-B1004", "sum_int_aggregate_range_proof_missing")
-            ]
+            assert details(result) == [("PIE-B1004", "sum_range_proof_missing")]
 
 
 @pytest.mark.parametrize(
@@ -1572,9 +1566,7 @@ def test_sum_sign_proof_uses_the_same_field_and_only_required_filters(
     status, document = emit(tmp_path, body)
     assert status == ("VERIFIED" if allowed else "BLOCKED"), document
     if not allowed:
-        assert details(document) == [
-            ("PIE-B1004", "sum_int_aggregate_range_proof_missing")
-        ]
+        assert details(document) == [("PIE-B1004", "sum_range_proof_missing")]
 
 
 def test_a_self_join_keeps_the_two_field_ranges_independent(tmp_path: Path) -> None:
@@ -1611,7 +1603,7 @@ def test_arithmetic_outside_the_tier_is_rule_9(tmp_path: Path, value: str) -> No
     status, document = emit(tmp_path, body + f"        v = {value}\n")
     assert (status, details(document)) == (
         "BLOCKED",
-        [("PIE-B1003", "sqlite_expression_not_admitted")],
+        [("PIE-B1003", "expression_not_admitted")],
     )
 
 
@@ -1625,7 +1617,7 @@ def test_arithmetic_over_an_unfitting_field_has_no_range_rule(tmp_path: Path) ->
     status, refused = emit(tmp_path, body, document)
     assert (status, details(refused)) == (
         "BLOCKED",
-        [("PIE-B1002", "physical_storage_or_domain_mismatch")],
+        [("PIE-B1002", "contract_storage_mismatch")],
     )
 
 
@@ -1704,27 +1696,27 @@ def test_windows_over_one_source_emit_their_sql(tmp_path: Path) -> None:
         # and exclusions are rule 5b.
         (
             "        r = avg(price) window()\n",
-            [("PIE-B1003", "sqlite_window_not_admitted", 15)],
+            [("PIE-B1003", "window_not_admitted", 15)],
         ),
         (
             "        r = avg(amount) window(order by id rows between 1 preceding and current row)\n",
-            [("PIE-B1003", "sqlite_window_not_admitted", 15)],
+            [("PIE-B1003", "window_not_admitted", 15)],
         ),
         # With no key, `count()` counts rows in their scan order in any
         # frame but the default (D78.16).
         (
             "        r = count() window(rows between 1 preceding and current row)\n",
-            [("PIE-B1003", "sqlite_window_not_admitted", 15)],
+            [("PIE-B1003", "window_not_admitted", 15)],
         ),
         (
             "        r = max(id) window(order by id range between 1 preceding"
             " and current row)\n",
-            [("PIE-B1003", "sqlite_window_not_admitted", 15)],
+            [("PIE-B1003", "window_not_admitted", 15)],
         ),
         (
             "        r = count() window(order by id rows between 1 preceding"
             " and current row exclude current row)\n",
-            [("PIE-B1003", "sqlite_window_not_admitted", 15)],
+            [("PIE-B1003", "window_not_admitted", 15)],
         ),
         # A sliding sum is rule 5c even over a one-sided range, and a mixed
         # range is rule 35 at the window.
@@ -1733,11 +1725,11 @@ def test_windows_over_one_source_emit_their_sql(tmp_path: Path) -> None:
             " and current row)\n"
             "        t = sum(id) window(order by id rows between current row"
             " and unbounded following)\n",
-            [("PIE-B1003", "sqlite_window_sum_frame_not_admitted", 15)],
+            [("PIE-B1003", "window_sum_frame_not_admitted", 15)],
         ),
         (
             "        s = sum(amount) window(order by id)\n",
-            [("PIE-B1004", "sum_int_aggregate_range_proof_missing", 15)],
+            [("PIE-B1004", "sum_range_proof_missing", 15)],
         ),
     ],
 )
@@ -1761,9 +1753,9 @@ def test_window_refusals_at_their_first_site(
             "    group by:\n        note\n    select:\n        note\n"
             "        c = count()\n        r = rank() window(order by note)\n",
             [
-                ("PIE-B1003", "sqlite_relation_shape_not_admitted"),
-                ("PIE-B1003", "sqlite_window_not_admitted"),
-                ("PIE-B1003", "sqlite_projection_not_admitted"),
+                ("PIE-B1003", "query_shape_not_admitted"),
+                ("PIE-B1003", "window_not_admitted"),
+                ("PIE-B1003", "select_expression_not_admitted"),
             ],
         ),
         # A window that reads no key or argument is still over grouped rows.
@@ -1771,20 +1763,20 @@ def test_window_refusals_at_their_first_site(
             "    group by:\n        note\n    select:\n        note\n"
             "        k = count()\n        c = count() window()\n",
             [
-                ("PIE-B1003", "sqlite_relation_shape_not_admitted"),
-                ("PIE-B1003", "sqlite_window_not_admitted"),
-                ("PIE-B1003", "sqlite_projection_not_admitted"),
+                ("PIE-B1003", "query_shape_not_admitted"),
+                ("PIE-B1003", "window_not_admitted"),
+                ("PIE-B1003", "select_expression_not_admitted"),
             ],
         ),
         (
             "    select:\n        id\n        r = row_number() window(order by id)\n"
             "    qualify r < 3 and r > 1\n",
-            [("PIE-B1003", "sqlite_relation_shape_not_admitted")],
+            [("PIE-B1003", "query_shape_not_admitted")],
         ),
         (
             "    select:\n        id\n        r = row_number() window(order by id)\n"
             "    qualify r < 3\n    order by note\n",
-            [("PIE-B1003", "sqlite_relation_shape_not_admitted")],
+            [("PIE-B1003", "query_shape_not_admitted")],
         ),
     ],
 )
@@ -1837,7 +1829,7 @@ def test_a_window_needs_the_operator_environment(tmp_path: Path) -> None:
     status, document = emit(tmp_path, body, _contract("operators"))
     assert (status, details(document)) == (
         "BLOCKED",
-        [("PIE-B1004", "operator_environment_declaration_missing")],
+        [("PIE-B1004", "operator_environment_premise_missing")],
     )
 
 
@@ -1849,9 +1841,9 @@ def test_field_and_parameter_types_outside_the_tier(tmp_path: Path) -> None:
     assert (status, details(document)) == (
         "BLOCKED",
         [
-            ("PIE-B1003", "sqlite_field_type_not_admitted"),
-            ("PIE-B1003", "sqlite_parameter_not_admitted"),
-            ("PIE-B1002", "physical_storage_or_domain_mismatch"),
+            ("PIE-B1003", "field_type_not_admitted"),
+            ("PIE-B1003", "parameter_not_admitted"),
+            ("PIE-B1002", "contract_storage_mismatch"),
         ],
     )
 
@@ -1862,15 +1854,15 @@ def test_field_and_parameter_types_outside_the_tier(tmp_path: Path) -> None:
         # A Decimal quotient has no type, so the statement has no plan.
         (
             "    where price / 2 > price\n    select:\n        id\n",
-            [("PIE-B1003", "sqlite_relation_shape_not_admitted")],
+            [("PIE-B1003", "query_shape_not_admitted")],
         ),
         (
             "    select:\n        a = avg(price)\n",
             [
-                ("PIE-B1003", "sqlite_field_type_not_admitted"),
-                ("PIE-B1003", "sqlite_aggregate_not_admitted"),
+                ("PIE-B1003", "field_type_not_admitted"),
+                ("PIE-B1003", "aggregate_not_admitted"),
                 # The fixture's contract keeps `price` stored as a Float.
-                ("PIE-B1002", "physical_storage_or_domain_mismatch"),
+                ("PIE-B1002", "contract_storage_mismatch"),
             ],
         ),
     ],
@@ -1896,9 +1888,9 @@ def test_unrelated_refusals_stay_beside_the_sqlite_ones(tmp_path: Path) -> None:
     assert (status, details(document)) == (
         "BLOCKED",
         [
-            ("PIE-B1003", "literal_policy_not_admitted_on_target"),
+            ("PIE-B1003", "literal_policy_not_admitted"),
             ("PIE-B1004", "int_arithmetic_range_proof_missing"),
-            ("PIE-B1001", "sqlite_table_name_mismatch"),
+            ("PIE-B1001", "contract_relation_mismatch"),
         ],
     )
 
@@ -1910,7 +1902,7 @@ def test_a_source_of_another_family_and_contract_schema_errors(
     status, document = emit(tmp_path / "family", sqlite.PROJECTION, header=header)
     assert status == "BLOCKED"
     assert ("PIE-B1001", "source_family_mismatch") in details(document)
-    assert ("PIE-B1006", "negative_original_target_evidence") in details(document)
+    assert ("PIE-B1006", "requirement_conflict") in details(document)
     duplicate = sqlite.contract()
     duplicate["sources"][0]["fields"][2]["column"] = "id"
     # An exact duplicate column, and a DuckDB contract whose target, scan and
@@ -2224,16 +2216,16 @@ def test_join_refusals_at_their_first_site(
     status, document = emit(tmp_path, body, joined_contract(), JOINED_HEADER)
     assert status == "BLOCKED", document
     rules = {
-        "sqlite_relation_shape_not_admitted": 5,
-        "sqlite_source_count_not_admitted": 6,
-        "sqlite_join_not_admitted": 5.1,
-        "sqlite_window_not_admitted": 5.2,
-        "sqlite_expression_not_admitted": 9,
+        "query_shape_not_admitted": 5,
+        "source_count_not_admitted": 6,
+        "join_condition_not_admitted": 5.1,
+        "window_not_admitted": 5.2,
+        "expression_not_admitted": 9,
         "int_arithmetic_range_proof_missing": 9.2,
-        "sqlite_aggregate_not_admitted": 10,
-        "sqlite_group_key_not_admitted": 12,
-        "sqlite_order_not_admitted": 13,
-        "sum_int_aggregate_range_proof_missing": 35,
+        "aggregate_not_admitted": 10,
+        "group_key_not_admitted": 12,
+        "order_key_not_admitted": 13,
+        "sum_range_proof_missing": 35,
     }
     assert [
         (rules[b["subject"]["detail"]], b["location"]["line"])
@@ -2258,13 +2250,13 @@ def test_a_joined_source_passes_the_source_rules(tmp_path: Path) -> None:
     assert ("PIE-B1001", "source_family_mismatch") in details(document)
     body = GROUPED_JOIN.replace("a = avg(orders.amount)", "a = sum(orders.amount)")
     status, document = emit(tmp_path / "c", body, joined_contract(), JOINED_HEADER)
-    assert details(document) == [("PIE-B1004", "sum_int_aggregate_range_proof_missing")]
+    assert details(document) == [("PIE-B1004", "sum_range_proof_missing")]
     contract = joined_contract()
     contract["sources"][1]["fields"][1]["representation"]["domain"]["collation"] = (
         "NOCASE"
     )
     status, document = emit(tmp_path / "d", LEFT_JOIN, contract, JOINED_HEADER)
-    assert details(document) == [("PIE-B1002", "physical_storage_or_domain_mismatch")]
+    assert details(document) == [("PIE-B1002", "contract_storage_mismatch")]
 
 
 @pytest.mark.parametrize(
@@ -2272,7 +2264,7 @@ def test_a_joined_source_passes_the_source_rules(tmp_path: Path) -> None:
     [
         (0, "v = c.id + 1", [("PIE-B1004", "int_arithmetic_range_proof_missing")]),
         (1, "v = c.id + 1", []),
-        (0, "s = sum(c.id)", [("PIE-B1004", "sum_int_aggregate_range_proof_missing")]),
+        (0, "s = sum(c.id)", [("PIE-B1004", "sum_range_proof_missing")]),
         (1, "s = sum(c.id)", []),
     ],
 )
@@ -2303,7 +2295,7 @@ def test_a_join_needs_the_operator_environment(tmp_path: Path) -> None:
         e for e in document["environment"] if e["key"] != "operator_environment"
     ]
     status, found = emit(tmp_path, CHAINED_JOIN, document, JOINED_HEADER)
-    assert details(found) == [("PIE-B1004", "operator_environment_declaration_missing")]
+    assert details(found) == [("PIE-B1004", "operator_environment_premise_missing")]
 
 
 @pytest.mark.parametrize("joins", [63, 64])
@@ -2318,7 +2310,9 @@ def test_a_statement_joins_at_most_64_inputs(tmp_path: Path, joins: int) -> None
     if joins < 64:
         assert status == "VERIFIED"
     else:
-        assert details(document) == [("PIE-B1007", "generated_structure_limit")]
+        assert details(document) == [
+            ("PIE-B1007", "generated_structure_limit_exceeded")
+        ]
 
 
 @pytest.mark.parametrize(

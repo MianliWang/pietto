@@ -591,28 +591,28 @@ pub fn chain_problem(
     family: &str,
 ) -> Option<(&'static str, &'static str)> {
     let Some((signs, leaf)) = original_chain(ast, plan, reference) else {
-        return Some(("PIE-B1003", "scalar_expression_not_in_literal_sign_domain"));
+        return Some(("PIE-B1003", "sign_operand_not_admitted"));
     };
     let tag = match tag_of(ast, &leaf) {
         Some(tag) if signs.is_empty() || matches!(tag, "Int" | "Float") => tag,
-        _ => return Some(("PIE-B1003", "literal_type_or_sign_context_not_supported")),
+        _ => return Some(("PIE-B1003", "literal_context_not_admitted")),
     };
     if typed_null(ast, &leaf) {
-        return (!signs.is_empty()).then_some(("PIE-B1003", "typed_null_sign_not_admitted"));
+        return (!signs.is_empty()).then_some(("PIE-B1003", "null_sign_not_admitted"));
     }
     let mut value = leaf.literal_value(ast);
     if !value_valid(tag, &value, family) {
-        return Some(("PIE-B1002", "literal_leaf_representation"));
+        return Some(("PIE-B1002", "literal_unrepresentable"));
     }
     for sign in signs.iter().rev() {
         if tag_of(ast, sign) != Some(tag) {
-            return Some(("PIE-B1002", "unary_logical_type_mismatch"));
+            return Some(("PIE-B1002", "internal_unary_logical_type_mismatch"));
         }
         if sign.operator(ast) == Some("-") {
             value = negated(&value).expect("an Int or Float operand");
         }
         if !value_valid(tag, &value, family) {
-            return Some(("PIE-B1002", "unary_result_representation"));
+            return Some(("PIE-B1002", "unary_result_unrepresentable"));
         }
     }
     None

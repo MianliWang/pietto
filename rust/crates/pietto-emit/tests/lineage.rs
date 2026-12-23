@@ -349,7 +349,7 @@ fn every_target_refuses_a_plan_that_differs_from_its_lineage() {
             r#""code":"PIE-B1008""#,
             r#""detail":"internal_lineage_mismatch""#,
             r#""line":6"#,
-            "Please report this code and detail",
+            "report this code and the whole detail",
         ] {
             assert!(document.contains(part), "{family}: {part} in {document}");
         }

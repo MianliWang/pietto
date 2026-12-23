@@ -88,7 +88,7 @@ object is indented here for readability.
     "blockers": [
       {
         "code": "PIE-B1003",
-        "detail": "mysql_full_join_approved_non_support",
+        "detail": "full_join_not_admitted",
         "location": {
           "path": "main.pietto",
           "line": 7,
@@ -116,9 +116,9 @@ contract or a project root that the system cannot open can leave it
 cases give `INPUT_REJECTED`.
 
 `sql_emission.limitation` is `null` for `VERIFIED`. It is `unsupported` if any
-blocker pairs `PIE-B1003` with `mysql_full_join_approved_non_support`.
+blocker pairs `PIE-B1003` with `full_join_not_admitted`.
 Every other refusal gives `unknown`, including the same code with
-`target_release_not_reviewed`. This distinction keeps a lack of evidence,
+`target_release_mismatch`. This distinction keeps a lack of evidence,
 such as a missing source mapping, separate from an explicit target exclusion.
 
 Each array preserves order and repeated occurrences, including when several

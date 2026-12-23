@@ -8923,14 +8923,14 @@ pub fn _list_operation(
     use crate::_project::project_sql_emission_ast::SQLSymbol;
     let family = request.family.as_str();
     if family != "postgres" {
-        return Err(("PIE-B1003", "list_operation_not_admitted_on_target"));
+        return Err(("PIE-B1003", "list_operation_not_admitted"));
     }
     let read = match scoped(columns, &list.port) {
         Some(Scoped::Nested(read)) if !read.arrays.is_empty() => read.clone(),
-        _ => return Err(("PIE-B1001", "list_read_outside_stage_scope")),
+        _ => return Err(("PIE-B1001", "internal_list_read_outside_stage_scope")),
     };
     let int8 = dict(&[("kind", "pg_int8")]);
-    let drift = ("PIE-B1002", "list_operation_type_drift");
+    let drift = ("PIE-B1002", "internal_list_operation_type_drift");
     let node = |operation: &str, symbol, operands, realization| {
         std::sync::Arc::new(SQLListOperation {
             original: expression.clone().into(),
@@ -9052,16 +9052,16 @@ pub fn element_reference(
     nullable: &crate::py::BoolOrStr,
 ) -> Result<RowValue, Problem> {
     let Some(operation) = operation.filter(|operation| operation.symbol.is_some()) else {
-        return Err(("PIE-B1001", "element_read_outside_list_scope"));
+        return Err(("PIE-B1001", "internal_element_read_outside_list_scope"));
     };
     let column = list_element_column(operation, position);
     let mut realization = column.realization().clone();
     if realization.tag != tag {
-        return Err(("PIE-B1002", "element_read_logical_type_drift"));
+        return Err(("PIE-B1002", "internal_element_read_logical_type_drift"));
     }
     if realization.nullable != *nullable {
         if *nullable != crate::py::BoolOrStr::Bool(true) {
-            return Err(("PIE-B1002", "element_read_null_drift"));
+            return Err(("PIE-B1002", "internal_element_read_null_drift"));
         }
         realization = with_nullable(&realization, crate::py::BoolOrStr::Bool(true));
     }
@@ -10178,10 +10178,10 @@ pub fn build_row_value(
         .ok()
         .and_then(|position| plan.expressions.get(position))
     else {
-        return Err(("PIE-B1008", "expression_reference_outside_plan"));
+        return Err(("PIE-B1008", "internal_expression_reference_outside_plan"));
     };
     if !Arc::ptr_eq(expression.r#ref(), reference) {
-        return Err(("PIE-B1008", "expression_reference_identity"));
+        return Err(("PIE-B1008", "internal_expression_reference_identity"));
     }
     if parameters::original_chain(ast, &plan, reference).is_some() {
         if let Some(problem) = parameters::chain_problem(ast, &plan, reference, family) {
@@ -10214,10 +10214,10 @@ pub fn build_row_value(
                 matches!(&r#use.parameter, Some(Parameter::Project(p)) if Arc::ptr_eq(p, &read.parameter))
             });
         let Some(r#use) = r#use else {
-            return Err(("PIE-B1008", "native_occurrence_allocation"));
+            return Err(("PIE-B1008", "internal_native_occurrence_allocation"));
         };
         let Some(BoolOrStr::Bool(nullable)) = value_nullable(expression) else {
-            return Err(("PIE-B1004", "expression_logical_type_evidence_missing"));
+            return Err(("PIE-B1004", "expression_type_missing"));
         };
         let realization = parameter_realization(
             family,
@@ -10236,7 +10236,7 @@ pub fn build_row_value(
         })));
     }
     let (Some(tag), Some(nullable)) = (value_tag(expression), value_nullable(expression)) else {
-        return Err(("PIE-B1004", "expression_logical_type_evidence_missing"));
+        return Err(("PIE-B1004", "expression_type_missing"));
     };
     let tag = tag.as_str();
     if reference_type.is_type_of(expression)
@@ -10247,13 +10247,13 @@ pub fn build_row_value(
         let port = crate::_project::project_sql_emission_scopes::expression_port(expression)
             .expect("expression.port");
         let column = match scoped(columns, port) {
-            None => return Err(("PIE-B1001", "reference_outside_stage_scope")),
+            None => return Err(("PIE-B1001", "internal_reference_outside_stage_scope")),
             Some(Scoped::Column(column)) => column,
             Some(_) => panic!("AttributeError: the scope entry at a port has no realization"),
         };
         let realization = column.realization();
         if realization.tag != tag || realization.nullable != nullable {
-            return Err(("PIE-B1002", "reference_logical_type_or_null_drift"));
+            return Err(("PIE-B1002", "internal_reference_logical_type_or_null_drift"));
         }
         return Ok(RowValue::SQLStageReference(Arc::new(SQLStageReference {
             original: expression.clone().into(),
@@ -10270,7 +10270,7 @@ pub fn build_row_value(
         | PlanExpr::ProjectSQLMatchReference(_)
         | PlanExpr::ProjectSQLResultReference(_)
         | PlanExpr::ProjectSQLWindowReference(_) => {
-            Err(("PIE-B1001", "reference_outside_its_admitted_scope"))
+            Err(("PIE-B1001", "internal_reference_outside_its_admitted_scope"))
         }
         PlanExpr::ProjectSQLUnary(unary) => {
             let operator = ast.get(unary.expression).operator.as_str();
@@ -10278,7 +10278,7 @@ pub fn build_row_value(
                 let operand = build(&unary.operand, uses)?;
                 let inner = realization_of(ast, &operand, family);
                 if tag != "Bool" || inner.tag != "Bool" || !kind_is(&inner.domain, "bool01") {
-                    return Err(("PIE-B1003", "unary_not_requires_bool_operand"));
+                    return Err(("PIE-B1003", "not_operand_type_mismatch"));
                 }
                 return Ok(operation(
                     expression,
@@ -10295,7 +10295,7 @@ pub fn build_row_value(
             let operands = std::slice::from_ref(&operand);
             if tag == "Decimal" && inner.tag == "Decimal" && extended_expressions(family) {
                 if _decimal_parameters(family, &inner).is_none() {
-                    return Err(("PIE-B1004", "decimal_source_carrier_missing"));
+                    return Err(("PIE-B1004", "decimal_field_storage_missing"));
                 }
                 let realization = with_nullable(&inner, nullable);
                 return Ok(operation(expression, "sign", vec![operand], realization));
@@ -10304,11 +10304,11 @@ pub fn build_row_value(
                 let mysql = family == "mysql"
                     && mysql_float_arithmetic_cell(ast, &plan, expression, operands);
                 let checked = float_sign(family, &inner, &nullable, mysql)
-                    .ok_or(("PIE-B1003", "unary_sign_requires_int_operand"))?;
+                    .ok_or(("PIE-B1003", "sign_operand_type_mismatch"))?;
                 return Ok(operation(expression, "sign", vec![operand], checked));
             }
             if tag != "Int" || inner.tag != "Int" {
-                return Err(("PIE-B1003", "unary_sign_requires_int_operand"));
+                return Err(("PIE-B1003", "sign_operand_type_mismatch"));
             }
             let (low, high) =
                 proven_int_bounds(&inner).ok_or(("PIE-B1004", "int_range_proof_missing"))?;
@@ -10319,13 +10319,13 @@ pub fn build_row_value(
             };
             let mysql = family == "mysql" && mysql_checked_cell(ast, &plan, expression, operands);
             let checked = _unary_int(family, &inner, low, high, &nullable, mysql)
-                .ok_or(("PIE-B1002", "unary_result_outside_physical_range"))?;
+                .ok_or(("PIE-B1002", "unary_result_out_of_range"))?;
             Ok(operation(expression, "sign", vec![operand], checked))
         }
         PlanExpr::ProjectSQLIsNull(test) => {
             let operand = build(&test.value, uses)?;
             if tag != "Bool" || nullable != bool_false {
-                return Err(("PIE-B1002", "null_test_result_not_non_null_bool"));
+                return Err(("PIE-B1002", "internal_null_test_result_not_non_null_bool"));
             }
             Ok(operation(
                 expression,
@@ -10416,7 +10416,7 @@ pub fn build_row_value(
         PlanExpr::ProjectSQLCapturedField(field) => {
             // An inline let's scope carries each capture record's outer row; a captured field
             // may be typed wider (nullable) than the outer column.
-            const OUTSIDE: Problem = ("PIE-B1001", "captured_field_outside_scope");
+            const OUTSIDE: Problem = ("PIE-B1001", "internal_captured_field_outside_scope");
             let Some(Scoped::Capture(scope)) = scoped(columns, &field.capture) else {
                 return Err(OUTSIDE);
             };
@@ -10436,11 +10436,11 @@ pub fn build_row_value(
             };
             let mut realization = column.realization().clone();
             if realization.tag != tag {
-                return Err(("PIE-B1002", "captured_field_logical_type_drift"));
+                return Err(("PIE-B1002", "internal_captured_field_logical_type_drift"));
             }
             if realization.nullable != nullable {
                 if nullable != BoolOrStr::Bool(true) || realization.nullable != bool_false {
-                    return Err(("PIE-B1002", "captured_field_null_drift"));
+                    return Err(("PIE-B1002", "internal_captured_field_null_drift"));
                 }
                 realization = with_nullable(&realization, BoolOrStr::Bool(true));
             }
@@ -10455,7 +10455,7 @@ pub fn build_row_value(
             )))
         }
         PlanExpr::ProjectSQLAnyReference(any) => {
-            const LEXICAL: Problem = ("PIE-B1001", "any_reference_outside_lexical_scope");
+            const LEXICAL: Problem = ("PIE-B1001", "internal_any_reference_outside_lexical_scope");
             let column = match &any.r#use {
                 None => match any.port.as_ref().and_then(|port| scoped(columns, port)) {
                     Some(Scoped::Column(column)) => Some(column.clone()),
@@ -10477,11 +10477,14 @@ pub fn build_row_value(
                 }
             };
             let Some(column) = column else {
-                return Err(("PIE-B1001", "any_reference_outside_input_scope"));
+                return Err(("PIE-B1001", "internal_any_reference_outside_input_scope"));
             };
             let realization = column.realization().clone();
             if realization.tag != tag || realization.nullable != nullable {
-                return Err(("PIE-B1002", "any_reference_logical_type_or_null_drift"));
+                return Err((
+                    "PIE-B1002",
+                    "internal_any_reference_logical_type_or_null_drift",
+                ));
             }
             Ok(RowValue::SQLStageReference(Arc::new(SQLStageReference {
                 original: expression.clone().into(),
@@ -10503,10 +10506,10 @@ pub fn build_row_value(
                 _ => unreachable!(),
             };
             let Some(target) = scoped_target(columns, r#use) else {
-                return Err(("PIE-B1001", "expression_block_use_outside_scope"));
+                return Err(("PIE-B1001", "internal_expression_block_use_outside_scope"));
             };
             if tag != "Bool" || nullable != bool_false {
-                return Err(("PIE-B1002", "existence_result_not_non_null_bool"));
+                return Err(("PIE-B1002", "internal_existence_result_not_non_null_bool"));
             }
             let mut predicate = None;
             if let PlanExpr::ProjectSQLAny(any) = expression {
@@ -10525,7 +10528,7 @@ pub fn build_row_value(
                     &PlanCells::new(),
                 )?;
                 if realization_of(ast, &value, family).tag != "Bool" {
-                    return Err(("PIE-B1003", "any_predicate_requires_bool"));
+                    return Err(("PIE-B1003", "any_predicate_type_mismatch"));
                 }
                 predicate = Some(value);
             }
@@ -10543,11 +10546,11 @@ pub fn build_row_value(
             // One named output of the read producer; no row reads NULL, and more than one
             // row is the database's own runtime error.
             let Some(target) = scoped_target(columns, &scalar.r#use) else {
-                return Err(("PIE-B1001", "expression_block_use_outside_scope"));
+                return Err(("PIE-B1001", "internal_expression_block_use_outside_scope"));
             };
             let column = target.r#use.edge.column;
             let Some(read) = column.and_then(|column| block_column(target, column)) else {
-                return Err(("PIE-B1001", "scalar_read_column_not_realized"));
+                return Err(("PIE-B1001", "internal_scalar_read_column_missing"));
             };
             let realization = scalar_read_realization(&read.1);
             if realization.tag != tag || nullable != BoolOrStr::Bool(true) {
@@ -10588,7 +10591,7 @@ pub fn build_row_value(
         PlanExpr::ProjectSQLElementReference(element) => {
             _element_reference(columns, expression, element, tag, &nullable)
         }
-        _ => Err(("PIE-B1003", "row_expression_not_admitted_in_slice6")),
+        _ => Err(("PIE-B1003", "expression_not_admitted")),
     }
 }
 
@@ -11249,10 +11252,10 @@ pub fn resolved_binary_realization(
         && mysql_division_law(left, right);
     if LOGICAL.contains(&operator) {
         if tag != "Bool" || left.tag != "Bool" || right.tag != "Bool" {
-            return Err(("PIE-B1003", "logical_operands_require_bool"));
+            return Err(("PIE-B1003", "logical_operand_type_mismatch"));
         }
         if !kind_is(&left.domain, "bool01") || !kind_is(&right.domain, "bool01") {
-            return Err(("PIE-B1002", "logical_operand_outside_bool_domain"));
+            return Err(("PIE-B1002", "logical_operand_out_of_range"));
         }
         return Ok(_bool(family, nullable));
     }
@@ -11271,13 +11274,13 @@ pub fn resolved_binary_realization(
             }
         };
         if origins.len() != 2 || origins.iter().any(Option::is_none) {
-            return Err(("PIE-B1003", "decimal_direct_source_operands_required"));
+            return Err(("PIE-B1003", "decimal_operand_not_admitted"));
         }
         let (Some(left_parameters), Some(right_parameters)) = (
             decimal_operand_parameters(family, left, origins[0].as_deref()),
             decimal_operand_parameters(family, right, origins[1].as_deref()),
         ) else {
-            return Err(("PIE-B1004", "decimal_source_carrier_missing"));
+            return Err(("PIE-B1004", "decimal_field_storage_missing"));
         };
         let (left_precision, left_scale) = left_parameters;
         let (right_precision, right_scale) = right_parameters;
@@ -11287,11 +11290,11 @@ pub fn resolved_binary_realization(
         let both_decimal = left.tag == "Decimal" && right.tag == "Decimal";
         let (precision, scale) = if operator == "+" || operator == "-" {
             if both_decimal && parameter_origin && left_scale == right_scale {
-                return Err(("PIE-B1003", "decimal_direct_source_operands_required"));
+                return Err(("PIE-B1003", "decimal_operand_not_admitted"));
             }
             let other = !extended_expressions(family);
             if other && (left.tag == "Int" || right.tag == "Int") {
-                return Err(("PIE-B1003", "arithmetic_requires_signed_int_operands"));
+                return Err(("PIE-B1003", "arithmetic_operand_not_admitted"));
             }
             if other && left_scale != right_scale {
                 return Err(("PIE-B1003", "decimal_scale_mismatch"));
@@ -11317,14 +11320,14 @@ pub fn resolved_binary_realization(
                 scale,
             )
         } else if operator == "*" && parameter_origin {
-            return Err(("PIE-B1003", "decimal_direct_source_operands_required"));
+            return Err(("PIE-B1003", "decimal_operand_not_admitted"));
         } else if operator == "*" && both_decimal {
             (left_precision + right_precision, left_scale + right_scale)
         } else {
             return Err(("PIE-B1003", "binary_operator_not_admitted"));
         };
         if !decimal_fits_target(family, precision, scale) {
-            return Err(("PIE-B1002", "decimal_result_outside_physical_range"));
+            return Err(("PIE-B1002", "decimal_result_out_of_range"));
         }
         let kind = if family == "postgres" {
             "pg_numeric"
@@ -11361,9 +11364,9 @@ pub fn resolved_binary_realization(
                 return Err((
                     "PIE-B1003",
                     if operator == "%" {
-                        "float_remainder_exact_binary64_not_realized"
+                        "float_remainder_not_admitted"
                     } else {
-                        "float_division_not_realized"
+                        "float_division_not_admitted"
                     },
                 ));
             }
@@ -11385,12 +11388,12 @@ pub fn resolved_binary_realization(
             if !result.is_finite()
                 || operator == "*" && result == 0.0 && left_value != 0.0 && right_value != 0.0
             {
-                return Err(("PIE-B1002", "float_result_not_finite"));
+                return Err(("PIE-B1002", "float_result_out_of_range"));
             }
         } else if !(postgres_carriers
             || family == "mysql" && mysql_float && mysql_float_operands(&pair))
         {
-            return Err(("PIE-B1003", "float_literal_operands_required"));
+            return Err(("PIE-B1003", "float_operand_not_admitted"));
         }
         let kind = if family == "postgres" {
             "pg_float8"
@@ -11405,7 +11408,7 @@ pub fn resolved_binary_realization(
         ));
     }
     if tag != "Int" || left.tag != "Int" || right.tag != "Int" {
-        return Err(("PIE-B1003", "arithmetic_requires_signed_int_operands"));
+        return Err(("PIE-B1003", "arithmetic_operand_not_admitted"));
     }
     if operator == "/" || operator == "%" {
         let kind = if remainder || division {
@@ -11459,7 +11462,7 @@ pub fn resolved_binary_realization(
             },
         ),
     };
-    checked.ok_or(("PIE-B1002", "arithmetic_outside_physical_range"))
+    checked.ok_or(("PIE-B1002", "arithmetic_result_out_of_range"))
 }
 
 /// py: `_project/project_sql_emission_rows.py:8037`
@@ -11470,7 +11473,7 @@ pub fn _null_int_arithmetic(
     nullable: &crate::py::BoolOrStr,
 ) -> Resolved {
     if _arithmetic_storage(family, other, other).is_none() {
-        return Err(("PIE-B1002", "arithmetic_outside_physical_range"));
+        return Err(("PIE-B1002", "arithmetic_result_out_of_range"));
     }
     let kind = pietto_plan::_project::project_sql_emission_parameters::physical(family, "Int")
         .expect("PHYSICAL[family][\"Int\"]");
@@ -13005,9 +13008,9 @@ pub fn resolved_comparison_realization(
             float_cell,
         );
     }
-    const PAIR: Problem = ("PIE-B1003", "comparison_type_pair_not_admitted");
+    const PAIR: Problem = ("PIE-B1003", "comparison_types_not_admitted");
     if tag != "Bool" {
-        return Err(("PIE-B1002", "comparison_result_not_bool"));
+        return Err(("PIE-B1002", "internal_comparison_result_not_bool"));
     }
     if left.tag != right.tag {
         return Err(PAIR);
@@ -13063,14 +13066,14 @@ pub fn resolved_comparison_realization(
         return Err(PAIR);
     }
     if left.tag == "Text" && !opts_eq(&_text_domain(left), &_text_domain(right)) {
-        return Err(("PIE-B1005", "text_comparison_domain_conflict"));
+        return Err(("PIE-B1005", "text_collation_conflict"));
     }
     if left.tag == "Decimal"
         && (!opts_eq(&_decimal_domain(left), &_decimal_domain(right))
             || _decimal_domain(left).contains(&None)
             || !dict_eq(&left.storage, &right.storage))
     {
-        return Err(("PIE-B1005", "decimal_comparison_parameter_conflict"));
+        return Err(("PIE-B1005", "decimal_comparison_parameters_conflict"));
     }
     Ok(_bool(family, nullable))
 }
@@ -13088,7 +13091,7 @@ pub fn resolved_like_realization(
         || right.tag != "Text"
         || !opts_eq(&_text_domain(left), &_text_domain(right))
     {
-        return Err(("PIE-B1003", "like_text_domain_not_admitted"));
+        return Err(("PIE-B1003", "like_collation_not_admitted"));
     }
     Ok(_bool(family, nullable))
 }
@@ -13102,15 +13105,15 @@ pub fn resolved_between_realization(
     values: &[std::sync::Arc<Realization>],
 ) -> Resolved {
     let [first, lower, upper] = values else {
-        return Err(("PIE-B1008", "between_operand_arity"));
+        return Err(("PIE-B1008", "internal_between_operand_arity"));
     };
     if !COMPARABLE.contains(&first.tag.as_str()) && !matches!(first.tag.as_str(), "UUID" | "Bool")
         || [lower, upper].iter().any(|value| value.tag != first.tag)
     {
-        return Err(("PIE-B1003", "between_type_pair_not_admitted"));
+        return Err(("PIE-B1003", "between_types_not_admitted"));
     }
     if _typed_null(first) {
-        return Err(("PIE-B1003", "comparison_type_pair_not_admitted"));
+        return Err(("PIE-B1003", "comparison_types_not_admitted"));
     }
     if _typed_null(lower) && _typed_null(upper)
         || !extended_expressions(family) && (_typed_null(lower) || _typed_null(upper))
@@ -13120,7 +13123,7 @@ pub fn resolved_between_realization(
                     .iter()
                     .any(|v| !_typed_null(v) && !bool_carrier(family, v)))
     {
-        return Err(("PIE-B1003", "between_type_pair_not_admitted"));
+        return Err(("PIE-B1003", "between_types_not_admitted"));
     }
     for (bound, operator) in [(lower, ">="), (upper, "<=")] {
         // The other inequality still checks the value's carrier when
@@ -13233,9 +13236,9 @@ pub fn resolved_conditional_realization(
     nullable: &crate::py::BoolOrStr,
     values: &[std::sync::Arc<Realization>],
 ) -> Resolved {
-    const REFUSED: Problem = ("PIE-B1003", "conditional_realization_not_admitted");
+    const REFUSED: Problem = ("PIE-B1003", "conditional_not_admitted");
     let [when_true, condition, when_false] = values else {
-        return Err(("PIE-B1008", "conditional_operand_arity"));
+        return Err(("PIE-B1008", "internal_conditional_operand_arity"));
     };
     let branches = [when_true.clone(), when_false.clone()];
     let carrier = _concrete_values(&branches);
@@ -13316,7 +13319,7 @@ pub fn _relation_membership(
     reference_type: ReferenceNode,
 ) -> Result<RowValue, Problem> {
     let Some(target) = scoped_target(columns, &membership.r#use) else {
-        return Err(("PIE-B1001", "expression_block_use_outside_scope"));
+        return Err(("PIE-B1001", "internal_expression_block_use_outside_scope"));
     };
     let column = if target.r#use.edge.column == Some(0) {
         block_read_column(target)
@@ -13324,7 +13327,7 @@ pub fn _relation_membership(
         None
     };
     let Some((_, column)) = column else {
-        return Err(("PIE-B1003", "relation_membership_width_not_one"));
+        return Err(("PIE-B1003", "membership_relation_width_mismatch"));
     };
     let value = build_row_value(
         ast,
@@ -13338,10 +13341,13 @@ pub fn _relation_membership(
     let family = request.family.as_str();
     let left = realization_of(ast, &value, family);
     if left.tag != column.tag {
-        return Err(("PIE-B1003", "membership_type_pair_not_admitted"));
+        return Err(("PIE-B1003", "membership_types_not_admitted"));
     }
     if tag != "Bool" || *nullable != crate::py::BoolOrStr::Bool(true) {
-        return Err(("PIE-B1002", "relation_membership_result_not_nullable_bool"));
+        return Err((
+            "PIE-B1002",
+            "internal_relation_membership_result_not_nullable_bool",
+        ));
     }
     let checked = resolved_membership_realization(family, tag, nullable, &[left, column], false)?;
     let kind = if ast.get(membership.expression).negated {
@@ -13417,13 +13423,13 @@ pub fn resolved_membership_realization(
     {
         return replaced(family, tag, nullable, values, row_option_pair);
     }
-    const PAIR: Problem = ("PIE-B1003", "membership_type_pair_not_admitted");
+    const PAIR: Problem = ("PIE-B1003", "membership_types_not_admitted");
     if values.is_empty() || tag != "Bool" {
-        return Err(("PIE-B1003", "membership_realization_not_admitted"));
+        return Err(("PIE-B1003", "membership_not_admitted"));
     }
     let first = _concrete_values(values);
     if first.is_none() && values.iter().all(|value| _typed_null(value)) {
-        return Err(("PIE-B1004", "membership_typed_null_context_missing"));
+        return Err(("PIE-B1004", "membership_null_type_missing"));
     }
     // Operands of two carriers, such as the Decimal and Int a check accepts,
     // are a pair emission does not admit, as for `amount == 1`.
@@ -13433,7 +13439,7 @@ pub fn resolved_membership_realization(
     if values.len() == 1 {
         // The empty list is a target-independent Boolean constant, even for NULL lhs.
         if !matches!(nullable, crate::py::BoolOrStr::Bool(false)) {
-            return Err(("PIE-B1002", "empty_membership_not_non_null_bool"));
+            return Err(("PIE-B1002", "internal_empty_membership_not_non_null_bool"));
         }
         return Ok(_bool(family, &crate::py::BoolOrStr::Bool(false)));
     }
@@ -13483,7 +13489,7 @@ pub fn resolved_cast_realization(
     nullable: &crate::py::BoolOrStr,
     value: &Realization,
 ) -> Resolved {
-    const REFUSED: Problem = ("PIE-B1003", "cast_realization_not_admitted");
+    const REFUSED: Problem = ("PIE-B1003", "cast_not_admitted");
     if value.tag != "Int" || proven_int_bounds(value).is_none() {
         return Err(REFUSED);
     }
@@ -13632,7 +13638,7 @@ pub fn resolved_scalar_call_realization(
 ) -> Resolved {
     let _frame = crate::frames::enter("resolved_scalar_call_realization");
     use pietto_ir::ir::model::SymbolNamespace;
-    const SIGNATURE: Problem = ("PIE-B1003", "scalar_call_signature_not_admitted");
+    const SIGNATURE: Problem = ("PIE-B1003", "call_signature_not_admitted");
     let postgres = family == "postgres";
     let callable = symbol.namespace == SymbolNamespace::Callable;
     let name = symbol.name.as_str();
@@ -13690,7 +13696,7 @@ pub fn resolved_scalar_call_realization(
                 return Ok(same(value));
             }
             return Err(if postgres {
-                ("PIE-B1004", "float_carrier_missing")
+                ("PIE-B1004", "float_field_storage_missing")
             } else {
                 SIGNATURE
             });
@@ -13700,7 +13706,7 @@ pub fn resolved_scalar_call_realization(
         }
         let Some((precision, scale)) = _decimal_parameters(family, value) else {
             return Err(if postgres {
-                ("PIE-B1004", "decimal_source_carrier_missing")
+                ("PIE-B1004", "decimal_field_storage_missing")
             } else {
                 SIGNATURE
             });
@@ -13715,7 +13721,7 @@ pub fn resolved_scalar_call_realization(
                 Some(Some(digits)) if values[1].tag == "Int" && (-30..=30).contains(&digits) => {
                     result_digits = digits as i64;
                 }
-                _ => return Err(("PIE-B1003", "round_scale_not_a_static_supported_int")),
+                _ => return Err(("PIE-B1003", "round_digits_not_admitted")),
             }
         }
         let result_scale = scale.min(result_digits.max(0));
@@ -13725,7 +13731,7 @@ pub fn resolved_scalar_call_realization(
             precision - scale + 1 + result_scale
         };
         if !decimal_fits_target(family, result_precision, result_scale) {
-            return Err(("PIE-B1002", "round_result_outside_physical_range"));
+            return Err(("PIE-B1002", "round_result_out_of_range"));
         }
         let numbered = |kind: &str| {
             let mut d = dict(&[("kind", kind)]);
@@ -13758,7 +13764,7 @@ pub fn resolved_scalar_call_realization(
         };
         let unit = static_values.first().and_then(|v| static_str(v, "Text"));
         if !unit.is_some_and(|unit| unit.as_str().is_some_and(|u| units.contains(&u))) {
-            return Err(("PIE-B1003", "date_trunc_unit_not_a_static_supported_text"));
+            return Err(("PIE-B1003", "date_trunc_unit_not_admitted"));
         }
         let (date, timestamp) = if postgres {
             ("pg_date", "pg_timestamp")
@@ -13797,7 +13803,7 @@ pub fn resolved_scalar_call_realization(
         };
         let storage = dict(&[("kind", if postgres { "pg_int8" } else { "my_bigint" })]);
         let Some(checked) = checked_wide(Some(&storage), 0, maximum, nullable) else {
-            return Err(("PIE-B1002", "text_length_outside_physical_range"));
+            return Err(("PIE-B1002", "text_length_out_of_range"));
         };
         let proof = signed_range(&storage).expect("an Int storage");
         return Ok(std::sync::Arc::new(Realization::new(
@@ -13825,7 +13831,7 @@ pub fn resolved_scalar_call_realization(
             return Err(("PIE-B1004", "substring_result_bound_missing"));
         }
         if postgres && !int4_bounds(&[start.0, start.1, count.0, count.1]) {
-            return Err(("PIE-B1002", "substring_index_outside_physical_range"));
+            return Err(("PIE-B1002", "substring_index_out_of_range"));
         }
         if let Some(result) = text_result(value, Some(maximum.min(count.1.into()))) {
             return Ok(result);
@@ -13881,7 +13887,7 @@ pub fn resolved_scalar_call_realization(
             return Err(("PIE-B1004", "lpad_result_bound_missing"));
         };
         if !int4_bounds(&[bounds.0, bounds.1]) {
-            return Err(("PIE-B1002", "lpad_width_outside_physical_range"));
+            return Err(("PIE-B1002", "lpad_width_out_of_range"));
         }
         if let Some(result) = text_result(text, Some(maximum.max(bounds.1.into()))) {
             return Ok(result);
@@ -14006,7 +14012,7 @@ pub fn resolved_scalar_call_realization(
             nullable,
             mysql_checked,
         )
-        .ok_or(("PIE-B1002", "abs_result_outside_physical_range"));
+        .ok_or(("PIE-B1002", "abs_result_out_of_range"));
     }
     if name == "abs"
         && values.len() == 1
@@ -14407,23 +14413,26 @@ pub fn _match_node(
                     block.expect("AttributeError: this site has no attribute 'block'"),
                 )
             }) {
-                return Some(("PIE-B1001", "match_reference_outside_pre_match_scope"));
+                return Some((
+                    "PIE-B1001",
+                    "internal_match_reference_outside_pre_match_scope",
+                ));
             }
             if value_tag(expression).is_none() {
-                return Some(("PIE-B1004", "match_reference_logical_type_missing"));
+                return Some(("PIE-B1004", "join_on_field_type_missing"));
             }
             None
         }
         PlanExpr::ProjectSQLComparison(comparison) => {
             let operator = ast.get(comparison.expression).operator.as_str();
             (!COMPARISONS.iter().any(|(name, _)| *name == operator))
-                .then_some(("PIE-B1003", "match_comparison_operator_not_admitted"))
+                .then_some(("PIE-B1003", "join_on_operator_not_admitted"))
         }
         PlanExpr::ProjectSQLBinary(_) => (!LOGICAL
             .contains(&original_operator(ast, expression).expect("binary")))
-        .then_some(("PIE-B1003", "match_binary_operator_not_admitted")),
+        .then_some(("PIE-B1003", "join_on_operator_not_admitted")),
         PlanExpr::ProjectSQLIsNull(_) | PlanExpr::ProjectSQLLiteral(_) => None,
-        _ => Some(("PIE-B1003", "match_condition_not_in_row_domain")),
+        _ => Some(("PIE-B1003", "join_on_expression_not_admitted")),
     }
 }
 

@@ -2,8 +2,8 @@
 
 On the DuckDB target, a `Decimal` field compares with a number written with
 a dot in the body of a `def` or a `relationship`. Emission refused it before
-with PIE-B1003, `duckdb_filter_not_admitted` in a `where` or
-`duckdb_projection_not_admitted` in the condition of a selected value:
+with PIE-B1003, `filter_predicate_not_admitted` in a `where` or
+`select_expression_not_admitted` in the condition of a selected value:
 
 ```pietto
 def cheap(cost: Decimal) -> Bool:

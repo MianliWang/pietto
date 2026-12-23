@@ -24,7 +24,7 @@ and lost rows of a second read once it left memory. Each of two
 reads now reads its own copy, at about twice the time; a third read, or a
 second of an `intersect`, `except`, a relation whose SQL holds a parameter or
 one that picks among tied rows, is refused (PIE-B1003
-`mysql_stored_relation_read_twice`, PIE-B1000 in single files). A LATERAL let
+`relation_read_limit_exceeded`, PIE-B1000 in single files). A LATERAL let
 with that LIMIT is computed again for each outer row. `mysql_rows` refuses
 `MEMORY` temporary tables, `derived_merge=off` and computed source view
 columns. The two settings count under `max_bytes` with the rest of the

@@ -37,8 +37,8 @@ fn test_a_null_safe_join_cell_refused_for_another_reason_reports_mains_list() {
         assert_eq!(calls.len(), 2, "{id}");
         let name = param(&id, &["node_limit", "long_column", "long_label"]);
         let detail = match name {
-            "node_limit" => "generated_structure_limit",
-            "long_column" => "column_identifier_unrepresentable_or_colliding",
+            "node_limit" => "generated_structure_limit_exceeded",
+            "long_column" => "column_identifier_unrepresentable",
             _ => "output_label_unrepresentable",
         };
         let alone = {
@@ -47,16 +47,14 @@ fn test_a_null_safe_join_cell_refused_for_another_reason_reports_mains_list() {
         };
         assert!(alone.iter().any(|d| d == detail), "{id}: {alone:?}");
         assert!(
-            !alone
-                .iter()
-                .any(|d| d == "match_condition_not_in_row_domain"),
+            !alone.iter().any(|d| d == "join_on_expression_not_admitted"),
             "{id}: {alone:?}"
         );
         let reported = details(&build_case(&calls[1]));
         assert!(
             reported
                 .iter()
-                .any(|d| d == "match_condition_not_in_row_domain"),
+                .any(|d| d == "join_on_expression_not_admitted"),
             "{id}: {reported:?}"
         );
         assert_eq!(
@@ -83,7 +81,7 @@ fn test_mysql_project_nested_lpad_is_refused_in_linear_work() {
     for (id, calls) in all {
         assert_eq!(
             numeric_blockers(&build_case(&calls[0])),
-            numeric(&[("PIE-B1003", "scalar_call_signature_not_admitted", 12, 9)]),
+            numeric(&[("PIE-B1003", "call_signature_not_admitted", 12, 9)]),
             "{id}"
         );
     }
@@ -337,9 +335,9 @@ fn mysql_scalar_calls_use_their_own_arguments() {
     ) {
         let case = build_case(&calls[0]);
         let refusal = if id.starts_with("[grouped_select-") {
-            Some("aggregate_composition_not_admitted_on_target")
+            Some("aggregate_composition_not_admitted")
         } else if id.contains("_capture_body-") {
-            Some("mysql_correlated_order_or_limit_read_not_admitted")
+            Some("correlated_read_not_admitted")
         } else {
             None
         };

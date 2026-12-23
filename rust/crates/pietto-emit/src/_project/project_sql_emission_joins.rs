@@ -1083,7 +1083,7 @@ pub fn port_realization(
     let logical = &evidence.resolved_type;
     // `NULLABILITY.get` covers every nullability member.
     if logical.kind != ProjectResolvedTypeKind::Builtin {
-        return Err(("PIE-B1004", "join_port_logical_type_evidence_missing"));
+        return Err(("PIE-B1004", "join_field_type_missing"));
     }
     resolved_port_realization(
         &logical.name,
@@ -1104,17 +1104,17 @@ pub fn resolved_port_realization(
     proved: bool,
 ) -> Result<Arc<Realization>, (&'static str, &'static str)> {
     if carrier.tag != tag {
-        return Err(("PIE-B1002", "join_port_logical_type_drift"));
+        return Err(("PIE-B1002", "internal_join_port_logical_type_drift"));
     }
     if !outer && *nullable != carrier.nullable {
-        return Err(("PIE-B1002", "pre_match_port_nullability_drift"));
+        return Err(("PIE-B1002", "internal_pre_match_port_nullability_drift"));
     }
     if outer
         && *nullable != BoolOrStr::Bool(true)
         && *nullable != carrier.nullable
         && !(*nullable == BoolOrStr::Bool(false) && proved)
     {
-        return Err(("PIE-B1002", "join_output_nullability_drift"));
+        return Err(("PIE-B1002", "internal_join_output_nullability_drift"));
     }
     Ok(Arc::new(Realization::new(
         &carrier.tag,
@@ -1134,7 +1134,7 @@ pub fn full_admissible(
     predicate: Option<&RowValue>,
     family: &str,
 ) -> Option<(&'static str, &'static str)> {
-    let unsupported = Some(("PIE-B1003", "mysql_full_join_approved_non_support"));
+    let unsupported = Some(("PIE-B1003", "full_join_not_admitted"));
     if !rows::extended_expressions(family) {
         return unsupported;
     }
@@ -1182,7 +1182,7 @@ pub fn full_admissible(
         return Some(problem);
     }
     if leaves.is_empty() {
-        return Some(("PIE-B1003", "full_join_requires_cross_input_equality"));
+        return Some(("PIE-B1003", "full_join_equality_missing"));
     }
     for (left, right) in &leaves {
         // E6: PostgreSQL's float8 `=` is merge- and hash-joinable and matches -0.0 with 0.0,
@@ -1198,10 +1198,7 @@ pub fn full_admissible(
             .get("kind")
             .is_some_and(|kind| FULL_STORAGE.iter().any(|k| rows::str_is(kind, k)));
         if left.tag != "Int" || right.tag != "Int" || !full || left.storage != right.storage {
-            return Some((
-                "PIE-B1003",
-                "full_join_equality_outside_reviewed_int_domain",
-            ));
+            return Some(("PIE-B1003", "full_join_operand_type_not_admitted"));
         }
     }
     None
@@ -1216,11 +1213,11 @@ pub fn _condition_equalities(
 ) -> Option<(&'static str, &'static str)> {
     let predicate = predicate?;
     let RowValue::SQLOperation(predicate) = predicate else {
-        return Some(("PIE-B1003", "full_join_condition_not_an_equality_tree"));
+        return Some(("PIE-B1003", "full_join_condition_not_admitted"));
     };
     if predicate.kind == "logical" {
         if predicate.original.operator(ast) != Some("and") {
-            return Some(("PIE-B1003", "full_join_condition_uses_or"));
+            return Some(("PIE-B1003", "full_join_condition_not_admitted"));
         }
         for operand in &predicate.operands {
             if let Some(problem) = _condition_equalities(ast, Some(operand), leaves) {
@@ -1230,14 +1227,14 @@ pub fn _condition_equalities(
         return None;
     }
     if predicate.kind != "comparison" || predicate.original.operator(ast) != Some("==") {
-        return Some(("PIE-B1003", "full_join_condition_not_an_equality"));
+        return Some(("PIE-B1003", "full_join_condition_not_admitted"));
     }
     let [left, right] = predicate.operands.as_slice() else {
         panic!("ValueError: a comparison has two operands");
     };
     let (RowValue::SQLStageReference(left), RowValue::SQLStageReference(right)) = (left, right)
     else {
-        return Some(("PIE-B1003", "full_join_equality_operand_not_a_direct_field"));
+        return Some(("PIE-B1003", "full_join_operand_not_admitted"));
     };
     let same = match (&left.scope, &right.scope) {
         (None, None) => true,
@@ -1245,7 +1242,7 @@ pub fn _condition_equalities(
         _ => false,
     };
     if same {
-        return Some(("PIE-B1003", "full_join_equality_within_one_input"));
+        return Some(("PIE-B1003", "full_join_equality_not_admitted"));
     }
     leaves.push((left.realization.clone(), right.realization.clone()));
     None

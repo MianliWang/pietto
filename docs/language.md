@@ -550,7 +550,7 @@ and reports its own errors as a single file does, except an invalid LIMIT
 relation with a JOIN input of its own whose output has no type, or reads
 such a value through a `let` name, still fails with the bare PIE-S2333,
 where a single file accepts it. Project SQL refuses such an output
-(PIE-B1003 `expression_evidence_unavailable`). A relation that computes
+(PIE-B1003 `expression_evidence_missing`). A relation that computes
 with, groups by or aggregates an output of unknown type it reads, or reads
 its relation as a JOIN input, still fails closed with the bare PIE-S2333,
 and so does one that reads as a JOIN input a relation whose typed output
@@ -798,13 +798,13 @@ and [DuckDB projects](spec/duckdb-arrow-route-v1.md#admission).
 | `stddev(x)` ([Aggregates](#aggregates-and-grouping)) | `Int` and `Float` | `Float` (`STDDEV_SAMP`); `Int` refused (PIE-B1000) | `Int` and `Float` | refused: `Int` PIE-B1003, `Float` PIE-B1004, except `STDDEV_SAMP` as the only select item of a global aggregate over one direct nullable `Float` field of one source with no `let`, other clause or header parameter |
 | `variance(x)`, `pvariance(x)`, `pstdev(x)` ([Aggregates](#aggregates-and-grouping)) | `Int` and `Float` (`VAR_SAMP`, `VAR_POP`, `SQRT` of `VAR_POP`) | `Float` (`VAR_SAMP`, `VAR_POP`, `STDDEV_POP`); `Int` refused (PIE-B1000) | `Int` and `Float` | refused: `Int` PIE-B1003, `Float` PIE-B1004, except `VAR_SAMP`, `VAR_POP`, `STDDEV_POP` in the shape of `stddev` |
 | `median(x)`, `quantile(x, q)` ([Aggregates](#aggregates-and-grouping)) | `Int` and `Float` (`PERCENTILE_CONT ... WITHIN GROUP`) | refused (PIE-B1000) | `Int`; `Float` refused (PIE-B1004) | refused (PIE-B1003) |
-| `first(x, order by k, id)`, `last(...)` ([Aggregates](#aggregates-and-grouping)) | `(ARRAY_AGG(x ORDER BY k ASC, id ASC))[1]`; `last` flips every direction | refused (PIE-B1000) | as a file; the value keeps its carrier; a key orders as a relation ORDER BY key (R19), else PIE-B1003 `first_last_order_key_outside_reviewed_order_domain` | `MAX(CASE WHEN <rank> = 1 THEN x END)` over a `ROW_NUMBER()` derived table, only in the qualified forms that [Aggregates](#aggregates-and-grouping) lists; otherwise refused (PIE-B1003 `first_last_not_admitted_on_target`) |
+| `first(x, order by k, id)`, `last(...)` ([Aggregates](#aggregates-and-grouping)) | `(ARRAY_AGG(x ORDER BY k ASC, id ASC))[1]`; `last` flips every direction | refused (PIE-B1000) | as a file; the value keeps its carrier; a key orders as a relation ORDER BY key (R19), else PIE-B1003 `first_last_order_key_not_admitted` | `MAX(CASE WHEN <rank> = 1 THEN x END)` over a `ROW_NUMBER()` derived table, only in the qualified forms that [Aggregates](#aggregates-and-grouping) lists; otherwise refused (PIE-B1003 `first_last_not_admitted`) |
 | `sum(1 for o in group if t)`, `sum(o.f for o in group if t)` ([Aggregates](#aggregates-and-grouping)) | `COUNT(CASE WHEN t THEN 1 END)`; `COALESCE(CAST(SUM(CASE WHEN t THEN CAST(f AS pg_catalog.int8) END) AS pg_catalog.int8), 0)` | count `COUNT(CASE WHEN t THEN 1 END)`; sum refused (PIE-B1000) | as PostgreSQL single file, `schema_version = 2` (PIE-S2334 in a `schema_version = 1` project); no JOIN inputs | the same count for a field-reading Boolean test. The sum needs the [checked MySQL sum forms](#aggregates-and-grouping) or is PIE-B1004 |
 | `any(t for o in group)`, `all(t for o in group)` ([Aggregates](#aggregates-and-grouping)) | `(COUNT(CASE WHEN t THEN 1 END) > 0)`; `(COUNT(CASE WHEN t THEN NULL ELSE 1 END) = 0)` | as PostgreSQL, an integer 0/1 | as PostgreSQL single file, `schema_version = 2` (PIE-S2334 in a `schema_version = 1` project); no JOIN inputs | as single-file MySQL for a Boolean test that reads a field |
 | `max(a, b)`, `min(a, b)` ([Expressions](#expressions)) | `CASE WHEN` of `<`/`>` and `IS NOT NULL`; `Int`, `Decimal`, `Float`, `Text`, `Date`, `Timestamp`, `UUID`, `Bool` | as PostgreSQL; a `Bool` result arrives as an integer 0, 1 or NULL, as every computed `Bool` does on MySQL | `Int`, `Decimal`, `Float`, `Text`, `Date`, `Timestamp`, `UUID` as their comparison and conditional are; `Bool` refused (PIE-B1003) | as PostgreSQL project, except `Date`, refused (PIE-B1003) |
 | `lpad(s, width, fill)` ([Expressions](#expressions)) | `CASE WHEN length(s) >= width THEN s ELSE lpad(...) END`; a literal width outside the signed 32-bit range refused (PIE-S2385 at check) | `CASE WHEN CHAR_LENGTH(s) >= width THEN s ELSE LPAD(...) END` | emitted for a width proven in the signed 32-bit range; refused otherwise (PIE-B1002, PIE-B1004) | direct reads and literals with width proven in 0 to 256 |
 | `add_months(d, n)` ([Expressions](#expressions)) | `CAST((d + make_interval(months => CAST(n AS integer))) AS date)` | `DATE_ADD(d, INTERVAL n MONTH)` | emitted; a `None` argument refused (PIE-B1003) | as single-file MySQL for a Date and an integer month offset |
-| `quarter`, `weekday`, `day_of_year`, `iso_year`, `iso_week`, `second`, `microsecond`, `months_between`, `add_months` of a `Timestamp`, `date_trunc` units `quarter`, `week` and `second` ([Expressions](#expressions)) | refused (PIE-B1000) | refused (PIE-B1000) | refused (PIE-B1003 `scalar_call_signature_not_admitted`; a unit `date_trunc_unit_not_a_static_supported_text`) | as PostgreSQL project |
+| `quarter`, `weekday`, `day_of_year`, `iso_year`, `iso_week`, `second`, `microsecond`, `months_between`, `add_months` of a `Timestamp`, `date_trunc` units `quarter`, `week` and `second` ([Expressions](#expressions)) | refused (PIE-B1000) | refused (PIE-B1000) | refused (PIE-B1003 `call_signature_not_admitted`; a unit `date_trunc_unit_not_admitted`) | as PostgreSQL project |
 | `now()` ([Expressions](#expressions)) | `(statement_timestamp() AT TIME ZONE 'UTC')`, in SELECT items and WHERE | `UTC_TIMESTAMP(6)`, in SELECT items and WHERE | emitted, compiled and bound as a template | `UTC_TIMESTAMP(6)` in SELECT items and WHERE, including `date_of(now())` |
 | Always-null numbers, D-12 ([Expressions](#expressions)) | typed NULL casts | typed NULL casts | `Int` arithmetic with `None`; `Float` and `Decimal` refused | as PostgreSQL |
 | `Float` equality ([Float values](#float-values)) | comparisons, GROUP BY and direct-column DISTINCT on one source, set forms in projects only | comparisons and GROUP BY. GROUP BY beside a wide `Text` key may split `-0.0` and `0.0` | comparisons, GROUP BY, DISTINCT, ORDER BY, every set form, window `partition by` and `order by`, `string_agg` order keys and FULL JOIN equalities, also over a window `percent_rank` or `cume_dist` result | comparisons with a literal or header parameter, ordering inequalities, `in` and `not in` (a literal list only when its value or all of its options read no row, a read of a let with `capture` lines only as a SELECT item (since `0.1.12`)), `nullif`, relation ORDER BY, single-column DISTINCT on a finite DOUBLE and UNION ALL; `==`, `!=` and `same_value` of two `Float` fields in the qualified same-row, JOIN and `not any(...)` forms, and GROUP BY of one to three keys in the qualified one-source forms, of [Float values](#float-values), and `same_value` in the null-safe JOIN statements of [Expressions](#expressions); the other forms refused (PIE-B1003) |
@@ -812,7 +812,7 @@ and [DuckDB projects](spec/duckdb-arrow-route-v1.md#admission).
 | Top-level constants and `--set` ([Top-level constants](#top-level-constants)) | literals; `DATE '...'`, `TIMESTAMP '...'` | as PostgreSQL; a `Timestamp` always with six fractional digits, a `DATETIME(6)` | refused (PIE-S2392) | refused (PIE-S2392) |
 | Project aggregate arguments ([Aggregates](#aggregates-and-grouping)): `count`/`count_distinct` of `Text`, `Bool`, `Float`, `Decimal`; `min`/`max` of `Float`, `Decimal`; `sum`/`avg` of `Float`; a row expression argument (`sum(qty * 2)`) | emitted (unchanged) | emitted (unchanged) | emitted, also an argument holding a scalar call over JOIN rows (`count(lower(r.label))`); direct `sum(Decimal(p, s))` emits as checked `numeric(p + 19, s)` only for `p + 19 <= 65`; Decimal `avg` and other Decimal sum shapes stay PIE-B1004 | as PostgreSQL for a single finite DOUBLE in `count_distinct` and for signed integer arithmetic such as `sum(qty * 2)`. Float `sum` and `avg` lack a finite-result proof. Decimal `sum` requires a single whole-source sum, a non-null unique `Int` key and `p <= 43`. A direct `sum(Int)` needs a [guarded form](#mysql-project-sumint-forms) |
 | `count_distinct(a, b, ...)` ([Aggregates](#aggregates-and-grouping)) | `COUNT(DISTINCT CASE WHEN a IS NOT NULL AND b IS NOT NULL THEN ROW(a, b) END)` | `COUNT(DISTINCT a, b)` | as PostgreSQL single file, `schema_version = 2` (PIE-S2334 in a `schema_version = 1` project), also over JOIN rows | `COUNT(DISTINCT a, b)` on direct signed `Int`, `Bool` and binary-collated NO PAD `Text` fields |
-| `len(c.xs)`, `sum(o.f for o in c.xs ...)`, `any(t for o in c.xs)` ([Nested relations](#nested-relations-collect-and-unnest)) | `sum` and `any` refused at check (PIE-S2334; a single file collects no list); `len(c.xs)` has no list to read (PIE-S2102 for an unknown field, or only the Collect's own refusals) | as PostgreSQL | the count column; `sum` and `any` a scalar subquery over `pg_catalog.unnest` of the list's arrays | refused (PIE-B1003 `collect_not_admitted_on_target`) |
+| `len(c.xs)`, `sum(o.f for o in c.xs ...)`, `any(t for o in c.xs)` ([Nested relations](#nested-relations-collect-and-unnest)) | `sum` and `any` refused at check (PIE-S2334; a single file collects no list); `len(c.xs)` has no list to read (PIE-S2102 for an unknown field, or only the Collect's own refusals) | as PostgreSQL | the count column; `sum` and `any` a scalar subquery over `pg_catalog.unnest` of the list's arrays | refused (PIE-B1003 `collect_not_admitted`) |
 | `min(x)`, `max(x)` of a `Timestamp` or `Date` ([Aggregates](#aggregates-and-grouping)) | emitted (unchanged) | emitted (unchanged) | emitted (unchanged) | `MIN(x)` and `MAX(x)` keep `DATETIME(6)` or `DATE` in groups and windows. An empty input or frame gives NULL |
 | `asof left join`, `asof inner join` ([Backward asof JOIN](#backward-asof-join)) | emitted | emitted, except in a relation with a FULL JOIN (PIE-B1000) outside seven qualified files ([0.1.12](release-notes-archive.md#an-asof-join-beside-a-full-join-in-seven-mysql-single-files)) | emitted in a table or query without a relation `let NAME:` block whose FROM is not a table function, elsewhere refused (PIE-S2336); a `let NAME:` block as the joined input is PIE-S2386 in a project; an aggregate after it only where its `on` keys match a unique key (PIE-S2333) | as PostgreSQL |
 
@@ -988,7 +988,7 @@ between zero and the result, so the statement fails with SQLite's
 22003. A mixed-sign range needs a proof from a grouping or partition key,
 a required filter or a unique key that bounds all partial sums
 ([integer sums](spec/sqlite-project-v1.md#aggregate-inputs-and-integer-sums)).
-Without one, emission is BLOCKED with PIE-B1004 `sum_int_aggregate_range_proof_missing`. The `int_range` of an
+Without one, emission is BLOCKED with PIE-B1004 `sum_range_proof_missing`. The `int_range` of an
 `avg`'s field is the range evidence of [Aggregates](#aggregates-and-grouping).
 `Int` arithmetic, `+`, `-`, `*`, unary `-` and `abs(x)` over `Int` fields and
 literals, may appear in `select` and `where`, and `+`, `-`, `*` and unary `-`
@@ -1009,8 +1009,8 @@ refused, and so does arithmetic that reads an aggregate, which passes
 `check`; `check` refuses arithmetic in `having` (PIE-S2327) and arithmetic
 over `group by` keys in the `select` of an aggregated relation that selects
 no aggregate (PIE-S2319); beside an aggregate, such arithmetic is BLOCKED
-with PIE-B1003 `sqlite_expression_not_admitted` and
-`sqlite_projection_not_admitted`.
+with PIE-B1003 `expression_not_admitted` and
+`select_expression_not_admitted`.
 A project can also calculate ranking, value and aggregate windows over
 a source or a supported join, with `Date` and `Timestamp` fields among
 the partition and order keys. The compiler checks ordering and partition
@@ -1030,12 +1030,12 @@ the earlier inputs, a RIGHT JOIN the new source, and a FULL JOIN both.
 Missing rows supply NULLs. An aggregate
 over rows a JOIN may repeat still fails with PIE-S2333. An asof JOIN,
 a JOIN to a table, query or relation `let`, a relationship match or any
-other `on` is BLOCKED with PIE-B1003 `sqlite_join_not_admitted`. A query
+other `on` is BLOCKED with PIE-B1003 `join_condition_not_admitted`. A query
 that reads a JOIN query which only filters and selects fields, as the
 PIE-S2334 remedy for a group generator over JOIN rows suggests, is one
 SELECT over the JOIN; a read of a query that groups, deduplicates, orders,
 limits or computes a column is BLOCKED with PIE-B1003
-`sqlite_relation_shape_not_admitted`.
+`query_shape_not_admitted`.
 The emission contract gives the table as the `relation` `{"namespace":
 "main", "name": NAME}`, where NAME is the `sqlite.table` string exactly,
 and each field's storage ([emission contract values](project-package.md#emission-contract-values));
@@ -1176,7 +1176,7 @@ value.
   `+`, `-` or `*` of two Float literals when it is emitted, on both targets
   and under both literal policies, and a folded result outside binary64, or
   a folded product of two non-zero literals that rounds to zero, is BLOCKED
-  with `PIE-B1002` `float_result_not_finite`. A subnormal product, a product
+  with `PIE-B1002` `float_result_out_of_range`. A subnormal product, a product
   with a zero factor and a sum or difference that is exactly zero keep their
   value.
 - **No later step can tell.** Every Float operation Pietto admits gives
@@ -1245,9 +1245,9 @@ it may declare is a relation alias of `i` that the `any(...)` reads (`let z
 = i` with `for z in z`). A `same_value` of two Float fields also emits in
 the JOIN `on` of the null-safe JOIN statements of [Expressions](#expressions)
 (D77.77); any other `same_value` in an `on` keeps the refusal that section
-gives, PIE-B1003 `match_condition_not_in_row_domain`. Every other form,
+gives, PIE-B1003 `join_on_expression_not_admitted`. Every other form,
 `any(...)` and every other `not any(...)` included, is PIE-B1003
-`comparison_type_pair_not_admitted`.
+`comparison_types_not_admitted`.
 A statement of these forms that emission refuses for another reason, such
 as an output label past 256 characters, reports the blockers it has
 without the forms, this PIE-B1003 included.
@@ -1258,7 +1258,7 @@ materialized beside a `VARCHAR(1000)` key, MySQL 8.4.12 returned the outer
 rows of `-0.0` and `0.0` twice (the Phase77 R01 cells). MySQL project
 emission therefore refuses every such read written in a WHERE, whatever its
 key, operator or nullability, with PIE-B1003
-`membership_type_pair_not_admitted` at the read (`0.1.11` emitted it). As a
+`membership_types_not_admitted` at the read (`0.1.11` emitted it). As a
 SELECT item, and over a let without `capture` lines or a source, the read
 emits on both dialects as before, and PostgreSQL emits every form. A
 statement that emission refuses for another reason reports the blockers it
@@ -1279,7 +1279,7 @@ fields it does not read and the source's unique keys do not matter. MC E4B
 also emits one or two `let` keys of a narrow operation that stand for such
 fields ([E4B's cells](#mysql-float-wider-cells)). Every other Float key
 keeps PIE-B1003
-`group_key_type_outside_reviewed_comparison_domain`: a wider, narrower or
+`group_key_type_not_admitted`: a wider, narrower or
 nullable `Text` key, other keys or key orders, another select item or
 clause, and a window `percent_rank` or `cume_dist` result. MySQL emits
 DISTINCT over a single finite DOUBLE and `count_distinct(x)` over such a
@@ -1787,29 +1787,27 @@ Ascending keys put NULL first on MySQL and last on the other three targets.
 Descending reverses this. To put NULL last on MySQL, order by the test
 first: `order by x is None, x` in a single file, or in a project
 `let missing = x is None` with `order by missing, x` (a project refuses the
-test written as the key with PIE-B1003 `order_expression_requires_established_port`).
+test written as the key with PIE-B1003 `order_expression_not_admitted`).
 A grouped query takes neither form (PIE-S2321): order its rows in a query
 that reads it with `from`. For a stable order, end with a unique
 tie-breaker.
 
 For other SELECT outputs besides selected window results, without JOIN inputs
 `check --project` accepts such a key and `emit-sql --project` blocks the table
-or query with PIE-B1003 `order`, and with JOIN inputs, or without them in a
-relation that a project completes itself, such as one with `any(...)` or
-QUALIFY, or a relation `let` or a table or query that selects a value other
-than a field, without GROUP BY or aggregate, that a JOIN reads or that a
-relation with JOIN inputs reads with FROM,
-`check --project` reports the key with PIE-S2102 (restate the
-expression, or bind it with `let`, select that name and order by it). Without
-JOIN inputs or GROUP BY, `check --project` reports an ORDER BY key that reads
-an unknown field, also through a field of a shape (`home.nosuch`), or calls an
-unknown function (PIE-S2103), and one written as a bare constant (PIE-S2380),
-as a single file does; a SELECT output is a key only as the whole key, so
-`-total` reads an input field `total`. It does not type the key yet; a
-constant that a `let` name binds is ordered by as a value.
-Selected project SQL admits the
-documented project scalar subset when its physical carrier requirements are
-established.
+or query with PIE-B1003 `order_by_evidence_missing`, and with JOIN inputs, or
+without them in a relation that a project completes itself, such as one with
+`any(...)` or QUALIFY, or a relation `let` or a table or query that selects a
+value other than a field, without GROUP BY or aggregate, that a JOIN reads or
+that a relation with JOIN inputs reads with FROM, `check --project` reports the
+key with PIE-S2102 (restate the expression, or bind it with `let`, select that
+name and order by it). Without JOIN inputs or GROUP BY, `check --project`
+reports an ORDER BY key that reads an unknown field, also through a field of a
+shape (`home.nosuch`), or calls an unknown function (PIE-S2103), and one
+written as a bare constant (PIE-S2380), as a single file does; a SELECT output
+is a key only as the whole key, so `-total` reads an input field `total`. It
+does not type the key yet; a constant that a `let` name binds is ordered by as
+a value. Selected project SQL admits the documented project scalar subset when
+its physical carrier requirements are established.
 
 ### Named inputs and reusable relationship predicates
 
@@ -1992,7 +1990,7 @@ operand, and a comparison's field operand there. Each such field is non-null in
 the result unless an earlier outer JOIN NULL-extended it or a later RIGHT or
 FULL JOIN NULL-extends it, and the emitted ON keeps the test that proves it.
 Comparing a Bool field with `True` does not establish a supported Bool
-comparison: it can instead report PIE-B1003 `comparison_type_pair_not_admitted`.
+comparison: it can instead report PIE-B1003 `comparison_types_not_admitted`.
 These target restrictions are separate from row-predicate and ANY syntax. The
 same test in WHERE narrows nothing; moving a condition to WHERE can change
 outer-JOIN semantics and is not an automatic rewrite.
@@ -2191,9 +2189,9 @@ remain outside the supported condition domain. Project SQL emission has no
 representation for enum or shape fields: with or without a JOIN,
 `emit-sql --project` reports a table or query that passes `check --project` and
 reads a source declaring one BLOCKED with PIE-B1003 (for example
-`representation_not_in_initial_domain` at the field), or with PIE-B1003 `order`
-for an ORDER BY key that reads a shape-typed field inside an expression, such
-as `home is None`.
+`field_storage_not_admitted` at the field), or with PIE-B1003
+`order_by_evidence_missing` for an ORDER BY key that reads a shape-typed field
+inside an expression, such as `home is None`.
 
 Without JOIN inputs, the value of a selected `lag`, `lead`, `first_value`,
 `last_value` or `nth_value` of a project table or query, and a `lag`/`lead`
@@ -2255,7 +2253,7 @@ non-null is written `IF(TRUE, x, NULL)` in every operand. MySQL does not push
 a reader's filter into that copy, so a `where id == 77` on such a relation of
 300,000 rows took 0.5 s where it took under a millisecond before. Pietto
 refuses a chain of more than about 30 such relations that each read the one
-before with PIE-B1007 `mysql_select_nesting_exceeds_target_resource_limit`,
+before with PIE-B1007 `select_nesting_limit_exceeded`,
 where about 60 compiled before and the release then sent SQL that MySQL refused
 with error 1473 past that depth. MySQL can also lose copies of a row in
 INTERSECT ALL and EXCEPT ALL once the set outgrows
@@ -2274,7 +2272,7 @@ its operands; MySQL reads it as fast, but for a JOIN or `in` that reads a large
 set, which can take up to twice as long.
 Project emission keeps an `Int` set column only when its operands have
 one physical width, and refuses one whose operands differ with PIE-B1002
-`set_column_physical_representation_mismatch`, with one MySQL exception: a
+`set_column_storage_mismatch`, with one MySQL exception: a
 `my_signed_int` operand, a computed signed 64-bit `Int` such as a grouped
 `min` or `max` of a `SMALLINT` or `INT` (see
 [Aggregates](#aggregates-and-grouping)), an `Int` operation or an integer
@@ -2755,13 +2753,13 @@ parameter, which a copy would repeat, or twice a relation that picks among
 tied rows, by a `limit` or a `row_number`, `ntile`, `lag`, `lead`,
 `first_value`, `last_value` or `nth_value` window or a `rows` frame in it or
 in what it reads, whose two copies could pick different rows: PIE-B1003
-`mysql_stored_relation_read_twice` in a project, at the first JOIN that reads
+`relation_read_limit_exceeded` in a project, at the first JOIN that reads
 the relation with the relation's declaration as a related location, or at that
 declaration when no JOIN reads it; PIE-B1000 in a single file. A relation of
 at most one row, an aggregate without `group by` or an empty `values`, is read
 by name. Read the relation at most twice, or emit the statement for
 PostgreSQL. A relation that has only Pietto's own LIMIT (above) reports
-`mysql_every_row_relation_read_twice`: select its key as well, so that the
+`outer_relation_read_limit_exceeded`: select its key as well, so that the
 JOIN tests that column instead. The `mysql_rows` route refuses a session with
 `derived_merge=off` ([MySQL rows](execution.md#mysql-rows));
 SQL that you run yourself has no such check.
@@ -3325,11 +3323,11 @@ The columns of a set, an authored JOIN or a relation reading one of them, a
 typed VALUES body or a table function are not known before completion, so for
 such a block `check
 --project` reports none of these, and `emit-sql --project` and `compile_query`
-refuse the query with PIE-B1003 `relation_membership_width_not_one` when it does
+refuse the query with PIE-B1003 `membership_relation_width_mismatch` when it does
 not have exactly one output column, with PIE-B1003
-`membership_type_pair_not_admitted` when the type or physical carrier of `value`
+`membership_types_not_admitted` when the type or physical carrier of `value`
 does not pair with its column, and with PIE-B1003
-`expression_evidence_unavailable` for a bare `None` value, which has no type
+`expression_evidence_missing` for a bare `None` value, which has no type
 there; a literal list whose elements are all null is PIE-S2105 at check. In
 the default compile Project SQL renders the read as `(value [NOT] IN (SELECT
 e<n>.<column> FROM <block> AS e<n>))`, so an `order by` and `limit` of the read
@@ -3380,7 +3378,7 @@ PIE-S2365 bounds the source only; it does not promise that a body emits.
 Project SQL counts every cell, with its CAST and its source ranges, against the
 compiler's limits on generated structure and on the size of the public emission
 document, and a body over either limit is BLOCKED with PIE-B1007
-(`generated_structure_limit` or `public_artifact_byte_limit`). These limits bind
+(`generated_structure_limit_exceeded` or `artifact_byte_limit_exceeded`). These limits bind
 long before PIE-S2365: a body of 1,000 rows and 64 columns is always BLOCKED,
 and 1,000 rows of short cells emit with only about a dozen columns.
 
@@ -3532,7 +3530,7 @@ for it, the first ones in that order; with `left join` a left row without any
 keeps its one null-extended row. The ORDER BY and LIMIT follow the rules of
 any relation result: the limit is static, an ORDER BY key names a field of the
 let's input (a computed key is refused at emission with PIE-B1003
-`order_expression_requires_established_port`), and the database chooses which
+`order_expression_not_admitted`), and the database chooses which
 of several rows that tie on every key fill the last places. With `limit 1`,
 when several rows tie on every ORDER BY key, or the let has no ORDER BY, the
 database picks one of them: Pietto neither warns nor refuses, and the pick may
@@ -3573,7 +3571,7 @@ FROM (SELECT ... WHERE ...) AS t<n>) AS t<n> ORDER BY ... LIMIT <n>) AS e<n>)`
 and `(value [NOT] IN (SELECT e<n>.c0 FROM (SELECT ... ORDER BY ... LIMIT <n>)
 AS e<n>))`. MySQL does not take this form: `check --project` accepts the
 program, and `emit-sql --project` and `compile_query` for MySQL refuse the
-query with PIE-B1003 `mysql_correlated_order_or_limit_read_not_admitted` at
+query with PIE-B1003 `correlated_read_not_admitted` at
 each such read, in source order, before any connection; a let joined LATERAL
 keeps its ORDER BY and LIMIT on both targets.
 
@@ -3613,7 +3611,7 @@ never bound parameters. The binding is written as that alias and column, so
 each binding longer than 63 UTF-8 bytes, which PostgreSQL cannot spell, is
 BLOCKED with `PIE-B1002` (`table_function_binding_unrepresentable`) at its own
 input. It is PostgreSQL only: MySQL `emit-sql` and `compile_query` report each
-table function BLOCKED with `PIE-B1003` (`table_function_not_admitted_on_target`)
+table function BLOCKED with `PIE-B1003` (`table_function_not_admitted`)
 at its own input, whether or not the statement also reads a physical source.
 Either blocker is reported once per input, in source order, and a MySQL
 statement's `scalar` and `in` reads of lets ending in ORDER BY and LIMIT are
@@ -3748,7 +3746,7 @@ beside a CROSS, INNER or LEFT JOIN or the Unnest of another collection;
 selecting it beside a RIGHT or FULL JOIN, a window or QUALIFY, or in a
 relation let is PIE-S2805. Selected without a JOIN and without DISTINCT, it
 checks, but `emit-sql --project` reports it BLOCKED (PIE-B1003
-`expression_evidence_unavailable`), whatever else the project reads.
+`expression_evidence_missing`), whatever else the project reads.
 
 **List operations of one row: `len`, `sum` and `any`.** An EXPLICIT_MODULES
 project reads a row's collected field `c.xs` (a field that a `collect` SELECT
@@ -3842,7 +3840,7 @@ bundles): `len` reads the list's count column, `sum` and `any` one scalar
 subquery each over the element rows of the list's arrays (`ROWS FROM` of one
 `pg_catalog.unnest` per child field); a list sum is cast to a checked
 `bigint`. MySQL refuses the Collect read a list operation reads (PIE-B1003
-`collect_not_admitted_on_target`) until a later nested work package opens
+`collect_not_admitted`) until a later nested work package opens
 it. Single files, which have no
 collected field, refuse a generator over `c.xs` with PIE-S2334 naming
 `schema_version = 2`; a `schema_version = 1` project refuses every generator.
@@ -4035,13 +4033,13 @@ placeholder in that carrier, `CAST($n AS pg_catalog.numeric(p,s))`,
 `pg_catalog.date`, `pg_catalog.timestamp` or `pg_catalog.uuid`, with no binding
 check of its own. The existing laws of each type apply unchanged: a `Decimal`
 parameter compares only with a `Decimal` of the same precision and scale
-(PIE-B1005 `decimal_comparison_parameter_conflict`). In a PostgreSQL project
+(PIE-B1005 `decimal_comparison_parameters_conflict`). In a PostgreSQL project
 a Decimal parameter also admits a unary sign and, within the
 [precision limits](project-package.md#emission-rules), addition,
 subtraction and multiplication with an Int. Two Decimals can add or
 subtract with a parameter when their scales differ. The same-scale case
 and Decimal-by-Decimal multiplication with a parameter remain blocked
-(PIE-B1003 `decimal_direct_source_operands_required`).
+(PIE-B1003 `decimal_operand_not_admitted`).
 A PostgreSQL `Timestamp` or `UUID` value
 carries its meaning only from a source field or, for a `Timestamp`, from a
 selected `now()`, so selecting such a parameter as an output emits, compiles,
@@ -4066,23 +4064,23 @@ source directly through one WHERE at most, with no `let`, JOIN, GROUP BY or
 other aggregate, window, HAVING, QUALIFY, DISTINCT, ORDER BY, LIMIT or read of
 another relation, and reads every such parameter it declares. Emitting any other MySQL
 query that declares one of these four types, read or not, is BLOCKED with
-PIE-B1003 `query_parameter_type_not_admitted_on_target` at each such
+PIE-B1003 `parameter_type_not_admitted` at each such
 declaration, as before; a query whose reads all sit in those positions but
 that another rule refuses reports that same list. Emission reports these
 entries only for a query whose body it comes to write, as a projection, as
 rows or as a JOIN; a query that it refuses before that reports its other
 refusals without them. Such a query is one with a plan-stage refusal, such
-as `order` (`order by None is None`) or `expression_evidence_unavailable` (an
+as `order_by_evidence_missing` (`order by None is None`) or `expression_evidence_missing` (an
 output `z = None`); one whose stages carry more columns than half its
-generated-node limit, refused with PIE-B1007 `generated_structure_limit`
+generated-node limit, refused with PIE-B1007 `generated_structure_limit_exceeded`
 before it is assessed; one whose statement has a table-function input (such
 as a read of a `generate_series` query), a Collect read, an Unnest or an
-outer aggregate composition (`aggregate_composition_not_admitted_on_target`,
+outer aggregate composition (`aggregate_composition_not_admitted`,
 such as `n = count() + 1`); one refused with
-`scalar_meaning_requires_field_projection`; and one whose shape emission does
-not write (`operator_not_implemented_in_slice6`,
-`scalar_projection_requires_later_slice`, `set_body_shape_not_admitted`,
-`join_shape_not_admitted_in_slice7` or `non_field_projection_or_later_shape`),
+`field_meaning_not_admitted`; and one whose shape emission does
+not write (`query_clause_not_admitted`,
+`select_expression_not_admitted`, `set_operand_not_admitted`,
+`join_shape_not_admitted` or `query_shape_not_admitted`),
 as for a JOIN whose `on` calls `coalesce`.
 
 DuckDB project SQL writes a `Decimal(p, s)`, `Date` or `Timestamp` read as
@@ -4182,8 +4180,8 @@ query neighbours(step: Int, fill: Int):
 A count parameter must be declared `Int`, not `Int | None` (PIE-S2358). A value
 parameter must be `Int` or `Float` and a `lag`/`lead` default parameter `Int`:
 `check` accepts the other tags, but `emit-sql` blocks a `Text` or `Bool` value
-with PIE-B1003 `window_parameter_value_kind_not_realized_yet` and any other
-default with PIE-B1003 `window_default_literal_kind_not_realized_yet`. A
+with PIE-B1003 `window_parameter_not_admitted` and any other
+default with PIE-B1003 `window_default_not_admitted`. A
 `lag`/`lead` result with a parameter offset may be NULL, as for any nonzero
 offset, even if the binding is 0. Any other window argument, window PARTITION BY and ORDER BY
 keys, frame offsets and a read nested in an operator inside a window argument
@@ -4234,7 +4232,7 @@ follow extra spaces that keep the server from binding an earlier value in its
 place ([`value_space`](spec/project-cli-json-v2.md)). One statement renders at
 most 65,535 placeholders, every read and every slot use counted, also under a
 larger declared `resource_limits` value; more is refused (`PIE-B1007`,
-`parameter_occurrence_limit`). The SQL never depends on a value. The unbound
+`parameter_occurrence_limit_exceeded`). The SQL never depends on a value. The unbound
 template keeps each parameter's declared carrier; a check that needs the value,
 such as the range of `cutoff + 1` or of a later `next_day + 1`, is listed as a
 binding obligation naming every parameter it depends on (for a query with
@@ -4416,7 +4414,7 @@ Float `%`, every other MySQL Float `%` (a literal operand, `(a % b) + n`, a `%`
 beside `s = a + b`, beside a comparison or beside a `DECIMAL`, text or `INT`
 field, or under a WHERE), mixed Int/Float and Decimal `%` stay refused, and a
 statement still refused reports exactly the blockers it has without this
-cell. MySQL `Float /` stays refused (PIE-B1003 `float_division_not_realized`)
+cell. MySQL `Float /` stays refused (PIE-B1003 `float_division_not_admitted`)
 and MySQL project `Int /` too, outside the cell below.
 
 A MySQL project emits `Int / Int` in one `0.1.12` (Phase77 R08) cell only,
@@ -4586,12 +4584,12 @@ SIGNED)) `` on MySQL; the column is in that carrier (`pg_int8`,
 `my_signed_int`) and claims the single value 0 as its `int_range`, which
 holds for no row, so a sign or arithmetic over it is held to no range of
 the other operand. Other always-null numbers stay refused with the rule
-they miss: `Float` arithmetic (`float_literal_operands_required`),
-`Decimal` arithmetic (`decimal_direct_source_operands_required`), a
+they miss: `Float` arithmetic (`float_operand_not_admitted`),
+`Decimal` arithmetic (`decimal_operand_not_admitted`), a
 `coalesce` or conditional of numbers of different types
-(`scalar_call_signature_not_admitted`, `conditional_realization_not_admitted`),
+(`call_signature_not_admitted`, `conditional_not_admitted`),
 and arithmetic over a `let` name bound to `None`
-(`expression_evidence_unavailable`).
+(`expression_evidence_missing`).
 PostgreSQL types no
 arithmetic whose every operand is `None`, so single-file PostgreSQL emission
 refuses `None + None` and `-None`, also as `coalesce(-None, n)` or as
@@ -4655,8 +4653,8 @@ list with another operand of unknown type is not refused for its types. An
 EXPLICIT_MODULES
 project checks lists and `in` reads alike, and `emit-sql --project` and
 `compile_query` then refuse a `Decimal` with an `Int` in a query they otherwise
-emit with PIE-B1003 `membership_type_pair_not_admitted`, as they refuse
-`amount == 1` with `comparison_type_pair_not_admitted`.
+emit with PIE-B1003 `membership_types_not_admitted`, as they refuse
+`amount == 1` with `comparison_types_not_admitted`.
 
 A comparison with `None` is never true: SQL evaluates `x = NULL`, `x <> NULL`
 and the ordering comparisons to NULL for every `x`. A comparison (`==`, `!=`,
@@ -4751,13 +4749,13 @@ sorts before True. Each ordinary comparison gives NULL for a NULL operand. `same
 It emits a `Float` `same_value` exactly where it emits a `Float` `==`: on
 PostgreSQL, and on MySQL only beside an operand that reads no row, such as
 `same_value(ratio, 1.5)`, written with `<=>`; a MySQL `same_value` of two
-row `Float` operands is PIE-B1003 `comparison_type_pair_not_admitted`, as
+row `Float` operands is PIE-B1003 `comparison_types_not_admitted`, as
 their `==` is. On MySQL, a
 `same_value` value that is a GROUP BY key (`let k = same_value(a, b)`,
 `group by k`) or a SELECT DISTINCT column, also when that value is read
 through a `let` name, a named relation (`from t0`, also after a JOIN or
 `union all`) or another module, is PIE-B1003
-`scalar_call_signature_not_admitted` at the call, which is then in the
+`call_signature_not_admitted` at the call, which is then in the
 upstream relation, possibly in another file; it is reported before the
 relation's aggregate blockers. A set operation's own deduplication
 (`union distinct`, `intersect distinct`, `except distinct` over such a
@@ -4765,7 +4763,7 @@ column) is not refused; it was not run on a database. MySQL returns
 `<=>` grouped or deduplicated as a 4-byte `INT`, not the declared
 `my_signed_bool`. PostgreSQL emits both. A WHERE after a JOIN
 admits no built-in call yet, so there `same_value` is PIE-B1003
-`join_shape_not_admitted_in_slice7` at the call, as `contains` is.
+`join_shape_not_admitted` at the call, as `contains` is.
 
 In a JOIN `on`, a project emits `same_value` (since `0.1.12`,
 [its note](release-notes-archive.md#null-safe-same_value-in-a-project-join-on)) only in the
@@ -4819,8 +4817,8 @@ neighbours (D77.77).
 `==` in a JOIN `on` also admits literal and computed operands, but
 `same_value` there admits one field of each side only, an exception to
 `same_value` being admitted where `==` is. Every other `same_value` in an
-`on` keeps its `0.1.11` refusal, PIE-B1003 `match_condition_not_in_row_domain`
-beside `join_shape_not_admitted_in_slice7` at the call: a FULL JOIN, `any(...)` before a later
+`on` keeps its `0.1.11` refusal, PIE-B1003 `join_on_expression_not_admitted`
+beside `join_shape_not_admitted` at the call: a FULL JOIN, `any(...)` before a later
 JOIN, a literal, computed or same-side operand, a `Bool`, an operand
 declared non-null, another width, precision or type on either side, a
 source with another field or a declared key, any other SELECT, and every
@@ -4834,11 +4832,11 @@ which names the reason only where `0.1.11` does: the label and the
 identifier, not the resource limit. One whose contract has no
 `operator_environment` or `identifier_case`, or another value, also
 reports each premise its emitted statement needs, after the shape
-refusals of that list: PIE-B1004 `operator_environment_declaration_missing`
-or PIE-B1005 `operator_environment_declaration_mismatch`, then PIE-B1004
-`identifier_case_declaration_missing` or PIE-B1005
-`identifier_case_declaration_mismatch`. So the same MySQL `Float` pair is
-`comparison_type_pair_not_admitted` in a select item or WHERE and this list
+refusals of that list: PIE-B1004 `operator_environment_premise_missing`
+or PIE-B1005 `operator_environment_premise_mismatch`, then PIE-B1004
+`identifier_case_premise_missing` or PIE-B1005
+`identifier_case_premise_mismatch`. So the same MySQL `Float` pair is
+`comparison_types_not_admitted` in a select item or WHERE and this list
 in an `on`. A query
 header parameter is not yet a `same_value` operand: `where same_value(a, k)`
 is PIE-S2355 (`Query parameters are not available in this position`), while
@@ -4849,7 +4847,7 @@ Beside an untyped all-`None` value, as in `same_value(coalesce(None, None),
 a)` or `same_value(n, a)` after `let n = coalesce(None, None)`, a project
 relation without a JOIN input of its own completes as in a single file, its
 output a never-`None` `Bool`, with a PIE-S2385 warning at that output;
-project SQL refuses it (PIE-B1003 `expression_evidence_unavailable`), as it
+project SQL refuses it (PIE-B1003 `expression_evidence_missing`), as it
 refuses `coalesce(None, None) == a`. With a JOIN input of its own, the direct
 form completes without the warning and is refused the same way, and the
 `let` form still fails with the bare PIE-S2333, where a single file accepts
@@ -5001,7 +4999,7 @@ array or a `bytea` value is no text concatenation. Single-file MySQL SQL
 renders `CONCAT(a, b, c)`. PostgreSQL project SQL (`emit-sql --project`)
 gives the result the arguments' one Text profile and a width of the sum of
 their widths (a `None` argument adds none); it refuses `concat` of only
-`None` values (PIE-B1003 `scalar_call_signature_not_admitted`) and of a
+`None` values (PIE-B1003 `call_signature_not_admitted`) and of a
 `Text` whose width each binding fixes (PIE-B1004
 `text_concat_result_bound_missing`). MySQL projects also require a common
 text profile and a known total width. MySQL computes a CONCAT type from
@@ -5051,9 +5049,9 @@ PostgreSQL emission refuses it.
 PostgreSQL project SQL gives the result the text's profile and a width of the
 larger of the text's width and the width's upper bound; it refuses a width
 whose proven range leaves the signed 32-bit range, such as an `Int` field
-stored as `bigint` (PIE-B1002 `lpad_width_outside_physical_range`), a text or
+stored as `bigint` (PIE-B1002 `lpad_width_out_of_range`), a text or
 width with no proven bound, a `None` width included (PIE-B1004 `lpad_result_bound_missing`), and a
-`None` text (PIE-B1003 `scalar_call_signature_not_admitted`).
+`None` text (PIE-B1003 `call_signature_not_admitted`).
 MySQL project SQL emits the same `CASE WHEN CHAR_LENGTH(s) >= width THEN s
 ELSE LPAD(s, width, 'f') END` as in a file. The operands must be direct
 reads or literals, with a proven width argument in 0 to 256. This avoids
@@ -5114,12 +5112,12 @@ function call: quarter`, `PostgreSQL function add_months has an invalid typed
 shape`, `... date_trunc unit is unsupported`, the MySQL texts alike, and
 `SQLite single-file SQL has no function weekday yet`), and project `emit-sql`
 blocks them with PIE-B1003, whose detail is that of their position: as a
-SELECT item `scalar_call_signature_not_admitted` or, for a unit,
-`date_trunc_unit_not_a_static_supported_text` on PostgreSQL and MySQL,
-`duckdb_projection_not_admitted` on DuckDB and `sqlite_expression_not_admitted`
+SELECT item `call_signature_not_admitted` or, for a unit,
+`date_trunc_unit_not_admitted` on PostgreSQL and MySQL,
+`select_expression_not_admitted` on DuckDB and `expression_not_admitted`
 on SQLite, and elsewhere the detail that position gives, such as
-`duckdb_filter_not_admitted` in a DuckDB WHERE, `sqlite_order_not_admitted` in
-a SQLite ORDER BY or `order_expression_requires_established_port` in a
+`filter_predicate_not_admitted` in a DuckDB WHERE, `order_key_not_admitted` in
+a SQLite ORDER BY or `order_expression_not_admitted` in a
 PostgreSQL or MySQL ORDER BY.
 
 A `def lpad` or `def add_months` is PIE-S2398 with a suggestion to rename it
@@ -5801,7 +5799,7 @@ pass `check`, but emission retains its refusal. The existing two-query route
 remains accepted; the [worked example](../examples/queries/aggregate_composition.pietto)
 places both forms beside typed inputs. PostgreSQL projects admit only
 qualified carriers; MySQL projects retain PIE-B1003
-`aggregate_composition_not_admitted_on_target`.
+`aggregate_composition_not_admitted`.
 
 The current aggregate family is:
 
@@ -5902,7 +5900,7 @@ signed integer row expression such as `sum(qty * 2)` checks each operation
 and guards the exact sum before converting it to `SIGNED`. The three uses
 of the argument in the guard are identical. A direct field sum still
 requires one of the forms below. Otherwise emission reports PIE-B1004
-(`sum_int_aggregate_range_proof_missing`). A single file emits `SUM`.
+(`sum_range_proof_missing`). A single file emits `SUM`.
 
 The original S02 form is a direct `sum` of a nullable
 `BIGINT` field of a source declared in the query's own module, read by its
@@ -5941,7 +5939,7 @@ the cell above takes them, beside sums of nullable `BIGINT` fields alone)
 and everything else the paragraph above excludes keep the blockers they
 have without G1. For example, `let t = a + b` followed by `sum(t)` reads a
 computed column and still gives PIE-B1004
-`sum_int_aggregate_range_proof_missing`. Writing `sum(a + b)` directly
+`sum_range_proof_missing`. Writing `sum(a + b)` directly
 uses the checked row expression above. The `sum` in G1 is the cell's
 guarded `SUM` over the field, read through the `let`'s stage where there is
 one, as the PostgreSQL SQL of the same query reads it, and its result is
@@ -5968,7 +5966,7 @@ it), a `max`, `avg` or
 storage, a GROUP BY key of another storage (a `Bool` included) and
 everything the paragraphs above exclude keep the blockers they have
 without G2, object for object: `avg(k * 2)` beside a sum keeps the sum's
-PIE-B1004 `sum_int_aggregate_range_proof_missing`. Each `sum` is the cell's
+PIE-B1004 `sum_range_proof_missing`. Each `sum` is the cell's
 guarded `SUM`; the keys, the other aggregates, FROM, WHERE and GROUP BY are
 the MySQL SQL of the same query with each `sum` written `max`. A `min` or
 `max` of an `INT` field among them is the cast `my_signed_int` that the
@@ -6138,7 +6136,7 @@ imported definition, a read qualified by a definition's name, HAVING, ORDER BY,
 LIMIT, DISTINCT, a header parameter, a bind-safe `?` (which MC G3 to G5 above
 open over one or two levels only) and everything the paragraphs above exclude
 keep the blockers they have without G8, object for object: PIE-B1004
-`sum_int_aggregate_range_proof_missing` at the sums of the lowest definition
+`sum_range_proof_missing` at the sums of the lowest definition
 that holds one, where that is their blocker. Each `sum` is the cell's guarded
 `SUM`, a nullable `Int`; every level's keys, other aggregates, plain items,
 `let` stages, FROM, the per-order JOIN, WHERE and GROUP BY are the MySQL SQL of
@@ -6175,7 +6173,7 @@ qualified by its source's name in C1 to C4, parentheses, another test,
 `let`, JOIN kind, ON order, key or carrier, WHERE, HAVING, ORDER BY, LIMIT,
 DISTINCT, a header parameter, a third level (over these sources; MC G8
 above opens chains over the style page's) or another aggregate keeps
-PIE-B1004 `sum_int_aggregate_range_proof_missing`, unless the MC G6, G7 or
+PIE-B1004 `sum_range_proof_missing`, unless the MC G6, G7 or
 s03n paragraph below opens it. A `sum` there is S02's
 guarded `SUM`, a nullable `Int`; a conditional sum is `COALESCE(` that
 guard over `CASE WHEN TEST THEN x END`, `, 0)`, a non-null `Int`, 0 when no
@@ -6202,7 +6200,7 @@ a `SMALLINT` field, which S02's own cell alone takes, as the G1 paragraph
 states), and a source may declare fields that the query never reads.
 Project semantics already refuses a
 `sum`, `count(x)` or `avg` over rows that a JOIN may repeat (PIE-B1003
-`semantic_result_unsuccessful`) and a conditional sum over JOIN rows
+`semantic_check_failed`) and a conditional sum over JOIN rows
 (PIE-S2334). A [FULL JOIN](#mysql-project-full-join), a
 CROSS JOIN, an `on` with no linking equality (`on True`, an `or` at its top,
 a literal comparison alone) or with another conjunct (a `Text` equality, an
@@ -6247,7 +6245,7 @@ unread window, an imported source, an upstream, a header parameter, a
 bind-safe `?` and a JOIN, but what the MC s03n paragraph below opens), and
 everything the paragraphs above exclude keep the blockers they have without G7,
 object for object: `if o.id >= 3` keeps
-PIE-B1004 `sum_int_aggregate_range_proof_missing`. Each conditional sum is
+PIE-B1004 `sum_range_proof_missing`. Each conditional sum is
 `COALESCE(` the guarded `SUM` over `CASE WHEN TEST THEN x END` `, 0)`, a
 non-null `Int`: 0 when no row's test is True, error 1690 (SQLSTATE 22003)
 outside signed 64 bits. Every other part of the statement, TEST included,
@@ -6323,7 +6321,7 @@ per-order JOIN included, is the MySQL SQL of the same statement with each sum
 written `max`, and an alias
 or an import emits the SQL of the same statement read directly. Every other
 such statement keeps the blockers it has without s03n, object for object:
-PIE-B1004 `sum_int_aggregate_range_proof_missing` at the sums of the lowest
+PIE-B1004 `sum_range_proof_missing` at the sums of the lowest
 definition that holds one. Among them are every other WHERE in a level above
 the per-order level or in it: one that reads a field column, such as
 `where amount > 0` in T1's second level, or T2's sum or unread count; another
@@ -6586,10 +6584,10 @@ A query is a form only over a contract that declares that `identifier_case`.
 With the key missing or with another value, such as `"quoted_exact"` or
 `"lower_case_table_names=1"`, each of the ten queries is BLOCKED (exit 1).
 A query with a `sum` reports the PIE-B1004
-`sum_int_aggregate_range_proof_missing` blockers it has outside the forms,
+`sum_range_proof_missing` blockers it has outside the forms,
 at the SELECT item of each sum (T2's at that of `j3`), and its list ends
-with PIE-B1004 `identifier_case_declaration_missing` for a missing key or
-PIE-B1005 `identifier_case_declaration_mismatch` for another value. That
+with PIE-B1004 `identifier_case_premise_missing` for a missing key or
+PIE-B1005 `identifier_case_premise_mismatch` for another value. That
 last blocker has no source location, and its suggestion names the value
 to declare. Declaring that value is the whole fix: the query is then
 VERIFIED, without its sum blockers. `per_order`, which holds no sum,
@@ -6598,7 +6596,7 @@ reports only the premise's blocker.
 Other direct MySQL project `sum` reads of an `Int`, outside these forms, S02's
 cell as G1 to G7 widen it, G8's chains of levels and s03n's conditional
 and two- or three-level forms, are BLOCKED with PIE-B1004
-`sum_int_aggregate_range_proof_missing`.
+`sum_range_proof_missing`.
 MySQL sums a `BIGINT` as a `DECIMAL`. An unguarded `CAST(... AS SIGNED)`
 could clamp an out-of-range sum. A plain `sum(amount)`
 shows it: without its last line, the query below over the module's `orders`
@@ -6753,7 +6751,7 @@ measured. MySQL projects emit `COUNT(DISTINCT a, b)` for direct signed
 `Int`, `Bool` and `Text` fields. Each text field must use `my_varchar` with
 `utf8mb4_0900_bin` and NO PAD, so trailing spaces remain significant.
 Other tuple members such as Float and Decimal are refused with PIE-B1003
-`count_distinct_tuple_not_admitted_on_target`. A
+`count_distinct_tuple_not_admitted`. A
 `schema_version = 1` project refuses it with PIE-S2334
 (``count_distinct(a, b, ...): a schema_version = 1
 project has no count_distinct of several columns in the current syntax; set
@@ -6781,7 +6779,7 @@ admission and blockers as `let t = qty * 2` with `sum(t)`. On MySQL,
 [E4B's count cell](#mysql-float-wider-cells) emits `count(-x)`,
 `count(x * 2.0)` or `count(x * w)` over `Float` fields when the operation is
 written inside the count.
-`let t = -x` with `count(t)` keeps `unary_sign_requires_int_operand`, and
+`let t = -x` with `count(t)` keeps `sign_operand_type_mismatch`, and
 so does `let t = x` with `count(-t)`, whose `let` a project keeps as a
 column of its row stage. PostgreSQL and MySQL both allow a scalar call in
 an aggregate argument over JOIN rows. For example, `count(lower(r.label))`
@@ -6808,7 +6806,7 @@ selected in one query and `sum(rev)` in another that reads it with `from`.
 Single files emit all three; PostgreSQL projects emit the third and refuse
 the first two with PIE-B1004 `decimal_aggregate_range_proof_missing`, and
 MySQL projects refuse all three with PIE-B1003
-`decimal_direct_source_operands_required`. The message names the first two
+`decimal_operand_not_admitted`. The message names the first two
 ways only for such algebra; for another argument with a type, such as
 `sum(qty / 2)` or `sum(len(name) * 2)`, it names the staged column alone,
 and it reads a `let` name in the argument as its value, so `let t = price /
@@ -7010,7 +7008,7 @@ where the fraction of a `quantile` is the anchored literal
 emits `PERCENTILE_DISC`. MySQL has no interpolated percentile: a single file is
 refused with PIE-B1000 (`MySQL aggregate median is not supported: MySQL has no
 interpolated percentile; emit this relation for PostgreSQL`), a project with
-PIE-B1003 `quantile_not_admitted_on_target`. A `Decimal` median is not
+PIE-B1003 `quantile_not_admitted`. A `Decimal` median is not
 available: PostgreSQL's `percentile_cont` has no `numeric` form and would take
 a `Decimal` as a Float. The ordered-set spelling `percentile_cont(0.5) within
 group (order by x)` is PIE-P1000 at `within`, with a hint naming `quantile`
@@ -7092,7 +7090,7 @@ A schema_version = 2 project checks the same rules and emits the same shape
 (`spelling` `ARRAY_AGG`). A MySQL single file is refused with PIE-B1000 (`MySQL
 has no ordered first or last yet; emit with --dialect postgres`). A MySQL
 project (since `0.1.12`, Phase77 S13) emits SQL only in the forms below and
-refuses every other `first` and `last` with PIE-B1003 `first_last_not_admitted_on_target`.
+refuses every other `first` and `last` with PIE-B1003 `first_last_not_admitted`.
 A schema_version = 1 project has no `first(...)` or `last(...)`
 (PIE-S2334, `set schema_version = 2 to check it`). `any_value`, `nth`, `head`,
 `arg_max`, `argmax`, `max_by`, `idxmax`, `arg_min`, `argmin`, `min_by` and
@@ -7163,7 +7161,7 @@ The document holds no header parameter, since portable export of a query with
 one is `OUTSIDE_SCHEMA`, so the pure boundary judges only the forms without
 one. A `Bool`, `Date`, `Timestamp` or `UUID` value, whose column metadata
 MySQL changed, and every other form keep PIE-B1003
-`first_last_not_admitted_on_target`, retained exceptions (D77.07), and so does
+`first_last_not_admitted`, retained exceptions (D77.07), and so does
 a query in these forms that emission refuses for another reason: beside that
 refusal, such as an output label longer than 256 characters, or alone for the
 contract's SQL or artifact byte limit, which such a query never reaches.
@@ -7262,13 +7260,13 @@ Project SQL (`emit-sql --project`) writes the same forms on PostgreSQL
 result a non-null `pg_int8`, the sum's R13 requirement with the evidence
 `target_checked_signed64_narrowing`; compiled bundles and live templates
 carry them unchanged. A test that reads no field (`if True`) checks, but
-project SQL refuses it (PIE-B1003 `conditional_test_reads_no_field`). MySQL
+project SQL refuses it (PIE-B1003 `conditional_test_field_missing`). MySQL
 project SQL emits the conditional count and tests of a group when the
 predicate reads a field and has a proven `Bool` representation. A group
 test that reads no field (`any(True for o in group)`) is PIE-B1003
-`group_test_reads_no_field` on both targets. Tests return a non-null
+`group_test_field_missing` on both targets. Tests return a non-null
 Boolean on both targets. A MySQL conditional sum still needs the checked
-sum forms above or is PIE-B1004 `sum_int_aggregate_range_proof_missing`.
+sum forms above or is PIE-B1004 `sum_range_proof_missing`.
 
 `count(x)` of a `Bool` field counts every row whose `x` is not None, False
 included; outside a window call a single-file check warns about it
@@ -7470,7 +7468,7 @@ orders that count is PIE-S2381 itself. The route is two ordinary grouped
 relations: single files emit it on PostgreSQL and MySQL; an
 EXPLICIT_MODULES project emits, compiles and binds it on PostgreSQL, while
 its MySQL emission blocks each Int `sum` (PIE-B1004
-`sum_int_aggregate_range_proof_missing`), as for any project MySQL Int
+`sum_range_proof_missing`), as for any project MySQL Int
 `sum` outside its cell, except the S03 forms T1 and T2 and their MC s03n
 neighbours stated above. The style page's example, whose `amount` is non-null,
 is not T1; since `0.2.2` (MC G8) MySQL emits it, and levels above it, as the
@@ -7677,7 +7675,7 @@ or group-key remedies. A comparison or a relationship-predicate call under
 emits. ANY does not widen that domain. Project and single-file PostgreSQL
 `sum(Int)` follow the checked `bigint` rule described above; project MySQL
 emits it only in the [MySQL project sum(Int) forms](#mysql-project-sumint-forms)
-and is PIE-B1004 `sum_int_aggregate_range_proof_missing` elsewhere.
+and is PIE-B1004 `sum_range_proof_missing` elsewhere.
 
 ```pietto
 shape Customer:
@@ -7832,12 +7830,12 @@ A wider sum or a Decimal average stays PIE-B1004. These sums and averages
 are NULL for empty and all-NULL frames.
 A `count()` window with no partition or order key, and with no frame, a ROWS
 frame or a RANGE frame without an offset, gives its result column no read to
-stand on, so project PostgreSQL SQL refuses it with PIE-B1004
-(`window_result_anchor_missing`), while `count(x)` or `sum(x)` there stands
+stand on, so PostgreSQL and MySQL project SQL refuse it with PIE-B1004
+(`window_key_missing`), while `count(x)` or `sum(x)` there stands
 on its argument and emits, and a single file emits it, unframed as
 `COUNT(*) OVER ()`. With no order key project PostgreSQL SQL refuses a RANGE
 offset first, for `count(x)` and `sum(x)` too, with PIE-B1003
-(`offset_range_requires_exactly_one_order_key`), and a GROUPS frame is
+(`range_frame_key_count_mismatch`), and a GROUPS frame is
 PIE-S2104 at `check`. A SQLite project writes a keyless `count()` window in
 the default frame only ([SQLite projects](#sqlite-projects)).
 MySQL project SQL emits `count()` with a partition or order key, and
@@ -7852,8 +7850,7 @@ of a window with an `order by`, its own or inherited, MySQL SQL of both modes
 writes `MIN(COALESCE(x))` and `MAX(COALESCE(x))`, which keep the value and type
 of `x`. MySQL 8.4 takes the extremum of the first order key, or of another
 column or expression that it reads as that key, from the edge of such a frame
-alone, and gives NULL where a NULL or no row stands there. A keyless
-`count()` lacks a result anchor (PIE-B1004). For a direct signed `Int` field with an
+alone, and gives NULL where a NULL or no row stands there. For a direct signed `Int` field with an
 in-range integer contract, a MySQL project can use `sum` and `avg` over
 a window. The query computes the exact frame sum once. A second projection
 checks both signed 64-bit bounds before converting it to SIGNED. Crossing
@@ -7886,7 +7883,7 @@ operand would be `DECIMAL`. In a project the column stays a non-null
 `BIGINT` column it is a `my_bigint`, and beside a `my_signed_int`, such as a
 literal or a grouped `min` of an `INT` field, it is a `my_signed_int`, in
 either order; a rank beside a `SMALLINT` or `INT` column is refused with
-PIE-B1002 `set_column_physical_representation_mismatch`. PostgreSQL's SQL is
+PIE-B1002 `set_column_storage_mismatch`. PostgreSQL's SQL is
 unchanged.
 Partition and resolved order items preserve source order, duplicates,
 qualification, and direction. Over a single ungrouped input a window key can
@@ -7986,7 +7983,7 @@ names are inlined, a nonnegative `Int` literal up to 9223372036854775807
 literal `ntile` count, `lag`/`lead` offset or `nth_value` position above that
 value (PIE-S2104), and PostgreSQL emission also requires those three to fit
 signed `int32` (PIE-B1000 in a single file, PIE-B1002
-`postgres_window_structural_argument_out_of_int32_range` in a project). The
+`window_argument_out_of_range` in a project). The
 result of `lag`, `lead`, `first_value`, `last_value` and `nth_value` has the
 type of its value,
 or of the `lag`/`lead` default when the value is `None`, an enum's included,
@@ -8266,7 +8263,7 @@ caller asks for a rewrite rule set: `--rewrite-rules v1` in either
 
 - **Where.** A rule set applies to PostgreSQL 18.6 project emission only. A
   MySQL, DuckDB or SQLite emission with a value other than `off` is BLOCKED
-  with PIE-B1003 `rewrite_rules_not_admitted_on_target` at the statement,
+  with PIE-B1003 `rewrite_rules_not_admitted` at the statement,
   beside its other blockers ([diagnostics](spec/diagnostics.md)). The option
   exists only in project `emit-sql`: a single file, `check` and `explain`
   report it as an unrecognized argument, and `compile_query`, `execute()`,

@@ -157,8 +157,8 @@ fn test_current_pg_range_refusal_prevents_refined_original_authority() {
     assert_eq!(
         details,
         [
-            "postgres_window_structural_argument_out_of_int32_range",
-            "identifier_case_declaration_missing",
+            "window_argument_out_of_range",
+            "identifier_case_premise_missing",
         ]
     );
 }

@@ -15,7 +15,7 @@ together. Review the [file checks and side effects](#attempt) before use.
 
 | Question | Scope in 0.2.7 |
 | --- | --- |
-| Which engine does the contract name? | SQLite `3.53.1`. A different release gives `PIE-B1003` `target_release_not_reviewed` at emission. |
+| Which engine does the contract name? | SQLite `3.53.1`. A different release gives `PIE-B1003` `target_release_mismatch` at emission. |
 | Which builds were measured? | The [support matrix](support-matrix-v1.md#targets-and-accepted-releases) gives the source ID and distinguishes the interpreter's SQLite for SQL tests from the wheel's SQLite for execution. Both have 46 compile options. Their `COMPILER` entries differ. |
 | Where is execution qualified? | Linux x86-64, CPython 3.13.13, the wheel's exact SQLite build and `pyarrow==26.0.1`. Other interpreters have no execution qualification. |
 | What does the route check? | `execute()` checks the Linux x86-64 target and the linked SQLite release, source ID and all compile options. A mismatch gives `RequestRejected` with `PIE-R2002` `SQLITE_BUILD` before opening the requested file. It does not select the interpreter's `sqlite3`. |
@@ -148,7 +148,7 @@ joins `lineitem` with `orders`, keeps late lines and selects
 `sum(1 for r in group if r.prio == "1-URGENT")`, gives one SELECT with the
 JOIN, both filters and `COUNT(CASE WHEN ... THEN 1 END)`. A staged query that
 groups, deduplicates, orders, limits or computes a column stays refused
-(`sqlite_relation_shape_not_admitted`).
+(`query_shape_not_admitted`).
 
 ### Existence tests
 
@@ -165,12 +165,12 @@ Like any comparison, a row whose predicate is unknown does not count, so
 `any(r.k == t.n for r in u)` is false where `t.n` is NULL. Check refuses a
 query parameter in the predicate (PIE-S2355). An `any(...)` over a table,
 query or literal relation stays refused
-(`sqlite_relation_shape_not_admitted`, with `sqlite_source_count_not_admitted`
+(`query_shape_not_admitted`, with `source_count_not_admitted`
 at that `any(...)` when that table or query reads a source that the FROM does
 not read). So does an `any(...)` in a `let`, or in a table or
-query that the selected relation reads (`sqlite_relation_shape_not_admitted`,
-and `sqlite_expression_not_admitted` at the `any(...)`), and a
-`where any(...)` before a later JOIN (`sqlite_join_not_admitted`); test it
+query that the selected relation reads (`query_shape_not_admitted`,
+and `expression_not_admitted` at the `any(...)`), and a
+`where any(...)` before a later JOIN (`join_condition_not_admitted`); test it
 in a `where` after the JOINs.
 
 ### UUID byte order
@@ -207,12 +207,12 @@ does, and the SQL writes that value in the stored values' width:
 `"2024-01-31 08:30:00"` is `'2024-01-31 08:30:00.000000'` and
 `"2024-02-29 23:59:59.5"` is `'2024-02-29 23:59:59.500000'`. Another `Text`,
 such as `"2024-13-01"` or `"2024-02-29T00:00:00"`, is
-`sqlite_expression_not_admitted`. A `select distinct` that shows either
-type is `sqlite_relation_shape_not_admitted`. Extract `year`, `month` and `day` from
+`expression_not_admitted`. A `select distinct` that shows either
+type is `query_shape_not_admitted`. Extract `year`, `month` and `day` from
 either type, or `date_of`, `hour` and `minute` from a timestamp; the other calendar calls
 of the [language](../language.md#expressions), `add_months`, `date_trunc` and
-`months_between` among them, are `sqlite_expression_not_admitted`, and an `order by` key of one is
-`sqlite_order_not_admitted`. The SQL reads fixed character positions
+`months_between` among them, are `expression_not_admitted`, and an `order by` key of one is
+`order_key_not_admitted`. The SQL reads fixed character positions
 with `SUBSTR` and casts numeric parts to integers. This preserves the day of
 `2024-02-29 23:59:59.999999` without rounding to the nearest millisecond.
 An invalid value anywhere in a checked source fails the scan, even if a
@@ -362,10 +362,10 @@ values. Everything else keeps the rules of
 
 | Member | SQLite value |
 | --- | --- |
-| `target` | `{"family": "sqlite", "release": "3.53.1"}`. The family must equal `--dialect`, or the command fails with `emission_contract_schema`; another release is BLOCKED with `PIE-B1003` `target_release_not_reviewed`. The release names the reviewed library; it is not the qualified build, which its source id and compile options identify with it (D78.03), and a contract cannot name a build. |
-| `sources[].relation` | *Derived:* `{"namespace": "main", "name": NAME}`, where `NAME` is the `sqlite.table` string. Another namespace, or a name that holds a dot or NUL or starts with `sqlite_` in any ASCII case, is BLOCKED with `PIE-B1001` `source_identifier_unrepresentable` (SQLite reserves `sqlite_` names, so no `STRICT` user table has one); a name other than the connector's string with `PIE-B1001` `sqlite_table_name_mismatch`. |
+| `target` | `{"family": "sqlite", "release": "3.53.1"}`. The family must equal `--dialect`, or the command fails with `emission_contract_schema`; another release is BLOCKED with `PIE-B1003` `target_release_mismatch`. The release names the reviewed library; it is not the qualified build, which its source id and compile options identify with it (D78.03), and a contract cannot name a build. |
+| `sources[].relation` | *Derived:* `{"namespace": "main", "name": NAME}`, where `NAME` is the `sqlite.table` string. Another namespace, or a name that holds a dot or NUL or starts with `sqlite_` in any ASCII case, is BLOCKED with `PIE-B1001` `source_identifier_unrepresentable` (SQLite reserves `sqlite_` names, so no `STRICT` user table has one); a name other than the connector's string with `PIE-B1001` `contract_relation_mismatch`. |
 | `sources[].scan` | *Derived:* `"relation_rows"`, as on PostgreSQL and MySQL. Another value fails with `emission_contract_schema` at `sources/N/scan`. |
-| `sources[].fields[].column` | The column of the table that the source field reads. A `column` equal to an earlier one of the same source fails with `emission_contract_schema`, as on DuckDB. SQLite matches names without ASCII case, so a `column` equal to an earlier one only under ASCII case folding (`A` to `Z` against `a` to `z`; other letters stay distinct, as in SQLite), or one that holds NUL, is BLOCKED with `PIE-B1001` `column_identifier_unrepresentable_or_colliding`. Every shape field is described once, in shape order, as on the other targets (`complete_ordered_source_schema_required`). |
+| `sources[].fields[].column` | The column of the table that the source field reads. A `column` equal to an earlier one of the same source fails with `emission_contract_schema`, as on DuckDB. SQLite matches names without ASCII case, so a `column` equal to an earlier one only under ASCII case folding (`A` to `Z` against `a` to `z`; other letters stay distinct, as in SQLite), or one that holds NUL, is BLOCKED with `PIE-B1001` `column_identifier_unrepresentable`. Every shape field is described once, in shape order, as on the other targets (`contract_fields_mismatch`). |
 
 Each source field's `representation` (*derived*):
 
@@ -382,9 +382,9 @@ Each source field's `representation` (*derived*):
 
 The storage objects have only their `kind`. `nullable` is `false` for a
 non-null field and `true` for an optional one. A `nullable` that does not fit
-the field is BLOCKED with `PIE-B1002` `nullability_mismatch`, and a storage
+the field is BLOCKED with `PIE-B1002` `contract_nullability_mismatch`, and a storage
 or domain that does not fit its logical type with `PIE-B1002`
-`physical_storage_or_domain_mismatch`, the details the other targets use. The
+`contract_storage_mismatch`, the details the other targets use. The
 `Text` collation `BINARY` names the comparison that the SQL writes
 explicitly (see [SQL](#sql)), not the column's declared collation, which
 SQLite does not report and the SQL overrides. An `ANY` column has no storage
@@ -393,7 +393,7 @@ Empty bytes and SQL NULL are different values.
 
 The `int_range` of an `Int` field is the range evidence of the project
 `avg(Int)` rule of the [language guide](../language.md#aggregates-and-grouping),
-so `avg_int_range_evidence_missing` does not arise on SQLite in this tier,
+so `avg_range_proof_missing` does not arise on SQLite in this tier,
 and it is the evidence that admits `sum` (rule 35) and arithmetic (rule 9b).
 
 Premises (*derived*):
@@ -412,7 +412,7 @@ another value with `PIE-B1005`, as today. The field premises (`value_domain`,
 `encoding`, `collation`, `padding`, `comparison_prefix_bytes`) stay optional
 and must agree with the field's domain. `identifier_case`,
 `session_sql_mode` and `session_time_zone` are BLOCKED on a SQLite contract
-with `PIE-B1003` `premise_not_admitted_on_target`, once, at the first such
+with `PIE-B1003` `premise_not_admitted`, once, at the first such
 declaration: SQLite matches every identifier, quoted or not, without ASCII
 case and no setting changes that, the SQL names no stage of its own beyond
 the aliases `s0`, `s1`, ... (see [SQL](#sql)), and it reads no session mode
@@ -614,7 +614,7 @@ about it.
 | --- | --- | --- |
 | Type affinity | A table that is not `STRICT` converts values by column affinity (*inferred* from SQLite's documentation; S05 measured `STRICT` tables only); a `STRICT` `ANY` column takes any value | The contract requires a `STRICT` column of the declared type. `BLOB` stores `Bytes` or a 16-byte `UUID`. `TEXT` stores `Text` or canonical civil dates and timestamps. `ANY` has no representation. Execution checks the declaration and each stored value. |
 | `Int` overflow outside `sum` | `9223372036854775807 + 1` gives a `REAL`; `abs(-9223372036854775808)` fails with `integer overflow`. S14's native cells saw a `+`, a binary or unary `-` and a `*` whose result leaves signed 64 bits give the `REAL` of the binary64 operation, without an error, `abs` of the minimum fail with `integer overflow`, and a `sum` of such a value give a `REAL` too, while each result at the bounds is the exact `INTEGER` | `Int` arithmetic only with a range proof (rule 9b): each field read contributes its contract `int_range`, each read on its own, and each literal its value, each operation's bounds follow from its operands', and the bounds of every result, an aggregate's argument row by row included, must lie inside signed 64 bits, so `abs` of bounds that hold the minimum is refused too. `check` bounds a single file's literals to signed 64 bits (`PIE-S2364`); in a project, rule 9 refuses 9223372036854775808 anywhere but right after a unary `-`. The `sqlite_file` route holds each value to its `int_range` before the statement runs ([execution](#execution)) |
-| `sum` overflow | `sum()` fails with `integer overflow` (`SQLITE_ERROR`, code 1) as soon as a partial sum leaves signed 64 bits, even when the result is inside them, so the scan order decides: `[MAX, 1, -1]` fails and the reverse gives `MAX`, and an index on the column changes the plan and so the result. Over values of one sign it failed exactly when the result left signed 64 bits, in all 5,334 random cases; over mixed signs 470 of 2,666 failed with the result inside; no wrong value was returned | Rule 35 requires a [proof for every partial sum](#aggregate-inputs-and-integer-sums). A group with inputs of one sign overflows only when its final sum does. A bounded group may admit both signs. Without proof the project reports `PIE-B1004` `sum_int_aggregate_range_proof_missing`. Single files still refuse `sum`. A `limit` can leave an overflowing group unevaluated. |
+| `sum` overflow | `sum()` fails with `integer overflow` (`SQLITE_ERROR`, code 1) as soon as a partial sum leaves signed 64 bits, even when the result is inside them, so the scan order decides: `[MAX, 1, -1]` fails and the reverse gives `MAX`, and an index on the column changes the plan and so the result. Over values of one sign it failed exactly when the result left signed 64 bits, in all 5,334 random cases; over mixed signs 470 of 2,666 failed with the result inside; no wrong value was returned | Rule 35 requires a [proof for every partial sum](#aggregate-inputs-and-integer-sums). A group with inputs of one sign overflows only when its final sum does. A bounded group may admit both signs. Without proof the project reports `PIE-B1004` `sum_range_proof_missing`. Single files still refuse `sum`. A `limit` can leave an overflowing group unevaluated. |
 | Window `sum` | A window `sum` fails with `integer overflow` too when a partial sum leaves signed 64 bits. S15's native control: over `-606`, `0`, `-9223372036854775806`, a frame from `1 FOLLOWING` to `3 FOLLOWING` failed although every frame's sum fits | Rule 5c admits a growing frame from `UNBOUNDED PRECEDING` to `CURRENT ROW` or `UNBOUNDED FOLLOWING`, subject to rule 35. A moving `ROWS` frame needs a [bound on its width plus one row](#aggregate-inputs-and-integer-sums), even for inputs of one sign. `RANGE` and `GROUPS` give no such bound on peer counts. |
 | Window `EXCLUDE` | SQLite computes a frame with `EXCLUDE` row by row. S15 measured, through Python's `sqlite3` under CPython 3.13.13 with a warm cache, over a 92 MiB table of 1,048,576 rows: `COUNT(*)` over `ROWS BETWEEN 1000 PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW` took 13.7 s, `GROUPS BETWEEN 2 PRECEDING AND CURRENT ROW EXCLUDE GROUP` or a whole partition with `EXCLUDE CURRENT ROW` passed 30 s in each round, and five windows, one with `EXCLUDE GROUP`, took 76.6 s and 78.5 s in one statement on the route. Each admitted frame it timed took under 5 s, except three that passed 30 s in a round whose host load rose to 1842 and took 2.6–4.0 s when timed again at load 216 to 33; the same five windows without `EXCLUDE` took 6.6 s and 7.0 s on the route | No `exclude` other than `exclude no others`, which excludes nothing and is left out (rule 5b), since the route's default deadline, `limits.seconds`, is 20 s |
 | Collation | A column may be `COLLATE NOCASE`; `PRAGMA table_xinfo` does not report a column's collation. With `COLLATE BINARY` written, comparisons, `ORDER BY`, `GROUP BY`, `HAVING`, `count(distinct ...)`, `min` and `max` compare bytes, on either side of a comparison, and so do a window's `PARTITION BY` and `ORDER BY` (S15's `nocase` cell). In a JOIN's `ON` without `COLLATE`, the left operand's column decides, so a `COLLATE NOCASE` column matches `'A'` with `'a'`; with `COLLATE BINARY` the native JOIN cells compare bytes on `COLLATE NOCASE` key columns with indexes of the other collation | Project SQL writes `COLLATE BINARY` (see [SQL](#sql)), in an `ON` too; single files keep the `BINARY` premise |
@@ -675,55 +675,55 @@ table in it.
 
 | # | Code | Detail | Fails when | Site | Suggestion |
 | ---: | --- | --- | --- | --- | --- |
-| 1 | `PIE-B1005` | `inconsistent_declared_scope` | Two declarations of one premise key in one scope have different values | The later declaration | Existing |
-| 2 | `PIE-B1003` | `target_release_not_reviewed` | `target.release` is not `"3.53.1"` | None, as today | `the reviewed sqlite release is "3.53.1"` |
-| 3 | `PIE-B1003` | `literal_policy_not_admitted_on_target` | The literal policy is not `preserve` | The statement | `SQLite emission takes --literal-policy preserve only` |
-| 3a | `PIE-B1003` | `rewrite_rules_not_admitted_on_target` | `--rewrite-rules` ([rewrite rules](../language.md#rewrite-rules)) is not `off` | The statement | `SQLite emission takes --rewrite-rules off only; rewrite rules are reviewed for PostgreSQL 18.6` |
-| 4 | `PIE-B1003` | `premise_not_admitted_on_target` | An `identifier_case`, `session_sql_mode` or `session_time_zone` premise is declared | The declaration | `remove this premise; SQLite project SQL does not use it` |
-| 5 | `PIE-B1003` | `sqlite_relation_shape_not_admitted` | The plan is unavailable or uses a relation shape outside [admission](#admission) | The first such stage other than a JOIN of source reads | `read sqlite.table sources or VALUES relations, directly or through tables and queries that only rename and filter one of them or their JOIN; test any(...) over a sqlite.table source in the selected relation's where or select, not in a let or a where before a JOIN. Use direct Int, Text, Bool or Float fields for DISTINCT and ungrouped input for windows. In qualify, compare a selected Int window with an Int literal or parameter` |
-| 5a | `PIE-B1003` | `sqlite_join_not_admitted` | A JOIN is outside the source and match forms of [admission](#admission); an `on` that calls a relationship is checked as the body the plan expands | The JOIN clause, or the statement for a JOIN without one or of a staged query | `use cross join without on, or compare fields of the same type (Int, Text, Bool, Float, Date or Timestamp) from the new source and an earlier input, directly or through a relationship. Test any(...) in the selected relation's where or select, not in a let or a where before a JOIN` |
-| 5b | `PIE-B1003` | `sqlite_window_not_admitted` | A window or one of its arguments, keys or modifiers is outside [admission](#admission), apart from the frame check of rule 5c | The window | `use a window over ungrouped rows without RANGE offsets or exclusions, with sum and avg of an Int field, min and max of an Int or Float field and other value functions of an Int, Text, Bool or Float field. Use literals for offsets, positions, bucket counts and defaults` |
-| 5c | `PIE-B1003` | `sqlite_window_sum_frame_not_admitted` | A window sum has neither a cumulative or whole-partition frame nor a finite ROWS proof | The window | `write a window sum over the frame from unbounded preceding to current row or unbounded following, or omit the frame: SQLite can fail a sliding sum whose every frame fits` |
-| 6 | `PIE-B1003` | `sqlite_source_count_not_admitted` | The statement reads no physical or literal input, or multiple physical sources without a JOIN, other than those that an admitted `any(...)` reads | The first `any(...)` in the text whose relation reads a source that neither the FROM nor an admitted `any(...)` reads, else the second source's declaration, or the statement | `read one sqlite.table source, or join sqlite.table sources` |
-| 7 | `PIE-B1003` | `sqlite_field_type_not_admitted` | A field of the read source has no logical type in the representation table | The source field | `use Int, Text, Bool, Float, Bytes, Date, Timestamp or UUID fields` |
-| 8 | `PIE-B1003` | `sqlite_parameter_not_admitted` | A header parameter's type falls outside the parameters of [admission](#admission) | The parameter declaration | `declare Int, Text, Bool, Float, Date, Timestamp or UUID parameters, with or without None` |
-| 9 | `PIE-B1003` | `sqlite_expression_not_admitted` | An expression in `select`, `where` or `having`, or arithmetic in an aggregate's argument, is outside the expressions of [admission](#admission), or is a `Text` literal that holds NUL, or an `Int` literal of 9223372036854775808 anywhere but right after a unary `-` | The expression | `use same-type comparisons, logical and NULL tests, supported scalar calls or range-proved Int arithmetic; Float arithmetic is refused. Compare a Date or Timestamp with a Text literal that spells one value (YYYY-MM-DD, YYYY-MM-DD HH:MM:SS[.ffffff]), and UUID or Bytes values with == or !=. Test any(...) in the selected relation's where or select, not in a let or a where before a JOIN` |
+| 1 | `PIE-B1005` | `declared_scope_conflict` | Two declarations of one premise key in one scope have different values | The later declaration | Existing |
+| 2 | `PIE-B1003` | `target_release_mismatch` | `target.release` is not `"3.53.1"` | None, as today | `the reviewed sqlite release is "3.53.1"` |
+| 3 | `PIE-B1003` | `literal_policy_not_admitted` | The literal policy is not `preserve` | The statement | `SQLite emission takes --literal-policy preserve only` |
+| 3a | `PIE-B1003` | `rewrite_rules_not_admitted` | `--rewrite-rules` ([rewrite rules](../language.md#rewrite-rules)) is not `off` | The statement | `SQLite emission takes --rewrite-rules off only; rewrite rules are reviewed for PostgreSQL 18.6` |
+| 4 | `PIE-B1003` | `premise_not_admitted` | An `identifier_case`, `session_sql_mode` or `session_time_zone` premise is declared | The declaration | `remove this premise; SQLite project SQL does not use it` |
+| 5 | `PIE-B1003` | `query_shape_not_admitted` | The plan is unavailable or uses a relation shape outside [admission](#admission) | The first such stage other than a JOIN of source reads | `read sqlite.table sources or VALUES relations, directly or through tables and queries that only rename and filter one of them or their JOIN; test any(...) over a sqlite.table source in the selected relation's where or select, not in a let or a where before a JOIN. Use direct Int, Text, Bool or Float fields for DISTINCT and ungrouped input for windows. In qualify, compare a selected Int window with an Int literal or parameter` |
+| 5a | `PIE-B1003` | `join_condition_not_admitted` | A JOIN is outside the source and match forms of [admission](#admission); an `on` that calls a relationship is checked as the body the plan expands | The JOIN clause, or the statement for a JOIN without one or of a staged query | `use cross join without on, or compare fields of the same type (Int, Text, Bool, Float, Date or Timestamp) from the new source and an earlier input, directly or through a relationship. Test any(...) in the selected relation's where or select, not in a let or a where before a JOIN` |
+| 5b | `PIE-B1003` | `window_not_admitted` | A window or one of its arguments, keys or modifiers is outside [admission](#admission), apart from the frame check of rule 5c | The window | `use a window over ungrouped rows without RANGE offsets or exclusions, with sum and avg of an Int field, min and max of an Int or Float field and other value functions of an Int, Text, Bool or Float field. Use literals for offsets, positions, bucket counts and defaults` |
+| 5c | `PIE-B1003` | `window_sum_frame_not_admitted` | A window sum has neither a cumulative or whole-partition frame nor a finite ROWS proof | The window | `write a window sum over the frame from unbounded preceding to current row or unbounded following, or omit the frame: SQLite can fail a sliding sum whose every frame fits` |
+| 6 | `PIE-B1003` | `source_count_not_admitted` | The statement reads no physical or literal input, or multiple physical sources without a JOIN, other than those that an admitted `any(...)` reads | The first `any(...)` in the text whose relation reads a source that neither the FROM nor an admitted `any(...)` reads, else the second source's declaration, or the statement | `read one sqlite.table source, or join sqlite.table sources` |
+| 7 | `PIE-B1003` | `field_type_not_admitted` | A field of the read source has no logical type in the representation table | The source field | `use Int, Text, Bool, Float, Bytes, Date, Timestamp or UUID fields` |
+| 8 | `PIE-B1003` | `parameter_not_admitted` | A header parameter's type falls outside the parameters of [admission](#admission) | The parameter declaration | `declare Int, Text, Bool, Float, Date, Timestamp or UUID parameters, with or without None` |
+| 9 | `PIE-B1003` | `expression_not_admitted` | An expression in `select`, `where` or `having`, or arithmetic in an aggregate's argument, is outside the expressions of [admission](#admission), or is a `Text` literal that holds NUL, or an `Int` literal of 9223372036854775808 anywhere but right after a unary `-` | The expression | `use same-type comparisons, logical and NULL tests, supported scalar calls or range-proved Int arithmetic; Float arithmetic is refused. Compare a Date or Timestamp with a Text literal that spells one value (YYYY-MM-DD, YYYY-MM-DD HH:MM:SS[.ffffff]), and UUID or Bytes values with == or !=. Test any(...) in the selected relation's where or select, not in a let or a where before a JOIN` |
 | 9b | `PIE-B1004` | `int_arithmetic_range_proof_missing` | An integer arithmetic result can leave signed 64 bits or a divisor can be zero. The check covers intermediate values, aggregate arguments and computed window keys | The first such operation | `declare int_range bounds that keep each operand and result inside signed 64 bits and exclude zero from divisors` |
-| 10 | `PIE-B1003` | `sqlite_aggregate_not_admitted` | An aggregate is outside the aggregates of [admission](#admission), or appears anywhere but as a whole result field, a `having` operand or an `order by` key | The aggregate | `use count, count_distinct of an Int, Text, Bool or Float field, min or max of a number, Date or Timestamp, avg or sum of an Int, or a group test or filtered count or sum` |
-| 11 | `PIE-B1003` | `sqlite_projection_not_admitted` | In an aggregated relation, a result field is not a `group by` key, an admitted aggregate or a literal | The result field | `in a relation with group by or an aggregate, select group by keys, aggregates and literals` |
-| 12 | `PIE-B1003` | `sqlite_group_key_not_admitted` | A `group by` key falls outside [admission](#admission) | The key | `group by direct Int, Text, Bool, Float, Date or Timestamp fields of the sqlite.table sources or VALUES relations that this statement reads, directly or through tables and queries that only rename and filter them, not by columns that another query groups or computes` |
-| 13 | `PIE-B1003` | `sqlite_order_not_admitted` | An ordering key is outside the grouping and order row of [admission](#admission) | The key | `order by an eligible field or selected window. After grouping, use selected keys or aggregates. After qualify, use visible outputs` |
-| 14 | `PIE-B1003` | `sqlite_limit_not_admitted` | The `limit` is not an `Int` literal from 0 to 9223372036854775807 | The `limit` | `write limit as an Int literal` |
-| 15 | `PIE-B1005` | `target_evidence_scope_conflict` | As on the other targets | As today | Existing |
-| 16 | `PIE-B1006` | `original_profile_composition_unresolved` | As on the other targets | As today | Existing |
-| 17 | `PIE-B1004`; `PIE-B1005` | `operator_environment_declaration_missing`; `operator_environment_declaration_mismatch` | The statement-scope premise is needed and missing; it has another value than `"builtin_only"` | The statement | By the premise rule |
-| 18 | `PIE-B1004`; `PIE-B1005` | `parameter_protocol_declaration_missing`; `parameter_protocol_declaration_mismatch` | The statement-scope premise is missing; it has another value than `"sqlite_prepared"` | The statement | By the premise rule |
-| 19 | `PIE-B1007` | `parameter_occurrence_limit` | The placeholders exceed the `parameters` limit | The statement | Existing |
-| 20 | `PIE-B1007` | `generated_structure_limit` | A read source or the result has more columns than the `columns` limit, the statement joins more than 64 inputs, or the SQL AST that the adapter will build has more nodes than `nodes` or an expression deeper than 500 levels, counted from the plan | The statement | Existing |
-| 21 | `PIE-B1006` | `negative_original_target_evidence` | As on the other targets | As today | Existing |
-| 22 | `PIE-B1006` | `original_enforcement_not_fulfilled` | As on the other targets | As today | Existing |
+| 10 | `PIE-B1003` | `aggregate_not_admitted` | An aggregate is outside the aggregates of [admission](#admission), or appears anywhere but as a whole result field, a `having` operand or an `order by` key | The aggregate | `use count, count_distinct of an Int, Text, Bool or Float field, min or max of a number, Date or Timestamp, avg or sum of an Int, or a group test or filtered count or sum` |
+| 11 | `PIE-B1003` | `select_expression_not_admitted` | In an aggregated relation, a result field is not a `group by` key, an admitted aggregate or a literal | The result field | `in a relation with group by or an aggregate, select group by keys, aggregates and literals` |
+| 12 | `PIE-B1003` | `group_key_not_admitted` | A `group by` key falls outside [admission](#admission) | The key | `group by direct Int, Text, Bool, Float, Date or Timestamp fields of the sqlite.table sources or VALUES relations that this statement reads, directly or through tables and queries that only rename and filter them, not by columns that another query groups or computes` |
+| 13 | `PIE-B1003` | `order_key_not_admitted` | An ordering key is outside the grouping and order row of [admission](#admission) | The key | `order by an eligible field or selected window. After grouping, use selected keys or aggregates. After qualify, use visible outputs` |
+| 14 | `PIE-B1003` | `limit_not_admitted` | The `limit` is not an `Int` literal from 0 to 9223372036854775807 | The `limit` | `write limit as an Int literal` |
+| 15 | `PIE-B1005` | `target_profile_conflict` | As on the other targets | As today | Existing |
+| 16 | `PIE-B1006` | `requirement_profile_conflict` | As on the other targets | As today | Existing |
+| 17 | `PIE-B1004`; `PIE-B1005` | `operator_environment_premise_missing`; `operator_environment_premise_mismatch` | The statement-scope premise is needed and missing; it has another value than `"builtin_only"` | The statement | By the premise rule |
+| 18 | `PIE-B1004`; `PIE-B1005` | `parameter_protocol_premise_missing`; `parameter_protocol_premise_mismatch` | The statement-scope premise is missing; it has another value than `"sqlite_prepared"` | The statement | By the premise rule |
+| 19 | `PIE-B1007` | `parameter_occurrence_limit_exceeded` | The placeholders exceed the `parameters` limit | The statement | Existing |
+| 20 | `PIE-B1007` | `generated_structure_limit_exceeded` | A read source or the result has more columns than the `columns` limit, the statement joins more than 64 inputs, or the SQL AST that the adapter will build has more nodes than `nodes` or an expression deeper than 500 levels, counted from the plan | The statement | Existing |
+| 21 | `PIE-B1006` | `requirement_conflict` | As on the other targets | As today | Existing |
+| 22 | `PIE-B1006` | `requirement_enforcement_missing` | As on the other targets | As today | Existing |
 | 23 | `PIE-B1001` | `source_family_mismatch` | A read source is not a `sqlite.table` source | The source | Existing |
 | 24 | `PIE-B1001` | `source_mapping_missing` | A read source has no contract entry | The source | Existing |
-| 25 | `PIE-B1001` | `complete_ordered_source_schema_required` | The entry does not describe every shape field once, in shape order; `related` lists the fields left out or out of order, as today | The source | Existing |
+| 25 | `PIE-B1001` | `contract_fields_mismatch` | The entry does not describe every shape field once, in shape order; `related` lists the fields left out or out of order, as today | The source | Existing |
 | 26 | `PIE-B1001` | `source_identifier_unrepresentable` | `relation.namespace` is not `"main"`, or `relation.name` holds a dot or NUL or starts with `sqlite_` in any ASCII case | The source | `use the relation namespace "main" and a bare table name with no dot or NUL that does not start with sqlite_` |
-| 27 | `PIE-B1001` | `sqlite_table_name_mismatch` | `relation.name` is not the connector's string | The source | `make the contract relation name equal the sqlite.table name` |
-| 28 | `PIE-B1001` | `row_domain_matches_declaration_required` | The premise is missing or not `true` | The source | Existing |
-| 29 | `PIE-B1001` | `read_only_object_declaration_required` | The premise is missing or not `true` | The source | Existing |
-| 30 | `PIE-B1004`; `PIE-B1005` | `client_encoding_declaration_missing`; `client_encoding_mismatch` | The premise is missing; it has another value than `"UTF-8"` | The source | By the premise rule |
-| 31 | `PIE-B1001` | `column_identifier_unrepresentable_or_colliding` | A field's `column` holds NUL, or equals an earlier `column` of the source under ASCII case folding | The source field | `map each field to its own column; SQLite matches column names without ASCII case, so "A" and "a" are one column` |
-| 32 | `PIE-B1002` | `nullability_mismatch` | A field's `nullable` does not fit the field | The source field | `set nullable to false for a non-null field and true for an optional one` |
-| 33 | `PIE-B1002` | `physical_storage_or_domain_mismatch` | A field's `storage` or `domain` is not its logical type's row of the representation table | The source field | `use the SQLite storage and domain of the field's logical type` |
+| 27 | `PIE-B1001` | `contract_relation_mismatch` | `relation.name` is not the connector's string | The source | `make the contract relation name equal the sqlite.table name` |
+| 28 | `PIE-B1001` | `row_domain_premise_missing` | The premise is missing or not `true` | The source | Existing |
+| 29 | `PIE-B1001` | `read_only_premise_missing` | The premise is missing or not `true` | The source | Existing |
+| 30 | `PIE-B1004`; `PIE-B1005` | `client_encoding_premise_missing`; `client_encoding_premise_mismatch` | The premise is missing; it has another value than `"UTF-8"` | The source | By the premise rule |
+| 31 | `PIE-B1001` | `column_identifier_unrepresentable` | A field's `column` holds NUL, or equals an earlier `column` of the source under ASCII case folding | The source field | `map each field to its own column; SQLite matches column names without ASCII case, so "A" and "a" are one column` |
+| 32 | `PIE-B1002` | `contract_nullability_mismatch` | A field's `nullable` does not fit the field | The source field | `set nullable to false for a non-null field and true for an optional one` |
+| 33 | `PIE-B1002` | `contract_storage_mismatch` | A field's `storage` or `domain` is not its logical type's row of the representation table | The source field | `use the SQLite storage and domain of the field's logical type` |
 | 34 | `PIE-B1005` | `field_domain_premise_mismatch` | A field premise disagrees with the field's `domain` | The source field | Existing |
-| 35 | `PIE-B1004` | `sum_int_aggregate_range_proof_missing` | No [integer sum proof](#aggregate-inputs-and-integer-sums) applies to this grouped or window sum | The aggregate or window | `declare an int_range on one side of zero, or keep this sum in check/plan: SQLite can fail a sum over values of both signs whose result fits` |
-| 36 | `PIE-B1008` | `plan_ast_correspondence` | The SQL AST breaks a rule of [SQL](#sql) or does not correspond to the plan | None | Existing |
-| 37 | `PIE-B1007` | `sql_byte_limit` | The rendered SQL exceeds `sql_bytes` | None | Existing |
-| 38 | `PIE-B1008` | `artifact_correspondence` | The artifact verifier refuses the document | None | Existing |
-| 39 | `PIE-B1007` | `public_artifact_byte_limit` | The public document exceeds `artifact_bytes` | None | Existing |
+| 35 | `PIE-B1004` | `sum_range_proof_missing` | No [integer sum proof](#aggregate-inputs-and-integer-sums) applies to this grouped or window sum | The aggregate or window | `declare an int_range on one side of zero, or keep this sum in check/plan: SQLite can fail a sum over values of both signs whose result fits` |
+| 36 | `PIE-B1008` | `internal_plan_ast_correspondence` | The SQL AST breaks a rule of [SQL](#sql) or does not correspond to the plan | None | Existing |
+| 37 | `PIE-B1007` | `sql_byte_limit_exceeded` | The rendered SQL exceeds `sql_bytes` | None | Existing |
+| 38 | `PIE-B1008` | `internal_artifact_correspondence` | The artifact verifier refuses the document | None | Existing |
+| 39 | `PIE-B1007` | `artifact_byte_limit_exceeded` | The public document exceeds `artifact_bytes` | None | Existing |
 | 40 | `PIE-B1008` | `internal_lineage_mismatch` | The plan and the statement's [column lineage](lineage-v1.md#check-in-project-emission) name different source fields for one output | The statement | `The column lineage and the plan of this statement name different source fields for one output, a defect in Pietto. Please report this code and detail with the statement; no edit of the contract or of the generated SQL repairs it.` |
 
 PostgreSQL and MySQL emission of a `sqlite.table` source is BLOCKED with
 `PIE-B1001` `source_family_mismatch` where those emitters place that detail
-today, beside `PIE-B1006` `negative_original_target_evidence`, among their
+today, beside `PIE-B1006` `requirement_conflict`, among their
 other blockers in their existing order, as for a `duckdb.arrow` source;
 DuckDB emission of a `sqlite.table` source is its rule 19, and SQLite
 emission of a `postgres.table`, `mysql.table` or `duckdb.arrow` source is
@@ -1128,7 +1128,7 @@ integration, one page at a time, in the route's single-writer order.
   rounding and the `Bool` literal written `1` or `0`;
   `docs/capabilities.md`, the SQLite table;
   `docs/spec/diagnostics.md`, the `PIE-B1004` row naming SQLite's
-  `sum_int_aggregate_range_proof_missing`.
+  `sum_range_proof_missing`.
 - S11: `docs/execution.md` (the route's section, the support matrix row and
   the request checks), `README.md` (its SQLite entry), the sentences of
   `docs/language.md` and `docs/capabilities.md` that said Pietto runs no
@@ -1145,7 +1145,7 @@ integration, one page at a time, in the route's single-writer order.
   from Phase81's diagnostic review (P03, PL.58).
 - S15: `docs/language.md` and `docs/capabilities.md`, the windows of a
   SQLite project; `docs/spec/diagnostics.md`, the `PIE-B1003` row naming
-  `sqlite_window_not_admitted` and `sqlite_window_sum_frame_not_admitted`
+  `window_not_admitted` and `window_sum_frame_not_admitted`
   and the `PIE-B1004` row naming a window `sum`, at a time the lead
   schedules apart from P03.
 
@@ -1157,4 +1157,4 @@ This table records the decisions at the time of Phase78.
 | --- | --- | --- |
 | The second tier's *derived* rows, stated as inform as each slice lands them: the new details, rule letters and suggestions of [compile refusals](#compile-refusals); the SQL rules it adds, such as the aliases `s0` to `sN` in input order, `COLLATE BINARY` at each `ON` equality and the signed writing of a negative `Int` literal; the detail of a duplicate declared key; and how the bounded read of a statement that joins sources measures its batches | The lead | Each batch's rows before that batch's push, with a decision row |
 | S15's *derived* rows, stated as inform: the two window details, their suggestions and the rule letters 5b and 5c; the inline `OVER` with its frame written out; `COLLATE BINARY` at each `Text` window partition or order key; the ranking result domain; the three ranking functions of the authorizer; the refusal of a `range` offset, as single-file PostgreSQL and MySQL emission refuse it, since RANGE offsets keep unresolved type and arithmetic requirements ([windows](../language.md#windows)) and project PostgreSQL emission admits one only over a single non-null `Int` order key with a range proof for each threshold, checks SQLite would need with its own cells; the refusal of an `exclude` other than `exclude no others` by the measured time; and the default frame alone for `count()` with no partition or order key, by its scan order (D78.16) | The lead | Before the first batch's push, with a decision row |
-| This page's *derived* rows, stated as inform: the `main` namespace, the `sqlite_` and dot refusals and `sqlite_table_name_mismatch`; the `relation_rows` scan; the storage kinds and domain spellings (`UTF-8`, `BINARY`); the premise values and `premise_not_admitted_on_target`; the limits `columns` 2,000, `parameters` 32,766 and the depth 500; the SQL rules (`s0`, backticks, `?N`); the closed order of compile refusals with its new details and suggestions; the two new single-file reasons | The lead | Settled: not stated by S08's seal ([Phase78 audit](../phases/phase-78/completion-audit.md#not-verified)); stated to the owner as inform on 2026-11-17 at about 08:20Z, before the `0.2.2` release commit, and recorded by D78.13 in the [decision record](../decisions.md) |
+| This page's *derived* rows, stated as inform: the `main` namespace, the `sqlite_` and dot refusals and `contract_relation_mismatch`; the `relation_rows` scan; the storage kinds and domain spellings (`UTF-8`, `BINARY`); the premise values and `premise_not_admitted`; the limits `columns` 2,000, `parameters` 32,766 and the depth 500; the SQL rules (`s0`, backticks, `?N`); the closed order of compile refusals with its new details and suggestions; the two new single-file reasons | The lead | Settled: not stated by S08's seal ([Phase78 audit](../phases/phase-78/completion-audit.md#not-verified)); stated to the owner as inform on 2026-11-17 at about 08:20Z, before the `0.2.2` release commit, and recorded by D78.13 in the [decision record](../decisions.md) |

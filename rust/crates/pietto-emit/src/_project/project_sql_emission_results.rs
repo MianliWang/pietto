@@ -142,13 +142,13 @@ pub fn distinct_problem(
     if !DISTINCT_TAGS.contains(&tag)
         || tag == "Float" && !(postgres && float_carrier(realization, Some(family), true))
     {
-        return Some("distinct_field_comparison_domain_unsupported");
+        return Some("distinct_field_not_admitted");
     }
     let carrier = |storage: crate::_project::project_sql_emission_rows::Dict,
                    domain: &[(&str, &str)]| {
         dict_eq(&realization.storage, &storage) && dict_eq(&realization.domain, &dict(domain))
     };
-    let temporal = "distinct_field_temporal_physical_representation_mismatch";
+    let temporal = "distinct_field_storage_mismatch";
     match tag {
         "Timestamp"
             if !carrier(
@@ -176,7 +176,7 @@ pub fn distinct_problem(
                 &[("kind", "uuid"), ("encoding", "standard_bytes")],
             ) =>
         {
-            Some("distinct_field_uuid_physical_representation_mismatch")
+            Some("distinct_field_storage_mismatch")
         }
         _ => None,
     }
@@ -1176,7 +1176,7 @@ pub fn build_result_body(
     {
         return problem(
             "PIE-B1001",
-            "result_projection_port_drift",
+            "internal_result_projection_port_drift",
             &first.r#ref,
             None,
         );
@@ -1184,7 +1184,7 @@ pub fn build_result_body(
     if projection.r#final || projection.symbol.is_none() != inline {
         return problem(
             "PIE-B1001",
-            "result_projection_not_a_closed_stage",
+            "internal_result_projection_not_a_closed_stage",
             &first.r#ref,
             None,
         );
@@ -1228,7 +1228,7 @@ pub fn build_result_body(
         {
             return problem(
                 "PIE-B1001",
-                "result_boundary_input_drift",
+                "internal_result_boundary_input_drift",
                 &boundary.r#ref,
                 None,
             );
@@ -1246,7 +1246,7 @@ pub fn build_result_body(
         {
             return problem(
                 "PIE-B1001",
-                "result_boundary_output_drift",
+                "internal_result_boundary_output_drift",
                 &boundary.r#ref,
                 None,
             );
@@ -1258,7 +1258,7 @@ pub fn build_result_body(
         {
             return problem(
                 "PIE-B1001",
-                "result_visible_tuple_drift",
+                "internal_result_visible_tuple_drift",
                 &boundary.r#ref,
                 None,
             );
@@ -1279,7 +1279,7 @@ pub fn build_result_body(
                 else {
                     return problem(
                         "PIE-B1001",
-                        "distinct_boundary_evidence_missing",
+                        "internal_distinct_boundary_evidence_missing",
                         &boundary.r#ref,
                         None,
                     );
@@ -1294,7 +1294,7 @@ pub fn build_result_body(
                 {
                     return problem(
                         "PIE-B1001",
-                        "distinct_over_nested_group",
+                        "internal_distinct_over_nested_group",
                         &boundary.r#ref,
                         None,
                     );
@@ -1320,7 +1320,7 @@ pub fn build_result_body(
                 {
                     return problem(
                         "PIE-B1001",
-                        "distinct_tuple_includes_hidden_value",
+                        "internal_distinct_tuple_includes_hidden_value",
                         &boundary.r#ref,
                         None,
                     );
@@ -1337,7 +1337,7 @@ pub fn build_result_body(
                     if field.equivalence.reason.is_some() {
                         return problem(
                             "PIE-B1003",
-                            "distinct_field_equivalence_unsupported",
+                            "distinct_field_equality_not_admitted",
                             &field.r#ref,
                             location,
                         );
@@ -1366,7 +1366,7 @@ pub fn build_result_body(
                 else {
                     return problem(
                         "PIE-B1001",
-                        "order_boundary_evidence_missing",
+                        "internal_order_boundary_evidence_missing",
                         &boundary.r#ref,
                         None,
                     );
@@ -1374,7 +1374,7 @@ pub fn build_result_body(
                 let Some(carrier) = order_carrier(ast, entry, boundary, value) else {
                     return problem(
                         "PIE-B1003",
-                        "order_carrier_not_recognized",
+                        "order_key_storage_not_admitted",
                         &boundary.r#ref,
                         None,
                     );
@@ -1387,7 +1387,7 @@ pub fn build_result_body(
                     }) else {
                         return problem(
                             "PIE-B1001",
-                            "order_item_inventory_drift",
+                            "internal_order_item_inventory_drift",
                             &boundary.r#ref,
                             None,
                         );
@@ -1398,7 +1398,7 @@ pub fn build_result_body(
                     {
                         return problem(
                             "PIE-B1003",
-                            "hidden_strict_fd_order_approved_non_support",
+                            "hidden_order_key_not_admitted",
                             &item.r#ref,
                             location,
                         );
@@ -1409,7 +1409,7 @@ pub fn build_result_body(
                     }) else {
                         return problem(
                             "PIE-B1001",
-                            "order_expression_inventory_drift",
+                            "internal_order_expression_inventory_drift",
                             &item.r#ref,
                             location,
                         );
@@ -1428,7 +1428,7 @@ pub fn build_result_body(
                             {
                                 return problem(
                                     "PIE-B1003",
-                                    "order_expression_requires_established_port",
+                                    "order_expression_not_admitted",
                                     &item.r#ref,
                                     location,
                                 );
@@ -1441,7 +1441,7 @@ pub fn build_result_body(
                             }) else {
                                 return problem(
                                     "PIE-B1001",
-                                    "order_use_inventory_drift",
+                                    "internal_order_use_inventory_drift",
                                     &item.r#ref,
                                     location,
                                 );
@@ -1449,7 +1449,7 @@ pub fn build_result_body(
                             let Some(port) = bound_port(r#use, &inputs) else {
                                 return problem(
                                     "PIE-B1001",
-                                    "order_value_port_missing",
+                                    "internal_order_value_port_missing",
                                     &item.r#ref,
                                     location,
                                 );
@@ -1457,7 +1457,7 @@ pub fn build_result_body(
                             (Some((*r#use).clone()), port, None)
                         }
                         None => {
-                            let refused = "order_expression_requires_established_port";
+                            let refused = "order_expression_not_admitted";
                             if !_computed_order_inputs_visible(
                                 ast,
                                 root,
@@ -1510,7 +1510,7 @@ pub fn build_result_body(
                     if group_of(&read).is_some() {
                         return problem(
                             "PIE-B1001",
-                            "order_over_nested_group",
+                            "internal_order_over_nested_group",
                             &item.r#ref,
                             location,
                         );
@@ -1525,7 +1525,7 @@ pub fn build_result_body(
                     {
                         return problem(
                             "PIE-B1004",
-                            "order_direction_evidence_missing",
+                            "order_direction_missing",
                             &item.r#ref,
                             location,
                         );
@@ -1542,7 +1542,7 @@ pub fn build_result_body(
                     {
                         return problem(
                             "PIE-B1003",
-                            "order_comparison_domain_unsupported",
+                            "order_key_not_admitted",
                             &item.r#ref,
                             location,
                         );
@@ -1563,7 +1563,7 @@ pub fn build_result_body(
                 if realized.is_empty() {
                     return problem(
                         "PIE-B1001",
-                        "order_item_inventory_drift",
+                        "internal_order_item_inventory_drift",
                         &boundary.r#ref,
                         None,
                     );
@@ -1582,7 +1582,7 @@ pub fn build_result_body(
                 else {
                     return problem(
                         "PIE-B1001",
-                        "limit_boundary_evidence_missing",
+                        "internal_limit_boundary_evidence_missing",
                         &boundary.r#ref,
                         None,
                     );
@@ -1607,7 +1607,7 @@ pub fn build_result_body(
                 {
                     return problem(
                         "PIE-B1004",
-                        "limit_static_evidence_missing",
+                        "limit_static_value_missing",
                         &boundary.r#ref,
                         None,
                     );
@@ -1625,7 +1625,7 @@ pub fn build_result_body(
             let Some(trace) = traces.get(&by_ref(&previous.r#ref)) else {
                 return problem(
                     "PIE-B1001",
-                    "result_visible_tuple_drift",
+                    "internal_result_visible_tuple_drift",
                     &boundary.r#ref,
                     None,
                 );
@@ -1654,7 +1654,7 @@ pub fn build_result_body(
     {
         return problem(
             "PIE-B1001",
-            "result_terminal_denominator",
+            "internal_result_terminal_denominator",
             &first.r#ref,
             None,
         );
@@ -1664,7 +1664,7 @@ pub fn build_result_body(
             !matches!(terminal, Terminal::ProjectSQLResultPort(t) if Arc::ptr_eq(t, port))
         })
     {
-        return problem("PIE-B1001", "result_terminal_drift", &first.r#ref, None);
+        return problem("PIE-B1001", "internal_result_terminal_drift", &first.r#ref, None);
     }
     let mut columns = Vec::new();
     for (position, (port, export)) in carried.iter().zip(exports).enumerate() {
@@ -1780,7 +1780,7 @@ pub fn build_result_body(
         if body.order.is_none() {
             return problem(
                 "PIE-B1001",
-                "collect_terminal_without_order",
+                "internal_collect_terminal_without_order",
                 &first.r#ref,
                 None,
             );

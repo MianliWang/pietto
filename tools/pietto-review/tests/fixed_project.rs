@@ -161,14 +161,14 @@ fn the_same_blocker_code_can_mean_unsupported_or_unknown() {
             &full,
             &contract,
             "PIE-B1003",
-            "mysql_full_join_approved_non_support",
+            "full_join_not_admitted",
             "unsupported",
         ),
         (
             &source,
             &older,
             "PIE-B1003",
-            "target_release_not_reviewed",
+            "target_release_mismatch",
             "unknown",
         ),
         (

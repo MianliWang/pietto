@@ -441,7 +441,7 @@ fn row_verifier_refuses_a_stored_relation_read_twice() {
     assert_eq!((read.status.as_str(), copies(&read)), ("VERIFIED", 1));
     let refusal = (
         "PIE-B1003".to_owned(),
-        "mysql_stored_relation_read_twice".to_owned(),
+        "relation_read_limit_exceeded".to_owned(),
     );
     let read = mysql_artifact("verification_read_thrice", &body(&thrice));
     assert_eq!(
@@ -762,7 +762,7 @@ fn rewritten_site_role_admits_r1_and_refuses_every_forged_record() {
                 .collect();
             let verified = outcome.status == "VERIFIED";
             assert!(
-                verified || refused == [("PIE-B1008", "rewritten_site_correspondence")],
+                verified || refused == [("PIE-B1008", "internal_rewritten_site_correspondence")],
                 "{refused:?}"
             );
             found.push(verified);

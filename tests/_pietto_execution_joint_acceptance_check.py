@@ -408,7 +408,7 @@ ORACLES: dict[str, dict[str, Any]] = {
     # row's own id. MySQL BLOCKS each such read, in source order.
     "in_limit": {
         "compile": (V1, [], [], 0, 0),
-        "blocked": {"mysql": ["mysql_correlated_order_or_limit_read_not_admitted"] * 2},
+        "blocked": {"mysql": ["correlated_read_not_admitted"] * 2},
         "bundle": _cell(OK, ORDERED_READS),
         "routes": _plain_routes(ORDERED_READS, r2=BLOCK_READ),
         "rows": [
@@ -420,7 +420,7 @@ ORACLES: dict[str, dict[str, Any]] = {
     # 5 down to -1 by 3; MySQL BLOCKS the table function itself.
     "series_only": {
         "compile": (V1, [], [], 0, 0),
-        "blocked": {"mysql": ["table_function_not_admitted_on_target"]},
+        "blocked": {"mysql": ["table_function_not_admitted"]},
         "bundle": _cell(OK, SERIES),
         "routes": _plain_routes(SERIES, r2=SERIES_BASIS),
         "rows": [[_row(5), _row(2), _row(-1)]],
@@ -430,7 +430,7 @@ ORACLES: dict[str, dict[str, Any]] = {
     # 2, 1, 0 joined on id: 1 and 0 match once each, 2 not at all.
     "series_join": {
         "compile": (V1, [], [], 0, 0),
-        "blocked": {"mysql": ["table_function_not_admitted_on_target"]},
+        "blocked": {"mysql": ["table_function_not_admitted"]},
         "bundle": _cell(OK, SERIES),
         "routes": _plain_routes(SERIES, r2=SERIES_BASIS),
         "rows": [[_row(1, "a "), _row(0, "A")]],

@@ -1,5 +1,6 @@
 //! `_project.project_sqlite_emission`'s pure helpers against the oracle (191f0eed).
 
+use pietto_emit::_project::project_sql_emission_suggestions::INTERNAL_CHECK;
 use pietto_emit::_project::project_sqlite_emission::{_fold, suggestion};
 use pyvalue::PyStr;
 use pyvalue::json::Value;
@@ -8,6 +9,14 @@ use pyvalue::json_read::{Hooks, loads};
 /// Replace each complete obsolete SQLite suggestion in a recorded response.
 pub(super) fn current_suggestions(text: &str) -> String {
     text
+        .replace(
+            "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements.",
+            INTERNAL_CHECK,
+        )
+        .replace(
+            "Re-emit from the original checked project and emission contract. If this correspondence error persists, report its code and detail; do not edit generated SQL or metadata.",
+            INTERNAL_CHECK,
+        )
         .replace(
             "Storage kind must be one of: sqlite_integer, sqlite_bool01, sqlite_text, sqlite_real.",
             "Storage kind must be one of: sqlite_integer, sqlite_bool01, sqlite_text, sqlite_real, sqlite_blob, sqlite_date_text, sqlite_timestamp_text_us, sqlite_uuid_blob.",

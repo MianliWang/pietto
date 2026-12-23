@@ -44,8 +44,8 @@
   "A sum, grouped or over a window, under a limit without an order by whose overflow lies in a group or partial sum that no delivered row needs: whether such a statement fails is not compared, and no cell has that shape."
  ],
  "postgres_refused": [
-  ["project-t4-the-minimum-literal", [["PIE-B1002", "literal_leaf_representation"], ["PIE-B1002", "literal_leaf_representation"]]],
-  ["project-window-float-arguments-and-an-empty-window", [["PIE-B1003", "count_argument_outside_reviewed_int_domain"]]]
+  ["project-t4-the-minimum-literal", [["PIE-B1002", "literal_unrepresentable"], ["PIE-B1002", "literal_unrepresentable"]]],
+  ["project-window-float-arguments-and-an-empty-window", [["PIE-B1003", "count_argument_type_not_admitted"]]]
  ],
  "fixtures": {
   "arith-edges": {

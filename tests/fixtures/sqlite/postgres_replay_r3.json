@@ -47,8 +47,8 @@
   "Arithmetic past the bounds over joined rows: refused at emission (PIE-B1004 int_arithmetic_range_proof_missing); nothing runs."
  ],
  "postgres_refused": [
-  ["project-join-inner-bool-fans-out", [["PIE-B1003", "comparison_type_pair_not_admitted"]]],
-  ["project-join-chain-of-three", [["PIE-B1003", "comparison_type_pair_not_admitted"]]]
+  ["project-join-inner-bool-fans-out", [["PIE-B1003", "comparison_types_not_admitted"]]],
+  ["project-join-chain-of-three", [["PIE-B1003", "comparison_types_not_admitted"]]]
  ],
  "fixtures": {
   "join": {

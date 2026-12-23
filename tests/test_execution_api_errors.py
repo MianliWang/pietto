@@ -42,6 +42,23 @@ def test_error_vocabulary_matches_the_documented_categories():
         errors.failure("unknown")
 
 
+def test_detail_words_match_the_documented_table():
+    """The wheel's registry of detail words is the page's table: the same words
+    in the same order, each with its layers and codes."""
+    page = (ROOT / "docs/spec/diagnostics.md").read_text(encoding="utf-8")
+    table = page.split("\n## Detail words\n", 1)[1].split("\n## ", 1)[0]
+    documented = re.findall(r"^\| `([^`]+)` \| ([^|]+) \| ([^|]+) \|", table, re.M)
+    registered = [
+        (
+            ":".join([word, *(f"<{name}>" for name in params)]),
+            ", ".join(["compile"] * bool(compiled) + ["run"] * bool(run) + reports),
+            ", ".join(f"`{code}`" for code in compiled + run) or "none",
+        )
+        for word, (compiled, run, reports, params) in _native._detail_words().items()
+    ]
+    assert registered == [row for row in documented if row[0] != "internal_<label>"]
+
+
 def test_a_sqlite_build_refusal_names_the_measured_build_not_a_driver():
     """PIE-R2002 `SQLITE_BUILD` is the wheel's own SQLite: the text names the
     measured build and leaves the driver and PyArrow out; another detail of

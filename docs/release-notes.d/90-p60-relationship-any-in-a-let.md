@@ -6,7 +6,7 @@ without a JOIN did not emit it. With this relationship call, PostgreSQL and
 MySQL answered `Invalid current planning roots.`, and DuckDB and SQLite ended
 in an internal error that `except Exception` does not catch. With the test
 written out, the answer was `PIE-B1003`, on PostgreSQL and MySQL with the
-detail `expression_evidence_unavailable`.
+detail `expression_evidence_missing`.
 
 Both spellings now emit the same SQL on PostgreSQL, MySQL and DuckDB, as in
 [Boolean existence](../language.md#boolean-existence-with-any). SQLite refuses

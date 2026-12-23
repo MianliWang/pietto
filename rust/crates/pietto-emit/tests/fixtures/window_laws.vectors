@@ -1,83 +1,83 @@
 {"law": "frame_problem", "unit": "rows", "exclusion": null, "target": "postgres", "result": null}
 {"law": "frame_problem", "unit": "rows", "exclusion": null, "target": "mysql", "result": null}
-{"law": "frame_problem", "unit": "rows", "exclusion": null, "target": "sqlite", "result": ["PIE-B1003", "window_frame_rows_approved_non_support_on_sqlite"]}
-{"law": "frame_problem", "unit": "rows", "exclusion": null, "target": "duckdb", "result": ["PIE-B1003", "window_frame_rows_approved_non_support_on_duckdb"]}
+{"law": "frame_problem", "unit": "rows", "exclusion": null, "target": "sqlite", "result": ["PIE-B1003", "window_frame_rows_not_admitted"]}
+{"law": "frame_problem", "unit": "rows", "exclusion": null, "target": "duckdb", "result": ["PIE-B1003", "window_frame_rows_not_admitted"]}
 {"law": "frame_problem", "unit": "rows", "exclusion": "NO_OTHERS", "target": "postgres", "result": null}
 {"law": "frame_problem", "unit": "rows", "exclusion": "NO_OTHERS", "target": "mysql", "result": null}
-{"law": "frame_problem", "unit": "rows", "exclusion": "NO_OTHERS", "target": "sqlite", "result": ["PIE-B1003", "window_frame_rows_approved_non_support_on_sqlite"]}
-{"law": "frame_problem", "unit": "rows", "exclusion": "NO_OTHERS", "target": "duckdb", "result": ["PIE-B1003", "window_frame_rows_approved_non_support_on_duckdb"]}
+{"law": "frame_problem", "unit": "rows", "exclusion": "NO_OTHERS", "target": "sqlite", "result": ["PIE-B1003", "window_frame_rows_not_admitted"]}
+{"law": "frame_problem", "unit": "rows", "exclusion": "NO_OTHERS", "target": "duckdb", "result": ["PIE-B1003", "window_frame_rows_not_admitted"]}
 {"law": "frame_problem", "unit": "rows", "exclusion": "CURRENT_ROW", "target": "postgres", "result": null}
-{"law": "frame_problem", "unit": "rows", "exclusion": "CURRENT_ROW", "target": "mysql", "result": ["PIE-B1003", "window_frame_exclusion_approved_non_support_on_mysql"]}
-{"law": "frame_problem", "unit": "rows", "exclusion": "CURRENT_ROW", "target": "sqlite", "result": ["PIE-B1003", "window_frame_rows_approved_non_support_on_sqlite"]}
-{"law": "frame_problem", "unit": "rows", "exclusion": "CURRENT_ROW", "target": "duckdb", "result": ["PIE-B1003", "window_frame_rows_approved_non_support_on_duckdb"]}
+{"law": "frame_problem", "unit": "rows", "exclusion": "CURRENT_ROW", "target": "mysql", "result": ["PIE-B1003", "window_frame_exclusion_not_admitted"]}
+{"law": "frame_problem", "unit": "rows", "exclusion": "CURRENT_ROW", "target": "sqlite", "result": ["PIE-B1003", "window_frame_rows_not_admitted"]}
+{"law": "frame_problem", "unit": "rows", "exclusion": "CURRENT_ROW", "target": "duckdb", "result": ["PIE-B1003", "window_frame_rows_not_admitted"]}
 {"law": "frame_problem", "unit": "rows", "exclusion": "GROUP", "target": "postgres", "result": null}
-{"law": "frame_problem", "unit": "rows", "exclusion": "GROUP", "target": "mysql", "result": ["PIE-B1003", "window_frame_exclusion_approved_non_support_on_mysql"]}
-{"law": "frame_problem", "unit": "rows", "exclusion": "GROUP", "target": "sqlite", "result": ["PIE-B1003", "window_frame_rows_approved_non_support_on_sqlite"]}
-{"law": "frame_problem", "unit": "rows", "exclusion": "GROUP", "target": "duckdb", "result": ["PIE-B1003", "window_frame_rows_approved_non_support_on_duckdb"]}
+{"law": "frame_problem", "unit": "rows", "exclusion": "GROUP", "target": "mysql", "result": ["PIE-B1003", "window_frame_exclusion_not_admitted"]}
+{"law": "frame_problem", "unit": "rows", "exclusion": "GROUP", "target": "sqlite", "result": ["PIE-B1003", "window_frame_rows_not_admitted"]}
+{"law": "frame_problem", "unit": "rows", "exclusion": "GROUP", "target": "duckdb", "result": ["PIE-B1003", "window_frame_rows_not_admitted"]}
 {"law": "frame_problem", "unit": "rows", "exclusion": "TIES", "target": "postgres", "result": null}
-{"law": "frame_problem", "unit": "rows", "exclusion": "TIES", "target": "mysql", "result": ["PIE-B1003", "window_frame_exclusion_approved_non_support_on_mysql"]}
-{"law": "frame_problem", "unit": "rows", "exclusion": "TIES", "target": "sqlite", "result": ["PIE-B1003", "window_frame_rows_approved_non_support_on_sqlite"]}
-{"law": "frame_problem", "unit": "rows", "exclusion": "TIES", "target": "duckdb", "result": ["PIE-B1003", "window_frame_rows_approved_non_support_on_duckdb"]}
+{"law": "frame_problem", "unit": "rows", "exclusion": "TIES", "target": "mysql", "result": ["PIE-B1003", "window_frame_exclusion_not_admitted"]}
+{"law": "frame_problem", "unit": "rows", "exclusion": "TIES", "target": "sqlite", "result": ["PIE-B1003", "window_frame_rows_not_admitted"]}
+{"law": "frame_problem", "unit": "rows", "exclusion": "TIES", "target": "duckdb", "result": ["PIE-B1003", "window_frame_rows_not_admitted"]}
 {"law": "frame_problem", "unit": "range", "exclusion": null, "target": "postgres", "result": null}
 {"law": "frame_problem", "unit": "range", "exclusion": null, "target": "mysql", "result": null}
-{"law": "frame_problem", "unit": "range", "exclusion": null, "target": "sqlite", "result": ["PIE-B1003", "window_frame_range_approved_non_support_on_sqlite"]}
-{"law": "frame_problem", "unit": "range", "exclusion": null, "target": "duckdb", "result": ["PIE-B1003", "window_frame_range_approved_non_support_on_duckdb"]}
+{"law": "frame_problem", "unit": "range", "exclusion": null, "target": "sqlite", "result": ["PIE-B1003", "window_frame_range_not_admitted"]}
+{"law": "frame_problem", "unit": "range", "exclusion": null, "target": "duckdb", "result": ["PIE-B1003", "window_frame_range_not_admitted"]}
 {"law": "frame_problem", "unit": "range", "exclusion": "NO_OTHERS", "target": "postgres", "result": null}
 {"law": "frame_problem", "unit": "range", "exclusion": "NO_OTHERS", "target": "mysql", "result": null}
-{"law": "frame_problem", "unit": "range", "exclusion": "NO_OTHERS", "target": "sqlite", "result": ["PIE-B1003", "window_frame_range_approved_non_support_on_sqlite"]}
-{"law": "frame_problem", "unit": "range", "exclusion": "NO_OTHERS", "target": "duckdb", "result": ["PIE-B1003", "window_frame_range_approved_non_support_on_duckdb"]}
+{"law": "frame_problem", "unit": "range", "exclusion": "NO_OTHERS", "target": "sqlite", "result": ["PIE-B1003", "window_frame_range_not_admitted"]}
+{"law": "frame_problem", "unit": "range", "exclusion": "NO_OTHERS", "target": "duckdb", "result": ["PIE-B1003", "window_frame_range_not_admitted"]}
 {"law": "frame_problem", "unit": "range", "exclusion": "CURRENT_ROW", "target": "postgres", "result": null}
-{"law": "frame_problem", "unit": "range", "exclusion": "CURRENT_ROW", "target": "mysql", "result": ["PIE-B1003", "window_frame_exclusion_approved_non_support_on_mysql"]}
-{"law": "frame_problem", "unit": "range", "exclusion": "CURRENT_ROW", "target": "sqlite", "result": ["PIE-B1003", "window_frame_range_approved_non_support_on_sqlite"]}
-{"law": "frame_problem", "unit": "range", "exclusion": "CURRENT_ROW", "target": "duckdb", "result": ["PIE-B1003", "window_frame_range_approved_non_support_on_duckdb"]}
+{"law": "frame_problem", "unit": "range", "exclusion": "CURRENT_ROW", "target": "mysql", "result": ["PIE-B1003", "window_frame_exclusion_not_admitted"]}
+{"law": "frame_problem", "unit": "range", "exclusion": "CURRENT_ROW", "target": "sqlite", "result": ["PIE-B1003", "window_frame_range_not_admitted"]}
+{"law": "frame_problem", "unit": "range", "exclusion": "CURRENT_ROW", "target": "duckdb", "result": ["PIE-B1003", "window_frame_range_not_admitted"]}
 {"law": "frame_problem", "unit": "range", "exclusion": "GROUP", "target": "postgres", "result": null}
-{"law": "frame_problem", "unit": "range", "exclusion": "GROUP", "target": "mysql", "result": ["PIE-B1003", "window_frame_exclusion_approved_non_support_on_mysql"]}
-{"law": "frame_problem", "unit": "range", "exclusion": "GROUP", "target": "sqlite", "result": ["PIE-B1003", "window_frame_range_approved_non_support_on_sqlite"]}
-{"law": "frame_problem", "unit": "range", "exclusion": "GROUP", "target": "duckdb", "result": ["PIE-B1003", "window_frame_range_approved_non_support_on_duckdb"]}
+{"law": "frame_problem", "unit": "range", "exclusion": "GROUP", "target": "mysql", "result": ["PIE-B1003", "window_frame_exclusion_not_admitted"]}
+{"law": "frame_problem", "unit": "range", "exclusion": "GROUP", "target": "sqlite", "result": ["PIE-B1003", "window_frame_range_not_admitted"]}
+{"law": "frame_problem", "unit": "range", "exclusion": "GROUP", "target": "duckdb", "result": ["PIE-B1003", "window_frame_range_not_admitted"]}
 {"law": "frame_problem", "unit": "range", "exclusion": "TIES", "target": "postgres", "result": null}
-{"law": "frame_problem", "unit": "range", "exclusion": "TIES", "target": "mysql", "result": ["PIE-B1003", "window_frame_exclusion_approved_non_support_on_mysql"]}
-{"law": "frame_problem", "unit": "range", "exclusion": "TIES", "target": "sqlite", "result": ["PIE-B1003", "window_frame_range_approved_non_support_on_sqlite"]}
-{"law": "frame_problem", "unit": "range", "exclusion": "TIES", "target": "duckdb", "result": ["PIE-B1003", "window_frame_range_approved_non_support_on_duckdb"]}
+{"law": "frame_problem", "unit": "range", "exclusion": "TIES", "target": "mysql", "result": ["PIE-B1003", "window_frame_exclusion_not_admitted"]}
+{"law": "frame_problem", "unit": "range", "exclusion": "TIES", "target": "sqlite", "result": ["PIE-B1003", "window_frame_range_not_admitted"]}
+{"law": "frame_problem", "unit": "range", "exclusion": "TIES", "target": "duckdb", "result": ["PIE-B1003", "window_frame_range_not_admitted"]}
 {"law": "frame_problem", "unit": "groups", "exclusion": null, "target": "postgres", "result": null}
-{"law": "frame_problem", "unit": "groups", "exclusion": null, "target": "mysql", "result": ["PIE-B1003", "window_frame_groups_approved_non_support_on_mysql"]}
-{"law": "frame_problem", "unit": "groups", "exclusion": null, "target": "sqlite", "result": ["PIE-B1003", "window_frame_groups_approved_non_support_on_sqlite"]}
-{"law": "frame_problem", "unit": "groups", "exclusion": null, "target": "duckdb", "result": ["PIE-B1003", "window_frame_groups_approved_non_support_on_duckdb"]}
+{"law": "frame_problem", "unit": "groups", "exclusion": null, "target": "mysql", "result": ["PIE-B1003", "window_frame_groups_not_admitted"]}
+{"law": "frame_problem", "unit": "groups", "exclusion": null, "target": "sqlite", "result": ["PIE-B1003", "window_frame_groups_not_admitted"]}
+{"law": "frame_problem", "unit": "groups", "exclusion": null, "target": "duckdb", "result": ["PIE-B1003", "window_frame_groups_not_admitted"]}
 {"law": "frame_problem", "unit": "groups", "exclusion": "NO_OTHERS", "target": "postgres", "result": null}
-{"law": "frame_problem", "unit": "groups", "exclusion": "NO_OTHERS", "target": "mysql", "result": ["PIE-B1003", "window_frame_groups_approved_non_support_on_mysql"]}
-{"law": "frame_problem", "unit": "groups", "exclusion": "NO_OTHERS", "target": "sqlite", "result": ["PIE-B1003", "window_frame_groups_approved_non_support_on_sqlite"]}
-{"law": "frame_problem", "unit": "groups", "exclusion": "NO_OTHERS", "target": "duckdb", "result": ["PIE-B1003", "window_frame_groups_approved_non_support_on_duckdb"]}
+{"law": "frame_problem", "unit": "groups", "exclusion": "NO_OTHERS", "target": "mysql", "result": ["PIE-B1003", "window_frame_groups_not_admitted"]}
+{"law": "frame_problem", "unit": "groups", "exclusion": "NO_OTHERS", "target": "sqlite", "result": ["PIE-B1003", "window_frame_groups_not_admitted"]}
+{"law": "frame_problem", "unit": "groups", "exclusion": "NO_OTHERS", "target": "duckdb", "result": ["PIE-B1003", "window_frame_groups_not_admitted"]}
 {"law": "frame_problem", "unit": "groups", "exclusion": "CURRENT_ROW", "target": "postgres", "result": null}
-{"law": "frame_problem", "unit": "groups", "exclusion": "CURRENT_ROW", "target": "mysql", "result": ["PIE-B1003", "window_frame_groups_approved_non_support_on_mysql"]}
-{"law": "frame_problem", "unit": "groups", "exclusion": "CURRENT_ROW", "target": "sqlite", "result": ["PIE-B1003", "window_frame_groups_approved_non_support_on_sqlite"]}
-{"law": "frame_problem", "unit": "groups", "exclusion": "CURRENT_ROW", "target": "duckdb", "result": ["PIE-B1003", "window_frame_groups_approved_non_support_on_duckdb"]}
+{"law": "frame_problem", "unit": "groups", "exclusion": "CURRENT_ROW", "target": "mysql", "result": ["PIE-B1003", "window_frame_groups_not_admitted"]}
+{"law": "frame_problem", "unit": "groups", "exclusion": "CURRENT_ROW", "target": "sqlite", "result": ["PIE-B1003", "window_frame_groups_not_admitted"]}
+{"law": "frame_problem", "unit": "groups", "exclusion": "CURRENT_ROW", "target": "duckdb", "result": ["PIE-B1003", "window_frame_groups_not_admitted"]}
 {"law": "frame_problem", "unit": "groups", "exclusion": "GROUP", "target": "postgres", "result": null}
-{"law": "frame_problem", "unit": "groups", "exclusion": "GROUP", "target": "mysql", "result": ["PIE-B1003", "window_frame_groups_approved_non_support_on_mysql"]}
-{"law": "frame_problem", "unit": "groups", "exclusion": "GROUP", "target": "sqlite", "result": ["PIE-B1003", "window_frame_groups_approved_non_support_on_sqlite"]}
-{"law": "frame_problem", "unit": "groups", "exclusion": "GROUP", "target": "duckdb", "result": ["PIE-B1003", "window_frame_groups_approved_non_support_on_duckdb"]}
+{"law": "frame_problem", "unit": "groups", "exclusion": "GROUP", "target": "mysql", "result": ["PIE-B1003", "window_frame_groups_not_admitted"]}
+{"law": "frame_problem", "unit": "groups", "exclusion": "GROUP", "target": "sqlite", "result": ["PIE-B1003", "window_frame_groups_not_admitted"]}
+{"law": "frame_problem", "unit": "groups", "exclusion": "GROUP", "target": "duckdb", "result": ["PIE-B1003", "window_frame_groups_not_admitted"]}
 {"law": "frame_problem", "unit": "groups", "exclusion": "TIES", "target": "postgres", "result": null}
-{"law": "frame_problem", "unit": "groups", "exclusion": "TIES", "target": "mysql", "result": ["PIE-B1003", "window_frame_groups_approved_non_support_on_mysql"]}
-{"law": "frame_problem", "unit": "groups", "exclusion": "TIES", "target": "sqlite", "result": ["PIE-B1003", "window_frame_groups_approved_non_support_on_sqlite"]}
-{"law": "frame_problem", "unit": "groups", "exclusion": "TIES", "target": "duckdb", "result": ["PIE-B1003", "window_frame_groups_approved_non_support_on_duckdb"]}
-{"law": "frame_problem", "unit": "bogus", "exclusion": null, "target": "postgres", "result": ["PIE-B1003", "window_frame_unit_not_promised_in_phase66"]}
-{"law": "frame_problem", "unit": "bogus", "exclusion": null, "target": "mysql", "result": ["PIE-B1003", "window_frame_unit_not_promised_in_phase66"]}
-{"law": "frame_problem", "unit": "bogus", "exclusion": null, "target": "sqlite", "result": ["PIE-B1003", "window_frame_unit_not_promised_in_phase66"]}
-{"law": "frame_problem", "unit": "bogus", "exclusion": null, "target": "duckdb", "result": ["PIE-B1003", "window_frame_unit_not_promised_in_phase66"]}
-{"law": "frame_problem", "unit": "bogus", "exclusion": "NO_OTHERS", "target": "postgres", "result": ["PIE-B1003", "window_frame_unit_not_promised_in_phase66"]}
-{"law": "frame_problem", "unit": "bogus", "exclusion": "NO_OTHERS", "target": "mysql", "result": ["PIE-B1003", "window_frame_unit_not_promised_in_phase66"]}
-{"law": "frame_problem", "unit": "bogus", "exclusion": "NO_OTHERS", "target": "sqlite", "result": ["PIE-B1003", "window_frame_unit_not_promised_in_phase66"]}
-{"law": "frame_problem", "unit": "bogus", "exclusion": "NO_OTHERS", "target": "duckdb", "result": ["PIE-B1003", "window_frame_unit_not_promised_in_phase66"]}
-{"law": "frame_problem", "unit": "bogus", "exclusion": "CURRENT_ROW", "target": "postgres", "result": ["PIE-B1003", "window_frame_unit_not_promised_in_phase66"]}
-{"law": "frame_problem", "unit": "bogus", "exclusion": "CURRENT_ROW", "target": "mysql", "result": ["PIE-B1003", "window_frame_unit_not_promised_in_phase66"]}
-{"law": "frame_problem", "unit": "bogus", "exclusion": "CURRENT_ROW", "target": "sqlite", "result": ["PIE-B1003", "window_frame_unit_not_promised_in_phase66"]}
-{"law": "frame_problem", "unit": "bogus", "exclusion": "CURRENT_ROW", "target": "duckdb", "result": ["PIE-B1003", "window_frame_unit_not_promised_in_phase66"]}
-{"law": "frame_problem", "unit": "bogus", "exclusion": "GROUP", "target": "postgres", "result": ["PIE-B1003", "window_frame_unit_not_promised_in_phase66"]}
-{"law": "frame_problem", "unit": "bogus", "exclusion": "GROUP", "target": "mysql", "result": ["PIE-B1003", "window_frame_unit_not_promised_in_phase66"]}
-{"law": "frame_problem", "unit": "bogus", "exclusion": "GROUP", "target": "sqlite", "result": ["PIE-B1003", "window_frame_unit_not_promised_in_phase66"]}
-{"law": "frame_problem", "unit": "bogus", "exclusion": "GROUP", "target": "duckdb", "result": ["PIE-B1003", "window_frame_unit_not_promised_in_phase66"]}
-{"law": "frame_problem", "unit": "bogus", "exclusion": "TIES", "target": "postgres", "result": ["PIE-B1003", "window_frame_unit_not_promised_in_phase66"]}
-{"law": "frame_problem", "unit": "bogus", "exclusion": "TIES", "target": "mysql", "result": ["PIE-B1003", "window_frame_unit_not_promised_in_phase66"]}
-{"law": "frame_problem", "unit": "bogus", "exclusion": "TIES", "target": "sqlite", "result": ["PIE-B1003", "window_frame_unit_not_promised_in_phase66"]}
-{"law": "frame_problem", "unit": "bogus", "exclusion": "TIES", "target": "duckdb", "result": ["PIE-B1003", "window_frame_unit_not_promised_in_phase66"]}
+{"law": "frame_problem", "unit": "groups", "exclusion": "TIES", "target": "mysql", "result": ["PIE-B1003", "window_frame_groups_not_admitted"]}
+{"law": "frame_problem", "unit": "groups", "exclusion": "TIES", "target": "sqlite", "result": ["PIE-B1003", "window_frame_groups_not_admitted"]}
+{"law": "frame_problem", "unit": "groups", "exclusion": "TIES", "target": "duckdb", "result": ["PIE-B1003", "window_frame_groups_not_admitted"]}
+{"law": "frame_problem", "unit": "bogus", "exclusion": null, "target": "postgres", "result": ["PIE-B1003", "window_frame_unit_not_admitted"]}
+{"law": "frame_problem", "unit": "bogus", "exclusion": null, "target": "mysql", "result": ["PIE-B1003", "window_frame_unit_not_admitted"]}
+{"law": "frame_problem", "unit": "bogus", "exclusion": null, "target": "sqlite", "result": ["PIE-B1003", "window_frame_unit_not_admitted"]}
+{"law": "frame_problem", "unit": "bogus", "exclusion": null, "target": "duckdb", "result": ["PIE-B1003", "window_frame_unit_not_admitted"]}
+{"law": "frame_problem", "unit": "bogus", "exclusion": "NO_OTHERS", "target": "postgres", "result": ["PIE-B1003", "window_frame_unit_not_admitted"]}
+{"law": "frame_problem", "unit": "bogus", "exclusion": "NO_OTHERS", "target": "mysql", "result": ["PIE-B1003", "window_frame_unit_not_admitted"]}
+{"law": "frame_problem", "unit": "bogus", "exclusion": "NO_OTHERS", "target": "sqlite", "result": ["PIE-B1003", "window_frame_unit_not_admitted"]}
+{"law": "frame_problem", "unit": "bogus", "exclusion": "NO_OTHERS", "target": "duckdb", "result": ["PIE-B1003", "window_frame_unit_not_admitted"]}
+{"law": "frame_problem", "unit": "bogus", "exclusion": "CURRENT_ROW", "target": "postgres", "result": ["PIE-B1003", "window_frame_unit_not_admitted"]}
+{"law": "frame_problem", "unit": "bogus", "exclusion": "CURRENT_ROW", "target": "mysql", "result": ["PIE-B1003", "window_frame_unit_not_admitted"]}
+{"law": "frame_problem", "unit": "bogus", "exclusion": "CURRENT_ROW", "target": "sqlite", "result": ["PIE-B1003", "window_frame_unit_not_admitted"]}
+{"law": "frame_problem", "unit": "bogus", "exclusion": "CURRENT_ROW", "target": "duckdb", "result": ["PIE-B1003", "window_frame_unit_not_admitted"]}
+{"law": "frame_problem", "unit": "bogus", "exclusion": "GROUP", "target": "postgres", "result": ["PIE-B1003", "window_frame_unit_not_admitted"]}
+{"law": "frame_problem", "unit": "bogus", "exclusion": "GROUP", "target": "mysql", "result": ["PIE-B1003", "window_frame_unit_not_admitted"]}
+{"law": "frame_problem", "unit": "bogus", "exclusion": "GROUP", "target": "sqlite", "result": ["PIE-B1003", "window_frame_unit_not_admitted"]}
+{"law": "frame_problem", "unit": "bogus", "exclusion": "GROUP", "target": "duckdb", "result": ["PIE-B1003", "window_frame_unit_not_admitted"]}
+{"law": "frame_problem", "unit": "bogus", "exclusion": "TIES", "target": "postgres", "result": ["PIE-B1003", "window_frame_unit_not_admitted"]}
+{"law": "frame_problem", "unit": "bogus", "exclusion": "TIES", "target": "mysql", "result": ["PIE-B1003", "window_frame_unit_not_admitted"]}
+{"law": "frame_problem", "unit": "bogus", "exclusion": "TIES", "target": "sqlite", "result": ["PIE-B1003", "window_frame_unit_not_admitted"]}
+{"law": "frame_problem", "unit": "bogus", "exclusion": "TIES", "target": "duckdb", "result": ["PIE-B1003", "window_frame_unit_not_admitted"]}
 {"law": "frame_problem_none", "result": null}
 {"law": "resource_problem", "target": "postgres", "count": 0, "result": null}
 {"law": "resource_problem", "target": "postgres", "count": 1, "result": null}
@@ -89,8 +89,8 @@
 {"law": "resource_problem", "target": "mysql", "count": 1, "result": null}
 {"law": "resource_problem", "target": "mysql", "count": 126, "result": null}
 {"law": "resource_problem", "target": "mysql", "count": 127, "result": null}
-{"law": "resource_problem", "target": "mysql", "count": 128, "result": ["PIE-B1005", "mysql_window_count_exceeds_target_resource_limit"]}
-{"law": "resource_problem", "target": "mysql", "count": 1000, "result": ["PIE-B1005", "mysql_window_count_exceeds_target_resource_limit"]}
+{"law": "resource_problem", "target": "mysql", "count": 128, "result": ["PIE-B1005", "window_count_limit_exceeded"]}
+{"law": "resource_problem", "target": "mysql", "count": 1000, "result": ["PIE-B1005", "window_count_limit_exceeded"]}
 {"law": "resource_problem", "target": "sqlite", "count": 0, "result": null}
 {"law": "resource_problem", "target": "sqlite", "count": 1, "result": null}
 {"law": "resource_problem", "target": "sqlite", "count": 126, "result": null}

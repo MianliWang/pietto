@@ -10,7 +10,7 @@
   "closed": [
    [
     "PIE-B1003",
-    "window_default_literal_kind_not_realized_yet"
+    "window_default_not_admitted"
    ]
   ],
   "status": "VERIFIED"
@@ -26,15 +26,15 @@
   "closed": [
    [
     "PIE-B1003",
-    "conditional_count_not_admitted_on_target"
+    "conditional_count_not_admitted"
    ],
    [
     "PIE-B1003",
-    "group_test_not_admitted_on_target"
+    "group_test_not_admitted"
    ],
    [
     "PIE-B1003",
-    "group_test_not_admitted_on_target"
+    "group_test_not_admitted"
    ]
   ],
   "status": "VERIFIED"
@@ -50,7 +50,7 @@
   "closed": [
    [
     "PIE-B1003",
-    "window_aggregate_approved_non_support_on_mysql"
+    "window_aggregate_not_admitted"
    ]
   ],
   "status": "VERIFIED"
@@ -66,7 +66,7 @@
   "closed": [
    [
     "PIE-B1003",
-    "window_aggregate_approved_non_support_on_mysql"
+    "window_aggregate_not_admitted"
    ]
   ],
   "status": "VERIFIED"
@@ -82,7 +82,7 @@
   "closed": [
    [
     "PIE-B1003",
-    "count_distinct_tuple_not_admitted_on_target"
+    "count_distinct_tuple_not_admitted"
    ]
   ],
   "status": "VERIFIED"
@@ -98,15 +98,15 @@
   "closed": [
    [
     "PIE-B1003",
-    "count_distinct_tuple_not_admitted_on_target"
+    "count_distinct_tuple_not_admitted"
    ],
    [
     "PIE-B1003",
-    "count_distinct_tuple_not_admitted_on_target"
+    "count_distinct_tuple_not_admitted"
    ],
    [
     "PIE-B1003",
-    "count_distinct_tuple_not_admitted_on_target"
+    "count_distinct_tuple_not_admitted"
    ]
   ],
   "status": "VERIFIED"
@@ -122,15 +122,15 @@
   "closed": [
    [
     "PIE-B1003",
-    "scalar_projection_requires_later_slice"
+    "select_expression_not_admitted"
    ],
    [
     "PIE-B1003",
-    "scalar_projection_requires_later_slice"
+    "select_expression_not_admitted"
    ],
    [
     "PIE-B1003",
-    "join_shape_not_admitted_in_slice7"
+    "join_shape_not_admitted"
    ]
   ],
   "status": "VERIFIED"
@@ -146,11 +146,11 @@
   "closed": [
    [
     "PIE-B1003",
-    "operator_not_implemented_in_slice6"
+    "query_clause_not_admitted"
    ],
    [
     "PIE-B1003",
-    "join_shape_not_admitted_in_slice7"
+    "join_shape_not_admitted"
    ]
   ],
   "status": "VERIFIED"
@@ -166,11 +166,11 @@
   "closed": [
    [
     "PIE-B1003",
-    "operator_not_implemented_in_slice6"
+    "query_clause_not_admitted"
    ],
    [
     "PIE-B1003",
-    "join_shape_not_admitted_in_slice7"
+    "join_shape_not_admitted"
    ]
   ],
   "status": "VERIFIED"
@@ -186,7 +186,7 @@
   "closed": [
    [
     "PIE-B1003",
-    "arithmetic_requires_signed_int_operands"
+    "arithmetic_operand_not_admitted"
    ]
   ],
   "status": "VERIFIED"
@@ -218,11 +218,11 @@
   "closed": [
    [
     "PIE-B1003",
-    "arithmetic_requires_signed_int_operands"
+    "arithmetic_operand_not_admitted"
    ],
    [
     "PIE-B1003",
-    "arithmetic_requires_signed_int_operands"
+    "arithmetic_operand_not_admitted"
    ]
   ],
   "status": "VERIFIED"
@@ -238,11 +238,11 @@
   "closed": [
    [
     "PIE-B1003",
-    "arithmetic_requires_signed_int_operands"
+    "arithmetic_operand_not_admitted"
    ],
    [
     "PIE-B1003",
-    "arithmetic_requires_signed_int_operands"
+    "arithmetic_operand_not_admitted"
    ]
   ],
   "status": "VERIFIED"
@@ -290,7 +290,7 @@
   "closed": [
    [
     "PIE-B1003",
-    "unary_sign_requires_int_operand"
+    "sign_operand_type_mismatch"
    ]
   ],
   "status": "VERIFIED"
@@ -306,7 +306,7 @@
   "closed": [
    [
     "PIE-B1003",
-    "unary_sign_requires_int_operand"
+    "sign_operand_type_mismatch"
    ]
   ],
   "status": "VERIFIED"

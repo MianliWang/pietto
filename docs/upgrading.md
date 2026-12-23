@@ -132,7 +132,7 @@ The [release notes](release-notes.md) and
   ([against 0.2.2](release-notes.md#breaking-changes-and-repairs-against-022)).
 - **DuckDB contracts (`0.2.3`).** A DuckDB emission contract names release
   `2.0.1`; one that names `2.0.0` is BLOCKED with PIE-B1003
-  `target_release_not_reviewed`.
+  `target_release_mismatch`.
 - **`min` and `max` of a `let` in a `schema_version = 1` project
   (`0.2.3`).** They are typed as aggregates, as in a single file, so a
   projection without an aggregate beside one, as `z = amount` beside

@@ -139,7 +139,7 @@ fn rewriter_calls() -> usize {
 
 #[test]
 fn the_default_emission_runs_first_and_keeps_its_document() {
-    // Under a 64-byte SQL limit the default is BLOCKED (PIE-B1007 `sql_byte_limit`); bind-safe
+    // Under a 64-byte SQL limit the default is BLOCKED (PIE-B1007 `sql_byte_limit_exceeded`); bind-safe
     // literals without a `parameter_protocol` premise are BLOCKED too (PIE-B1004).
     let tight =
         ",{\"key\":\"resource_limits\",\"scope\":\"statement\",\"value\":{\"sql_bytes\":64}}";
@@ -205,13 +205,13 @@ fn the_default_emission_runs_first_and_keeps_its_document() {
             (
                 "open",
                 false,
-                blocker("PIE-B1004 parameter_protocol_declaration_missing")
+                blocker("PIE-B1004 parameter_protocol_premise_missing")
             ),
-            ("tight", true, blocker("PIE-B1007 sql_byte_limit")),
+            ("tight", true, blocker("PIE-B1007 sql_byte_limit_exceeded")),
             (
                 "tight",
                 false,
-                blocker("PIE-B1004 parameter_protocol_declaration_missing")
+                blocker("PIE-B1004 parameter_protocol_premise_missing")
             ),
         ]
     );
@@ -289,9 +289,17 @@ fn a_rewritten_statement_past_a_limit_keeps_the_default() {
         }))
         .is_err()
     };
-    assert!(refused("PIE-B1008", "plan_ast_correspondence", "BLOCKED"));
-    assert!(refused("PIE-B1003", "order", "BLOCKED"));
-    assert!(refused("PIE-B1007", "sql_byte_limit", "INPUT_REJECTED"));
+    assert!(refused(
+        "PIE-B1008",
+        "internal_plan_ast_correspondence",
+        "BLOCKED"
+    ));
+    assert!(refused("PIE-B1003", "order_by_evidence_missing", "BLOCKED"));
+    assert!(refused(
+        "PIE-B1007",
+        "sql_byte_limit_exceeded",
+        "INPUT_REJECTED"
+    ));
     let empty = EmissionOutcome::failure("BLOCKED", vec![], vec![], vec![], None);
     assert!(
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

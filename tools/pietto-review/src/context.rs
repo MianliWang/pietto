@@ -1,6 +1,6 @@
 //! Project review adapter. The caller owns the fixed target and permission
 //! to disclose it. Only the operation can vary between requests.
-use pietto_emit::_project::project_sql_emission_suggestions::{_ACTIONS, _GROUPS};
+use pietto_diag::details::{lookup, split};
 use pietto_project_core::_project::model::ProjectDiscoveryErrorKind;
 use serde_json::{Value, json};
 
@@ -123,26 +123,16 @@ fn location(value: &Value) -> Value {
     result
 }
 
-// Forward only fixed compiler vocabulary. A plausible spelling is not
-// evidence that an arbitrary CLI string is safe to disclose.
+// Forward only fixed compiler vocabulary: a registered compile-time word, or
+// an `internal_*` label, which only the compiler writes. A plausible spelling
+// is not evidence that an arbitrary CLI string is safe to disclose.
 fn blocker_detail(row: &Value) -> Option<&str> {
     let detail = row
         .get("detail")
         .unwrap_or(&row["subject"]["detail"])
         .as_str()?;
-    (_GROUPS.iter().any(|(group, _)| group.contains(&detail))
-        || _ACTIONS.iter().any(|(key, _)| *key == detail)
-        || matches!(
-            detail,
-            "target_release_not_reviewed"
-                | "complete_ordered_source_schema_required"
-                | "read_only_object_declaration_required"
-                | "row_domain_matches_declaration_required"
-                | "arithmetic_outside_physical_range"
-                | "unary_result_outside_physical_range"
-                | "abs_result_outside_physical_range"
-                | "order"
-        ))
+    (matches!(split(detail), Ok((None, _)))
+        || lookup(detail).is_some_and(|word| !word.compile.is_empty()))
     .then_some(detail)
 }
 
@@ -515,6 +505,20 @@ query order_totals:
         );
         assert_eq!(brief["blocker_count"], 1);
         assert!(!brief.to_string().contains("private"));
+    }
+
+    #[test]
+    fn a_blocker_forwards_a_registered_detail_and_no_other_word() {
+        for (detail, forwarded) in [
+            ("text_literal_nul_not_admitted", true), // DuckDB only
+            ("window_sum_frame_not_admitted", true), // SQLite only
+            ("internal_artifact_correspondence", true),
+            ("private_table_not_admitted", false),
+            ("private", false),
+        ] {
+            let row = json!({"subject":{"detail":detail}});
+            assert_eq!(blocker_detail(&row), forwarded.then_some(detail));
+        }
     }
 
     #[test]

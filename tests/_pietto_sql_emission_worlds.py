@@ -477,14 +477,14 @@ S03_FORM_SQL = {
 # under either policy.
 S03_REFUSAL_BLOCKERS = {
     "c1_beside_composed": [
-        ("PIE-B1003", "aggregate_composition_not_admitted_on_target", 21, 17),
+        ("PIE-B1003", "aggregate_composition_not_admitted", 21, 17),
     ],
     "ctl_c_other_operator": [
-        ("PIE-B1004", "sum_int_aggregate_range_proof_missing", 18, 9),
+        ("PIE-B1004", "sum_range_proof_missing", 18, 9),
     ],
     "ctl_c_test_on_int_isnone": [
-        ("PIE-B1004", "sum_int_aggregate_range_proof_missing", 18, 9),
-        ("PIE-B1004", "sum_int_aggregate_range_proof_missing", 19, 9),
+        ("PIE-B1004", "sum_range_proof_missing", 18, 9),
+        ("PIE-B1004", "sum_range_proof_missing", 19, 9),
     ],
 }
 

@@ -575,7 +575,7 @@ def test_a_typed_mysql_projection_chain_reaches_no_stage_of_an_emitted_query(
                 b["location"]["column"],
             )
             for b in items[0]["document"]["blockers"]
-        ] == [("PIE-B1003", "query_parameter_type_not_admitted_on_target", 9, 14)]
+        ] == [("PIE-B1003", "parameter_type_not_admitted", 9, 14)]
         assert [item["document"]["status"] for item in items[1:]] == (
             ["VERIFIED"] * (len(items) - 1)
         )
@@ -588,7 +588,7 @@ def test_a_typed_mysql_projection_chain_reaches_no_stage_of_an_emitted_query(
             line for line in chain.stderr.splitlines() if line.startswith("blocker ")
         ] == [
             "blocker PIE-B1003 UNSUPPORTED_RULE:"
-            " query_parameter_type_not_admitted_on_target (main.pietto:9:14)"
+            " parameter_type_not_admitted (main.pietto:9:14)"
         ]
 
 
@@ -643,7 +643,7 @@ _NAMED = {
     "module": {"utf8": "ä.pietto".encode(), "unnamed": b"\xff.pietto"},
     "beside": {"utf8": "é.pietto".encode(), "unnamed": b"\x80.pietto"},
 }
-_TYPED = "PIE-B1003 query_parameter_type_not_admitted_on_target ä.pietto:2:14"
+_TYPED = "PIE-B1003 parameter_type_not_admitted ä.pietto:2:14"
 _OWN_FILE = (
     "project_path: Project source path must be valid UTF-8 to emit SQL:"
     ' "\\udcff.pietto"; rename it.'

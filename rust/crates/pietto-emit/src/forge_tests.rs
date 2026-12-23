@@ -56,7 +56,7 @@ fn test_a_correlated_float_membership_refused_otherwise_reports_main() {
         let release = build_case(&calls[0]);
         assert_eq!(
             blockers(&release),
-            pairs(&[("PIE-B1003", "target_release_not_reviewed")]),
+            pairs(&[("PIE-B1003", "target_release_mismatch")]),
             "{id}"
         );
         // Refused by a check later than the emission blockers: that check's.
@@ -64,7 +64,7 @@ fn test_a_correlated_float_membership_refused_otherwise_reports_main() {
         let late = build_case(&calls[1]);
         assert_eq!(
             blockers(&late),
-            pairs(&[("PIE-B1008", "plan_ast_correspondence")]),
+            pairs(&[("PIE-B1008", "internal_plan_ast_correspondence")]),
             "{id}"
         );
     }
@@ -135,7 +135,7 @@ fn test_the_verifier_refuses_a_mysql_ordered_scalar_read_on_its_own() {
     assert_eq!(text(field(&document, "status")), "BLOCKED");
     assert_eq!(
         document_blockers(&document),
-        pairs(&[("PIE-B1008", "plan_ast_correspondence")])
+        pairs(&[("PIE-B1008", "internal_plan_ast_correspondence")])
     );
 }
 
@@ -155,6 +155,6 @@ fn test_the_verifier_refuses_a_mysql_float_intersect_on_its_own() {
     assert!(case.outcome.status == "BLOCKED" && case.outcome.artifact.is_none());
     assert_eq!(
         blockers(&case),
-        pairs(&[("PIE-B1008", "plan_ast_correspondence")])
+        pairs(&[("PIE-B1008", "internal_plan_ast_correspondence")])
     );
 }

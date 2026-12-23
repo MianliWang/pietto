@@ -461,7 +461,10 @@ fn test_the_verifier_refuses_a_changed_artifact() {
         }));
         assert_eq!(
             details(&serialize_emission(&swapped)),
-            [("PIE-B1008".to_owned(), "artifact_correspondence".to_owned())]
+            [(
+                "PIE-B1008".to_owned(),
+                "internal_artifact_correspondence".to_owned()
+            )]
         );
     }
     // The AST's own rules keep a HAVING to GROUP BY keys and aggregates, with COLLATE BINARY at a

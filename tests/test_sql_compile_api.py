@@ -13,8 +13,10 @@ import dataclasses
 import inspect
 import io
 import json
+import re
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -269,7 +271,7 @@ def test_project_left_join_warning_preserves_verified_sql(
     blocked = json.loads(short.document)
     assert blocked["diagnostics"] == document["diagnostics"]
     assert [(b["code"], b["subject"]["detail"]) for b in blocked["blockers"]] == [
-        ("PIE-B1007", "public_artifact_byte_limit")
+        ("PIE-B1007", "artifact_byte_limit_exceeded")
     ]
 
 
@@ -364,7 +366,7 @@ def test_rewrite_rules_are_the_command_documents(tmp_path: Path, dialect: str) -
             continue
         assert emission.status == "BLOCKED"
         assert [(b["code"], b["subject"]["detail"]) for b in document["blockers"]] == [
-            ("PIE-B1003", "rewrite_rules_not_admitted_on_target")
+            ("PIE-B1003", "rewrite_rules_not_admitted")
         ]
 
 
@@ -584,16 +586,16 @@ DISTRIBUTION = """query ranked:
         f = cume_dist() window(order by id)
 """
 FLOAT_REFUSALS = (
-    ("mysql", "rows", "ratio / 2.0", "float_division_not_realized"),
+    ("mysql", "rows", "ratio / 2.0", "float_division_not_admitted"),
     # S15 opens a MySQL `%` over fields only as a whole SELECT item.
     (
         "mysql",
         "rows",
         "ratio % ratio * ratio",
-        "float_remainder_exact_binary64_not_realized",
+        "float_remainder_not_admitted",
     ),
-    ("postgres", "ranked", "f / 2.0", "float_division_not_realized"),
-    ("postgres", "ranked", "f % 2.0", "float_remainder_exact_binary64_not_realized"),
+    ("postgres", "ranked", "f / 2.0", "float_division_not_admitted"),
+    ("postgres", "ranked", "f % 2.0", "float_remainder_not_admitted"),
 )
 
 
@@ -684,6 +686,304 @@ def test_a_closed_standard_output_changes_no_document(
     monkeypatch.setattr(sys, "stdout", closed)
 
     assert (compile_sql(root, **values), compile_all_sql(root, **batch)) == expected
+
+
+# The storage of each type on PostgreSQL, MySQL, DuckDB and SQLite, and its domain.
+FAMILIES = ("postgres", "mysql", "duckdb", "sqlite")
+CARRIERS: dict[str, tuple[tuple[str, ...], dict[str, Any]]] = {
+    "Int": (
+        ("pg_int8", "my_bigint", "arrow_int64", "sqlite_integer"),
+        {"kind": "int_range", "min": "-1000", "max": "1000"},
+    ),
+    "Float": (
+        ("pg_float8", "my_double", "arrow_float64", "sqlite_real"),
+        {"kind": "finite_float", "format": "binary64"},
+    ),
+    "Json": (("pg_json", "my_json"), {"kind": "json"}),
+    "Decimal(9, 2)": (
+        ("pg_numeric", "my_decimal"),
+        {"kind": "decimal", "precision": 9, "scale": 2},
+    ),
+    # An enum has no admitted storage: any that the contract's reader takes serves.
+    "Mood": (("pg_json", "my_json"), {"kind": "json"}),
+}
+
+
+def refused(
+    root: Path,
+    target: str,
+    relations: str,
+    edit: Callable[[list[dict[str, Any]]], object] = lambda sources: None,
+) -> list[tuple[dict[str, Any], str | None]]:
+    """The blockers of the query `result` of `relations` over the sources `rows`
+    and `others`, each with the first line of the source text that it stands
+    at. `edit` changes the contract's sources."""
+    at = FAMILIES.index(target)
+    fields = {"id": "Int", "cid": "Int", "price": "Float"}
+    if at < 2:
+        fields |= {"fee": "Decimal(9, 2)", "doc": "Json"}
+    if "mood" in relations:
+        fields["mood"] = "Mood"
+    table = "duckdb.arrow" if target == "duckdb" else f"{target}.table"
+    schema = ("app", "app", "arrow", "main")[at]
+    text = "enum Mood:\n    up\n    down\n\nshape Row:\n"
+    text += "".join(f"    {n}: {t}\n" for n, t in fields.items())
+    sources = []
+    for name in ("rows", "others"):
+        relation = name if at > 1 else f"{schema}.{name}"
+        text += f'\nsource {name}: Row = {table}("{relation}")\n'
+        described = []
+        for n, (field, kind) in enumerate(fields.items()):
+            storages, domain = CARRIERS[kind]
+            storage = {"kind": storages[at]}
+            if kind.startswith("Decimal"):
+                storage |= {"precision": 9, "scale": 2}
+            representation = {"storage": storage, "nullable": False, "domain": domain}
+            described.append(
+                {"ordinal": n, "name": field, "column": field}
+                | {"representation": representation}
+            )
+        sources.append(
+            {
+                "selector": {"module": "main.pietto", "kind": "source", "name": name},
+                "relation": {"namespace": schema, "name": name},
+                "scan": "arrow_registration" if at == 2 else "relation_rows",
+                "fields": described,
+                "premises": [
+                    {"key": key, "scope": "source", "value": True}
+                    for key in ("row_domain_matches", "read_only_object")
+                ],
+            }
+        )
+    edit(sources)
+    environment = {
+        "client_encoding": ("UTF8", "utf8mb4", "UTF8", "UTF-8")[at],
+        "operator_environment": "builtin_only",
+    }
+    if at < 2:
+        case = ("quoted_exact", "lower_case_table_names=0")[at]
+        environment["identifier_case"] = case
+    text += f"\n{relations}"
+    root.mkdir()
+    (root / "pietto.toml").write_text(probe.CONFIG)
+    (root / "main.pietto").write_text(text, encoding="utf-8")
+    contract = {
+        "format": "pietto.emission-contract.v1",
+        "target": {
+            "family": target,
+            "release": ("18.6", "8.4.12", "2.0.1", "3.53.1")[at],
+        },
+        "sources": sources,
+        "environment": [
+            {"key": key, "scope": "statement", "value": value}
+            for key, value in environment.items()
+        ],
+    }
+    (root / "contract.json").write_text(json.dumps(contract), encoding="utf-8")
+    emission = compile_sql(root, **single(target, kind="query"))
+    assert emission.status == "BLOCKED"
+    lines = text.splitlines()
+
+    def stands(at: dict[str, Any] | None) -> str | None:
+        if at is None:
+            return None
+        end = at["end_column"] - 1 if at["end_line"] == at["line"] else None
+        return lines[at["line"] - 1][at["column"] - 1 : end]
+
+    blockers = json.loads(emission.document)["blockers"]
+    return [(blocker, stands(blocker["location"])) for blocker in blockers]
+
+
+def detail_row(word: str) -> str:
+    """The word's row in the table "Detail words" of the diagnostics page."""
+    page = Path(__file__).parents[1] / "docs/spec/diagnostics.md"
+    pattern = rf"^\| `{re.escape(word)}` \|.*$"
+    (row,) = re.findall(pattern, page.read_text(encoding="utf-8"), re.M)
+    return row
+
+
+ROWS = "query result:\n    from rows\n"
+JOINED = ROWS + "    inner join others on others.id == rows.cid"
+ITEMS = "    select:\n        id\n        n = "
+BOTH = ("postgres", "mysql")
+RUNNING = "sum(rows.price) window(order by rows.id)"
+LAG = "lag(rows.price, 1, rows.price) window(order by rows.id)"
+READ = "query a:\n    from rows\n    inner join others on others.id is None\n"
+WINDOW = "the item that holds the window |"
+UNPLACED = "its blocker has no location"
+# targets, relations, word, a phrase of the word's row (or, for a window over a
+# JOIN, of the text above the table), the source text where the blocker stands
+PLACES: tuple[tuple[tuple[str, ...], str, str, str, str | None], ...] = (
+    (
+        BOTH,
+        f"{ROWS}{ITEMS}count() window()\n",
+        "window_key_missing",
+        WINDOW,
+        "n = count() window()",
+    ),
+    (
+        BOTH,
+        f"{JOINED}\n    select n = count() window()\n",
+        "window_key_missing",
+        UNPLACED,
+        None,
+    ),
+    (
+        ("mysql",),
+        f"{ROWS}{ITEMS}{RUNNING.replace('rows.', '')}\n",
+        "float_aggregate_range_proof_missing",
+        WINDOW,
+        f"n = {RUNNING.replace('rows.', '')}",
+    ),
+    (
+        ("mysql",),
+        f"{JOINED}\n    select n = {RUNNING}\n",
+        "float_aggregate_range_proof_missing",
+        UNPLACED,
+        None,
+    ),
+    (
+        ("sqlite",),
+        f"{JOINED}\n    select n = {LAG}\n",
+        "window_not_admitted",
+        "on SQLite it stands at the declaration of the selected query",
+        "query result:",
+    ),
+    (
+        ("sqlite",),
+        f"{READ}    select rows.id\n\nquery result:\n    from a\n    select id\n",
+        "join_condition_not_admitted",
+        "the JOIN, or the declaration of the selected query",
+        "query result:",
+    ),
+    (
+        ("sqlite",),
+        f"{ROWS}    where id > 1 and price > 1\n    select id\n",
+        "expression_not_admitted",
+        "on SQLite the expression |",
+        "price > 1",
+    ),
+    (
+        ("duckdb",),
+        f"{ROWS}    let z = id % cid\n    select id, z\n",
+        "select_expression_not_admitted",
+        "on DuckDB also the refused part of a `let`",
+        "id % cid",
+    ),
+    (
+        ("duckdb",),
+        f"{ROWS}{ITEMS}cume_dist() window(order by cid)\n    qualify n < 1\n",
+        "filter_predicate_not_admitted",
+        "the `where`, `having` or `qualify`, or the refused part of one",
+        "n < 1",
+    ),
+    (
+        BOTH,
+        f"{ROWS}    where fee / 2 > 1\n    select id\n",
+        "expression_evidence_missing",
+        "the clause that holds the part",
+        "where fee / 2 > 1",
+    ),
+    (
+        BOTH,
+        f"{ROWS}    let z = None\n    select id\n",
+        "expression_evidence_missing",
+        "or the declaration |",
+        "query result:",
+    ),
+    (
+        BOTH,
+        f"{JOINED} and coalesce(False, True)\n    select rows.id\n",
+        "join_on_expression_not_admitted",
+        "| the JOIN's `on` |",
+        "on others.id == rows.cid and coalesce(False, True)",
+    ),
+    (
+        BOTH,
+        f"{JOINED} and others.mood in (rows.mood, rows.mood)\n    select rows.id\n",
+        "join_on_field_type_missing",
+        "such as one typed by an enum, which `check --project` accepts | the JOIN's",
+        "on others.id == rows.cid and others.mood in (rows.mood, rows.mood)",
+    ),
+    (
+        BOTH,
+        f"{ROWS}    group by doc\n    select doc, n = count()\n",
+        "group_key_type_not_admitted",
+        "inside an aggregate: `Bytes` and `Json` on PostgreSQL and MySQL",
+        "doc",
+    ),
+    (
+        ("mysql",),
+        f"{ROWS}    select distinct price, id\n",
+        "distinct_field_not_admitted",
+        "`cume_dist` included | the SELECT item |",
+        "price",
+    ),
+)
+
+
+@pytest.mark.parametrize(
+    "target,relations,word,said,text",
+    [
+        pytest.param(target, *case, id=f"{target}-{n}-{case[1]}")
+        for n, (targets, *case) in enumerate(PLACES)
+        for target in targets
+    ],
+)
+def test_a_blocker_stands_where_the_detail_words_table_says(
+    tmp_path: Path, target: str, relations: str, word: str, said: str, text: str | None
+) -> None:
+    """Places that differ between clauses and targets, each beside what the
+    page says of them. `check` accepts these programs, so no row calls the
+    blocker a defect of Pietto."""
+    found = refused(tmp_path / "project", target, relations)
+    assert (word, text) in [(b["subject"]["detail"], at) for b, at in found]
+    page = Path(__file__).parents[1] / "docs/spec/diagnostics.md"
+    section = page.read_text(encoding="utf-8").split("\n## Detail words\n")[1]
+    above = " ".join(section.split("\n| ")[0].split())
+    row = detail_row(word)
+    assert said in (above if f"{JOINED}\n" in relations else row)
+    assert "defect" not in row
+
+
+@pytest.mark.parametrize("target", BOTH)
+def test_a_contract_mistake_is_named_beside_the_check_that_it_breaks(
+    tmp_path: Path, target: str
+) -> None:
+    """A wrong `nullable` makes a check of Pietto's own records fail first; its
+    suggestion and the page's row send to the blocker beside it. A missing
+    source has a first blocker without a location, and a missing field one
+    related location."""
+    relations = f"{ROWS}    where id > 1\n    select id\n"
+    found = refused(
+        tmp_path / "null",
+        target,
+        relations,
+        lambda s: s[0]["fields"][0]["representation"].update(nullable=True),
+    )
+    assert [(b["subject"]["detail"], at) for b, at in found] == [
+        ("internal_reference_logical_type_or_null_drift", "where id > 1"),
+        ("contract_nullability_mismatch", "id: Int"),
+    ]
+    assert found[0][0]["suggestion"].startswith("Repair each blocker beside this one")
+    assert "| repair each blocker with a public word" in detail_row("internal_<label>")
+
+    declared = f'source rows: Row = {target}.table("app.rows")'
+    found = refused(tmp_path / "source", target, relations, lambda s: s.pop(0))
+    assert [(b["subject"]["detail"], at) for b, at in found] == [
+        ("source_mapping_missing", None),
+        ("source_mapping_missing", declared),
+    ]
+    assert "without a location" in detail_row("source_mapping_missing")
+
+    found = refused(
+        tmp_path / "field", target, relations, lambda s: s[0]["fields"].pop()
+    )
+    assert [(b["subject"]["detail"], at, len(b["related"])) for b, at in found] == [
+        ("internal_stage_input_not_bound", None, 0),
+        ("contract_fields_mismatch", declared, 1),
+    ]
+    assert "the contract leaves out |" in detail_row("contract_fields_mismatch")
 
 
 def test_a_real_child_process_prints_the_same_bytes(tmp_path: Path) -> None:

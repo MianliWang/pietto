@@ -346,17 +346,17 @@ pub fn resolved_column_realization(
     let first = inputs[0];
     let tag = first.tag.as_str();
     if inputs.iter().any(|item| item.tag != tag) {
-        return Err(("PIE-B1002", "set_column_logical_type_drift"));
+        return Err(("PIE-B1002", "internal_set_column_logical_type_drift"));
     }
     if !EQUIVALENCE_TAGS.contains(&tag) && !(kind == SetOperationKind::Union && tag == "Timestamp")
     {
-        return Err(("PIE-B1003", "set_row_equivalence_domain_unsupported"));
+        return Err(("PIE-B1003", "set_row_types_not_admitted"));
     }
     if tag == "Float"
         && (kind, quantifier) != (SetOperationKind::Union, SetOperationQuantifier::All)
         && !rows::float_carrier(first, Some("postgres"), true)
     {
-        return Err(("PIE-B1003", "set_row_equivalence_domain_unsupported"));
+        return Err(("PIE-B1003", "set_row_types_not_admitted"));
     }
     let mut storage = first.storage.clone();
     let mut domain = first.domain.clone();
@@ -404,7 +404,7 @@ pub fn resolved_column_realization(
         distinct.sort();
         distinct.dedup();
         if widths.contains(&None) || distinct.len() > 1 || declared.contains(&None) {
-            return Err(("PIE-B1002", "set_column_physical_representation_mismatch"));
+            return Err(("PIE-B1002", "set_column_storage_mismatch"));
         }
         let low = declared
             .iter()
@@ -424,7 +424,7 @@ pub fn resolved_column_realization(
         domain.insert("max".to_owned(), rows::str_value(&high.to_string()));
     } else {
         if inputs.iter().any(|item| item.storage != storage) {
-            return Err(("PIE-B1002", "set_column_physical_representation_mismatch"));
+            return Err(("PIE-B1002", "set_column_storage_mismatch"));
         }
         if tag == "Text" {
             let keys = ["encoding", "collation", "padding"];
@@ -432,11 +432,11 @@ pub fn resolved_column_realization(
                 keys.iter()
                     .any(|k| item.domain.get(*k) != first.domain.get(*k))
             }) {
-                return Err(("PIE-B1005", "set_column_text_domain_mismatch"));
+                return Err(("PIE-B1005", "set_column_collation_mismatch"));
             }
             // MySQL compares the lengths, which a binding can still make different.
             if matches!(storage.get("length"), Some(Value::Null)) {
-                return Err(("PIE-B1002", "set_column_physical_representation_mismatch"));
+                return Err(("PIE-B1002", "set_column_storage_mismatch"));
             }
             let zero = Value::Int(pyvalue::PyInt::from(0i64));
             let widths =
@@ -455,21 +455,21 @@ pub fn resolved_column_realization(
                 .iter()
                 .any(|item| parameters(&item.domain) != parameters(&first.domain))
             {
-                return Err(("PIE-B1005", "set_column_decimal_parameter_mismatch"));
+                return Err(("PIE-B1005", "set_column_decimal_parameters_mismatch"));
             }
         } else if inputs.iter().any(|item| item.domain != first.domain) {
-            return Err(("PIE-B1002", "set_column_physical_representation_mismatch"));
+            return Err(("PIE-B1002", "set_column_storage_mismatch"));
         }
     }
     let states: Vec<BoolOrStr> = inputs.iter().map(|item| item.nullable.clone()).collect();
     let physical = nullability(kind, &states);
     if physical != *expected_nullability {
-        return Err(("PIE-B1002", "set_column_nullability_drift"));
+        return Err(("PIE-B1002", "internal_set_column_nullability_drift"));
     }
     if (quantifier == SetOperationQuantifier::Distinct || kind != SetOperationKind::Union)
         && equivalence_reasons.iter().any(Option::is_some)
     {
-        return Err(("PIE-B1003", "set_row_equivalence_domain_unsupported"));
+        return Err(("PIE-B1003", "set_row_types_not_admitted"));
     }
     let proof = if tag != "Int" || proofs.contains(&None) {
         None
@@ -545,7 +545,7 @@ pub fn build_set_unit(
     {
         return Err(problem(
             "PIE-B1001",
-            "set_inventory_drift",
+            "internal_set_inventory_drift",
             &body.r#ref,
             None,
         ));
@@ -562,7 +562,7 @@ pub fn build_set_unit(
             _ => {
                 return Err(problem(
                     "PIE-B1001",
-                    "set_operand_use_not_bound",
+                    "internal_set_operand_use_not_bound",
                     &operand.r#ref,
                     None,
                 ));
@@ -576,7 +576,7 @@ pub fn build_set_unit(
         if fields.contains(&None) || fields.len() != use_.bindings.len() {
             return Err(problem(
                 "PIE-B1001",
-                "set_operand_inventory_drift",
+                "internal_set_operand_inventory_drift",
                 &operand.r#ref,
                 None,
             ));
@@ -620,7 +620,7 @@ pub fn build_set_unit(
                 {
                     return Err(problem(
                         "PIE-B1001",
-                        "set_operand_terminal_not_bound",
+                        "internal_set_operand_terminal_not_bound",
                         &field.r#ref,
                         None,
                     ));
@@ -628,7 +628,7 @@ pub fn build_set_unit(
                 let Some(realization) = rows::field_realization(found[0]) else {
                     return Err(problem(
                         "PIE-B1004",
-                        "set_operand_field_representation_missing",
+                        "set_operand_storage_missing",
                         &field.r#ref,
                         None,
                     ));
@@ -647,7 +647,7 @@ pub fn build_set_unit(
             let Some(named) = by_definition.get(&use_.original.producer) else {
                 return Err(problem(
                     "PIE-B1001",
-                    "named_producer_not_realized",
+                    "internal_named_producer_missing",
                     &operand.r#ref,
                     None,
                 ));
@@ -661,7 +661,7 @@ pub fn build_set_unit(
                 {
                     return Err(problem(
                         "PIE-B1001",
-                        "set_operand_terminal_not_bound",
+                        "internal_set_operand_terminal_not_bound",
                         &field.r#ref,
                         None,
                     ));
@@ -686,7 +686,7 @@ pub fn build_set_unit(
     if columns.len() != exports.len() || exports.len() != definition.terminals.len() {
         return Err(problem(
             "PIE-B1001",
-            "set_terminal_denominator",
+            "internal_set_terminal_denominator",
             &body.r#ref,
             None,
         ));
@@ -712,7 +712,7 @@ pub fn build_set_unit(
         {
             return Err(problem(
                 "PIE-B1001",
-                "set_column_inventory_drift",
+                "internal_set_column_inventory_drift",
                 &column.r#ref,
                 None,
             ));

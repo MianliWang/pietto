@@ -1,6 +1,6 @@
 [package]
 name = "pietto-diag"
-description = "Pietto's diagnostic model and parser error messages (errors.py) with the token-type table generated from Pietto.g4."
+description = "Pietto's diagnostic model and parser error messages (errors.py) with the token-type table generated from Pietto.g4, and the registry of the public detail words (details)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

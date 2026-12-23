@@ -699,7 +699,7 @@ def verify_emission_generation(value, target, expected, members):
                 for source in emission.source_files(fixture["source"]).values()
             )
             if [(b["code"], b["subject"]["detail"]) for b in document["blockers"]] != [
-                ("PIE-B1003", "collect_not_admitted_on_target")
+                ("PIE-B1003", "collect_not_admitted")
             ] * reads or not reads:
                 raise ValueError("wrong Collect refusal taxonomy")
         elif status == "BLOCKED" and record["id"] == "Q_query_parameters":
@@ -707,7 +707,7 @@ def verify_emission_generation(value, target, expected, members):
             # declaration once, in header order, outside its typed cells.
             declared = {"typed_timestamp": 3, "typed_uuid": 2}[record["variant"]]
             if [(b["code"], b["subject"]["detail"]) for b in document["blockers"]] != [
-                ("PIE-B1003", "query_parameter_type_not_admitted_on_target")
+                ("PIE-B1003", "parameter_type_not_admitted")
             ] * declared:
                 raise ValueError("wrong typed parameter refusal taxonomy")
         elif status == "BLOCKED" and record["variant"] in SEMANTIC_REJECTIONS:

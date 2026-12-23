@@ -16,6 +16,6 @@ where each condition is one test or comparison of columns of `t` and
 unsigned number or text literals, and `or` with `t.v is None`. Past 100,000
 expression nodes in one expression or SELECT it refuses the relation:
 PIE-B1000 in a single file, PIE-B1007
-`merged_expression_exceeds_target_resource_limit` in a project.
+`merged_expression_limit_exceeded` in a project.
 
 Other SQL and the `let` limit of `check` (PIE-S2328) are unchanged.

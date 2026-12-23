@@ -15,9 +15,9 @@ calls of a `Date` or a `Timestamp`, with Python's meanings:
 
 No target emits them yet. Single-file `emit-sql` refuses each with
 PIE-B1000, and project `emit-sql` blocks it with PIE-B1003, whose detail as a
-SELECT item is `scalar_call_signature_not_admitted` or
-`date_trunc_unit_not_a_static_supported_text` on PostgreSQL and MySQL,
-`duckdb_projection_not_admitted` on DuckDB and `sqlite_expression_not_admitted`
+SELECT item is `call_signature_not_admitted` or
+`date_trunc_unit_not_admitted` on PostgreSQL and MySQL,
+`select_expression_not_admitted` on DuckDB and `expression_not_admitted`
 on SQLite; in WHERE, ORDER BY or a window it is the detail of that position.
 
 A wrong argument is PIE-S2104, which names the position and both types, and

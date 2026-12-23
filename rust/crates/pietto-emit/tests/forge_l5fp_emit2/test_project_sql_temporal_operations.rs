@@ -44,7 +44,7 @@ fn test_q3_temporal_carriers_reject_a_non_reviewed_storage_shape() {
     );
     let mismatch = Some((
         "PIE-B1002".to_owned(),
-        "group_key_temporal_physical_representation_mismatch".to_owned(),
+        "group_key_storage_mismatch".to_owned(),
     ));
     for value in [&carrier, &date] {
         assert_eq!(grouping_problem(value), mismatch, "{}", value.tag);
@@ -63,7 +63,7 @@ fn test_q3_temporal_carriers_reject_a_non_reviewed_storage_shape() {
         }
         assert_eq!(
             distinct_problem("postgres", value),
-            Some("distinct_field_temporal_physical_representation_mismatch")
+            Some("distinct_field_storage_mismatch")
         );
         assert!(!order_key_admitted(value, "postgres"));
     }

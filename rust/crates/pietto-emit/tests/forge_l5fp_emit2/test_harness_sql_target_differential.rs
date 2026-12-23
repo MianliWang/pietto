@@ -41,7 +41,7 @@ fn join_query(query: &SQLJoinQuery, units: Vec<Unit>) -> Query {
 /// The constructor fault (`monkeypatch.setattr(emitter, "realize_rows", faulty)`, an inject stub)
 /// is ported as INDEX §4 routes a stub: the faulty realization's query is built and given to its
 /// consumer, `_realize_row_query`'s `verify_row_query` gate, whose refusal is the outcome's only
-/// blocker `("PIE-B1008", "plan_ast_correspondence")`.
+/// blocker `("PIE-B1008", "internal_plan_ast_correspondence")`.
 #[test]
 fn test_coordinated_drift_and_constructor_faults_meet_the_independent_walk() {
     let function = "test_coordinated_drift_and_constructor_faults_meet_the_independent_walk";

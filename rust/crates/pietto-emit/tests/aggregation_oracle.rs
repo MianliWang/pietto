@@ -225,12 +225,7 @@ fn mysql_aggregate_expected(
 ) -> Option<Value> {
     let get = |index: &Value| catalog.get(usize::try_from(int(index)).ok()?);
     let blocked = |detail| Value::Array(vec![s("PIE-B1003"), s(detail)]);
-    let text_refusal = || {
-        Value::Array(vec![
-            Value::Null,
-            blocked("window_default_literal_kind_not_realized_yet"),
-        ])
-    };
+    let text_refusal = || Value::Array(vec![Value::Null, blocked("window_default_not_admitted")]);
     let boolean = |value: &Realization| {
         value.tag == "Bool"
             && matches!(
@@ -308,7 +303,7 @@ fn mysql_aggregate_expected(
                     kind.as_deref(),
                     Some("my_int" | "my_bigint" | "my_smallint" | "my_signed_int")
                 );
-            invalid.then(|| Value::Array(vec![s("PIE-B1004"), s("avg_int_range_evidence_missing")]))
+            invalid.then(|| Value::Array(vec![s("PIE-B1004"), s("avg_range_proof_missing")]))
         }
         "resolved_value_result" if args[0] == s("mysql") && items(&args[4])[0] == s("Text") => {
             invalid_mysql_default(get(&args[1])?, &args[3]).then(text_refusal)
@@ -338,23 +333,23 @@ fn mysql_aggregate_expected(
             // project lowering belongs only to PostgreSQL and MySQL.
             if args[2] != s("mysql") {
                 return Some(blocked(if args[0] == s("filtered_count") {
-                    "conditional_count_not_admitted_on_target"
+                    "conditional_count_not_admitted"
                 } else {
-                    "group_test_not_admitted_on_target"
+                    "group_test_not_admitted"
                 }));
             }
             Some(if get(index).is_some_and(boolean) {
                 Value::Null
             } else if args[0] == s("filtered_count") {
-                blocked("filtered_count_argument_outside_reviewed_int_domain")
+                blocked("filtered_count_argument_type_not_admitted")
             } else {
-                blocked("group_test_argument_outside_reviewed_bool_domain")
+                blocked("group_test_argument_type_not_admitted")
             })
         }
         "resolved_argument_problem"
             if args[0] == s("count_distinct_tuple") && args[3] != s("postgres") =>
         {
-            let unavailable = blocked("count_distinct_tuple_not_admitted_on_target");
+            let unavailable = blocked("count_distinct_tuple_not_admitted");
             if args[3] != s("mysql") {
                 return Some(unavailable);
             }
@@ -377,7 +372,7 @@ fn mysql_aggregate_expected(
             Some(if !allowed {
                 unavailable
             } else if !flag(&args[1]) {
-                blocked("aggregate_argument_not_a_direct_established_field")
+                blocked("aggregate_argument_not_admitted")
             } else {
                 Value::Null
             })

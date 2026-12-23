@@ -2654,7 +2654,7 @@ def test_mysql_refuses_each_collect_read_of_every_variant(tmp_path: Path) -> Non
             == (document["status"])
         )
         assert [(b["code"], b["subject"]["detail"]) for b in document["blockers"]] == [
-            ("PIE-B1003", "collect_not_admitted_on_target")
+            ("PIE-B1003", "collect_not_admitted")
         ] * reads
 
 

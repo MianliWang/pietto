@@ -2079,7 +2079,7 @@ mod cells {
     /// tests/test_execution_compiled_bundle.py::test_each_mysql_float_law_refuses_alone
     ///
     /// With emission's cell function taking every Float operation, plain verification's own
-    /// operand law refuses the shape (PIE-B1008 `plan_ast_correspondence`); with that law taking
+    /// operand law refuses the shape (PIE-B1008 `internal_plan_ast_correspondence`); with that law taking
     /// any operands, emission reports main's blockers (`E4_REFUSAL_BLOCKERS`).
     #[test]
     fn test_each_mysql_float_law_refuses_alone() {
@@ -2093,8 +2093,10 @@ mod cells {
                 outcome.status == "BLOCKED" && outcome.artifact.is_none(),
                 "{shape}"
             );
-            let correspondence =
-                vec![("PIE-B1008".to_owned(), "plan_ast_correspondence".to_owned())];
+            let correspondence = vec![(
+                "PIE-B1008".to_owned(),
+                "internal_plan_ast_correspondence".to_owned(),
+            )];
             assert_eq!(blockers(&outcome), correspondence, "{shape}");
             let _shape = patch("verification._mysql_float_shape", any_shape as FloatShape);
             let doc = document();
@@ -2265,7 +2267,7 @@ mod cells {
     /// tests/test_execution_compiled_bundle.py::test_each_mysql_e4b_operand_law_refuses_alone
     ///
     /// With emission's cell function taking every Float operation, plain verification's own E4B
-    /// operand law refuses each shape (PIE-B1008 `plan_ast_correspondence`); with that law taking
+    /// operand law refuses each shape (PIE-B1008 `internal_plan_ast_correspondence`); with that law taking
     /// any operands, emission reports main's blockers (`E4BC_REFUSAL_BLOCKERS`).
     #[test]
     fn test_each_mysql_e4b_operand_law_refuses_alone() {
@@ -2281,8 +2283,10 @@ mod cells {
                 outcome.status == "BLOCKED" && outcome.artifact.is_none(),
                 "{shape}"
             );
-            let correspondence =
-                vec![("PIE-B1008".to_owned(), "plan_ast_correspondence".to_owned())];
+            let correspondence = vec![(
+                "PIE-B1008".to_owned(),
+                "internal_plan_ast_correspondence".to_owned(),
+            )];
             assert_eq!(blockers(&outcome), correspondence, "{shape}");
             let _shape = patch("verification._mysql_float_shape", any_shape as FloatShape);
             assert_eq!(blockers(&e4(&key)), dumped_blockers(&key), "{shape}");
@@ -2309,7 +2313,7 @@ mod cells {
             if shape == "distinct" {
                 assert_eq!(
                     blockers(&e4(&key)),
-                    [("PIE-B1003".into(), "float_literal_operands_required".into())]
+                    [("PIE-B1003".into(), "float_operand_not_admitted".into())]
                 );
             }
             let unforgeable = field(&key, "unforgeable").filter(|_| shape != "distinct");

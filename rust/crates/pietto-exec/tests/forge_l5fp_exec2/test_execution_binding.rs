@@ -253,7 +253,7 @@ fn test_proofs_rederived_and_unfulfilled_guard_refuses() {
     assert!(
         details
             .iter()
-            .any(|d| d == "original_enforcement_not_fulfilled")
+            .any(|d| d == "requirement_enforcement_missing")
     );
     assert_eq!(details, blockers);
 }

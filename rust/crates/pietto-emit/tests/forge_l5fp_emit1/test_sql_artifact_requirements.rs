@@ -940,10 +940,7 @@ fn test_membership_enforcement_and_ordinary_risk_keep_their_meanings() {
         let blockers: Vec<_> = (unproved.blockers.iter())
             .map(|b| (b.code.as_str(), b.detail.as_str()))
             .collect();
-        assert_eq!(
-            blockers,
-            [("PIE-B1006", "original_enforcement_not_fulfilled")]
-        );
+        assert_eq!(blockers, [("PIE-B1006", "requirement_enforcement_missing")]);
         let document = public(&unproved);
         assert_eq!(text(field(&document, "status")), "BLOCKED");
         let diagnostics: Vec<_> = (list(field(&document, "diagnostics")).iter())
@@ -982,7 +979,7 @@ fn test_membership_enforcement_and_ordinary_risk_keep_their_meanings() {
         let blocker = first(field(&lost, "blockers"));
         assert_eq!(
             text(field(field(blocker, "subject"), "detail")),
-            "artifact_correspondence"
+            "internal_artifact_correspondence"
         );
     }
 }

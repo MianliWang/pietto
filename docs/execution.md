@@ -1507,13 +1507,13 @@ split across batches.
 `postgres_rows` is the only route of a collection. `postgres_adbc` refuses
 one before a connection with `PIE-R1003` `COLLECTION_ROUTE`. A MySQL project
 refuses every Collect read and Unnest when it is compiled (`PIE-B1003`
-`collect_not_admitted_on_target` and `unnest_not_admitted_on_target`; from
+`collect_not_admitted` and `unnest_not_admitted`; from
 `compile_query`, a `CompileRejected` that carries them), so `mysql_rows`
 never runs one, and a PostgreSQL query given to `mysql_rows` is `PIE-R1003`
 `PUBLIC_ROUTE_UNAVAILABLE`, as any query compiled for another dialect is.
-DuckDB and SQLite projects refuse a Collect read as a relation shape they do
-not admit (`PIE-B1003` `duckdb_relation_shape_not_admitted` with
-`duckdb_projection_not_admitted`, and `sqlite_relation_shape_not_admitted`).
+DuckDB and SQLite projects refuse a Collect read as a query shape they do
+not admit (`PIE-B1003` `query_shape_not_admitted`, on DuckDB with
+`select_expression_not_admitted`).
 There is one collection layer: collecting a let whose field is itself
 collected is PIE-S2803, so no result holds a list inside a list. Ordinary
 `save(..., route="postgres_rows")` preserves admitted

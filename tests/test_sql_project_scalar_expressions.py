@@ -155,7 +155,7 @@ def test_joined_string_agg_preserves_delimiters_and_order_keys(
     if target == "mysql":
         assert doc["status"] == "BLOCKED" and "sql" not in doc
         assert [(b["code"], b["subject"]["detail"]) for b in doc["blockers"]] == [
-            ("PIE-B1003", "aggregate_function_not_promised_in_slice8")
+            ("PIE-B1003", "aggregate_function_not_admitted")
         ] * 2
         return
     assert doc["status"] == "VERIFIED"
@@ -229,7 +229,7 @@ def test_mysql_decimal_product_never_silently_caps_precision(
         assert result["status"] == "BLOCKED"
         blocker = result["blockers"][0]
         assert blocker["code"] == "PIE-B1002"
-        assert blocker["subject"]["detail"] == "decimal_result_outside_physical_range"
+        assert blocker["subject"]["detail"] == "decimal_result_out_of_range"
     else:
         assert result["status"] == "VERIFIED"
         assert result["columns"][0]["representation"]["storage"] == dict(
@@ -251,7 +251,7 @@ def test_decimal_scale_is_checked_against_the_selected_target(
             b["subject"]["detail"]
             for b in document["blockers"]
             if b["code"] == "PIE-B1003"
-        ] == ["query_parameter_type_not_admitted_on_target"] * 2
+        ] == ["parameter_type_not_admitted"] * 2
         return
     assert document["status"] == "VERIFIED"
     assert emission_public.decode_public(raw) == document
@@ -271,7 +271,7 @@ def test_mysql_checks_even_unread_decimal_declarations(tmp_path):
     document = json.loads(raw)
     assert document["status"] == "BLOCKED"
     assert [b["subject"]["detail"] for b in document["blockers"]] == [
-        "query_parameter_type_not_admitted_on_target"
+        "parameter_type_not_admitted"
     ]
 
 
@@ -336,10 +336,7 @@ def test_mysql_float_round_rejects_repeated_nested_calls(tmp_path):
     _, data = probe.compile_case(tmp_path, source, probe.encoded(contract))
     result = json.loads(data)
     assert result["status"] == "BLOCKED"
-    assert (
-        result["blockers"][0]["subject"]["detail"]
-        == "scalar_call_signature_not_admitted"
-    )
+    assert result["blockers"][0]["subject"]["detail"] == "call_signature_not_admitted"
 
 
 TEXT_GROWTH_BODY = """table result:
@@ -408,7 +405,7 @@ def test_mysql_concat_requires_a_result_width_that_fits_its_carrier(tmp_path):
     document = json.loads(data)
     assert document["status"] == "BLOCKED" and "sql" not in document
     assert [b["subject"]["detail"] for b in document["blockers"]] == [
-        "scalar_call_signature_not_admitted"
+        "call_signature_not_admitted"
     ]
 
 
@@ -503,31 +500,31 @@ LPAD_NOW_REFUSAL_BLOCKERS = {
 }
 # The PostgreSQL refusals of the same bodies (every other one is VERIFIED).
 LPAD_NOW_REFUSAL_POSTGRES = {
-    "width_field": [("PIE-B1002", "lpad_width_outside_physical_range")],
+    "width_field": [("PIE-B1002", "lpad_width_out_of_range")],
     "grouped_without_aggregate": [
-        ("PIE-B1003", "semantic_result_unsuccessful"),
-        ("PIE-B1003", "active_output_unavailable"),
-        ("PIE-B1003", "group"),
+        ("PIE-B1003", "semantic_check_failed"),
+        ("PIE-B1003", "output_evidence_missing"),
+        ("PIE-B1003", "group_by_evidence_missing"),
     ],
-    "order_names_the_item": [("PIE-B1003", "order")],
-    "mixed_multi": [("PIE-B1008", "fixed_value_or_parameter_correspondence")],
+    "order_names_the_item": [("PIE-B1003", "order_by_evidence_missing")],
+    "mixed_multi": [("PIE-B1008", "internal_fixed_value_or_parameter_correspondence")],
     "having_ungrouped": [
-        ("PIE-B1003", "semantic_result_unsuccessful"),
-        ("PIE-B1003", "active_output_unavailable"),
-        ("PIE-B1003", "satisfying"),
+        ("PIE-B1003", "semantic_check_failed"),
+        ("PIE-B1003", "output_evidence_missing"),
+        ("PIE-B1003", "group_test_evidence_missing"),
     ],
     "global_aggregate": [
-        ("PIE-B1003", "semantic_result_unsuccessful"),
-        ("PIE-B1003", "active_output_unavailable"),
+        ("PIE-B1003", "semantic_check_failed"),
+        ("PIE-B1003", "output_evidence_missing"),
     ],
     "global_aggregate_window": [
-        ("PIE-B1003", "semantic_result_unsuccessful"),
-        ("PIE-B1003", "active_output_unavailable"),
+        ("PIE-B1003", "semantic_check_failed"),
+        ("PIE-B1003", "output_evidence_missing"),
     ],
     "grouped_window": [
-        ("PIE-B1003", "semantic_result_unsuccessful"),
-        ("PIE-B1003", "active_output_unavailable"),
-        ("PIE-B1003", "group"),
+        ("PIE-B1003", "semantic_check_failed"),
+        ("PIE-B1003", "output_evidence_missing"),
+        ("PIE-B1003", "group_by_evidence_missing"),
     ],
 }
 # Diagnostics both families report at check (code, line, column).
@@ -551,32 +548,32 @@ _RERUN = (
 # Each PIE-B1003 blocker's detail, reason and suggestion.
 _LPAD_NOW_BLOCKERS = {
     "signature": (
-        "scalar_call_signature_not_admitted",
+        "call_signature_not_admitted",
         "UNSUPPORTED_RULE",
         "Use an already supported scalar form with its reviewed operand "
         "carriers, or keep this expression in check/plan. Do not use a cast or "
         "a different contract to force emission.",
     ),
     "aggregate": (
-        "aggregate_composition_not_admitted_on_target",
+        "aggregate_composition_not_admitted",
         "UNSUPPORTED_RULE",
         _KEEP,
     ),
     "correlated": (
-        "mysql_correlated_order_or_limit_read_not_admitted",
+        "correlated_read_not_admitted",
         "UNSUPPORTED_RULE",
         _KEEP,
     ),
     "order": (
-        "order",
+        "order_by_evidence_missing",
         "UNSUPPORTED_RULE",
         "without GROUP BY, a key must be an input field, a restated selected "
         "expression or a selected let name, of a type that orders",
     ),
-    "unsuccessful": ("semantic_result_unsuccessful", "UNSUPPORTED_RULE", _RERUN),
-    "unavailable": ("active_output_unavailable", "UNSUPPORTED_RULE", _RERUN),
-    "group": ("group", "UNSUPPORTED_RULE", _RERUN),
-    "satisfying": ("satisfying", "UNSUPPORTED_RULE", _RERUN),
+    "unsuccessful": ("semantic_check_failed", "UNSUPPORTED_RULE", _RERUN),
+    "unavailable": ("output_evidence_missing", "UNSUPPORTED_RULE", _RERUN),
+    "group": ("group_by_evidence_missing", "UNSUPPORTED_RULE", _RERUN),
+    "satisfying": ("group_test_evidence_missing", "UNSUPPORTED_RULE", _RERUN),
 }
 
 

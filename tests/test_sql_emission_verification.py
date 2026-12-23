@@ -51,8 +51,7 @@ def test_mysql_text_navigation_checks_physical_and_logical_widths(tmp_path, defa
     if len(default.encode()) > 512:
         assert result["status"] == "BLOCKED"
         assert (
-            result["blockers"][0]["subject"]["detail"]
-            == "window_default_literal_kind_not_realized_yet"
+            result["blockers"][0]["subject"]["detail"] == "window_default_not_admitted"
         )
         return
     assert result["status"] == "VERIFIED"
@@ -217,7 +216,7 @@ def test_mysql_final_numbered_sets_name_their_columns_by_position(tmp_path, form
 
 
 I64_MAX = (1 << 63) - 1
-BOUNDARY_WIDE = ("PIE-B1002", "window_range_boundary_out_of_signed64_range")
+BOUNDARY_WIDE = ("PIE-B1002", "window_range_boundary_out_of_range")
 # A frame offset that is not a nonnegative Int literal up to signed64 fails the
 # project check (PIE-S2104), so emission stops before planning it.
 CHECK_FAILED = [("PIE-S2104", "error")]
@@ -439,7 +438,7 @@ def test_a_let_name_offset_passes_check_but_lacks_offset_evidence(target):
         _item(target, body.replace("    select:", "    let o = 2\n    select:"))
     )
     assert outcome["status"] == "BLOCKED" and outcome["artifact"] is None
-    assert _refusal(outcome) == [("PIE-B1004", "window_frame_offset_evidence_missing")]
+    assert _refusal(outcome) == [("PIE-B1004", "window_frame_offset_missing")]
 
 
 @pytest.mark.parametrize("target", TARGETS)
@@ -501,9 +500,7 @@ def test_groups_share_the_count_domain_only_where_admitted():
     assert _refusal(too_wide) == CHECK_FAILED
     for offset in (1, I64_MAX):
         mysql = _build(_item("mysql", _window("first_value(id)", frame.format(offset))))
-        assert _refusal(mysql) == [
-            ("PIE-B1003", "window_frame_groups_approved_non_support_on_mysql")
-        ]
+        assert _refusal(mysql) == [("PIE-B1003", "window_frame_groups_not_admitted")]
 
 
 @pytest.mark.parametrize(
@@ -551,7 +548,7 @@ def test_postgres_refuses_the_exclude_ties_frames_it_misreads(call, frame, misre
         assert _refusal(outcome) == [
             (
                 "PIE-B1003",
-                f"window_{function}_exclude_ties_approved_non_support_on_postgres",
+                f"window_{function}_exclude_ties_not_admitted",
             )
         ]
         assert outcome["blockers"][0]["suggestion"] == (
@@ -665,23 +662,23 @@ FULL = """query result:
 @pytest.mark.parametrize(
     "predicate,detail",
     (
-        ("False", "full_join_condition_not_an_equality_tree"),
-        ("lhs.key < r.key", "full_join_condition_not_an_equality"),
-        ("lhs.key != r.key", "full_join_condition_not_an_equality"),
-        ("lhs.key == r.key and r.id > 7", "full_join_condition_not_an_equality"),
-        ("lhs.key == r.key or lhs.id == r.id", "full_join_condition_uses_or"),
+        ("False", "full_join_condition_not_admitted"),
+        ("lhs.key < r.key", "full_join_condition_not_admitted"),
+        ("lhs.key != r.key", "full_join_condition_not_admitted"),
+        ("lhs.key == r.key and r.id > 7", "full_join_condition_not_admitted"),
+        ("lhs.key == r.key or lhs.id == r.id", "full_join_condition_not_admitted"),
         (
             "lhs.key == r.key and lhs.id == lhs.key",
-            "full_join_equality_within_one_input",
+            "full_join_equality_not_admitted",
         ),
-        ("lhs.key + 0 == r.key", "full_join_equality_operand_not_a_direct_field"),
+        ("lhs.key + 0 == r.key", "full_join_operand_not_admitted"),
     ),
 )
 def test_postgres_full_boundaries_are_exact_non_support(predicate, detail):
     item = probe.join_witness("postgres", FULL.format(predicate))
     assert _refusal(_build(item)) == [("PIE-B1003", detail)]
     mysql = _build(probe.join_witness("mysql", FULL.format(predicate)))
-    assert _refusal(mysql) == [("PIE-B1003", "mysql_full_join_approved_non_support")]
+    assert _refusal(mysql) == [("PIE-B1003", "full_join_not_admitted")]
 
 
 @pytest.mark.parametrize(
@@ -740,7 +737,7 @@ def test_mysql_full_reads_each_bound_input_once_and_preserves_types(variant):
     key = "ident" if variant == "full_blob" else "raw"
     invalid = item["source"].replace(f"b.{key} == a.{key}", "b.doc == a.doc")
     assert _refusal(_build(dict(item, source=invalid))) == [
-        ("PIE-B1003", "comparison_type_pair_not_admitted")
+        ("PIE-B1003", "comparison_types_not_admitted")
     ]
 
 
@@ -755,7 +752,7 @@ def test_a_full_equality_outside_the_reviewed_int_pairing_is_refused():
     }
     narrowed = {**item, "contract": probe.encoded(contract).decode()}
     assert _refusal(_build(narrowed)) == [
-        ("PIE-B1003", "full_join_equality_outside_reviewed_int_domain")
+        ("PIE-B1003", "full_join_operand_type_not_admitted")
     ]
 
 
@@ -1020,7 +1017,7 @@ query result:
 """
 ORIGIN_BLOCKED = (
     "PIE-B1002",
-    "mysql_window_integer_result_origin_not_supported_in_phase66",
+    "window_int_argument_not_admitted",
 )
 
 
@@ -1060,7 +1057,7 @@ def test_an_arithmetic_window_value_meets_its_carrier_rules(target):
 
 BOOL_BLOCKED = (
     "PIE-B1002",
-    "mysql_bool_window_result_representation_not_supported_in_phase66",
+    "window_bool_result_not_admitted",
 )
 BOOL_CALLS = (
     ("first_value(flag)", ROWS1),
@@ -1346,9 +1343,7 @@ def test_computed_order_beside_an_uncomparable_projection_is_refused(
     body = f"query result:\n    from rows\n    select {selection}\n    order by {key}, rid\n"
     document = _build(_widths_item(target, body))
     assert "sql" not in document
-    assert _refusal(document) == [
-        ("PIE-B1003", "order_expression_requires_established_port")
-    ]
+    assert _refusal(document) == [("PIE-B1003", "order_expression_not_admitted")]
 
 
 @pytest.mark.parametrize("target", TARGETS)

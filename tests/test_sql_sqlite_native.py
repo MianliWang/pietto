@@ -4136,14 +4136,14 @@ def test_each_r2_postgres_replay_binds_the_bytes_it_ran(tmp_path: Path) -> None:
     cells = (*_PROJECT_T4_CELLS, *_WINDOW_CELLS)
     literal, window = replay["postgres_refused"]
     minimum = "project-t4-the-minimum-literal"
-    assert literal == [minimum, [["PIE-B1002", "literal_leaf_representation"]] * 2]
+    assert literal == [minimum, [["PIE-B1002", "literal_unrepresentable"]] * 2]
     name = "project-window-float-arguments-and-an-empty-window"
     assert window == [
         name,
-        [["PIE-B1003", "count_argument_outside_reviewed_int_domain"]],
+        [["PIE-B1003", "count_argument_type_not_admitted"]],
     ]
     assert _pg_bind(replay, [], cells, tmp_path, admitted=(minimum,)) == [
-        [name, [["PIE-B1004", "window_result_anchor_missing"]]],
+        [name, [["PIE-B1004", "window_key_missing"]]],
     ]
 
 

@@ -702,39 +702,39 @@ fn test_realize_unnest_refuses_every_drift() {
         .collect();
     let refused = [
         (
-            "unnest_join_kind_drift",
+            "internal_unnest_join_kind_drift",
             realize(&record, AuthoredJoinKind::Right, None),
         ),
         (
-            "unnest_join_kind_drift",
+            "internal_unnest_join_kind_drift",
             realize(&record, AuthoredJoinKind::Full, None),
         ),
         (
-            "unnest_join_kind_drift",
+            "internal_unnest_join_kind_drift",
             realize(&record, AuthoredJoinKind::Semi, None),
         ),
         (
-            "unnest_source_not_in_left_input",
+            "internal_unnest_source_not_in_left_input",
             realize(&changed(&|r| r.source = right_port.clone()), cross, None),
         ),
         (
-            "unnest_source_not_nested",
+            "internal_unnest_source_not_nested",
             realize(&changed(&|r| r.source = left_port.clone()), cross, None),
         ),
         (
-            "unnest_collect_drift",
+            "internal_unnest_collect_drift",
             realize(&changed(&|r| r.collect = other.clone()), cross, None),
         ),
         (
-            "unnest_children_drift",
+            "internal_unnest_children_drift",
             realize(&changed(&|r| r.outputs = Vec::new()), cross, None),
         ),
         (
-            "unnest_children_drift",
+            "internal_unnest_children_drift",
             realize(&changed(&|r| r.outputs = doubled.clone()), cross, None),
         ),
         (
-            "unnest_children_drift",
+            "internal_unnest_children_drift",
             realize(
                 &record,
                 cross,
@@ -747,7 +747,7 @@ fn test_realize_unnest_refuses_every_drift() {
     ];
     let expected_subject = pietto_emit::_project::project_sql_emission_ast::plan_problem(
         "PIE-B1001",
-        "x",
+        "internal_unnest_children_drift",
         &PlanRef::from(record.r#ref.clone()),
         None,
     );
@@ -797,7 +797,7 @@ fn test_nested_read_refuses_a_column_without_a_group() {
     };
     let expected = pietto_emit::_project::project_sql_emission_ast::plan_problem(
         "PIE-B1001",
-        "nested_read_without_group",
+        "internal_nested_read_without_group",
         &port.plan_ref(),
         None,
     );
@@ -809,7 +809,7 @@ fn test_nested_read_refuses_a_column_without_a_group() {
         ),
         (
             "PIE-B1001",
-            "nested_read_without_group",
+            "internal_nested_read_without_group",
             format!("{:?}", expected.subject)
         )
     );

@@ -207,7 +207,7 @@ fn test_a_blocked_document_lists_each_blocker_once_at_its_first_position() {
     let blocker = |code: &str, detail: &str| {
         Arc::new(Blocker::new(code, detail, BlockerSubject::Other, None))
     };
-    let repeated = ("PIE-B1003", "expression_evidence_unavailable");
+    let repeated = ("PIE-B1003", "expression_evidence_missing");
     let other = blocker("PIE-B1001", "source_mapping_missing");
     let outcome = Arc::new(EmissionOutcome::failure(
         "BLOCKED",

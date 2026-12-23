@@ -11,8 +11,8 @@ tables that each FULL JOIN the one before ended a server with 1 GB of memory.
 
 `emit-sql` now refuses such a relation. A single file reports PIE-B1000. A
 project reports PIE-B1007 with
-`mysql_select_nesting_exceeds_target_resource_limit`, or with
-`mysql_relation_copies_exceed_target_resource_limit` past 30,000 SELECTs with
+`select_nesting_limit_exceeded`, or with
+`relation_copy_limit_exceeded` past 30,000 SELECTs with
 their copies, a JOIN counting as ten.
 
 SQL inside the limits is unchanged, and PostgreSQL has none of them.

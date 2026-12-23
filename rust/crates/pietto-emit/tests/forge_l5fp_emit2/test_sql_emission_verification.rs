@@ -182,7 +182,7 @@ fn test_range_thresholds_are_direction_sensitive_and_inclusive() {
             .collect();
         assert_eq!(
             blockers,
-            [("PIE-B1002", "window_range_boundary_out_of_signed64_range")],
+            [("PIE-B1002", "window_range_boundary_out_of_range")],
             "{id}"
         );
     }
@@ -210,7 +210,7 @@ fn assert_plan_blocked(case: &Case, id: &str) {
     assert!(case.outcome.artifact.is_none(), "{id}");
     assert_eq!(
         refusal(case),
-        [("PIE-B1008".to_owned(), PLAN.to_owned())],
+        [("PIE-B1008".to_owned(), format!("internal_{PLAN}"))],
         "{id}"
     );
 }
@@ -472,7 +472,7 @@ fn test_missing_or_contradictory_key_domains_are_internal_evidence_faults() {
             range_arithmetic_problem(Some(&frame), &wide, &order),
             Some((
                 "PIE-B1004".to_owned(),
-                "window_range_arithmetic_evidence_missing".to_owned()
+                "window_range_arithmetic_proof_missing".to_owned()
             ))
         );
         assert!(!_range_thresholds_exact("range", &offsets, &order));
@@ -486,7 +486,7 @@ fn test_missing_or_contradictory_key_domains_are_internal_evidence_faults() {
         range_arithmetic_problem(Some(&frame), &wide, &outside),
         Some((
             "PIE-B1002".to_owned(),
-            "window_range_key_domain_out_of_storage_range".to_owned()
+            "window_range_key_out_of_range".to_owned()
         ))
     );
     assert!(!_range_thresholds_exact("range", &offsets, &outside));
@@ -868,7 +868,7 @@ fn test_a_default_outside_signed64_is_refused_by_owner_and_walk() {
                 problem,
                 Some((
                     "PIE-B1002".to_owned(),
-                    "window_default_integer_out_of_signed64_range".to_owned()
+                    "window_default_out_of_range".to_owned()
                 )),
                 "{family} {default}"
             );
@@ -920,10 +920,7 @@ fn image_of(column: &RowColumn) -> Option<Arc<StageColumn>> {
     }
 }
 
-const ORIGIN_BLOCKED: (&str, &str) = (
-    "PIE-B1002",
-    "mysql_window_integer_result_origin_not_supported_in_phase66",
-);
+const ORIGIN_BLOCKED: (&str, &str) = ("PIE-B1002", "window_int_argument_not_admitted");
 
 /// tests/test_sql_emission_verification.py::test_the_walk_refuses_an_unreviewed_mysql_carrier_class
 ///

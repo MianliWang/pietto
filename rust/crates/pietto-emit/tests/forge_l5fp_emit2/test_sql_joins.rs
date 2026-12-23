@@ -31,7 +31,10 @@ fn assert_plan_refusal(record: &crate::forge::Record, id: &str) {
     assert!(no_artifact, "{id}");
     assert_eq!(
         blockers,
-        [("PIE-B1008".to_owned(), "plan_ast_correspondence".to_owned())],
+        [(
+            "PIE-B1008".to_owned(),
+            "internal_plan_ast_correspondence".to_owned()
+        )],
         "{id}"
     );
 }
@@ -51,8 +54,7 @@ fn test_the_verifier_reads_the_rows_of_a_mysql_float_equality_itself() {
         // Unpatched, the builder finds the row reads itself (the public half's refusal).
         let control = build_case(&calls[0]);
         assert!(
-            (control.outcome.blockers.iter())
-                .any(|b| b.detail == "comparison_type_pair_not_admitted"),
+            (control.outcome.blockers.iter()).any(|b| b.detail == "comparison_types_not_admitted"),
             "{id}"
         );
     }
@@ -77,8 +79,7 @@ fn test_a_float_membership_between_two_row_reads_is_postgres_only() {
         assert_eq!(calls.len(), 2, "{id}");
         let control = build_case(&calls[0]);
         assert!(
-            (control.outcome.blockers.iter())
-                .any(|b| b.detail == "membership_type_pair_not_admitted"),
+            (control.outcome.blockers.iter()).any(|b| b.detail == "membership_types_not_admitted"),
             "{id}"
         );
         assert_plan_refusal(&calls[1], &id);

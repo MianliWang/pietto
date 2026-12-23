@@ -1,5 +1,5 @@
 //! `_forged_unit` stubs `build_values_unit` so the changed unit is the one realized, rendered and
-//! required; `_realize_row_query` then refuses with `PIE-B1008 plan_ast_correspondence` exactly
+//! required; `_realize_row_query` then refuses with `PIE-B1008 internal_plan_ast_correspondence` exactly
 //! when `verify_row_query` rejects the realized query. The ports build the honest query, put the
 //! changed unit in its place (INDEX §4 stub route) and ask that verifier; an unchanged copy in
 //! the same place verifies (the control).

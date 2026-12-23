@@ -71,6 +71,7 @@ use pyvalue::json::{Key, Value};
 use pyvalue::{PyInt, PyStr};
 
 use crate::_project::project_sql_emission::{diagnostic_value, failure_value, object};
+use crate::_project::project_sql_emission_ast::SOURCE_PREMISES;
 use crate::_project::project_sql_emission_contract::{
     self as contract, Blocker, BlockerSubject, CODES, InputError, PremiseScope, ResourceLimits,
 };
@@ -258,51 +259,51 @@ pub const _TEXT: &[(&str, &str)] = &[
 /// py: `_project/project_sqlite_emission.py:181`
 pub const _SUGGESTIONS: &[(&str, &str)] = &[
     (
-        "target_release_not_reviewed",
+        "target_release_mismatch",
         "the reviewed sqlite release is \"3.53.1\"",
     ),
     (
-        "literal_policy_not_admitted_on_target",
+        "literal_policy_not_admitted",
         "SQLite emission takes --literal-policy preserve only",
     ),
     (
-        "rewrite_rules_not_admitted_on_target",
+        "rewrite_rules_not_admitted",
         "SQLite emission takes --rewrite-rules off only; rewrite rules are reviewed for PostgreSQL 18.6",
     ),
     (
-        "premise_not_admitted_on_target",
+        "premise_not_admitted",
         "remove this premise; SQLite project SQL does not use it",
     ),
     (
-        "sqlite_relation_shape_not_admitted",
+        "query_shape_not_admitted",
         "read sqlite.table sources or VALUES relations, directly or through tables and queries that only rename and filter one of them or their JOIN; test any(...) over a sqlite.table source in the selected relation's where or select, not in a let or a where before a JOIN. Use direct Int, Text, Bool or Float fields for DISTINCT and ungrouped input for windows. In qualify, compare a selected Int window with an Int literal or parameter",
     ),
     (
-        "sqlite_window_not_admitted",
+        "window_not_admitted",
         "use a window over ungrouped rows without RANGE offsets or exclusions, with sum and avg of an Int field, min and max of an Int or Float field and other value functions of an Int, Text, Bool or Float field. Use literals for offsets, positions, bucket counts and defaults",
     ),
     (
-        "sqlite_window_sum_frame_not_admitted",
+        "window_sum_frame_not_admitted",
         "write a window sum over the frame from unbounded preceding to current row or unbounded following, or omit the frame: SQLite can fail a sliding sum whose every frame fits",
     ),
     (
-        "sqlite_join_not_admitted",
+        "join_condition_not_admitted",
         "use cross join without on, or compare fields of the same type (Int, Text, Bool, Float, Date or Timestamp) from the new source and an earlier input, directly or through a relationship. Test any(...) in the selected relation's where or select, not in a let or a where before a JOIN",
     ),
     (
-        "sqlite_source_count_not_admitted",
+        "source_count_not_admitted",
         "read one sqlite.table source, or join sqlite.table sources",
     ),
     (
-        "sqlite_field_type_not_admitted",
+        "field_type_not_admitted",
         "use Int, Text, Bool, Float, Bytes, Date, Timestamp or UUID fields",
     ),
     (
-        "sqlite_parameter_not_admitted",
+        "parameter_not_admitted",
         "declare Int, Text, Bool, Float, Date, Timestamp or UUID parameters, with or without None",
     ),
     (
-        "sqlite_expression_not_admitted",
+        "expression_not_admitted",
         "use same-type comparisons, logical and NULL tests, supported scalar calls or range-proved Int arithmetic; Float arithmetic is refused. Compare a Date or Timestamp with a Text literal that spells one value (YYYY-MM-DD, YYYY-MM-DD HH:MM:SS[.ffffff]), and UUID or Bytes values with == or !=. Test any(...) in the selected relation's where or select, not in a let or a where before a JOIN",
     ),
     (
@@ -310,44 +311,44 @@ pub const _SUGGESTIONS: &[(&str, &str)] = &[
         "declare int_range bounds that keep each operand and result inside signed 64 bits and exclude zero from divisors",
     ),
     (
-        "sqlite_aggregate_not_admitted",
+        "aggregate_not_admitted",
         "use count, count_distinct of an Int, Text, Bool or Float field, min or max of a number, Date or Timestamp, avg or sum of an Int, or a group test or filtered count or sum",
     ),
     (
-        "sqlite_projection_not_admitted",
+        "select_expression_not_admitted",
         "in a relation with group by or an aggregate, select group by keys, aggregates and literals",
     ),
     (
-        "sqlite_group_key_not_admitted",
+        "group_key_not_admitted",
         "group by direct Int, Text, Bool, Float, Date or Timestamp fields of the sqlite.table sources or VALUES relations that this statement reads, directly or through tables and queries that only rename and filter them, not by columns that another query groups or computes",
     ),
     (
-        "sqlite_order_not_admitted",
+        "order_key_not_admitted",
         "order by an eligible field or selected window. After grouping, use selected keys or aggregates. After qualify, use visible outputs",
     ),
-    ("sqlite_limit_not_admitted", "write limit as an Int literal"),
+    ("limit_not_admitted", "write limit as an Int literal"),
     (
         "source_identifier_unrepresentable",
         "use the relation namespace \"main\" and a bare table name with no dot or NUL that does not start with sqlite_",
     ),
     (
-        "sqlite_table_name_mismatch",
+        "contract_relation_mismatch",
         "make the contract relation name equal the sqlite.table name",
     ),
     (
-        "column_identifier_unrepresentable_or_colliding",
+        "column_identifier_unrepresentable",
         "map each field to its own column; SQLite matches column names without ASCII case, so \"A\" and \"a\" are one column",
     ),
     (
-        "nullability_mismatch",
+        "contract_nullability_mismatch",
         "set nullable to false for a non-null field and true for an optional one",
     ),
     (
-        "physical_storage_or_domain_mismatch",
+        "contract_storage_mismatch",
         "use the SQLite storage and domain of the field's logical type",
     ),
     (
-        "sum_int_aggregate_range_proof_missing",
+        "sum_range_proof_missing",
         "declare an int_range on one side of zero, or keep this sum in check/plan: SQLite can fail a sum over values of both signs whose result fits",
     ),
 ];
@@ -359,10 +360,10 @@ pub fn suggestion(code: &str, detail: &str) -> String {
     }
     for (key, value) in PREMISES {
         let premise = format!(r#"{{"key":"{key}","scope":"statement","value":"{value}"}}"#);
-        if detail == format!("{key}_declaration_missing") {
+        if detail == format!("{key}_premise_missing") {
             return format!(r#"add {premise} to "environment""#);
         }
-        if detail == format!("{key}_declaration_mismatch") || detail == format!("{key}_mismatch") {
+        if detail == format!("{key}_premise_mismatch") {
             return format!("the reviewed sqlite value is {premise}");
         }
     }
@@ -2220,14 +2221,9 @@ fn fail_into(
     related: Vec<Option<Span>>,
 ) {
     found.borrow_mut().entry(rule_key(rule)).or_insert_with(|| {
-        Arc::new(Blocker {
-            code: code.to_owned(),
-            detail: detail.to_owned(),
-            subject,
-            location,
-            related,
-            suggestion: None,
-        })
+        let mut blocker = Blocker::new(code, detail, subject, location);
+        blocker.related = related;
+        Arc::new(blocker)
     });
 }
 
@@ -2251,14 +2247,14 @@ impl _Rules {
                 &found,
                 1.0,
                 "PIE-B1005",
-                "inconsistent_declared_scope",
+                "declared_scope_conflict",
                 subject,
                 None,
                 vec![],
             );
         }
         if contract.release != RELEASE {
-            let detail = "target_release_not_reviewed";
+            let detail = "target_release_mismatch";
             fail_into(
                 &found,
                 2.0,
@@ -2270,7 +2266,7 @@ impl _Rules {
             );
         }
         if policy.value() != "preserve_literals" {
-            let detail = "literal_policy_not_admitted_on_target";
+            let detail = "literal_policy_not_admitted";
             fail_into(
                 &found,
                 3.0,
@@ -2282,7 +2278,7 @@ impl _Rules {
             );
         }
         if rewrites {
-            let detail = "rewrite_rules_not_admitted_on_target";
+            let detail = "rewrite_rules_not_admitted";
             fail_into(
                 &found,
                 3.1,
@@ -2296,7 +2292,7 @@ impl _Rules {
         for premise in premises {
             if NOT_ADMITTED.contains(&premise.key.as_str()) {
                 let subject = BlockerSubject::Premise(premise.clone());
-                let detail = "premise_not_admitted_on_target";
+                let detail = "premise_not_admitted";
                 fail_into(&found, 4.0, "PIE-B1003", detail, subject, None, vec![]);
             }
         }
@@ -2309,7 +2305,7 @@ impl _Rules {
                     Some(first) => (first.site.as_ref().and_then(|site| blocked_span(ast, site)))
                         .unwrap_or_else(|| span_of(ast, occ_def_raw(&first.owner.definition))),
                 };
-                let detail = "sqlite_relation_shape_not_admitted";
+                let detail = "query_shape_not_admitted";
                 let subject = BlockerSubject::Other;
                 fail_into(
                     &found,
@@ -2565,7 +2561,7 @@ impl Checker<'_> {
                 }
                 None => self.statement.clone(),
             };
-            let detail = "sqlite_relation_shape_not_admitted";
+            let detail = "query_shape_not_admitted";
             self.fail(
                 5.0,
                 "PIE-B1003",
@@ -2580,7 +2576,7 @@ impl Checker<'_> {
         let counted: Vec<_> = ordered.iter().filter(|s| !exists_only(s)).collect();
         match counted.as_slice() {
             [] if plan.values_bodies.is_empty() => {
-                self.fail_at(6.0, "PIE-B1003", "sqlite_source_count_not_admitted")
+                self.fail_at(6.0, "PIE-B1003", "source_count_not_admitted")
             }
             [_, second, ..] if !joined => {
                 // The source that the FROM reads, itself or through tables and queries.
@@ -2601,7 +2597,7 @@ impl Checker<'_> {
                 self.fail(
                     6.0,
                     "PIE-B1003",
-                    "sqlite_source_count_not_admitted",
+                    "source_count_not_admitted",
                     subject_of(&source.r#ref),
                     Some(site),
                     vec![],
@@ -2669,13 +2665,8 @@ impl Checker<'_> {
                 Some(_) => {}
             }
         }
-        self.first(5.2, "PIE-B1003", "sqlite_window_not_admitted", refused);
-        self.first(
-            5.3,
-            "PIE-B1003",
-            "sqlite_window_sum_frame_not_admitted",
-            frames,
-        );
+        self.first(5.2, "PIE-B1003", "window_not_admitted", refused);
+        self.first(5.3, "PIE-B1003", "window_sum_frame_not_admitted", frames);
     }
 
     /// py: line 1058: rule 5a: each JOIN is admitted (`_View.join_admitted`), at its clause.
@@ -2684,7 +2675,7 @@ impl Checker<'_> {
             .filter(|(position, join)| !self.view.join_admitted(join, *position))
             .map(|(position, join)| (&*join.r#ref, self.join_site(join, position)))
             .collect();
-        self.first(5.1, "PIE-B1003", "sqlite_join_not_admitted", sites);
+        self.first(5.1, "PIE-B1003", "join_condition_not_admitted", sites);
     }
 
     /// py: line 1072: the clause that holds the JOIN's `on`, else the statement.
@@ -2726,7 +2717,7 @@ impl Checker<'_> {
                         .evidence
                         .field_def
                         .map(|d| ast.get(d).span.clone());
-                    let detail = "sqlite_field_type_not_admitted";
+                    let detail = "field_type_not_admitted";
                     self.fail(
                         7.0,
                         "PIE-B1003",
@@ -2743,7 +2734,7 @@ impl Checker<'_> {
                 && !matches!(parameter.tag.as_str(), "UUID" | "Date" | "Timestamp")
             {
                 let at = Some(ast.get(parameter.declaration).span.clone());
-                let detail = "sqlite_parameter_not_admitted";
+                let detail = "parameter_not_admitted";
                 self.fail(8.0, "PIE-B1003", detail, BlockerSubject::Other, at, vec![]);
             }
         }
@@ -2790,7 +2781,7 @@ impl Checker<'_> {
                 sites.push((&**node.r#ref(), expression_span(self.ast, node)));
             }
         }
-        self.first(9.0, "PIE-B1003", "sqlite_expression_not_admitted", sites);
+        self.first(9.0, "PIE-B1003", "expression_not_admitted", sites);
     }
 
     /// py: line 1130: the bounds of an `Int` field, literal or arithmetic, each field read on
@@ -3026,7 +3017,7 @@ impl Checker<'_> {
                 sites.push((&*aggregate.r#ref, call_span(self.ast, aggregate)));
             }
         }
-        self.first(10.0, "PIE-B1003", "sqlite_aggregate_not_admitted", sites);
+        self.first(10.0, "PIE-B1003", "aggregate_not_admitted", sites);
     }
 
     /// The semantic check establishes a total order. Recover the exact
@@ -3119,7 +3110,7 @@ impl Checker<'_> {
                 Some(_) => {}
             }
         }
-        self.first(11.0, "PIE-B1003", "sqlite_projection_not_admitted", sites);
+        self.first(11.0, "PIE-B1003", "select_expression_not_admitted", sites);
     }
 
     /// py: line 1251
@@ -3144,7 +3135,7 @@ impl Checker<'_> {
                 )
             })
             .collect();
-        self.first(12.0, "PIE-B1003", "sqlite_group_key_not_admitted", keys);
+        self.first(12.0, "PIE-B1003", "group_key_not_admitted", keys);
         let mut orders = Vec::new();
         for item in &plan.order_items {
             if view.key(item).expect("Python raises here").is_none()
@@ -3156,7 +3147,7 @@ impl Checker<'_> {
                 orders.push((&*item.r#ref, span_of(ast, order.expression.raw())));
             }
         }
-        self.first(13.0, "PIE-B1003", "sqlite_order_not_admitted", orders);
+        self.first(13.0, "PIE-B1003", "order_key_not_admitted", orders);
     }
 
     /// py: line 1279
@@ -3165,7 +3156,7 @@ impl Checker<'_> {
             let literal = &self.ast.get(limit.literal).value;
             if !(matches!(literal, LiteralValue::Int(_)) && 0 <= limit.value) {
                 let at = Some(self.ast.get(limit.clause).span.clone());
-                let detail = "sqlite_limit_not_admitted";
+                let detail = "limit_not_admitted";
                 self.fail(
                     14.0,
                     "PIE-B1003",
@@ -3200,14 +3191,14 @@ impl Checker<'_> {
         ] {
             let found: Vec<_> = statement.iter().filter(|p| p.key == key).collect();
             if needed && found.is_empty() {
-                self.fail_at(rule, "PIE-B1004", &format!("{key}_declaration_missing"));
+                self.fail_at(rule, "PIE-B1004", &format!("{key}_premise_missing"));
             } else if needed && !json_is(&found[0].value, lookup(PREMISES, key).expect("a premise"))
             {
-                self.fail_at(rule, "PIE-B1005", &format!("{key}_declaration_mismatch"));
+                self.fail_at(rule, "PIE-B1005", &format!("{key}_premise_mismatch"));
             }
         }
         if self.reads.len() as i64 > limits.parameters {
-            self.fail_at(19.0, "PIE-B1007", "parameter_occurrence_limit");
+            self.fail_at(19.0, "PIE-B1007", "parameter_occurrence_limit_exceeded");
         }
         if plan.sources.is_empty() && !plan.values_bodies.is_empty() {
             let encoding = lookup(PREMISES, "client_encoding").expect("a premise");
@@ -3216,9 +3207,9 @@ impl Checker<'_> {
                 .filter(|p| p.key == "client_encoding")
                 .collect();
             if clients.is_empty() {
-                self.fail_at(30.0, "PIE-B1004", "client_encoding_declaration_missing");
+                self.fail_at(30.0, "PIE-B1004", "client_encoding_premise_missing");
             } else if clients.iter().any(|p| !json_is(&p.value, encoding)) {
-                self.fail_at(30.0, "PIE-B1005", "client_encoding_mismatch");
+                self.fail_at(30.0, "PIE-B1005", "client_encoding_premise_mismatch");
             }
         }
         // an unadmitted plan, which rules 5-14 refuse
@@ -3257,7 +3248,7 @@ impl Checker<'_> {
             || nodes > limits.nodes
             || depth + tuple_width > DEPTH
         {
-            self.fail_at(20.0, "PIE-B1007", "generated_structure_limit");
+            self.fail_at(20.0, "PIE-B1007", "generated_structure_limit_exceeded");
         }
     }
 
@@ -3278,7 +3269,7 @@ impl Checker<'_> {
         for issue in &request.issues {
             match issue.value() {
                 "profile_target_family_or_release_mismatch" => {
-                    let detail = "target_evidence_scope_conflict";
+                    let detail = "target_profile_conflict";
                     self.fail(
                         15.0,
                         "PIE-B1005",
@@ -3289,7 +3280,7 @@ impl Checker<'_> {
                     );
                 }
                 "profile_composition_blocked" => {
-                    let detail = "original_profile_composition_unresolved";
+                    let detail = "requirement_profile_conflict";
                     self.fail(
                         16.0,
                         "PIE-B1006",
@@ -3317,13 +3308,13 @@ impl Checker<'_> {
                 .any(|state| matches!(state.value(), "exact_negative" | "conflicting_facts"))
             {
                 let subject = subject_of(&aspect.entry.subject);
-                let detail = "negative_original_target_evidence";
+                let detail = "requirement_conflict";
                 self.fail(21.0, "PIE-B1006", detail, subject, None, vec![]);
             }
         }
         for obligation in &report.report.summary.enforcement_required {
             let subject = subject_of(&obligation.entry.subject);
-            let detail = "original_enforcement_not_fulfilled";
+            let detail = "requirement_enforcement_missing";
             self.fail(22.0, "PIE-B1006", detail, subject, None, vec![]);
         }
         (source_map, assessment)
@@ -3370,7 +3361,7 @@ impl Checker<'_> {
                 })
                 .map(|(_, port)| field_span(port))
                 .collect();
-            let detail = "complete_ordered_source_schema_required";
+            let detail = "contract_fields_mismatch";
             self.fail(
                 25.0,
                 "PIE-B1001",
@@ -3396,15 +3387,15 @@ impl Checker<'_> {
             _ => None,
         };
         if written != Some(name.as_str()) {
-            fail(27.0, "PIE-B1001", "sqlite_table_name_mismatch");
+            fail(27.0, "PIE-B1001", "contract_relation_mismatch");
         }
         let owned: Vec<_> = (self.contract.premises.iter())
             .filter(|p| matches!(&p.scope, PremiseScope::Source(o) if Arc::ptr_eq(o, &entry.owner)))
             .collect();
-        for (rule, key) in [(28.0, "row_domain_matches"), (29.0, "read_only_object")] {
-            let values: Vec<_> = owned.iter().filter(|p| p.key == key).collect();
+        for (rule, (key, detail)) in [28.0, 29.0].into_iter().zip(SOURCE_PREMISES) {
+            let values: Vec<_> = owned.iter().filter(|p| p.key == *key).collect();
             if values.is_empty() || values.iter().any(|p| p.value != b"true") {
-                fail(rule, "PIE-B1001", &format!("{key}_declaration_required"));
+                fail(rule, "PIE-B1001", detail);
             }
         }
         let clients: Vec<_> = (self.contract.premises.iter())
@@ -3412,9 +3403,9 @@ impl Checker<'_> {
             .collect();
         let encoding = lookup(PREMISES, "client_encoding").expect("a premise");
         if clients.is_empty() {
-            fail(30.0, "PIE-B1004", "client_encoding_declaration_missing");
+            fail(30.0, "PIE-B1004", "client_encoding_premise_missing");
         } else if clients.iter().any(|p| !json_is(&p.value, encoding)) {
-            fail(30.0, "PIE-B1005", "client_encoding_mismatch");
+            fail(30.0, "PIE-B1005", "client_encoding_premise_mismatch");
         }
         let mut folded: HashSet<String> = HashSet::new();
         let mut fields: Vec<_> = entry.fields.iter().collect();
@@ -3432,11 +3423,7 @@ impl Checker<'_> {
                 );
             };
             if field.column.contains('\0') || folded.contains(&_fold(&field.column)) {
-                place(
-                    31.0,
-                    "PIE-B1001",
-                    "column_identifier_unrepresentable_or_colliding",
-                );
+                place(31.0, "PIE-B1001", "column_identifier_unrepresentable");
             }
             folded.insert(_fold(&field.column));
             let nullable = match port.field.effective_nullability.value() {
@@ -3449,10 +3436,10 @@ impl Checker<'_> {
                 _ => None,
             };
             if nullable.is_none() || declared != nullable {
-                place(32.0, "PIE-B1002", "nullability_mismatch");
+                place(32.0, "PIE-B1002", "contract_nullability_mismatch");
             }
             if !_fits(_type_name(port).as_deref(), &field.representation) {
-                place(33.0, "PIE-B1002", "physical_storage_or_domain_mismatch");
+                place(33.0, "PIE-B1002", "contract_storage_mismatch");
             }
             let sites: Vec<ProjectSQLSite> = (self.view.refs.values())
                 .filter(|(_, read)| Arc::ptr_eq(read, port))
@@ -3628,12 +3615,7 @@ impl Checker<'_> {
                 sites.push((&*window.r#ref, site));
             }
         }
-        self.first(
-            35.0,
-            "PIE-B1004",
-            "sum_int_aggregate_range_proof_missing",
-            sites,
-        );
+        self.first(35.0, "PIE-B1004", "sum_range_proof_missing", sites);
     }
 }
 
@@ -5049,11 +5031,11 @@ pub fn emit_sqlite_sql(
         .and_then(|statement| Ok((_holds(ast, &statement, plan, &subjects)?, statement)));
     let statement = match built {
         Ok((true, statement)) => statement,
-        _ => return blocked("PIE-B1008", "plan_ast_correspondence"),
+        _ => return blocked("PIE-B1008", "internal_plan_ast_correspondence"),
     };
     let (sql, tokens) = render(&statement);
     if sql.len() as i64 > rules.limits.sql_bytes {
-        return blocked("PIE-B1007", "sql_byte_limit");
+        return blocked("PIE-B1007", "sql_byte_limit_exceeded");
     }
     let mut artifact = SQLiteArtifact {
         checked: checked.clone(),
@@ -5070,10 +5052,10 @@ pub fn emit_sqlite_sql(
     };
     artifact.document = _document(&artifact).expect("Python raises here: a defect, not an outcome");
     if !verify_artifact(&artifact) {
-        return blocked("PIE-B1008", "artifact_correspondence");
+        return blocked("PIE-B1008", "internal_artifact_correspondence");
     }
     if artifact.document.len() as i64 > rules.limits.artifact_bytes {
-        return blocked("PIE-B1007", "public_artifact_byte_limit");
+        return blocked("PIE-B1007", "artifact_byte_limit_exceeded");
     }
     Arc::new(SQLiteEmission {
         status: "VERIFIED".to_owned(),
@@ -5123,7 +5105,7 @@ pub fn serialize_sqlite_failure(
     if status == "VERIFIED" {
         let blocker = Arc::new(Blocker::new(
             "PIE-B1008",
-            "artifact_correspondence",
+            "internal_artifact_correspondence",
             contract::BlockerSubject::Other,
             None,
         ));

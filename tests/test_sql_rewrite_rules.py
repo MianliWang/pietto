@@ -199,12 +199,12 @@ def test_a_statement_the_default_blocks_keeps_its_document(tmp_path: Path) -> No
     tight = statement("resource_limits", {"sql_bytes": 64})
     root = write(tmp_path / "tight", body, contract(tight))
     blocked = emit(root, "off")
-    assert details(blocked) == ["sql_byte_limit"]
+    assert details(blocked) == ["sql_byte_limit_exceeded"]
     assert emit(root, "v1") == blocked
     # Bind-safe without a parameter protocol premise.
     root = write(tmp_path / "bind", body)
     blocked = emit(root, "off", "bind-safe")
-    assert details(blocked) == ["parameter_protocol_declaration_missing"]
+    assert details(blocked) == ["parameter_protocol_premise_missing"]
     assert emit(root, "v1", "bind-safe") == blocked
 
 
@@ -280,7 +280,7 @@ def test_r1_is_refused_on_every_other_target(tmp_path: Path) -> None:
     (root / "contract.json").write_text(item["contract"], encoding="utf-8")
     for dialect, root in roots.items():
         refused = emit(root, "v1", dialect=dialect)
-        assert "rewrite_rules_not_admitted_on_target" in details(refused), dialect
+        assert "rewrite_rules_not_admitted" in details(refused), dialect
         assert b"NOT EXISTS" not in refused.document
 
 
@@ -494,5 +494,5 @@ def test_an_r3_site_the_default_blocks_keeps_its_document(tmp_path: Path) -> Non
         R3_HEADER,
     )
     blocked = emit(root, "off")
-    assert details(blocked) == ["sql_byte_limit"]
+    assert details(blocked) == ["sql_byte_limit_exceeded"]
     assert emit(root, "v1") == blocked

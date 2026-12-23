@@ -9,6 +9,7 @@ license = "MIT"
 
 [dependencies]
 pietto-project-core = { path = "../../rust/crates/pietto-project-core" }
+pietto-diag = { path = "../../rust/crates/pietto-diag" }
 pietto-emit = { path = "../../rust/crates/pietto-emit" }
 hmac = "=0.13.0"
 getrandom = "=0.4.4"

@@ -72,7 +72,7 @@ fn test_a_float_literal_product_that_rounds_to_zero_is_refused() {
             numeric_blockers(&document(&refused)),
             [(
                 "PIE-B1002".to_owned(),
-                "float_result_not_finite".to_owned(),
+                "float_result_out_of_range".to_owned(),
                 "13".to_owned(),
                 "9".to_owned()
             )],

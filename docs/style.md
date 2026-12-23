@@ -692,7 +692,7 @@ Not this (each is refused with a hint):
 
 A test that reads no field, such as `if True`, is the same for every row:
 test a member field. A single file checks and emits it, but project SQL
-refuses it (PIE-B1003 `conditional_test_reads_no_field`).
+refuses it (PIE-B1003 `conditional_test_field_missing`).
 
 `count(paid)` of a `Bool` field still counts every row whose `paid` is not
 None, False included, and warns (PIE-S2388).
@@ -1349,7 +1349,7 @@ Not this:
   of a `collect`): not available (PIE-S2805, with `same_value` as with `==`).
 - a let that matches a `Bool` group key: not available yet (`emit-sql
   --project` refuses a `Bool` `same_value`, PIE-B1003
-  `comparison_type_pair_not_admitted`).
+  `comparison_types_not_admitted`).
 
 ## Comments
 

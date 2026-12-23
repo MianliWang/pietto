@@ -123,7 +123,7 @@ pub fn nested_read(
     let Some((column, group)) = column.and_then(|c| Some((c, original_group(c)?))) else {
         return Err(plan_problem(
             "PIE-B1001",
-            "nested_read_without_group",
+            "internal_nested_read_without_group",
             &port.plan_ref(),
             None,
         ));
@@ -163,7 +163,7 @@ pub fn realize_unnest(
     let unnest_ref = unnest.r#ref();
     let refused = |detail: &str| plan_problem("PIE-B1001", detail, &unnest_ref, None);
     if !KINDS.contains(&kind) {
-        return Err(refused("unnest_join_kind_drift"));
+        return Err(refused("internal_unnest_join_kind_drift"));
     }
     let at: Vec<usize> = left
         .ports
@@ -173,15 +173,15 @@ pub fn realize_unnest(
         .map(|(i, _)| i)
         .collect();
     let [at] = at[..] else {
-        return Err(refused("unnest_source_not_in_left_input"));
+        return Err(refused("internal_unnest_source_not_in_left_input"));
     };
     let Read::NestedRead(read) = &left.columns[at] else {
-        return Err(refused("unnest_source_not_nested"));
+        return Err(refused("internal_unnest_source_not_nested"));
     };
     let Some(group) =
         original_group(&read.group).filter(|g| g.collect.r#ref() == unnest.collect_ref())
     else {
-        return Err(refused("unnest_collect_drift"));
+        return Err(refused("internal_unnest_collect_drift"));
     };
     let width = read.arrays.len();
     if width == 0
@@ -189,7 +189,7 @@ pub fn realize_unnest(
         || width != terminals.len()
         || width != read.children.len()
     {
-        return Err(refused("unnest_children_drift"));
+        return Err(refused("internal_unnest_children_drift"));
     }
     let unit = match &group.lateral.target.producer {
         crate::_project::project_sql_emission_ast::Producer::Unit(unit) => unit,

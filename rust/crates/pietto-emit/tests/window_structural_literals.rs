@@ -111,7 +111,7 @@ fn window_structural_literals_render_exactly_or_refuse() {
                 let stderr = found.stderr.as_str().expect("UTF-8");
                 assert_eq!((found.exit_code, stdout), (1, ""), "{literal}: {stderr}");
                 assert!(
-                    stderr.contains("postgres_window_structural_argument_out_of_int32_range"),
+                    stderr.contains("window_argument_out_of_range"),
                     "{literal}: {stderr}"
                 );
             }

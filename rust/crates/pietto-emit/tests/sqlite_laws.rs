@@ -84,14 +84,15 @@ fn failure(record: &Value) -> (String, Vec<u8>) {
                     value: b"\"UTF-8\"".to_vec(),
                 })),
             };
-            let mut blocker = Blocker::new(
-                &s(&b[0]).expect("code"),
-                &s(&b[1]).expect("detail"),
+            // Not `Blocker::new`: the records pair codes and details at random.
+            Arc::new(Blocker {
+                code: s(&b[0]).expect("code"),
+                detail: s(&b[1]).expect("detail"),
                 subject,
-                span(&b[3]),
-            );
-            blocker.related = arr(&b[4]).iter().map(span).collect();
-            Arc::new(blocker)
+                location: span(&b[3]),
+                related: arr(&b[4]).iter().map(span).collect(),
+                suggestion: None,
+            })
         })
         .collect();
     let cli_errors: Vec<Arc<InputError>> = arr(get(record, "cli_errors").expect("cli_errors"))

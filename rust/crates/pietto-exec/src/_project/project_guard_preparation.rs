@@ -368,7 +368,7 @@ pub fn structural_blockers(
         return Err(error);
     }
     let pending: Vec<Arc<Blocker>> = (blockers.iter())
-        .filter(|b| b.code == "PIE-B1006" && b.detail == "original_enforcement_not_fulfilled")
+        .filter(|b| b.code == "PIE-B1006" && b.detail == "requirement_enforcement_missing")
         .cloned()
         .collect();
     if pending.len() != scope.enforcement.len()

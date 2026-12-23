@@ -503,20 +503,17 @@ pub fn grouping_problem(realization: &Realization) -> Problem {
             .is_some_and(|v| rows::str_is(v, kind))
     };
     if !GROUPING_TAGS.contains(&tag) {
-        return problem(
-            "PIE-B1003",
-            "group_key_type_outside_reviewed_comparison_domain",
-        );
+        return problem("PIE-B1003", "group_key_type_not_admitted");
     }
     if tag == "Bool" && !domain_kind("bool01") {
-        return problem("PIE-B1002", "group_key_outside_bool_domain");
+        return problem("PIE-B1002", "group_key_out_of_range");
     }
     if tag == "Text"
         && TEXT_DOMAIN_KEYS
             .iter()
             .any(|key| absent(&realization.domain, key))
     {
-        return problem("PIE-B1004", "group_key_text_comparison_domain_missing");
+        return problem("PIE-B1004", "group_key_collation_missing");
     }
     if tag == "Decimal"
         && DECIMAL_DOMAIN_KEYS
@@ -526,7 +523,7 @@ pub fn grouping_problem(realization: &Realization) -> Problem {
         return problem("PIE-B1004", "group_key_decimal_parameters_missing");
     }
     if tag == "Int" && !domain_kind("int_range") {
-        return problem("PIE-B1004", "group_key_int_range_evidence_missing");
+        return problem("PIE-B1004", "group_key_range_proof_missing");
     }
     let six = |kind: &str| {
         let mut storage = rows::dict(&[("kind", kind)]);
@@ -538,10 +535,7 @@ pub fn grouping_problem(realization: &Realization) -> Problem {
         && (!storage_in(&[six("pg_timestamp"), six("my_datetime")])
             || realization.domain != rows::dict(&[("kind", "timestamp")]))
     {
-        return problem(
-            "PIE-B1002",
-            "group_key_temporal_physical_representation_mismatch",
-        );
+        return problem("PIE-B1002", "group_key_storage_mismatch");
     }
     if tag == "Date"
         && (!storage_in(&[
@@ -549,10 +543,7 @@ pub fn grouping_problem(realization: &Realization) -> Problem {
             rows::dict(&[("kind", "my_date")]),
         ]) || realization.domain != rows::dict(&[("kind", "date")]))
     {
-        return problem(
-            "PIE-B1002",
-            "group_key_temporal_physical_representation_mismatch",
-        );
+        return problem("PIE-B1002", "group_key_storage_mismatch");
     }
     if tag == "UUID"
         && (!storage_in(&[
@@ -561,10 +552,7 @@ pub fn grouping_problem(realization: &Realization) -> Problem {
         ]) || realization.domain
             != rows::dict(&[("kind", "uuid"), ("encoding", "standard_bytes")]))
     {
-        return problem(
-            "PIE-B1002",
-            "group_key_uuid_physical_representation_mismatch",
-        );
+        return problem("PIE-B1002", "group_key_storage_mismatch");
     }
     None
 }
@@ -583,10 +571,7 @@ pub fn group_key_problem(
     {
         return None;
     }
-    problem(
-        "PIE-B1003",
-        "group_key_type_outside_reviewed_comparison_domain",
-    )
+    problem("PIE-B1003", "group_key_type_not_admitted")
 }
 
 /// py: `_project/project_sql_emission_aggregation.py:455`
@@ -802,12 +787,20 @@ pub fn result_realization(
                 result.binding = carrier.binding;
                 return (Some(Arc::new(result)), None);
             }
-            _ => return refuse("PIE-B1002", "first_last_result_logical_type_drift".into()),
+            _ => {
+                return refuse(
+                    "PIE-B1002",
+                    "internal_first_last_result_logical_type_drift".into(),
+                );
+            }
         }
     }
     if function == "string_agg" {
         if family != "postgres" || argument.is_none() || tag != "Text" || !is_true {
-            return refuse("PIE-B1002", "string_agg_result_logical_type_drift".into());
+            return refuse(
+                "PIE-B1002",
+                "internal_string_agg_result_logical_type_drift".into(),
+            );
         }
         let mut domain = rows::dict(&[("kind", "text")]);
         domain.insert("max_characters".to_owned(), pyvalue::json::Value::Null);
@@ -831,7 +824,10 @@ pub fn result_realization(
     }
     if GROUP_TEST_FUNCTIONS.contains(&function) {
         if !rows::BOOL_RESULT.iter().any(|(f, _)| *f == family) || tag != "Bool" || !is_false {
-            return refuse("PIE-B1002", "group_test_result_not_non_null_bool".into());
+            return refuse(
+                "PIE-B1002",
+                "internal_group_test_result_not_non_null_bool".into(),
+            );
         }
         return (Some(rows::_bool(family, &BoolOrStr::Bool(false))), None);
     }
@@ -850,7 +846,10 @@ pub fn result_realization(
     };
     if FILTERED_FUNCTIONS.contains(&function) {
         if tag != "Int" || !is_false {
-            return refuse("PIE-B1002", format!("{function}_result_not_non_null_int"));
+            return refuse(
+                "PIE-B1002",
+                format!("internal_{function}_result_not_non_null_int"),
+            );
         }
         if function == "filtered_count" && count_storage.is_some() {
             return (
@@ -863,7 +862,10 @@ pub fn result_realization(
                 && function == "filtered_sum"
                 && argument.is_some_and(rows::mysql_s03_operand))
         {
-            return refuse("PIE-B1002", format!("{function}_result_not_non_null_int"));
+            return refuse(
+                "PIE-B1002",
+                format!("internal_{function}_result_not_non_null_int"),
+            );
         }
         let (low, high) = rows::SIGNED64;
         return (
@@ -873,7 +875,7 @@ pub fn result_realization(
     }
     if COUNTING_FUNCTIONS.contains(&function) {
         if tag != "Int" || !is_false {
-            return refuse("PIE-B1002", "count_result_not_non_null_int".into());
+            return refuse("PIE-B1002", "internal_count_result_not_non_null_int".into());
         }
         let storage = count_storage.expect("COUNT_STORAGE[family]");
         return (
@@ -885,7 +887,7 @@ pub fn result_realization(
         if family != "postgres" || tag != "Float" || !is_true {
             return refuse(
                 "PIE-B1002",
-                format!("{function}_result_logical_type_or_argument_drift"),
+                format!("internal_{function}_result_logical_type_or_argument_drift"),
             );
         }
         return (float8("pg_float8"), None);
@@ -917,7 +919,7 @@ pub fn result_realization(
         if !admitted {
             return refuse(
                 "PIE-B1002",
-                "sum_result_logical_type_or_argument_drift".into(),
+                "internal_sum_result_logical_type_or_argument_drift".into(),
             );
         }
         let (low, high) = rows::SIGNED64;
@@ -936,7 +938,7 @@ pub fn result_realization(
         if !admitted {
             return refuse(
                 "PIE-B1002",
-                format!("{function}_result_logical_type_or_argument_drift"),
+                format!("internal_{function}_result_logical_type_or_argument_drift"),
             );
         }
         return (
@@ -956,7 +958,7 @@ pub fn result_realization(
         {
             return refuse(
                 "PIE-B1002",
-                "quantile_result_logical_type_or_argument_drift".into(),
+                "internal_quantile_result_logical_type_or_argument_drift".into(),
             );
         }
         return (float8("pg_float8"), None);
@@ -965,7 +967,7 @@ pub fn result_realization(
         if !argument.is_some_and(|a| a.tag == "Int") || tag != "Float" || !is_true {
             return refuse(
                 "PIE-B1002",
-                "avg_result_logical_type_or_argument_drift".into(),
+                "internal_avg_result_logical_type_or_argument_drift".into(),
             );
         }
         return (
@@ -980,12 +982,15 @@ pub fn result_realization(
     assert!(EXTREMA_FUNCTIONS.contains(&function));
     let carrier = argument.expect("argument.realization");
     if tag != carrier.tag {
-        return refuse("PIE-B1002", "extrema_result_logical_type_drift".into());
+        return refuse(
+            "PIE-B1002",
+            "internal_extrema_result_logical_type_drift".into(),
+        );
     }
     if !is_true {
         return refuse(
             "PIE-B1002",
-            "extrema_result_must_admit_empty_input_null".into(),
+            "internal_extrema_result_must_admit_empty_input_null".into(),
         );
     }
     let mut result = Realization::new(
@@ -1299,18 +1304,18 @@ pub fn mysql_compiled_spread_cell(
 /// py: `_project/project_sql_emission_aggregation.py:1379`
 pub fn _target_detail(function: &str) -> String {
     if GROUP_TEST_FUNCTIONS.contains(&function) {
-        "group_test_not_admitted_on_target".to_owned()
+        "group_test_not_admitted".to_owned()
     } else {
-        "conditional_count_not_admitted_on_target".to_owned()
+        "conditional_count_not_admitted".to_owned()
     }
 }
 
 /// py: `_project/project_sql_emission_aggregation.py:1387`
 pub fn _domain_detail(function: &str) -> String {
     if GROUP_TEST_FUNCTIONS.contains(&function) {
-        "group_test_argument_outside_reviewed_bool_domain".to_owned()
+        "group_test_argument_type_not_admitted".to_owned()
     } else {
-        format!("{function}_argument_outside_reviewed_int_domain")
+        format!("{function}_argument_type_not_admitted")
     }
 }
 
@@ -1329,18 +1334,12 @@ pub fn resolved_filtered_problem(
             .iter()
             .any(|(kind, _)| !matches!(kind.as_str(), "read" | "operation"))
     {
-        return problem(
-            "PIE-B1003",
-            "aggregate_argument_not_a_direct_established_field",
-        );
+        return problem("PIE-B1003", "aggregate_argument_not_admitted");
     }
     if function == "filtered_sum" {
         let (kind, realization) = &inputs[0];
         if kind != "read" {
-            return problem(
-                "PIE-B1003",
-                "aggregate_argument_not_a_direct_established_field",
-            );
+            return problem("PIE-B1003", "aggregate_argument_not_admitted");
         }
         let found = resolved_argument_problem(
             "sum",
@@ -1401,7 +1400,7 @@ pub fn string_agg_argument_problem(argument: &Realization) -> Problem {
                     .is_some_and(|v| rows::str_is(v, want))
             })
     {
-        return problem("PIE-B1003", "string_agg_argument_requires_postgres_text");
+        return problem("PIE-B1003", "string_agg_argument_not_admitted");
     }
     None
 }
@@ -1478,32 +1477,26 @@ pub fn resolved_argument_problem(
         if family != "postgres"
             && !(family == "mysql" && realization.is_some_and(mysql_distinct_member))
         {
-            return problem("PIE-B1003", "count_distinct_tuple_not_admitted_on_target");
+            return problem("PIE-B1003", "count_distinct_tuple_not_admitted");
         }
         if !direct_reference {
-            return problem(
-                "PIE-B1003",
-                "aggregate_argument_not_a_direct_established_field",
-            );
+            return problem("PIE-B1003", "aggregate_argument_not_admitted");
         }
         function = "count_distinct";
     }
     if ORDERED_VALUE_FUNCTIONS.contains(&function) {
         if family != "postgres" && !(family == "mysql" && ranked && ranked_value(realization)) {
-            return problem("PIE-B1003", "first_last_not_admitted_on_target");
+            return problem("PIE-B1003", "first_last_not_admitted");
         }
         if !direct_reference || realization.is_none() {
-            return problem(
-                "PIE-B1003",
-                "aggregate_argument_not_a_direct_established_field",
-            );
+            return problem("PIE-B1003", "aggregate_argument_not_admitted");
         }
         return None;
     }
     let Some(realization) = realization else {
         return problem(
             "PIE-B1003",
-            format!("{function}_argument_outside_reviewed_int_domain"),
+            format!("{function}_argument_type_not_admitted"),
         );
     };
     let tag = realization.tag.as_str();
@@ -1515,7 +1508,7 @@ pub fn resolved_argument_problem(
     };
     if function == "avg" && tag == "Int" {
         if rows::proven_int_bounds(realization).is_none() {
-            return problem("PIE-B1004", "avg_int_range_evidence_missing");
+            return problem("PIE-B1004", "avg_range_proof_missing");
         }
         return None;
     }
@@ -1524,10 +1517,7 @@ pub fn resolved_argument_problem(
             if family == "postgres" && int_kind(&["pg_int2", "pg_int4", "pg_int8"]) {
                 return None;
             }
-            return problem(
-                "PIE-B1003",
-                format!("{function}_int_not_admitted_on_target"),
-            );
+            return problem("PIE-B1003", format!("{function}_int_not_admitted"));
         }
         if tag == "Float" {
             if family == "postgres" && rows::float_carrier(realization, Some(family), false) {
@@ -1541,26 +1531,26 @@ pub fn resolved_argument_problem(
             {
                 return None;
             }
-            return problem("PIE-B1004", "float_aggregate_finite_result_proof_missing");
+            return problem("PIE-B1004", "float_aggregate_range_proof_missing");
         }
         return problem(
             "PIE-B1003",
-            format!("{function}_argument_outside_reviewed_int_domain"),
+            format!("{function}_argument_type_not_admitted"),
         );
     }
     if QUANTILE_FUNCTIONS.contains(&function) {
         if family != "postgres" {
-            return problem("PIE-B1003", "quantile_not_admitted_on_target");
+            return problem("PIE-B1003", "quantile_not_admitted");
         }
         if tag == "Int" && int_kind(&["pg_int2", "pg_int4", "pg_int8"]) {
             return None;
         }
         if tag == "Float" {
-            return problem("PIE-B1004", "float_aggregate_finite_result_proof_missing");
+            return problem("PIE-B1004", "float_aggregate_range_proof_missing");
         }
         return problem(
             "PIE-B1003",
-            format!("{function}_argument_outside_reviewed_int_domain"),
+            format!("{function}_argument_type_not_admitted"),
         );
     }
     if function == "sum" && tag == "Int" {
@@ -1574,7 +1564,7 @@ pub fn resolved_argument_problem(
         {
             return None;
         }
-        return problem("PIE-B1004", "sum_int_aggregate_range_proof_missing");
+        return problem("PIE-B1004", "sum_range_proof_missing");
     }
     if function == "sum" && tag == "Decimal" {
         if direct_reference
@@ -1592,7 +1582,7 @@ pub fn resolved_argument_problem(
         if family == "postgres" && rows::float_carrier(realization, Some(family), false) {
             return None;
         }
-        return problem("PIE-B1004", "float_aggregate_finite_result_proof_missing");
+        return problem("PIE-B1004", "float_aggregate_range_proof_missing");
     }
     if COUNTING_FUNCTIONS.contains(&function)
         && matches!(tag, "Text" | "Bool" | "Float" | "Decimal")
@@ -1612,7 +1602,7 @@ pub fn resolved_argument_problem(
     if tag != "Int" {
         return problem(
             "PIE-B1003",
-            format!("{function}_argument_outside_reviewed_int_domain"),
+            format!("{function}_argument_type_not_admitted"),
         );
     }
     if matches!(function, "count" | "count_distinct" | "min" | "max") {
@@ -1620,7 +1610,7 @@ pub fn resolved_argument_problem(
     }
     problem(
         "PIE-B1003",
-        format!("{function}_argument_outside_reviewed_int_domain"),
+        format!("{function}_argument_type_not_admitted"),
     )
 }
 
@@ -1634,7 +1624,7 @@ pub fn mysql_float_argument_problem(function: &str, realization: &Realization) -
     }
     problem(
         "PIE-B1003",
-        format!("{function}_argument_outside_reviewed_int_domain"),
+        format!("{function}_argument_type_not_admitted"),
     )
 }
 
@@ -1795,12 +1785,12 @@ pub fn unsupported_function(function: Option<&str>) -> (String, String) {
     if matches!(function, Some("sum" | "avg")) {
         return (
             "PIE-B1003".to_owned(),
-            "sum_avg_result_realization_rule_not_reviewed_in_phase66".to_owned(),
+            "aggregate_result_not_admitted".to_owned(),
         );
     }
     (
         "PIE-B1003".to_owned(),
-        "aggregate_function_not_promised_in_slice8".to_owned(),
+        "aggregate_function_not_admitted".to_owned(),
     )
 }
 
@@ -2052,7 +2042,7 @@ pub fn build_projections(
     if projections.len() != exports.len() || terminals.len() != exports.len() {
         return Err(problem(
             "PIE-B1001",
-            "aggregate_projection_denominator",
+            "internal_aggregate_projection_denominator",
             &block.r#ref,
             None,
         ));
@@ -2067,7 +2057,7 @@ pub fn build_projections(
         {
             return Err(problem(
                 "PIE-B1001",
-                "aggregate_projection_drift",
+                "internal_aggregate_projection_drift",
                 &projection.r#ref,
                 None,
             ));
@@ -2076,7 +2066,7 @@ pub fn build_projections(
             None => {
                 return Err(problem(
                     "PIE-B1001",
-                    "aggregate_projection_outside_result_scope",
+                    "internal_aggregate_projection_outside_result_scope",
                     &projection.r#ref,
                     None,
                 ));
@@ -3054,15 +3044,12 @@ pub fn order_key_problem(function: &str, family: &str, realization: &Realization
         if ranked_key(Some(realization), false) {
             return None;
         }
-        return Some(problem_of("PIE-B1003", "first_last_not_admitted_on_target"));
+        return Some(problem_of("PIE-B1003", "first_last_not_admitted"));
     }
     if crate::_project::project_sql_emission_results::order_admitted(family, realization) {
         return None;
     }
-    Some(problem_of(
-        "PIE-B1003",
-        "first_last_order_key_outside_reviewed_order_domain",
-    ))
+    Some(problem_of("PIE-B1003", "first_last_order_key_not_admitted"))
 }
 
 /// `(code, detail)` as a `Problem` item.
@@ -3107,10 +3094,7 @@ pub fn argument_problem(
     mysql_s03: bool,
 ) -> Problem {
     if !reads_field(argument) {
-        return Some(problem_of(
-            "PIE-B1003",
-            "aggregate_argument_not_a_direct_established_field",
-        ));
+        return Some(problem_of("PIE-B1003", "aggregate_argument_not_admitted"));
     }
     resolved_argument_problem(
         function,
@@ -3141,21 +3125,18 @@ pub fn filtered_problem(
     for (value, is_test) in [(argument, same), (test, true)] {
         if !reads_field(value) {
             let detail = if !is_test {
-                "aggregate_argument_not_a_direct_established_field"
+                "aggregate_argument_not_admitted"
             } else if GROUP_TEST_FUNCTIONS.contains(&function) {
-                "group_test_reads_no_field"
+                "group_test_field_missing"
             } else {
-                "conditional_test_reads_no_field"
+                "conditional_test_field_missing"
             };
             return Some(problem_of("PIE-B1003", detail));
         }
     }
     if function == "filtered_sum" {
         let rows::RowValue::SQLStageReference(reference) = argument else {
-            return Some(problem_of(
-                "PIE-B1003",
-                "aggregate_argument_not_a_direct_established_field",
-            ));
+            return Some(problem_of("PIE-B1003", "aggregate_argument_not_admitted"));
         };
         let problem = resolved_argument_problem(
             "sum",
@@ -3292,13 +3273,18 @@ pub fn build_stage(
         let Some(read) = available.get(&key.input) else {
             return refuse(
                 "PIE-B1001",
-                "group_key_outside_pre_aggregate_input",
+                "internal_group_key_outside_pre_aggregate_input",
                 &key.r#ref,
                 None,
             );
         };
         if !Arc::ptr_eq(&export.source, &key.r#ref) {
-            return refuse("PIE-B1001", "group_key_result_port_drift", &key.r#ref, None);
+            return refuse(
+                "PIE-B1001",
+                "internal_group_key_result_port_drift",
+                &key.r#ref,
+                None,
+            );
         }
         let read = match read {
             Read::NestedRead(read) => {
@@ -3328,18 +3314,13 @@ pub fn build_stage(
             Read::StageColumn(read) => read.clone(),
         };
         let Some(retained) = key_logical(&key.source) else {
-            return refuse(
-                "PIE-B1004",
-                "group_key_logical_type_evidence_missing",
-                &key.r#ref,
-                None,
-            );
+            return refuse("PIE-B1004", "group_key_type_missing", &key.r#ref, None);
         };
         let realization = read.realization();
         if (realization.tag.clone(), realization.nullable.clone()) != retained {
             return refuse(
                 "PIE-B1002",
-                "group_key_logical_type_or_null_drift",
+                "internal_group_key_logical_type_or_null_drift",
                 &key.r#ref,
                 None,
             );
@@ -3399,7 +3380,7 @@ pub fn build_stage(
         if !Arc::ptr_eq(&export.source, &value.r#ref) {
             return Err(problem(
                 "PIE-B1001",
-                "aggregate_result_port_drift",
+                "internal_aggregate_result_port_drift",
                 &value.r#ref,
                 None,
             ));
@@ -3445,14 +3426,14 @@ pub fn build_stage(
             || ORDERED_FUNCTIONS.contains(&function) != !ordered.is_empty()
             || !signature_arity(function, arguments.len() as i64)
         {
-            return fail("PIE-B1003", "aggregate_argument_signature_not_admitted");
+            return fail("PIE-B1003", "aggregate_signature_not_admitted");
         }
         let mut argument = None;
         let mut delimiter = None;
         let mut extra_arguments = Vec::new();
         if function == "count_distinct_tuple" {
             if !rows::extended_expressions(family) {
-                return fail("PIE-B1003", "count_distinct_tuple_not_admitted_on_target");
+                return fail("PIE-B1003", "count_distinct_tuple_not_admitted");
             }
             let mut realized = Vec::new();
             for argument_ref in &value.arguments {
@@ -3521,13 +3502,13 @@ pub fn build_stage(
                 if !_input_terminals(&fraction).is_empty()
                     || rows::realization_of(ast, &fraction, family).tag != "Float"
                 {
-                    return fail("PIE-B1003", "aggregate_argument_signature_not_admitted");
+                    return fail("PIE-B1003", "aggregate_signature_not_admitted");
                 }
                 delimiter = Some(fraction);
             }
             argument = Some(current);
         } else if function != "count" {
-            return fail("PIE-B1003", "aggregate_requires_its_authored_argument");
+            return fail("PIE-B1003", "aggregate_argument_missing");
         }
         let mut order_by = Vec::new();
         for (item, order_ref) in ordered.iter().zip(&value.order_by) {
@@ -3547,10 +3528,7 @@ pub fn build_stage(
             }));
         }
         let Some(retained) = result_value(&value.source) else {
-            return fail(
-                "PIE-B1004",
-                "aggregate_result_logical_type_evidence_missing",
-            );
+            return fail("PIE-B1004", "aggregate_result_type_missing");
         };
         let argument_realization = argument.as_ref().and_then(node_realization);
         let (realization, refusal) =
@@ -3634,7 +3612,7 @@ pub fn build_stage(
     if columns.len() != exports.len() {
         return refuse(
             "PIE-B1001",
-            "aggregate_result_denominator",
+            "internal_aggregate_result_denominator",
             &stage.r#ref,
             None,
         );

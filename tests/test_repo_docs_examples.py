@@ -107,7 +107,7 @@ def _mode_result(args: list[str], capsys: pytest.CaptureFixture[str]) -> str:
     if report.get("blockers"):
         (blocker,) = report["blockers"]
         assert report["status"] == "BLOCKED"
-        assert blocker["subject"]["detail"] == "literal_policy_not_admitted_on_target"
+        assert blocker["subject"]["detail"] == "literal_policy_not_admitted"
         result = blocker["code"]
     elif report.get("cli_errors"):
         (error,) = report["cli_errors"]
@@ -221,7 +221,7 @@ def test_capability_guide_distinguishes_checking_from_emission(
     assert (blocked["limitation"], reason["code"], reason["detail"]) == (
         "unsupported",
         "PIE-B1003",
-        "mysql_full_join_approved_non_support",
+        "full_join_not_admitted",
     )
 
 

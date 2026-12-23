@@ -240,8 +240,8 @@ def test_m1_each_root_owner_reading_a_dependencys_table_and_query_equals_its_twi
             # SQLite can inline a chain of projections, but not a JOIN of it.
             assert (code, err, result["status"]) == (1, "", "BLOCKED")
             assert [b["subject"]["detail"] for b in result["blockers"]] == [
-                "sqlite_relation_shape_not_admitted",
-                "sqlite_join_not_admitted",
+                "query_shape_not_admitted",
+                "join_condition_not_admitted",
             ]
         else:
             assert (code, err, result["status"]) == (0, "", "VERIFIED"), name

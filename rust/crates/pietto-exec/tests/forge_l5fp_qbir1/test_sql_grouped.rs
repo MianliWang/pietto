@@ -281,7 +281,7 @@ fn test_mysql_s03_join_forms_need_the_paired_tables_whole() {
             s03_blockers(&outcome),
             [(
                 "PIE-B1004".to_owned(),
-                "sum_int_aggregate_range_proof_missing".to_owned(),
+                "sum_range_proof_missing".to_owned(),
                 24,
                 9
             )]

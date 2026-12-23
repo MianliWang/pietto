@@ -19,9 +19,11 @@ use pyvalue::json_read::{HookCost, Hooks, loads};
 use pyvalue::{PyError, PyErrorKind, PyInt, PyStr, pycat};
 
 use pietto_ast::ast_nodes::{Ast, Definition, Id, NameOrDotted, Span, TypeExpr};
+use pietto_diag::details;
 use pietto_diag::errors::Diagnostic;
 use pietto_plan::_project::project_sql_plan::{
-    _require_roots, ProjectSQLPlan, ProjectSQLPlanRef as Ref, ProjectSQLSourceBinding, Raised,
+    _require_roots, ProjectSQLPlan, ProjectSQLPlanBlockerKind, ProjectSQLPlanRef as Ref,
+    ProjectSQLSourceBinding, Raised,
 };
 use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLSite;
 use pietto_plan::_project::project_sql_plan_inspection::inspect_project_sql_plan;
@@ -209,6 +211,11 @@ impl std::hash::Hash for Blocker {
 }
 impl Blocker {
     pub fn new(code: &str, detail: &str, subject: BlockerSubject, location: Option<Span>) -> Self {
+        debug_assert!(
+            matches!(details::split(detail), Ok((None, _)))
+                || details::lookup(detail).is_some_and(|word| word.compile.contains(&code)),
+            "{code} {detail} is not registered (docs/spec/diagnostics.md, Detail words)"
+        );
         Self {
             code: code.to_owned(),
             detail: detail.to_owned(),
@@ -1149,7 +1156,7 @@ pub fn _structure_limit_blocker(
     }
     Some(Arc::new(Blocker::new(
         "PIE-B1007",
-        "generated_structure_limit",
+        "generated_structure_limit_exceeded",
         BlockerSubject::Other,
         None,
     )))
@@ -1203,6 +1210,28 @@ pub(super) fn contract_header<'d>(
         }
     }
     target
+}
+
+/// The detail of a refusal that the plan gives.
+pub fn unavailable_detail(kind: ProjectSQLPlanBlockerKind) -> &'static str {
+    use ProjectSQLPlanBlockerKind as Kind;
+    match kind {
+        Kind::ExpressionEvidence => "expression_evidence_missing",
+        Kind::CallAuthority => "call_evidence_missing",
+        Kind::SemanticResultUnsuccessful => "semantic_check_failed",
+        Kind::ActiveOutputUnavailable => "output_evidence_missing",
+        Kind::StaticSourceUnavailable => "source_evidence_missing",
+        Kind::Join => "join_evidence_missing",
+        Kind::Group => "group_by_evidence_missing",
+        Kind::Satisfying => "group_test_evidence_missing",
+        Kind::Window => "window_evidence_missing",
+        Kind::Qualify => "qualify_evidence_missing",
+        Kind::Distinct => "distinct_evidence_missing",
+        Kind::Order => "order_by_evidence_missing",
+        Kind::Limit => "limit_evidence_missing",
+        Kind::SetOperation => "set_operation_evidence_missing",
+        Kind::IrStage => "stage_evidence_missing",
+    }
 }
 
 /// py: `_project/project_sql_emission_contract.py:495`. `read_sources_only` (compile_query):
@@ -1394,7 +1423,7 @@ pub(super) fn prepare_contract(
         if bucket.iter().any(|p| p.value != premise.value) {
             conflicts.push(Arc::new(Blocker::new(
                 "PIE-B1005",
-                "inconsistent_declared_scope",
+                "declared_scope_conflict",
                 BlockerSubject::Premise(premise.clone()),
                 None,
             )));
@@ -1420,7 +1449,7 @@ pub(super) fn prepare_contract(
                 // Python's subject is `b.owner`, an occurrence with no kind or position.
                 Arc::new(Blocker::new(
                     "PIE-B1003",
-                    b.kind.value(),
+                    unavailable_detail(b.kind),
                     BlockerSubject::Other,
                     location,
                 ))

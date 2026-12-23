@@ -333,7 +333,7 @@ fn test_a_typed_mysql_projection_chain_reaches_no_stage_of_an_emitted_query() {
                 blockers,
                 [(
                     "PIE-B1003".to_owned(),
-                    "query_parameter_type_not_admitted_on_target".to_owned(),
+                    "parameter_type_not_admitted".to_owned(),
                     Value::Int(PyInt::from(9_i64)),
                     Value::Int(PyInt::from(14_i64)),
                 )],
