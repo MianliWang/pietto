@@ -1224,7 +1224,7 @@ A DuckDB emission reports only the blockers of the table below, and no other
   before it builds a query, so it is one of rules 1–29. A built AST with
   another count does not correspond to the plan (rule 30).
 - Only when rules 1–29 all hold is the SQL built, verified, rendered and put
-  in its document; then the first of rules 30–33 that fails is the only
+  in its document; then the first of rules 30–34 that fails is the only
   blocker.
 
 "Existing" names the suggestion text that the other targets give the same
@@ -1272,6 +1272,7 @@ that premise detail with the DuckDB value of the premise table in it.
 | 31 | `PIE-B1007` | `sql_byte_limit` | The rendered SQL exceeds `sql_bytes` | None | Existing |
 | 32 | `PIE-B1008` | `artifact_correspondence` | The artifact verifier refuses the document | None | Existing |
 | 33 | `PIE-B1007` | `public_artifact_byte_limit` | The public document exceeds `artifact_bytes` | None | Existing |
+| 34 | `PIE-B1008` | `internal_lineage_mismatch` | The plan and the statement's [column lineage](lineage-v1.md#check-in-project-emission) name different source fields for one output | The statement | `The column lineage and the plan of this statement name different source fields for one output, a defect in Pietto. Please report this code and detail with the statement; no edit of the contract or of the generated SQL repairs it.` |
 
 The suggestions are those the owner agreed to for B2 (PL.47, PL.50): those of
 rules 5 and 7, the only DuckDB texts that said "yet", drop it, and those of

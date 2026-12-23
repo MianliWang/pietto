@@ -15,15 +15,20 @@
 //! the output the hop names, so every hop is reachable by reference. Paths of one read to one
 //! leaf with one transform are one value, so the document grows with the program, not with the
 //! number of paths through it.
+//!
+//! Emission needs only which source fields each output's value reads. The same walk answers
+//! that alone ([`LineageBuilder::field_sets`]): each relation's sets are built once and shared by
+//! its readers, so the work grows with the text and not with what lies upstream of it.
 #![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use indexmap::IndexSet;
 use pietto_ast::ast_nodes::{
     Ast, AuthoredJoinKind, CallExpr, Definition, Expr, FieldValue, Id, JoinClause, LetRelationDef,
     NameOrDotted, NamedWindowDeclaration, Node, NodeId, NodeKind, RelationBody, SelectFrom,
-    SelectItem, SetOperationBody, Span, ValuesBody, WindowSpec,
+    SelectItem, SetOperationBody, SetOperationKind, Span, ValuesBody, WindowSpec,
 };
 use pietto_diag::errors::SourceLocation;
 use pietto_semantic::semantic::aggregates::{GROUP_TEST_AGGREGATE_NAMES, SEMANTIC_AGGREGATE_NAMES};
@@ -237,6 +242,48 @@ pub struct Read {
     pub target: Target,
 }
 
+/// A set of source fields, each by its number ([`FieldSets::number`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct FieldSet(Vec<u64>);
+
+impl FieldSet {
+    pub fn insert(&mut self, number: usize) {
+        let (word, bit) = (number / 64, number % 64);
+        if self.0.len() <= word {
+            self.0.resize(word + 1, 0);
+        }
+        if let Some(found) = self.0.get_mut(word) {
+            *found |= 1 << bit;
+        }
+    }
+
+    pub fn extend(&mut self, other: &Self) {
+        if self.0.len() < other.0.len() {
+            self.0.resize(other.0.len(), 0);
+        }
+        for (into, from) in self.0.iter_mut().zip(&other.0) {
+            *into |= from;
+        }
+    }
+}
+
+/// A source field: its module (`None` in a single file), source and name.
+pub type Field = (Option<PyStr>, String, String);
+
+/// What a builder of field sets built ([`LineageBuilder::field_sets`]).
+#[derive(Default)]
+pub struct FieldSets {
+    built: HashMap<NodeId, Arc<Relation>>,
+    numbers: HashMap<Field, usize>,
+}
+
+impl FieldSets {
+    /// The number of a field that some built relation reads.
+    pub fn number(&self, field: &Field) -> Option<usize> {
+        self.numbers.get(field).copied()
+    }
+}
+
 /// One output column, in select order.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Output {
@@ -245,10 +292,13 @@ pub struct Output {
     pub location: Arc<SourceLocation>,
     pub values: Vec<Value>,
     pub rows: Vec<Row>,
+    /// In a builder of field sets, which names no field in `values` and `rows`: the fields of the
+    /// value.
+    pub fields: FieldSet,
 }
 
 /// The lineage of one table or query (or, internally, of one relation let).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Relation {
     pub place: Place,
     pub kind: String,
@@ -260,6 +310,22 @@ pub struct Relation {
     /// Whether the check does not know its row: it reads a source without a shape (or such a
     /// relation), so a reader may name a column none of its outputs names.
     pub open: bool,
+    /// Each named output's position.
+    names: HashMap<String, usize>,
+}
+
+impl Relation {
+    /// The output `name`; a checked relation names each output once.
+    fn output(&self, name: &str) -> Option<&Output> {
+        self.outputs.get(*self.names.get(name)?)
+    }
+}
+
+/// Each named output's position ([`Relation::output`]).
+fn named(outputs: &[Output]) -> HashMap<String, usize> {
+    (outputs.iter().enumerate())
+        .filter_map(|(position, output)| Some((output.name.clone()?, position)))
+        .collect()
 }
 
 /// A defect of this builder (`internal_lineage_incomplete`): what it could not place.
@@ -300,7 +366,7 @@ pub trait LineageFacts {
     fn lookup(&self, module: &Place, namespace: Namespace, name: &str) -> Option<Found>;
     /// The fields of the source declared at `source`, in declaration order; `None` for a source
     /// without a shape.
-    fn source_fields(&self, source: &Found) -> Option<Vec<String>>;
+    fn source_fields(&self, source: &Found) -> Option<Arc<IndexSet<String>>>;
 }
 
 fn span_of(ast: &Ast, node: NodeId) -> Option<&Span> {
@@ -376,7 +442,7 @@ enum Origin {
     Source {
         leaf: Place,
         source: String,
-        fields: Option<Vec<String>>,
+        fields: Option<Arc<IndexSet<String>>>,
     },
     Relation {
         hop: HopKind,
@@ -388,7 +454,7 @@ enum Origin {
     /// binding names, or the fields of an Unnest element (`None`: every name is accepted).
     Unknown {
         reason: &'static str,
-        fields: Option<Vec<String>>,
+        fields: Option<Arc<IndexSet<String>>>,
     },
 }
 
@@ -403,12 +469,9 @@ impl Origin {
             | Self::Unknown {
                 fields: Some(fields),
                 ..
-            } => Some(fields.iter().any(|field| field == name)),
+            } => Some(fields.contains(name)),
             Self::Relation { relation, .. } => {
-                let named = relation
-                    .outputs
-                    .iter()
-                    .any(|o| o.name.as_deref() == Some(name));
+                let named = relation.names.contains_key(name);
                 (named || !relation.open).then_some(named)
             }
             Self::Source { fields: None, .. } | Self::Unknown { fields: None, .. } => None,
@@ -456,6 +519,8 @@ struct Eval {
     rows: Vec<Flow>,
     /// A read whose origin cannot be attributed (an `unknown` target).
     unknown: bool,
+    /// In a builder of field sets, in place of `values` and `rows`: the fields of the values.
+    fields: FieldSet,
 }
 
 impl Eval {
@@ -463,6 +528,7 @@ impl Eval {
         self.values.extend(other.values);
         self.rows.extend(other.rows);
         self.unknown |= other.unknown;
+        self.fields.extend(&other.fields);
     }
 
     /// Each flow once ([`merged`]).
@@ -616,6 +682,8 @@ pub struct LineageBuilder<'a> {
     active: Vec<NodeId>,
     /// Every built read's id within its relation.
     ids: HashMap<NodeId, i64>,
+    /// In a builder of field sets: the number of each source field read so far.
+    numbers: Option<HashMap<Field, usize>>,
 }
 
 /// A relation body's view of the select clauses of a TableDef, QueryDef or SelectBody.
@@ -678,6 +746,24 @@ impl<'a> LineageBuilder<'a> {
             memo: HashMap::new(),
             active: Vec::new(),
             ids: HashMap::new(),
+            numbers: None,
+        }
+    }
+
+    /// A builder of each output's [`Output::fields`] and of no read, value or row, which keeps
+    /// what an earlier one built over the same text ([`Self::into_field_sets`]).
+    pub fn field_sets(ast: &'a Ast, facts: &'a dyn LineageFacts, kept: FieldSets) -> Self {
+        Self {
+            memo: kept.built,
+            numbers: Some(kept.numbers),
+            ..Self::new(ast, facts)
+        }
+    }
+
+    pub fn into_field_sets(self) -> FieldSets {
+        FieldSets {
+            built: self.memo,
+            numbers: self.numbers.unwrap_or_default(),
         }
     }
 
@@ -752,6 +838,20 @@ impl<'a> LineageBuilder<'a> {
             }
             _ => return incomplete(ast, definition, "a relation of an unknown kind"),
         };
+        let mut relation = Relation {
+            place: place.clone(),
+            kind,
+            name,
+            location,
+            reads: Vec::new(),
+            names: named(&outputs),
+            outputs,
+            rows,
+            open,
+        };
+        if self.numbers.is_some() {
+            return Ok(relation);
+        }
         // The census: every authored name-like node of the text is a read the walk placed
         // exactly once, or a name the walk saw that reads no value.
         let mut placed: HashMap<NodeId, &Read> = HashMap::new();
@@ -760,10 +860,9 @@ impl<'a> LineageBuilder<'a> {
                 return incomplete(ast, read.node, "a read placed twice");
             }
         }
-        let mut reads = Vec::new();
         for node in census(ast, definition) {
             match placed.remove(&node) {
-                Some(read) => reads.push(read.clone()),
+                Some(read) => relation.reads.push(read.clone()),
                 None if registry.skipped.contains(&node) => {}
                 None => return incomplete(ast, node, "an authored read the walk did not place"),
             }
@@ -771,19 +870,10 @@ impl<'a> LineageBuilder<'a> {
         if let Some(node) = placed.keys().next() {
             return incomplete(ast, *node, "a read outside the relation's text");
         }
-        for (id, read) in reads.iter().enumerate() {
+        for (id, read) in relation.reads.iter().enumerate() {
             self.ids.insert(read.node, id as i64);
         }
-        Ok(Relation {
-            place: place.clone(),
-            kind,
-            name,
-            location,
-            reads,
-            outputs,
-            rows,
-            open,
-        })
+        Ok(relation)
     }
 
     fn body(
@@ -844,6 +934,7 @@ impl<'a> LineageBuilder<'a> {
                     }],
                     location,
                     rows: Vec::new(),
+                    fields: FieldSet::default(),
                 }
             })
             .collect())
@@ -890,6 +981,7 @@ impl<'a> LineageBuilder<'a> {
                 name: node.name.clone(),
                 location: location_of(ast, local.raw(), place),
                 reads: Vec::new(),
+                names: named(&outputs),
                 outputs,
                 rows,
                 open,
@@ -944,13 +1036,34 @@ impl<'a> LineageBuilder<'a> {
         let mut outputs: Vec<Output> = Vec::new();
         let mut rows = Vec::new();
         let mut open = false;
-        for operand in &ast.get(body).operands {
+        let except = ast.get(body).kind == SetOperationKind::Except;
+        for (branch, operand) in ast.get(body).operands.iter().enumerate() {
+            // EXCEPT keeps rows of its first operand: the others give no value.
+            let flows = !except || branch == 0;
             let name = ast.get(*operand).relation_name.clone();
             let origin = self.origin(&name, operand.raw(), place, enclosing, &[], registry)?;
             let clause = location_of(ast, operand.raw(), place);
             if let Origin::Source { fields: None, .. } = &*origin {
                 // A source without a shape: its columns, and so the operation's row, are unknown.
                 open = true;
+                continue;
+            }
+            if self.numbers.is_some() {
+                open |= origin.open();
+                for (position, (name, fields)) in self.columns(&origin).into_iter().enumerate() {
+                    if outputs.len() <= position {
+                        outputs.push(Output {
+                            name,
+                            location: Arc::clone(&clause),
+                            values: Vec::new(),
+                            rows: Vec::new(),
+                            fields: FieldSet::default(),
+                        });
+                    }
+                    if flows && let Some(merged) = outputs.get_mut(position) {
+                        merged.fields.extend(&fields);
+                    }
+                }
                 continue;
             }
             if let Origin::Source {
@@ -971,6 +1084,7 @@ impl<'a> LineageBuilder<'a> {
                             location: Arc::clone(&clause),
                             values: Vec::new(),
                             rows: Vec::new(),
+                            fields: FieldSet::default(),
                         });
                     }
                     rows.push(Row {
@@ -981,7 +1095,7 @@ impl<'a> LineageBuilder<'a> {
                         join: None,
                         occurrence: 0,
                     });
-                    if let Some(merged) = outputs.get_mut(position) {
+                    if flows && let Some(merged) = outputs.get_mut(position) {
                         merged.values.push(Value {
                             transform: if merged.name.as_deref() == Some(field) {
                                 Transform::Identity
@@ -1023,6 +1137,7 @@ impl<'a> LineageBuilder<'a> {
                         location: Arc::clone(&clause),
                         values: Vec::new(),
                         rows: Vec::new(),
+                        fields: FieldSet::default(),
                     });
                 }
                 let reading = at_output(&entry, output.name.as_ref());
@@ -1037,7 +1152,10 @@ impl<'a> LineageBuilder<'a> {
                         occurrence: 0,
                     });
                 }
-                if let Some(merged) = outputs.get_mut(position) {
+                let own = carried(&output.rows, &reading, None, false);
+                if !flows {
+                    rows.extend(own);
+                } else if let Some(merged) = outputs.get_mut(position) {
                     // A column's values start at the operand that introduces them.
                     merged
                         .values
@@ -1046,9 +1164,7 @@ impl<'a> LineageBuilder<'a> {
                             location: Arc::clone(&clause),
                             ..value.clone()
                         }));
-                    merged
-                        .rows
-                        .extend(carried(&output.rows, &reading, None, false));
+                    merged.rows.extend(own);
                 }
             }
         }
@@ -1148,7 +1264,7 @@ impl<'a> LineageBuilder<'a> {
                     let binding = node.binding_name.clone();
                     let origin = Arc::new(Origin::Unknown {
                         reason: TABLE_FUNCTION_FIELD_UNREPRESENTABLE,
-                        fields: Some(vec![binding.clone()]),
+                        fields: Some(Arc::new(IndexSet::from([binding.clone()]))),
                     });
                     self.add_input(
                         &mut cx,
@@ -1758,6 +1874,7 @@ impl<'a> LineageBuilder<'a> {
                         output: None,
                     };
                     for output in &relation.outputs {
+                        eval.fields.extend(&output.fields);
                         eval.values.extend(output.values.iter().map(|value| Flow {
                             location: Arc::clone(&clause),
                             ..flow_from_value(value, &entry, &collect)
@@ -1803,7 +1920,6 @@ impl<'a> LineageBuilder<'a> {
         context: &Context,
         registry: &mut Registry,
     ) -> Built<Eval> {
-        let ast = self.ast;
         let res = match column {
             Some(column) => Res::Field {
                 input: Arc::new(Input {
@@ -1815,13 +1931,8 @@ impl<'a> LineageBuilder<'a> {
             },
             None => Res::Unknown(MEMBERSHIP_COLUMN_UNREPRESENTABLE),
         };
-        if authored(ast, expression.raw()) && !registry.resolved.contains_key(&expression.raw()) {
-            let target = self.target(cx, &res);
-            registry.reads.push(Read {
-                node: expression.raw(),
-                location: location_of(ast, expression.raw(), &cx.place),
-                target,
-            });
+        if !registry.resolved.contains_key(&expression.raw()) {
+            self.place_read(cx, expression.raw(), &res, registry);
         }
         registry.resolved.insert(expression.raw(), res.clone());
         Ok(self.flows(cx, expression, &res, context))
@@ -1917,6 +2028,7 @@ impl<'a> LineageBuilder<'a> {
     ) -> Built<Eval> {
         let ast = self.ast;
         let node = ast.get(id).clone();
+        let mut eval = Eval::default();
         let origin = match node.source.as_slice() {
             [group] if group == "group" => match cx.inputs.first() {
                 Some(input) => Arc::clone(&input.origin),
@@ -1924,9 +2036,10 @@ impl<'a> LineageBuilder<'a> {
             },
             [relation] => self.input_origin(cx, relation, id.raw(), registry)?,
             _ => {
-                // A row's collected field: the read is placed, its elements are no source rows.
+                // A row's collected list, which the operation reads whole, as `len` does; its
+                // elements are no source rows.
                 if let Some(read) = node.source_read {
-                    self.eval(cx, Expr::DottedNameExpr(read), &CONTEXT, registry)?;
+                    eval = self.eval(cx, Expr::DottedNameExpr(read), context, registry)?;
                 }
                 Arc::new(Origin::Unknown {
                     reason: COLLECTION_FIELD_UNREPRESENTABLE,
@@ -1945,7 +2058,7 @@ impl<'a> LineageBuilder<'a> {
             self.eval(cx, condition, &decides, registry)
         });
         cx.binders.pop();
-        let mut eval = body?;
+        eval.extend(body?);
         if let Some(condition) = condition {
             eval.extend(condition?);
         }
@@ -2292,16 +2405,22 @@ impl<'a> LineageBuilder<'a> {
         };
         if matches!(res, Res::NotRead) {
             registry.skipped.insert(raw);
-        } else if authored(ast, raw) {
-            let target = self.target(cx, &res);
-            registry.reads.push(Read {
-                node: raw,
-                location: location_of(ast, raw, &cx.place),
-                target,
-            });
+        } else {
+            self.place_read(cx, raw, &res, registry);
         }
         registry.resolved.insert(raw, res.clone());
         Ok(res)
+    }
+
+    /// The read at `node`, when the author wrote it, for the relation's `reads`.
+    fn place_read(&self, cx: &Cx, node: NodeId, res: &Res, registry: &mut Registry) {
+        if self.numbers.is_none() && authored(self.ast, node) {
+            registry.reads.push(Read {
+                node,
+                location: location_of(self.ast, node, &cx.place),
+                target: self.target(cx, res),
+            });
+        }
     }
 
     fn target(&self, cx: &Cx, res: &Res) -> Target {
@@ -2319,17 +2438,11 @@ impl<'a> LineageBuilder<'a> {
                     place,
                     relation,
                     ..
-                } if relation
-                    .outputs
-                    .iter()
-                    .any(|output| output.name.as_deref() == Some(field)) =>
-                {
-                    Target::Relation {
-                        place: place.clone(),
-                        relation: name.clone(),
-                        output: field.clone(),
-                    }
-                }
+                } if relation.names.contains_key(field) => Target::Relation {
+                    place: place.clone(),
+                    relation: name.clone(),
+                    output: field.clone(),
+                },
                 Origin::Relation { .. } => Target::Unknown(RELATION_FIELD_UNREPRESENTABLE),
                 Origin::Unknown { reason, .. } => Target::Unknown(reason),
             },
@@ -2497,13 +2610,19 @@ impl<'a> LineageBuilder<'a> {
     }
 
     fn flows_at(
-        &self,
+        &mut self,
         cx: &Cx,
         res: &Res,
         context: &Context,
         location: &Arc<SourceLocation>,
         read: Option<NodeId>,
     ) -> Eval {
+        if self.numbers.is_some() {
+            return Eval {
+                fields: self.read_fields(cx, res),
+                ..Eval::default()
+            };
+        }
         let mut eval = Eval::default();
         match res {
             Res::NotRead | Res::Parameter(_) => {}
@@ -2537,13 +2656,7 @@ impl<'a> LineageBuilder<'a> {
                         read,
                         output: None,
                     };
-                    let mut named = false;
-                    for output in relation
-                        .outputs
-                        .iter()
-                        .filter(|output| output.name.as_deref() == Some(field))
-                    {
-                        named = true;
+                    if let Some(output) = relation.output(field) {
                         let reading = at_output(&entry, output.name.as_ref());
                         eval.values.extend(output.values.iter().map(|value| Flow {
                             location: Arc::clone(location),
@@ -2557,9 +2670,11 @@ impl<'a> LineageBuilder<'a> {
                                     ..flow_of(row)
                                 }),
                         );
+                    } else {
+                        // A name no output of an open relation names
+                        // ([`RELATION_FIELD_UNREPRESENTABLE`]).
+                        eval.unknown = true;
                     }
-                    // A name no output of an open relation names ([`RELATION_FIELD_UNREPRESENTABLE`]).
-                    eval.unknown |= !named;
                 }
                 Origin::Unknown { .. } => eval.unknown = true,
             },
@@ -2605,6 +2720,65 @@ impl<'a> LineageBuilder<'a> {
             }
         }
         eval.merged()
+    }
+
+    /// The source fields that a read reaches: those of the let or output it names, whole.
+    fn read_fields(&mut self, cx: &Cx, res: &Res) -> FieldSet {
+        let mut fields = FieldSet::default();
+        match res {
+            Res::NotRead | Res::Parameter(_) | Res::Unknown(_) => {}
+            Res::Field { input, field } => match &*input.origin {
+                Origin::Source { leaf, source, .. } => {
+                    fields.insert(self.number(leaf, source, field));
+                }
+                Origin::Relation { relation, .. } => {
+                    if let Some(output) = relation.output(field) {
+                        fields.extend(&output.fields);
+                    }
+                }
+                Origin::Unknown { .. } => {}
+            },
+            Res::Let(index) => {
+                if let Some(item) = cx.lets.get(*index) {
+                    fields.extend(&item.eval.fields);
+                }
+            }
+            Res::Output(index) => {
+                if let Some(output) = cx.outputs.get(*index) {
+                    fields.extend(&output.fields);
+                }
+            }
+        }
+        fields
+    }
+
+    /// Each column of an input, in order: its name and source fields.
+    fn columns(&mut self, origin: &Origin) -> Vec<(Option<String>, FieldSet)> {
+        match origin {
+            Origin::Source {
+                leaf,
+                source,
+                fields: Some(fields),
+            } => (fields.iter())
+                .map(|field| {
+                    let mut own = FieldSet::default();
+                    own.insert(self.number(leaf, source, field));
+                    (Some(field.clone()), own)
+                })
+                .collect(),
+            Origin::Relation { relation, .. } => (relation.outputs.iter())
+                .map(|output| (output.name.clone(), output.fields.clone()))
+                .collect(),
+            Origin::Source { fields: None, .. } | Origin::Unknown { .. } => Vec::new(),
+        }
+    }
+
+    /// The number of a source's field, the next one when it has none.
+    fn number(&mut self, place: &Place, source: &str, field: &str) -> usize {
+        let numbers = self.numbers.get_or_insert_default();
+        let next = numbers.len();
+        let field = (place.module.clone(), source.to_owned(), field.to_owned());
+        *numbers.entry(field).or_insert(next)
     }
 }
 
@@ -2927,6 +3101,7 @@ fn output_of(name: Option<String>, location: Arc<SourceLocation>, eval: Eval) ->
         location,
         values,
         rows,
+        fields: eval.fields,
     }
 }
 
@@ -3059,7 +3234,7 @@ impl LineageFacts for FileFacts<'_> {
         })
     }
 
-    fn source_fields(&self, source: &Found) -> Option<Vec<String>> {
+    fn source_fields(&self, source: &Found) -> Option<Arc<IndexSet<String>>> {
         let ast = self.ast;
         let Node::SourceDef(node) = ast.node(source.node) else {
             return None;
@@ -3070,13 +3245,13 @@ impl LineageFacts for FileFacts<'_> {
             .definitions
             .iter()
             .find_map(|definition| match definition {
-                Definition::ShapeDef(id) if ast.get(*id).name == shape => Some(
+                Definition::ShapeDef(id) if ast.get(*id).name == shape => Some(Arc::new(
                     ast.get(*id)
                         .fields()
                         .iter()
                         .map(|field| ast.get(*field).name.clone())
                         .collect(),
-                ),
+                )),
                 _ => None,
             })
     }

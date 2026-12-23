@@ -58,6 +58,8 @@ mod inspection;
 mod laws_oracle;
 #[path = "levels.rs"]
 mod levels;
+#[path = "lineage.rs"]
+mod lineage;
 #[path = "memory_project.rs"]
 mod memory_project;
 #[path = "order_expressions.rs"]

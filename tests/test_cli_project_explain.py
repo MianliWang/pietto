@@ -42,11 +42,18 @@ def test_explain_parser_enforces_file_xor_project_and_exact_formats(
     assert "--lineage" in help_output.out and "--uses SOURCE.FIELD" in help_output.out
     assert help_output.err == ""
 
-    # The lineage options need --lineage; --module needs --project.
+    assert "--emission-contract FILE" in help_output.out
+
+    # The lineage options need --lineage; --module and --emission-contract need --project.
     for argv, message in (
         (["--format", "openlineage"], "need --lineage"),
         (["--uses", "items.id"], "need --lineage"),
+        (["--emission-contract", "contract.json"], "need --lineage"),
         (["--lineage", "--module", "a.pietto"], "--module needs --project"),
+        (
+            ["--lineage", "--emission-contract", "contract.json"],
+            "--emission-contract needs --project",
+        ),
         (
             ["--lineage", "--uses", "items.id", "--format", "openlineage"],
             "--uses and --format openlineage are mutually exclusive",

@@ -114,22 +114,26 @@ def lineage(
     project: str | os.PathLike[str] | None = None,
     module: str | None = None,
     uses: str | None = None,
+    emission_contract: str | None = None,
 ) -> bytes:
     """The ``pietto.lineage.v1`` document of one file or one project, as
     ``pietto explain --lineage ... --format json`` prints it, final newline
-    included; ``uses`` (``SOURCE.FIELD``) reports that field's readers."""
+    included; ``uses`` (``SOURCE.FIELD``) reports that field's readers, and a
+    project's ``emission_contract`` names the physical columns."""
     if (path is None) == (project is None):
         raise TypeError("lineage() takes exactly one of path and project")
-    if module is not None and project is None:
-        raise TypeError("module needs project")
+    options = {"module": module, "emission_contract": emission_contract}
+    for key, value in options.items():
+        if value is not None and project is None:
+            raise TypeError(f"{key} needs project")
     arguments = ["explain", "--lineage", "--format=json"]
-    for key, value in (("project", project), ("module", module), ("uses", uses)):
+    for key, value in {"project": project, **options, "uses": uses}.items():
         if value is None:
             continue
         text = os.fspath(value) if key == "project" else value
         if not isinstance(text, str):
             raise TypeError(f"{key} must be a str")
-        arguments.append(f"--{key}=" + str.__str__(text))
+        arguments.append(f"--{key.replace('_', '-')}=" + str.__str__(text))
     if path is not None:
         text = os.fspath(path)
         if not isinstance(text, str):

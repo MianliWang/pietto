@@ -34,8 +34,8 @@ CHECK_USAGE = (
 EXPLAIN_USAGE = (
     "usage: pietto explain [-h] [--project PROJECT]"
     " [--format {text,json,openlineage}] [--check-mode {loose,checked,strict}]"
-    " [--set NAME=VALUE] [--lineage] [--module MODULE] [--uses SOURCE.FIELD]"
-    " [path]\npietto explain: error: "
+    " [--set NAME=VALUE] [--lineage] [--module MODULE]"
+    " [--emission-contract FILE] [--uses SOURCE.FIELD] [path]\npietto explain: error: "
 )
 EMIT_USAGE = (
     "usage: pietto emit-sql [-h] --dialect {postgres,mysql,sqlite} [--output OUTPUT]"

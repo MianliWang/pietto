@@ -12,7 +12,7 @@
 )] // Python names kept (RS-6)
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use pietto_argparse::Version;
 use pietto_argparse::argparse::{
@@ -29,19 +29,22 @@ use pyvalue::json::{Key, Value};
 use pyvalue::path::PurePath;
 use pyvalue::{PyStr, pycat};
 
-use pietto_ast::ast_nodes::{Ast, Id, Script};
+use pietto_ast::ast_nodes::{Ast, Id, Script, Span};
 use pietto_diag::errors::{Diagnostic, Severity};
 use pietto_plan::_project::project_sql_plan::build_project_sql_plan;
 use pietto_plan::_project::project_sql_plan_verification::verify_project_sql_plan;
 use pietto_project::_project::check::{
     CheckInputs, ProjectAdmission, SignedInputs, parse_for_sql, read_memory_project,
 };
+use pietto_project::_project_explain::lineage::AuthoredLineage;
 use pietto_project_base::_project::project_verification_scope::{entry, item};
 use pietto_project_core::_project::model::{
     ProjectParseCheckResult, build_empty_project_semantic_result_at,
 };
 use pietto_project_core::_project::module_carrier::{ProjectCompilationMode, ProjectLogicalModule};
-use pietto_project_core::_project::module_catalog::{ProjectDeclarationOccurrence, occ_def_name};
+use pietto_project_core::_project::module_catalog::{
+    ProjectDeclarationOccurrence, occ_def_name, occ_def_raw,
+};
 use pietto_project_core::_project::module_graph::module_import_closure;
 use pietto_project_core::_project::module_package_compilation::{
     _dependency_package, ProjectPackageCompilation,
@@ -71,6 +74,7 @@ use crate::_project::project_sql_emission_contract::{
     Blocker, ContractInput, InputError, MAX_INPUT_BYTES, Preparation, RELEASES, bounded_listing,
     canonical, canonical_bytes, prepare_contract,
 };
+use crate::_project::project_sql_emission_lineage::lineage_blocker;
 use crate::_project::project_sql_emission_paired as pairing;
 use crate::_project::project_sqlite_emission::emit_sqlite_sql;
 use crate::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome;
@@ -1125,6 +1129,10 @@ pub struct _EmissionContext {
     /// Native only: the package tree of a schema-4 root (PC6); its root package's tables and
     /// queries are the owners.
     pub package_compilation: Option<Arc<ProjectPackageCompilation>>,
+    /// Native only: the check's opened text before lowering, and the lineage of that text, built
+    /// once when the first plan verifies (Q16b).
+    pub(super) parsed: Arc<ProjectParseCheckResult>,
+    pub(super) lineage: Arc<OnceLock<Option<AuthoredLineage>>>,
 }
 
 /// py: `_project/project_sql_emission_cli.py:560`
@@ -1483,10 +1491,12 @@ fn analyzed_context(
         diagnostics,
         unnamed,
         package_compilation,
+        parsed: Arc::clone(parsed),
+        lineage: Arc::default(),
     }))
 }
 
-fn plan_bundle(
+pub(super) fn plan_bundle(
     ast: &Ast,
     completed: &Arc<ProjectConcreteCompletedSemanticResult>,
 ) -> Result<Arc<ProjectIRQueryBlockAnalysisBundle>, PyError> {
@@ -1697,6 +1707,17 @@ pub fn _emit_owner_at(
         }
         Err(raised) => return recursion(&raised),
     };
+    let mismatch = || {
+        let blocker = lineage_blocker(context, owner, &checked)?;
+        let diagnostics = &context.diagnostics;
+        Some(failure(
+            "BLOCKED",
+            diagnostics,
+            &[],
+            &[blocker],
+            Some(dialect),
+        ))
+    };
     let data = &context.contract_bytes;
     match dialect {
         "duckdb" => {
@@ -1706,7 +1727,7 @@ pub fn _emit_owner_at(
                     Err(raised) => return recursion(&raised),
                 };
             if adapted.status == "VERIFIED" {
-                return Outcome::DuckDBEmission(adapted, ast.clone());
+                return mismatch().unwrap_or_else(|| Outcome::DuckDBEmission(adapted, ast.clone()));
             }
             return failure(
                 &adapted.status,
@@ -1719,7 +1740,7 @@ pub fn _emit_owner_at(
         "sqlite" => {
             let adapted = emit_sqlite_sql(ast, &checked, data, policy, rewrites, read_sources_only);
             if adapted.status == "VERIFIED" {
-                return Outcome::SQLiteEmission(adapted);
+                return mismatch().unwrap_or_else(|| Outcome::SQLiteEmission(adapted));
             }
             return failure(
                 &adapted.status,
@@ -1801,7 +1822,7 @@ pub fn _emit_owner_at(
                 &[_unnamed_path(unnamed)],
             ));
         }
-        return Outcome::EmissionOutcome(outcome);
+        return mismatch().unwrap_or_else(|| Outcome::EmissionOutcome(outcome));
     }
     failure(
         &outcome.status,
@@ -1844,20 +1865,13 @@ fn _rewrites_refused(
             )
         })
         .count();
-    let statement = context
-        .ast
-        .node(pietto_project_core::_project::module_catalog::occ_def_raw(
-            &owner.definition,
-        ))
-        .span()
-        .cloned();
     blockers.insert(
         at,
         Arc::new(Blocker::new(
             "PIE-B1003",
             REWRITE_RULES_REFUSED,
             crate::_project::project_sql_emission_contract::BlockerSubject::Other,
-            statement,
+            statement_span(context, owner),
         )),
     );
     Outcome::EmissionOutcome(_normalized_failure(
@@ -1867,6 +1881,15 @@ fn _rewrites_refused(
         &blockers,
         default.family.as_deref(),
     ))
+}
+
+/// The declaration of the statement `owner` in its module's text.
+pub(super) fn statement_span(
+    context: &_EmissionContext,
+    owner: &ProjectDeclarationOccurrence,
+) -> Option<Span> {
+    let declaration = occ_def_raw(&owner.definition);
+    context.ast.node(declaration).span().cloned()
 }
 
 /// py: `_project/project_sql_emission_cli.py:815`

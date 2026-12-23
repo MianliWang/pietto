@@ -665,7 +665,7 @@ the project SQL plan, then reads the contract, then checks these rules:
   adapter will build, from the plan and before anything is built. A built AST
   with another count does not correspond to the plan (rule 36).
 - Only when rules 1–35, 3a, 5a, 5b, 5c and 9b all hold is the SQL built, verified,
-  rendered and put in its document; then the first of rules 36–39 that
+  rendered and put in its document; then the first of rules 36–40 that
   fails is the only blocker.
 
 "Existing" names the suggestion text that the other targets give the same
@@ -719,6 +719,7 @@ table in it.
 | 37 | `PIE-B1007` | `sql_byte_limit` | The rendered SQL exceeds `sql_bytes` | None | Existing |
 | 38 | `PIE-B1008` | `artifact_correspondence` | The artifact verifier refuses the document | None | Existing |
 | 39 | `PIE-B1007` | `public_artifact_byte_limit` | The public document exceeds `artifact_bytes` | None | Existing |
+| 40 | `PIE-B1008` | `internal_lineage_mismatch` | The plan and the statement's [column lineage](lineage-v1.md#check-in-project-emission) name different source fields for one output | The statement | `The column lineage and the plan of this statement name different source fields for one output, a defect in Pietto. Please report this code and detail with the statement; no edit of the contract or of the generated SQL repairs it.` |
 
 PostgreSQL and MySQL emission of a `sqlite.table` source is BLOCKED with
 `PIE-B1001` `source_family_mismatch` where those emitters place that detail

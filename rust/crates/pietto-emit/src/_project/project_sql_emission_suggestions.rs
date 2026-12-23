@@ -716,6 +716,12 @@ pub fn blocker_suggestion(code: &str, detail: &str, family: Option<&str>) -> Str
             .collect::<Vec<_>>()
             .join("; ");
     }
+    if detail == super::project_sql_emission_lineage::LINEAGE_MISMATCH {
+        return "The column lineage and the plan of this statement name different source fields for one output, \
+                a defect in Pietto. Please report this code and detail with the statement; no edit of the \
+                contract or of the generated SQL repairs it."
+            .to_owned();
+    }
     if code == "PIE-B1008" {
         return "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements.".to_owned();
     }

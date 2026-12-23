@@ -1171,10 +1171,16 @@ fn input_error(kind: &str, message: &str) -> Arc<InputError> {
     })
 }
 
-/// Validate the shared PostgreSQL/MySQL header without interrupting collection
-/// of the remaining contract errors. Target support is a separate decision.
+/// A family whose contract this module reads.
+pub(super) fn server_family(family: &str) -> bool {
+    RELEASES.iter().any(|(server, _)| *server == family)
+}
+
+/// Validate a contract's header, whose target family is one of `families`, without interrupting
+/// collection of the remaining contract errors. Target support is a separate decision.
 pub(super) fn contract_header<'d>(
     doc: &'d [(Key, Value)],
+    families: impl Fn(&str) -> bool,
     errors: &mut Vec<Arc<InputError>>,
 ) -> Option<&'d [(Key, Value)]> {
     if !is_str(member(doc, "format"), "pietto.emission-contract.v1") {
@@ -1188,7 +1194,7 @@ pub(super) fn contract_header<'d>(
     );
     if let Some(target) = target {
         let family = str_of(member(target, "family"));
-        if !family.is_some_and(|f| RELEASES.iter().any(|(k, _)| *k == f)) {
+        if !family.is_some_and(families) {
             _invalid(errors, "target/family");
         }
         let release = member(target, "release");
@@ -1324,7 +1330,7 @@ pub(super) fn prepare_contract(
     let Some(doc) = _object(document, &top, None, &mut errors) else {
         return failure(errors, &diagnostics);
     };
-    let target = contract_header(doc, &mut errors);
+    let target = contract_header(doc, server_family, &mut errors);
     let plan = view.as_ref().map(|v| v.plan.clone());
     let binding = bind_contract(
         ast,
@@ -1884,9 +1890,10 @@ pub fn bind_sources<'d, F>(
         if bound_scope.is_none() && errors.len() == start && !unbound_enclosing {
             _error(errors, Some(&scope_path), INVALID, true);
         }
+        // An expression's scope is one also where no site binds it.
         let scope_kind = match &bound_scope {
             Some(PremiseScope::Statement) => "statement",
-            Some(PremiseScope::Expression(..)) => "expression",
+            _ if kind.is_some_and(|k| is_str(k, "expression")) => "expression",
             _ => "source",
         };
         validate_resolved_premise(key, scope_kind, value, path, errors);

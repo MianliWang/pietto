@@ -1,16 +1,20 @@
 """Project column lineage: `pietto explain --lineage --project`, `--uses`,
-`--module`, the OpenLineage form and `pietto.compiler.lineage`."""
+`--module`, `--emission-contract`, the OpenLineage form and
+`pietto.compiler.lineage`."""
 
 from __future__ import annotations
 
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
+import sys
 from typing import Any
 
 import pytest
 
+from _pietto_harness_performance import run_child
 from _pietto_project_package import _TreePackage, _write_package_tree
 from _pietto_project_package_compilation import tree
 import pietto.cli as cli
@@ -109,7 +113,9 @@ def _leaves(entries: list[dict[str, Any]]) -> list[str]:
 
 
 def test_file_and_project_lineage_agree_on_one_program(tmp_path: Path) -> None:
-    program = SOURCES + "\n" + QUERIES
+    # A check block is no relation, in a project as in a file.
+    check = "\ncheck positive_amounts:\n    from orders\n    ensure amount > 0\n"
+    program = SOURCES + "\n" + QUERIES + check
     single = tmp_path / "single.pietto"
     single.write_text(program, encoding="utf-8")
     root = tmp_path / "project"
@@ -149,6 +155,7 @@ def test_hops_name_the_module_of_an_import(tmp_path: Path) -> None:
         "field": "amount",
         "module": "sources.pietto",
         "package": None,
+        "physical": None,
         "source": "orders",
     }
     assert (value["transform"], value["function"]) == ("aggregate", "sum")
@@ -184,6 +191,7 @@ def test_package_hops_carry_coordinates(tmp_path: Path) -> None:
         "field": "amount",
         "module": "deps/model/shop.pietto",
         "package": {"name": "model", "namespace": "example", "version": "1.0.0"},
+        "physical": None,
         "source": "orders",
     }
     assert amount["transform"] == "identity"
@@ -276,6 +284,7 @@ def test_uses_reaches_readers_in_every_module(tmp_path: Path) -> None:
         "field": "amount",
         "module": "sources.pietto",
         "package": None,
+        "physical": None,
         "source": "orders",
     }
     readers = [
@@ -422,6 +431,325 @@ def test_compiler_lineage_returns_the_command_bytes(tmp_path: Path) -> None:
         lineage(single, module="main.pietto")
     with pytest.raises(TypeError):
         lineage(project=root, uses=3)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="emission_contract needs project"):
+        lineage(single, emission_contract="contract.json")
+
+
+def _int8(ordinal: int, name: str, column: str) -> dict[str, Any]:
+    return {
+        "ordinal": ordinal,
+        "name": name,
+        "column": column,
+        "representation": {
+            "storage": {"kind": "pg_int8"},
+            "nullable": False,
+            "domain": {"kind": "int_range", "min": "1", "max": "9"},
+        },
+    }
+
+
+def _contract(
+    module: str = "sources.pietto", premises: tuple[dict[str, Any], ...] = ()
+) -> dict[str, Any]:
+    """The physical columns of `orders`, one of them not mapped; `customers` is left out."""
+    return {
+        "format": "pietto.emission-contract.v1",
+        "target": {"family": "postgres", "release": "18.6"},
+        "sources": [
+            {
+                "selector": {"module": module, "kind": "source", "name": "orders"},
+                "relation": {"namespace": "shop", "name": "order_lines"},
+                "scan": "relation_rows",
+                "fields": [_int8(0, "id", "line_id"), _int8(2, "amount", "cents")],
+                "premises": [
+                    {"key": "row_domain_matches", "scope": "source", "value": True}
+                ],
+            }
+        ],
+        "environment": list(premises),
+    }
+
+
+def _physical(document: dict[str, Any]) -> dict[str, Any]:
+    """The physical column of each leaf of a document by its source field."""
+    found: dict[str, Any] = {}
+
+    def visit(value: Any) -> None:
+        if isinstance(value, dict):
+            if "physical" in value:
+                name = f"{value['source']}.{value['field']}"
+                assert found.setdefault(name, value["physical"]) == value["physical"]
+            for item in value.values():
+                visit(item)
+        elif isinstance(value, list):
+            for item in value:
+                visit(item)
+
+    visit(document)
+    return found
+
+
+CENTS = {"namespace": "shop", "relation": "order_lines", "column": "cents"}
+
+
+def test_an_emission_contract_names_the_physical_columns(tmp_path: Path) -> None:
+    root = _project(
+        tmp_path,
+        {
+            "sources.pietto": SOURCES + EXPORTS,
+            "queries.pietto": IMPORTS + QUERIES,
+            "contract.json": json.dumps(_contract()),
+        },
+    )
+    plain, mapped = ("--project", str(root)), ("--emission-contract", "contract.json")
+    _, without = _json(*plain)
+    code, document = _json(*plain, *mapped)
+    assert code == 0
+    # A field or source that the contract does not map has no physical column.
+    assert _physical(document) == {
+        "orders.amount": CENTS,
+        "orders.customer_id": None,
+        "customers.id": None,
+        "customers.region": None,
+    }
+    assert set(_physical(without).values()) == {None}
+    # The names are all it changes.
+    dumped = json.dumps(document, sort_keys=True)
+    assert dumped.replace(json.dumps(CENTS, sort_keys=True), "null") == json.dumps(
+        without, sort_keys=True
+    )
+    code, uses = _json(*plain, *mapped, "--uses", "orders.amount")
+    assert (code, uses["uses"]["physical"]) == (0, CENTS)
+    assert lineage(project=root, emission_contract="contract.json") == (
+        json.dumps(document, separators=(",", ":"), sort_keys=True) + "\n"
+    ).encode("ascii")
+
+    code, text, err = _run("explain", "--lineage", *plain, *mapped)
+    assert (code, err) == (0, "")
+    assert (
+        "  sales <- aggregate(sum): sources.pietto/orders.amount"
+        " [shop.order_lines.cents]\n"
+    ) in text
+    assert "customers.region [" not in text
+
+    code, out, _ = _run(
+        "explain", "--lineage", *plain, *mapped, "--format", "openlineage"
+    )
+    fields = json.loads(out)[0]["facets"]["columnLineage"]["fields"]
+    names = [
+        (item["namespace"], item["name"], item["field"])
+        for name in ("sales", "region")
+        for item in fields[name]["inputFields"]
+    ]
+    assert (code, names) == (
+        0,
+        [
+            ("postgres", "shop.order_lines", "cents"),
+            ("pietto", "sources.pietto/customers", "region"),
+        ],
+    )
+
+
+@pytest.mark.parametrize("target", ["postgres", "mysql", "duckdb", "sqlite"])
+def test_the_contract_of_every_target_names_its_columns(target: str) -> None:
+    root = Path(__file__).parents[1] / "examples" / "projects" / target
+    contract = json.loads(root.joinpath("contract.json").read_text(encoding="utf-8"))
+    expected = {
+        f"{source['selector']['name']}.{field['name']}": {
+            "namespace": source["relation"]["namespace"],
+            "relation": source["relation"]["name"],
+            "column": field["column"],
+        }
+        for source in contract["sources"]
+        for field in source["fields"]
+    }
+    code, document = _json(
+        "--project", str(root), "--emission-contract", "contract.json"
+    )
+    found = _physical(document)
+    assert code == 0 and found
+    assert found.items() <= expected.items()
+
+
+def test_a_dependency_source_has_the_physical_column_of_its_module(
+    tmp_path: Path,
+) -> None:
+    _write_package_tree(tmp_path, *tree())
+    contract = _contract("deps/model/shop.pietto")
+    for field, column in zip(contract["sources"][0]["fields"], (0, 2), strict=True):
+        field["ordinal"] = column
+    tmp_path.joinpath("contract.json").write_text(json.dumps(contract), "utf-8")
+    code, document = _json(
+        "--project", str(tmp_path), "--emission-contract", "contract.json"
+    )
+    assert code == 0, document["cli_errors"]
+    assert _physical(document)["orders.amount"] == CENTS
+
+
+def test_a_premise_of_one_statement_does_not_refuse_the_contract(
+    tmp_path: Path,
+) -> None:
+    """An expression premise names a site of one statement's plan; the rest of it is checked."""
+    root = _project(tmp_path, {"sources.pietto": SOURCES + "\n" + QUERIES})
+    premise = {
+        "key": "collation",
+        "scope": {
+            "kind": "expression",
+            "source": {"module": "sources.pietto", "kind": "source", "name": "orders"},
+            "site": {"kind": "expression_site", "position": 0},
+            "context": {"kind": "block", "position": 0},
+        },
+        "value": "C",
+    }
+    contract = root / "contract.json"
+    contract.write_text(json.dumps(_contract(premises=(premise,))), encoding="utf-8")
+    arguments = ("--project", str(root), "--emission-contract", "contract.json")
+    code, document = _json(*arguments)
+    assert (code, _physical(document)["orders.amount"]) == (0, CENTS)
+    contract.write_text(
+        json.dumps(_contract(premises=({**premise, "value": 3},))), encoding="utf-8"
+    )
+    code, document = _json(*arguments)
+    (error,) = document["cli_errors"]
+    assert (code, error["path"]) == (2, "environment/0/value")
+    # Two keys take no scope of one expression, whether its site is one or not.
+    for key in ("row_domain_matches", "read_only_object"):
+        flag = {**premise, "key": key, "value": True}
+        contract.write_text(json.dumps(_contract(premises=(flag,))), encoding="utf-8")
+        code, document = _json(*arguments)
+        (error,) = document["cli_errors"]
+        assert (code, error["kind"], error["path"]) == (
+            *(2, "emission_contract_schema"),
+            "environment/0/scope",
+        )
+        assert error in _emission_errors(arguments)
+
+
+def test_a_line_break_in_a_physical_name_starts_no_line(tmp_path: Path) -> None:
+    root = _project(tmp_path, {"sources.pietto": SOURCES + "\n" + QUERIES})
+    names = {
+        "namespace": "s\r",
+        "name": "t]\n  fake <- identity: y [z",
+        "column": "a\r\nb",
+    }
+    contract = _contract()
+    (source,) = contract["sources"]
+    source["relation"] = {key: names[key] for key in ("namespace", "name")}
+    source["fields"][1]["column"] = names["column"]
+    root.joinpath("contract.json").write_text(json.dumps(contract), encoding="utf-8")
+    arguments = ("--project", str(root), "--emission-contract", "contract.json")
+    _, document = _json(*arguments)
+    assert _physical(document)["orders.amount"] == {
+        "namespace": names["namespace"],
+        "relation": names["name"],
+        "column": names["column"],
+    }
+    amount = r"orders.amount [s\r.t]\n  fake <- identity: y [z.a\r\nb]"
+    code, out, _ = _run("explain", "--lineage", *arguments)
+    lines = out.split("\n")
+    assert code == 0
+    assert f"  sales <- aggregate(sum): {amount}" in lines
+    # The header, one line for each output and the rows of both queries.
+    assert len(lines) == 2 * 2 + 3 + 1
+    code, out, _ = _run("explain", "--lineage", *arguments, "--uses", "orders.amount")
+    assert (code, out.split("\n")[0]) == (0, f"uses sources.pietto/{amount}")
+
+
+def _emission_errors(arguments: tuple[str, ...]) -> list[dict[str, Any]]:
+    """The errors of `emit-sql` for the same project and contract."""
+    selectors = ("--module", "sources.pietto", "--kind", "query", "--name")
+    _, out, _ = _run(
+        *("emit-sql", *arguments, *selectors, "region_sales"),
+        *("--dialect", "postgres", "--format", "json"),
+    )
+    return [
+        {key: error[key] for key in ("kind", "message", "path")}
+        for error in json.loads(out)["cli_errors"]
+    ]
+
+
+def test_a_contract_that_emission_rejects_is_rejected(tmp_path: Path) -> None:
+    root = _project(tmp_path, {"sources.pietto": SOURCES + "\n" + QUERIES})
+    good = _contract()
+    (source,) = good["sources"]
+    renamed = [{**source["fields"][0], "name": "nope"}]
+    cases: dict[str, Any] = {
+        "missing": None,
+        "invalid": "{",
+        "keys": {**good, "extra": 1},
+        "family": {**good, "target": {"family": "oracle", "release": "23"}},
+        "selector": {**good, "sources": [{**source, "selector": {}}]},
+        "module": _contract("nope.pietto"),
+        "scan": {**good, "sources": [{**source, "scan": "arrow_registration"}]},
+        "field": {**good, "sources": [{**source, "fields": renamed}]},
+    }
+    for name, contract in cases.items():
+        if contract is not None:
+            text = contract if isinstance(contract, str) else json.dumps(contract)
+            root.joinpath(f"{name}.json").write_text(text, encoding="utf-8")
+        argument = ("--project", str(root), "--emission-contract", f"{name}.json")
+        code, document = _json(*argument)
+        assert (code, document["relations"], document["ok"]) == (2, None, False), name
+        errors = _emission_errors(argument)
+        assert errors, name
+        assert document["cli_errors"] == errors, name
+        code, out, err = _run("explain", "--lineage", *argument)
+        assert (code, out) == (2, ""), name
+        assert err.splitlines() == [
+            f"project error: {error['kind']}: {error['message']}"
+            + (f" (path: {error['path']})" if error["path"] else "")
+            for error in errors
+        ], name
+    # Without a target there is no family to read the sources of; emission has the dialect.
+    unread = {**good, "target": "postgres", "sources": [{**source, "scan": "nothing"}]}
+    root.joinpath("unread.json").write_text(json.dumps(unread), encoding="utf-8")
+    argument = ("--project", str(root), "--emission-contract", "unread.json")
+    code, document = _json(*argument)
+    errors = _emission_errors(argument)
+    assert [error["path"] for error in errors] == ["target", "sources/0/scan"]
+    assert (code, document["cli_errors"]) == (2, errors[:1])
+
+
+def test_the_check_of_a_wide_chain_keeps_one_set_for_each_column(
+    tmp_path: Path,
+) -> None:
+    """Each of 120 columns reads each of the level before, three times over: a lineage
+    document has a value for each read and source field, two gigabytes of them."""
+    width = range(120)
+    columns = "".join(f"    c{at}: Int | None\n" for at in width)
+    text = f'shape Row:\n{columns}\nsource r: Row = postgres.table("app.r")\n'
+    reads = ", ".join(f"c{at}" for at in width)
+    selected = "".join(f"        c{at} = coalesce(s, c{at})\n" for at in width)
+    for kind, name, read in (
+        ("table", "a", "r"),
+        ("table", "b", "a"),
+        ("query", "q", "b"),
+    ):
+        text += f"\n{kind} {name}:\n    from {read}\n    let s = coalesce({reads})\n"
+        text += f"    select distinct:\n{selected}"
+    example = Path(__file__).parents[1] / "examples" / "projects" / "postgres"
+    contract = json.loads(example.joinpath("contract.json").read_text(encoding="utf-8"))
+    source = contract["sources"][0]
+    source["selector"] = {"module": "m.pietto", "kind": "source", "name": "r"}
+    source["fields"] = [_int8(at, f"c{at}", f"c{at}") for at in width]
+    for field in source["fields"]:
+        field["representation"]["nullable"] = True
+    contract["sources"] = [source]
+    root = _project(tmp_path, {"m.pietto": text, "contract.json": json.dumps(contract)})
+    program = "import sys; from pietto.cli import main; sys.exit(main(sys.argv[1:]))"
+    output = tmp_path / "output.json"
+    code, peak = run_child(
+        [
+            *(sys.executable, "-c", program, "emit-sql", "--project", str(root)),
+            *("--module", "m.pietto", "--kind", "query", "--name", "q"),
+            *("--dialect", "postgres", "--emission-contract", "contract.json"),
+            *("--format", "json"),
+        ],
+        dict(os.environ),
+        output,
+    )
+    assert (code, json.loads(output.read_bytes())["status"]) == (0, "VERIFIED")
+    assert peak is None or peak < 1024 * 1024
 
 
 TPCH_MODEL = """shape Nation:

@@ -19,6 +19,7 @@ pub mod project_sql_emission_contract;
 pub mod project_sql_emission_inspection;
 pub mod project_sql_emission_joins;
 pub mod project_sql_emission_levels;
+pub mod project_sql_emission_lineage;
 pub mod project_sql_emission_nested;
 pub mod project_sql_emission_paired;
 pub mod project_sql_emission_rendering;

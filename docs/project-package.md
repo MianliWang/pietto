@@ -249,7 +249,7 @@ table and query, what every output column reads and which reads decide the
 rows, through JOINs, lets, relation lets, upstream queries, imports and
 packages; `--uses SOURCE.FIELD` lists every output and row role of the whole
 tree, dependency packages included, that reads one source field. It reads
-only what `check --project` resolved, so it needs no dialect or emission
+only what `check --project` resolved, so it needs no dialect and no emission
 contract:
 
 ```text
@@ -258,6 +258,12 @@ uses models/sources.pietto/orders.amount
 models/queries.pietto query region_sales filter 7:11
 models/queries.pietto query region_sales.sales aggregate 11:21
 ```
+
+`--emission-contract FILE` adds the physical column of each source field that
+the contract maps, `source.field [namespace.relation.column]` in the text
+form. `emit-sql --project` compares each statement's plan with this lineage
+and refuses a statement whose two answers differ
+([check](spec/lineage-v1.md#check-in-project-emission)).
 
 The JSON form, `pietto.lineage.v1`, the OpenLineage form and
 `pietto.compiler.lineage(...)` are defined by the

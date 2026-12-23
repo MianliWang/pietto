@@ -7,15 +7,18 @@ lets, upstream tables and queries, imported modules and packages. It reads
 the text as the author wrote it, in a project module as in a single file,
 and only the names `check` resolved: it needs no dialect, no emission
 contract and no database, and a query that a target refuses still has
-lineage. The JSON document is `pietto.lineage.v1`.
+lineage. Given an [emission contract](#physical-columns), it also names the
+physical column of each source field. The JSON document is
+`pietto.lineage.v1`. Project emission
+[checks each plan against it](#check-in-project-emission).
 
 ```text
 pietto explain --lineage PATH [--check-mode MODE] [--set NAME=VALUE] [--uses SOURCE.FIELD] [--format text|json|openlineage]
-pietto explain --lineage --project ROOT [--module MODULE] [--uses SOURCE.FIELD] [--format text|json|openlineage]
+pietto explain --lineage --project ROOT [--module MODULE] [--emission-contract FILE] [--uses SOURCE.FIELD] [--format text|json|openlineage]
 ```
 
 The Python call `pietto.compiler.lineage(path=None, *, project=None,
-module=None, uses=None)` returns the bytes that
+module=None, uses=None, emission_contract=None)` returns the bytes that
 `explain --lineage ... --format json` prints.
 
 ## Status
@@ -37,8 +40,9 @@ refuses JOIN relations there (`PIE-I1000`) and points here.
 | `--project ROOT --module M` | the tables and queries of module `M`, which may be a dependency package's module |
 | `--uses SOURCE.FIELD` | no relations: the readers of that field among every table and query of the file, or of the whole project tree with its dependency packages |
 
-`--module`, `--uses` and `--format openlineage` need `--lineage`; `--module`
-needs `--project`; `--uses` and `--format openlineage` exclude each other.
+`--module`, `--emission-contract`, `--uses` and `--format openlineage` need
+`--lineage`; `--module` and `--emission-contract` need `--project`; `--uses`
+and `--format openlineage` exclude each other.
 `--check-mode` and `--set` keep their file meaning. A project reads as
 `explain --project` reads it ([dispatch](project-relation-columns-v1.md#dispatch)):
 a `schema_version = 2` project or a `schema_version = 4` package root.
@@ -46,7 +50,8 @@ a `schema_version = 2` project or a `schema_version = 4` package root.
 Exit 0 when the check passes, 1 when the source has errors (the document then
 holds the diagnostics and `relations: null`), 2 for a usage or input error:
 an unreadable file, a project configuration error, a `--module` that names no
-module, a `--uses` that is not `SOURCE.FIELD` or names no source field. A
+module, an emission contract that cannot be read or bound, a `--uses` that is
+not `SOURCE.FIELD` or names no source field. A
 `--uses` source declared by more than one module is refused with every
 candidate module listed; `--module` chooses one.
 
@@ -62,7 +67,7 @@ escapes), one final newline.
 | `mode` | `"file"` or `"project"` |
 | `path` | file mode only: the path as given |
 | `diagnostics` | the check's diagnostics in their existing objects: [CLI JSON v1](cli-json-v1.md) in file mode, [project JSON v2](project-cli-json-v2.md#diagnostic-object) in project mode; warnings are kept |
-| `cli_errors` | `{kind, message, path}` objects: the command's own (`file_read`, `usage`, `internal_lineage_incomplete`) and, in project mode, those `check --project` reports |
+| `cli_errors` | `{kind, message, path}` objects: the command's own (`file_read`, `usage`, `internal_lineage_incomplete`), those of an emission contract (`emission_contract_read`, `emission_contract_schema`, `emission_selector`) and, in project mode, those `check --project` reports |
 | `relations` | relation objects, or `null` when the check fails or the input is refused |
 | `uses`, `readers` | with `--uses`, in place of `relations`: the field and its readers |
 
@@ -126,14 +131,17 @@ a read out.
 
 A value is `{leaf, transform, function, hops, location}`. `location` is the
 authored read where the path starts; a set operation's column starts at the
-operand that brings the value in. An output that reaches no source field
-has values with `leaf: null`: one for each aggregate or window call that
-reads no field (`count()`, `row_number()`, at the call), with its
-`function`, and one for each output without a leaf of another table, query
-or relation let that it reads, with that output's transform and function and
-the hop into it; with none of these (a literal, a parameter) it has one
-`literal` value at the output. An output with an `unknown` read and no leaf has no
-value.
+operand that brings the value in. An `except` column has the values of the
+first operand alone, whose rows it keeps; what the other operands read is in
+the relation's `rows`. An operation on a collected list, `len(c.xs)` as well as
+`sum(o.total for o in c.xs)`, reads the whole list: it has the leaves of
+`c.xs`. An output that reaches no source field has values with `leaf: null`:
+one for each aggregate or window call that reads no field (`count()`,
+`row_number()`, at the call), with its `function`, and one for each output
+without a leaf of another table, query or relation let that it reads, with that
+output's transform and function and the hop into it; with none of these (a
+literal, a parameter) it has one `literal` value at the output. An output with
+an `unknown` read and no leaf has no value.
 
 | `transform` | The leaf's value |
 | --- | --- |
@@ -150,7 +158,9 @@ then `window`, then `computed`; `identity` or `rename` is decided by the
 output's name and the leaf's field. `function` is the outermost function of
 the winning kind.
 
-A leaf is `{module, package, source, field}`.
+A leaf is `{module, package, source, field, physical}`, `physical` the
+column that the [emission contract](#physical-columns) maps the field to,
+`{namespace, relation, column}`, or `null`.
 
 A hop is `{hop, name, module, package, location, read, output}`, from the
 output towards the leaf; the leaf's own read adds no hop. `hops` lists the
@@ -217,7 +227,9 @@ aggregate do, in the `rows` of each output that reads it. The rows of a
 relation that an `any`, `exists` or `in` test reads come in as `exists` or
 `in`, and those of a relation that a `scalar` read or a `collect` reads come
 into that output's `rows` in their own roles, each at the test, read or
-`collect` (`read: null`). A read of a value, a let or an output in a clause
+`collect` (`read: null`). The outputs' own rows of an `except` operand after
+the first come into the relation's rows in their own roles, at the operand. A
+read of a value, a let or an output in a clause
 has that clause's role for each leaf it reaches. Rows of one role, leaf and
 location whose paths start with the same hop, whichever output it names, or
 with no hop, are one row with the hops of each: a read that reaches a leaf
@@ -227,7 +239,7 @@ outputs of `select distinct` that read one leaf alike.
 
 ## Readers (`--uses`)
 
-`uses` is the resolved `{module, package, source, field}`. `readers` lists
+`uses` is the resolved leaf, `{module, package, source, field, physical}`. `readers` lists
 every value and row role of every table and query that reaches it, in
 project authority order and then source order, as
 `{module, package, kind, name, output, transform | role, location}`: a value
@@ -245,9 +257,12 @@ value without a leaf is `transform[(function)] via ...`), and one
 `rows:` line, `role: source.field via ...; ...` (`join kind relationship:`
 for a JOIN); an empty list is `none`. The text names no hop's `output`: hops
 of one list that differ only in it are written once. A leaf of another module
-is written `module/source.field`. With `--uses`: the line `uses source.field`,
-then one line per reader,
+is written `module/source.field`, and one that the emission contract maps
+`source.field [namespace.relation.column]`. With `--uses`: the line
+`uses source.field`, then one line per reader,
 `[module] kind name[.output] transform-or-role line:column`.
+A control character in a name, a line break included, is written as an escape
+(`\n`), so that no name starts a line of its own.
 Diagnostics and errors go to stderr, as `check` writes them.
 
 ## OpenLineage form
@@ -259,7 +274,10 @@ column lineage dataset facet of OpenLineage 1-2-0:
 `fields` maps each named output to its `inputFields`, `dataset` lists the
 relation rows' fields; an input field is `{namespace: "pietto", name:
 "<module>/<source>", field, transformations}`, one per leaf with each distinct
-transformation once (in file mode without the `<module>/`):
+transformation once (in file mode without the `<module>/`). A field that the
+emission contract maps is its physical column instead: `namespace` is the
+contract's target family, `name` `<namespace>.<relation>` and `field` the
+column.
 
 | Lineage | OpenLineage `type`/`subtype` |
 | --- | --- |
@@ -275,6 +293,37 @@ transformation once (in file mode without the `<module>/`):
 
 Pietto writes the facet only; sending it to a lineage server is the
 caller's pipeline.
+
+## Physical columns
+
+`--emission-contract FILE` names a project-relative
+[emission contract](../project-package.md#emission-contract-values), of any
+target that `emit-sql --project` takes. The command reads and binds it as
+emission does, with the same errors, but emits nothing, so a query that the
+target refuses has its physical columns too. The target is the one that the
+contract declares; there is no `--dialect`, so a contract whose `target`
+cannot be read or names no such family is refused with the errors of its
+`format` and `target` alone: how its sources are read depends on the family. A
+field or a whole source that the contract leaves out has `physical: null`. A
+premise scoped to one expression names a site of one statement's plan: its
+source, its value and that its key takes such a scope are checked, and its
+site is not. Without the option every `physical` is `null`; nothing else in
+the document depends on it.
+
+## Check in project emission
+
+`emit-sql --project`, its batch form, `compile_sql`, `compile_query`,
+`export-dbt` and `export-cube` emit a statement only when its plan and its
+lineage agree. After a statement passes every other check, the compiler
+follows the plan's own record of where each output's value comes from down to
+the source fields and compares them with the leaves in the output's `values`.
+Any difference, a missing field as well as an extra one, is BLOCKED with
+`PIE-B1008` `internal_lineage_mismatch` at the statement: a defect in Pietto,
+in the plan or in the lineage; please report it. Rows are not compared, and a
+single file, which has no plan, is not checked. The comparison builds no
+lineage document: it finds the source fields of each column once, for all its
+readers and all statements of a batch, so that its work grows with the length
+of the project's text and of the plan.
 
 ## Example
 

@@ -3,7 +3,6 @@
 #![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::{HashMap, HashSet};
-use std::fmt::Write as _;
 use std::sync::Arc;
 
 use pietto_ast::ast_nodes::NodeId;
@@ -37,6 +36,23 @@ pub enum Body {
     Failed,
 }
 
+/// The physical columns an emission contract maps source fields to.
+#[derive(Clone, Debug)]
+pub struct Physical {
+    /// The contract's target family.
+    pub family: String,
+    /// The namespace, relation and column of each mapped field, by module, source and field.
+    pub columns: HashMap<(PyStr, String, String), (String, String, String)>,
+}
+
+impl Physical {
+    fn of(&self, leaf: &Leaf) -> Option<&(String, String, String)> {
+        let module = leaf.place.module.clone()?;
+        self.columns
+            .get(&(module, leaf.source.clone(), leaf.field.clone()))
+    }
+}
+
 /// One `pietto.lineage.v1` document.
 #[derive(Clone, Debug)]
 pub struct LineageDocument {
@@ -50,6 +66,8 @@ pub struct LineageDocument {
     pub body: Body,
     /// Each read's id within its relation.
     pub ids: HashMap<NodeId, i64>,
+    /// With `--emission-contract`: the physical columns of the source fields.
+    pub physical: Option<Physical>,
 }
 
 impl LineageDocument {
@@ -58,13 +76,13 @@ impl LineageDocument {
     }
 }
 
-/// A CLI error of the document: a refused command line (`usage`) or a builder defect
-/// (`internal_lineage_incomplete`).
-pub fn cli_error(kind: &str, message: &str) -> Value {
+/// A CLI error of the document: a refused command line (`usage`), an emission contract that
+/// cannot be read or bound, or a builder defect (`internal_lineage_incomplete`).
+pub fn cli_error(kind: &str, message: &PyStr, path: Option<&PyStr>) -> Value {
     object(vec![
         ("kind", text(kind)),
-        ("message", text(message)),
-        ("path", Value::Null),
+        ("message", Value::Str(message.clone())),
+        ("path", optional(path)),
     ])
 }
 
@@ -107,12 +125,23 @@ fn package(place: &Place) -> Value {
     })
 }
 
-fn leaf(leaf: &Leaf) -> Value {
+fn leaf(leaf: &Leaf, physical: Option<&Physical>) -> Value {
+    let column = physical.and_then(|physical| physical.of(leaf));
     object(vec![
         ("module", optional(leaf.place.module.as_ref())),
         ("package", package(&leaf.place)),
         ("source", text(&leaf.source)),
         ("field", text(&leaf.field)),
+        (
+            "physical",
+            column.map_or(Value::Null, |(namespace, relation, column)| {
+                object(vec![
+                    ("namespace", text(namespace)),
+                    ("relation", text(relation)),
+                    ("column", text(column)),
+                ])
+            }),
+        ),
     ])
 }
 
@@ -139,11 +168,11 @@ fn hops(hops: &[Hop], ids: &HashMap<NodeId, i64>) -> Value {
     )
 }
 
-fn row(row: &Row, ids: &HashMap<NodeId, i64>) -> Value {
+fn row(row: &Row, document: &LineageDocument) -> Value {
     let mut pairs = vec![
         ("role", text(row.role.value())),
-        ("leaf", leaf(&row.leaf)),
-        ("hops", hops(&row.hops, ids)),
+        ("leaf", leaf(&row.leaf, document.physical.as_ref())),
+        ("hops", hops(&row.hops, &document.ids)),
         ("location", location(&row.location)),
     ];
     if let Some((kind, relationship)) = &row.join {
@@ -197,7 +226,8 @@ fn read(id: usize, read: &Read) -> Value {
     ])
 }
 
-fn relation(relation: &Relation, ids: &HashMap<NodeId, i64>) -> Value {
+fn relation(relation: &Relation, document: &LineageDocument) -> Value {
+    let physical = document.physical.as_ref();
     let outputs = relation
         .outputs
         .iter()
@@ -215,13 +245,19 @@ fn relation(relation: &Relation, ids: &HashMap<NodeId, i64>) -> Value {
                             .iter()
                             .map(|value| {
                                 object(vec![
-                                    ("leaf", value.leaf.as_deref().map_or(Value::Null, leaf)),
+                                    (
+                                        "leaf",
+                                        value
+                                            .leaf
+                                            .as_deref()
+                                            .map_or(Value::Null, |found| leaf(found, physical)),
+                                    ),
                                     ("transform", text(value.transform.value())),
                                     (
                                         "function",
                                         value.function.as_deref().map_or(Value::Null, text),
                                     ),
-                                    ("hops", hops(&value.hops, ids)),
+                                    ("hops", hops(&value.hops, &document.ids)),
                                     ("location", location(&value.location)),
                                 ])
                             })
@@ -230,7 +266,7 @@ fn relation(relation: &Relation, ids: &HashMap<NodeId, i64>) -> Value {
                 ),
                 (
                     "rows",
-                    Value::Array(output.rows.iter().map(|item| row(item, ids)).collect()),
+                    Value::Array(output.rows.iter().map(|item| row(item, document)).collect()),
                 ),
             ])
         })
@@ -255,7 +291,13 @@ fn relation(relation: &Relation, ids: &HashMap<NodeId, i64>) -> Value {
         ("outputs", Value::Array(outputs)),
         (
             "rows",
-            Value::Array(relation.rows.iter().map(|item| row(item, ids)).collect()),
+            Value::Array(
+                relation
+                    .rows
+                    .iter()
+                    .map(|item| row(item, document))
+                    .collect(),
+            ),
         ),
     ])
 }
@@ -294,12 +336,12 @@ pub fn lineage_json(document: &LineageDocument) -> Vec<u8> {
             Value::Array(
                 relations
                     .iter()
-                    .map(|item| relation(item, &document.ids))
+                    .map(|item| relation(item, document))
                     .collect(),
             ),
         )),
         Body::Uses(field, readers) => {
-            pairs.push(("uses", self::leaf(field)));
+            pairs.push(("uses", self::leaf(field, document.physical.as_ref())));
             pairs.push((
                 "readers",
                 Value::Array(readers.iter().map(reader).collect()),
@@ -381,12 +423,18 @@ fn lossy(text: &PyStr) -> String {
     String::from_utf8_lossy(text.as_surrogatepass_bytes()).into_owned()
 }
 
-fn leaf_text(leaf: &Leaf, place: &Place) -> String {
-    match &leaf.place.module {
+fn leaf_text(leaf: &Leaf, place: &Place, physical: Option<&Physical>) -> String {
+    let field = match &leaf.place.module {
         Some(module) if leaf.place.module != place.module => {
             format!("{}/{}.{}", lossy(module), leaf.source, leaf.field)
         }
         _ => format!("{}.{}", leaf.source, leaf.field),
+    };
+    match physical.and_then(|physical| physical.of(leaf)) {
+        Some((namespace, relation, column)) => {
+            format!("{field} [{namespace}.{relation}.{column}]")
+        }
+        None => field,
     }
 }
 
@@ -417,27 +465,28 @@ fn via(hops: &[Hop]) -> String {
     format!(" via {}", parts.join(", "))
 }
 
-fn row_text(row: &Row, place: &Place) -> String {
+fn row_text(row: &Row, place: &Place, physical: Option<&Physical>) -> String {
     let role = match &row.join {
         Some((kind, Some(relationship))) => format!("join {kind} {}", relationship.name),
         Some((kind, None)) => format!("join {kind}"),
         None => row.role.value().to_owned(),
     };
-    format!("{role}: {}{}", leaf_text(&row.leaf, place), via(&row.hops))
+    format!(
+        "{role}: {}{}",
+        leaf_text(&row.leaf, place, physical),
+        via(&row.hops)
+    )
 }
 
-/// The text form: one block per relation, one line per output, one `rows:` line.
-pub fn lineage_text(relations: &[Arc<Relation>]) -> String {
-    let mut out = String::new();
+/// The lines of the text form: one block per relation, one line per output, one `rows:` line. A
+/// name may hold a line break, which the command escapes in its line.
+pub fn lineage_text(relations: &[Arc<Relation>], physical: Option<&Physical>) -> Vec<String> {
+    let mut out = Vec::new();
     for relation in relations {
-        match &relation.place.module {
-            Some(module) => {
-                let _ = writeln!(out, "{} {} {}", lossy(module), relation.kind, relation.name);
-            }
-            None => {
-                let _ = writeln!(out, "{} {}", relation.kind, relation.name);
-            }
-        }
+        out.push(match &relation.place.module {
+            Some(module) => format!("{} {} {}", lossy(module), relation.kind, relation.name),
+            None => format!("{} {}", relation.kind, relation.name),
+        });
         for (position, output) in relation.outputs.iter().enumerate() {
             let values: Vec<String> = output
                 .values
@@ -450,33 +499,45 @@ pub fn lineage_text(relations: &[Arc<Relation>]) -> String {
                     match &value.leaf {
                         Some(leaf) => format!(
                             "{how}: {}{}",
-                            leaf_text(leaf, &relation.place),
+                            leaf_text(leaf, &relation.place, physical),
                             via(&value.hops)
                         ),
                         None => format!("{how}{}", via(&value.hops)),
                     }
                 })
-                .chain(output.rows.iter().map(|row| row_text(row, &relation.place)))
+                .chain(
+                    output
+                        .rows
+                        .iter()
+                        .map(|row| row_text(row, &relation.place, physical)),
+                )
                 .collect();
             let name = output
                 .name
                 .clone()
                 .unwrap_or_else(|| format!("#{position}"));
-            let _ = writeln!(out, "  {name} <- {}", listed(&values));
+            out.push(format!("  {name} <- {}", listed(&values)));
         }
         let rows: Vec<String> = relation
             .rows
             .iter()
-            .map(|row| row_text(row, &relation.place))
+            .map(|row| row_text(row, &relation.place, physical))
             .collect();
-        let _ = writeln!(out, "  rows: {}", listed(&rows));
+        out.push(format!("  rows: {}", listed(&rows)));
     }
     out
 }
 
-/// The text form of `--uses`: the field, then one line per reader.
-pub fn lineage_readers_text(field: &Leaf, readers: &[Reader]) -> String {
-    let mut out = format!("uses {}\n", leaf_text(field, &Place::default()));
+/// The lines of the text form of `--uses`: the field, then one line per reader.
+pub fn lineage_readers_text(
+    field: &Leaf,
+    readers: &[Reader],
+    physical: Option<&Physical>,
+) -> Vec<String> {
+    let mut out = vec![format!(
+        "uses {}",
+        leaf_text(field, &Place::default(), physical)
+    )];
     for reader in readers {
         let how = match reader.how {
             Ok(transform) => transform.value(),
@@ -490,11 +551,10 @@ pub fn lineage_readers_text(field: &Leaf, readers: &[Reader]) -> String {
             .output
             .as_deref()
             .map_or_else(String::new, |output| format!(".{output}"));
-        let _ = writeln!(
-            out,
+        out.push(format!(
             "{owner}{output} {how} {}:{}",
             reader.location.line, reader.location.column
-        );
+        ));
     }
     out
 }
@@ -520,8 +580,12 @@ fn openlineage_kind(how: Result<Transform, Role>) -> (&'static str, &'static str
 }
 
 /// The input fields of one output or of the dataset: one per leaf, in first-read order, each
-/// with its distinct transformations in first-use order.
-fn input_fields(entries: Vec<(&Leaf, Result<Transform, Role>)>) -> Value {
+/// with its distinct transformations in first-use order. A leaf the contract maps is its physical
+/// column, in the namespace of the target family.
+fn input_fields(
+    entries: Vec<(&Leaf, Result<Transform, Role>)>,
+    physical: Option<&Physical>,
+) -> Value {
     let mut fields: Vec<(&Leaf, Vec<(&'static str, &'static str)>)> = Vec::new();
     for (leaf, how) in entries {
         let kind = openlineage_kind(how);
@@ -538,14 +602,22 @@ fn input_fields(entries: Vec<(&Leaf, Result<Transform, Role>)>) -> Value {
         fields
             .into_iter()
             .map(|(leaf, kinds)| {
-                let name = match &leaf.place.module {
-                    Some(module) => format!("{}/{}", lossy(module), leaf.source),
-                    None => leaf.source.clone(),
+                let column = physical.and_then(|found| Some((&found.family, found.of(leaf)?)));
+                let (namespace, name, field) = match (column, &leaf.place.module) {
+                    (Some((family, (namespace, relation, column))), _) => {
+                        (family.as_str(), format!("{namespace}.{relation}"), column)
+                    }
+                    (None, Some(module)) => (
+                        "pietto",
+                        format!("{}/{}", lossy(module), leaf.source),
+                        &leaf.field,
+                    ),
+                    (None, None) => ("pietto", leaf.source.clone(), &leaf.field),
                 };
                 object(vec![
-                    ("namespace", text("pietto")),
+                    ("namespace", text(namespace)),
                     ("name", text(&name)),
-                    ("field", text(&leaf.field)),
+                    ("field", text(field)),
                     (
                         "transformations",
                         Value::Array(
@@ -564,7 +636,11 @@ fn input_fields(entries: Vec<(&Leaf, Result<Transform, Role>)>) -> Value {
 }
 
 /// The OpenLineage column lineage dataset facet of each relation, as one JSON array.
-pub fn lineage_openlineage(relations: &[Arc<Relation>], version: &str) -> Vec<u8> {
+pub fn lineage_openlineage(
+    relations: &[Arc<Relation>],
+    version: &str,
+    physical: Option<&Physical>,
+) -> Vec<u8> {
     let facets = relations
         .iter()
         .map(|relation| {
@@ -593,7 +669,7 @@ pub fn lineage_openlineage(relations: &[Arc<Relation>], version: &str) -> Vec<u8
                             .collect();
                         (
                             Key::Str(PyStr::from(name)),
-                            object(vec![("inputFields", input_fields(entries))]),
+                            object(vec![("inputFields", input_fields(entries, physical))]),
                         )
                     })
                     .collect(),
@@ -604,6 +680,7 @@ pub fn lineage_openlineage(relations: &[Arc<Relation>], version: &str) -> Vec<u8
                     .iter()
                     .map(|row| (&*row.leaf, Err(row.role)))
                     .collect(),
+                physical,
             );
             object(vec![
                 (

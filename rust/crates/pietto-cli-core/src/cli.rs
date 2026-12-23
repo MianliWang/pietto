@@ -1027,8 +1027,8 @@ fn _configure_emit_sql_parser(parser: &mut ArgumentParser) {
     _add_set_argument(parser);
 }
 
-/// py: `cli.py:412`; native: `--lineage`, its `--module` and `--uses`, and the `openlineage`
-/// format.
+/// py: `cli.py:412`; native: `--lineage`, its `--module`, `--emission-contract` and `--uses`, and
+/// the `openlineage` format.
 fn _configure_explain_parser(parser: &mut ArgumentParser) {
     parser.add_argument(
         Arg::positional("path")
@@ -1059,6 +1059,10 @@ fn _configure_explain_parser(parser: &mut ArgumentParser) {
             .metavar("MODULE")
             .help("with --lineage --project: one project-relative module"),
     );
+    parser.add_argument(Arg::option(&["--emission-contract"]).metavar("FILE").help(
+        "with --lineage --project: project-relative emission contract file that names \
+                 the physical columns",
+    ));
     parser.add_argument(
         Arg::option(&["--uses"])
             .metavar("SOURCE.FIELD")
@@ -1846,12 +1850,24 @@ fn _run_explain_command(namespace: &Namespace) -> Out<i64> {
     let lineage = ns_bool(namespace, "lineage");
     let module = ns_str(namespace, "module");
     let uses = ns_str(namespace, "uses");
-    if !lineage && (module.is_some() || uses.is_some() || output_format == _FORMAT_OPENLINEAGE) {
-        _print_explain_usage_error("--module, --uses and --format openlineage need --lineage");
+    let contract = ns_str(namespace, "emission_contract");
+    if !lineage
+        && (module.is_some()
+            || uses.is_some()
+            || contract.is_some()
+            || output_format == _FORMAT_OPENLINEAGE)
+    {
+        _print_explain_usage_error(
+            "--module, --emission-contract, --uses and --format openlineage need --lineage",
+        );
         return Ok(_EXIT_USAGE_ERROR);
     }
     if module.is_some() && project_root.is_none() {
         _print_explain_usage_error("--module needs --project");
+        return Ok(_EXIT_USAGE_ERROR);
+    }
+    if contract.is_some() && project_root.is_none() {
+        _print_explain_usage_error("--emission-contract needs --project");
         return Ok(_EXIT_USAGE_ERROR);
     }
     if uses.is_some() && output_format == _FORMAT_OPENLINEAGE {
@@ -1860,7 +1876,7 @@ fn _run_explain_command(namespace: &Namespace) -> Out<i64> {
     }
     if lineage {
         return match (project_root, path) {
-            (Some(root), _) => _run_project_lineage(&root, &output_format, module, uses),
+            (Some(root), _) => _run_project_lineage(&root, &output_format, module, contract, uses),
             (None, Some(path)) => {
                 _run_file_lineage(&path, &output_format, check_mode, &settings, uses)
             }
@@ -1879,7 +1895,7 @@ fn _print_explain_usage_error(message: impl Into<PyStr>) {
     _write_stderr_py(&pycat!(
         "usage: pietto explain [-h] [--project PROJECT] [--format {text,json,openlineage}] \
          [--check-mode {loose,checked,strict}] [--set NAME=VALUE] [--lineage] \
-         [--module MODULE] [--uses SOURCE.FIELD] [path]\n\
+         [--module MODULE] [--emission-contract FILE] [--uses SOURCE.FIELD] [path]\n\
          pietto explain: error: ",
         _escape_cli_text_py(&message.into()),
         "\n"
@@ -1908,6 +1924,7 @@ fn _run_file_lineage(
         cli_errors,
         body,
         ids: std::collections::HashMap::new(),
+        physical: None,
     };
     let parse_result = match parse_file(path) {
         Ok(result) => result,
@@ -1968,7 +1985,9 @@ fn _run_file_lineage(
                 &document(
                     &diagnostics,
                     vec![pietto_metadata::_metadata::lineage_document::cli_error(
-                        "usage", &message,
+                        "usage",
+                        &message.as_str().into(),
+                        None,
                     )],
                     Body::Failed,
                 ),
@@ -1989,7 +2008,8 @@ fn _run_file_lineage(
                         &diagnostics,
                         vec![pietto_metadata::_metadata::lineage_document::cli_error(
                             "internal_lineage_incomplete",
-                            &message,
+                            &message.as_str().into(),
+                            None,
                         )],
                         Body::Failed,
                     ),
@@ -2054,34 +2074,41 @@ fn _write_lineage(
     use pietto_metadata::_metadata::lineage_document::{
         Body, lineage_json, lineage_openlineage, lineage_readers_text, lineage_text,
     };
+    let physical = document.physical.as_ref();
     match (&document.body, output_format) {
         (_, _FORMAT_JSON) => _write_stdout_bytes(&lineage_json(document)),
-        (Body::Relations(relations), _FORMAT_OPENLINEAGE) => {
-            _write_stdout_bytes(&lineage_openlineage(relations, &_package_version()))
+        (Body::Relations(relations), _FORMAT_OPENLINEAGE) => _write_stdout_bytes(
+            &lineage_openlineage(relations, &_package_version(), physical),
+        ),
+        (Body::Relations(relations), _) => _write_lines(&lineage_text(relations, physical)),
+        (Body::Uses(leaf, readers), _) => {
+            _write_lines(&lineage_readers_text(leaf, readers, physical))
         }
-        (Body::Relations(relations), _) => _write_lines(&lineage_text(relations)),
-        (Body::Uses(leaf, readers), _) => _write_lines(&lineage_readers_text(leaf, readers)),
         (Body::Failed, _) => Ok(()),
     }
 }
 
-/// Text lines, each escaped as CLI text, each ending in a newline.
-fn _write_lines(text: &str) -> Out<()> {
-    let lines: Vec<PyStr> = text
-        .lines()
+/// Text lines, each escaped as CLI text, line breaks included, each ending in a newline.
+fn _write_lines(lines: &[String]) -> Out<()> {
+    let lines: Vec<PyStr> = lines
+        .iter()
         .map(|line| pycat!(_escape_cli_text(line), "\n"))
         .collect();
     _write_stdout_py(&PyStr::join("", &lines))
 }
 
-/// `explain --lineage --project`: the `pietto.lineage.v1` document of a project.
+/// `explain --lineage --project`: the `pietto.lineage.v1` document of a project, with the
+/// physical columns of `contract` when the command names one.
 fn _run_project_lineage(
     root: &PyStr,
     output_format: &str,
     module: Option<PyStr>,
+    contract: Option<PyStr>,
     uses: Option<PyStr>,
 ) -> Out<i64> {
+    use pietto_emit::_project::project_sql_emission_lineage::physical_columns;
     use pietto_metadata::_metadata::lineage_document::lineage_json;
+    use pietto_project::_project_explain::lineage::{ContractReader, build_project_lineage};
     let uses = match uses.as_ref().map(|spec| spec.as_str()) {
         Some(None) => {
             _print_explain_usage_error("--uses must be UTF-8 text");
@@ -2090,10 +2117,16 @@ fn _run_project_lineage(
         Some(Some(spec)) => Some(spec.to_owned()),
         None => None,
     };
-    let result = pietto_project::_project_explain::lineage::build_project_lineage(
+    let physical = contract.map(|contract| {
+        move |ast: &_, completed: &_, parsed: &_| {
+            physical_columns(ast, completed, parsed, &contract)
+        }
+    });
+    let result = build_project_lineage(
         &os_path(root)?,
         module.as_ref(),
         uses.as_deref(),
+        physical.as_ref().map(|read| read as ContractReader<'_>),
     );
     if output_format == _FORMAT_JSON {
         _write_stdout_bytes(&lineage_json(&result.document))?;
@@ -2103,15 +2136,15 @@ fn _run_project_lineage(
         _print_project_error(error);
     }
     _render_diagnostics(&result.check.diagnostics, &PyStr::from("."));
-    if let Some((kind, message)) = &result.refusal {
-        if kind == "usage" {
-            _print_explain_usage_error(message.as_str());
-        } else {
-            _write_stderr_py(&pycat!(
+    for (kind, message, path) in &result.refusals {
+        match kind.as_str() {
+            "usage" => _print_explain_usage_error(message.clone()),
+            "internal_lineage_incomplete" => _write_stderr_py(&pycat!(
                 "pietto explain: error: ",
-                _escape_cli_text(message),
+                _escape_cli_text_py(message),
                 "\n"
-            ));
+            )),
+            _ => _print_project_failure(kind, message, path.as_ref()),
         }
     }
     _write_lineage(&result.document, output_format)?;
@@ -2178,12 +2211,16 @@ pub fn _run_project_relation_columns(root: &PyStr, output_format: &str) -> Out<i
 
 /// py: `cli.py:856` — one project discovery error without leaking host paths.
 pub fn _print_project_error(error: &pietto_project_core::_project::model::ProjectDiscoveryError) {
-    let mut message = PyStr::from(format!(
-        "project error: {}: {}",
-        error.kind.value(),
-        _escape_cli_text(&error.message)
-    ));
-    if let Some(path) = &error.path {
+    let message = PyStr::from(error.message.as_str());
+    _print_project_failure(error.kind.value(), &message, error.path.as_ref());
+}
+
+fn _print_project_failure(kind: &str, message: &PyStr, path: Option<&PyStr>) {
+    let mut message = pycat!(
+        format!("project error: {kind}: "),
+        _escape_cli_text_py(message)
+    );
+    if let Some(path) = path {
         message = pycat!(message, " (path: ", _escape_cli_text_py(path), ")");
     }
     _write_stderr_py(&pycat!(message, "\n"));

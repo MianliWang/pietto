@@ -332,6 +332,7 @@ def test_uses_lists_every_reader_of_a_field(tmp_path: Path) -> None:
         "field": "l_discount",
         "module": None,
         "package": None,
+        "physical": None,
         "source": "lineitem",
     }
     readers = [

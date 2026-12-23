@@ -1,8 +1,9 @@
 //! Column lineage (`pietto.lineage.v1`) over the corpora: every accepted single file of the
 //! corpus AST dumps and every repository project that checks gets a document, never
 //! `internal_lineage_incomplete` (the completeness law: each authored read placed once), and in
-//! a single file every field read the IR resolves names the same source or relation field. Then
-//! the programs whose lineage was wrong, refused or unbounded, in either mode.
+//! a single file every field read the IR resolves names the same source or relation field, and
+//! the field sets that emission compares are the leaves of the document's values. Then the
+//! programs whose lineage was wrong, refused or unbounded, in either mode.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -13,8 +14,8 @@ use pietto_ast::codec::decode_document;
 use pietto_diag::errors::{Severity, StrOrPath};
 use pietto_ir::ir::model::{DefinitionIR, ExpressionIR};
 use pietto_metadata::_metadata::lineage::{
-    FileFacts, HopKind, Leaf, LineageBuilder, Place, Relation, Role, Row, Target, Transform,
-    file_relations,
+    FieldSet, FieldSets, FileFacts, HopKind, Leaf, LineageBuilder, Place, Relation, Role, Row,
+    Target, Transform, file_relations,
 };
 use pietto_metadata::_metadata::lineage_document::{Body, Reader, lineage_json, lineage_text};
 use pietto_project::_project_explain::lineage::{ProjectLineage, build_project_lineage};
@@ -63,6 +64,49 @@ fn field_refs(expression: &ExpressionIR, out: &mut Vec<FieldRead>) {
     }
 }
 
+/// The outputs of `built` whose values name other fields than a builder of field sets does.
+fn field_set_failures(facts: &FileFacts<'_>, built: &[Arc<Relation>]) -> Vec<String> {
+    let mut builder = LineageBuilder::field_sets(facts.ast, facts, FieldSets::default());
+    let sets: Vec<Arc<Relation>> = file_relations(facts.ast, facts.script)
+        .into_iter()
+        .filter_map(|node| builder.relation(node, &Place::default()).ok())
+        .collect();
+    let numbers = builder.into_field_sets();
+    let mut failures = Vec::new();
+    if sets.len() != built.len() {
+        failures.push("a relation without field sets".to_owned());
+    }
+    for (sets, relation) in sets.iter().zip(built) {
+        // Neither a value nor a row for each read, but one set for each column.
+        let mut rows = sets.outputs.iter().map(|output| output.rows.len());
+        let mut values = sets.outputs.iter().flat_map(|output| &output.values);
+        if !sets.reads.is_empty()
+            || !sets.rows.is_empty()
+            || rows.any(|rows| rows > 0)
+            || values.any(|value| value.leaf.is_some())
+        {
+            failures.push(format!("{}: more than its field sets", relation.name));
+        }
+        let named: Vec<_> = (relation.outputs.iter())
+            .map(|output| {
+                let mut fields = FieldSet::default();
+                for leaf in output.values.iter().filter_map(|value| value.leaf.as_ref()) {
+                    let field = (None, leaf.source.clone(), leaf.field.clone());
+                    fields.insert(numbers.number(&field).expect("a field that is read"));
+                }
+                (&output.name, fields)
+            })
+            .collect();
+        let found: Vec<_> = (sets.outputs.iter())
+            .map(|output| (&output.name, output.fields.clone()))
+            .collect();
+        if found != named {
+            failures.push(format!("{}: other fields than its values", relation.name));
+        }
+    }
+    failures
+}
+
 #[test]
 fn every_accepted_corpus_file_has_complete_lineage() {
     let index = vectors::pack_files("../../../pietto-ast/tests/vectors/ast-dumps.pack.zst");
@@ -98,6 +142,8 @@ fn every_accepted_corpus_file_has_complete_lineage() {
             }
         }
         relations += built.len();
+        let differing = field_set_failures(&facts, &built);
+        failures.extend(differing.iter().map(|item| format!("{name}: {item}")));
         // The IR's resolution of each field read, where the IR builds.
         let semantic = pietto_semantic::semantic::analyzer::analyze(&mut ast, analysed, None);
         let ir = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -204,7 +250,7 @@ fn every_repository_project_that_checks_has_complete_lineage() {
     let (mut checked, mut relations) = (0, 0);
     let mut failures = Vec::new();
     for root in &roots {
-        let Ok(result) = std::panic::catch_unwind(|| build_project_lineage(root, None, None))
+        let Ok(result) = std::panic::catch_unwind(|| build_project_lineage(root, None, None, None))
         else {
             continue;
         };
@@ -292,7 +338,7 @@ fn project_lineage(name: &str, files: &[(&str, &str)], uses: Option<&str>) -> Pr
     for (file, text) in files {
         std::fs::write(root.join(file), text).expect("a module");
     }
-    build_project_lineage(&root, None, uses)
+    build_project_lineage(&root, None, uses, None)
 }
 
 fn project_relations(name: &str, text: &str) -> Vec<Arc<Relation>> {
@@ -328,8 +374,8 @@ fn relation<'r>(relations: &'r [Arc<Relation>], name: &str) -> &'r Relation {
 
 /// The text form and the read targets, without places: equal in a file and in a project.
 fn summary(relations: &[Arc<Relation>]) -> String {
-    let mut out: Vec<String> = lineage_text(relations)
-        .lines()
+    let mut out: Vec<String> = lineage_text(relations, None)
+        .iter()
         .map(|line| line.trim_start_matches("main.pietto ").to_owned())
         .collect();
     for relation in relations {
@@ -392,11 +438,11 @@ fn every_repository_file_has_its_lineage_as_a_project() {
         let project = project_lineage(&format!("file{position}"), &[("main.pietto", &text)], None);
         let relations = match project.document.body {
             Body::Relations(relations) if project.exit_code == 0 => relations,
-            _ if project.refusal.is_some() => {
+            _ if !project.refusals.is_empty() => {
                 failures.push(format!(
                     "{}: project: {:?}",
                     path.display(),
-                    project.refusal
+                    project.refusals
                 ));
                 continue;
             }
@@ -791,6 +837,69 @@ query twice:\n    let x:\n        from pair\n        select:\n            s = id
         "  s <- computed: orders.id via relation_let x, upstream pair, upstream pair",
     ] {
         assert!(text.lines().any(|found| found == line), "{line}\n{text}");
+    }
+}
+
+/// EXCEPT keeps rows of its first operand: a column of another operand is no value, and what
+/// decides that operand's values decides rows.
+#[test]
+fn an_except_column_reads_the_first_operand_alone() {
+    let text = format!(
+        "{ORDERS}\nquery ranked:\n    from orders\n    select:\n        id = row_number() window(order by amount)\n\nquery left_over:\n    except all:\n        from customer_ids\n        from ranked\n        from orders_ids\n\nquery customer_ids:\n    from customers\n    select:\n        id\n\nquery orders_ids:\n    from orders\n    select:\n        id = customer_id\n"
+    );
+    let relations = project_relations("except", &text);
+    let left = relation(&relations, "left_over");
+    assert_eq!(
+        values(left, "id"),
+        [(
+            "identity".to_owned(),
+            None,
+            Some("customers.id".to_owned()),
+            vec!["upstream customer_ids".to_owned()]
+        )]
+    );
+    assert!(left.outputs[0].rows.is_empty());
+    let rows: Vec<String> = (left.rows.iter())
+        .map(|row| {
+            format!(
+                "{} {}.{}",
+                row.role.value(),
+                row.leaf.source,
+                row.leaf.field
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            "set_branch customers.id",
+            "window_order orders.amount",
+            "set_branch orders.customer_id"
+        ]
+    );
+}
+
+/// An operation on a collected list reads the list, whichever of its fields it names.
+#[test]
+fn a_list_operation_reads_the_whole_list() {
+    let text = format!(
+        "{ORDERS}\nquery parent:\n    let recent:\n        from orders\n        select:\n            id\n            amount\n        order by customer_id\n    from customers\n    select:\n        id\n        nested = collect recent\n\nquery result:\n    from parent\n    select:\n        n = len(parent.nested)\n        total = sum(o.amount for o in parent.nested if o.id > 1)\n        found = any(o.amount > 1 for o in parent.nested)\n"
+    );
+    let relations = project_relations("lists", &text);
+    let result = relation(&relations, "result");
+    for output in &result.outputs {
+        let leaves: Vec<&str> = (output.values.iter())
+            .filter_map(|value| value.leaf.as_deref())
+            .map(|leaf| leaf.field.as_str())
+            .collect();
+        assert_eq!(leaves, ["id", "amount"], "{:?}", output.name);
+        let [order] = output.rows.as_slice() else {
+            panic!("{:?}", output.name)
+        };
+        assert_eq!(
+            (order.role, order.leaf.field.as_str()),
+            (Role::Order, "customer_id")
+        );
     }
 }
 

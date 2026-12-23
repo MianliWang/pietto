@@ -6,21 +6,25 @@
 //! rewrite `any` tests, asof JOINs and two-argument `max` and `min`; walking them would report
 //! the rewrites.) [`ProjectFacts`] answers the builder's lookups from those scripts and the
 //! check's own resolutions: each module's import bindings of every kind, the source row facts
-//! and the package compilation's coordinates.
+//! and the package compilation's coordinates. [`AuthoredLineage`] gives emission the source fields
+//! of each output of the same lineage, which checks them against each verified plan.
 #![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use indexmap::IndexSet;
 use pietto_ast::ast_nodes::{Ast, Id, Node, Script};
 use pietto_diag::errors::StrOrPath;
+pub use pietto_metadata::_metadata::lineage::{Field, FieldSet, Relation};
 use pietto_metadata::_metadata::lineage::{
-    Found, Incomplete, Leaf, LineageBuilder, LineageFacts, Namespace, Package, Place, Relation,
+    FieldSets, Found, Incomplete, Leaf, LineageBuilder, LineageFacts, Namespace, Package, Place,
     script_lookup,
 };
+pub use pietto_metadata::_metadata::lineage_document::{Body, Physical};
 use pietto_metadata::_metadata::lineage_document::{
-    Body, LineageDocument, cli_error, incomplete_message, readers,
+    LineageDocument, cli_error, incomplete_message, readers,
 };
 use pietto_project_core::_project::model::{
     ProjectInput, ProjectParseCheckResult, ProjectSymbolKind, ProjectSymbolNamespace,
@@ -35,6 +39,7 @@ use pietto_project_core::_project::module_catalog::{
 use pietto_project_core::_project::module_package_compilation::ProjectPackageCompilation;
 use pietto_project_core::_project::project_completed_semantics::ProjectConcreteCompletedSemanticResult;
 use pietto_project_core::_project::trusted_source::ProjectSource;
+use pietto_semantic::semantic::data_rules::without_checks;
 use pietto_syntax::parser_api::parse_source;
 use pyvalue::PyStr;
 
@@ -55,14 +60,14 @@ type Import = (
 type Authored = (Vec<(PyStr, Id<Script>)>, HashMap<PyStr, Vec<Import>>);
 
 /// The lookups of one checked project.
-pub struct ProjectFacts<'a> {
-    ast: &'a Ast,
+pub struct ProjectFacts {
+    ast: Arc<Ast>,
     /// Each module's authored script and its place.
     modules: HashMap<PyStr, (Id<Script>, Place)>,
     /// Each module's resolved imports of every kind, defs and relationships included.
     imports: HashMap<PyStr, Vec<Import>>,
     /// Each source's fields by declaring module and name.
-    sources: HashMap<(PyStr, String), Vec<String>>,
+    sources: HashMap<(PyStr, String), Arc<IndexSet<String>>>,
 }
 
 fn package_of(
@@ -123,6 +128,8 @@ fn authored_modules(
             .ast
             .ok_or_else(|| defect(format!("parse of {}", lossy(path))))?;
         let script = script.rebased(ast.append(result.nodes));
+        // As the check reads it: a check block is no relation.
+        let script = without_checks(ast, script);
         scripts.push((path.clone(), script));
     }
     let inputs: Vec<_> = scripts
@@ -177,9 +184,9 @@ fn authored_modules(
     Ok((scripts, imports))
 }
 
-impl<'a> ProjectFacts<'a> {
+impl ProjectFacts {
     fn new(
-        ast: &'a Ast,
+        ast: Arc<Ast>,
         completed: &ProjectConcreteCompletedSemanticResult,
         scripts: Vec<(PyStr, Id<Script>)>,
         imports: HashMap<PyStr, Vec<Import>>,
@@ -215,7 +222,7 @@ impl<'a> ProjectFacts<'a> {
                             fact.owner.identity.module_path.clone(),
                             fact.owner.identity.declared_name.clone(),
                         ),
-                        schema.fields.keys().cloned().collect(),
+                        Arc::new(schema.fields.keys().cloned().collect()),
                     );
                 }
             }
@@ -231,7 +238,7 @@ impl<'a> ProjectFacts<'a> {
     fn local(&self, module: &PyStr, namespace: Namespace, name: &str) -> Option<Found> {
         let (script, place) = self.modules.get(module)?;
         Some(Found {
-            node: script_lookup(self.ast, *script, namespace, name)?,
+            node: script_lookup(&self.ast, *script, namespace, name)?,
             place: place.clone(),
         })
     }
@@ -247,7 +254,7 @@ fn admits(namespace: Namespace, symbol: ProjectSymbolNamespace, kind: ProjectSym
     }
 }
 
-impl LineageFacts for ProjectFacts<'_> {
+impl LineageFacts for ProjectFacts {
     fn lookup(&self, module: &Place, namespace: Namespace, name: &str) -> Option<Found> {
         let path = module.module.as_ref()?;
         if let Some(found) = self.local(path, namespace, name) {
@@ -263,21 +270,83 @@ impl LineageFacts for ProjectFacts<'_> {
         self.local(target, namespace, declared)
     }
 
-    fn source_fields(&self, source: &Found) -> Option<Vec<String>> {
+    fn source_fields(&self, source: &Found) -> Option<Arc<IndexSet<String>>> {
         let module = source.place.module.clone()?;
         let name = self.ast.node(source.node).text_field("name")?.to_owned();
         self.sources.get(&(module, name)).cloned()
     }
 }
 
+/// The source fields that each output of one checked project's tables and queries reads, by the
+/// authored lineage, each relation's built when it is asked for: what emission compares its
+/// verified plans with.
+pub struct AuthoredLineage {
+    facts: ProjectFacts,
+    built: Mutex<FieldSets>,
+}
+
+impl AuthoredLineage {
+    /// Over the check's own opened text, `parsed`, and its resolutions, `completed`.
+    ///
+    /// # Errors
+    /// [`Incomplete`] when a module's bytes or bindings are not what the check had: a defect.
+    pub fn new(
+        parsed: &ProjectParseCheckResult,
+        completed: &ProjectConcreteCompletedSemanticResult,
+    ) -> Result<Self, Incomplete> {
+        let mut ast = Ast::new();
+        let (scripts, imports) = authored_modules(&mut ast, parsed)?;
+        Ok(Self {
+            facts: ProjectFacts::new(Arc::new(ast), completed, scripts, imports),
+            built: Mutex::default(),
+        })
+    }
+
+    /// The table or query `name` of `module`, with the [`Relation::outputs`]' `fields`.
+    ///
+    /// # Errors
+    /// [`Incomplete`] when a read cannot be placed: a defect.
+    pub fn relation(&self, module: &PyStr, name: &str) -> Result<Arc<Relation>, Incomplete> {
+        let Some(found) = self.facts.local(module, Namespace::Relation, name) else {
+            return Err(Incomplete(format!("the declaration of {name}")));
+        };
+        let mut built = self.built();
+        let kept = std::mem::take(&mut *built);
+        let mut builder = LineageBuilder::field_sets(&self.facts.ast, &self.facts, kept);
+        let relation = builder.relation(found.node, &found.place);
+        *built = builder.into_field_sets();
+        relation
+    }
+
+    /// The number of a source field in the [`FieldSet`]s; `None` when no relation built reads it.
+    pub fn number(&self, field: &Field) -> Option<usize> {
+        self.built().number(field)
+    }
+
+    fn built(&self) -> MutexGuard<'_, FieldSets> {
+        self.built.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// One CLI error of a refused lineage: its kind, message and path.
+pub type Refusal = (String, PyStr, Option<PyStr>);
+
+/// Reads an emission contract over the checked project: the physical column of each source field
+/// it maps, or its input errors.
+pub type ContractReader<'a> = &'a dyn Fn(
+    &Ast,
+    &Arc<ProjectConcreteCompletedSemanticResult>,
+    &ProjectParseCheckResult,
+) -> Result<Physical, Vec<Refusal>>;
+
 /// The result of `explain --lineage --project`: the document, the exit code, the check's own
-/// diagnostics and errors for the text form, and a refusal of the command line or of the builder
-/// (its CLI error kind and message).
+/// diagnostics and errors for the text form, and the refusals of the command line, of the
+/// emission contract or of the builder.
 pub struct ProjectLineage {
     pub exit_code: i64,
     pub document: LineageDocument,
     pub check: Arc<ProjectRelationColumnsResult>,
-    pub refusal: Option<(String, String)>,
+    pub refusals: Vec<Refusal>,
 }
 
 fn failed(result: Arc<ProjectRelationColumnsResult>) -> ProjectLineage {
@@ -285,7 +354,7 @@ fn failed(result: Arc<ProjectRelationColumnsResult>) -> ProjectLineage {
         exit_code: result.exit_code,
         document: document(&result, Body::Failed),
         check: result,
-        refusal: None,
+        refusals: Vec::new(),
     }
 }
 
@@ -306,15 +375,18 @@ fn document(result: &ProjectRelationColumnsResult, body: Body) -> LineageDocumen
             .collect(),
         body,
         ids: HashMap::new(),
+        physical: None,
     }
 }
 
 /// The lineage of a project: its root package's tables and queries, or those of `module`; with
-/// `uses` (`SOURCE.FIELD`), every reader of that field in the whole tree.
+/// `uses` (`SOURCE.FIELD`), every reader of that field in the whole tree. With `contract`, each
+/// source field has the physical column the contract maps it to.
 pub fn build_project_lineage(
     root: &Path,
     module: Option<&PyStr>,
     uses: Option<&str>,
+    contract: Option<ContractReader<'_>>,
 ) -> ProjectLineage {
     let (mut ast, completed, parsed, diagnostics, related) = match checked_project(root) {
         Ok(checked) => checked,
@@ -322,15 +394,20 @@ pub fn build_project_lineage(
     };
     let ok =
         crate::_project_explain::relation_columns::_result(0, &diagnostics, &related, &[], None);
-    let refusal = |kind: &str, message: String| ProjectLineage {
+    let refused = |refusals: Vec<Refusal>| ProjectLineage {
         exit_code: 2,
         document: LineageDocument {
-            cli_errors: vec![cli_error(kind, &message)],
+            cli_errors: refusals
+                .iter()
+                .map(|(kind, message, path)| cli_error(kind, message, path.as_ref()))
+                .collect(),
             ..document(&ok, Body::Failed)
         },
         check: Arc::clone(&ok),
-        refusal: Some((kind.to_owned(), message)),
+        refusals,
     };
+    let refusal =
+        |kind: &str, message: String| refused(vec![(kind.to_owned(), message.into(), None)]);
     let refuse = |message: String| refusal("usage", message);
     let semantic = &completed.semantic_result;
     if let Some(module) = module
@@ -341,6 +418,11 @@ pub fn build_project_lineage(
             String::from_utf8_lossy(module.as_surrogatepass_bytes())
         ));
     }
+    let physical = match contract.map(|read| read(&ast, &completed, &parsed)) {
+        None => None,
+        Some(Ok(physical)) => Some(physical),
+        Some(Err(refusals)) => return refused(refusals),
+    };
     let (scripts, imports) = match authored_modules(&mut ast, &parsed) {
         Ok(found) => found,
         Err(incomplete) => {
@@ -350,7 +432,8 @@ pub fn build_project_lineage(
             );
         }
     };
-    let facts = ProjectFacts::new(&ast, &completed, scripts, imports);
+    let ast = Arc::new(ast);
+    let facts = ProjectFacts::new(Arc::clone(&ast), &completed, scripts, imports);
     let compilation = parsed.package_compilation.as_deref();
     let root_package = |path: &PyStr| {
         pietto_project_core::_project::module_package_compilation::_dependency_package(
@@ -455,10 +538,11 @@ pub fn build_project_lineage(
             exit_code: 0,
             document: LineageDocument {
                 ids: builder.ids(),
+                physical,
                 ..document(&ok, body)
             },
             check: Arc::clone(&ok),
-            refusal: None,
+            refusals: Vec::new(),
         },
         Err(incomplete) => refusal(
             "internal_lineage_incomplete",

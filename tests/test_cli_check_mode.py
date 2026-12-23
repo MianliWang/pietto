@@ -29,8 +29,8 @@ USAGE = (
 EXPLAIN_USAGE = (
     "usage: pietto explain [-h] [--project PROJECT]"
     " [--format {text,json,openlineage}] [--check-mode {loose,checked,strict}]"
-    " [--set NAME=VALUE] [--lineage] [--module MODULE] [--uses SOURCE.FIELD]"
-    " [path]\npietto explain: error: --check-mode and --project are mutually"
+    " [--set NAME=VALUE] [--lineage] [--module MODULE]"
+    " [--emission-contract FILE] [--uses SOURCE.FIELD] [path]\npietto explain: error: --check-mode and --project are mutually"
     " exclusive\n"
 )
 

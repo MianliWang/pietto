@@ -167,7 +167,7 @@ fn sources(
         ));
         return Vec::new();
     };
-    let target = contract::contract_header(doc, &mut errors);
+    let target = contract::contract_header(doc, contract::server_family, &mut errors);
     if errors.is_empty()
         && !target.is_some_and(|target| {
             contract::is_str(contract::member(target, "family"), "postgres")
