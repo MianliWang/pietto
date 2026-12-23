@@ -22,7 +22,10 @@ from _pietto_sql_emission_document import (
 
 def _fixed_payload(tag, value):
     if value is None:
-        _need(tag in {"Bool", "Int", "Float", "Text", "Date", "Timestamp", "UUID"})
+        _need(
+            tag
+            in {"Bool", "Int", "Decimal", "Float", "Text", "Date", "Timestamp", "UUID"}
+        )
         return None
     if tag == "Bool":
         _need(type(value) is bool)

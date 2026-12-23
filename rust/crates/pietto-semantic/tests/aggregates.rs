@@ -101,6 +101,7 @@ fn vt(name: &str, kind: TypeKind) -> Arc<ValueType> {
         }),
         nullability: EffectiveNullability::Nullable,
         kind: ValueTypeKind::Known,
+        digits: Default::default(),
     })
 }
 

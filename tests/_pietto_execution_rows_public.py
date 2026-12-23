@@ -356,6 +356,15 @@ MYSQL_SUMS = {
 }
 
 
+# Rows (id, money, whole) of a DECIMAL(12, 2) and a DECIMAL(12, 0). MySQL's hash join
+# compares them in DECIMAL(12, 2) and clamps 25000000000 to its largest value, which
+# the first table stores and the second does not.
+MYSQL_EQUALITIES = {
+    "stored": "(1,9999999999.99,25000000000),(2,7.00,7),(3,0.50,1),(4,NULL,NULL)",
+    "absent": "(1,1.25,25000000000),(2,7.00,7),(3,0.50,1),(4,NULL,NULL)",
+}
+
+
 def numeric_windows(target: str, variant: str) -> tuple[str, dict]:
     import _pietto_sql_emission as emission
 
@@ -421,9 +430,12 @@ query result:
 
 
 _LARGE = "1" + "0" * 308 + ".0"
-# A Float failure on each server: the clauses that fail, the SQLSTATE and the
-# detail, None where another failure that the statement records has the same
-# SQLSTATE. The rows hold the ratios -1.5, 2.5, None, None and 0.0.
+# The fifth power of 9999999.99 has 45 digits.
+_PAST = "amount * amount * amount * amount * amount"
+# A Float failure, or a Decimal past its type, on each server: the clauses that
+# fail, the SQLSTATE and the detail, None where another failure that the
+# statement records has the same SQLSTATE. The rows hold the ratios -1.5, 2.5,
+# None, None and 0.0.
 FLOAT_FAILURES: dict[str, dict[str, tuple[str, str, str | None]]] = {
     "postgres": {
         "zero": ("select r = 1.0 / ratio", "22012", "float_division_by_zero"),
@@ -447,6 +459,8 @@ FLOAT_FAILURES: dict[str, dict[str, tuple[str, str, str | None]]] = {
         ),
         # The view computes `rid` by an Int division.
         "view": ("select r = 1.0 / ratio", "22012", None),
+        "decimal": (f"select r = {_PAST}", "22003", "decimal_overflow"),
+        "decimal_beside_int": (f"select r = {_PAST}, q = rid + 1", "22003", None),
     },
     "mysql": {
         "zero": ("select r = 1.0 / ratio", "22003", "float_division_by_zero"),
@@ -459,6 +473,11 @@ FLOAT_FAILURES: dict[str, dict[str, tuple[str, str, str | None]]] = {
             f"where rid == 1\n    select r = ratio / {_LARGE} / {_LARGE}, q = rid + 1",
             "22003",
             "float_underflow",
+        ),
+        "decimal": (
+            f"select r = {_PAST}, q = rid + 1",
+            "22003",
+            "decimal_overflow",
         ),
     },
 }
@@ -566,6 +585,11 @@ def case_names(target: str) -> tuple[tuple[str, str], ...]:
                 )
             )
             + tuple(("decimal_sum", variant) for variant in MYSQL_SUMS)
+            + tuple(
+                ("decimal_equality", f"{form}_{rows}")
+                for form in ("join", "in")
+                for rows in MYSQL_EQUALITIES
+            )
             + tuple(
                 ("analytics", variant)
                 for variant in (
@@ -743,6 +767,10 @@ query minimum:
                 nullable=variant != "carry",
                 relation="amount_" + variant,
             )
+            files = {"main.pietto": source}
+            contract, policy = json.dumps(declaration), "preserve_literals"
+        elif case == "decimal_equality":
+            source, declaration = emission.mysql_equality(variant)
             files = {"main.pietto": source}
             contract, policy = json.dumps(declaration), "preserve_literals"
         elif case == "R2_seven":
@@ -1163,6 +1191,14 @@ def run(directory: Path, *, python: Path, targets=("postgres", "mysql")) -> dict
                                 for i, value in enumerate(values)
                             )
                             manager(resource, f"INSERT INTO {table} VALUES {rows}")
+                    for variant, rows in MYSQL_EQUALITIES.items():
+                        table = "phase66.equality_" + variant
+                        manager(
+                            resource,
+                            f"CREATE TABLE {table} (id BIGINT PRIMARY KEY, "
+                            "money DECIMAL(12,2), whole DECIMAL(12,0))",
+                        )
+                        manager(resource, f"INSERT INTO {table} VALUES {rows}")
                     for name, kind in (
                         ("uuid_rows", "BINARY"),
                         ("uuid_wrong", "VARBINARY"),
@@ -1478,6 +1514,8 @@ def expected(target: str, case: str, variant: str, columns: list[dict]) -> tuple
     if case == "decimal_sum":
         value = MYSQL_SUMS[variant][-1]
         return [(None if value is None else Decimal(value),)], False
+    if case == "decimal_equality":
+        return [(2, 2)], False
     if case == "uuid_window":
         a, b, c = (UUID(int=i) for i in (1, 2, 3))
         if variant == "parameter":
@@ -1580,7 +1618,7 @@ def expected_schema(case: str, variant: str, columns: list[dict]) -> list[list[A
             ["units", "decimal128(8, 0)", True],
             ["tenths", "decimal128(9, 1)", True],
             ["tens", "decimal128(8, 0)", True],
-            ["cents", "decimal128(9, 2)", True],
+            ["cents", "decimal128(37, 30)", True],
             ["nearest", "double", True],
             ["lower_tie", "double", False],
             ["upper_tie", "double", False],
@@ -1594,8 +1632,8 @@ def expected_schema(case: str, variant: str, columns: list[dict]) -> list[list[A
             ["adjusted", "decimal128(22, 2)", True],
             ["credit", "decimal128(9, 2)", True],
             ["debit", "decimal128(9, 2)", True],
-            ["twice", "decimal128(29, 2)", True],
-            ["more", "decimal128(23, 2)", True],
+            ["twice", "decimal128(10, 2)", True],
+            ["more", "decimal128(10, 2)", True],
         ]
     if case == "limited_shift":
         return [["d", "date32[day]", False], ["moved", "date32[day]", False]]
@@ -1704,6 +1742,8 @@ def expected_schema(case: str, variant: str, columns: list[dict]) -> list[list[A
         precision, scale, _, _ = MYSQL_SUMS[variant]
         width = 128 if precision <= 16 else 256
         return [["total", f"decimal{width}({precision + 22}, {scale})", True]]
+    if case == "decimal_equality":
+        return [["id", "int64", False], ["partner", "int64", False]]
     if case == "uuid_window":
         if variant == "parameter":
             return [
@@ -1793,6 +1833,7 @@ def judge_target(target: str, facts: dict) -> dict[str, Any]:
             in {
                 "uuid_window",
                 "decimal_sum",
+                "decimal_equality",
                 "fractions",
                 "numeric_windows",
                 "float_division",

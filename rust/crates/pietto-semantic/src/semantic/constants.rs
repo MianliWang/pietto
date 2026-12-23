@@ -683,10 +683,19 @@ pub fn substitute_constants(
             && let Some((type_name, value, one)) = values.get(&ast.get(name).name)
         {
             let span = ast.get(name).span.clone();
-            if *one {
-                return literal(ast, value.clone(), &span).raw();
+            let read = if *one {
+                literal(ast, value.clone(), &span)
+            } else {
+                _expression(ast, type_name, value, &span)
+            };
+            let literal = match read {
+                Expr::UnaryExpr(unary) => ast.get(unary).operand,
+                read => read,
+            };
+            if let Expr::LiteralExpr(literal) = literal {
+                ast.mark_constant_read(literal);
             }
-            return _expression(ast, type_name, value, &span).raw();
+            return read.raw();
         }
         rebuilt
     };

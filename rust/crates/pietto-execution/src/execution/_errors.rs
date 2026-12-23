@@ -764,17 +764,38 @@ const VIEW_SOURCE_ERROR: (&str, &str) = (
     "ViewSourceError",
 );
 
-/// `_DUCKDB_GUARDS` (py 204): the detail word of a checked DuckDB operation's error, keyed
-/// by its exception class name and `args` (a batch read raises it as `OSError`).
+/// `_DUCKDB_GUARDS` (py 204): the detail word of a checked DuckDB `Float` operation's error, or of
+/// DuckDB's own error for a `Decimal` past its type, keyed by its exception class name and `args`
+/// (a batch read raises it as `OSError`).
 fn _duckdb_guard(name: &str, args: &[Option<String>]) -> Option<&'static str> {
     use pietto_emit::_project::project_duckdb_sql::{
         FLOAT_OVERFLOW, FLOAT_QUOTIENT_UNDERFLOW, FLOAT_UNDERFLOW, FLOAT_ZERO_DIVISOR,
     };
     use pietto_sql::sql::failures::DATE_OUT_OF_RANGE;
-    if !matches!(name, "InvalidInputException" | "OSError") {
+    let raised = |class: &str| name == class || name == "OSError";
+    let [Some(text)] = args else { return None };
+    let out_of_range =
+        |text: &str| text.starts_with("Overflow in ") && text.contains(" of DECIMAL(");
+    let conversion = |text: &str| {
+        text.starts_with("Casting value \"")
+            && text.contains(" to type DECIMAL(")
+            && text.contains(") failed: value is out of range!")
+            || text.starts_with("Could not cast value ") && text.contains(" to DECIMAL(")
+    };
+    if raised("OutOfRangeException")
+        && text
+            .strip_prefix("Out of Range Error: ")
+            .is_some_and(out_of_range)
+        || raised("ConversionException")
+            && text
+                .strip_prefix("Conversion Error: ")
+                .is_some_and(conversion)
+    {
+        return Some("decimal_overflow");
+    }
+    if !raised("InvalidInputException") {
         return None;
     }
-    let [Some(text)] = args else { return None };
     let text = text.strip_prefix("Invalid Input Error: ")?;
     if text == FLOAT_OVERFLOW {
         Some("float_overflow")
@@ -1468,9 +1489,9 @@ pub fn native_word(error: &Raised) -> Option<String> {
 /// those that the evidence of the statement's requirements records, else `None`. PostgreSQL gives
 /// one SQLSTATE and a translated message to several kinds, and `computing` says that a source of
 /// the statement can raise them too. MySQL's error 1690 quotes what failed: one of Pietto's
-/// guards, the first shared by an `Int` sum and an underflow, or a DOUBLE operation; any other
-/// `Int` operation quotes itself. A Date outside its range fails by a guard on both servers, and an
-/// `lpad` past the server's limit by another; PostgreSQL's error quotes its text.
+/// guards, the first shared by an `Int` sum and an underflow, or a DOUBLE or DECIMAL value; any
+/// other `Int` operation quotes itself. A Date outside its range fails by a guard on both servers,
+/// and an `lpad` past the server's limit by another; PostgreSQL's error quotes its text.
 pub fn numeric_word(
     error: &Raised,
     evidence: &[(&str, &str)],
@@ -1497,6 +1518,8 @@ pub fn numeric_word(
             &[DIVISION]
         } else if failed == mysql_raised(MYSQL_LPAD_RESULT_LIMIT) {
             &[PACKET]
+        } else if failed.starts_with("DECIMAL value is out of range in '") {
+            &[DECIMAL]
         } else if failed == mysql_raised(MYSQL_FLOAT_UNDERFLOW) {
             &[INT, UNDERFLOW]
         } else if failed.starts_with("DOUBLE value is out of range in '") {
@@ -1535,6 +1558,7 @@ pub fn numeric_word(
         // The kind that shares 22003 with an `Int` overflow is the smallest `Int` by -1.
         INT_DIVISION if !kinds.contains(&INT) => Some("int_division_by_zero"),
         PACKET => Some("lpad_result_limit_exceeded"),
+        DECIMAL => Some("decimal_overflow"),
         _ => None,
     }
 }

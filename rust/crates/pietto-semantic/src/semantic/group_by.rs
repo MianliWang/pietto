@@ -203,6 +203,7 @@ pub fn _unknown_row_field(name: &str) -> std::sync::Arc<crate::semantic::model::
         nullability: crate::semantic::model::EffectiveNullability::Unknown,
         definition: None,
         elements: None,
+        digits: Default::default(),
     })
 }
 
@@ -570,6 +571,7 @@ pub fn project_grouped_schema(
                             nullability: value_type.nullability,
                             definition: None,
                             elements: None,
+                            digits: value_type.digits,
                         }),
                     );
                 }
@@ -823,6 +825,7 @@ pub fn _resolve_group_keys(
                 nullability: typed.nullability,
                 definition: None,
                 elements: None,
+                digits: typed.digits,
             }));
         }
         let Some(identity) = identity else {
@@ -996,6 +999,7 @@ pub fn _aggregate_output_field(
                 nullability: COUNT_VALUE_TYPE.nullability,
                 definition: None,
                 elements: None,
+                digits: Default::default(),
             })),
             diagnostics,
             true,
@@ -1148,6 +1152,7 @@ pub fn _aggregate_output_field(
             nullability: value_type.nullability,
             definition: None,
             elements: None,
+            digits: value_type.digits,
         })),
         diagnostics,
         true,
@@ -1252,6 +1257,7 @@ pub fn composed_aggregate_output_field(
             nullability: value_type.nullability,
             definition: None,
             elements: None,
+            digits: value_type.digits,
         })),
         diagnostics,
         true,
@@ -2123,6 +2129,7 @@ pub static _UNKNOWN_TYPE: LazyLock<Arc<ValueType>> = LazyLock::new(|| {
         resolved_type: _UNKNOWN_RESOLVED_TYPE.clone(),
         nullability: EffectiveNullability::Unknown,
         kind: ValueTypeKind::Unknown,
+        digits: Default::default(),
     })
 });
 
@@ -2207,6 +2214,7 @@ pub fn _builtin_type(name: &str) -> Arc<ValueType> {
         }),
         nullability: EffectiveNullability::Unknown,
         kind: ValueTypeKind::Known,
+        digits: Default::default(),
     })
 }
 

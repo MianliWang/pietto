@@ -59,6 +59,17 @@ fn oracle_diagnostics_text(value: &pyvalue::json::Value) -> String {
         .collect()
 }
 
+/// `text` without the digits of its Decimal types, which the dump predates.
+fn without_digits(text: &str) -> String {
+    let mut parts = text.split(", digits: Digits(");
+    let mut kept = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let end = if part.starts_with("None") { ")" } else { "}))" };
+        kept.push_str(part.split_once(end).expect("the end of the digits").1);
+    }
+    kept
+}
+
 #[test]
 fn build_ir_matches_the_oracle() {
     let dump = std::env::var_os("IRSQL_DUMP").map_or_else(|| fixture("ir.jsonl"), PathBuf::from);
@@ -100,7 +111,7 @@ fn build_ir_matches_the_oracle() {
             ),
             Err(error) => format!("raised {error:?}"),
         };
-        if actual == expected {
+        if without_digits(&actual) == without_digits(&expected) {
             matched += 1;
         } else {
             mismatches.push(format!("{id}\n--- oracle\n{expected}\n--- rust\n{actual}"));

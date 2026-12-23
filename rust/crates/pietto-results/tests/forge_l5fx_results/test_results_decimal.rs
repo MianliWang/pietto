@@ -243,7 +243,8 @@ fn test_decimal_charge_uses_checked_width() {
 /// tests/test_results_decimal.py::test_decimal_product_and_sign_bind_exact_result_readers
 #[test]
 fn test_decimal_product_and_sign_bind_exact_result_readers() {
-    for (precision, scale) in [(9, 2), (46, 30)] {
+    // `amount * 2` has one integer digit more, and no more digits than 38 or its widest operand.
+    for (precision, scale, product) in [(9, 2, 10), (46, 30, 46)] {
         let columns = numbered(
             vec![
                 decimal_column("postgres", "amount", "renamed", precision, scale),
@@ -271,7 +272,7 @@ fn test_decimal_product_and_sign_bind_exact_result_readers() {
         let output = prepare_output(&artifact, None).expect("output");
         let mut observed: Vec<_> = columns.iter().map(|c| c.observation.clone()).collect();
         let wide = DecimalObservation {
-            precision: precision + 19,
+            precision: product,
             scale,
         };
         observed[0].decimal = Some(wide);
@@ -286,7 +287,7 @@ fn test_decimal_product_and_sign_bind_exact_result_readers() {
         .expect("bind");
         let bound = crate::forge::scalar(&producer.fields[0]);
         assert_eq!(bound.observation.decimal, Some(wide));
-        let digits = (precision + 19) as usize;
+        let digits = product as usize;
         let value = decimal_literal(&nines(digits), scale, 0, false);
         let exact = _value(&value, &bound.leaf(), false).expect("exact");
         assert_eq!(decimal_tuple(&exact), decimal_tuple(&value));

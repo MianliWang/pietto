@@ -68,9 +68,7 @@ blockers of a JOIN and the INNER JOIN below; the message, the JSON `suggestion`
 - PIE-B1003 `comparison_types_not_admitted` says that a `Date` or `Timestamp`
   compares with a `Text` literal that writes its value in full, and that a header
   parameter of the field's type stands in for any other literal beside a `Date` or
-  `Decimal` field, and PIE-B1005 `decimal_comparison_parameters_conflict` says
-  that a project compares only Decimals of one precision and scale. Each names the
-  single file for the rest.
+  `Decimal` field. It names the single file for the rest.
 - Each refusal of a FULL JOIN `on` says which `==` and `same_value` tests of fields
   the target takes, and names a key that is `None` where a test over one side fails and,
   for any other condition, a `union all`. For two types, which no project

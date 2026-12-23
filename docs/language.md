@@ -4602,16 +4602,11 @@ type instead).
 PostgreSQL project SQL writes a `Decimal(p, s)`, `Date`, `Timestamp` or `UUID` read as a
 placeholder in that carrier, `CAST($n AS pg_catalog.numeric(p,s))`,
 `pg_catalog.date`, `pg_catalog.timestamp` or `pg_catalog.uuid`, with no binding
-check of its own. The existing laws of each type apply unchanged: a `Decimal`
-parameter compares only with a `Decimal` of the same precision and scale
-(PIE-B1005 `decimal_comparison_parameters_conflict`). In a PostgreSQL project
-a Decimal parameter also admits a unary sign and, within the
-[precision limits](project-package.md#emission-rules), addition,
-subtraction and multiplication with an Int. Two Decimals can add or
-subtract with a parameter when their scales differ. The same-scale case
-and Decimal-by-Decimal multiplication with a parameter remain blocked
-(PIE-B1003 `decimal_operand_not_admitted`).
-A `Timestamp` value on PostgreSQL and MySQL, and a `UUID` value on PostgreSQL,
+check of its own. The existing laws of each type apply unchanged. In a
+PostgreSQL project a `Decimal` parameter compares with a `Decimal` of any
+precision and scale and with an `Int`, and takes a sign, `+`, `-` and `*` with
+either, with the types of [Decimal results](#decimal-results). A `Timestamp`
+value on PostgreSQL and MySQL, and a `UUID` value on PostgreSQL,
 carries its meaning only from a source field or, for a `Timestamp`, from a
 selected `now()`, so selecting such a parameter as an output, itself or in an
 expression such as `date_trunc("month", since)`, emits, compiles,
@@ -4633,9 +4628,10 @@ the operator that reads them.
 DuckDB project SQL writes a `Decimal(p, s)`, `Date` or `Timestamp` read as
 `CAST($n AS DECIMAL(p,s))`, `CAST($n AS DATE)` or `CAST($n AS TIMESTAMP)`.
 Direct projections and comparisons with a source field of the parameter's
-type are supported. Decimal comparisons require matching precision and
-scale. Precision can reach 38. `execute()` sends a `Decimal` value as its
-canonical text. A
+type are supported. A `Decimal` parameter also compares with a `Decimal` of
+another precision or scale and with an `Int`, where one type of at most 38
+digits holds both. Precision can reach 38. `execute()` sends a `Decimal`
+value as its canonical text. A
 `Text` literal beside a `Date` or `Timestamp` field, or in a staged block
 any value of those types, must spell one value of that type as a
 [top-level constant](#top-level-constants) does, and a number literal beside
@@ -4932,22 +4928,88 @@ and an alias of an enum as the enum for an aggregate argument too: with
 `count` of a `Status` field is (`got Phase (Status)`), and a `Phase` field compares
 with a `Status` field.
 
-A `Decimal` multiplied by an `Int`, in either order, keeps the Decimal's
-scale. Unary `+` and `-` keep its type, precision, scale and nullability.
-This also holds for aliases of these types. Single-file PostgreSQL and MySQL
-emit these expressions, including `sum(amount * n)` for a Decimal field
-`amount` and an Int field `n`. PostgreSQL projects require the qualified
-carrier rules in the [project guide](project-package.md#emission-rules):
-multiplication produces `Decimal(p + 19, s)` only when `p + 19 <= 65`, and
-a sign preserves `(p, s)`. MySQL projects keep the native precision for
-signed integer operands. A `BIGINT` field contributes 19 digits and an
-integer literal or parameter cast to `SIGNED` contributes 20. For example,
-if `amount` has type `Decimal(9, 2)`, `amount * 2` gives `Decimal(29, 2)`.
-Both targets reject precision above 65. MySQL also rejects scale above 30.
-Decimal/Float arithmetic remains PIE-S2105; this rule does not introduce a
-Decimal literal or a project Decimal division or average. These exact
-numeric rules, with those of `Int` below and in
-[Aggregates and grouping](#aggregates-and-grouping), freeze with `0.2.3`.
+<a id="decimal-results"></a>A computed `Decimal` has one type, the same in a
+single file and a project and on PostgreSQL, MySQL and DuckDB. Its digits and
+decimal places follow from those of the values that it reads. An `Int` value
+counts as `Decimal(19, 0)`. An `Int` literal written in the operation counts the
+digits that it writes: `1` is a `Decimal(1, 0)` and `100` a `Decimal(3, 0)`. A
+number that the operation reads by a name, from a `let`, a top-level constant or
+a column of an earlier relation, is an `Int` value of 19 digits like any other,
+so no value that `--set` gives changes a type.
+
+| Expression | Decimal places | Digits before the decimal point |
+| --- | --- | --- |
+| `a + b`, `a - b` | the most of the two | the most of the two, and one more |
+| `a * b` | those of both together | those of both together |
+| `+a`, `-a`, `abs(a)` | those of `a` | those of `a` |
+| `round(a, n)` | `n`, or 0 for a negative `n` | those of `a`, and one more when `n` is less than the decimal places of `a` |
+| `x if test else y`, `coalesce(a, b)`, `nullif(a, b)`, `max(a, b)`, `min(a, b)` | the most of the values | the most of the values |
+
+So with `amount: Decimal(12, 2)`, `amount + 1` is a `Decimal(13, 2)`,
+`amount * 2` a `Decimal(13, 2)`, `round(amount, 1)` a `Decimal(12, 1)` and
+`coalesce(amount, 0)` a `Decimal(12, 2)`. Nullability follows the usual rules,
+and an alias of a type counts as the type that it expands to. The values of a
+branch may mix `Decimal` and `Int`, and the result is a `Decimal`.
+
+A computed value has at most 38 digits, or as many as its widest operand when a
+field declares more. Where the table asks for more, the type keeps the decimal
+places and has that many digits, and a value that does not fit fails the
+statement with PIE-R3003 `decimal_overflow`. No value is ever clamped, wrapped
+or rounded to fit. With `price`, `discount` and `tax` of `Decimal(15, 2)`,
+`price * (1 - discount)` is a `Decimal(31, 4)`, and
+`price * (1 - discount) * (1 + tax)`, which could need 47 digits, a
+`Decimal(38, 6)` that fails only for a value of more than 38. An operation
+whose decimal places alone pass the limit is PIE-S2116: round an operand first,
+as in `round(price * discount, 2) * rate`.
+
+SQL converts a selected value of this kind to its type: in a single file
+`amount + 1` is `CAST("amount" + 1 AS pg_catalog.numeric(13, 2))` on PostgreSQL
+and ``CAST(`amount` + 1 AS DECIMAL(13, 2))`` on MySQL, so every client reads the
+same digits. A stored column that has its declared type needs no conversion, and
+a value that reads a bare `Decimal` field, which declares no digits, keeps the
+target's own type.
+
+MySQL's `CAST` would clamp a value that is too wide, so MySQL SQL converts a
+value that may be with `JSON_VALUE(CAST(price * rate AS JSON), '$' RETURNING
+DECIMAL(38, 4) ERROR ON ERROR)`, which reads it once, keeps every digit and
+raises error 1690 past the type. Over 1,000,000 rows of MySQL 8.4.12, `max` of
+such a product took 0.61 s, and 0.36 s without the conversion. MySQL also holds
+at most 30 decimal places, and it drops decimal places without an error from a
+`+`, `-` or `*` whose digits fill more than nine groups of nine. Both are
+refused: PIE-B1000 in a single file, and in a project PIE-B1002
+`decimal_scale_limit_exceeded` and PIE-B1004 `decimal_digits_limit_exceeded`.
+
+MySQL may also compare two exact numbers of different digits in a type that does
+not hold both, or round one to the digits of the other's index, and then finds
+two unlike values equal, in a JOIN as in `in` over a query and `any(...)`. MySQL
+SQL therefore writes such an `==`, `!=`, `in` or `same_value`, and an inclusive
+chain, in a form that keeps the values apart:
+
+- a project reads the side with fewer decimal places in the type that holds both,
+  ``CAST(`o`.`id` AS DECIMAL(21, 2)) = `p`.`price` ``;
+- a single file adds the two bounds, which MySQL does not round:
+  `a = b AND a <= b AND a >= b`. MySQL may still warn (1264) of a value that it
+  rounded, and with its optimizer switch `batched_key_access`, which is off by
+  default, it can drop the bounds and still find unlike values of two such
+  `Decimal` types equal. A computed side has the bounds also where its Pietto
+  type would hold both values, as `coalesce(price, bound)` with a constant
+  `bound: Int = 5`, to which MySQL gives fewer digits. A test that MySQL answers
+  from no index or hash stays `a = b`: the condition of a conditional, an
+  argument, or a test that is compared itself, as in `1 if a == b else 0`.
+
+Where no type of 65 digits holds both sides, as for a `Decimal(38, 0)` beside a
+`Decimal(38, 30)`, the project's side has 65 digits. The result stays exact, but
+MySQL warns of a value past them, and `mysql_rows` fails for a warning, with
+`MYSQL_PROTOCOL_STATUS`. Beside a `Decimal(65, 30)` even that type could make two
+values equal, so a project refuses the equality with
+`decimal_digits_limit_exceeded`.
+
+Comparisons, inclusive chains and `in` lists compare `Decimal` values of any
+digits with each other, with `Int` values and with `Int` literals, exactly. A
+DuckDB project compares two such values where one type of at most 38 digits
+holds both. `Decimal` with `Float` remains PIE-S2105, and so does a literal
+with a decimal point beside a `Decimal` in arithmetic. A project does not emit
+the division or the average of a `Decimal` yet.
 
 `/` follows SQL division. `Int / Int` is an `Int` truncated toward zero (`7 /
 2` is `3`, `-7 / 2` is `-3`): PostgreSQL emits `a / b`, and MySQL, whose `/`
@@ -5276,7 +5338,7 @@ PostgreSQL and MySQL convert `Int` to `Decimal` and either to `Float` where
 they need one type: with a `Float` field `fl`, `(None + d) + 1.5` and
 `(None + n) if b else 1.5` are a `Float`, `coalesce(None + d, n)` is a
 `Decimal` and `sign(None + fl)` an `Int`, while `d + 1.5`,
-`n if b else 1.5`, `coalesce(d, n)` and `sign(fl)` are refused. The remaining
+`n if b else 1.5`, `coalesce(d, fl)` and `sign(fl)` are refused. The remaining
 operands that are not always null must satisfy `in` and `coalesce`'s original
 type rule, so `coalesce(d, None + n, fl)` and `d in (fl, None + n)` are refused as
 `coalesce(d, fl)` and `d in (fl, 1.5)` are. An always-null Float does not
@@ -5425,7 +5487,7 @@ that are one `DOUBLE` in more than one way.
 
 | Operands `a` and `b` | `a == b` | `a != b` |
 |---|---|---|
-| `Int` and `Decimal`; two `Decimal(p, s)` whose most digits before the point and most digits after it add up to more than the larger `p`; a `Decimal` that is computed or declared without `(p, s)`, beside another `Decimal` | `a = b AND a <= b AND a >= b` | `a < b OR a > b` |
+| `Int` and `Decimal`; two `Decimal(p, s)` whose most digits before the point and most digits after it add up to more than the larger `p`, or whose digits before the point differ but take as many bytes in MySQL; a `Decimal` declared without `(p, s)`, or a computed one that MySQL gives other digits than its [one type](#decimal-results), beside another `Decimal` | `a = b AND a <= b AND a >= b` | `a < b OR a > b` |
 | `Date` and `Timestamp` | `a = b AND CAST(a AS DATETIME(6)) = b` | `CAST(a AS DATETIME(6)) <> b` |
 | two `Timestamp` values, whose columns may keep different digits of a second | `a = b AND CAST(a AS DATETIME(6)) = CAST(b AS DATETIME(6))` | the second test with `<>` |
 | `Int`, `Decimal` or `Any` and `Float` | `CAST(a AS DOUBLE) = b`, and so every other test of the two | `CAST(a AS DOUBLE) <> b` |
@@ -5450,6 +5512,7 @@ as in `1 if a == b else 0`; there only the cast beside a `Float` stays. The firs
 test still uses an index of either column. Beside a `Float`, MySQL can use only
 an index of the `Float` column. PostgreSQL, SQLite and DuckDB lose no such test
 and keep one. A MySQL project compares a `Date` with a `Timestamp` as above and
+two exact numbers in [the type that holds both](#decimal-results), and
 refuses any other comparison of two types with PIE-B1003
 `comparison_types_not_admitted`.
 
@@ -5485,9 +5548,8 @@ not refused for its types when it does, as `amount in (2.5, None)` is not. A
 list with another operand of unknown type is not refused for its types. An
 EXPLICIT_MODULES
 project checks lists and `in` reads alike, and `emit-sql --project` and
-`compile_query` then refuse a `Decimal` with an `Int` in a query they otherwise
-emit with PIE-B1003 `membership_types_not_admitted`, as they refuse
-`amount == 1` with `comparison_types_not_admitted`.
+`compile_query` emit a `Decimal` with an `Int` there as they emit
+`amount == 1`.
 
 A comparison with `None` is never true: SQL evaluates `x = NULL`, `x <> NULL`
 and the ordering comparisons to NULL for every `x`. A comparison (`==`, `!=`,
@@ -5656,8 +5718,8 @@ written differently, such as `-0.0` and `0.0`), and `None` when either value is
 `(b if a < b else a) if b is not None else b` (`>` for `min`), without the
 `is not None` test when `b` is a literal, so SQL gets `CASE WHEN` and never
 `GREATEST`/`LEAST`, which skip a NULL on PostgreSQL. The two values must
-compare as for `<` and have one canonical type, as `coalesce`'s values and a
-conditional's branches do (PIE-S2104 `Invalid argument types for function
+compare as for `<` and have one canonical type, or be `Decimal` and `Int`, as
+`coalesce`'s values and a conditional's branches do (PIE-S2104 `Invalid argument types for function
 max: expected same canonical comparable type`): `Int`, `Decimal`, `Float`,
 `Text`, `Date`, `Timestamp`, `UUID` or `Bool` values of one type in a single
 file, so `max(n, 1.5)` with an `Int` field is refused where
@@ -6175,7 +6237,9 @@ select a computed expression, so `t = now()` beside `group by k` is PIE-S2319
 names a later query without `group by`), and an aggregate takes a direct
 field, so `max(now())` is PIE-S2315.
 
-`coalesce` requires at least two same-canonical-type arguments. D-12 permits
+`coalesce` requires at least two same-canonical-type arguments, among which
+`Decimal` and `Int` count as one type and give a `Decimal`
+([Decimal results](#decimal-results)). D-12 permits
 an always-null numeric argument of another numeric type;
 the remaining operands still follow this rule, and the result uses the widest
 numeric type as described above. Beside an argument of unknown type its
@@ -6237,10 +6301,11 @@ Monday) or `day` for Date values, and additionally `hour`, `minute` or
 `second` for Timestamp values; `check` admits `quarter`, `week` and `second`,
 which no target emits yet (see the calendar parts above). These calls
 preserve the operand's nullability.
-MySQL project SQL casts the rounded Decimal to its statically derived
-`DECIMAL(p, s)` so binding the digits argument keeps the same result
-width. For example, `round(price, 1)` on `Decimal(9, 2)` yields
-`Decimal(9, 1)`, allowing a carry to the next integer digit.
+A rounded `Decimal` has the type of [Decimal results](#decimal-results):
+`round(price, 1)` on `Decimal(9, 2)` yields `Decimal(9, 1)`, which leaves room
+for a carry to the next integer digit, and `round(price, 4)` yields
+`Decimal(11, 4)`, with zeros after the stored places. SQL converts it to that
+type.
 MySQL's ROUND of a DOUBLE follows the C library and may round a tie to even,
 so MySQL SQL rounds a Float as PostgreSQL SQL does, from its
 integer part: `CASE WHEN ABS(x - TRUNCATE(x, 0)) >= 0.5 THEN TRUNCATE(x, 0) +
@@ -6453,7 +6518,9 @@ bound, such as a forward reference to a later `let` binding.
 Selected project SQL admits this closed Q1 surface only when every operand has
 an established carrier. A conditional emits `CASE WHEN condition THEN
 when_true ELSE when_false END`: NULL conditions take the else branch, and the
-two value branches require the same canonical type and physical realization.
+two value branches require the same canonical type and physical realization, or
+are `Decimal` and `Int` values that SQL converts to
+[one type](#decimal-results).
 For `--literal-policy bind-safe`, its parameter uses follow that rendered order
 (condition, true branch, false branch), not source-tree operand storage order;
 the SQL bytes must be consumed with the artifact's `fixed_values` and
@@ -7867,10 +7934,10 @@ each of these passes `check` instead: the same algebra over fields alone,
 `sum(p - p * d)`; a `def` over the fields, `def net(p: Decimal, d: Decimal)
 -> Decimal: return p - p * d` with `sum(net(p, d))`; or `rev = p * (1 - d)`
 selected in one query and `sum(rev)` in another that reads it with `from`.
-Single files emit all three; PostgreSQL projects emit the third and refuse
-the first two with PIE-B1004 `decimal_aggregate_range_proof_missing`, and
-MySQL projects refuse all three with PIE-B1003
-`decimal_operand_not_admitted`. The message names the first two
+Single files emit all three; PostgreSQL projects emit the third, DuckDB
+projects the first two (the third is PIE-B1003 `aggregate_not_admitted`), and
+the other forms in a project are PIE-B1004
+`decimal_aggregate_range_proof_missing`. The message names the first two
 ways only for such algebra; for another argument with a type, such as
 `sum(qty / 2)` or `sum(len(name) * 2)`, it names the staged column alone,
 and it reads a `let` name in the argument as its value, so `let t = price /
@@ -7878,9 +7945,8 @@ qty` with `avg(t)` gets the message of `avg(price / qty)`. An argument whose
 `/` reads a `Decimal` has no result type, so neither it nor a column that
 stages it can be summed or averaged yet, and its PIE-S2315 says so. Another
 argument without a type, such as `sum(f / 2 * p)` of a `Float` `f` and a
-`Decimal` `p`, or `sum(p if flag else 0)`, whose branches are `Decimal` and
-`Int`, gets the cause that PIE-S2105 names outside an aggregate, and the
-message says that no sum of it exists yet. A
+`Decimal` `p`, gets the cause that PIE-S2105 names outside an aggregate, and
+the message says that no sum of it exists yet. A
 generator's conditional sum adds an `Int` field (PIE-S2314 otherwise); for a
 `Float` or `Decimal` one, select `v = x if test else None` in one query and
 `sum(v)` in another that reads it, which skips the None rows. PIE-S2315
@@ -7889,20 +7955,26 @@ over a source without a shape, where a generator reads no field
 (PIE-S2334), since a MySQL single file emits no generator sum of a field
 (`sum(o.v for o in group if ...)`; a conditional count, `sum(1 for o in
 group if ...)`, it emits); a conditional with another `else`, such as
-`sum(qty if test else 0)` of an `Int` `qty`, stages as written, since a sum of
-only zeros is 0 where a sum of only None rows is None. A `Float` or `Decimal`
+`sum(qty if test else 0)` of an `Int` or `Decimal` `qty`, stages as written,
+since a sum of only zeros is 0 where a sum of only None rows is None. A `Float`
 `x if test else 0` has no type, since its branches differ, so it has no way
-past PIE-S2315 as written; a `Float` one written `x if test else 0.0` has a
-type and stages.
+past PIE-S2315 as written; written `x if test else 0.0` it has a type and
+stages.
 
 Single-file `emit-sql` renders `sum` without a cast except for PostgreSQL
-`sum(Int)`, which emits the checked `int8` input and result casts above. Its
+`sum(Int)`, which emits the checked `int8` input and result casts above, and
+for a `Decimal`. The first's
 result is a nullable signed-64-bit `Int`; a sum outside that range, including
 one over a physical `bigint` column, fails with SQLSTATE 22003 rather than
 returning an exact out-of-range `numeric`. PostgreSQL may raise that error
-while planning or execution; Pietto makes no error-timing guarantee. `sum`
-over `Decimal` remains target-native, and MySQL `sum(Int)` remains its
-target-native DECIMAL form. `avg` remains without a cast except over `Int`. A
+while planning or execution; Pietto makes no error-timing guarantee. In a
+single file `sum(x)` of a `Decimal(p, s)` is a nullable `Decimal(p + 19, s)`
+of at most 38 digits, or `p` when that is more
+([Decimal results](#decimal-results)): `sum(amount)` over a `Decimal(12, 2)` is
+`CAST(SUM("amount") AS pg_catalog.numeric(31, 2))`. Where 19 more digits do not
+fit, a wider total fails the statement with SQLSTATE 22003, on MySQL by the
+conversion that a computed `Decimal` has. `sum` over a bare `Decimal` remains
+target-native, and MySQL `sum(Int)` remains its target-native DECIMAL form. `avg` remains without a cast except over `Int`. A
 `sum` or `avg` of a `Float` is a [Float total](#float-totals). A MySQL `avg`
 of a `Decimal`, like a MySQL division with a `Decimal` operand, keeps
 `div_precision_increment` more decimal places than its argument: 4 by default,
@@ -9549,7 +9621,7 @@ JOINs included, in both modes ([column lineage](spec/lineage-v1.md)).
 
 ## Parameterized Decimal domain (Phase67 Slice06)
 
-The shared type-argument rule accepts `Decimal(p, s)` with integer literals `1 <= p <= 65` and `0 <= s <= p`. This deliberately extends the previous precision ceiling of 38 at existing type sites and safe aliases. Plain `Decimal` and `Decimal()` still carry no parameter fact. Argument syntax, diagnostics and arithmetic precision policies are unchanged.
+The shared type-argument rule accepts `Decimal(p, s)` with integer literals `1 <= p <= 65` and `0 <= s <= p`. This deliberately extends the previous precision ceiling of 38 at existing type sites and safe aliases. Plain `Decimal` and `Decimal()` still carry no parameter fact. Argument syntax and diagnostics are unchanged. A computed value has the type that [Decimal results](#decimal-results) states.
 
 PostgreSQL and MySQL require the retained, storage and domain parameters to agree. MySQL additionally requires `s <= 30`. Language acceptance alone is not producer success. The private result adapter uses Decimal128 for p<=38 and Decimal256 for p=39..65; it does not infer parameters or widen the language domain from Arrow capacity.
 

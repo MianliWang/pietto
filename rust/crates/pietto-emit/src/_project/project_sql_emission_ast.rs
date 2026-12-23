@@ -3857,6 +3857,11 @@ pub fn _join_body(
                 None,
             ));
         }
+        rows::equality_types(
+            request.family.as_str(),
+            &[first.realization(), second.realization()],
+        )
+        .map_err(|(code, detail)| problem(code, detail, reference, None))?;
         matches.push(Arc::new(joining::JoinEquality {
             original: original.clone().into(),
             left: first.clone(),
@@ -3924,7 +3929,6 @@ pub fn _join_body(
                 && matches!(
                     detail,
                     "comparison_types_not_admitted"
-                        | "decimal_comparison_parameters_conflict"
                         | "between_types_not_admitted"
                         | "membership_types_not_admitted"
                 );

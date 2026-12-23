@@ -243,6 +243,7 @@ impl Doc {
             }),
             nullability: find(EffectiveNullability::ALL, &text(nullability), |k| k.value()),
             kind: find(ValueTypeKind::ALL, &text(value_kind), |k| k.value()),
+            digits: Default::default(),
         })
     }
 

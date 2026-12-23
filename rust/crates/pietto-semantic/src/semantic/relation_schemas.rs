@@ -897,6 +897,7 @@ pub fn _projected_row_field(output_name: &str, input_field: &Arc<RowField>) -> A
         nullability: input_field.nullability,
         definition: input_field.definition,
         elements: None,
+        digits: input_field.digits,
     })
 }
 
@@ -922,6 +923,7 @@ pub fn _unknown_row_field(name: &str) -> Arc<RowField> {
         nullability: EffectiveNullability::Unknown,
         definition: None,
         elements: None,
+        digits: Default::default(),
     })
 }
 
@@ -940,6 +942,7 @@ pub fn _computed_row_field(
             nullability: value_type.nullability,
             definition: None,
             elements: None,
+            digits: value_type.digits,
         }),
         _ => _unknown_row_field(output_name),
     }

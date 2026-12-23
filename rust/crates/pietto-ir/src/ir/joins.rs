@@ -172,6 +172,7 @@ impl JoinReads {
                 resolved_type: field.resolved_type.clone(),
                 nullability: field.nullability,
                 kind: ValueTypeKind::Known,
+                digits: field.digits,
             },
             semantic_model,
         );

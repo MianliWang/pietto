@@ -768,6 +768,31 @@ the form's own text has the roles `scalar_call_open`, `scalar_call_separator`
 and `scalar_call_close`. A Text result of a MySQL project whose
 `max_characters` is above 16,383 has the storage `my_utf8mb4_text`.
 
+A computed `Decimal` has the type of
+[Decimal results](../language.md#decimal-results) as its storage and domain on
+every target. Its SQL is converted to that type inside an additive `decimal`
+range, whose subject is the operation: `CAST(` with the role `decimal_cast_open`
+and ` AS pg_catalog.numeric(p, s))` or ` AS DECIMAL(p,s))` with
+`decimal_cast_close`. Arithmetic that other Decimal arithmetic reads is covered
+by the conversion of the outermost one, except where PostgreSQL has to check it
+itself. Where the exact result of an operation may need more digits than its
+type has, its requirement's `evidence` ends with
+`{"overflow": "target_checked_decimal_overflow"}`. PostgreSQL's conversion then
+fails with SQLSTATE 22003. MySQL's would clamp the value, so its SQL is
+`JSON_VALUE(CAST(` (`decimal_guard_open`), the value once, and
+` AS JSON), '$' RETURNING DECIMAL(p,s) ERROR ON ERROR)` (`decimal_guard_close`),
+which raises error 1690. DuckDB SQL has the conversions
+that its [route page](duckdb-arrow-route-v1.md#arithmetic) states. These roles
+replace `decimal_arithmetic_open` and `decimal_arithmetic_close`.
+
+Where MySQL would not keep the values of an equality of exact numbers, or of an
+inclusive chain, apart, each side with fewer decimal places has a `cast` range of
+`CAST(` (`cast_open`) and ` AS DECIMAL(p,s))` (`cast_close`), the type that holds
+all sides, or 65 digits. So has the other side where its digits before the
+decimal point fill as many bytes as those of that type, 7 to 9 for example: with
+the optimizer switch `batched_key_access` MySQL would give a longer value the
+largest value of its index.
+
 After `0.1.10`, a project `Float / Float` or `Float % Float` that is not
 emitted is BLOCKED with the additive PIE-B1003 detail
 `float_division_not_admitted` or `float_remainder_not_admitted`,

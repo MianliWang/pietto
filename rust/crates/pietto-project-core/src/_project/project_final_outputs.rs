@@ -7704,6 +7704,7 @@ pub fn _mixed_qualify_diagnostics(
                     nullability: item.value_type.nullability,
                     definition: item.evidence.field_def,
                     elements: None,
+                    digits: Default::default(),
                 }),
             );
         }
@@ -13074,6 +13075,9 @@ fn set_field_type_text(
     let row = selected_field(&field.selected);
     let kind = match (&field.decimal, field.reason) {
         (Some(decimal), _) => format!("Decimal({}, {})", decimal.precision, decimal.scale),
+        (None, Some(Reason::DecimalParametersMissing)) if field.decimal_type_expr.is_none() => {
+            "a computed Decimal, whose digits a set operation does not read".to_owned()
+        }
         (None, Some(Reason::DecimalParametersMissing)) => {
             "a Decimal without a known precision and scale".to_owned()
         }

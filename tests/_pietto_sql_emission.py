@@ -2965,6 +2965,41 @@ def mysql_arithmetic(policy: str):
     return source.replace("    select total = sum(money)\n", body), contract
 
 
+def mysql_equality(variant: str):
+    """An equality of a Decimal(12, 0) and a Decimal(12, 2) that MySQL reads by a hash join."""
+    form, _, stored = variant.partition("_")
+    source, contract = mysql_decimal_sum(12, 2, relation="equality_" + stored)
+    fields = contract["sources"][0]["fields"]
+    whole = deepcopy(fields[1])
+    whole.update(ordinal=2, name="whole", column="whole")
+    for part in ("storage", "domain"):
+        whole["representation"][part].update(scale=0)
+    fields.append(whole)
+    source = source.replace("    pk =", "    whole: Decimal(12, 0) | None\n    pk =")
+    body = {
+        "join": """    from rows
+    let other = rows
+    inner join other on rows.whole == other.money
+    select:
+        id = rows.id
+        partner = other.id
+    order by rows.id
+""",
+        "in": """    let other:
+        from rows
+        select money
+    from rows
+    where whole in other
+    select:
+        id
+        partner = id
+    order by id
+""",
+    }[form]
+    head = source.partition("    from rows\n")[0]
+    return head + body, contract
+
+
 def mysql_rounding(policy: str):
     source, contract = mysql_decimal_sum(9, 2, relation="rounding")
     ratio = json.loads(fixture("mysql")["contract"])["sources"][0]["fields"][4]

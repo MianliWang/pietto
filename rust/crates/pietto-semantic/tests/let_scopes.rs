@@ -111,6 +111,7 @@ fn join_let_row(fields: &[(&str, &str)], joined: bool) -> Arc<RowSchema> {
                     nullability: EffectiveNullability::NonNull,
                     definition: None,
                     elements: None,
+                    digits: Default::default(),
                 };
                 (name.to_owned(), Arc::new(field))
             })

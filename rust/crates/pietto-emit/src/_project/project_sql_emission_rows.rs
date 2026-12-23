@@ -9148,10 +9148,6 @@ pub fn _membership_carrier_matches(first: &Realization, value: &Realization) -> 
             };
             fits(first) && fits(value) && opts_eq(&_text_domain(first), &_text_domain(value))
         }),
-        "Decimal" => {
-            dict_eq(&first.storage, &value.storage)
-                && opts_eq(&_decimal_domain(first), &_decimal_domain(value))
-        }
         "Bool" => ["postgres", "mysql"]
             .iter()
             .any(|family| bool_carrier(family, first) && bool_carrier(family, value)),
@@ -10493,6 +10489,9 @@ pub const TARGET_CHECKED_TEXT_PACKET: &str = "target_checked_text_packet";
 /// PostgreSQL MIN / -1 also fails, with an overflow's SQLSTATE. Kept from the project JSON.
 pub const TARGET_CHECKED_SIGNED64_DIVISION: &str = "target_checked_signed64_division";
 
+use pietto_semantic::semantic::decimal_types::{self, Computed, DecimalType, TooFine};
+use pietto_sql::sql::mysql_pairs::{Operand, quiet_casts};
+
 use super::project_sql_emission_aggregation::{mysql_signed_int, mysql_summed_int};
 
 /// py: `_project/project_sql_emission_rows.py:7434`
@@ -10618,6 +10617,9 @@ pub fn checked_evidence(ast: &Ast, family: &str, operation: &SQLOperation) -> Ve
     }
     if mysql_guarded_pad(ast, family, operation) {
         return vec![TARGET_CHECKED_TEXT_PACKET];
+    }
+    if decimal_computed(ast, family, operation).is_some_and(|computed| computed.checked) {
+        return vec![TARGET_CHECKED_DECIMAL];
     }
     if operation.kind != "arithmetic" {
         return Vec::new();
@@ -10799,54 +10801,230 @@ pub fn _decimal_parameters(family: &str, value: &Realization) -> Option<(i64, i6
     (*domain == want).then_some((precision, scale))
 }
 
-/// py: `_project/project_sql_emission_rows.py:7610`
+/// The digits of one operand of a Decimal operation (T1): a Decimal's own, an Int literal's
+/// written ones, and 19 for every other Int, whatever its storage or range.
 pub fn decimal_operand_parameters(
     family: &str,
     value: &Realization,
     origin: Option<&str>,
 ) -> Option<(i64, i64)> {
-    if matches!(origin, Some("decimal" | "decimal_parameter")) {
-        return _decimal_parameters(family, value);
+    match (origin?, value.tag.as_str()) {
+        ("decimal" | "decimal_column" | "decimal_parameter", _) => {
+            _decimal_parameters(family, value)
+        }
+        ("int_literal", "Int") => {
+            let (low, high) = proven_int_bounds(value)?;
+            let digits = decimal_types::int_literal(&low.to_string());
+            (low == high).then_some((digits.precision, digits.scale))
+        }
+        ("int" | "int_parameter", "Int") => {
+            Some((decimal_types::INT.precision, decimal_types::INT.scale))
+        }
+        _ => None,
     }
-    if !matches!(origin, Some("int" | "int_literal" | "int_parameter")) || value.tag != "Int" {
+}
+
+/// The digits of one value of a conditional, `coalesce` or `nullif` whose type is Decimal; None
+/// for a value that is no exact number.
+fn decimal_branch_type(
+    family: &str,
+    value: &Realization,
+    literal: &StaticValue,
+) -> Option<DecimalType> {
+    if matches!(value.tag.as_str(), "Decimal" | "Int") && _typed_null(value) {
+        return Some(decimal_types::NULL);
+    }
+    let origin = match value.tag.as_str() {
+        "Decimal" => "decimal",
+        "Int" if static_int(literal, "Int").is_some() => "int_literal",
+        _ => "int",
+    };
+    let (precision, scale) = decimal_operand_parameters(family, value, Some(origin))?;
+    Some(DecimalType { precision, scale })
+}
+
+/// One value of `values` as a Decimal (T4); None where one of them is no exact number, or none
+/// is a Decimal.
+fn decimal_branches(
+    family: &str,
+    values: &[std::sync::Arc<Realization>],
+    literals: &[StaticValue],
+    nullable: &crate::py::BoolOrStr,
+) -> Option<std::sync::Arc<Realization>> {
+    let digits: Vec<_> = (values.iter().zip(literals))
+        .map(|(value, literal)| decimal_branch_type(family, value, literal))
+        .collect::<Option<_>>()?;
+    let concrete =
+        |value: &std::sync::Arc<Realization>| value.tag == "Decimal" && !_typed_null(value);
+    (digits.len() == values.len() && values.iter().any(concrete))
+        .then(|| decimal_realization(family, decimal_types::branches(&digits).digits, nullable))
+}
+
+/// The conversion that one Decimal operation writes around its own SQL: None for a sign, `abs`
+/// and a branch whose values all have its type, which their SQL already gives.
+pub fn decimal_conversion(ast: &Ast, family: &str, operation: &SQLOperation) -> Option<Computed> {
+    let computed = decimal_computed(ast, family, operation)?;
+    let values = match operation.kind.as_str() {
+        "conditional" => vec![&operation.operands[0], &operation.operands[2]],
+        "scalar_call" if operation.original.callee_name() != Some("round") => {
+            operation.operands.iter().collect()
+        }
+        _ => return Some(computed),
+    };
+    let own = (computed.digits.precision, computed.digits.scale);
+    let same = |value: &RowValue| {
+        let value = realization_of(ast, value, family);
+        _typed_null(&value) || _decimal_parameters(family, &value) == Some(own)
+    };
+    (!values.into_iter().all(same)).then_some(computed)
+}
+
+/// Whether an operand of a Decimal `+`, `-` or `*` is one of these too, which stands in it
+/// without its own conversion: the arithmetic of the target is exact.
+pub fn nested_decimal(operation: &SQLOperation, operand: &RowValue) -> bool {
+    let arithmetic = |operation: &SQLOperation| {
+        operation.kind == "arithmetic" && operation.realization.tag == "Decimal"
+    };
+    arithmetic(operation) && matches!(operand, RowValue::SQLOperation(inner) if arithmetic(inner))
+}
+
+/// MySQL's conversion of a Decimal value that may not fit its type: its CAST gives the largest
+/// value of the type instead, and JSON_VALUE fails (1690), reading the value once.
+pub fn decimal_guard(digits: DecimalType) -> [String; 2] {
+    let DecimalType { precision, scale } = digits;
+    [
+        "JSON_VALUE(CAST(".to_owned(),
+        format!(" AS JSON), '$' RETURNING DECIMAL({precision},{scale}) ERROR ON ERROR)"),
+    ]
+}
+
+/// A target's CAST to a Decimal type, after its value.
+pub fn decimal_cast(family: &str, digits: DecimalType) -> String {
+    let DecimalType { precision, scale } = digits;
+    if family == "postgres" {
+        format!(" AS pg_catalog.numeric({precision}, {scale}))")
+    } else {
+        format!(" AS DECIMAL({precision},{scale}))")
+    }
+}
+
+/// The type to which MySQL converts each operand of an equality or a BETWEEN of exact numbers,
+/// refused where it has none that keeps them apart.
+pub fn equality_types(
+    family: &str,
+    operands: &[&Realization],
+) -> Result<Vec<Option<DecimalType>>, Problem> {
+    let exact = |value: &&Realization| match value.tag.as_str() {
+        _ if family != "mysql" || _typed_null(value) => None,
+        "Int" => Some(Operand::Int),
+        _ => _decimal_parameters(family, value).map(|digits| Operand::Decimal(Some(digits))),
+    };
+    let exact: Vec<_> = operands.iter().map(exact).collect();
+    let known: Vec<_> = exact.iter().flatten().copied().collect();
+    let problem = ("PIE-B1004", "decimal_digits_limit_exceeded");
+    let mut casts = quiet_casts(&known).ok_or(problem)?.into_iter();
+    let digits = |operand: Option<Operand>| {
+        let (precision, scale) = operand.and_then(|_| casts.next())??;
+        Some(DecimalType { precision, scale })
+    };
+    Ok(exact.into_iter().map(digits).collect())
+}
+
+/// `equality_types` of an operation that MySQL may read as an equality: a comparison, IN of one
+/// option, BETWEEN, whose bounds may be equal, or `same_value`. MySQL compares a literal as a
+/// constant, in no hash join.
+pub fn equality_operands(
+    ast: &Ast,
+    family: &str,
+    operation: &SQLOperation,
+) -> Vec<Option<DecimalType>> {
+    let operands = &operation.operands;
+    let plain = vec![None; operands.len()];
+    let equality = match operation.kind.as_str() {
+        "comparison" => matches!(operation.original.operator(ast), Some("==" | "!=")),
+        "membership" => operands.len() == 2,
+        "between" => true,
+        "scalar_call" => operation.original.callee_name() == Some("same_value"),
+        _ => false,
+    };
+    if !equality {
+        return plain;
+    }
+    let read: Vec<usize> = (0..operands.len())
+        .filter(|at| constant_of(&operands[*at]).is_none())
+        .collect();
+    let realized: Vec<_> = (read.iter())
+        .map(|at| realization_of(ast, &operands[*at], family))
+        .collect();
+    let realized: Vec<_> = realized.iter().map(std::sync::Arc::as_ref).collect();
+    let mut types = plain;
+    for (at, digits) in
+        (read.into_iter()).zip(equality_types(family, &realized).unwrap_or_default())
+    {
+        types[at] = digits;
+    }
+    types
+}
+
+/// A Decimal value of `digits` on its target.
+fn decimal_realization(
+    family: &str,
+    digits: DecimalType,
+    nullable: &crate::py::BoolOrStr,
+) -> std::sync::Arc<Realization> {
+    let numbered = |kind: &str| {
+        let mut d = dict(&[("kind", kind)]);
+        d.insert("precision".to_owned(), int_value(digits.precision));
+        d.insert("scale".to_owned(), int_value(digits.scale));
+        d
+    };
+    let kind = if family == "postgres" {
+        "pg_numeric"
+    } else {
+        "my_decimal"
+    };
+    realized("Decimal", numbered(kind), nullable, numbered("decimal"))
+}
+
+/// What the operands of one Decimal operation make of its type: None for any other operation.
+/// Its CAST, its guard and its evidence follow `checked`.
+pub fn decimal_computed(ast: &Ast, family: &str, operation: &SQLOperation) -> Option<Computed> {
+    if operation.realization.tag != "Decimal" {
         return None;
     }
-    if family == "mysql" {
-        let origin_matches = match origin {
-            Some("int") => ["my_smallint", "my_int", "my_bigint"]
-                .iter()
-                .any(|kind| kind_is(&value.storage, kind)),
-            _ => kind_is(&value.storage, "my_signed_int"),
-        };
-        if value.storage.len() != 1 || !origin_matches {
-            return None;
+    let digits = |value: &RowValue| {
+        let literal = _written_literal_value(ast, value);
+        decimal_branch_type(family, &realization_of(ast, value, family), &literal)
+    };
+    let branches = |values: &[&RowValue]| {
+        let digits: Vec<_> = values
+            .iter()
+            .map(|value| digits(value))
+            .collect::<Option<_>>()?;
+        Some(decimal_types::branches(&digits))
+    };
+    match (operation.kind.as_str(), operation.operands.as_slice()) {
+        ("arithmetic", [left, right]) => {
+            let operator = operation.original.operator(ast)?;
+            decimal_types::arithmetic(operator, digits(left)?, digits(right)?)?.ok()
         }
+        ("conditional", [when_true, _, when_false]) => branches(&[when_true, when_false]),
+        ("scalar_call", [value, rest @ ..]) => match operation.original.callee_name()? {
+            "coalesce" | "nullif" => {
+                branches(&std::iter::once(value).chain(rest).collect::<Vec<_>>())
+            }
+            "round" => {
+                let places = match rest {
+                    [] => 0,
+                    [places] => static_int(&_static_literal_value(ast, places), "Int")??,
+                    _ => return None,
+                };
+                decimal_types::rounded(digits(value)?, places)?.ok()
+            }
+            _ => None,
+        },
+        _ => None,
     }
-    let bounds = proven_int_bounds(value)?;
-    let bits = value.storage.get("kind").and_then(int_width)?;
-    let physical = signed_range(&value.storage)?;
-    if !(physical.0 <= bounds.0 && bounds.0 <= bounds.1 && bounds.1 <= physical.1) {
-        return None;
-    }
-    if origin == Some("int_literal") {
-        let (low, high) = bounds;
-        if low != high {
-            return None;
-        }
-        if family != "mysql" {
-            return Some(((low as i128).abs().to_string().len().max(1) as i64, 0));
-        }
-    }
-    // Both syntaxes render CAST(... AS SIGNED). MySQL assigns it 20
-    // decimal digits even for a singleton, unlike a BIGINT field's 19.
-    if family == "mysql" && matches!(origin, Some("int_literal" | "int_parameter")) {
-        return Some((20, 0));
-    }
-    Some(match bits {
-        16 => (5, 0),
-        32 => (10, 0),
-        _ => (19, 0),
-    })
 }
 
 pub(super) fn decimal_sum_parameters(
@@ -10919,7 +11097,7 @@ pub fn decimal_operand_origin(ast: &Ast, value: &RowValue, family: &str) -> Opti
     let realization = realization_of(ast, value, family);
     let source_field = matches!(value, RowValue::SQLStageReference(r)
         if r.column.field.is_some() && r.column.source_port.is_some());
-    let computed = family == "postgres"
+    let computed = extended_expressions(family)
         && matches!(
             value,
             RowValue::SQLStageReference(_) | RowValue::SQLOperation(_)
@@ -10928,13 +11106,16 @@ pub fn decimal_operand_origin(ast: &Ast, value: &RowValue, family: &str) -> Opti
         if let RowValue::SQLParameterRead(_) = value {
             return Some("decimal_parameter");
         }
-        return (source_field || computed && _decimal_parameters(family, &realization).is_some())
+        if source_field {
+            return Some("decimal_column");
+        }
+        return (computed && _decimal_parameters(family, &realization).is_some())
             .then_some("decimal");
     }
     if realization.tag != "Int" {
         return None;
     }
-    if let Some((tag, PyValue::Int(_))) = _static_literal_value(ast, value)
+    if let Some((tag, PyValue::Int(_))) = _written_literal_value(ast, value)
         && tag == "Int"
     {
         return Some("int_literal");
@@ -11132,6 +11313,46 @@ pub fn _binary(
     Ok(operation(expression, kind, values, checked))
 }
 
+/// A Decimal operation's type, refused where its exact value has more decimal places than a
+/// computed value, or its target, holds.
+fn decimal_scale_fits(
+    family: &str,
+    computed: Result<Computed, TooFine>,
+) -> Result<Computed, Problem> {
+    computed
+        .ok()
+        .filter(|computed| family == "postgres" || computed.digits.scale <= 30)
+        .ok_or(("PIE-B1002", "decimal_scale_limit_exceeded"))
+}
+
+/// The words of nine digits that MySQL needs to keep every decimal place of a Decimal operation
+/// over two values, each its (digits, is Int, is source column): the integer digits and the decimal
+/// places have their own words, and past nine MySQL drops decimal places without an error. A
+/// product adds the digits of its factors, where a source column has its declared integer digits. A
+/// computed value has whole words of them, one more where a sum could carry, and keeps them where
+/// its value is small, so that a sum that reads one needs them all; it needs none for a source
+/// column, whose value MySQL reads without leading zeros and whose sum passes its type before it
+/// passes nine words.
+fn mysql_words(
+    operator: &str,
+    left: ((i64, i64), bool, bool),
+    right: ((i64, i64), bool, bool),
+) -> i64 {
+    let words = |digits: i64| digits.max(0).saturating_add(8) / 9;
+    let whole = |((precision, scale), int, _): ((i64, i64), bool, bool)| {
+        words(precision - scale + i64::from(!int))
+    };
+    if operator == "*" {
+        let integer = |value: ((i64, i64), bool, bool)| match value {
+            ((precision, scale), false, true) => precision - scale,
+            _ => whole(value) * 9,
+        };
+        return words(integer(left) + integer(right)) + words(left.0.1) + words(right.0.1);
+    }
+    let computed = [left, right].into_iter().filter(|value| !value.2);
+    computed.map(whole).max().unwrap_or(0) + words(left.0.1.max(right.0.1))
+}
+
 /// py: `_project/project_sql_emission_rows.py:7773`
 /// Original range/domain law over resolved operands; no name resolution.
 pub fn resolved_binary_realization(
@@ -11194,70 +11415,30 @@ pub fn resolved_binary_realization(
         ) else {
             return Err(("PIE-B1004", "decimal_field_storage_missing"));
         };
-        let (left_precision, left_scale) = left_parameters;
-        let (right_precision, right_scale) = right_parameters;
-        let parameter_origin = origins
-            .iter()
-            .any(|origin| origin.as_deref() == Some("decimal_parameter"));
-        let both_decimal = left.tag == "Decimal" && right.tag == "Decimal";
-        let (precision, scale) = if operator == "+" || operator == "-" {
-            if both_decimal && parameter_origin && left_scale == right_scale {
-                return Err(("PIE-B1003", "decimal_operand_not_admitted"));
-            }
-            let other = !extended_expressions(family);
-            if other && (left.tag == "Int" || right.tag == "Int") {
-                return Err(("PIE-B1003", "arithmetic_operand_not_admitted"));
-            }
-            if other && left_scale != right_scale {
-                return Err(("PIE-B1003", "decimal_scale_mismatch"));
-            }
-            let scale = left_scale.max(right_scale);
-            (
-                (left_precision - left_scale).max(right_precision - right_scale) + 1 + scale,
-                scale,
-            )
-        } else if operator == "*" && left.tag != right.tag {
-            if !extended_expressions(family) {
-                return Err(("PIE-B1003", "binary_operator_not_admitted"));
-            }
-            // PostgreSQL reserves all 19 digits of a signed Int. MySQL
-            // retains the native decimal precision of the rendered operand.
-            let ((precision, scale), (digits, _)) = if left.tag == "Decimal" {
-                (left_parameters, right_parameters)
-            } else {
-                (right_parameters, left_parameters)
-            };
-            (
-                precision + if family == "mysql" { digits } else { 19 },
-                scale,
-            )
-        } else if operator == "*" && parameter_origin {
-            return Err(("PIE-B1003", "decimal_operand_not_admitted"));
-        } else if operator == "*" && both_decimal {
-            (left_precision + right_precision, left_scale + right_scale)
-        } else {
-            return Err(("PIE-B1003", "binary_operator_not_admitted"));
-        };
-        if !decimal_fits_target(family, precision, scale) {
-            return Err(("PIE-B1002", "decimal_result_out_of_range"));
+        let other = !extended_expressions(family);
+        if other && (left.tag == "Int" || right.tag == "Int") {
+            return Err(("PIE-B1003", "arithmetic_operand_not_admitted"));
         }
-        let kind = if family == "postgres" {
-            "pg_numeric"
-        } else {
-            "my_decimal"
-        };
-        let numbered = |kind: &str| {
-            let mut d = dict(&[("kind", kind)]);
-            d.insert("precision".to_owned(), int_value(precision));
-            d.insert("scale".to_owned(), int_value(scale));
-            d
-        };
-        return Ok(realized(
-            "Decimal",
-            numbered(kind),
-            nullable,
-            numbered("decimal"),
-        ));
+        if other && left_parameters.1 != right_parameters.1 {
+            return Err(("PIE-B1003", "decimal_scale_mismatch"));
+        }
+        let digits = |(precision, scale)| DecimalType { precision, scale };
+        let computed =
+            decimal_types::arithmetic(operator, digits(left_parameters), digits(right_parameters))
+                .ok_or(("PIE-B1003", "binary_operator_not_admitted"))?;
+        let computed = decimal_scale_fits(family, computed)?;
+        if family == "mysql" {
+            let column = |index: usize| origins[index].as_deref() == Some("decimal_column");
+            let words = mysql_words(
+                operator,
+                (left_parameters, left.tag == "Int", column(0)),
+                (right_parameters, right.tag == "Int", column(1)),
+            );
+            if words > 9 {
+                return Err(("PIE-B1004", "decimal_digits_limit_exceeded"));
+            }
+        }
+        return Ok(decimal_realization(family, computed.digits, nullable));
     }
     if tag == "Float" && left.tag == "Float" && right.tag == "Float" {
         // A window distribution is a finite Float from 0 to 1.
@@ -12008,6 +12189,19 @@ pub fn resolved_comparison_realization(
     if tag != "Bool" {
         return Err(("PIE-B1002", "internal_comparison_result_not_bool"));
     }
+    if left.tag == "Decimal" || right.tag == "Decimal" {
+        // Exact on every target, whatever the digits of the two.
+        if ![left, right]
+            .iter()
+            .all(|value| decimal_branch_type(family, value, &None).is_some() && !_typed_null(value))
+        {
+            return Err(PAIR);
+        }
+        if matches!(operator, Some("==" | "!=")) {
+            equality_types(family, &[left, right])?;
+        }
+        return Ok(_bool(family, nullable));
+    }
     if left.tag != right.tag {
         // The target compares a Date as the midnight that begins it.
         return if civil_pair(family, left, right) {
@@ -12058,13 +12252,6 @@ pub fn resolved_comparison_realization(
     if left.tag == "Text" && !opts_eq(&_text_domain(left), &_text_domain(right)) {
         return Err(("PIE-B1005", "text_collation_conflict"));
     }
-    if left.tag == "Decimal"
-        && (!opts_eq(&_decimal_domain(left), &_decimal_domain(right))
-            || _decimal_domain(left).contains(&None)
-            || !dict_eq(&left.storage, &right.storage))
-    {
-        return Err(("PIE-B1005", "decimal_comparison_parameters_conflict"));
-    }
     Ok(_bool(family, nullable))
 }
 
@@ -12111,10 +12298,14 @@ pub fn resolved_between_realization(
     let [first, lower, upper] = values else {
         return Err(("PIE-B1008", "internal_between_operand_arity"));
     };
+    let exact = |value: &Realization| matches!(value.tag.as_str(), "Decimal" | "Int");
+    let decimal = values.iter().any(|value| value.tag == "Decimal");
     if !COMPARABLE.contains(&first.tag.as_str()) && !matches!(first.tag.as_str(), "UUID" | "Bool")
-        || [lower, upper]
-            .iter()
-            .any(|value| value.tag != first.tag && !civil_pair(family, first, value))
+        || [lower, upper].iter().any(|value| {
+            value.tag != first.tag
+                && !(decimal && exact(value) && exact(first))
+                && !civil_pair(family, first, value)
+        })
     {
         return Err(("PIE-B1003", "between_types_not_admitted"));
     }
@@ -12138,6 +12329,7 @@ pub fn resolved_between_realization(
             resolved_comparison_realization(family, tag, nullable, first, bound, Some(operator))?;
         }
     }
+    equality_types(family, &[first, lower, upper])?;
     Ok(_bool(family, nullable))
 }
 
@@ -12172,12 +12364,7 @@ pub fn _scalar_call(
             .map(|value| realization_of(ast, value, family))
             .collect()
     });
-    let statics: Vec<StaticValue> = crate::frames::genexpr(|| {
-        values
-            .iter()
-            .map(|value| _static_literal_value(ast, value))
-            .collect()
-    });
+    let statics = crate::frames::genexpr(|| scalar_call_literals(ast, &symbol.name, &values));
     if symbol.name == "same_value" && unrecovered_float_rows(&realized[0], &values) {
         return Err(("PIE-B1003", "comparison_types_not_admitted"));
     }
@@ -12267,7 +12454,10 @@ pub fn _conditional(
             .map(|value| realization_of(ast, value, family))
             .collect()
     });
-    let checked = resolved_conditional_realization(family, tag, nullable, &realized)?;
+    let statics: Vec<StaticValue> = (values.iter())
+        .map(|value| _written_literal_value(ast, value))
+        .collect();
+    let checked = resolved_conditional_realization(family, tag, nullable, &realized, &statics)?;
     Ok(operation(expression, "conditional", values, checked))
 }
 
@@ -12278,12 +12468,21 @@ pub fn resolved_conditional_realization(
     tag: &str,
     nullable: &crate::py::BoolOrStr,
     values: &[std::sync::Arc<Realization>],
+    static_values: &[StaticValue],
 ) -> Resolved {
     const REFUSED: Problem = ("PIE-B1003", "conditional_not_admitted");
     let [when_true, condition, when_false] = values else {
         return Err(("PIE-B1008", "internal_conditional_operand_arity"));
     };
     let branches = [when_true.clone(), when_false.clone()];
+    if tag == "Decimal" {
+        let [yes, _, no] = static_values else {
+            return Err(REFUSED);
+        };
+        return decimal_branches(family, &branches, &[yes.clone(), no.clone()], nullable)
+            .filter(|_| condition.tag == "Bool" && kind_is(&condition.domain, "bool01"))
+            .ok_or(REFUSED);
+    }
     let carrier = _concrete_values(&branches);
     let Some(carrier) = carrier.filter(|carrier| {
         condition.tag == "Bool" && kind_is(&condition.domain, "bool01") && carrier.tag == tag
@@ -12297,7 +12496,7 @@ pub fn resolved_conditional_realization(
         }
         "Int" => return _int_carrier_result(family, &branches, nullable, false).ok_or(REFUSED),
         "Bool" => return _bool_carrier_result(family, &branches, nullable, false).ok_or(REFUSED),
-        "Decimal" | "Float" | "Timestamp" | "UUID" => {}
+        "Float" | "Timestamp" | "UUID" => {}
         "Date" if extended_expressions(family) => {}
         _ => return Err(REFUSED),
     }
@@ -12429,12 +12628,28 @@ pub fn resolved_membership_realization(
     if values.is_empty() || tag != "Bool" {
         return Err(("PIE-B1003", "membership_not_admitted"));
     }
+    if values.len() > 1
+        && values
+            .iter()
+            .any(|value| value.tag == "Decimal" && !_typed_null(value))
+    {
+        // Exact on every target, whatever the digits of each.
+        if !values
+            .iter()
+            .all(|value| decimal_branch_type(family, value, &None).is_some())
+        {
+            return Err(PAIR);
+        }
+        if let [value, option] = values {
+            equality_types(family, &[value, option])?;
+        }
+        return Ok(_bool(family, nullable));
+    }
     let first = _concrete_values(values);
     if first.is_none() && values.iter().all(|value| _typed_null(value)) {
         return Err(("PIE-B1004", "membership_null_type_missing"));
     }
-    // Operands of two carriers, such as the Decimal and Int a check accepts,
-    // are a pair emission does not admit, as for `amount == 1`.
+    // Operands of two other carriers are a pair emission does not admit.
     let Some(first) = first.filter(|first| {
         MEMBERSHIP_TYPES.contains(&first.tag.as_str())
             || first.tag == "Date" && extended_expressions(family)
@@ -12562,6 +12777,24 @@ pub fn _static_literal_value(ast: &Ast, value: &RowValue) -> StaticValue {
     Some((tag, result))
 }
 
+/// A literal that is written in the operation that reads it, also under signs: beside a Decimal it
+/// has the digits it writes, and every value that is read by a name those of its type.
+pub fn _written_literal_value(ast: &Ast, value: &RowValue) -> StaticValue {
+    constant_of(value)?;
+    _static_literal_value(ast, value)
+}
+
+/// What a scalar call reads of the literals among its operands: the digits of one value of
+/// `coalesce` and `nullif`, and a static value, also of a `let`, for every other function.
+pub fn scalar_call_literals(ast: &Ast, name: &str, values: &[RowValue]) -> Vec<StaticValue> {
+    let literal = if matches!(name, "coalesce" | "nullif") {
+        _written_literal_value
+    } else {
+        _static_literal_value
+    };
+    values.iter().map(|value| literal(ast, value)).collect()
+}
+
 /// MySQL Float rounding repeats its operand. Limit it to a leaf or one
 /// sign over a finite inline Float. Rounding also takes what
 /// `mysql_round_operands` admits.
@@ -12620,8 +12853,7 @@ pub fn mysql_guarded_pad(ast: &Ast, family: &str, operation: &SQLOperation) -> b
             .is_some_and(|(_, high)| i128::from(high) <= MYSQL_PACKET_FLOOR_CHARACTERS as i128)
 }
 
-/// One operand's `_static_literal_value`: `(tag, value)` of a literal or a carried
-/// literal-only LET, or None.
+/// One operand's literal, by one of the functions above: `(tag, value)`, or None.
 pub type StaticValue = Option<(
     String,
     pietto_plan::_project::project_sql_emission_parameters::PyValue,
@@ -12848,7 +13080,7 @@ pub fn resolved_scalar_call_realization(
                 SIGNATURE
             });
         };
-        let mut result_digits = 0i64;
+        let mut result_digits = 0i128;
         if values.len() == 2 {
             if !postgres && !kind_is(&values[1].storage, "my_signed_int") {
                 return Err(SIGNATURE);
@@ -12856,32 +13088,15 @@ pub fn resolved_scalar_call_realization(
             let scale_literal = static_values.get(1).and_then(|v| static_int(v, "Int"));
             match scale_literal {
                 Some(Some(digits)) if values[1].tag == "Int" && (-30..=30).contains(&digits) => {
-                    result_digits = digits as i64;
+                    result_digits = digits;
                 }
                 _ => return Err(("PIE-B1003", "round_digits_not_admitted")),
             }
         }
-        let result_scale = scale.min(result_digits.max(0));
-        let result_precision = if result_digits >= scale {
-            precision
-        } else {
-            precision - scale + 1 + result_scale
-        };
-        if !decimal_fits_target(family, result_precision, result_scale) {
-            return Err(("PIE-B1002", "round_result_out_of_range"));
-        }
-        let numbered = |kind: &str| {
-            let mut d = dict(&[("kind", kind)]);
-            d.insert("precision".to_owned(), int_value(result_precision));
-            d.insert("scale".to_owned(), int_value(result_scale));
-            d
-        };
-        return Ok(realized(
-            "Decimal",
-            numbered(if postgres { "pg_numeric" } else { "my_decimal" }),
-            nullable,
-            numbered("decimal"),
-        ));
+        let computed = decimal_types::rounded(DecimalType { precision, scale }, result_digits)
+            .ok_or(("PIE-B1003", "round_digits_not_admitted"))?;
+        let computed = decimal_scale_fits(family, computed)?;
+        return Ok(decimal_realization(family, computed.digits, nullable));
     }
     if name == "date_trunc" {
         if !matches!(family, "postgres" | "mysql") || values.len() != 2 || values[0].tag != "Text" {
@@ -13134,6 +13349,9 @@ pub fn resolved_scalar_call_realization(
         return Ok(_bool(family, nullable));
     }
     if name == "coalesce" && values.len() >= 2 || name == "nullif" && values.len() == 2 {
+        if tag == "Decimal" {
+            return decimal_branches(family, values, static_values, nullable).ok_or(SIGNATURE);
+        }
         let carrier = _concrete_values(values);
         let carrier_tag = carrier.as_ref().map(|carrier| carrier.tag.as_str());
         let preserve_input = name == "nullif";
@@ -13155,7 +13373,7 @@ pub fn resolved_scalar_call_realization(
             return _bool_carrier_result(family, values, nullable, preserve_input).ok_or(SIGNATURE);
         }
         if let Some(carrier) = carrier
-            && (["Decimal", "Float", "Timestamp", "UUID"].contains(&tag)
+            && (["Float", "Timestamp", "UUID"].contains(&tag)
                 || tag == "Date" && extended_expressions(family))
             && values[1..].iter().all(|item| {
                 item.tag == carrier.tag

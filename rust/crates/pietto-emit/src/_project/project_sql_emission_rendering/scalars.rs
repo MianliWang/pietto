@@ -1,6 +1,7 @@
 //! Scalar values: operators, lists, conditions, constants and parameter reads.
 
 use super::*;
+use pietto_semantic::semantic::decimal_types::{Computed, DecimalType};
 
 /// py: `_project/project_sql_emission_rendering.py:227`
 pub const OPERATORS: &[(&str, &[&str])] = &[
@@ -108,18 +109,6 @@ impl<'a> _Writer<'a> {
     pub(super) fn float_zeros(&self, value: Option<&RowValue>) -> bool {
         self.family() == "mysql"
             && value.is_some_and(|v| rows::realization_of(self.ast, v, "mysql").tag == "Float")
-    }
-
-    /// `value`, an operand of the equality `subject`, with its canonical zero when `zeroed`.
-    pub(super) fn compared(
-        &mut self,
-        value: &RowValue,
-        zeroed: bool,
-        subject: &Subject,
-        alias: &str,
-    ) -> Raises<()> {
-        self.scalar(value, alias)?;
-        self.canonical_zero(zeroed, subject)
     }
 
     pub(super) fn canonical_zero(&mut self, zeroed: bool, subject: &Subject) -> Raises<()> {
@@ -238,6 +227,13 @@ impl<'a> _Writer<'a> {
             self.syntax(&close, "null_cast_close", &reference)?;
             self.enclose("null_cast", &reference, start);
             return Ok(());
+        }
+        if rows::nested_decimal(value, operand)
+            && let RowValue::SQLOperation(nested) = operand
+            && rows::decimal_computed(self.ast, self.family(), nested)
+                .is_none_or(|computed| !computed.checked)
+        {
+            return self.operation(nested, alias, self.offset);
         }
         let civil = rows::civil_cast(self.ast, self.family(), value, position);
         if !civil && (position != 0 || !rows::int8_widened(self.ast, self.family(), value)) {
@@ -431,7 +427,57 @@ impl<'a> _Writer<'a> {
             RowValue::SQLUnary(unary) => return self.constant(&Constant::SQLUnary(unary.clone())),
             RowValue::SQLOperation(operation) => operation,
         };
-        self.operation(value, alias, start)
+        match rows::decimal_conversion(self.ast, self.family(), value) {
+            Some(computed) => self.decimal(value, computed, alias, start),
+            None => self.operation(value, alias, start),
+        }
+    }
+
+    /// One side of a MySQL equality of two exact numbers, in the type in which MySQL compares them.
+    pub fn equality_side(
+        &mut self,
+        digits: Option<DecimalType>,
+        reference: &Subject,
+        side: impl FnOnce(&mut Self) -> Raises<()>,
+    ) -> Raises<()> {
+        let Some(digits) = digits else {
+            return side(self);
+        };
+        let start = self.offset;
+        self.syntax("CAST(", "cast_open", reference)?;
+        side(self)?;
+        self.syntax(
+            &rows::decimal_cast("mysql", digits),
+            "cast_close",
+            reference,
+        )?;
+        self.enclose("cast", reference, start);
+        Ok(())
+    }
+
+    /// One Decimal operation in its own type, which fails where its value does not fit it.
+    fn decimal(
+        &mut self,
+        value: &Arc<SQLOperation>,
+        computed: Computed,
+        alias: &str,
+        start: i64,
+    ) -> Raises<()> {
+        let family = self.family();
+        let reference = Subject::from(value.original.original_ref());
+        let ([open, close], roles) = if family == "mysql" && computed.checked {
+            let roles = ["decimal_guard_open", "decimal_guard_close"];
+            (rows::decimal_guard(computed.digits), roles)
+        } else {
+            let roles = ["decimal_cast_open", "decimal_cast_close"];
+            let close = rows::decimal_cast(family, computed.digits);
+            (["CAST(".to_owned(), close], roles)
+        };
+        self.syntax(&open, roles[0], &reference)?;
+        self.operation(value, alias, self.offset)?;
+        self.syntax(&close, roles[1], &reference)?;
+        self.enclose("decimal", &reference, start);
+        Ok(())
     }
 
     /// `scalar` of one `SQLOperation`.
@@ -494,14 +540,15 @@ impl<'a> _Writer<'a> {
                     && operands.iter().any(rows::_reads_row)
                     && (self.place.over_stored
                         || (bounds || self.place.outside_stored) && self.reads_outside(operands));
+                let casts = rows::equality_operands(ast, family, value);
                 self.syntax("(", "between_open", &reference)?;
-                self.ordered(value, 0, alias)?;
+                self.equality_side(casts[0], &reference, |w| w.ordered(value, 0, alias))?;
                 self.canonical_zero(zeroed, &reference)?;
                 self.syntax(open, "between_operator", &reference)?;
-                self.ordered(value, 1, alias)?;
+                self.equality_side(casts[1], &reference, |w| w.ordered(value, 1, alias))?;
                 self.canonical_zero(zeroed, &reference)?;
                 self.syntax(close, "between_separator", &reference)?;
-                self.ordered(value, 2, alias)?;
+                self.equality_side(casts[2], &reference, |w| w.ordered(value, 2, alias))?;
                 self.canonical_zero(zeroed, &reference)?;
                 self.syntax(")", "between_close", &reference)?;
                 self.enclose("between", &reference, start);
@@ -526,15 +573,19 @@ impl<'a> _Writer<'a> {
                     self.syntax(constant, "membership_constant", &reference)?;
                 } else {
                     let zeroed = self.zeroed(value);
+                    let casts = rows::equality_operands(ast, family, value);
                     self.syntax("(", "membership_open", &reference)?;
-                    self.compared(operand, zeroed, &reference, alias)?;
+                    self.equality_side(casts[0], &reference, |w| w.scalar(operand, alias))?;
+                    self.canonical_zero(zeroed, &reference)?;
                     let operator = if negated { " NOT IN (" } else { " IN (" };
                     self.syntax(operator, "membership_operator", &reference)?;
                     for (position, operand) in rest.iter().enumerate() {
                         if position > 0 {
                             self.syntax(", ", "membership_separator", &reference)?;
                         }
-                        self.compared(operand, zeroed, &reference, alias)?;
+                        let cast = casts[position + 1];
+                        self.equality_side(cast, &reference, |w| w.scalar(operand, alias))?;
+                        self.canonical_zero(zeroed, &reference)?;
                     }
                     self.syntax("))", "membership_close", &reference)?;
                 }
@@ -586,44 +637,6 @@ impl<'a> _Writer<'a> {
             self.enclose("binary", &reference, start);
             return Ok(());
         }
-        if family == "postgres" && value.kind == "arithmetic" && tag == "Decimal" && {
-            let realizations: Vec<_> = operands
-                .iter()
-                .map(|o| rows::realization_of(ast, o, "postgres"))
-                .collect();
-            let mut scales: Vec<Option<&pyvalue::json::Value>> = Vec::new();
-            for realization in &realizations {
-                let scale = realization.storage.get("scale");
-                if !scales.contains(&scale) {
-                    scales.push(scale);
-                }
-            }
-            let mut tags: Vec<&str> = realizations.iter().map(|r| r.tag.as_str()).collect();
-            tags.sort_unstable();
-            tags.dedup();
-            matches!(operator, "+" | "-") && scales.len() > 1 || tags == ["Decimal", "Int"]
-        } {
-            let storage = &value.realization.storage;
-            let precision = storage.get("precision").and_then(rows::int_of);
-            let scale = storage.get("scale").and_then(rows::int_of);
-            let (Some(precision), Some(scale), true) =
-                (precision, scale, matches!(operator, "+" | "-" | "*"))
-            else {
-                return Err(Raised::value_error("unrenderable Decimal arithmetic"));
-            };
-            self.syntax("CAST((", "decimal_arithmetic_open", &reference)?;
-            self.operand(value, 0, alias)?;
-            let token = operator_token(value, operator).ok_or_else(|| unrenderable("operator"))?;
-            self.syntax(&token, "arithmetic_operator", &reference)?;
-            self.operand(value, 1, alias)?;
-            self.syntax(
-                &format!(") AS pg_catalog.numeric({precision}, {scale}))"),
-                "decimal_arithmetic_close",
-                &reference,
-            )?;
-            self.enclose("binary", &reference, start);
-            return Ok(());
-        }
         if !self.repeating && rows::mysql_guarded_product(ast, family, value) {
             return self.guard(value, alias, start, &rows::MYSQL_PRODUCT_GUARD);
         }
@@ -639,6 +652,7 @@ impl<'a> _Writer<'a> {
             .map(|(_, roles)| *roles)
             .ok_or_else(|| unrenderable("operation"))?;
         let zeroed = matches!(operator, "==" | "!=") && self.zeroed(value);
+        let casts = rows::equality_operands(ast, family, value);
         self.syntax("(", roles[0], &reference)?;
         let ordered = value.kind == "comparison" && matches!(operator, "<" | "<=" | ">" | ">=");
         let side = if ordered {
@@ -646,11 +660,11 @@ impl<'a> _Writer<'a> {
         } else {
             Self::operand
         };
-        side(self, value, 0, alias)?;
+        self.equality_side(casts[0], &reference, |w| side(w, value, 0, alias))?;
         self.canonical_zero(zeroed, &reference)?;
         let token = operator_token(value, operator).ok_or_else(|| unrenderable("operator"))?;
         self.syntax(&token, roles[1], &reference)?;
-        side(self, value, 1, alias)?;
+        self.equality_side(casts[1], &reference, |w| side(w, value, 1, alias))?;
         self.canonical_zero(zeroed, &reference)?;
         self.syntax(")", roles[2], &reference)?;
         self.enclose(roles[3], &reference, start);

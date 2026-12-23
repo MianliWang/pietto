@@ -182,6 +182,7 @@ impl Doc {
                 EffectiveNullability::value,
             ),
             kind: find(ValueTypeKind::ALL, &text(kind), ValueTypeKind::value),
+            digits: Default::default(),
         })
     }
     fn rschema(&self, value: &Value) -> Arc<RowSchema> {
@@ -207,6 +208,7 @@ impl Doc {
                     ),
                     definition: self.opt_raw(definition).map(|raw| self.field_def(raw)),
                     elements: (!matches!(elements, Value::Null)).then(|| self.rschema(elements)),
+                    digits: Default::default(),
                 };
                 (text(name), Arc::new(row_field))
             })

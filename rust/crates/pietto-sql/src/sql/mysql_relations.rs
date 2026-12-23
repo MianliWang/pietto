@@ -18,6 +18,7 @@ use pietto_ir::ir::model::{
 use pietto_semantic::_generated_names::generated_name;
 use pietto_semantic::semantic::model::DeclaredDigits;
 
+use crate::sql::decimals;
 use crate::sql::expressions::{_builtin_type_name, _signed_int_literal, totals_float};
 use crate::sql::joins::{
     ConditionOf, MYSQL, compared_existence, full_join_key, render_conjunction_sql, render_join_sql,
@@ -25,7 +26,7 @@ use crate::sql::joins::{
 use crate::sql::mysql_ctes::{Ctes, map_fields};
 use crate::sql::mysql_expressions::{
     _is_integer_division, has_inexact_float_arithmetic, hold_numbers, is_mysql_double,
-    mysql_float_fields, mysql_rounded_float_fields, render_mysql_aggregate_window_call,
+    mysql_float_fields, mysql_rounded_float_fields, output_sql, render_mysql_aggregate_window_call,
     render_mysql_expression, render_mysql_window_call, render_mysql_window_components, with_reader,
 };
 use crate::sql::mysql_laterals::COPIES;
@@ -187,6 +188,48 @@ pub fn adds_window_doubles(relation: &Arc<RelationIR>, relations: &Relations) ->
                 && _builtin_type_name(&item) == Some("Float")
         })
     }))
+}
+
+/// MySQL computes a Decimal in nine words of nine digits and with at most 30 decimal places: past
+/// either it loses decimal places without an error.
+pub fn refuse_inexact_decimals(
+    relation: &Arc<RelationIR>,
+    relations: &Relations,
+) -> SqlResultOf<()> {
+    const ROUND: &str = "round an operand first, round(x, n)";
+    let read = _relation_dependencies(relation, relations).map_err(as_mysql)?;
+    for item in read.iter().chain([relation]) {
+        for expression in source_order(relation_expressions(item)) {
+            let ExpressionIR::BinaryIR(node) = &expression else {
+                continue;
+            };
+            if !matches!(node.operator.as_str(), "+" | "-" | "*")
+                || _builtin_type_name(&expression) != Some("Decimal")
+            {
+                continue;
+            }
+            let digits = expression.value_type().digits.0;
+            let scale = digits.map_or(0, |digits| digits.scale);
+            let operator = &node.operator;
+            if scale > 30 {
+                return Err(mysql_error(format!(
+                    "MySQL holds at most 30 decimal places: this `{operator}` needs {scale}; {ROUND}"
+                )));
+            }
+            let source_column = |value: &ExpressionIR| {
+                matches!(value, ExpressionIR::FieldRefIR(read)
+                    if (read.field.as_ref().and_then(|field| field.owner.as_ref()))
+                        .is_some_and(|owner| !relations.contains_key(owner)))
+            };
+            let words = decimals::mysql_words(operator, &node.left, &node.right, source_column);
+            if let Some(words @ 10..) = words {
+                return Err(mysql_error(format!(
+                    "MySQL computes Decimals in nine words of nine digits and loses decimal places without an error past them: this `{operator}` needs {words}; {ROUND}"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// What `value_digits` finds: (p, s), or Err for a value that it does not count.
@@ -642,7 +685,13 @@ fn read_group_keys(relation: &Arc<RelationIR>, emission: &MySqlEmission) -> Arc<
     };
     let mut read = (**relation).clone();
     for projection in &mut read.projections {
-        Arc::make_mut(projection).expression = item(&projection.expression);
+        // An output that is converted is no longer the whole key.
+        let output = &projection.expression;
+        let output = match decimals::output_type(output) {
+            Some(_) => read_keys(output, &keys),
+            None => item(output),
+        };
+        Arc::make_mut(projection).expression = output;
     }
     if let (Some(predicate), Some(having)) = (&mut read.result_predicate, having) {
         Arc::make_mut(predicate).expression = having;
@@ -1764,6 +1813,7 @@ pub fn _render_projection(
     } else {
         render_mysql_expression(expression)?
     };
+    let sql = output_sql(expression, sql);
     match name {
         None => Ok(sql),
         Some(name) => Ok(format!(

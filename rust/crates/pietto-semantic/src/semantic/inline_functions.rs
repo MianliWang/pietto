@@ -1836,6 +1836,7 @@ fn parameter_schema(
                     nullability: _NULLABILITY(r#type.nullability),
                     definition: None,
                     elements: None,
+                    digits: Default::default(),
                 }),
             )
         })
@@ -1962,6 +1963,7 @@ pub fn _value_type(ast: &Ast, type_expr: Id<TypeExpr>) -> Arc<crate::semantic::m
         }),
         nullability: _NULLABILITY(node.nullability),
         kind: ValueTypeKind::Known,
+        digits: Default::default(),
     })
 }
 

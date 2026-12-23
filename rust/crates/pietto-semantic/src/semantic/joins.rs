@@ -601,6 +601,7 @@ pub fn _joined_rows(
                         nullability,
                         definition: field.definition,
                         elements: None,
+                        digits: field.digits,
                     }),
                 );
             }
@@ -1431,6 +1432,7 @@ pub fn _field_value_type(field: &RowField) -> Arc<ValueType> {
         resolved_type: field.resolved_type.clone(),
         nullability: field.nullability,
         kind: ValueTypeKind::Known,
+        digits: field.digits,
     })
 }
 

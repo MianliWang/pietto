@@ -316,6 +316,7 @@ pub trait CompletionPort: Send + Sync {
         tag: &str,
         nullable: &BoolOrStr,
         values: &[Arc<Realization>],
+        static_values: &[Option<(String, PyValue)>],
     ) -> RowResolved;
     /// `pietto._project.project_sql_emission_rows.resolved_like_realization` (called from `project_completed_semantics:3584`)
     fn resolved_like_realization(

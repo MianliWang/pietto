@@ -45,6 +45,7 @@ fn field(name: &str) -> Arc<RowField> {
         },
         definition: None,
         elements: None,
+        digits: Default::default(),
     })
 }
 
@@ -150,6 +151,7 @@ fn run(ast: &mut Ast, script: Id<Script>, cfg: usize) -> String {
             }),
             nullability: EffectiveNullability::NonNull,
             kind: ValueTypeKind::Known,
+            digits: Default::default(),
         });
         for &d in &relations {
             for item in select_items(ast, d) {

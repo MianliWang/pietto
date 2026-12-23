@@ -138,6 +138,7 @@ fn row_schema() -> Arc<RowSchema> {
                     nullability,
                     definition: None,
                     elements: None,
+                    digits: Default::default(),
                 };
                 (name.to_owned(), Arc::new(field))
             })
@@ -642,6 +643,7 @@ fn test_an_unknown_nullability_reaches_the_result_only_where_nothing_else_decide
             }),
             nullability,
             kind: ValueTypeKind::Known,
+            digits: Default::default(),
         };
         assert_eq!(
             result.semantic_fact.result.value_type.as_deref(),

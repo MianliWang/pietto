@@ -251,8 +251,9 @@ fn test_a_mysql_key_scan_that_its_bound_ends_is_a_statement_timeout() {
 fn a_numeric_error_is_named_by_the_only_failure_that_the_statement_records() {
     use pietto_emit::_project::project_sql_emission_rows::{
         TARGET_CHECKED_BINARY64 as OVERFLOW, TARGET_CHECKED_BINARY64_DIVISION as DIVISION,
-        TARGET_CHECKED_BINARY64_UNDERFLOW as UNDERFLOW, TARGET_CHECKED_SIGNED64 as INT,
-        TARGET_CHECKED_SIGNED64_DIVISION as INT_DIVISION, TARGET_CHECKED_TEXT_PACKET as PACKET,
+        TARGET_CHECKED_BINARY64_UNDERFLOW as UNDERFLOW, TARGET_CHECKED_DECIMAL as DECIMAL,
+        TARGET_CHECKED_SIGNED64 as INT, TARGET_CHECKED_SIGNED64_DIVISION as INT_DIVISION,
+        TARGET_CHECKED_TEXT_PACKET as PACKET,
     };
     let quotient = [OVERFLOW, UNDERFLOW, DIVISION].map(|kind| ("arithmetic", kind));
     let (sum, int) = (("aggregate", INT), ("arithmetic", INT));
@@ -302,6 +303,18 @@ fn a_numeric_error_is_named_by_the_only_failure_that_the_statement_records() {
     assert_eq!(mysql(&guard(1), &[packet]), None);
     assert_eq!(mysql(double, &quotient), overflow);
     assert_eq!(mysql(double, &[int]), None);
+    // A Decimal past its type: PostgreSQL's conversion or MySQL's error for one.
+    let (past, wide) = (Some("decimal_overflow"), ("arithmetic", DECIMAL));
+    assert_eq!(
+        postgres("22003", &[wide, ("aggregate", DECIMAL)], false),
+        past
+    );
+    assert_eq!(postgres("22003", &[wide], true), None);
+    assert_eq!(postgres("22003", &[wide, int], false), None);
+    assert_eq!(postgres("22003", &[wide, overflow_of], false), None);
+    let decimal = "1690 (22003): DECIMAL value is out of range in 'json_value'";
+    assert_eq!(mysql(decimal, &[wide, int, sum, quotient[1]]), past);
+    assert_eq!(mysql(decimal, &quotient), None);
     // An `Int` `/` or `%` names its zero divisor, and not the smallest `Int` by -1 (22003).
     let int_zero = Some("int_division_by_zero");
     assert_eq!(postgres("22012", &[int, int_division], false), int_zero);
@@ -575,6 +588,7 @@ compile_argument_missing PIE-R1001 PUBLIC_COMPILE_ARGUMENT
 consumer_type_mismatch PIE-R1002 PUBLIC_CONSUMER
 date_out_of_range PIE-R3003
 deadline_limit_exceeded PIE-R3001 EXECUTION_CANCELED EXECUTION_DEADLINE
+decimal_overflow PIE-R3003
 dependency_missing PIE-R1009 PIE-R2001 PIE-R4004 EXECUTION_DEPENDENCY_MISSING
 driver_library_mismatch PIE-R1009 PIE-R2002 POSTGRES_ADBC_DRIVER_LIBRARY
 driver_profile_mismatch PIE-R1009 PIE-R2002 DUCKDB_DRIVER_PROFILE POSTGRES_ADBC_DRIVER_PROFILE

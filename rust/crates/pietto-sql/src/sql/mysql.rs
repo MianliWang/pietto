@@ -10,7 +10,8 @@ use pietto_semantic::semantic::model::DeclaredDigits;
 use crate::sql::model::{SqlArtifact, SqlArtifactKind, SqlResult};
 use crate::sql::mysql_expressions::{file_facts, with_facts};
 use crate::sql::mysql_relations::{
-    MySqlEmission, adds_window_doubles, refuse_clamped_sums, render_mysql_relation,
+    MySqlEmission, adds_window_doubles, refuse_clamped_sums, refuse_inexact_decimals,
+    render_mysql_relation,
 };
 use crate::sql::mysql_render::hinted;
 use crate::sql::postgres::{
@@ -90,9 +91,12 @@ fn emit(
                     diagnostics.push(refusal);
                     continue;
                 }
-                if let Some(digits) = digits
-                    && let Err(error) = refuse_clamped_sums(relation, &relations, digits)
-                {
+                let inexact = refuse_inexact_decimals(relation, &relations).and_then(|()| {
+                    digits.map_or(Ok(()), |digits| {
+                        refuse_clamped_sums(relation, &relations, digits)
+                    })
+                });
+                if let Err(error) = inexact {
                     diagnostics.push(_unsupported_definition_diagnostic(
                         definition,
                         Some(&error.message),

@@ -2106,19 +2106,23 @@ def _typed(directory, target, body):
     return public(outcome), probe.file_emits(source, target)
 
 
-# Forms over types that no query of a project takes in them, and those that one takes later.
+# Forms over types that no query of a project takes in them, and those that one takes.
 _TYPED_FORMS = {
-    "comparison": "lhs.fee < r.cost",
-    "chain": "lhs.fee <= r.cost <= lhs.fee",
-    "list": "lhs.fee in (r.cost, r.cost)",
-    "not in": "lhs.fee not in (r.cost, r.cost)",
-    "same_value": "same_value(lhs.fee, r.cost)",
-    "list with None": "lhs.fee in (r.cost, None)",
-    "coalesce": "coalesce(lhs.fee, r.cost) is None",
-    "nullif": "nullif(lhs.fee, r.cost) is None",
-    "conditional": "(lhs.fee if lhs.id > 1 else r.cost) is None",
+    "comparison": "lhs.fee < 1.5",
+    "chain": "lhs.fee <= 1.5 <= r.cost",
+    "same_value": "same_value(lhs.fee, 1.5)",
+    "list with None": "lhs.fee in (1.5, None)",
 }
-_DATE_FORMS = {
+_ADMITTED_FORMS = {
+    "Decimals": "lhs.fee < r.cost",
+    "chain of Decimals": "lhs.fee <= r.cost <= lhs.fee",
+    "list of Decimals": "lhs.fee in (r.cost, r.cost)",
+    "not in Decimals": "lhs.fee not in (r.cost, r.cost)",
+    "same_value of Decimals": "same_value(lhs.fee, r.cost)",
+    "list of Decimals with None": "lhs.fee in (r.cost, None)",
+    "coalesce of Decimals": "coalesce(lhs.fee, r.cost) is None",
+    "nullif of Decimals": "nullif(lhs.fee, r.cost) is None",
+    "conditional of Decimals": "(lhs.fee if lhs.id > 1 else r.cost) is None",
     "list of Dates with None": "lhs.due in (r.day, None)",
     "coalesce of Dates": "coalesce(lhs.due, r.day) is None",
     "nullif of Dates": "nullif(lhs.due, r.day) is None",
@@ -2129,10 +2133,10 @@ _DATE_FORMS = {
 
 @pytest.mark.parametrize("target", TARGETS)
 def test_a_form_over_types_that_no_project_takes_gets_the_single_file(tmp_path, target):
-    """Beside a JOIN as in the query after it, which takes the forms over Dates and the
-    `Text` of an Int."""
+    """Beside a JOIN as in the query after it, which takes the forms over
+    Dates, over Decimals of two scales and the `Text` of an Int."""
     rows = "    from lhs\n    let r = rhs\n    left join r on r.id == lhs.id{}\n"
-    for name, test in (_TYPED_FORMS | _DATE_FORMS).items():
+    for name, test in (_TYPED_FORMS | _ADMITTED_FORMS).items():
         for place, body in (
             ("where", f"{rows.format('')}    where {test}\n"),
             ("on", rows.format(f" and {test}")),
@@ -2142,7 +2146,7 @@ def test_a_form_over_types_that_no_project_takes_gets_the_single_file(tmp_path, 
                 target,
                 f"query result:\n{body}    select a = lhs.id\n",
             )
-            status = "VERIFIED" if name in _DATE_FORMS else "BLOCKED"
+            status = "VERIFIED" if name in _ADMITTED_FORMS else "BLOCKED"
             assert (doc["status"], one_file) == (status, True), (name, place)
         reads = dict.fromkeys(re.findall(r"\b(lhs|r)\.(\w+)", test))
         columns = ", ".join(f"{side}_{field} = {side}.{field}" for side, field in reads)
@@ -2153,7 +2157,7 @@ def test_a_form_over_types_that_no_project_takes_gets_the_single_file(tmp_path, 
             f"table joined:\n{rows.format('')}    select id = lhs.id, {columns}\n"
             f"query result:\n    from joined\n    where {later}\n    select id\n",
         )
-        status = "VERIFIED" if name in _DATE_FORMS else "BLOCKED"
+        status = "VERIFIED" if name in _ADMITTED_FORMS else "BLOCKED"
         assert (doc["status"], one_file) == (status, True), name
 
 
@@ -2327,17 +2331,25 @@ def test_a_mysql_full_join_on_a_text_column_emits_as_a_union(tmp_path):
 @pytest.mark.parametrize("target", TARGETS)
 def test_a_full_join_on_two_types_emits_from_a_single_file(tmp_path, target):
     """A single file takes a FULL JOIN on Int fields of its two sides alone, so the test
-    goes into the key of its side, or with both sides into the pairs of their keys."""
+    goes into the key of its side, or with both sides into the pairs of their keys. A project
+    compares two Decimals, and a Decimal with an Int, so it writes such a FULL JOIN as a
+    union."""
     fields, key = _FULL_FIELDS[target]
     project = {"postgres": "project", "mysql": "MySQL project"}[target]
     hint = (
         f"A FULL JOIN `on` takes only `==` and `same_value`, joined by `and`, between {fields}. Put a"
         f" test over one side in {key}, in an earlier query that the JOIN reads, such as"
-        f" `k = id if region == 3 else None`. No {project} compares these types:"
-        " in place of a literal beside a Date or Decimal field, read a header parameter"
-        " of the field's type in the key, in a `let` block; otherwise,"
-        f" {probe.SINGLE_FILE};"
+        " `k = id if region == 3 else None`. "
+    )
+    typed = (
+        f"No {project} compares these types: in place of a literal beside a Date or Decimal"
+        " field, read a header parameter of the field's type in the key, in a `let` block;"
+        f" otherwise, {probe.SINGLE_FILE};"
         " docs/project-package.md#a-full-join-as-a-union-all shows its FULL JOIN."
+    )
+    union = (
+        "Write any other FULL JOIN as a `union all` of a `left join` on its condition and of the"
+        " rows of `r` without a match; docs/project-package.md#a-full-join-as-a-union-all shows it."
     )
     keyed = "{}select id, k = id if {} else None\n"
     matched = "    from keyed\n    let r = rhs\n    full join r on keyed.k == r.id\n"
@@ -2349,16 +2361,22 @@ def test_a_full_join_on_two_types_emits_from_a_single_file(tmp_path, target):
         "    left join p on p.a == lhs.id\n    full join r on p.b == r.id\n"
         "    select a = lhs.id, b = r.id\n"
     )
-    for name, test, way in (
+    for name, test, rest, way in (
         (
             "literal",
             "lhs.fee > 1.5",
+            typed,
             f"table keyed:\n    from lhs\n{keyed.format('    ', 'fee > 1.5')}"
             f"query result:\n{matched}",
         ),
-        ("two scales", "lhs.fee == r.cost", pairs.format("lhs.fee == r.cost")),
-        ("two types", "lhs.qty == r.fee", pairs.format("lhs.qty == r.fee")),
-        ("chain", "r.fee <= lhs.cost <= 9", pairs.format("r.fee <= lhs.cost <= 9")),
+        ("two scales", "lhs.fee == r.cost", union, pairs.format("lhs.fee == r.cost")),
+        ("two types", "lhs.qty == r.fee", union, pairs.format("lhs.qty == r.fee")),
+        (
+            "chain",
+            "r.fee <= lhs.cost <= 9",
+            union,
+            pairs.format("r.fee <= lhs.cost <= 9"),
+        ),
     ):
         refused = (
             f"    full join r on lhs.id == r.id and {test}\n    select a = lhs.id\n"
@@ -2366,7 +2384,9 @@ def test_a_full_join_on_two_types_emits_from_a_single_file(tmp_path, target):
         doc, one_file = _typed(
             tmp_path / name, target, _HINT_FROM.format("rhs") + refused
         )
-        assert {blocker["suggestion"] for blocker in doc["blockers"]} == {hint}, name
+        assert {blocker["suggestion"] for blocker in doc["blockers"]} == {
+            hint + rest
+        }, name
         assert not one_file, name
         assert _typed(tmp_path / f"{name} way", target, way)[1], name
     if target == "postgres":

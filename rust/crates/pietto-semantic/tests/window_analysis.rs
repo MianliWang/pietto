@@ -254,6 +254,7 @@ fn synthetic(ast: &Ast, window: Id<WindowExpr>) -> Arc<RowSchema> {
                 },
                 definition: None,
                 elements: None,
+                digits: Default::default(),
             };
             (name, Arc::new(field))
         })

@@ -26,6 +26,7 @@ use crate::py::{
     NavigationWindowSemanticFactOrWindowExpressionUnsupported as NavigationFactOutcome,
 };
 use crate::semantic::capability_facts::value_error;
+use crate::semantic::decimal_types::{self, Digits};
 use crate::semantic::expressions::{_canonical_value_type, infer_row_expression};
 use crate::semantic::generic_compatibility::{
     ConcreteTypeExpression, GenericSignature, LogicalTypeIdentity, ParameterDefault,
@@ -676,6 +677,15 @@ pub fn analyze_navigation_computation_arguments(
         resolved_type: Arc::clone(&bound_type.resolved_type),
         nullability: nullability_result.value,
         kind: ValueTypeKind::Known,
+        // The value or its default.
+        digits: match &default_type {
+            Some(default) if !(value_always_null || default_always_null) => Digits(
+                (value_type.digits.0)
+                    .zip(default.digits.0)
+                    .map(|(value, default)| decimal_types::branches(&[value, default]).digits),
+            ),
+            _ => bound_type.digits,
+        },
     };
     let result = checked(
         WindowResultAvailability {
@@ -965,6 +975,7 @@ pub fn analyze_frame_value_computation_arguments(
                 resolved_type: Arc::clone(&value_type.resolved_type),
                 nullability: nullability_result.value,
                 kind: ValueTypeKind::Known,
+                digits: value_type.digits,
             })),
             reason: None,
         },

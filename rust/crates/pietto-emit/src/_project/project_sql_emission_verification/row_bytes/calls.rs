@@ -146,9 +146,7 @@ impl RowBytes<'_> {
                 self.syn("scalar_call_close", &reference, ")")?;
             }
             "round" if self.family == "mysql" && tag == "Decimal" => {
-                let (p, s) = rows::_decimal_parameters(self.family, &value.realization)
-                    .ok_or("ValueError: Decimal round")?;
-                self.syn("scalar_call_open", &reference, "CAST(ROUND(")?;
+                self.syn("scalar_call_open", &reference, "ROUND(")?;
                 self.scalar(at(0)?, alias)?;
                 match operands.len() {
                     1 => {}
@@ -158,11 +156,7 @@ impl RowBytes<'_> {
                     }
                     _ => return Err("ValueError: scalar call arity"),
                 }
-                self.syn(
-                    "scalar_call_close",
-                    &reference,
-                    &format!(") AS DECIMAL({p},{s}))"),
-                )?;
+                self.syn("scalar_call_close", &reference, ")")?;
             }
             "round" if self.family == "mysql" && tag == "Float" && operands.len() == 1 => {
                 self.syn("scalar_call_open", &reference, "(CASE WHEN ABS(")?;
@@ -433,33 +427,39 @@ impl RowBytes<'_> {
                 let keyed = (self.keyed.iter()).any(|key| Arc::ptr_eq(key, value));
                 let between = "scalar_call_separator";
                 let zeroed = self.zeroed(value);
+                let casts = self.equality_operands(value)?;
+                let side = |r: &mut Self, position: usize| {
+                    r.equality_side(casts[position], &reference, |r| {
+                        r.civil_operand(value, position, alias)
+                    })
+                };
                 match (zero(at(0)?), zero(at(1)?)) {
                     (Some(left), Some(right)) if keyed => {
                         self.syn("scalar_call_open", &reference, "((")?;
-                        self.civil_operand(value, 0, alias)?;
+                        side(self, 0)?;
                         self.syn(between, &reference, " IS NULL) = (")?;
-                        self.civil_operand(value, 1, alias)?;
+                        side(self, 1)?;
                         self.syn(between, &reference, " IS NULL) AND COALESCE(")?;
-                        self.civil_operand(value, 0, alias)?;
+                        side(self, 0)?;
                         self.syn(between, &reference, &format!(", {left}) = COALESCE("))?;
-                        self.civil_operand(value, 1, alias)?;
+                        side(self, 1)?;
                         self.syn("scalar_call_close", &reference, &format!(", {right}))"))?;
                     }
                     // An index lookup by one column would stand for an equality of the two.
                     _ if !zeroed && beside_equality(self.ast, &self.equated, operands) => {
                         self.syn("scalar_call_open", &reference, "(COALESCE(")?;
-                        self.civil_operand(value, 0, alias)?;
+                        side(self, 0)?;
                         self.syn(between, &reference, ") <=> ")?;
-                        self.civil_operand(value, 1, alias)?;
+                        side(self, 1)?;
                         self.syn(between, &reference, " AND ")?;
-                        self.civil_operand(value, 0, alias)?;
+                        side(self, 0)?;
                         self.syn(between, &reference, " <=> COALESCE(")?;
-                        self.civil_operand(value, 1, alias)?;
+                        side(self, 1)?;
                         self.syn("scalar_call_close", &reference, "))")?;
                     }
                     _ => {
                         self.syn("scalar_call_open", &reference, "(")?;
-                        self.civil_operand(value, 0, alias)?;
+                        side(self, 0)?;
                         let operator = if pg {
                             " IS NOT DISTINCT FROM "
                         } else {
@@ -467,7 +467,7 @@ impl RowBytes<'_> {
                         };
                         self.zero(zeroed, &reference)?;
                         self.syn(between, &reference, operator)?;
-                        self.civil_operand(value, 1, alias)?;
+                        side(self, 1)?;
                         self.zero(zeroed, &reference)?;
                         self.syn("scalar_call_close", &reference, ")")?;
                     }

@@ -406,6 +406,8 @@ def test_a_null_number_fits_beside_numbers_as_the_database_reads_it(
         if connector == "postgres"
         else ("SIGNED", "DECIMAL", "DOUBLE")
     )
+    # An output of a computed Decimal has the digits of its type.
+    typed = "pg_catalog.numeric" if connector == "postgres" else "DECIMAL"
     emitted = sql(source, connector)["accepted"]
     for written in (
         "CAST((CAST(NULL AS {d}) + {q}d{q}) AS {f}) + 1.5",
@@ -418,13 +420,13 @@ def test_a_null_number_fits_beside_numbers_as_the_database_reads_it(
         "COALESCE((CAST(NULL AS {f}) + {q}fl{q}), 1)",
         "NULLIF((CAST(NULL AS {d}) + {q}d{q}), 1)",
         "CAST(NULL AS {i}) + {q}n{q} AS {q}m{q}",
-        "CAST(NULL AS {d}) + {q}d{q} AS {q}o{q}",
+        "CAST(CAST(NULL AS {d}) + {q}d{q} AS {t}(11, 2)) AS {q}o{q}",
         "COALESCE(CAST((CAST(NULL AS {i}) + {q}n{q}) AS {f}), "
         "CAST((CAST(NULL AS {d}) + {q}d{q}) AS {f}), {q}fl{q})",
     ):
-        assert written.format(q=quote, i=integer, d=decimal, f=double) in emitted, (
-            emitted
-        )
+        assert (
+            written.format(q=quote, i=integer, d=decimal, f=double, t=typed) in emitted
+        ), emitted
 
     refused = check(
         _NULL_NUMBER_HEAD + f'source rows: Row = {connector}.table("rows")\n'

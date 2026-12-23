@@ -451,6 +451,12 @@ DECIMAL_PRODUCT_SOURCE = (
 )
 
 
+def _checked_total(total: str, scale: int) -> str:
+    """A MySQL total that may need more than 38 digits, which a CAST would clamp."""
+    returning = f"RETURNING DECIMAL(38, {scale}) ERROR ON ERROR"
+    return f"JSON_VALUE(CAST({total} AS JSON), '$' {returning})"
+
+
 @pytest.mark.parametrize(
     ("dialect", "connector", "expected_sql"),
     [
@@ -459,34 +465,37 @@ DECIMAL_PRODUCT_SOURCE = (
             "postgres.table",
             "SELECT\n"
             '    "region" AS "region",\n'
-            '    SUM(("price" * "rate")) AS "direct",\n'
+            '    CAST(SUM(("price" * "rate")) AS pg_catalog.numeric(38, 6)) AS "direct",\n'
             '    AVG(("price" * "price")) AS "average",\n'
-            '    SUM(("fee" * "cash")) AS "aliased",\n'
+            '    CAST(SUM(("fee" * "cash")) AS pg_catalog.numeric(38, 4)) AS "aliased",\n'
             '    AVG((("price" * "rate") + "qty")) AS "nested",\n'
-            '    SUM(("price" * "rate")) AS "bound",\n'
+            '    CAST(SUM(("price" * "rate")) AS pg_catalog.numeric(38, 6)) AS "bound",\n'
             '    AVG(("price" * "rate")) AS "chained"\n'
             'FROM "lines"\n'
             "GROUP BY\n"
             '    "region"\n'
             "HAVING\n"
-            '    SUM(("price" * "rate")) > 0',
+            '    CAST(SUM(("price" * "rate")) AS pg_catalog.numeric(38, 6)) > 0',
         ),
         (
             "mysql",
             "mysql.table",
             "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
             "    `region` AS `region`,\n"
-            "    SUM((`price` * `rate`)) AS `direct`,\n"
+            f"    {_checked_total('SUM((`price` * `rate`))', 6)}"
+            " AS `direct`,\n"
             "    AVG((`price` * `price`)) AS `average`,\n"
-            "    SUM((`fee` * `cash`)) AS `aliased`,\n"
+            f"    {_checked_total('SUM((`fee` * `cash`))', 4)}"
+            " AS `aliased`,\n"
             "    AVG(((`price` * `rate`) + `qty`)) AS `nested`,\n"
-            "    SUM((`price` * `rate`)) AS `bound`,\n"
+            f"    {_checked_total('SUM((`price` * `rate`))', 6)}"
+            " AS `bound`,\n"
             "    AVG((`price` * `rate`)) AS `chained`\n"
             "FROM `lines`\n"
             "GROUP BY\n"
             "    `region`\n"
             "HAVING\n"
-            "    SUM((`price` * `rate`)) > 0",
+            f"    {_checked_total('SUM((`price` * `rate`))', 6)} > 0",
         ),
     ],
 )

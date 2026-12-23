@@ -27,6 +27,9 @@ use pietto_ir::ir::model::{
 };
 use pietto_semantic::semantic::model::DeclaredDigits;
 
+use pietto_semantic::semantic::decimal_types::DecimalType;
+
+use crate::sql::decimals;
 use crate::sql::expressions::{
     _approved_round_scale, _builtin_type_name, _has_builtin_type, _same_value_type,
     _signed_int_literal, int_value, null_number_operand_sql, one_character_text_literal,
@@ -39,7 +42,7 @@ use crate::sql::failures::{
 use crate::sql::joins::{ConditionOf, compared_existence};
 use crate::sql::mysql_pairs::{Operand, PairTest, again, bounded, pair_test};
 use crate::sql::mysql_render::{mysql_error, quote, quote_qualified_identifier, render_literal};
-use crate::sql::relations::{Relations, source_order};
+use crate::sql::relations::{Relations, is_window, source_order};
 use crate::sql::render::{self, EXPRESSION_OVER_LIMIT, SqlError, SqlResultOf, dropped};
 use crate::sql::window_strategy::{
     MYSQL_EXCLUDE_REFUSAL, MYSQL_GROUPS_OFFSET_REFUSAL, WindowTargetDialect,
@@ -351,7 +354,13 @@ pub fn render_mysql_expression(expression: &ExpressionIR) -> SqlResultOf<String>
 pub fn _render_mysql_expression(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String> {
     let before = READS_KEYS.get();
     READS_KEYS.set(reads_keys(expression, before));
-    let sql = render::expression(over_limit, || expression_sql(expression, nested));
+    let sql = render::expression(over_limit, || match decimals::checked(expression) {
+        // A window call is an output column alone, so `output_sql` guards it.
+        Some(digits) if !is_window(expression) => {
+            Ok(guarded_decimal(&expression_sql(expression, false)?, digits))
+        }
+        _ => expression_sql(expression, nested),
+    });
     READS_KEYS.set(before);
     sql
 }
@@ -375,6 +384,33 @@ fn reads_keys(expression: &ExpressionIR, before: bool) -> bool {
 
 fn over_limit() -> SqlError {
     mysql_error(EXPRESSION_OVER_LIMIT)
+}
+
+/// A Decimal value that may not fit `digits`, in that type: MySQL's CAST gives the largest value of
+/// the type instead, with a warning, and JSON_VALUE fails (1690). It reads the value once, so that
+/// the SQL of nested operations does not multiply.
+fn guarded_decimal(value: &str, DecimalType { precision, scale }: DecimalType) -> String {
+    format!(
+        "JSON_VALUE(CAST({value} AS JSON), '$' RETURNING DECIMAL({precision}, {scale}) ERROR ON ERROR)"
+    )
+}
+
+/// The SQL of an output column: a computed Decimal has its Pietto type, not MySQL's own of the
+/// arithmetic, the CASE and the SUM.
+pub(crate) fn output_sql(expression: &ExpressionIR, sql: String) -> String {
+    match (
+        decimals::output_type(expression),
+        decimals::checked(expression),
+    ) {
+        (None, _) => sql,
+        (Some(digits), Some(_)) if is_window(expression) => guarded_decimal(&sql, digits),
+        (Some(_), Some(_)) => sql,
+        (Some(digits), None) => decimal_cast(&sql, digits),
+    }
+}
+
+fn decimal_cast(value: &str, DecimalType { precision, scale }: DecimalType) -> String {
+    format!("CAST({value} AS DECIMAL({precision}, {scale}))")
 }
 
 fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String> {
@@ -637,7 +673,7 @@ fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String
 
 /// The test `test` of the first two `operands`, which `write` places in it, in the form that their
 /// two MySQL types need.
-fn tested(
+pub(crate) fn tested(
     test: &str,
     operands: &[&ExpressionIR],
     write: impl Fn(&[String]) -> String,
@@ -789,9 +825,11 @@ fn compared(expression: &ExpressionIR) -> Option<Operand> {
 /// What MySQL computes a Decimal or a Float as.
 fn number(expression: &ExpressionIR) -> Operand {
     if _is_mysql_double(expression, false, &mut HashMap::new()) {
-        Operand::Double
-    } else {
-        held_number(expression).unwrap_or(Operand::Decimal(None))
+        return Operand::Double;
+    }
+    match decimals::exact(expression) {
+        Some(digits @ Operand::Decimal(Some(_))) => digits,
+        _ => held_number(expression).unwrap_or(Operand::Decimal(None)),
     }
 }
 

@@ -448,6 +448,18 @@ def write(
     return root
 
 
+def generated_project(root: Path, case: Any) -> Path:
+    """The project of a generated case (tests/_pietto_harness_generated_forms.py)
+    over the inputs ``t`` and ``u``."""
+    import _pietto_harness_generated_forms as forms
+
+    text = forms.module_text(case, "postgres")
+    document = contract(*(source_entry(name, case.fields) for name in "tu"))
+    return write(
+        root, "", document, text.replace('postgres.table("app.', 'duckdb.arrow("')
+    )
+
+
 def fenced_ctes(document: dict[str, Any]) -> dict[str, bool]:
     """Each CTE of a staged statement, read from its tokens alone, and whether
     it is `AS MATERIALIZED (`. Asserts the route page's rules for multiple

@@ -113,7 +113,7 @@ fn blocker_suggestions_match_the_oracle() {
     assert!(cases > 4_000, "{cases}");
 }
 
-/// The dump holds no row of PIE-B1003, PIE-B1004 or PIE-B1005, whose texts `named_way` gives.
+/// The dump holds no row of PIE-B1003 or PIE-B1004, whose texts `named_way` gives.
 #[test]
 fn each_named_way_is_the_suggestion_of_its_code() {
     for (code, detail, families) in [
@@ -133,7 +133,6 @@ fn each_named_way_is_the_suggestion_of_its_code() {
         ("PIE-B1004", "decimal_aggregate_range_proof_missing", BOTH),
         ("PIE-B1004", "sum_range_proof_missing", &["mysql"]),
         ("PIE-B1004", "text_case_result_bound_missing", &["mysql"]),
-        ("PIE-B1005", "decimal_comparison_parameters_conflict", BOTH),
     ] {
         for family in families {
             assert_eq!(
@@ -153,12 +152,11 @@ const SINGLE_FILE: &str = "emit from a single file, unless the source uses a for
 
 /// The hints that say, in user words, how a project emits these forms or that a single file emits
 /// them (lane msgs), in place of the dump's generic ones; `None` for any other detail, or a code
-/// other than the B1003, B1004 or B1005 that reports it. A blocker whose place decides its way, a JOIN
+/// other than the B1003 or B1004 that reports it. A blocker whose place decides its way, a JOIN
 /// that the scalar-meaning rule refuses (`refused_join_way`) or a form in a statement with a JOIN
 /// (`refused_form_way`), carries that way itself; without one it keeps the dump's action.
 fn named_way(code: &str, detail: &str, family: Option<&str>) -> Option<String> {
     let owner = match detail {
-        "decimal_comparison_parameters_conflict" => "PIE-B1005",
         "text_case_result_bound_missing" => "PIE-B1004",
         _ if detail.ends_with("_range_proof_missing") => "PIE-B1004",
         _ => "PIE-B1003",
@@ -197,11 +195,12 @@ fn named_way(code: &str, detail: &str, family: Option<&str>) -> Option<String> {
                  `lpad(upper(code), width, \"0\")`."
                 .to_owned(),
             "comparison_types_not_admitted" => format!(
-                "Compare two values of one type and carrier. A Date or Timestamp also compares with the \
-                 other of the two and with a Text literal that writes its value in full, such as \
-                 \"2024-03-01\" or \"2024-03-01 12:30:00\". In place of any other Text or number literal \
-                 beside a Date or Decimal field, read a header parameter of the field's type, such as \
-                 `query q(since: Date):` with `where shipped >= since`; otherwise, {SINGLE_FILE}."
+                "Compare two values of one type and carrier, or a Decimal with an Int. A Date or Timestamp \
+                 also compares with the other of the two and with a Text literal that writes its value in \
+                 full, such as \"2024-03-01\" or \"2024-03-01 12:30:00\". In place of any other Text \
+                 literal, or a number with a decimal point, beside a Date or Decimal field, read a header \
+                 parameter of the field's type, such as `query q(since: Date):` with `where shipped >= \
+                 since`; otherwise, {SINGLE_FILE}."
             ),
             "between_types_not_admitted" => format!(
                 "Give every value of the range one type and carrier. Beside a Date or Timestamp, a Text \
@@ -214,10 +213,6 @@ fn named_way(code: &str, detail: &str, family: Option<&str>) -> Option<String> {
                  relation read takes a value of its column's type: to filter by a literal write `where \
                  any(r.day == \"2024-03-01\" for r in days)`, not `\"2024-03-01\" in days`. Otherwise, \
                  {SINGLE_FILE}."
-            ),
-            "decimal_comparison_parameters_conflict" => format!(
-                "A project compares only Decimals of one precision and scale. Declare a header parameter with \
-                 those of its field; otherwise, {SINGLE_FILE}."
             ),
             "decimal_aggregate_range_proof_missing" if mysql => format!(
                 "A MySQL project emits a Decimal sum only of a field read directly, over every row of one source \

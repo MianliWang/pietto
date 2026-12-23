@@ -256,19 +256,24 @@ fn test_decimal_carrier_boundaries_fail_closed() {
                 &direct,
             )
         };
-        let outside = ("PIE-B1002", "decimal_result_out_of_range");
-        assert_eq!(refused(product(65, 0, 1, 0)), outside);
-        let scaled = product(35, 15, 30, 16);
-        if family == "postgres" {
-            let want = decimal(family, 65, 31);
-            assert_eq!(scaled.unwrap().domain, want.domain);
+        // No more digits than 38 or the widest operand, and every decimal place.
+        let too_fine = ("PIE-B1002", "decimal_scale_limit_exceeded");
+        let outside = if family == "mysql" {
             assert_eq!(
-                product(35, 35, 30, 30).unwrap().domain,
-                decimal(family, 65, 65).domain
+                refused(product(65, 0, 21, 0)),
+                ("PIE-B1004", "decimal_digits_limit_exceeded")
             );
+            Err(too_fine)
         } else {
-            assert_eq!(refused(scaled), outside);
-        }
+            assert_eq!(
+                product(65, 0, 21, 0).unwrap().domain,
+                decimal(family, 65, 0).domain
+            );
+            Ok(decimal(family, 38, 31).domain.clone())
+        };
+        let scaled = product(17, 15, 21, 16).map(|realized| realized.domain.clone());
+        assert_eq!(scaled, outside);
+        assert_eq!(refused(product(35, 35, 30, 30)), too_fine);
         assert_refused(
             verified(
                 family,
@@ -279,7 +284,7 @@ fn test_decimal_carrier_boundaries_fail_closed() {
                 &[&left, &left],
                 &Options::default(),
             ),
-            "decimal direct source operands",
+            "decimal operand origin",
         );
         let integer = integer(family);
         assert_eq!(
@@ -291,62 +296,27 @@ fn test_decimal_carrier_boundaries_fail_closed() {
     }
 }
 
-/// tests/test_project_numeric_carriers.py::test_same_scale_decimal_parameters_stay_refused_in_both_realizers
-#[test]
-fn test_same_scale_decimal_parameters_stay_refused_in_both_realizers() {
-    let (left, right) = (decimal("postgres", 9, 2), decimal("postgres", 9, 2));
-    let named = origins(["decimal", "decimal_parameter"]);
-    let options = Options {
-        origins: Some(&named),
-        ..Options::default()
-    };
-    assert_eq!(
-        refused(binary(
-            "postgres", "+", "Decimal", false, &left, &right, &options
-        )),
-        ("PIE-B1003", "decimal_operand_not_admitted")
-    );
-    assert_refused(
-        verified(
-            "postgres",
-            "binary",
-            Some("+"),
-            "Decimal",
-            false,
-            &[&left, &right],
-            &options,
-        ),
-        "decimal direct source operands",
-    );
-}
-
-/// `(operator, left, right, origins, accepted)`
-type E9Case<'a> = (&'a str, (i64, i64), (i64, i64), [&'a str; 2], bool);
+/// `(operator, left, right, origins, result)`
+type E9Case<'a> = (&'a str, (i64, i64), (i64, i64), [&'a str; 2], (i64, i64));
 
 /// tests/test_project_numeric_carriers.py::test_parameter_e9_matrix_has_one_live_and_independent_boundary
+///
+/// The type of a parameter's operation is that of the same operation over a column.
 #[test]
 fn test_parameter_e9_matrix_has_one_live_and_independent_boundary() {
     #[rustfmt::skip]
-    let cases: [E9Case; 19] = [
-        ("+", (9, 2), (19, 0), ["decimal_parameter", "int"], true),
-        ("+", (19, 0), (9, 2), ["int", "decimal_parameter"], true),
-        ("+", (9, 2), (19, 0), ["decimal", "int_parameter"], true),
-        ("+", (19, 0), (9, 2), ["int_parameter", "decimal"], true),
-        ("+", (9, 2), (19, 0), ["decimal_parameter", "int_parameter"], true),
-        ("-", (9, 2), (19, 0), ["decimal_parameter", "int"], true),
-        ("-", (19, 0), (9, 2), ["int", "decimal_parameter"], true),
-        ("-", (9, 2), (19, 0), ["decimal", "int_parameter"], true),
-        ("-", (19, 0), (9, 2), ["int_parameter", "decimal"], true),
-        ("-", (9, 2), (19, 0), ["decimal_parameter", "int_parameter"], true),
-        ("+", (9, 2), (8, 3), ["decimal_parameter", "decimal"], true),
-        ("+", (8, 3), (9, 2), ["decimal", "decimal_parameter"], true),
-        ("-", (9, 2), (8, 3), ["decimal_parameter", "decimal_parameter"], true),
-        ("+", (9, 2), (8, 2), ["decimal_parameter", "decimal"], false),
-        ("-", (9, 2), (8, 2), ["decimal", "decimal_parameter"], false),
-        ("+", (9, 2), (9, 2), ["decimal_parameter", "decimal_parameter"], false),
-        ("*", (9, 2), (8, 3), ["decimal_parameter", "decimal"], false),
-        ("*", (9, 2), (8, 3), ["decimal", "decimal_parameter"], false),
-        ("*", (9, 2), (8, 3), ["decimal_parameter", "decimal_parameter"], false),
+    let cases: [E9Case; 11] = [
+        ("+", (9, 2), (19, 0), ["decimal_parameter", "int"], (22, 2)),
+        ("+", (19, 0), (9, 2), ["int", "decimal_parameter"], (22, 2)),
+        ("-", (9, 2), (19, 0), ["decimal", "int_parameter"], (22, 2)),
+        ("-", (9, 2), (19, 0), ["decimal_parameter", "int_parameter"], (22, 2)),
+        ("+", (9, 2), (8, 3), ["decimal_parameter", "decimal"], (11, 3)),
+        ("-", (9, 2), (8, 3), ["decimal_parameter", "decimal_parameter"], (11, 3)),
+        ("+", (9, 2), (8, 2), ["decimal", "decimal_parameter"], (10, 2)),
+        ("*", (9, 2), (8, 3), ["decimal_parameter", "decimal"], (17, 5)),
+        ("*", (9, 2), (8, 3), ["decimal_parameter", "decimal_parameter"], (17, 5)),
+        ("*", (30, 2), (19, 0), ["decimal_parameter", "int_parameter"], (38, 2)),
+        ("*", (40, 2), (19, 0), ["decimal", "int"], (40, 2)),
     ];
     let operand = |(precision, scale): (i64, i64), origin: &str| {
         if origin.starts_with("decimal") {
@@ -355,7 +325,7 @@ fn test_parameter_e9_matrix_has_one_live_and_independent_boundary() {
             physical_integer("pg_int8")
         }
     };
-    for (operator, left, right, names, accepted) in cases {
+    for (operator, left, right, names, digits) in cases {
         let (left, right) = (operand(left, names[0]), operand(right, names[1]));
         let named = origins(names);
         let options = Options {
@@ -374,17 +344,10 @@ fn test_parameter_e9_matrix_has_one_live_and_independent_boundary() {
             &[&left, &right],
             &options,
         );
-        if !accepted {
-            assert_eq!(
-                refused(realized),
-                ("PIE-B1003", "decimal_operand_not_admitted"),
-                "{operator} {names:?}"
-            );
-            assert_refused(checked, "decimal direct source operands");
-            continue;
-        }
         let realized = realized.expect("accepted");
         let checked = checked.expect("reconstructed");
+        let want = decimal("postgres", digits.0, digits.1);
+        assert_eq!(realized.domain, want.domain, "{operator} {names:?}");
         assert_eq!(
             (checked.storage, checked.domain),
             (realized.storage.clone(), realized.domain.clone())
@@ -465,15 +428,16 @@ fn test_a_bigint_range_wholly_outside_signed_64_stays_refused() {
 /// tests/test_project_numeric_carriers.py::test_decimal_int_product_uses_its_own_digits_bound
 #[test]
 fn test_decimal_int_product_uses_its_own_digits_bound() {
-    for (precision, scale) in [(9, 2), (45, 30), (46, 30), (47, 30)] {
+    for (precision, scale) in [(9, 2), (19, 2), (20, 2), (45, 30), (47, 30)] {
         for reverse in [false, true] {
-            for (family, origin, kind, digits, storage_kind) in [
-                ("postgres", "int", "pg_int8", 19, "pg_numeric"),
-                ("postgres", "int_parameter", "pg_int8", 19, "pg_numeric"),
-                ("mysql", "int", "my_bigint", 19, "my_decimal"),
-                ("mysql", "int", "my_int", 10, "my_decimal"),
-                ("mysql", "int", "my_smallint", 5, "my_decimal"),
-                ("mysql", "int_parameter", "my_signed_int", 20, "my_decimal"),
+            // Every Int storage counts its 19 digits.
+            for (family, origin, kind, storage_kind) in [
+                ("postgres", "int", "pg_int8", "pg_numeric"),
+                ("postgres", "int_parameter", "pg_int8", "pg_numeric"),
+                ("mysql", "int", "my_bigint", "my_decimal"),
+                ("mysql", "int", "my_int", "my_decimal"),
+                ("mysql", "int", "my_smallint", "my_decimal"),
+                ("mysql", "int_parameter", "my_signed_int", "my_decimal"),
             ] {
                 let names = if origin == "int" {
                     ["decimal", origin]
@@ -502,20 +466,12 @@ fn test_decimal_int_product_uses_its_own_digits_bound() {
                     &[&left, &right],
                     &options,
                 );
-                if precision + digits > 65 {
-                    assert_eq!(
-                        refused(realized),
-                        ("PIE-B1002", "decimal_result_out_of_range")
-                    );
-                    assert_refused(checked, "outside physical range");
-                    continue;
-                }
                 let realized = realized.expect("a product");
                 assert_eq!(
                     realized.storage,
                     dict_of(&[
                         ("kind", text(storage_kind)),
-                        ("precision", int(precision + digits)),
+                        ("precision", int((precision + 19).min(precision.max(38)))),
                         ("scale", int(scale)),
                     ])
                 );
@@ -561,24 +517,22 @@ fn test_decimal_product_rejects_forged_integer_physical_bounds() {
                 &[&left, &integer],
                 &options,
             );
-            let accepted = SIGNED64.0 <= bounds.0
-                && bounds.0 <= bounds.1
-                && bounds.1 <= SIGNED64.1
-                && (origin != "int_literal" || bounds.0 == bounds.1);
+            // An Int value counts 19 digits whatever its range; a literal is one value.
+            let accepted = origin != "int_literal" || bounds.0 == bounds.1;
             if !accepted {
                 assert_eq!(
                     refused(realized),
                     ("PIE-B1004", "decimal_field_storage_missing"),
                     "{bounds:?} {origin}"
                 );
-                assert_refused(checked, "decimal source carrier");
+                assert_refused(checked, "decimal literal operand");
             } else {
                 let realized = realized.expect("accepted");
                 assert_eq!(
                     realized.storage,
                     dict_of(&[
                         ("kind", text("pg_numeric")),
-                        ("precision", int(65)),
+                        ("precision", int(46)),
                         ("scale", int(30))
                     ])
                 );

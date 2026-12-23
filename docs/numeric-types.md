@@ -18,7 +18,7 @@ and `min(amount)` returns `0.00`.
 Start with [physical storage](#match-the-actual-column), then check the
 [operation](#check-the-operation-as-well-as-the-field). The examples cover
 [precision and scale](#choosing-a-precision-and-scale),
-[integer multipliers](#multiplying-money-by-an-integer-on-mysql),
+[computed amounts](#computing-with-money),
 [money totals](#summing-money) and [averages](#integer-range-and-averages).
 
 ## Match the actual column
@@ -106,15 +106,30 @@ field of the same type. A MySQL project can check the declaration, but
 emission rejects the parameter even if it is unused. Reducing its scale
 would discard significant digits. No target rounds it to fit.
 
-### Multiplying money by an integer on MySQL
+### Computing with money
 
-For the `amount` above, `amount * 2` gives `Decimal(32, 2)`. MySQL assigns
-20 digits to the `CAST(... AS SIGNED)` used for an integer literal or
-an `Int` query parameter. Multiplying by a signed `BIGINT` field gives
-`Decimal(31, 2)` because that field contributes 19 digits. Signed
-`SMALLINT` and `INT` fields contribute 5 and 10 digits respectively.
-Pietto blocks a product requiring more than 65 digits. A literal multiplier
-therefore works through precision 45 and a `BIGINT` field through 46.
+A computed `Decimal` has the same type on PostgreSQL, MySQL and DuckDB, in a
+project and in a single file ([Decimal results](language.md#decimal-results)). For
+the `amount` above:
+
+| Expression | Type |
+| --- | --- |
+| `amount + 1`, `amount * 2` | `Decimal(13, 2)` |
+| `amount * quantity` with an `Int` field `quantity` | `Decimal(31, 2)` |
+| `round(amount, 1)` | `Decimal(12, 1)` |
+| `coalesce(amount, 0)`, `amount if paid else 0` | `Decimal(12, 2)` |
+| `amount * (1 - rate)` with a `Decimal(4, 2)` `rate` | `Decimal(17, 4)` |
+
+A result has at most 38 digits, or as many as a wider field that it reads. A
+value that needs more fails the statement with PIE-R3003 `decimal_overflow`, and
+no digit is lost without an error. Two limits stop a query before it runs:
+
+- More than 38 decimal places, for example the product of three
+  `Decimal(18, 15)` fields, is PIE-S2116 in a single file. Round a factor first:
+  `round(a * b, 15) * c`.
+- MySQL holds at most 30 decimal places, and computes `+`, `-` and `*` in nine
+  groups of nine digits. Past them it would drop decimal places without an error,
+  so Pietto refuses the operation.
 
 ### Summing money
 
@@ -131,8 +146,10 @@ target's result type when saving or transferring this value.
   result uses `Decimal(p + 22, s)` for input precision up to 43 and
   scale up to `min(p, 30)`.
   [See the complete example](language.md#aggregates-and-grouping).
-  A MySQL single file emits native `SUM` up to precision 46 and refuses a
-  wider sum with PIE-B1000: MySQL clamps a stored total past 65 digits
+  A single file gives the sum of a `Decimal(p, s)` the type
+  `Decimal(p + 19, s)`, of at most 38 digits or `p`, on both targets, and a
+  wider total fails. A MySQL one refuses the sum of a value of more than 46
+  digits with PIE-B1000: MySQL clamps a stored total past 65 digits
   without an error, and fewer than 2^63 values of at most 46 digits stay
   within 65. It counts a computed value as
   [Aggregates and grouping](language.md#aggregates-and-grouping) states and
@@ -142,9 +159,10 @@ target's result type when saving or transferring this value.
   where the digits or the decimal places of the bare field's column take the
   value past it.
 - DuckDB uses `Decimal(38, s)`. Even if the final value fits, an
-  intermediate sum can overflow and fail the query. Equal-precision,
-  equal-scale Decimal fields can also serve as equality keys in
-  [admitted JOINs](spec/duckdb-arrow-route-v1.md#admission).
+  intermediate sum can overflow and fail the query. Decimal and `Int` fields
+  can also serve as equality keys in
+  [admitted JOINs](spec/duckdb-arrow-route-v1.md#admission), where one type of
+  at most 38 digits holds both.
   A Decimal sum over the joined rows remains unsupported.
 
 ### Why a money average needs a rounding policy

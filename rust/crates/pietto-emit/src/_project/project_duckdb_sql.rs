@@ -10,6 +10,7 @@ use pietto_plan::_project::project_sql_emission_parameters::{
     Date, Datetime, DecimalValue, PyValue,
 };
 
+use pietto_semantic::semantic::decimal_types::{self, DecimalType};
 use pietto_sql::sql::failures::DATE_OUT_OF_RANGE;
 
 use crate::_project::project_sql_emission_contract::MAX_SQL_BYTES;
@@ -45,6 +46,9 @@ pub const CASTS: &[(&str, &str)] = &[
 
 /// py: `_project/project_duckdb_sql.py:40`
 pub const MAX_PRECISION: i64 = 38;
+
+/// The digits of an Int beside a Decimal.
+pub(super) const INT_DIGITS: (i64, i64) = (decimal_types::INT.precision, decimal_types::INT.scale);
 
 const fn civil(year: i32, month: u32, day: u32, time: (u32, u32, u32, u32)) -> Datetime {
     Datetime {
@@ -188,8 +192,11 @@ pub enum DuckDBLimit {
 /// py: `_project/project_duckdb_sql.py:109`
 #[derive(Debug, Clone)]
 pub struct DuckDBComputed {
-    /// Populated only for exact arithmetic. A signed Int contributes (19, 0).
+    /// Populated only for exact arithmetic and a Decimal `round`. An Int contributes (19, 0), and
+    /// a literal one the digits it writes.
     pub decimal_inputs: Vec<(i64, i64)>,
+    /// The type of that Decimal result, by the `DecimalRules` it was built with.
+    pub digits: Option<(i64, i64)>,
     pub operator: String,
     pub operands: Vec<crate::py::DuckDBReadOrDuckDBLiteralOrDuckDBParameter>,
     pub tag: String,
@@ -207,25 +214,43 @@ fn uuid_parameter(term: &Term) -> bool {
 // Converting through epoch microseconds avoids the host's local time zone.
 const UTC_NOW: &str = "make_timestamp(epoch_us(now()))";
 
-/// The (precision, scale) of a Decimal sign, sum, difference or product of
-/// these input shapes, when it fits 38 digits. An `Int` operand is (19, 0).
-pub(super) fn decimal_result(operator: &str, inputs: &[(i64, i64)]) -> Option<(i64, i64)> {
-    if inputs
-        .iter()
-        .any(|&(p, s)| !(1..=MAX_PRECISION).contains(&p) || !(0..=p).contains(&s))
-    {
-        return None;
-    }
-    let result = match (operator, inputs) {
-        ("+" | "-", [a]) => *a,
-        ("+" | "-", [(p, s), (q, t)]) => {
-            let scale = (*s).max(*t);
-            ((p - s).max(q - t) + scale + 1, scale)
-        }
-        ("*", [(p, s), (q, t)]) => (p + q, s + t),
-        _ => return None,
-    };
-    (result.0 <= MAX_PRECISION).then_some(result)
+/// Precision and scale.
+type Digits = (i64, i64);
+
+/// The types of computed Decimals. `verify_artifact` builds the statement again with
+/// the verifier's own formulas, so that a wrong one of emission cannot agree with itself.
+#[derive(Clone, Copy)]
+pub struct DecimalRules {
+    /// `+`, `-` or `*`; None where the exact result has too many decimal places.
+    pub(super) arithmetic: fn(&str, [Digits; 2]) -> Option<Digits>,
+    /// The common type of a conditional's, a `coalesce`'s or a `nullif`'s values.
+    pub(super) branches: fn(&[Digits]) -> Option<Digits>,
+    pub(super) rounded: fn(Digits, i64) -> Option<Digits>,
+}
+
+/// The rules of emission. A result of more than 38 digits has 38, and DuckDB fails the statement
+/// for a value past them.
+pub(super) const EMISSION: DecimalRules = DecimalRules {
+    arithmetic: |operator, [left, right]| {
+        let computed = decimal_types::arithmetic(operator, digits(left), digits(right))?;
+        computed.ok().map(|computed| pair(computed.digits))
+    },
+    branches: |values| {
+        let values: Vec<_> = values.iter().copied().map(digits).collect();
+        Some(pair(decimal_types::branches(&values).digits))
+    },
+    rounded: |value, places| {
+        let rounded = decimal_types::rounded(digits(value), i128::from(places))?;
+        rounded.ok().map(|rounded| pair(rounded.digits))
+    },
+};
+
+fn digits((precision, scale): (i64, i64)) -> DecimalType {
+    DecimalType { precision, scale }
+}
+
+fn pair(digits: DecimalType) -> (i64, i64) {
+    (digits.precision, digits.scale)
 }
 
 /// The flat and staged paths use identical calendar conversions.
@@ -285,37 +310,64 @@ impl DuckDBComputed {
                 .any(|o| matches!(o, Term::DuckDBRead(_) | Term::StatementTime))
     }
 
-    pub(super) fn rounded_decimal(&self) -> Option<(i64, i64)> {
-        let [(p, s)] = self.decimal_inputs.as_slice() else {
-            return None;
-        };
-        if self.operator != "round"
-            || self.tag != "Decimal"
-            || !(1..=MAX_PRECISION).contains(p)
-            || !(0..=*p).contains(s)
-        {
-            return None;
+    /// The decimal places of a `round`.
+    fn places(&self) -> Option<i64> {
+        match self.operands.as_slice() {
+            [Term::DuckDBRead(_)] => Some(0),
+            [Term::DuckDBRead(_), Term::DuckDBLiteral(literal)] => match &literal.value {
+                PyValue::Int(n) => n.decimal_unlimited().parse().ok(),
+                _ => None,
+            },
+            _ => None,
         }
-        let digits = match self.operands.as_slice() {
-            [Term::DuckDBRead(_)] => 0,
-            [Term::DuckDBRead(_), Term::DuckDBLiteral(literal)] => {
-                let PyValue::Int(n) = &literal.value else {
-                    return None;
-                };
-                n.decimal_unlimited().parse::<i64>().ok()?
-            }
-            _ => return None,
+    }
+
+    /// This node with the type of its Decimal arithmetic or `round` by `rules`; None in it for any
+    /// other node, and for a shape or a rounding that DuckDB does not hold.
+    pub(super) fn typed(mut self, rules: &DecimalRules) -> Self {
+        let held = |&(p, s): &(i64, i64)| (1..=MAX_PRECISION).contains(&p) && (0..=p).contains(&s);
+        if self.tag != "Decimal" || !self.decimal_inputs.iter().all(held) {
+            return self;
+        }
+        self.digits = match (self.operator.as_str(), self.decimal_inputs.as_slice()) {
+            // Rounding 38 integer digits to tens can carry past what DuckDB holds, without an
+            // error.
+            ("round", &[value]) => (self.places())
+                .filter(|places| {
+                    (-30..=30).contains(places) && (value != (MAX_PRECISION, 0) || *places >= 0)
+                })
+                .and_then(|places| (rules.rounded)(value, places)),
+            ("+" | "-", &[value]) if self.operands.len() == 1 => Some(value),
+            (operator, &[left, right]) => (rules.arithmetic)(operator, [left, right]),
+            _ => None,
         };
-        // DuckDB keeps p. Rounding to tens can carry past a full-width integer.
-        ((-30..=30).contains(&digits) && (*s > 0 || digits >= 0)).then(|| (*p, digits.clamp(0, *s)))
+        self
+    }
+
+    pub(super) fn rounded_decimal(&self) -> Option<(i64, i64)> {
+        self.digits.filter(|_| self.operator == "round")
+    }
+
+    /// `scalar_form`, and around a Decimal `round` the CAST to its type: DuckDB's own result
+    /// keeps the precision of the value, which a carry to tens can pass.
+    pub(super) fn form(&self) -> Option<(String, &'static str, String)> {
+        let (mut open, mut separator, close) = self.scalar_form()?;
+        let Some(rounded) = self.rounded_decimal() else {
+            return Some((open.to_owned(), separator, close.to_owned()));
+        };
+        if self.places().is_some_and(|places| places < 0) && self.decimal_inputs[0].1 == 0 {
+            (open, separator) = ("round(CAST(", " AS DECIMAL(38,0)), CAST(");
+        }
+        Some((
+            format!("CAST({open}"),
+            separator,
+            format!("{close} AS DECIMAL{})", _pair(&rounded)),
+        ))
     }
 
     /// The result fits a Decimal128 even at the extremes of both input domains.
     pub fn decimal_shape(&self) -> Option<(i64, i64)> {
-        if self.tag != "Decimal" || self.decimal_inputs.len() != self.operands.len() {
-            return None;
-        }
-        decimal_result(&self.operator, &self.decimal_inputs)
+        self.digits.filter(|_| self.operator != "round")
     }
 
     pub fn needs_int_bounds(&self) -> bool {
@@ -980,7 +1032,7 @@ impl Renderer<'_> {
             }
             return;
         }
-        if let Some((open, separator, close)) = node.scalar_form() {
+        if let Some((open, separator, close)) = node.form() {
             if node.operator == "add_months" {
                 let (reads, close) = month_shift();
                 for (text, position) in &reads {
@@ -992,7 +1044,7 @@ impl Renderer<'_> {
                 return;
             }
             if !open.is_empty() {
-                self.emit(open, "syntax", "scalar_open", subject);
+                self.emit(&open, "syntax", "scalar_open", subject);
             }
             for (position, term) in node.operands.iter().enumerate() {
                 let key = with(subject, I(position as i64));
@@ -1023,7 +1075,7 @@ impl Renderer<'_> {
                 }
             }
             if !close.is_empty() {
-                self.emit(close, "syntax", "scalar_close", subject);
+                self.emit(&close, "syntax", "scalar_close", subject);
             }
             return;
         }
@@ -1282,6 +1334,14 @@ pub fn literal_decimal(value: &DecimalValue) -> (i64, i64) {
         }
         DecimalValue::Infinite { .. } => (1, 0),
         DecimalValue::NaN { payload, .. } => (payload.len() as i64, 0),
+    }
+}
+
+/// The digits that an Int literal writes.
+pub(super) fn written_digits(value: &PyValue) -> (i64, i64) {
+    match value {
+        PyValue::Int(n) => pair(decimal_types::int_literal(&n.decimal_unlimited())),
+        _ => INT_DIGITS,
     }
 }
 

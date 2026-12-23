@@ -1421,6 +1421,7 @@ mod tests {
             } else {
                 ValueTypeKind::Unknown
             },
+            digits: Default::default(),
         }
     }
 

@@ -3948,6 +3948,7 @@ pub static _UNKNOWN_CAPTURED_VALUE: LazyLock<Arc<ValueType>> = LazyLock::new(|| 
         }),
         nullability: EffectiveNullability::Unknown,
         kind: ValueTypeKind::Unknown,
+        digits: Default::default(),
     })
 });
 

@@ -28,9 +28,18 @@ reads in ``where`` and JOIN ``on``, ``and`` and ``or`` of those tests,
 ``Float`` pair; the broad profile compares ``Float`` values in an ``on`` only
 inside an ``or`` operand, which PostgreSQL projects admit.
 
+The decimal profile, with its own seeds and digest, holds the exact numbers:
+``Decimal`` fields beside ``Int`` ones, whose ``+ - *``, unary ``-``, ``abs``,
+``round``, ``coalesce``, ``nullif``, conditional and two-argument ``max`` and
+``min`` mix Decimals of several types with Int fields and literals, with
+comparisons and ``in`` lists of the same operands. No JOIN form of it computes
+a value. Its forms are opened in both single-file targets and in PostgreSQL,
+MySQL and DuckDB projects, and its rows keep every value inside its type.
+
 The oracle restates the result types and nullability of
 docs/spec/nullability-propagation-contract-v1.md (Nullability v1: WHERE never
-narrows) and of the JOIN rules of docs/language.md (Single-file JOINs). It
+narrows), of the JOIN rules of docs/language.md (Single-file JOINs) and of the
+Decimal types of docs/language.md (Decimal results). It
 reads only the case and never imports pietto; the test owner compares the
 product's public outputs with it.
 """
@@ -49,8 +58,12 @@ PROFILES = ("broad", "narrow")
 # tests/test_harness_generated_forms.py and record the new digest with it.
 SEEDS = range(40)
 CORPUS_SHA256 = "b843282bc9d706bacea67cfcbb9535d9684b84e72d1605bf417739262476ce03"
+DECIMAL = "decimal"
+DECIMAL_SEEDS = range(120)
+DECIMAL_SHA256 = "5dc8973d872f4009b5edd75a0e653f1d9a501a1e1a12ae173fcfd52e6677885d"
 FORMS = ("row", "aggregate", "join")
 TYPES = ("Int", "Float", "Text", "Bool", "Date")
+DECIMALS = ("Decimal(6, 2)", "Decimal(9, 4)", "Decimal(12, 0)")
 # Campaign bounds: fields besides id, lets, select items, expression budget,
 # GROUP BY keys, aggregates, JOIN `on` conjuncts and the largest LIMIT.
 BOUNDS = {
@@ -65,13 +78,18 @@ BOUNDS = {
 }
 NON_NULL, NULLABLE, UNKNOWN = "non_null", "nullable", "unknown"
 _LITERALS = {"Int": ("0", "1", "7"), "Float": ("0.5", "2.0"), "Text": ('"a"', '"Zz"')}
-_ORDERED = ("Int", "Float", "Text", "Date")
-_MIN_MAX = {"broad": ("Int", "Float", "Date"), "narrow": ("Int", "Date")}
-_AVERAGED = {"broad": ("Int", "Float"), "narrow": ("Int",)}
-_KEY_TYPES = ("Int", "Text", "Bool", "Date")
+_ORDERED = ("Int", "Float", "Text", "Date", *DECIMALS)
+_MIN_MAX = {
+    "broad": ("Int", "Float", "Date"),
+    "narrow": ("Int", "Date"),
+    DECIMAL: ("Int", *DECIMALS),
+}
+_AVERAGED = {"broad": ("Int", "Float"), "narrow": ("Int",), DECIMAL: ()}
+_KEY_TYPES = ("Int", "Text", "Bool", "Date", *DECIMALS)
 _JOINS = {
     "broad": ("inner", "left", "right", "full", "cross"),
     "narrow": ("inner", "left", "right", "cross"),
+    DECIMAL: ("inner", "left", "right", "cross"),
 }
 # PostgreSQL and MySQL (storage, domain) per logical type (docs/project-package.md).
 _TEXT_DOMAIN = {"kind": "text", "max_characters": 16, "padding": "NO PAD"}
@@ -149,12 +167,15 @@ class Case:
 
 def generate(seed: int, profile: str) -> Case:
     """The case of ``seed`` in ``profile``: deterministic and bounded."""
-    if profile not in PROFILES:
+    if profile not in (*PROFILES, DECIMAL):
         raise ValueError(profile)
     rng = random.Random(f"{profile}:{seed}")
     fields = [("id", "Int", False)]
     for i in range(rng.randint(1, BOUNDS["fields"])):
-        fields.append((f"f{i}", rng.choice(TYPES), rng.random() < 0.5))
+        kinds = TYPES
+        if profile == DECIMAL:
+            kinds = ("Int", "Bool", *DECIMALS) if i else DECIMALS
+        fields.append((f"f{i}", rng.choice(kinds), rng.random() < 0.5))
     form = rng.choice(FORMS)
     bindings = ("t", "r") if form == "join" else ("",)
     columns = [
@@ -259,6 +280,8 @@ class _Generator:
         """A let value: any expression in broad, a field read in narrow."""
         if self.profile == "narrow":
             return self._read()
+        if self.profile == DECIMAL:
+            return self.decimal(BOUNDS["depth"])
         return self.expression(self.rng.choice(TYPES), BOUNDS["depth"])
 
     def item(self, index: int, *, qualified: bool) -> tuple[str, tuple]:
@@ -273,6 +296,11 @@ class _Generator:
                 else self._read()
             )
             return (f"o{index}" if qualified else read[1]), read
+        if self.profile == DECIMAL and qualified:
+            return f"o{index}", self._read()
+        if self.profile == DECIMAL:
+            exact = self.decimal if self.rng.random() < 0.8 else self.exact
+            return f"o{index}", exact(BOUNDS["depth"])
         if self.profile == "narrow":
             return f"o{index}", ("isnone", self._read(), self.rng.random() < 0.5)
         return f"o{index}", self.expression(self.rng.choice(TYPES), BOUNDS["depth"])
@@ -322,8 +350,66 @@ class _Generator:
             return ("call", choice, self.expression("Text", sub))
         return self.predicate(depth)
 
+    def _decimals(self) -> list[tuple]:
+        return [("field", name) for name, kind in self.columns if kind in DECIMALS]
+
+    def number(self, depth: int) -> tuple:
+        """An operand beside a Decimal: an Int literal or field, or a Decimal."""
+        roll = self.rng.random()
+        if roll < 0.3:
+            return ("lit", "Int", self.rng.choice(_LITERALS["Int"]))
+        if roll < 0.55:
+            return ("field", self.rng.choice(self._of("Int")))
+        return self.decimal(depth)
+
+    def decimal(self, depth: int) -> tuple:
+        """A Decimal expression within a recursion budget ``depth``."""
+        rng = self.rng
+        if depth == 0 or rng.random() < 0.15:
+            return rng.choice(self._decimals())
+        sub = depth - 1
+        choice = rng.choice(
+            ("neg", "abs", "round", "arith", "arith", "arith", "branch")
+        )
+        if choice == "neg":
+            return ("neg", self.decimal(sub))
+        if choice == "abs":
+            return ("call", "abs", self.decimal(sub))
+        if choice == "round":
+            return ("round", self.decimal(sub), rng.choice((0, 1, 5)))
+        operands = [self.decimal(sub), self.number(sub)]
+        if rng.random() < 0.5:
+            operands.reverse()
+        if choice == "arith":
+            return ("arith", rng.choice("+-*"), *operands)
+        choice = rng.choice(("if", "coalesce", "nullif", "max", "min"))
+        if choice == "if":
+            return ("if", self.exact(0), *operands)
+        return ("call", choice, *operands)
+
+    def exact(self, depth: int, *, plain: bool = False) -> tuple:
+        """A Bool test of a Decimal beside Ints and other Decimals; ``plain``
+        compares field reads only."""
+        rng = self.rng
+        roll = rng.random()
+        if depth > 0 and roll < 0.25:
+            tests = (self.exact(depth - 1, plain=plain) for _ in range(2))
+            return ("bool", rng.choice(("and", "or")), *tests)
+        if roll < 0.4:
+            return ("isnone", self._read(), rng.random() < 0.5)
+        left = rng.choice(self._decimals())
+        operator = rng.choice(("==", "!=", "<", "<=", ">", ">="))
+        if plain:
+            exact = [("field", name) for name in self._of("Int")] + self._decimals()
+            return ("cmp", operator, left, rng.choice(exact))
+        if roll < 0.6:
+            return ("in", rng.random() < 0.3, left, self.number(0), self.number(0))
+        return ("cmp", operator, left, self.number(max(depth - 1, 0)))
+
     def predicate(self, depth: int, *, plain: bool = False) -> tuple:
         """A Bool expression; narrow, or ``plain``, compares field reads only."""
+        if self.profile == DECIMAL:
+            return self.exact(depth, plain=plain)
         rng = self.rng
         roll = rng.random()
         if depth > 0 and roll < 0.25:
@@ -357,17 +443,18 @@ class _Generator:
         types = {name.partition(".")[2]: kind for name, kind in self.columns}
         # Project ON equalities: no Bool (docs/language.md) and no Float pair;
         # a FULL JOIN on Int keys only (docs/capabilities.md).
-        keyed = ("Int",) if kind == "full" else ("Int", "Text", "Date")
+        keyed = ("Int",) if kind == "full" else ("Int", "Text", "Date", *DECIMALS)
         equal = [name for name in fields[1:] if types[name] in keyed] or ["id"]
         conjuncts = []
         for _ in range(rng.randint(1, BOUNDS["conjuncts"])):
             roll = rng.random()
-            if kind == "full" or roll < 0.6:
+            # DuckDB projects join on equalities alone.
+            if kind == "full" or roll < 0.6 or self.profile == DECIMAL:
                 name = rng.choice(equal)
                 conjuncts.append(
                     ("cmp", "==", ("field", f"t.{name}"), ("field", f"r.{name}"))
                 )
-            elif roll < 0.8 or self.profile == "narrow":
+            elif roll < 0.8 or self.profile != "broad":
                 conjuncts.append(
                     ("isnone", ("field", f"r.{rng.choice(fields[1:] or fields)}"), True)
                 )
@@ -379,7 +466,7 @@ class _Generator:
         return kind, on
 
     def aggregate(self) -> tuple:
-        names = {kind: self._of(kind) for kind in TYPES}
+        names = {kind: self._of(kind) for kind in (*TYPES, *DECIMALS)}
         options: list[tuple] = [("agg", "count", None)]
         options += [("agg", "count", ("field", name)) for name, _ in self.columns]
         for function in ("min", "max"):
@@ -434,6 +521,34 @@ def _column(case: Case, name: str) -> tuple[str, str]:
     return kind, state
 
 
+def _digits(case: Case, expression: tuple) -> tuple[int, int]:
+    """(integer digits, decimal places) of an exact number: an Int literal has
+    the digits it is written with, any other Int 19."""
+    kind = typed(case, expression)[0]
+    if kind == "Int":
+        return (len(expression[2]) if expression[0] == "lit" else 19), 0
+    precision, scale = map(int, kind[8:-1].split(","))
+    return precision - scale, scale
+
+
+def _exact(whole: int, scale: int, operands: list[tuple[int, int]]) -> str:
+    """The Decimal of ``whole`` integer digits and ``scale`` decimal places, of
+    at most 38 digits or those of its widest operand."""
+    most = max(38, *(sum(digits) for digits in operands))
+    return f"Decimal({min(whole + scale, most)}, {scale})"
+
+
+def _combined(case: Case, operator: str, operands: tuple) -> str:
+    """The type of an operation over ``operands``, one of which may be a Decimal."""
+    if not any(typed(case, item)[0].startswith("Decimal") for item in operands):
+        return typed(case, operands[0])[0]
+    digits = [_digits(case, item) for item in operands]
+    whole, scale = (max(part) for part in zip(*digits, strict=True))
+    if operator == "*":
+        whole, scale = (sum(part) for part in zip(*digits, strict=True))
+    return _exact(whole + (operator in ("+", "-")), scale, digits)
+
+
 def typed(case: Case, expression: tuple) -> tuple[str, str]:
     """(type, nullability) of ``expression`` under Nullability v1."""
     tag = expression[0]
@@ -446,15 +561,23 @@ def typed(case: Case, expression: tuple) -> tuple[str, str]:
     if tag == "neg":
         return typed(case, expression[1])
     if tag == "arith":
-        return typed(case, expression[2])[0], UNKNOWN
-    if tag == "call":
-        arguments = [typed(case, argument) for argument in expression[2:]]
-        states = {state for _, state in arguments}
+        return _combined(case, expression[1], expression[2:]), UNKNOWN
+    if tag == "round":
+        whole, scale = _digits(case, expression[1])
+        kind = _exact(whole + (expression[2] < scale), expression[2], [(whole, scale)])
+        return kind, typed(case, expression[1])[1]
+    if tag in ("call", "if", "in"):
+        operands = expression[2:]
+        states = {typed(case, operand)[1] for operand in operands}
         if expression[1] == "coalesce":
             order = (NON_NULL, UNKNOWN, NULLABLE)
         else:
             order = (NULLABLE, UNKNOWN, NON_NULL)
-        return arguments[0][0], next(state for state in order if state in states)
+        state = next(state for state in order if state in states)
+        if expression[1] == "nullif":
+            first = typed(case, operands[0])[1]
+            state = NULLABLE if first == NON_NULL else first
+        return ("Bool" if tag == "in" else _combined(case, "", operands)), state
     if tag in ("cmp", "bool"):
         return "Bool", UNKNOWN
     if tag == "isnone":
@@ -487,6 +610,14 @@ def _text(expression: tuple) -> str:
         return f"({_text(expression[2])} {expression[1]} {_text(expression[3])})"
     if tag == "call":
         return f"{expression[1]}({', '.join(_text(a) for a in expression[2:])})"
+    if tag == "round":
+        return f"round({_text(expression[1])}, {expression[2]})"
+    if tag == "if":
+        condition, when_true, when_false = map(_text, expression[1:])
+        return f"({when_true} if {condition} else {when_false})"
+    if tag == "in":
+        value, *options = map(_text, expression[2:])
+        return f"({value} {'not ' if expression[1] else ''}in ({', '.join(options)}))"
     if tag == "isnone":
         return f"({_text(expression[1])} is {'not ' if expression[2] else ''}None)"
     if tag == "agg":

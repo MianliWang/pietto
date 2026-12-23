@@ -245,6 +245,7 @@ pub struct TypeRefIR {
     pub kind: crate::ir::model::TypeKindIR,
     pub canonical_kind: crate::ir::model::TypeKindIR,
     pub nullability: crate::ir::model::NullabilityIR,
+    pub digits: pietto_semantic::semantic::decimal_types::Digits,
 }
 
 /// py: `ir/model.py:82`

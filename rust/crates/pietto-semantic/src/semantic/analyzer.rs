@@ -53,6 +53,7 @@ use crate::semantic::constants::{
     substitute_constants,
 };
 use crate::semantic::data_rules;
+use crate::semantic::decimal_types::{DecimalType, Digits};
 use crate::semantic::emission_warnings::emission_warnings;
 use crate::semantic::existence_generators::{
     AnyUseInfo, AnyValueInfo, AnyValueTrace, any_binders, collect_any_values,
@@ -80,7 +81,7 @@ use crate::semantic::let_bindings::{
 };
 use crate::semantic::model::{
     CheckMode, DecimalPrecisionScale, EffectiveNullability, LetScopeSemanticInfo, ResolvedType,
-    RowField, RowSchema, SemanticModel, SemanticResult, TypeKind, ValueTypeKind,
+    RowField, RowSchema, SemanticModel, SemanticResult, TypeKind,
 };
 use crate::semantic::modern_inputs::{
     bind_script_relationship_predicates, normalize_query_names, normalize_script_window_keys,
@@ -101,7 +102,6 @@ use crate::semantic::relationship_predicates::{
     RelationshipCallFailure, check_relationship_templates, parameter_row, row_mismatch,
     unchecked_relationship,
 };
-use crate::semantic::row_lookup::{bare_field, qualified_field};
 use crate::semantic::satisfying::check_satisfying_clauses;
 use crate::semantic::shapes::{check_field_derives, check_shape_structures};
 use crate::semantic::source_connectors::{
@@ -183,7 +183,6 @@ pub fn empty_model(mode: CheckMode) -> SemanticModel {
         type_expansions: IndexMap::new(),
         type_nullability: IndexMap::new(),
         decimal_precision_scales: IndexMap::new(),
-        decimal_expression_precision_scales: IndexMap::new(),
         source_row_schemas: IndexMap::new(),
         from_resolutions: IndexMap::new(),
         relation_row_schemas: IndexMap::new(),
@@ -1131,37 +1130,6 @@ pub fn _analyze(
         &type_expansions,
         &expression_value_types,
     ));
-    let mut decimal_expression_precision_scales = _decimal_expression_precision_scales(
-        ast,
-        script,
-        &from_resolutions,
-        &source_row_schemas,
-        &relation_row_schemas,
-        &expression_value_types,
-        &decimal_precision_scales,
-        joined_inputs.as_ref(),
-    );
-
-    // ANY bodies are nested row scopes; direct Decimal leaves use their own
-    // checked occurrence's producer schema, never the outer binding spelling.
-    for value in any_values.values() {
-        for (expression, read) in &value.field_reads {
-            let schema = match read.relation {
-                P::SourceDef(id) => source_row_schemas.get(&id),
-                P::TableDef(id) => relation_row_schemas.get(&D::TableDef(id)),
-                P::QueryDef(id) => relation_row_schemas.get(&D::QueryDef(id)),
-            };
-            let definition = schema
-                .and_then(|schema| schema.fields.get(&read.field_name))
-                .and_then(|field| field.definition);
-            if let Some(precision) =
-                definition.and_then(|field| decimal_precision_scales.get(&ast.get(field).type_expr))
-            {
-                decimal_expression_precision_scales.insert(*expression, Arc::clone(precision));
-            }
-        }
-    }
-
     let mut checks = None;
     if single_file {
         let found = check_join_semantics(
@@ -1241,7 +1209,6 @@ pub fn _analyze(
         type_expansions,
         type_nullability,
         decimal_precision_scales,
-        decimal_expression_precision_scales,
         source_row_schemas,
         from_resolutions: from_resolutions
             .into_iter()
@@ -1648,83 +1615,6 @@ pub fn _within(ast: &Ast, location: &Arc<SourceLocation>, span: Span) -> bool {
     location.path.as_ref() == span.path.as_deref() && start <= at && at < end
 }
 
-fn field_qualifier(ast: &Ast, definition: D) -> &str {
-    let clause = ast.get(*rel!(ast, definition, from_clause));
-    // `binding_name or source_name`: an empty binding is falsy.
-    clause
-        .binding_name
-        .as_deref()
-        .filter(|name| !name.is_empty())
-        .unwrap_or(&clause.source_name)
-}
-
-/// py: `semantic/analyzer.py:1254` — private Decimal precision facts for safe direct field leaves.
-pub fn _decimal_expression_precision_scales(
-    ast: &Ast,
-    script: Id<Script>,
-    from_resolutions: &FromResolutions,
-    source_row_schemas: &SourceRows,
-    relation_row_schemas: &RelationRows,
-    expression_value_types: &TypeMap,
-    decimal_precision_scales: &Precisions,
-    joined_inputs: Option<&RelationRows>,
-) -> IndexMap<Expr, Arc<DecimalPrecisionScale>> {
-    let mut facts = IndexMap::new();
-    for definition in ast
-        .get(script)
-        .definitions
-        .iter()
-        .filter_map(|item| D::of(*item))
-    {
-        let input_schema = _relation_input_schema(
-            ast,
-            &definition,
-            from_resolutions,
-            source_row_schemas,
-            relation_row_schemas,
-            joined_inputs,
-        );
-        let qualifier = field_qualifier(ast, definition);
-        let mut expressions = Vec::new();
-        if let Some(clause) = *rel!(ast, definition, let_clause) {
-            expressions.extend(
-                ast.get(clause)
-                    .bindings
-                    .iter()
-                    .map(|binding| ast.get(*binding).expression),
-            );
-        }
-        if let Some(clause) = *rel!(ast, definition, where_clause) {
-            expressions.push(ast.get(clause).expression);
-        }
-        expressions.extend(
-            rel!(ast, definition, select_items)
-                .iter()
-                .map(|item| ast.get(*item).expression),
-        );
-        if let Some(clause) = *rel!(ast, definition, order_by_clause) {
-            expressions.extend(
-                ast.get(clause)
-                    .items
-                    .iter()
-                    .map(|item| ast.get(*item).expression),
-            );
-        }
-        for expression in expressions {
-            _collect_decimal_expression_precision_scales(
-                ast,
-                expression,
-                &input_schema,
-                qualifier,
-                expression_value_types,
-                decimal_precision_scales,
-                &mut facts,
-            );
-        }
-    }
-    facts
-}
-
 /// py: `semantic/analyzer.py:1330` — a relation input schema for private post-analysis fact
 /// collection.
 pub fn _relation_input_schema(
@@ -1747,86 +1637,6 @@ pub fn _relation_input_schema(
             Arc::clone(&relation_row_schemas[&D::QueryDef(*target)])
         }
         None => unknown_row(),
-    }
-}
-
-/// py: `semantic/analyzer.py:1350` — walk expression children while assigning facts only to
-/// direct fields.
-pub fn _collect_decimal_expression_precision_scales(
-    ast: &Ast,
-    expression: Expr,
-    input_schema: &Arc<RowSchema>,
-    field_qualifier: &str,
-    expression_value_types: &TypeMap,
-    decimal_precision_scales: &Precisions,
-    facts: &mut IndexMap<Expr, Arc<DecimalPrecisionScale>>,
-) {
-    if let Some(direct_fact) = _direct_decimal_expression_precision_scale(
-        ast,
-        expression,
-        input_schema,
-        field_qualifier,
-        expression_value_types,
-        decimal_precision_scales,
-    ) {
-        facts.insert(expression, direct_fact);
-        return;
-    }
-    for child in _expression_children(ast, expression) {
-        _collect_decimal_expression_precision_scales(
-            ast,
-            child,
-            input_schema,
-            field_qualifier,
-            expression_value_types,
-            decimal_precision_scales,
-            facts,
-        );
-    }
-}
-
-/// py: `semantic/analyzer.py:1383` — a Decimal precision fact only for direct Decimal field
-/// references.
-pub fn _direct_decimal_expression_precision_scale(
-    ast: &Ast,
-    expression: Expr,
-    input_schema: &Arc<RowSchema>,
-    field_qualifier: &str,
-    expression_value_types: &TypeMap,
-    decimal_precision_scales: &Precisions,
-) -> Option<Arc<DecimalPrecisionScale>> {
-    let definition =
-        _direct_expression_row_field(ast, expression, input_schema, field_qualifier)?.definition?;
-    let expression_type = expression_value_types.get(&expression)?;
-    if expression_type.kind != ValueTypeKind::Known
-        || expression_type.resolved_type.kind != TypeKind::Builtin
-        || expression_type.resolved_type.name != "Decimal"
-    {
-        return None;
-    }
-    let type_expr = ast.get(definition).type_expr;
-    if ast.get(type_expr).name != "Decimal" {
-        return None;
-    }
-    decimal_precision_scales.get(&type_expr).cloned()
-}
-
-/// py: `semantic/analyzer.py:1416`
-pub fn _direct_expression_row_field(
-    ast: &Ast,
-    expression: Expr,
-    input_schema: &Arc<RowSchema>,
-    field_qualifier: &str,
-) -> Option<Arc<RowField>> {
-    if input_schema.is_unknown {
-        return None;
-    }
-    match expression {
-        Expr::NameExpr(id) => bare_field(input_schema, &ast.get(id).name),
-        Expr::DottedNameExpr(id) => {
-            qualified_field(input_schema, &ast.get(id).parts, field_qualifier)
-        }
-        _ => None,
     }
 }
 
@@ -2767,6 +2577,35 @@ pub fn _decimal_precision_scale_fact(
         Some(Arc::new(DecimalPrecisionScale { precision, scale })),
         None,
     )
+}
+
+/// The digits that the declared type `type_expr` writes, also through type aliases of its file;
+/// none for a bare `Decimal`, and for any other type.
+#[must_use]
+pub fn declared_digits(
+    ast: &Ast,
+    type_expr: Id<TypeExpr>,
+    type_resolutions: &TypeResolutions,
+) -> Digits {
+    let mut current = type_expr;
+    // One alias a step; an alias cycle is an error, and the bound ends it.
+    for _ in 0..=type_resolutions.len() {
+        if let (Some(fact), _) = _decimal_precision_scale_fact(ast, current) {
+            return Digits(Some(DecimalType {
+                precision: fact.precision,
+                scale: fact.scale,
+            }));
+        }
+        let alias = (type_resolutions.get(&current))
+            .filter(|resolved| resolved.kind == TypeKind::TypeAlias)
+            .and_then(|resolved| resolved.definition)
+            .and_then(|raw| ast.cast::<TypeDef>(raw));
+        let Some(alias) = alias else {
+            break;
+        };
+        current = ast.get(alias).base;
+    }
+    Digits(None)
 }
 
 /// py: `semantic/analyzer.py:2119` — copy Decimal precision-scale facts to safe alias-use type

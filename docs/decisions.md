@@ -3472,7 +3472,9 @@ it and is then refused with the PIE-B1000 of that limit.
   every operator, where two exact numbers are one `DOUBLE`. All of it comes
   without an error, at default settings, in single files. Projects refuse every
   such pair but a `Date` beside a `Timestamp`, which they compare with the `Date`
-  in `DATETIME(6)` alone; that is right and uses no index on the `Date`.
+  in `DATETIME(6)` alone; that is right and uses no index on the `Date`. Since
+  "One type for a computed `Decimal`" below they also compare exact numbers, in
+  the type that holds both.
 - **The rule**, one function (`pair_test` in `pietto-sql`'s `mysql_pairs`) for
   every operator and place. Two exact numbers that one hash key may not hold:
   the test and two bounds, `a = b AND a <= b AND a >= b`, and `a < b OR a > b`
@@ -3818,3 +3820,31 @@ were right.
   refuses statements that `pg_dump` 18 writes for ordinary tables, such as
   `NOT NULL ... NO INHERIT` and `ALTER INDEX ... ATTACH PARTITION`, and
   drops some words without an error.
+
+## One type for a computed `Decimal`, 2026-12-21
+
+- A computed `Decimal` has one type on every target and in both modes: its
+  digits follow from the declared types, an `Int` value counts 19 digits and an
+  `Int` literal the digits it writes, and it has at most 38 digits or those of
+  its widest operand (the numeric sheet's D6 (a), approved with sheet v2's
+  recommendations). An operation that may need more is checked, and
+  a wider value fails with `PIE-R3003` `decimal_overflow`; no value is
+  clamped, wrapped or rounded to fit.
+- This replaces the digit rules by target: D76.02 E9's widths of a physical
+  `Int` read, D76.04's `Decimal * Int` bounded by 65 digits, MySQL's 20
+  digits for a `CAST(... AS SIGNED)`, and the DuckDB route's 38-digit proof at
+  compile time (2026-12-14).
+- MySQL computes `+`, `-` and `*` in nine words of nine digits and drops
+  decimal places past them without an error, so such an operation is refused at
+  compile time instead of checked at run time.
+- MySQL keeps the values of an equality of exact numbers apart by a `CAST` in a
+  project, whose `mysql_rows` route fails for the warning that a hash join gives
+  beside the bounds, and by two bounds in a single file (the lead's ruling of
+  2026-12-22). A single file has them only where MySQL may answer the test from a
+  key or a hash, not in the condition of a conditional or in an argument, so a
+  chain of conditionals grows by the step. A chain of `any(...)` tests, each of
+  which compares the value that the one before gives, still writes that value
+  three times.
+- An `Int` literal counts its own digits only where the operation writes it. A
+  number read by a name counts 19, so that neither inlining nor `--set` changes
+  a type.

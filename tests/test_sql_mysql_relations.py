@@ -657,6 +657,40 @@ def test_mysql_joins_as_inner_by_a_test_of_an_any_field_outside_a_coalesce(
     assert (EVERY_ROW in run.json["artifacts"][-1]["sql"]) == limited
 
 
+@pytest.mark.parametrize("place", ("where", "inner join t on t.age == users.age and"))
+@pytest.mark.parametrize("computed", (False, True))
+@pytest.mark.parametrize(
+    ("value", "limited"),
+    [
+        ("{0} * {0}", False),
+        ("{0} * {0} * {0} + 1", False),
+        ("round({0} * {0}, 1)", False),
+        ("coalesce({0} * {0}, {0})", True),
+        ("nullif({0} * {0}, 0)", True),
+        ("({0} * {0} if {0} > 1 else {0})", True),
+    ],
+)
+def test_mysql_joins_as_inner_by_a_checked_decimal(
+    tmp_path: Path, place: str, computed: bool, value: str, limited: bool
+) -> None:
+    """The JSON_VALUE that fails past 38 digits shows MySQL the NULL of its operand, in the
+    condition as in the column of the relation: it is no choice."""
+    column = value.format("amount") if computed else "amount"
+    tested = "m.wide" if computed else value.format("m.wide")
+    third = "" if place == "where" else "    let t = users\n"
+    source = (
+        SOURCE.replace("    age: Int\n", "    age: Int\n    amount: Decimal(20, 2)\n")
+        + f"{MARKED}        wide = {column}\nquery result:\n{MARKS}{third}    {place} {tested} < 9\n"
+        + "    select:\n        old = any(u.age == m.one for u in users)\n"
+    )
+    run = cli_public.emit_sql(tmp_path, source, "mysql", "--format", "json")
+
+    assert run.code == 0, run.json
+    sql = run.json["artifacts"][-1]["sql"]
+    assert "JSON_VALUE(CAST(" in sql
+    assert (EVERY_ROW in sql) == limited
+
+
 @pytest.mark.parametrize("again", (False, True))
 @pytest.mark.parametrize(
     ("column", "condition", "limited"),

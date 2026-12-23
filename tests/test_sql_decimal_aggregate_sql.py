@@ -421,11 +421,17 @@ def test_mysql_refuses_a_decimal_sum_that_mysql_may_clamp(tmp_path: Path) -> Non
     ]
     assert set(run.codes) == {"PIE-B1000"}
     sql = {item["name"]: item["sql"] for item in run.json["artifacts"]}
-    assert (
-        sql["g46"]
-        == "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    `k` AS `k`,\n    SUM(`a46`) AS `total`\nFROM `h`\nGROUP BY\n    `k`"
+    # The total has the 46 digits of its values: a longer one is reported.
+    assert sql["g46"] == (
+        "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
+        "    `k` AS `k`,\n    JSON_VALUE(CAST(SUM(`a46`) AS JSON), '$' "
+        "RETURNING DECIMAL(46, 2) ERROR ON ERROR) AS `total`\n"
+        "FROM `h`\nGROUP BY\n    `k`"
     )
-    assert "SUM(SUM(`c40`)) OVER (ORDER BY `k` ASC) AS `running`" in sql["running40"]
+    assert (
+        " OVER (ORDER BY `k` ASC) AS JSON), '$' "
+        "RETURNING DECIMAL(40, 2) ERROR ON ERROR) AS `running`" in (sql["running40"])
+    )
     assert "SUM(`plain`) AS `total`" in sql["bare"]
     postgres = cli_public.source(
         tmp_path,
@@ -665,15 +671,18 @@ def test_mysql_counts_the_digits_of_a_computed_value_before_summing_it(
         "filtered46",
         "pairs46",
     ]
+    # A total that its type may be too short for is tested; a bare Decimal has none.
     for name in list(sql)[5:]:
-        assert f"SUM(`{name}`) AS `total`" in sql[name]
+        total = f"SUM(`{name}`)"
+        tested = f"JSON_VALUE(CAST({total} AS JSON), '$' RETURNING DECIMAL("
+        assert (f"{total} AS `total`" if name == "bare27" else tested) in sql[name]
 
 
-def test_mysql_refuses_a_sum_whose_digits_double_in_each_relation(
+def test_mysql_refuses_squares_of_squares_in_each_relation(
     tmp_path: Path,
 ) -> None:
-    """Relations that each square a value ten times double its digits past every
-    integer; the count stops far above MySQL's 65 digits, so the sum stays refused."""
+    """A square of 38 digits has 38 again, so no count of digits grows with the relations;
+    MySQL cannot compute the first one that reads such a value exactly."""
     squares = "".join(f"    let w{i} = w{i - 1} * w{i - 1}\n" for i in range(1, 11))
     tables = "".join(
         f"table s{i}:\n    from s{i - 1}\n    let w0 = v\n{squares}"
@@ -690,7 +699,7 @@ def test_mysql_refuses_a_sum_whose_digits_double_in_each_relation(
 
     assert run.code == 1, run.json
     message = run.json["diagnostics"][-1]["message"]
-    assert "clamps a larger total without an error" in message
+    assert "this `*` needs 10; round an operand first" in message
 
 
 def test_mysql_refuses_a_clamped_sum_after_its_server_limits(tmp_path: Path) -> None:

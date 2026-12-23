@@ -65,6 +65,9 @@ impl RowBytes<'_> {
             self.span("null_cast", &reference, start);
             return Ok(());
         }
+        if let Some(inner) = decimals::bare(self.ast, self.family, value, operand) {
+            return self.operation(inner, alias, start);
+        }
         if position != 0 || !_int8_widened(self.ast, self.family, &whole) {
             return self.civil_operand(value, position, alias);
         }
@@ -202,11 +205,93 @@ impl RowBytes<'_> {
                 Ok(())
             }
             RowValue::SQLParameterRead(v) => self.parameter_read(v),
-            RowValue::SQLOperation(v) => self.operation(v, alias, start),
+            RowValue::SQLOperation(v) => match decimals::conversion(self.ast, self.family, v) {
+                Some(digits) => self.decimal(v, digits, alias, start),
+                None => self.operation(v, alias, start),
+            },
             RowValue::SQLNull(v) => self.constant(&Chain::SQLNull(v.clone())),
             RowValue::SQLAnchor(v) => self.constant(&Chain::SQLAnchor(v.clone())),
             RowValue::SQLUnary(v) => self.constant(&Chain::SQLUnary(v.clone())),
         }
+    }
+
+    /// One side of a MySQL equality of two exact numbers, under the CAST of `decimals::equality`.
+    pub(super) fn equality_side(
+        &mut self,
+        digits: Option<decimals::Digits>,
+        reference: &RenderSubject,
+        side: impl FnOnce(&mut Self) -> Check<()>,
+    ) -> Check<()> {
+        let Some((precision, scale)) = digits else {
+            return side(self);
+        };
+        let start = self.t.offset;
+        self.syn("cast_open", reference, "CAST(")?;
+        side(self)?;
+        let close = format!(" AS DECIMAL({precision},{scale}))");
+        self.syn("cast_close", reference, &close)?;
+        self.span("cast", reference, start);
+        Ok(())
+    }
+
+    /// The CASTs of an operation that MySQL may read as an equality; a constant needs none.
+    pub(super) fn equality_operands(
+        &self,
+        value: &SQLOperation,
+    ) -> Check<Vec<Option<decimals::Digits>>> {
+        let constant = |value: &&RowValue| {
+            matches!(
+                value,
+                RowValue::SQLNull(_) | RowValue::SQLAnchor(_) | RowValue::SQLUnary(_)
+            )
+        };
+        let item = |value| rows::realization_of(self.ast, value, self.family);
+        let read: Vec<_> = (value.operands.iter())
+            .filter(|value| !constant(value))
+            .map(item)
+            .collect();
+        let read: Vec<_> = read.iter().map(Arc::as_ref).collect();
+        let mut casts = decimals::equality(self.family, &read)?.into_iter();
+        Ok((value.operands.iter())
+            .map(|value| {
+                (!constant(&value))
+                    .then(|| casts.next().flatten())
+                    .flatten()
+            })
+            .collect())
+    }
+
+    /// A Decimal operation in its own type. MySQL's CAST clamps, so one that may not fit goes
+    /// through JSON_VALUE, which fails.
+    fn decimal(
+        &mut self,
+        value: &Arc<SQLOperation>,
+        ((precision, scale), passes): (decimals::Digits, bool),
+        alias: &str,
+        start: i64,
+    ) -> Check<()> {
+        let reference = sub(value.original.original_ref());
+        let guarded = passes && !self.pg();
+        if guarded {
+            self.syn("decimal_guard_open", &reference, "JSON_VALUE(CAST(")?;
+        } else {
+            self.syn("decimal_cast_open", &reference, "CAST(")?;
+        }
+        self.operation(value, alias, self.t.offset)?;
+        if guarded {
+            let close =
+                format!(" AS JSON), '$' RETURNING DECIMAL({precision},{scale}) ERROR ON ERROR)");
+            self.syn("decimal_guard_close", &reference, &close)?;
+        } else {
+            let target = if self.pg() {
+                format!(" AS pg_catalog.numeric({precision}, {scale}))")
+            } else {
+                format!(" AS DECIMAL({precision},{scale}))")
+            };
+            self.syn("decimal_cast_close", &reference, &target)?;
+        }
+        self.span("decimal", &reference, start);
+        Ok(())
     }
 
     fn list_operation(&mut self, value: &SQLListOperation, alias: &str, start: i64) -> Check<()> {
@@ -465,14 +550,15 @@ impl RowBytes<'_> {
                     && (self.kept_here
                         || (self.kept_outside || !band)
                             && operands.iter().any(|operand| self.crosses(operand)));
+                let casts = self.equality_operands(value)?;
                 self.syn("between_open", &reference, "(")?;
-                self.ordered(value, 0, alias)?;
+                self.equality_side(casts[0], &reference, |r| r.ordered(value, 0, alias))?;
                 self.zero(zeroed, &reference)?;
                 self.syn("between_operator", &reference, operator)?;
-                self.ordered(value, 1, alias)?;
+                self.equality_side(casts[1], &reference, |r| r.ordered(value, 1, alias))?;
                 self.zero(zeroed, &reference)?;
                 self.syn("between_separator", &reference, separator)?;
-                self.ordered(value, 2, alias)?;
+                self.equality_side(casts[2], &reference, |r| r.ordered(value, 2, alias))?;
                 self.zero(zeroed, &reference)?;
                 self.syn("between_close", &reference, ")")?;
                 self.span("between", &reference, start);
@@ -497,8 +583,14 @@ impl RowBytes<'_> {
                     self.syn("membership_constant", &reference, constant)?;
                 } else {
                     let zeroed = self.zeroed(value);
+                    // MySQL reads IN of one option as an equality.
+                    let casts = if operands.len() == 2 {
+                        self.equality_operands(value)?
+                    } else {
+                        vec![None; operands.len()]
+                    };
                     self.syn("membership_open", &reference, "(")?;
-                    self.scalar(at(0)?, alias)?;
+                    self.equality_side(casts[0], &reference, |r| r.scalar(at(0)?, alias))?;
                     self.zero(zeroed, &reference)?;
                     let operator = if negated { " NOT IN (" } else { " IN (" };
                     self.syn("membership_operator", &reference, operator)?;
@@ -506,7 +598,7 @@ impl RowBytes<'_> {
                         if position > 0 {
                             self.syn("membership_separator", &reference, ", ")?;
                         }
-                        self.scalar(operand, alias)?;
+                        self.equality_side(casts[1], &reference, |r| r.scalar(operand, alias))?;
                         self.zero(zeroed, &reference)?;
                     }
                     self.syn("membership_close", &reference, "))")?;
@@ -563,47 +655,6 @@ impl RowBytes<'_> {
             self.span("binary", &reference, start);
             return Ok(());
         }
-        if pg && value.kind == "arithmetic" && tag == "Decimal" && {
-            let realizations: Vec<_> = operands
-                .iter()
-                .map(|o| rows::realization_of(ast, o, "postgres"))
-                .collect();
-            let mut scales: Vec<Option<&Value>> = Vec::new();
-            for realization in &realizations {
-                let scale = realization.storage.get("scale");
-                if !scales.contains(&scale) {
-                    scales.push(scale);
-                }
-            }
-            let mut tags: Vec<&str> = realizations.iter().map(|r| r.tag.as_str()).collect();
-            tags.sort_unstable();
-            tags.dedup();
-            matches!(operator, "+" | "-") && scales.len() > 1 || tags == ["Decimal", "Int"]
-        } {
-            let storage = &value.realization.storage;
-            let precision = storage.get("precision").and_then(rows::int_of);
-            let scale = storage.get("scale").and_then(rows::int_of);
-            let (Some(precision), Some(scale), true) =
-                (precision, scale, matches!(operator, "+" | "-" | "*"))
-            else {
-                return Err("ValueError: unrenderable Decimal arithmetic");
-            };
-            self.syn("decimal_arithmetic_open", &reference, "CAST((")?;
-            self.operand(value, 0, alias)?;
-            self.syn(
-                "arithmetic_operator",
-                &reference,
-                &operator_token(value, operator).ok_or("KeyError: operator")?,
-            )?;
-            self.operand(value, 1, alias)?;
-            self.syn(
-                "decimal_arithmetic_close",
-                &reference,
-                &format!(") AS pg_catalog.numeric({precision}, {scale}))"),
-            )?;
-            self.span("binary", &reference, start);
-            return Ok(());
-        }
         let folded = || (operands.iter()).all(|o| _float_literal_value(ast, o).is_some());
         let guard = match operator {
             _ if self.family != "mysql" || self.repeating => None,
@@ -646,15 +697,20 @@ impl RowBytes<'_> {
         };
         let zeroed =
             value.kind == "comparison" && ["==", "!="].contains(&operator) && self.zeroed(value);
+        let casts = if matches!((value.kind.as_str(), operator), ("comparison", "==" | "!=")) {
+            self.equality_operands(value)?
+        } else {
+            vec![None; operands.len()]
+        };
         self.syn(roles[0], &reference, "(")?;
-        side(self, value, 0, alias)?;
+        self.equality_side(casts[0], &reference, |r| side(r, value, 0, alias))?;
         self.zero(zeroed, &reference)?;
         self.syn(
             roles[1],
             &reference,
             &operator_token(value, operator).ok_or("KeyError: operator")?,
         )?;
-        side(self, value, 1, alias)?;
+        self.equality_side(casts[1], &reference, |r| side(r, value, 1, alias))?;
         self.zero(zeroed, &reference)?;
         self.syn(roles[2], &reference, ")")?;
         self.span(roles[3], &reference, start);

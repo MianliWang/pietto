@@ -70,10 +70,11 @@ use crate::_project::project_duckdb_contract::{
     read_duckdb_contract,
 };
 use crate::_project::project_duckdb_sql::{
-    DuckDBColumn, DuckDBComparison, DuckDBComputed, DuckDBJoin, DuckDBLimit, DuckDBLiteral,
-    DuckDBLogic, DuckDBNullTest, DuckDBOrderKey, DuckDBParameter, DuckDBRead, DuckDBSelect,
-    OPERATORS, Predicate, RELATION, SIGNED64, SubjectPart, Test, Token, arithmetic_holds,
-    ast_rules_hold, int_bounds, literal_decimal, literal_holds, node_count, null, render, written,
+    DecimalRules, DuckDBColumn, DuckDBComparison, DuckDBComputed, DuckDBJoin, DuckDBLimit,
+    DuckDBLiteral, DuckDBLogic, DuckDBNullTest, DuckDBOrderKey, DuckDBParameter, DuckDBRead,
+    DuckDBSelect, EMISSION, INT_DIGITS, OPERATORS, Predicate, RELATION, SIGNED64, SubjectPart,
+    Test, Token, arithmetic_holds, ast_rules_hold, int_bounds, literal_decimal, literal_holds,
+    node_count, null, render, written, written_digits,
 };
 use crate::_project::project_sql_emission::{literal_text_excess, source_record};
 use crate::_project::project_sql_emission_aggregation::{is_source_definition, operator_kind};
@@ -84,6 +85,7 @@ use crate::_project::project_sql_emission_contract::{
 };
 use crate::_project::project_sql_emission_scopes::{reference_source_ports, stage_origins};
 use crate::_project::project_sql_emission_suggestions::blocker_suggestion;
+use crate::_project::project_sql_emission_verification::decimals::DUCKDB as VERIFICATION;
 use crate::py::{
     DuckDBContractOrList, DuckDBLiteralOrDuckDBParameter as Constant,
     DuckDBReadOrDuckDBLiteralOrDuckDBParameter as Term,
@@ -300,7 +302,7 @@ const SUGGESTION_TEXTS: &[(&str, &str)] = &[
         "DuckDB emission admits duckdb.arrow source reads joined by cross joins or by inner, left, right or full joins on \
          equalities of fields of one type, such as inner join customers on orders.customer_id \
          == customers.id, then where, group by, having, select, order by and limit; \
-         asof joins take a backward time test and optional equality keys. Use matching Decimal precision and scale for join keys. Try simple projections in each block of a window, set operation or derived relation",
+         asof joins take a backward time test and optional equality keys, of matching Decimal precision and scale. Try simple projections in each block of a window, set operation or derived relation",
     ),
     (
         "source_count_not_admitted",
@@ -970,6 +972,7 @@ pub struct _Values<'a> {
     pub carried: IndexMap<Arc<Ref>, Arc<Ref>>,
     pub results: IndexMap<Arc<Ref>, Arc<ProjectSQLResultPort>>,
     pub decimals: IndexMap<Arc<Ref>, Option<(i64, i64)>>,
+    pub decimal_rules: DecimalRules,
     pub roots: IndexMap<Arc<Ref>, Arc<ProjectSQLOrderExpression>>,
     pub uses: IndexMap<Arc<Ref>, Arc<ProjectSQLOrderUse>>,
     pub owners: IndexMap<Arc<Ref>, Owner>,
@@ -1003,6 +1006,23 @@ pub(super) fn fixed_argument(
         ("lpad", 2) => ("Text", (1, 1)),
         _ => return None,
     })
+}
+
+/// Whether two values compare exactly: of one kind, or two exact numbers that have a common type
+/// within 38 digits, past which DuckDB drops decimal places. `width` holds the most integer
+/// digits and decimal places of the values compared so far.
+fn comparable(left: &FieldKind, right: &FieldKind, width: &mut (i64, i64)) -> bool {
+    let exact = |kind: &FieldKind| match kind {
+        FieldKind::Decimal(p, s) => Some((p - s, *s)),
+        FieldKind::Name(name) => (name == "Int").then_some(INT_DIGITS),
+    };
+    let (Some(left_digits), Some(right_digits)) = (exact(left), exact(right)) else {
+        return left == right;
+    };
+    for (whole, scale) in [left_digits, right_digits] {
+        *width = (width.0.max(whole), width.1.max(scale));
+    }
+    width.0 + width.1 <= MAX_PRECISION
 }
 
 /// Check all argument types before DuckDB can choose implicit coercions. The
@@ -1091,7 +1111,10 @@ fn scalar_types(node: &DuckDBComputed, kinds: &[Option<FieldKind>]) -> bool {
                         .any(|o| matches!(o, Term::DuckDBRead(_))))
         }
         "same_value" => same(0, None),
-        "==" | "!=" | "<" | "<=" | ">" | ">=" => kinds.iter().all(Option::is_some) && same(0, None),
+        "==" | "!=" | "<" | "<=" | ">" | ">=" => match kinds {
+            [Some(left), Some(right)] => comparable(left, right, &mut (0, 0)),
+            _ => false,
+        },
         "nullif" => kinds[0].is_some() && same(0, Some(&node.tag)),
         "coalesce" => same(0, Some(&node.tag)),
         _ => false,
@@ -1196,6 +1219,7 @@ impl<'a> _Values<'a> {
                 .map(|p| (p.r#ref.clone(), p.clone()))
                 .collect(),
             decimals,
+            decimal_rules: decimal_rules(),
             roots: plan
                 .order_expressions
                 .iter()
@@ -1325,6 +1349,7 @@ impl<'a> _Values<'a> {
             let field_kind = self.kind(&a)?;
             if matches!(&field_kind, FieldKind::Name(name) if matches!(name.as_str(), "Json" | "UUID"))
                 || field_kind != self.kind(&b)?
+                    && (asof || !comparable(&field_kind, &self.kind(&b)?, &mut (0, 0)))
                 || (left >= start) == (right >= start)
                 || left.max(right) >= end
             {
@@ -1545,6 +1570,21 @@ impl<'a> _Values<'a> {
         projection: Option<&Projection>,
         numbers: &mut IndexMap<i64, i64>,
     ) -> Raises<Option<Arc<DuckDBComputed>>> {
+        let scalar = matches!(projection, Some(Projection::Row(row))
+            if !matches!(self.expression(&row.expression), E::ProjectSQLUnary(_) | E::ProjectSQLBinary(_)));
+        let signed = |node: &DuckDBComputed| {
+            matches!(node.operator.as_str(), "positive" | "negate")
+                && matches!(node.operands.as_slice(), [Term::DuckDBRead(_)])
+        };
+        let node = self.computation(projection, numbers)?;
+        Ok(node.filter(|node| scalar || arithmetic_holds(node) || signed(node)))
+    }
+    /// `computed`, also where the Decimal result has no type.
+    fn computation(
+        &self,
+        projection: Option<&Projection>,
+        numbers: &mut IndexMap<i64, i64>,
+    ) -> Raises<Option<Arc<DuckDBComputed>>> {
         let Some(Projection::Row(projection)) = projection else {
             return Ok(None);
         };
@@ -1572,7 +1612,12 @@ impl<'a> _Values<'a> {
                     decimal = true;
                     decimal_inputs.push((*p, *s));
                 }
-                (FieldKind::Name(name), "Decimal") if name == "Int" => decimal_inputs.push((19, 0)),
+                (FieldKind::Name(name), "Decimal") if name == "Int" => {
+                    decimal_inputs.push(match &term {
+                        Term::DuckDBLiteral(literal) => written_digits(&literal.value),
+                        _ => INT_DIGITS,
+                    });
+                }
                 (FieldKind::Name(name), "Int" | "Float") if *name == tag => {}
                 _ => return Ok(None),
             }
@@ -1591,11 +1636,11 @@ impl<'a> _Values<'a> {
             operator,
             operands,
             decimal_inputs,
+            digits: None,
             tag,
-        };
-        let signed = matches!(node.operator.as_str(), "positive" | "negate")
-            && matches!(node.operands.as_slice(), [Term::DuckDBRead(_)]);
-        Ok((arithmetic_holds(&node) || signed).then(|| Arc::new(node)))
+        }
+        .typed(&self.decimal_rules);
+        Ok(Some(Arc::new(node)))
     }
     /// A single scalar operation. Only source fields (or selected group keys),
     /// typed constants and parameters can appear below it.
@@ -1648,6 +1693,29 @@ impl<'a> _Values<'a> {
                 return Ok(None);
             }
         }
+        // An Int literal that a Decimal branch holds is written as a Decimal.
+        if matches!(operator, "coalesce" | "nullif" | "if")
+            && let Some(FieldKind::Decimal(p, s)) = kinds
+                .iter()
+                .flatten()
+                .find(|k| matches!(k, FieldKind::Decimal(..)))
+                .cloned()
+        {
+            for (term, kind) in operands.iter_mut().zip(&mut kinds) {
+                if let Term::DuckDBLiteral(literal) = &*term
+                    && let PyValue::Int(value) = &literal.value
+                    && written_digits(&literal.value).0 <= p - s
+                    && let text = value.decimal_unlimited()
+                    && let digits = text.trim_start_matches('-')
+                    && let Some(value) = PyDecimal::from_tuple(digits != text, digits, 0)
+                {
+                    *term = Term::DuckDBLiteral(Arc::new(DuckDBLiteral {
+                        value: PyValue::Decimal(DecimalValue::Finite(value)),
+                    }));
+                    *kind = Some(FieldKind::Decimal(p, s));
+                }
+            }
+        }
         let decimal_inputs = match (operator, kinds.first()) {
             ("round", Some(Some(FieldKind::Decimal(p, s)))) => vec![(*p, *s)],
             _ => Vec::new(),
@@ -1656,8 +1724,10 @@ impl<'a> _Values<'a> {
             operator: operator.to_owned(),
             operands,
             decimal_inputs,
+            digits: None,
             tag,
-        };
+        }
+        .typed(&self.decimal_rules);
         Ok((node.scalar_form().is_some() && scalar_types(&node, &kinds)).then(|| Arc::new(node)))
     }
 
@@ -1781,7 +1851,7 @@ impl<'a> _Values<'a> {
                 let [Some(left), Some(right)] = &sides[..] else {
                     return Ok(None);
                 };
-                if left.1 != right.1 {
+                if !comparable(&left.1, &right.1, &mut (0, 0)) {
                     return Ok(None);
                 }
                 if let FieldKind::Name(name) = &left.1
@@ -1823,10 +1893,7 @@ impl<'a> _Values<'a> {
                 };
                 let mut options = Vec::new();
                 // A common Decimal carrier must fit all operands together.
-                let (mut whole, mut scale) = match &kind {
-                    FieldKind::Decimal(p, s) => (p - s, *s),
-                    _ => (0, 0),
-                };
+                let mut width = (0, 0);
                 for operand in &operands[1..] {
                     if matches!(self.expression(operand), E::ProjectSQLLiteral(l) if matches!(self.ast.get(l.expression).value, LiteralValue::None))
                     {
@@ -1840,18 +1907,14 @@ impl<'a> _Values<'a> {
                     } else {
                         return Ok(None);
                     };
-                    if ty != kind {
-                        return Ok(None);
-                    }
                     if let Term::DuckDBLiteral(l) = &term
                         && let PyValue::Decimal(value) = &l.value
                     {
                         let (p, s) = literal_decimal(value);
-                        whole = whole.max(p - s);
-                        scale = scale.max(s);
-                        if whole + scale > MAX_PRECISION {
-                            return Ok(None);
-                        }
+                        width = (width.0.max(p - s), width.1.max(s));
+                    }
+                    if !comparable(&kind, &ty, &mut width) {
+                        return Ok(None);
                     }
                     options.push(Some(term));
                 }
@@ -2333,7 +2396,13 @@ impl<'a> _Rules<'a> {
             Err(Some(r)) if r.rule == 16.0 => rules.fail_at(16.0, "PIE-B1007", r.detail),
             Err(Some(r)) => {
                 let subject = rule_subject(&r.subject);
-                rules.fail(r.rule, "PIE-B1003", r.detail, subject, r.location.clone());
+                rules.fail(
+                    r.rule,
+                    refusal_code(r.rule),
+                    r.detail,
+                    subject,
+                    r.location.clone(),
+                );
             }
             _ => {}
         }
@@ -2581,6 +2650,16 @@ impl<'a> _Rules<'a> {
             } else {
                 values.computed(projection.as_ref(), &mut IndexMap::new())?
             };
+            let too_fine = port.is_none()
+                && owner.is_none()
+                && node.is_none()
+                && (values.computation(projection.as_ref(), &mut IndexMap::new())?).is_some_and(
+                    |node| {
+                        matches!(node.operator.as_str(), "+" | "-" | "*")
+                            && node.decimal_inputs.len() == 2
+                            && node.digits.is_none()
+                    },
+                );
             let (subject, location) = match projection {
                 None => (&export.r#ref, self.statement.clone()),
                 Some(Projection::Row(p)) => (&p.r#ref, projection_site_span(ast, &p.site)),
@@ -2593,8 +2672,12 @@ impl<'a> _Rules<'a> {
                     || node.as_ref().is_some_and(|v| data_column(&v.tag))))
                 || (port.is_none() && !matches!(owner, Some(Owner::Aggregate(_))) && node.is_none())
             {
-                let detail = "select_expression_not_admitted";
-                failures.push((7.0, detail, rule_subject(subject), location));
+                let (rule, detail) = if too_fine {
+                    (relations::TOO_FINE, "decimal_scale_limit_exceeded")
+                } else {
+                    (7.0, "select_expression_not_admitted")
+                };
+                failures.push((rule, detail, rule_subject(subject), location));
             }
         }
         let mut aggregates = plan.aggregates.clone();
@@ -2662,7 +2745,7 @@ impl<'a> _Rules<'a> {
             failures.push((8.2, detail, rule_subject(r#ref), Some((*span).clone())));
         }
         for (rule, detail, subject, location) in failures {
-            self.fail(rule, "PIE-B1003", detail, subject, location);
+            self.fail(rule, refusal_code(rule), detail, subject, location);
         }
         Ok(())
     }
@@ -3240,8 +3323,8 @@ fn aggregate_occurrence_raw(occurrence: &pietto_plan::py::SelectItemOrSatisfying
 /// py: `_project/project_duckdb_emission.py:1400`
 /// The statement the plan admits, read from the JOINs, source ports, group keys and aggregates
 /// that its values read.
-pub fn _expected_ast(ast: &Ast, plan: &Arc<ProjectSQLPlan>) -> Raises<Arc<DuckDBSelect>> {
-    let values = _Values::new(ast, plan);
+pub fn _expected_ast(values: &_Values<'_>) -> Raises<Arc<DuckDBSelect>> {
+    let plan = &values.plan;
     let field = |port: &Option<Port>| port.as_ref().map(|port| values.number(port));
     // Placeholders are numbered in SQL order: the projection's, then the `where`'s, then the
     // `having`'s.
@@ -4337,6 +4420,7 @@ fn term_eq(left: &Term, right: &Term) -> bool {
 fn computed_eq(left: &DuckDBComputed, right: &DuckDBComputed) -> bool {
     left.operator == right.operator
         && left.decimal_inputs == right.decimal_inputs
+        && left.digits == right.digits
         && left.tag == right.tag
         && left.operands.len() == right.operands.len()
         && left
@@ -4435,6 +4519,29 @@ fn caught(raised: &Raised) -> bool {
     )
 }
 
+fn decimal_rules() -> DecimalRules {
+    #[cfg(test)]
+    if crate::_project::seam::WIDER_DECIMAL_RULES.get() {
+        return DecimalRules {
+            arithmetic: |operator, inputs| {
+                (EMISSION.arithmetic)(operator, inputs).map(|(p, s)| (p + 1, s))
+            },
+            branches: |values| (EMISSION.branches)(values).map(|(p, s)| (p + 1, s)),
+            rounded: |value, places| (EMISSION.rounded)(value, places).map(|(p, s)| (p + 1, s)),
+        };
+    }
+    EMISSION
+}
+
+/// The code of a statement refusal of rules 5 to 8.3.
+fn refusal_code(rule: f64) -> &'static str {
+    if rule == relations::TOO_FINE {
+        "PIE-B1002"
+    } else {
+        "PIE-B1003"
+    }
+}
+
 /// py: `_project/project_duckdb_emission.py:1785`
 /// The adapter's artifact verifier: the artifact is exactly what the current plan and
 /// contract build, render and document.
@@ -4449,7 +4556,8 @@ fn verify(ast: &Ast, artifact: &DuckDBArtifact) -> Raises<bool> {
     let PlanOrUnavailable::ProjectSQLPlan(plan) = &artifact.checked.plan else {
         return Ok(false);
     };
-    let values = _Values::new(ast, plan);
+    let mut values = _Values::new(ast, plan);
+    values.decimal_rules = VERIFICATION;
     let expected = match relations::build(&values, &artifact.contract) {
         (Ok(stages), settled) if settled || !_Rules::one_stage(ast, artifact, plan)? => {
             stages.select(plan)
@@ -4462,7 +4570,7 @@ fn verify(ast: &Ast, artifact: &DuckDBArtifact) -> Raises<bool> {
             {
                 return Ok(false);
             }
-            _expected_ast(ast, plan)?
+            _expected_ast(&values)?
         }
     };
     let written = (artifact.sql.clone(), artifact.tokens.clone());
@@ -4526,7 +4634,7 @@ pub fn emit_duckdb_sql(
     let plan = verified_plan(checked)?;
     let select = match &rules.stages {
         Some(stages) => stages.select(&plan),
-        None => _expected_ast(ast, &plan)?,
+        None => _expected_ast(rules.values())?,
     };
     let values = rules.values();
     if !ast_rules_hold(&select, values.width, &_labels(&plan))

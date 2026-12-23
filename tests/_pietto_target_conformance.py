@@ -1326,6 +1326,7 @@ def _verify_receipt(
         + cases.aggregate_setup_parameters(target)
         + [[], [], []]
         + [[] for _ in cases.pair_setup(target)]
+        + [[] for _ in cases.digits_setup()]
         + [[] for _ in cases.row_domain_setup(target)]
         + cases.collect_setup_parameters(target)
         + [[] for _ in cases.retained_setup(target)]

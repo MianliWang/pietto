@@ -199,10 +199,14 @@ class _Joins(_State):
                 "relationship equality subject kind",
             )
             start = open_token["start"]
-            left = self.join_equality_side(scopes, match)
+            left, left_cast = self.equality_side(
+                match, lambda: self.join_equality_side(scopes, match)
+            )
             zeroed = self.canonical_zero(match)
             self.take("syntax", "equality_operator", " = ", match)
-            right = self.join_equality_side(scopes, match)
+            right, right_cast = self.equality_side(
+                match, lambda: self.join_equality_side(scopes, match)
+            )
             _need(self.canonical_zero(match) == zeroed, "relationship canonical zeros")
             closed, _ = self.take("syntax", "equality_close", ")", match)
             _need(
@@ -213,6 +217,10 @@ class _Joins(_State):
                 left["read"]["realization"]["tag"]
                 == right["read"]["realization"]["tag"],
                 "relationship equality type pair",
+            )
+            self.equality_casts(
+                [side["read"]["realization"] for side in (left, right)],
+                [left_cast, right_cast],
             )
             if self.family == "mysql" and left["read"]["realization"]["tag"] == "Float":
                 self.float_equalities.append((start, zeroed, True, False, False))

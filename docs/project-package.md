@@ -1769,35 +1769,35 @@ as `sum(id + 1)` carries its own overflow guard. MySQL's unguarded
 `CAST(DECIMAL AS SIGNED)` would clamp an out-of-range sum. A direct
 `sum(Int)` without a [supported guard](language.md#mysql-project-sumint-forms)
 remains BLOCKED with `PIE-B1004`.
-PostgreSQL and MySQL admit exact Decimal/Int addition and subtraction and addition
-or subtraction of Decimals with different scales. Let `s = max(s1, s2)`;
-the result has precision `max(p1 - s1, p2 - s2) + 1 + s`. A physical Int
-read contributes 5, 10 or 19 integer digits for `pg_int2`, `pg_int4` or
-`pg_int8`, or for `my_smallint`, `my_int` or `my_bigint`. PostgreSQL can
-use the narrower proof for a retained exact Int literal. MySQL renders Int
-literals and parameters as `CAST(... AS SIGNED)`, which contributes 20 digits.
-Every retained Int range must fit its signed physical storage. These
-results stay within precision 65. MySQL also limits scale to 30.
-PostgreSQL admits Decimal parameters in these mixed Decimal/Int and
-different-scale Decimal pairs. Same-scale Decimal parameter pairs remain
-refused. MySQL allows an Int parameter in arithmetic with a Decimal field,
-but a Decimal parameter must meet the narrower
-[MySQL parameter rules](language.md#query-header-parameters-in-explicit-module-projects).
+PostgreSQL, MySQL and DuckDB emit `+`, `-`, `*` and signs of `Decimal` and `Int`
+values, and `round`, `coalesce`, `nullif`, a conditional, `max(a, b)` and
+`min(a, b)` that give a `Decimal`, with the types of
+[Decimal results](language.md#decimal-results). The digits come from the declared
+types and not from a storage kind, an `int_range` or the target: an `Int` read
+counts 19 digits also from a `pg_int2` or `my_int` column, and `amount + 1` over
+a `Decimal(12, 2)` is a `Decimal(13, 2)` on all three. Operands may be computed
+themselves. Each value is converted to its type, and where it may need more
+digits than its type has, the statement fails instead (SQLSTATE 22003): the
+requirement's evidence is then `{"overflow": "target_checked_decimal_overflow"}`.
 
-For multiplication of `Decimal(p, s)` by `Int` in either order, the result
-carrier is `Decimal(p + n, s)`, admitted only while `p + n <= 65`.
-PostgreSQL reserves 19 digits for every signed Int. MySQL uses the same
-digit count as for addition, so `Decimal(46, 30)` can multiply a `BIGINT`
-field but multiplying by an Int parameter exceeds 65 digits (PIE-B1002).
-Unary `+` and `-` keep `(p, s)` and
-operand nullability. PostgreSQL also admits a Decimal parameter multiplied
-by an Int. Neither target admits a Decimal parameter multiplied by another
-Decimal.
-Arithmetic uses its static digit proof, not SUM's overflow evidence.
-Existing Decimal/Decimal multiplication retains its SQL. Project Decimal
-division and project Decimal average remain refused. On MySQL a binary
-operation needs direct field or eligible parameter operands, or an Int
-literal. These rules apply independently of the surrounding SELECT items.
+An operation is BLOCKED with `PIE-B1002` `decimal_scale_limit_exceeded` where its
+exact result has more decimal places than 38 or its widest operand, and on MySQL
+more than 30, and with `PIE-B1004` `decimal_digits_limit_exceeded` for a MySQL
+`+`, `-` or `*` whose digits fill more than nine groups of nine. MySQL counts the
+digits before the decimal point and the decimal places of each operand in their
+own groups, so round an operand to fewer places first. A MySQL equality of two
+exact numbers that MySQL cannot keep apart has the second detail too: where the
+type that holds both needs more than 65 digits and the side with the most decimal
+places already has 65.
+
+PostgreSQL admits a Decimal parameter wherever it admits a Decimal field in this
+arithmetic and in comparisons. MySQL allows an Int parameter in arithmetic with
+a Decimal value, but a Decimal parameter must meet the narrower
+[MySQL parameter rules](language.md#query-header-parameters-in-explicit-module-projects).
+A `None` operand of Decimal arithmetic is refused with `PIE-B1003`
+`decimal_operand_not_admitted`. Project
+Decimal division and project Decimal average remain refused. These rules apply
+independently of the surrounding SELECT items.
 
 PostgreSQL project `sum(Decimal(p, s))` emits only for a direct qualified
 Decimal field with `p + 19 <= 65`. It is
@@ -2063,7 +2063,8 @@ A `Text` default that a field gives remains refused.
 declares:
 
 - a comparison of a `Float` with an `Int` (`price > 1`; write `price > 1.0`)
-  or of a `Decimal` value with a literal (`amount > 1.5`);
+  or of a `Decimal` value with a literal that has a decimal point
+  (`amount > 1.5`; `amount > 1` is emitted);
 - `Decimal` division outside a SELECT item (below);
 - a `Text` default of `lag` or `lead` that a field gives;
 - `Int` arithmetic whose range lies wholly outside signed 64 bits, such as

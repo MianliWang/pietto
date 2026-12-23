@@ -46,6 +46,7 @@ fn type_ref(name: &str, kind: TypeKindIR, nullability: NullabilityIR) -> Arc<Typ
         kind,
         canonical_kind: kind,
         nullability,
+        digits: Default::default(),
     })
 }
 

@@ -32,8 +32,9 @@ impl RowBytes<'_> {
             ("(", "))")
         };
         let zeroed = self.float(operand);
+        let casts = self.membership_casts(value, operand)?;
         self.syn("in_open", &reference, open)?;
-        self.scalar(operand, alias)?;
+        self.equality_side(casts[0], &reference, |r| r.scalar(operand, alias))?;
         self.zero(zeroed, &reference)?;
         let operator = if value.kind == "not_in" {
             " NOT IN ("
@@ -42,31 +43,40 @@ impl RowBytes<'_> {
         };
         self.syn("in_operator", &reference, operator)?;
         self.syn("in_select", &reference, "SELECT ")?;
+        let (role, subject) = match (&target.source, &target.producer) {
+            (Some(source), Producer::Source(_)) => ("in_source_column", sub(&source.r#ref())),
+            (None, Producer::Unit(unit)) if _inline_body(unit) => {
+                if unit_len(unit) == 0 {
+                    return Err("IndexError");
+                }
+                ("in_column", sub(&unit_column(unit, 0).terminal))
+            }
+            (None, Producer::Unit(unit)) => {
+                let column = unit.cte_columns().first().ok_or("IndexError")?;
+                ("in_column", sub(&column.binding))
+            }
+            _ => return Err("AttributeError: producer"),
+        };
         let char = rows::block_char_source(target, 0);
-        self.char_open(char, &use_ref)?;
-        self.ident("in_column_scope", &use_ref, &target.symbol.name)?;
-        self.syn("in_column_qualifier", &use_ref, ".")?;
+        self.equality_side(casts[1], &reference, |r| {
+            r.char_open(char, &use_ref)?;
+            r.ident("in_column_scope", &use_ref, &target.symbol.name)?;
+            r.syn("in_column_qualifier", &use_ref, ".")?;
+            r.ident(role, &subject, &name)?;
+            r.char_close(char, &use_ref)
+        })?;
+        self.zero(zeroed, &reference)?;
+        self.syn("in_from", &reference, " FROM ")?;
         let mut copied = false;
         match (&target.source, &target.producer) {
             (Some(source), Producer::Source(bound)) => {
                 let relation = sub(&source.r#ref());
-                self.ident("in_source_column", &relation, &name)?;
-                self.char_close(char, &use_ref)?;
-                self.zero(zeroed, &reference)?;
-                self.syn("in_from", &reference, " FROM ")?;
                 self.ident("in_namespace", &relation, &bound.namespace)?;
                 self.syn("in_qualifier", &relation, ".")?;
                 self.ident("in_relation", &relation, &bound.name)?;
             }
             (None, Producer::Unit(unit)) if _inline_body(unit) => {
-                if unit_len(unit) == 0 {
-                    return Err("IndexError");
-                }
-                let terminal = sub(&unit_column(unit, 0).terminal);
                 let producer = unit_subject(unit)?;
-                self.ident("in_column", &terminal, &name)?;
-                self.zero(zeroed, &reference)?;
-                self.syn("in_from", &reference, " FROM ")?;
                 self.syn("inline_open", &producer, "(")?;
                 let outer = std::mem::take(&mut self.outer);
                 self.inline_select(unit)?;
@@ -74,10 +84,6 @@ impl RowBytes<'_> {
                 self.syn("inline_close", &producer, ")")?;
             }
             (None, Producer::Unit(unit)) => {
-                let binding = &unit.cte_columns().first().ok_or("IndexError")?.binding;
-                self.ident("in_column", &sub(binding), &name)?;
-                self.zero(zeroed, &reference)?;
-                self.syn("in_from", &reference, " FROM ")?;
                 copied = self.unit_read(unit, "in_reference", &unit_subject(unit)?)?;
             }
             _ => return Err("AttributeError: producer"),
@@ -101,14 +107,15 @@ impl RowBytes<'_> {
             return Err("ValueError: membership read shape");
         };
         let zeroed = self.float(operand);
+        let casts = self.membership_casts(value, operand)?;
         self.syn("not_in_match_open", &reference, "(NOT EXISTS (SELECT ")?;
-        self.guarded_read(value, &reference, true)?;
+        self.guarded_read(value, &reference, Some(casts[1]))?;
         self.zero(zeroed, &reference)?;
         self.syn("not_in_match_equal", &reference, " = ")?;
-        self.scalar(operand, alias)?;
+        self.equality_side(casts[0], &reference, |r| r.scalar(operand, alias))?;
         self.zero(zeroed, &reference)?;
         self.syn("not_in_null_open", &reference, ") AND NOT EXISTS (SELECT ")?;
-        self.guarded_read(value, &reference, true)?;
+        self.guarded_read(value, &reference, Some(None))?;
         self.syn("not_in_null_close", &reference, " IS NULL) AND (")?;
         self.scalar(operand, alias)?;
         self.syn(
@@ -116,19 +123,31 @@ impl RowBytes<'_> {
             &reference,
             " IS NOT NULL OR NOT EXISTS (SELECT ",
         )?;
-        self.guarded_read(value, &reference, false)?;
+        self.guarded_read(value, &reference, None)?;
         self.syn("not_in_close", &reference, ")))")?;
         self.span("relation_membership", &reference, start);
         Ok(())
     }
 
+    /// The CASTs of `v [NOT] IN` one column, `v` first.
+    fn membership_casts(
+        &self,
+        value: &SQLBlockRead,
+        operand: &RowValue,
+    ) -> Check<Vec<Option<decimals::Digits>>> {
+        let (_, column) =
+            rows::block_read_column(&value.target).ok_or("ValueError: membership read shape")?;
+        let operand = rows::realization_of(self.ast, operand, self.family);
+        decimals::equality(self.family, &[&operand, &column])
+    }
+
     /// One read of R1's form: `1 FROM <producer> AS <e>`, then ` WHERE <e>.<c>` when it
-    /// tests the column; a correlated (inline) producer has no such form.
+    /// tests the column, under its CAST; a correlated (inline) producer has no such form.
     fn guarded_read(
         &mut self,
         value: &SQLBlockRead,
         reference: &RenderSubject,
-        column: bool,
+        column: Option<Option<decimals::Digits>>,
     ) -> Check<()> {
         let target = &value.target;
         let use_ref = sub(&target.r#use.r#ref());
@@ -160,14 +179,16 @@ impl RowBytes<'_> {
         };
         self.syn("in_alias", &use_ref, " AS ")?;
         self.ident("in_scope", &use_ref, &target.symbol.name)?;
-        if column {
+        if let Some(cast) = column {
             self.syn("not_in_where", reference, " WHERE ")?;
             let char = rows::block_char_source(target, 0);
-            self.char_open(char, &use_ref)?;
-            self.ident("in_column_scope", &use_ref, &target.symbol.name)?;
-            self.syn("in_column_qualifier", &use_ref, ".")?;
-            self.ident(role, &subject, &name)?;
-            self.char_close(char, &use_ref)?;
+            self.equality_side(cast, reference, |r| {
+                r.char_open(char, &use_ref)?;
+                r.ident("in_column_scope", &use_ref, &target.symbol.name)?;
+                r.syn("in_column_qualifier", &use_ref, ".")?;
+                r.ident(role, &subject, &name)?;
+                r.char_close(char, &use_ref)
+            })?;
         }
         Ok(())
     }

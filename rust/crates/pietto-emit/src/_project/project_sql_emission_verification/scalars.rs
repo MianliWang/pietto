@@ -1,6 +1,7 @@
 //! Scalar realizations (types, carriers, guards) and the row value checks.
 
 use super::*;
+use crate::_project::project_sql_emission_rows::SQLOperation;
 
 /// `a is b` of two literal chains.
 pub(super) fn same_chain(a: &Chain, b: &Chain) -> bool {
@@ -259,7 +260,7 @@ pub fn _decimal_operand_origin(ast: &Ast, value: &RowValue, family: &str) -> Opt
         value,
         RowValue::SQLStageReference(r) if r.column.field.is_some() && r.column.source_port.is_some()
     );
-    let computed = family == "postgres"
+    let computed = matches!(family, "postgres" | "mysql")
         && matches!(
             value,
             RowValue::SQLStageReference(_) | RowValue::SQLOperation(_)
@@ -267,11 +268,11 @@ pub fn _decimal_operand_origin(ast: &Ast, value: &RowValue, family: &str) -> Opt
     let parameter = matches!(value, RowValue::SQLParameterRead(_));
     match realization.tag.as_str() {
         "Decimal" if parameter => Some("decimal_parameter"),
-        "Decimal" => (source_field
-            || computed && rows::_decimal_parameters(family, &realization).is_some())
-        .then_some("decimal"),
+        "Decimal" if source_field => Some("decimal_column"),
+        "Decimal" => (computed && rows::_decimal_parameters(family, &realization).is_some())
+            .then_some("decimal"),
         "Int" => {
-            if let Some((tag, PyValue::Int(_))) = rows::_static_literal_value(ast, value)
+            if let Some((tag, PyValue::Int(_))) = rows::_written_literal_value(ast, value)
                 && tag == "Int"
             {
                 return Some("int_literal");
@@ -361,10 +362,7 @@ pub fn _row_realization(
                 E::ProjectSQLAggregateArgumentCall(call) => &call.callee_symbol,
                 _ => unreachable!("a scalar call"),
             };
-            let statics: Vec<_> = operand_values
-                .iter()
-                .map(|value| rows::_static_literal_value(ast, value))
-                .collect();
+            let statics = rows::scalar_call_literals(ast, &symbol.name, operand_values);
             // S01: emission's blockers, which verification re-derives first, leave a MySQL
             // target-checked `abs` only in its cell.
             rows::resolved_scalar_call_realization(
@@ -382,7 +380,13 @@ pub fn _row_realization(
                 mysql,
             )
         }
-        "conditional" => rows::resolved_conditional_realization(family, tag, &nullable, operands),
+        "conditional" => {
+            let statics: Vec<_> = operand_values
+                .iter()
+                .map(|value| rows::_written_literal_value(ast, value))
+                .collect();
+            rows::resolved_conditional_realization(family, tag, &nullable, operands, &statics)
+        }
         "membership" => rows::resolved_membership_realization(family, tag, &nullable, operands),
         "cast" => rows::resolved_cast_realization(family, tag, &nullable, at(0)?),
         "unary" if operator == Some("not") => {
@@ -453,9 +457,9 @@ pub fn _row_realization(
                 &nullable,
                 &operands,
                 binary
-                    && origins
-                        .iter()
-                        .all(|origin| origin.as_deref() == Some("decimal")),
+                    && origins.iter().all(|origin| {
+                        matches!(origin.as_deref(), Some("decimal" | "decimal_column"))
+                    }),
                 (binary && origins.len() == 2).then_some(origins.as_slice()),
                 float_values,
                 // S01 and S15: emission's blockers leave a MySQL target-checked sign or
@@ -467,6 +471,27 @@ pub fn _row_realization(
         }
     };
     resolved.map_err(|problem| problem.1)
+}
+
+/// A Decimal operation has the digits that its operands give it here.
+pub(super) fn _verify_decimal(ast: &Ast, family: &str, operation: &SQLOperation) -> Check<()> {
+    let typed = operation.realization.tag == "Decimal"
+        && (matches!(operation.kind.as_str(), "arithmetic" | "conditional")
+            || matches!(
+                operation.original.callee_name(),
+                Some("coalesce" | "nullif" | "round")
+            ));
+    if !typed {
+        return Ok(());
+    }
+    let (digits, _) =
+        decimals::computed(ast, family, operation).ok_or("decimal operation digits")?;
+    if rows::_decimal_parameters(family, &operation.realization) != Some(digits)
+        || family == "mysql" && digits.1 > 30
+    {
+        return Err("decimal operation carrier");
+    }
+    Ok(())
 }
 
 /// Whether a row value reads a `?`, a bind-safe literal or a header parameter.
@@ -760,11 +785,15 @@ pub fn resolved_row_realization(
             return Err("unpack");
         };
         let civil = |v: &Realization| v.tag != first.tag && rows::civil_pair(family, first, v);
+        let digits = |item: &&Realization| decimals::operand_digits(family, item, None);
+        let exact = operands.iter().any(|item| item.tag == "Decimal")
+            && operands.iter().all(|item| digits(item).is_some());
         if tag != "Bool"
             || !rows::COMPARABLE.contains(&first.tag.as_str())
                 && !matches!(first.tag.as_str(), "UUID" | "Bool")
-            || lower.tag != first.tag && !civil(lower)
-            || upper.tag != first.tag && !civil(upper)
+            || !exact
+                && (lower.tag != first.tag && !civil(lower)
+                    || upper.tag != first.tag && !civil(upper))
             || rows::_typed_null(first)
             || rows::_typed_null(lower) && rows::_typed_null(upper)
         {
@@ -786,14 +815,6 @@ pub fn resolved_row_realization(
         let text = ["encoding", "collation", "padding"];
         if first.tag == "Text" && bounds.iter().any(|v| keys(first, &text) != keys(v, &text)) {
             return Err("text between domain");
-        }
-        let decimal = ["precision", "scale"];
-        if first.tag == "Decimal"
-            && bounds.iter().any(|v| {
-                !dict_eq(&first.storage, &v.storage) || keys(first, &decimal) != keys(v, &decimal)
-            })
-        {
-            return Err("decimal between parameters");
         }
         if ["Timestamp", "Date", "UUID"].contains(&first.tag.as_str())
             && bounds.iter().any(|v| {
@@ -839,67 +860,41 @@ pub fn resolved_row_realization(
         } else {
             &defaults
         });
-        if origins.len() != 2 || origins.iter().any(Option::is_none) {
-            return Err("decimal direct source operands");
+        let [left, right] = operands else {
+            return Err("decimal operand count");
+        };
+        let [Some(left_origin), Some(right_origin)] = origins else {
+            return Err("decimal operand origin");
+        };
+        if !matches!(family, "postgres" | "mysql") {
+            return Err("decimal target");
         }
-        let mut parameters = Vec::new();
-        // Python's strict zip fails only once the shorter side runs out.
-        for (item, origin) in operands.iter().zip(origins) {
-            parameters.push(
-                rows::decimal_operand_parameters(family, item, origin.as_deref())
-                    .ok_or("decimal source carrier")?,
-            );
+        if left.tag == "Int" && right.tag == "Int" {
+            return Err("decimal source carrier");
         }
-        let [left, _] = operands else {
-            return Err("zip() arguments differ in length");
-        };
-        let [(left_precision, left_scale), (right_precision, right_scale)] = parameters[..] else {
-            unreachable!("two operands")
-        };
-        let from_parameter = origins
-            .iter()
-            .any(|o| o.as_deref() == Some("decimal_parameter"));
-        let all_decimal = operands.iter().all(|item| item.tag == "Decimal");
-        let (precision, scale) = match operator {
-            Some("+" | "-") => {
-                if all_decimal && from_parameter && left_scale == right_scale {
-                    return Err("decimal direct source operands");
+        let mut words = Vec::new();
+        for (item, origin) in [(left, left_origin), (right, right_origin)] {
+            let written = if origin == "int_literal" {
+                match rows::proven_int_bounds(item) {
+                    Some((low, high)) if low == high => Some(low.to_string()),
+                    _ => return Err("decimal literal operand"),
                 }
-                let other = !matches!(family, "postgres" | "mysql");
-                if other && operands.iter().any(|item| item.tag == "Int") {
-                    return Err("decimal int target");
-                }
-                if other && left_scale != right_scale {
-                    return Err("decimal scale mismatch");
-                }
-                let scale = left_scale.max(right_scale);
-                (
-                    (left_precision - left_scale).max(right_precision - right_scale) + 1 + scale,
-                    scale,
-                )
-            }
-            Some("*") if !all_decimal && operands.iter().any(|item| item.tag == "Decimal") => {
-                if !matches!(family, "postgres" | "mysql") {
-                    return Err("decimal int target");
-                }
-                let (precision, scale, digits) = if left.tag == "Decimal" {
-                    (left_precision, left_scale, right_precision)
-                } else {
-                    (right_precision, right_scale, left_precision)
-                };
-                (
-                    precision + if family == "mysql" { digits } else { 19 },
-                    scale,
-                )
-            }
-            Some("*") if from_parameter => return Err("decimal direct source operands"),
-            Some("*") if all_decimal => {
-                (left_precision + right_precision, left_scale + right_scale)
-            }
-            _ => return Err("decimal operator"),
-        };
-        if precision > 65 || (family != "postgres" && scale > 30) {
-            return Err("decimal result outside physical range");
+            } else {
+                None
+            };
+            let digits = decimals::operand_digits(family, item, written.as_deref())
+                .ok_or("decimal source carrier")?;
+            words.push((digits, item.tag == "Int", origin == "decimal_column"));
+        }
+        let words: [_; 2] = words.try_into().map_err(|_| "decimal operand count")?;
+        if family == "mysql" && decimals::mysql_words(operator, words) > 9 {
+            return Err("decimal arithmetic outside MySQL's words");
+        }
+        let ((precision, scale), _) =
+            decimals::arithmetic_digits(operator, words.map(|(digits, ..)| digits))
+                .ok_or("decimal operator or scale")?;
+        if family == "mysql" && scale > 30 {
+            return Err("decimal scale outside MySQL's range");
         }
         let storage_kind = if family == "postgres" {
             "pg_numeric"
@@ -1268,6 +1263,9 @@ pub(super) fn _failure_evidence(ast: &Ast, family: &str, value: &RowValue) -> Ve
             Some((_, high)) if high <= 256 => Vec::new(),
             _ => vec!["target_checked_text_packet"],
         };
+    }
+    if decimals::computed(ast, family, operation).is_some_and(|(_, checked)| checked) {
+        return vec!["target_checked_decimal_overflow"];
     }
     if operation.kind != "arithmetic" {
         return Vec::new();
@@ -2005,6 +2003,7 @@ pub fn _verify_row_value(
             if !_same_realization(&operation.realization, &expected) {
                 return Err("operator realization");
             }
+            _verify_decimal(ast, &request.family, operation)?;
             let mut repeats = operation.repeats.iter();
             for (position, again) in rows::written_operand_order(
                 request.family.as_str(),

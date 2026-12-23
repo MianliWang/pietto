@@ -49,25 +49,35 @@ MEANING_UUID_HEX = (
 def legacy_source(target: str) -> str:
     """Rows of one table beside each pair of types that MySQL 8.4 compares wrongly through
     an index of the narrower one: it rounds 1.5 to 2 and 23:59:59.5 to the next day, and
-    finds one of the two integers that are one DOUBLE."""
+    finds one of the two integers that are one DOUBLE; and beside two unlike numbers that
+    its hash join finds equal: it reads the longer one as the largest value of the other's
+    type, which has fewer digits in MySQL than in Pietto where a name gives the 5."""
     if target not in TARGETS:
         raise ValueError("unknown target")
     return (
         "shape LegacyRow:\n    id: Int\n"
         "shape LegacyPair:\n    id: Int\n    whole: Int\n    tenth: Decimal(10, 1)\n"
         "    day: Date\n    stamp: Timestamp\n    instant: Timestamp\n    ratio: Float\n    code: Any\n"
+        "shape LegacyDigits:\n    id: Int\n    whole: Decimal(12, 0)\n    fine: Decimal(12, 2) | None\n"
         f'source source_rows: LegacyRow = {target}.table("phase66_rows")\n'
         f'source pairs: LegacyPair = {target}.table("phase66_pairs")\n'
         f'source keys: LegacyPair = {target}.table("phase66_pairs")\n'
+        f'source digits: LegacyDigits = {target}.table("phase66_digits")\n'
+        f'source wholes: LegacyDigits = {target}.table("phase66_digits")\n'
+        "bound: Int = 5\n"
         "table legacy_rows:\n    from source_rows\n"
         "    inner join pairs on pairs.id == source_rows.id\n"
+        "    inner join digits on digits.id == source_rows.id\n"
+        "    left join wholes on wholes.whole == coalesce(digits.fine, bound)\n"
         '    where pairs.tenth == 1.5 and pairs.instant == "2024-01-31 23:59:59.5"'
         " and pairs.ratio == 9007199254740992.0"
         " and not any(key.whole == pairs.tenth for key in keys)"
         " and not any(key.day == pairs.instant for key in keys)"
         " and not any(key.stamp == pairs.instant for key in keys)"
         " and any(key.whole == pairs.ratio for key in keys)"
-        " and not any(key.code == pairs.tenth for key in keys)\n"
+        " and not any(key.code == pairs.tenth for key in keys)"
+        " and wholes.id is None"
+        " and not any(key.whole == max(digits.fine, bound) for key in wholes)\n"
         "    select:\n        id = source_rows.id\n"
     )
 
@@ -78,7 +88,9 @@ def legacy_sql(target: str) -> str:
             'SELECT\n    "source_rows"."id" AS "id"\n'
             'FROM "phase66_rows" AS "source_rows"\n'
             'INNER JOIN "phase66_pairs" AS "pairs" ON "pairs"."id" = "source_rows"."id"\n'
-            """WHERE ((((((("pairs"."tenth" = 1.5) AND ("pairs"."instant" = '2024-01-31 23:59:59.5'))"""
+            'INNER JOIN "phase66_digits" AS "digits" ON "digits"."id" = "source_rows"."id"\n'
+            'LEFT JOIN "phase66_digits" AS "wholes" ON "wholes"."whole" = COALESCE("digits"."fine", 5)\n'
+            """WHERE ((((((((("pairs"."tenth" = 1.5) AND ("pairs"."instant" = '2024-01-31 23:59:59.5'))"""
             ' AND ("pairs"."ratio" = 9007199254740992.0))'
             ' AND (NOT EXISTS (SELECT 1 FROM "phase66_pairs" AS "_pietto_value_1"'
             ' WHERE "_pietto_value_1"."whole" = "pairs"."tenth")))'
@@ -89,13 +101,22 @@ def legacy_sql(target: str) -> str:
             ' AND EXISTS (SELECT 1 FROM "phase66_pairs" AS "_pietto_value_4"'
             ' WHERE "_pietto_value_4"."whole" = "pairs"."ratio"))'
             ' AND (NOT EXISTS (SELECT 1 FROM "phase66_pairs" AS "_pietto_value_5"'
-            ' WHERE "_pietto_value_5"."code" = "pairs"."tenth"))'
+            ' WHERE "_pietto_value_5"."code" = "pairs"."tenth")))'
+            ' AND ("wholes"."id" IS NULL))'
+            ' AND (NOT EXISTS (SELECT 1 FROM "phase66_digits" AS "_pietto_value_6"'
+            ' WHERE "_pietto_value_6"."whole" ='
+            ' (CASE WHEN ("digits"."fine" < 5) THEN 5 ELSE "digits"."fine" END)))'
         )
+    most = "(CASE WHEN (`digits`.`fine` < 5) THEN 5 ELSE `digits`.`fine` END)"
     return (
         "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
         "    `source_rows`.`id` AS `id`\nFROM `phase66_rows` AS `source_rows`\n"
         "INNER JOIN `phase66_pairs` AS `pairs` ON `pairs`.`id` = `source_rows`.`id`\n"
-        "WHERE (((((((`pairs`.`tenth` = 1.5) AND (`pairs`.`instant` = '2024-01-31 23:59:59.5'"
+        "INNER JOIN `phase66_digits` AS `digits` ON `digits`.`id` = `source_rows`.`id`\n"
+        "LEFT JOIN `phase66_digits` AS `wholes` ON `wholes`.`whole` = COALESCE(`digits`.`fine`, 5)"
+        " AND `wholes`.`whole` <= COALESCE(`digits`.`fine`, 5)"
+        " AND `wholes`.`whole` >= COALESCE(`digits`.`fine`, 5)\n"
+        "WHERE (((((((((`pairs`.`tenth` = 1.5) AND (`pairs`.`instant` = '2024-01-31 23:59:59.5'"
         " AND CAST(`pairs`.`instant` AS DATETIME(6)) = '2024-01-31 23:59:59.5'))"
         " AND (`pairs`.`ratio` = 9007199254740992.0))"
         " AND (NOT EXISTS (SELECT 1 FROM `phase66_pairs` AS `_pietto_value_1`"
@@ -109,10 +130,14 @@ def legacy_sql(target: str) -> str:
         " WHERE `_pietto_value_3`.`stamp` = `pairs`.`instant`"
         " AND CAST(`_pietto_value_3`.`stamp` AS DATETIME(6)) = CAST(`pairs`.`instant` AS DATETIME(6)))))"
         " AND EXISTS (SELECT 1 FROM `phase66_pairs` AS `_pietto_value_4`"
-        " WHERE CAST(`_pietto_value_4`.`whole` AS DOUBLE) = `pairs`.`ratio`))"
+        " WHERE CAST(`_pietto_value_4`.`whole` AS DOUBLE) = (`pairs`.`ratio` + 0.0)))"
         " AND (NOT EXISTS (SELECT 1 FROM `phase66_pairs` AS `_pietto_value_5`"
         " WHERE `_pietto_value_5`.`code` = `pairs`.`tenth`"
-        " AND COALESCE(`_pietto_value_5`.`code` = `pairs`.`tenth`)))"
+        " AND COALESCE(`_pietto_value_5`.`code` = `pairs`.`tenth`))))"
+        " AND (`wholes`.`id` IS NULL))"
+        " AND (NOT EXISTS (SELECT 1 FROM `phase66_digits` AS `_pietto_value_6`"
+        f" WHERE `_pietto_value_6`.`whole` = {most}"
+        f" AND `_pietto_value_6`.`whole` <= {most} AND `_pietto_value_6`.`whole` >= {most}))"
     )
 
 
@@ -159,6 +184,7 @@ def setup(target: str) -> tuple[tuple[str, tuple[object, ...]], ...]:
         + emission_setup(target)
         + native_setup(target)
         + pair_setup(target)
+        + digits_setup()
         + row_domain_setup(target)
         + collect_setup(target)
         + retained_setup(target)
@@ -185,6 +211,21 @@ def pair_setup(target):
             "'2024-02-01 00:00:00', '2024-01-31 23:59:59.5', 9007199254740992, 2), "
             "(2, 9007199254740993, 0, '2024-01-01', "
             "'2024-01-01 00:00:00', '2024-01-01 00:00:00', 0, 0)",
+            (),
+        ),
+    )
+
+
+def digits_setup():
+    """The columns of `legacy_source`'s digits, with the largest value of `fine`."""
+    return (
+        (
+            "CREATE TABLE phase66_digits (id BIGINT NOT NULL, whole DECIMAL(12,0) NOT NULL, "
+            "fine DECIMAL(12,2))",
+            (),
+        ),
+        (
+            "INSERT INTO phase66_digits VALUES (1, 25000000000, 9999999999.99), (2, 7, 1)",
             (),
         ),
     )

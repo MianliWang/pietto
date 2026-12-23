@@ -113,6 +113,7 @@ fn builtin(name: &str, nullability: EffectiveNullability) -> Arc<ValueType> {
         }),
         nullability,
         kind: ValueTypeKind::Known,
+        digits: Default::default(),
     })
 }
 
@@ -1267,7 +1268,17 @@ pub fn aggregate_result_value_type(
         SUM_AGGREGATE_NAME if _is_builtin(argument_type, "Int") => {
             Some(INT_NULLABLE_VALUE_TYPE.clone())
         }
-        SUM_AGGREGATE_NAME | AVG_AGGREGATE_NAME if _is_builtin(argument_type, "Decimal") => {
+        SUM_AGGREGATE_NAME if _is_builtin(argument_type, "Decimal") => {
+            let digits = argument_type
+                .digits
+                .0
+                .map(|value| crate::semantic::decimal_types::sum(value).digits);
+            Some(crate::semantic::expressions::_with_digits(
+                DECIMAL_NULLABLE_VALUE_TYPE.clone(),
+                crate::semantic::decimal_types::Digits(digits),
+            ))
+        }
+        AVG_AGGREGATE_NAME if _is_builtin(argument_type, "Decimal") => {
             Some(DECIMAL_NULLABLE_VALUE_TYPE.clone())
         }
         SUM_AGGREGATE_NAME | AVG_AGGREGATE_NAME => Some(FLOAT_NULLABLE_VALUE_TYPE.clone()),
@@ -1307,6 +1318,7 @@ pub fn semantic_aggregate_result_value_type(
             resolved_type: argument_type.resolved_type.clone(),
             nullability: argument_type.nullability,
             kind: ValueTypeKind::Known,
+            digits: argument_type.digits,
         }));
     }
     if ![MIN_AGGREGATE_NAME, MAX_AGGREGATE_NAME].contains(&function_name) {
@@ -1317,6 +1329,7 @@ pub fn semantic_aggregate_result_value_type(
         resolved_type: argument_type.resolved_type.clone(),
         nullability: EffectiveNullability::Nullable,
         kind: ValueTypeKind::Known,
+        digits: argument_type.digits,
     }))
 }
 
@@ -1329,6 +1342,7 @@ pub fn ordered_value_result(value_type: &Arc<ValueType>, grouped: bool) -> Arc<V
         resolved_type: value_type.resolved_type.clone(),
         nullability: EffectiveNullability::Nullable,
         kind: ValueTypeKind::Known,
+        digits: value_type.digits,
     })
 }
 

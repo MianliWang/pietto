@@ -811,11 +811,6 @@ DECIMAL_FLOAT = "a Decimal does not mix with a Float in `+`, `-` or `*`, here {}
         ("", "sum(len(flag) / 2 + flag)", "`+` of Int and Text has no type"),
         (
             "",
-            "sum(price if ok else 0)",
-            "the branches of a conditional differ, here Decimal and Int",
-        ),
-        (
-            "",
             "sum(rate if ok else 0)",
             "the branches of a conditional differ, here Float and Int",
         ),

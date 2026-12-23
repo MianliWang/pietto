@@ -238,6 +238,7 @@ pub fn plain_type(name: &str, kind: TypeKindIR, nullability: NullabilityIR) -> A
         kind,
         canonical_kind: kind,
         nullability,
+        digits: Default::default(),
     })
 }
 
@@ -255,6 +256,7 @@ pub fn builtin(name: &str, nullability: NullabilityIR) -> Arc<TypeRefIR> {
         kind: TypeKindIR::Builtin,
         canonical_kind: TypeKindIR::Builtin,
         nullability,
+        digits: Default::default(),
     })
 }
 

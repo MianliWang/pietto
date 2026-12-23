@@ -494,7 +494,8 @@ def test_a_pair_that_no_key_rounds_keeps_its_one_test(
 
 
 def test_an_output_keeps_the_declared_digits_of_its_column(tmp_path: Path) -> None:
-    """The digits decide whether two Decimals need the second test; a computed one has none."""
+    """The digits decide whether two Decimals need the second test; a computed one has those of
+    its one type, to which the relation converts it."""
     run = cli_public.emit_sql(
         tmp_path,
         SHAPE
@@ -508,8 +509,8 @@ def test_an_output_keeps_the_declared_digits_of_its_column(tmp_path: Path) -> No
     )
     assert run.code == 0, run.out
     sql = run.json["artifacts"][-1]["sql"]
-    read = "(`b`.`c` = `u`.`paid`) AND (`b`.`d` = `u`.`paid`"
-    assert f"{read} AND `b`.`d` <= `u`.`paid` AND `b`.`d` >= `u`.`paid`)" in sql
+    assert "CAST(`cost` * 2 AS DECIMAL(11, 2)) AS `d`" in sql
+    assert sql.endswith("ON (`b`.`c` = `u`.`paid`) AND (`b`.`d` = `u`.`paid`)")
 
 
 @pytest.mark.parametrize(

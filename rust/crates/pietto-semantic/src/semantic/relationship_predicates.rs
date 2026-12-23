@@ -169,6 +169,7 @@ pub fn check_relationship_templates(
                                 resolved_type: field.resolved_type.clone(),
                                 nullability: field.nullability,
                                 kind: ValueTypeKind::Known,
+                                digits: field.digits,
                             }),
                         );
                     }
@@ -279,6 +280,7 @@ pub fn parameter_row(
                     .unwrap_or(EffectiveNullability::Unknown),
                 definition: Some(field),
                 elements: None,
+                digits: Default::default(),
             }),
         );
     }

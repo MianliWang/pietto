@@ -23,7 +23,8 @@ SELECT item or anywhere else:
 Emit the SQL of such a query again and run it in place of the old one, and
 check results that you took from the old one. Dropping an index does not
 repair the old SQL. PostgreSQL, SQLite and DuckDB SQL was right, and so was the
-SQL of projects, which refused a comparison of two types on MySQL.
+SQL of projects, which refused a comparison of two types on MySQL. This release
+opens some of them there, in forms that lose no test.
 
 The new SQL carries a second test that MySQL cannot drop, such as
 ``a = b AND a <= b AND a >= b`` for two numbers,

@@ -702,6 +702,7 @@ fn test_slice7_and_slice12_construction_readiness_matrix_is_exact() {
             }),
             nullability,
             kind: ValueTypeKind::Known,
+            digits: Default::default(),
         })),
         reason: None,
     };

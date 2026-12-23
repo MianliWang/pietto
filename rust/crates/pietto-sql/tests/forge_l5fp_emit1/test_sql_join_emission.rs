@@ -92,6 +92,7 @@ fn ty(name: &str) -> Arc<TypeRefIR> {
         kind: TypeKindIR::Builtin,
         canonical_kind: TypeKindIR::Builtin,
         nullability: NullabilityIR::NonNull,
+        digits: Default::default(),
     })
 }
 

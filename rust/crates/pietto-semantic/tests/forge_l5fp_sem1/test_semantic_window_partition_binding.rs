@@ -112,6 +112,7 @@ fn test_partition_binding_carrier_malformed_matrix_fails_closed() {
         resolved_type: Arc::clone(&known.resolved_type),
         nullability: known.nullability,
         kind: ValueTypeKind::Unknown,
+        digits: Default::default(),
     };
     let unknown_type = ValueType {
         resolved_type: Arc::new(ResolvedType {
@@ -121,6 +122,7 @@ fn test_partition_binding_carrier_malformed_matrix_fails_closed() {
         }),
         nullability: EffectiveNullability::Unknown,
         kind: ValueTypeKind::Known,
+        digits: Default::default(),
     };
     for (expression, value_type) in [
         (

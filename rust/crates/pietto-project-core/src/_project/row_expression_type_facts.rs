@@ -115,6 +115,7 @@ pub static _UNKNOWN_PROJECT_FIELD_VALUE_TYPE: LazyLock<Arc<ValueType>> = LazyLoc
         }),
         nullability: EffectiveNullability::Unknown,
         kind: ValueTypeKind::Unknown,
+        digits: Default::default(),
     })
 });
 
@@ -808,6 +809,7 @@ pub fn project_row_field_to_semantic_value_type(
         resolved_type,
         nullability: _semantic_nullability(effective_nullability),
         kind: ValueTypeKind::Known,
+        digits: Default::default(),
     })
 }
 
@@ -1051,6 +1053,7 @@ pub fn project_row_schema_to_semantic_row_schema(
             nullability: _semantic_nullability(nullability),
             definition: field.field_def,
             elements,
+            digits: Default::default(),
         })
     };
     let fields = input_schema

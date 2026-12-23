@@ -162,6 +162,7 @@ fn value_type(doc: &Doc, value: &Value) -> Arc<ValueType> {
             &text(&parts[1]),
         ),
         kind: by_value(ValueTypeKind::ALL, ValueTypeKind::value, &text(&parts[2])),
+        digits: Default::default(),
     })
 }
 
@@ -599,6 +600,7 @@ fn row_schema(doc: &Doc, value: &Value) -> Arc<pietto_semantic::semantic::model:
                         ),
                         definition: None,
                         elements: None,
+                        digits: Default::default(),
                     }),
                 )
             })
@@ -775,6 +777,7 @@ fn join_facts(
         }),
         nullability: EffectiveNullability::Unknown,
         kind: ValueTypeKind::Unknown,
+        digits: Default::default(),
     });
     let equalities = items(get(value, "equalities"));
     let inputs = items(get(value, "inputs"))
@@ -882,6 +885,7 @@ fn replay_join_fanout(doc: &Doc, args: &Value, out: &Value) -> (String, String) 
                     nullability: EffectiveNullability::Unknown,
                     definition: None,
                     elements: None,
+                    digits: Default::default(),
                 };
                 (text(&pair[0]), Arc::new(row_field))
             })
@@ -924,6 +928,7 @@ fn replay_join_fanout(doc: &Doc, args: &Value, out: &Value) -> (String, String) 
                         ),
                         definition: None,
                         elements: None,
+                        digits: Default::default(),
                     };
                     (name, Arc::new(row_field))
                 })
@@ -1015,6 +1020,7 @@ fn nullabilities(value: &Value) -> Arc<pietto_semantic::semantic::model::RowSche
                     ),
                     definition: None,
                     elements: None,
+                    digits: Default::default(),
                 };
                 (name, Arc::new(row_field))
             })
@@ -1180,6 +1186,7 @@ fn replay_emission_warnings(doc: &Doc, args: &Value, out: &Value) -> (String, St
                             }),
                             nullability: EffectiveNullability::Unknown,
                             kind: ValueTypeKind::Unknown,
+                            digits: Default::default(),
                         }),
                     )
                 })
@@ -1294,6 +1301,7 @@ fn row_full(doc: &Doc, value: &Value) -> Arc<pietto_semantic::semantic::model::R
                             Value::Null => None,
                             elements => Some(row_full(doc, elements)),
                         },
+                        digits: Default::default(),
                     }),
                 )
             })
@@ -1777,6 +1785,7 @@ fn replay(name: &str, doc: &Doc, args: &Value, out: &Value) -> (String, String) 
                         }),
                         nullability: EffectiveNullability::Unknown,
                         kind: ValueTypeKind::Unknown,
+                        digits: Default::default(),
                     });
                     (name, unknown)
                 })

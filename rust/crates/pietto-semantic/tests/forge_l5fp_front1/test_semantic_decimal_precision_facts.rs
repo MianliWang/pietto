@@ -6,6 +6,7 @@
 
 use pietto_ast::ast_nodes::{Ast, Definition, Expr, Id, Script, ShapeItem, TypeExpr};
 use pietto_semantic::semantic::analyzer::analyze;
+use pietto_semantic::semantic::decimal_types::DecimalType;
 use pietto_semantic::semantic::model::{DecimalPrecisionScale, SemanticResult, TypeKind};
 use std::sync::Arc;
 
@@ -158,14 +159,20 @@ fn test_private_expression_fact_carrier_records_direct_decimal_field_refs() {
     assert!(matches!(downstream_tax, Expr::NameExpr(_)));
     for expression in [projected_price, downstream_price] {
         assert_eq!(
-            model.decimal_expression_precision_scale_for(expression),
-            scale(12, 2)
+            model.decimal_type_for(expression),
+            Some(DecimalType {
+                precision: 12,
+                scale: 2
+            })
         );
     }
     for expression in [projected_tax, downstream_tax] {
         assert_eq!(
-            model.decimal_expression_precision_scale_for(expression),
-            scale(10, 4)
+            model.decimal_type_for(expression),
+            Some(DecimalType {
+                precision: 10,
+                scale: 4
+            })
         );
     }
 }
@@ -193,7 +200,10 @@ fn test_decimal_precision_carriers_remain_private_and_non_public() {
     // `hasattr(type_expr, "name")`: every key is a type expression (`Id<TypeExpr>`), type-enforced.
     assert!(!model.decimal_precision_scales.is_empty());
     assert_eq!(
-        model.decimal_expression_precision_scale_for(price),
-        scale(12, 2)
+        model.decimal_type_for(price),
+        Some(DecimalType {
+            precision: 12,
+            scale: 2
+        })
     );
 }

@@ -51,6 +51,7 @@ fn builtin(name: &str, kind: TypeKindIR, nullability: NullabilityIR) -> Arc<Type
         kind,
         canonical_kind: kind,
         nullability,
+        digits: Default::default(),
     })
 }
 

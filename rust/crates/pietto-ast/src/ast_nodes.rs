@@ -17,7 +17,7 @@
 //! ([`Ast::inlined_arguments`]); the `_nodes_below` cache of a script is a
 //! reader's cache and is not kept here.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -1779,6 +1779,8 @@ pub struct Ast {
     // Only execution images replace a literal's value. Source arenas allocate
     // nothing for this map. A matching span or value does not identify a slot.
     replacements: Option<Arc<BTreeMap<NodeId, Id<LiteralExpr>>>>,
+    /// The literals that stand where the source reads a constant.
+    constant_reads: Option<Arc<BTreeSet<NodeId>>>,
 }
 
 #[cfg(feature = "forge-counters")]
@@ -1877,8 +1879,24 @@ impl Ast {
         self.replacements.as_ref()?.get(&raw).copied()
     }
 
+    /// Record that `literal` stands where the source reads a constant.
+    pub fn mark_constant_read(&mut self, literal: Id<LiteralExpr>) {
+        Arc::make_mut(self.constant_reads.get_or_insert_with(Arc::default)).insert(literal.raw());
+    }
+
+    /// Whether `literal`, or the literal that it copies, stands where the source reads a constant.
+    #[must_use]
+    pub fn reads_constant(&self, literal: Id<LiteralExpr>) -> bool {
+        (self.constant_reads.as_ref()).is_some_and(|reads| reads.contains(&literal.raw()))
+    }
+
     fn push_copy(&mut self, original: NodeId, node: Node) -> NodeId {
         let copy = self.push_node(node);
+        if let Some(reads) = &mut self.constant_reads
+            && reads.contains(&original)
+        {
+            Arc::make_mut(reads).insert(copy);
+        }
         if let Some(map) = &mut self.replacements
             && let Some(&source) = map.get(&original)
         {
@@ -1944,6 +1962,10 @@ impl Ast {
             for (raw, source) in Arc::unwrap_or_clone(map) {
                 dest.insert(raw.rebased(offset), source.rebased(offset));
             }
+        }
+        if let Some(reads) = other.constant_reads {
+            let dest = Arc::make_mut(self.constant_reads.get_or_insert_with(Arc::default));
+            dest.extend(reads.iter().map(|raw| raw.rebased(offset)));
         }
         offset
     }

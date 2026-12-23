@@ -975,9 +975,11 @@ too, and its `detail` names what failed: `float_division_by_zero`,
 `float_overflow` (a result outside binary64) or `float_underflow` (a product or
 quotient of non-zero values that rounds to zero). An `Int` `/` or `%` by zero is
 `int_division_by_zero`; the smallest `Int` divided by -1, like every other
-`Int` overflow, has no `detail`. `duckdb_arrow` always names them, by the text of
-its own check or of DuckDB's error for a zero divisor, and `sqlite_file` always
-names the `Float` ones, by the text of its own check. A server gives one SQLSTATE to
+`Int` overflow, has no `detail`. A `Decimal` value that is wider than its type
+([Decimal results](language.md#decimal-results)) is `decimal_overflow`.
+`duckdb_arrow` always names them, by the text of its own check or of DuckDB's
+error for a zero divisor or a wide `Decimal`, and `sqlite_file` always names the
+`Float` ones, by the text of its own check. A server gives one SQLSTATE to
 several failures, so `postgres_rows`, `postgres_adbc` and `mysql_rows` name one
 only where nothing else that the compiled statement records can have raised
 that error, and otherwise leave `detail` as `None`:
@@ -1928,7 +1930,8 @@ short:
   including the difference between a JSON `null` and SQL NULL.
   Join sources by equality with `inner`, `left`, `right` or `full join`,
   use `cross join`, or match a time with a backward ASOF JOIN.
-  Decimal keys must have the same precision and scale. Filter, project,
+  Decimal keys of an ASOF JOIN must have the same precision and scale.
+  Filter, project,
   select distinct rows, group, order and limit the result under the
   [admission rules](spec/duckdb-arrow-route-v1.md#admission).
   `count_distinct` skips rows with any NULL argument.
@@ -1981,12 +1984,12 @@ short:
   `float_overflow`. A product of two non-zero values, or a quotient of
   a non-zero value, that rounds to 0 fails with `float_underflow`, and
   a `/` by zero with `float_division_by_zero`. An `Int` `/` or `%` by zero
-  fails with `int_division_by_zero`, and an `add_months` outside
+  fails with `int_division_by_zero`, an `add_months` outside
   1000-01-01 to 9999-12-31 with `date_out_of_range`
-  ([the filters that prevent it](language.md#dates-out-of-range)). The failure's text
-  is that of
-  any `PIE-R3003`, and the hint for an underflow, to compute with
-  `Int` or scale the values, is in the
+  ([the filters that prevent it](language.md#dates-out-of-range)), and a
+  computed `Decimal` that is wider than its type with `decimal_overflow`. The
+  failure's text is that of any `PIE-R3003`, and the hint for an underflow, to
+  compute with `Int` or scale the values, is in the
   [route's arithmetic](spec/duckdb-arrow-route-v1.md#arithmetic). A result
   that does not match the compiled one is
   `PIE-R3005`.

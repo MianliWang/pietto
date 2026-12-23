@@ -285,6 +285,7 @@ fn computed(
 ) -> DuckDBSelect {
     let value = Arc::new(DuckDBComputed {
         decimal_inputs: Vec::new(),
+        digits: None,
         operator: operator.into(),
         operands,
         tag: tag.into(),

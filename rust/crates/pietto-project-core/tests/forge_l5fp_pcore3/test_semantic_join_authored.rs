@@ -473,6 +473,7 @@ fn test_single_file_join_facts_copy_their_reads_and_default_to_no_joins() {
                 nullability: EffectiveNullability::NonNull,
                 definition: None,
                 elements: None,
+                digits: Default::default(),
             }),
         )
     };
@@ -732,6 +733,7 @@ fn test_single_file_join_input_rows_are_built_for_the_given_relations() {
         nullability: EffectiveNullability::Nullable,
         definition: None,
         elements: None,
+        digits: Default::default(),
     });
     let sources = &run.model.source_row_schemas;
     let mut relations = run.model.relation_row_schemas.clone();

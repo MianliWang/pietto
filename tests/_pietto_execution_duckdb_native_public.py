@@ -1117,8 +1117,8 @@ def current_cases(expected: dict) -> None:
                 "right, full and cross joins, other on conditions, Decimal join keys of "
                 "different precision or scale, windows, qualify, distinct, set operations, "
                 "relation lets and derived sources are not available on DuckDB",
-                "asof joins take a backward time test and optional equality keys. "
-                "Use matching Decimal precision and scale for join keys. Try simple "
+                "asof joins take a backward time test and optional equality keys, "
+                "of matching Decimal precision and scale. Try simple "
                 "projections in each block of a window, set operation or derived relation",
             )
         )

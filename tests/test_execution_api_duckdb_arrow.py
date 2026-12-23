@@ -286,8 +286,8 @@ def test_duckdb_month_shifts_and_decimal_rounding(tmp_path: Path) -> None:
     )
     rows, handle = run(pa, query, table)
     assert pa.schema(handle).field("rounded").type == pa.decimal128(12, 1)
-    assert pa.schema(handle).field("tens").type == pa.decimal128(12, 0)
-    assert pa.schema(handle).field("units").type == pa.decimal128(38, 0)
+    assert pa.schema(handle).field("tens").type == pa.decimal128(11, 0)
+    assert pa.schema(handle).field("units").type == pa.decimal128(29, 0)
     leap = date(2024, 2, 29)
     assert [tuple(row.values()) for row in rows] == [
         (date(2024, 4, 30), leap, Decimal("-25.1"), -30, -3),
@@ -3273,6 +3273,79 @@ def test_decimal_products_widen_before_multiplying(tmp_path: Path) -> None:
                 )
 
 
+@pytest.mark.parametrize(
+    "body",
+    (
+        "table result:\n    from orders\n    select id, v = {}\n    order by id\n",
+        "table result:\n    from orders\n    let v = {}\n    where v != 0\n    select id, v\n"
+        "    order by id\n",
+    ),
+    ids=("one_stage", "staged"),
+)
+def test_a_decimal_fails_only_for_a_value_past_its_type(
+    tmp_path: Path, body: str
+) -> None:
+    """The type holds 38 digits where the exact result may need more: a value that
+    fits is exact, and one that does not fails and is never rounded or wrapped."""
+    pa = _engine()
+    fits = (TYPED_ROWS[2], TYPED_ROWS[4])
+    results = {
+        "big + 1": (10, lambda row: row[4] + 1),
+        "0 - big - id": (10, lambda row: -row[4] - row[0]),
+        "big * 10": (10, lambda row: row[4] * 10),
+        "big * cost": (12, lambda row: row[4] * row[3]),
+        "big * (1 - cost)": (12, lambda row: row[4] * (1 - row[3])),
+    }
+    for number, (expression, (scale, exact)) in enumerate(results.items()):
+        query = compiled(tmp_path / f"p{number}", body.format(expression), typed=True)
+        rows, handle = run(pa, query, events(pa, fits))
+        assert pa.schema(handle).field("v").type == pa.decimal128(38, scale)
+        assert rows == [{"id": row[0], "v": exact(row)} for row in fits]
+        past = (*TYPED_ROWS[1][:3], Decimal("-99.99"), BIG)
+        failure = _failed(_handle(pa, query, events(pa, (fits[0], past)))).failure
+        assert (failure.code, failure.detail, failure.phase) == (
+            "PIE-R3003",
+            "decimal_overflow",
+            "query",
+        ), expression
+
+
+@pytest.mark.parametrize(
+    ("expression", "digits", "expected"),
+    (
+        ("cost if id > 2 else 0", (12, 2), ("0.00", "0.12")),
+        ("coalesce(cost, big)", (38, 10), ("9999999999.99", "0.12")),
+        ("max(cost, 1)", (12, 2), ("9999999999.99", "1.00")),
+        ("min(cost, big)", (38, 10), ("9999999999.99", "1E-10")),
+        ("nullif(cost, id)", (21, 2), ("9999999999.99", "0.12")),
+        # The second value is only compared, and 30 digits before its point fit no Decimal(38, 10).
+        ("nullif(big, cost * cost * cost)", (38, 10), (str(BIG), "1E-10")),
+        ("round(cost, 4)", (14, 4), ("9999999999.9900", "0.1200")),
+        # The first `big` does not fit the type, and the conditional does not take it.
+        (
+            "cost if cost is not None else nullif(big, round(cost, 12))",
+            (38, 12),
+            ("9999999999.99", "0.12"),
+        ),
+    ),
+)
+def test_a_branch_of_decimals_has_one_type(
+    tmp_path: Path,
+    expression: str,
+    digits: tuple[int, int],
+    expected: tuple[str, str],
+) -> None:
+    pa = _engine()
+    body = f"table result:\n    from orders\n    select v = {expression}\n    order by id\n"
+    rows, handle = run(
+        pa,
+        compiled(tmp_path / "p", body, typed=True),
+        events(pa, (TYPED_ROWS[1], TYPED_ROWS[2])),
+    )
+    assert pa.schema(handle).field("v").type == pa.decimal128(*digits)
+    assert [row["v"] for row in rows] == [Decimal(value) for value in expected]
+
+
 def test_temporal_and_decimal_calls_keep_exact_values(tmp_path: Path) -> None:
     pa = _engine()
     body = (
@@ -3356,6 +3429,52 @@ def test_decimal_join_keeps_exact_matches_multiplicity_and_nulls(
         assert pa.schema(handle).field("amount") == pa.field(
             "amount", pa.decimal128(38, 10), nullable=join == "left"
         )
+
+
+@pytest.mark.parametrize("other", (3, 4), ids=("cost", "big"))
+@pytest.mark.parametrize("key", (0, 3), ids=("id", "cost"))
+def test_decimal_join_keys_of_other_digits_match_exactly(
+    tmp_path: Path, key: int, other: int
+) -> None:
+    pa = _engine()
+    names = [name for name, _, _ in TYPED_FIELDS]
+    body = (
+        "table result:\n    from orders\n"
+        f"    inner join later on orders.{names[key]} == later.{names[other]}\n"
+        "    select:\n        id = orders.id\n        partner = later.id\n"
+        "    order by orders.id, later.id\n"
+    )
+    header = TYPED_HEADER + 'source later: Event = duckdb.arrow("later")\n'
+    document = contract(
+        source_entry(fields=TYPED_FIELDS), source_entry("later", TYPED_FIELDS)
+    )
+    day, at = date(2026, 1, 1), datetime(2026, 1, 1)
+    values = ("1", "2.5", "2.50", "9999999999.99", "2.49", None)
+    left = [
+        (k + 1, day, at, None if value is None else Decimal(value), BIG)
+        for k, value in enumerate(values)
+    ]
+    near = ("1", "2.5000000001", "2.5", "9999999999.99", "4", BIG)
+    right = [
+        (k + 1, day, at, None if value is None else Decimal(value), Decimal(big))
+        for k, (value, big) in enumerate(zip(values, near, strict=True))
+    ]
+    with execution.execute(
+        joined(tmp_path / "p", body, header, document),
+        route="duckdb_arrow",
+        access=(
+            execution.DuckDBArrowInput("orders", events(pa, left)),
+            execution.DuckDBArrowInput("later", events(pa, right)),
+        ),
+        premise=None,
+    ) as handle:
+        rows = [row for batch in handle for row in pa.record_batch(batch).to_pylist()]
+    assert rows == [
+        {"id": a[0], "partner": b[0]}
+        for a in left
+        for b in right
+        if a[key] is not None and a[key] == b[other]
+    ]
 
 
 def test_aggregating_a_decimal_join_checks_declared_keys_before_execution(

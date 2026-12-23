@@ -75,6 +75,7 @@ use std::sync::Arc;
 
 mod aggregates;
 mod collect;
+pub(super) mod decimals;
 mod joins;
 mod literals;
 mod reads;

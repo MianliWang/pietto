@@ -335,6 +335,7 @@ fn completed(record: &Value) -> Arc<CompiledCompletedSemanticResult> {
                     }),
                     nullability: nullability(&text(&item[3])),
                     kind: ValueTypeKind::Known,
+                    digits: Default::default(),
                 }),
                 operator: None,
                 operands: Vec::new(),

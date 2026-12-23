@@ -1,6 +1,7 @@
 //! Relation reads inside values: EXISTS, IN, scalar reads and the guarded NOT IN.
 
 use super::*;
+use pietto_semantic::semantic::decimal_types::DecimalType;
 
 impl<'a> _Writer<'a> {
     /// py: line 379: `EXISTS (SELECT 1 FROM <producer> AS <alias>)`, `(EXISTS (...) = 1)` when
@@ -115,6 +116,19 @@ impl<'a> _Writer<'a> {
         Ok((name, role, subject))
     }
 
+    /// The type of each side of `<v> [NOT] IN` one column, `<v>` first.
+    fn membership_casts(
+        &self,
+        target: &SQLBlockTarget,
+        operand: &RowValue,
+    ) -> Raises<Vec<Option<DecimalType>>> {
+        let (_, column) =
+            rows::block_read_column(target).ok_or_else(|| unrenderable("membership read"))?;
+        let value = rows::realization_of(self.ast, operand, self.family());
+        rows::equality_types(self.family(), &[&value, &column])
+            .map_err(|_| unrenderable("membership types"))
+    }
+
     /// py: line 424: `(<v> [NOT] IN (SELECT <e>.<c> FROM <producer> AS <e>))`, in `(... = 1)` when
     /// `compared`; the producer is a top-level CTE, a qualified source or a capturing let's
     /// inline chain.
@@ -132,8 +146,9 @@ impl<'a> _Writer<'a> {
         let use_ref = Subject::from(&target.r#use.r#ref());
         let compared = self.compares(value);
         let zeroed = self.float_zeros(Some(operand));
+        let casts = self.membership_casts(target, operand)?;
         self.syntax(if compared { "((" } else { "(" }, "in_open", &reference)?;
-        self.scalar(operand, alias)?;
+        self.equality_side(casts[0], &reference, |w| w.scalar(operand, alias))?;
         self.canonical_zero(zeroed, &reference)?;
         let operator = if value.kind == "not_in" {
             " NOT IN ("
@@ -143,11 +158,13 @@ impl<'a> _Writer<'a> {
         self.syntax(operator, "in_operator", &reference)?;
         self.syntax("SELECT ", "in_select", &reference)?;
         let char = rows::block_char_source(target, 0);
-        self.char_open(char, &use_ref)?;
-        self.identifier(&target.symbol.name, "in_column_scope", &use_ref)?;
-        self.syntax(".", "in_column_qualifier", &use_ref)?;
-        self.identifier(&name, role, &subject)?;
-        self.char_close(char, &use_ref)?;
+        self.equality_side(casts[1], &reference, |w| {
+            w.char_open(char, &use_ref)?;
+            w.identifier(&target.symbol.name, "in_column_scope", &use_ref)?;
+            w.syntax(".", "in_column_qualifier", &use_ref)?;
+            w.identifier(&name, role, &subject)?;
+            w.char_close(char, &use_ref)
+        })?;
         self.canonical_zero(zeroed, &reference)?;
         self.syntax(" FROM ", "in_from", &reference)?;
         self.block_producer(target, "in", &use_ref)?;
@@ -172,30 +189,33 @@ impl<'a> _Writer<'a> {
         let target = &value.target;
         let use_ref = Subject::from(&target.r#use.r#ref());
         let (name, role, subject) = Self::membership_column(target, true)?;
-        let read = |w: &mut Self, column: bool| -> Raises<()> {
+        let casts = self.membership_casts(target, operand)?;
+        let read = |w: &mut Self, column: bool, cast: Option<DecimalType>| -> Raises<()> {
             w.emit(SENTINEL, "literal", "not_in_sentinel", &reference)?;
             w.syntax(" FROM ", "not_in_from", &reference)?;
             w.block_producer(target, "in", &use_ref)?;
             if column {
                 w.syntax(" WHERE ", "not_in_where", &reference)?;
                 let char = rows::block_char_source(target, 0);
-                w.char_open(char, &use_ref)?;
-                w.identifier(&target.symbol.name, "in_column_scope", &use_ref)?;
-                w.syntax(".", "in_column_qualifier", &use_ref)?;
-                w.identifier(&name, role, &subject)?;
-                w.char_close(char, &use_ref)?;
+                w.equality_side(cast, &reference, |w| {
+                    w.char_open(char, &use_ref)?;
+                    w.identifier(&target.symbol.name, "in_column_scope", &use_ref)?;
+                    w.syntax(".", "in_column_qualifier", &use_ref)?;
+                    w.identifier(&name, role, &subject)?;
+                    w.char_close(char, &use_ref)
+                })?;
             }
             Ok(())
         };
         let zeroed = self.float_zeros(Some(operand));
         self.syntax("(NOT EXISTS (SELECT ", "not_in_match_open", &reference)?;
-        read(self, true)?;
+        read(self, true, casts[1])?;
         self.canonical_zero(zeroed, &reference)?;
         self.syntax(" = ", "not_in_match_equal", &reference)?;
-        self.scalar(operand, alias)?;
+        self.equality_side(casts[0], &reference, |w| w.scalar(operand, alias))?;
         self.canonical_zero(zeroed, &reference)?;
         self.syntax(") AND NOT EXISTS (SELECT ", "not_in_null_open", &reference)?;
-        read(self, true)?;
+        read(self, true, None)?;
         self.syntax(" IS NULL) AND (", "not_in_null_close", &reference)?;
         self.scalar(operand, alias)?;
         self.syntax(
@@ -203,7 +223,7 @@ impl<'a> _Writer<'a> {
             "not_in_empty_open",
             &reference,
         )?;
-        read(self, false)?;
+        read(self, false, None)?;
         self.syntax(")))", "not_in_close", &reference)?;
         self.enclose("relation_membership", &reference, start);
         Ok(())

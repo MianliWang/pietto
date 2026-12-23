@@ -7,6 +7,7 @@ this helper imports no PyArrow itself."""
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -118,7 +119,7 @@ def orders(pa: Any, rows: tuple[tuple[Any, ...], ...] = ROWS, **columns: Any) ->
     return pa.table(arrays)
 
 
-def events(pa: Any, rows: tuple[tuple[Any, ...], ...], **columns: Any) -> Any:
+def events(pa: Any, rows: Sequence[tuple[Any, ...]], **columns: Any) -> Any:
     """The TYPED_HEADER table of `rows`, each named column replaced."""
     types = (
         pa.int64(),

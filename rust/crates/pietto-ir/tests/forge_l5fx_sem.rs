@@ -60,6 +60,7 @@ fn test_ir_lowering_cannot_silently_drop_a_forged_explicit_frame() {
         }),
         nullability: EffectiveNullability::NonNull,
         kind: ValueTypeKind::Known,
+        digits: Default::default(),
     });
     let forged = Arc::new(SemanticModel {
         expression_value_types: IndexMap::from([(expression, value_type)]),

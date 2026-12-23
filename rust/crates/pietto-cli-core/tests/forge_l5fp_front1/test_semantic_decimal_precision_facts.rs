@@ -2,6 +2,7 @@
 
 use pietto_ast::ast_nodes::Expr;
 use pietto_ir::ir::model::{ExpressionIR, NullabilityIR};
+use pietto_semantic::semantic::decimal_types::DecimalType;
 use pietto_semantic::semantic::model::EffectiveNullability;
 
 use super::{
@@ -36,21 +37,21 @@ fn check_aggregates(source: &str, path: &str, connector: &str, relation: &str, k
         EffectiveNullability::NonNull
     );
 
-    for name in names.into_iter().chain([known]) {
+    // The digits of each aggregate and of its argument: a sum has 19 more, at most 38.
+    let digits = |precision, scale| Some(DecimalType { precision, scale });
+    for (name, result, argument) in [
+        ("total", digits(31, 2), digits(12, 2)),
+        ("average", None, digits(15, 4)),
+        ("decimal_int_total", digits(38, 2), digits(22, 2)),
+        (known, None, digits(15, 4)),
+    ] {
         let aggregate = select_expression(ast, *script, relation, name);
         let Expr::CallExpr(call) = aggregate else {
             panic!("{name} is a call")
         };
-        assert_eq!(
-            model.decimal_expression_precision_scale_for(aggregate),
-            None
-        );
-        if let Some(argument @ Expr::BinaryExpr(_)) = ast.get(call).arguments.first() {
-            assert_eq!(
-                model.decimal_expression_precision_scale_for(*argument),
-                None
-            );
-        }
+        assert_eq!(model.decimal_type_for(aggregate), result, "{name}");
+        let read = ast.get(call).arguments[0];
+        assert_eq!(model.decimal_type_for(read), argument, "{name}");
     }
 
     let relation_ir = relation_ir(ir, relation);
@@ -83,21 +84,25 @@ fn check_aggregates(source: &str, path: &str, connector: &str, relation: &str, k
     let sql = emit(connector, ir);
     assert!(sql.diagnostics.is_empty(), "{:?}", sql.diagnostics);
     let text: Vec<&str> = sql.artifacts.iter().map(|a| a.sql.as_str()).collect();
-    assert_no_precision_scale(&text.join("\n"));
-    let dialect = if connector == "postgres.table" {
-        "postgresql"
+    let (dialect, total) = if connector == "postgres.table" {
+        (
+            "postgresql",
+            "CAST(SUM(\"price\") AS pg_catalog.numeric(31, 2)) AS \"total\"",
+        )
     } else {
-        "mysql"
+        ("mysql", "CAST(SUM(`price`) AS DECIMAL(31, 2)) AS `total`")
     };
+    assert!(text.join("\n").contains(total), "{text:?}");
     let (documents, _) = public_documents(path, dialect, &compiled, &sql, &semantic.diagnostics);
-    for document in &documents {
+    // Only the SQL, the second document, states the digits of a total.
+    for (_, document) in documents.iter().enumerate().filter(|(at, _)| *at != 1) {
         assert_no_precision_scale(&dumps(document));
     }
 }
 
 /// tests/test_semantic_decimal_precision_facts.py::test_aggregate_outputs_and_public_surfaces_remain_precision_scale_free
 #[test]
-fn test_aggregate_outputs_and_public_surfaces_remain_precision_scale_free() {
+fn test_aggregate_outputs_state_their_digits_only_in_sql() {
     for connector in ["postgres.table", "mysql.table"] {
         let source = BASE_SOURCE.replace("postgres.table", connector)
             + "table stats:\n    from orders\n    select:\n        total = sum(price)\n        \
@@ -115,7 +120,7 @@ fn test_aggregate_outputs_and_public_surfaces_remain_precision_scale_free() {
 
 /// tests/test_semantic_decimal_precision_facts.py::test_decimal_aggregate_results_and_public_outputs_remain_precision_scale_free
 #[test]
-fn test_decimal_aggregate_results_and_public_outputs_remain_precision_scale_free() {
+fn test_decimal_aggregate_results_state_their_digits_only_in_sql() {
     for connector in ["postgres.table", "mysql.table"] {
         let source = format!(
             "{BASE_SHAPE}source orders: Order = {connector}(\"orders\")\ntable decimal_stats:\n    from orders\n    \

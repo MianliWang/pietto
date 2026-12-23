@@ -47,6 +47,7 @@ pub static _BOOL: LazyLock<Arc<ValueType>> = LazyLock::new(|| {
         }),
         nullability: EffectiveNullability::NonNull,
         kind: ValueTypeKind::Known,
+        digits: Default::default(),
     })
 });
 

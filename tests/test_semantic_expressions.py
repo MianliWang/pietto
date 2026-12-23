@@ -1971,11 +1971,11 @@ NO_DECIMAL_FLOAT = (
             ),
         ),
         (
-            "    select id, v = price if qty > 1 else 0\n",
+            "    select id, v = Float(qty) if qty > 1 else 0\n",
             (
                 "PIE-S2105",
                 "Invalid operands for operator conditional: expected same canonical "
-                "branch types, got Decimal and Int",
+                "branch types, got Float and Int",
                 None,
             ),
         ),

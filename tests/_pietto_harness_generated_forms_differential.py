@@ -1,4 +1,4 @@
-"""Two-database differential of the generated opened forms.
+"""Differential of the generated opened forms across the targets that open them.
 
 For a seed of the narrow profile of tests/_pietto_harness_generated_forms.py,
 whose forms PostgreSQL and MySQL projects both open, ``rows`` draws the rows of
@@ -9,16 +9,19 @@ it through the public ``execute()`` on ``postgres_rows`` and ``mysql_rows``.
 ``compare`` then holds each public result to the generator's oracle, its
 column names, Arrow types and nullability and no NULL in a column the oracle
 types ``non_null``, and the two results to each other: a complete outcome and
-the same rows as far as the language promises them. The place of NULL in an
+the same rows as far as the language promises them. The decimal profile, whose
+forms DuckDB projects open too, runs on the same two containers and in process
+on ``duckdb_arrow``, whose SQL has its own writer. The place of NULL in an
 order is the target's (docs/language.md), and tied rows have no promised
 order, so the row sequence is compared only under a
 total ORDER BY of keys that cannot be NULL; otherwise the rows are compared as
 multisets, and a LIMIT that cuts an unpromised order is checked against the
 same query without it: each engine's rows must be a sub-multiset of its own
 complete result, and the complete results must be equal. The differential
-finds only disagreements between the two targets: an error that their shared
-project renderer makes alike returns the same wrong rows on both, and is left
-to the byte and target-conformance owners.
+finds only disagreements between the targets: an error that the shared
+project renderer of PostgreSQL and MySQL makes alike returns the same wrong
+rows on both, and in the narrow profile is left to the byte and
+target-conformance owners.
 
 ``hold`` runs the plans that tests/_pietto_harness_generated_forms_plan.py has
 prepared, their statements as they are, under many MySQL settings.
@@ -57,15 +60,22 @@ from typing import Any
 
 import _pietto_harness_generated_forms as forms
 import _pietto_harness_generated_forms_plan as plans
+import _pietto_sql_duckdb as duckdb_files
 
 ROOT = Path(__file__).resolve().parents[1]
 PROFILE = "narrow"  # MySQL projects open only the narrow profile's forms
 TARGETS = ("postgres", "mysql")
-ROUTES = {"postgres": "postgres_rows", "mysql": "mysql_rows"}
+ROUTES = {
+    "postgres": "postgres_rows",
+    "mysql": "mysql_rows",
+    "duckdb": "duckdb_arrow",
+}
 # The registered campaign: these narrow seeds and the digest of their cases
 # and rows. A generator or row change registers a new campaign.
 SEEDS = range(1000)
 CORPUS_SHA256 = "faad1c006fb8dfddd11394f967b16c4d345b1f1c95c974a4c9649e8c0d657c30"
+# The registered campaign of the decimal profile, on every target.
+DECIMAL_SHA256 = "0f785d457e66b47623656363f5a62230827d5c939430175f1fbbcfbb6dbdb056"
 # Values within the contract's domains (Int -1000..1000, Text of at most 16
 # characters with no padding), few enough that joins, groups and ties occur.
 POOL: dict[str, tuple] = {
@@ -79,6 +89,13 @@ POOL: dict[str, tuple] = {
         date(2024, 2, 29),
         date(2031, 6, 15),
     ),
+    # Every value of the decimal profile's expressions over these is inside its
+    # type, so that no target may report decimal_overflow.
+    "Decimal(6, 2)": tuple(map(Decimal, ("-9999.99", "-1.05", "0.00", "0.01", "2.50"))),
+    "Decimal(9, 4)": tuple(
+        map(Decimal, ("-99999.9999", "-0.0001", "0.0000", "1.0500", "7.0000"))
+    ),
+    "Decimal(12, 0)": tuple(map(Decimal, ("-1000000000", "0", "1", "7", "1000"))),
 }
 # The Arrow type of a result column of each oracle type on both routes, as
 # the schema names it; the campaign's launch-path run checks it on the engines.
@@ -88,6 +105,7 @@ ARROW_TYPES = {
     "Text": "string",
     "Bool": "bool",
     "Date": "date32[day]",
+    "Decimal": "decimal128",
 }
 # Column definitions of the contract's storage per target
 # (tests/_pietto_harness_generated_forms.py, _REPRESENTATION).
@@ -98,6 +116,7 @@ COLUMN = {
         "Text": 'TEXT COLLATE "C"',
         "Bool": "BOOLEAN",
         "Date": "DATE",
+        "Decimal": "NUMERIC",
     },
     "mysql": {
         "Int": "BIGINT",
@@ -105,8 +124,15 @@ COLUMN = {
         "Text": "VARCHAR(16) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin",
         "Bool": "TINYINT",
         "Date": "DATE",
+        "Decimal": "DECIMAL",
     },
 }
+
+
+def _named(names: dict[str, str], kind: str) -> str:
+    """The target's name of ``kind``, with the digits of a Decimal."""
+    name, parenthesis, digits = kind.partition("(")
+    return names[name] + parenthesis + digits
 
 
 def rows(case: forms.Case, source: str) -> list[tuple]:
@@ -124,10 +150,10 @@ def rows(case: forms.Case, source: str) -> list[tuple]:
     ]
 
 
-def corpus_digest(seeds) -> str:
+def corpus_digest(seeds, profile: str = PROFILE) -> str:
     digest = hashlib.sha256()
     for seed in seeds:
-        case = forms.generate(seed, PROFILE)
+        case = forms.generate(seed, profile)
         digest.update(repr((case, rows(case, "t"), rows(case, "u"))).encode() + b"\n")
     return digest.hexdigest()
 
@@ -151,7 +177,7 @@ def _literal(value: Any, target: str) -> str:
     if isinstance(value, date):
         return f"DATE '{value.isoformat()}'"
     if isinstance(value, Decimal):
-        return str(value)
+        return format(value, "f")
     if target == "mysql":
         value = value.replace("\\", "\\\\")
     return "'" + value.replace("'", "''") + "'"
@@ -225,9 +251,21 @@ def expected_schema(case: forms.Case) -> list[list]:
     """The schema each target must return: the oracle's names, the Arrow type
     of each oracle type, and nullable unless the oracle types it non_null."""
     return [
-        [name, ARROW_TYPES[kind], state != forms.NON_NULL]
+        [name, _named(ARROW_TYPES, kind), state != forms.NON_NULL]
         for name, kind, state in forms.expected_columns(case)
     ]
+
+
+def _wanted(case: forms.Case, target: str, schema: list[list]) -> list[list]:
+    """The schema that ``target`` must return: a DuckDB result says itself
+    whether a column that the oracle types ``unknown`` can be NULL."""
+    expected = expected_schema(case)
+    if target == "duckdb" and len(schema) == len(expected):
+        states = [state for *_, state in forms.expected_columns(case)]
+        for column, state, seen in zip(expected, states, schema, strict=True):
+            if state == forms.UNKNOWN:
+                column[2] = seen[2]
+    return expected
 
 
 def encode(value: Any) -> Any:
@@ -236,6 +274,8 @@ def encode(value: Any) -> Any:
         return {"float": value.hex()}
     if isinstance(value, date):
         return {"date": value.isoformat()}
+    if isinstance(value, Decimal):
+        return {"decimal": str(value)}
     return value
 
 
@@ -244,7 +284,7 @@ def _bag(result: dict) -> Counter:
 
 
 def compare(case: forms.Case, limited: dict, full: dict | None = None) -> list[str]:
-    """Every disagreement of the two engines' public results for ``case``.
+    """Every disagreement of the engines' public results for ``case``.
 
     ``limited`` and ``full`` map each target to its observation (``schema``,
     ``rows``, ``end``, ``count``) or to ``{"error": ...}``; ``full`` is the
@@ -263,9 +303,9 @@ def compare(case: forms.Case, limited: dict, full: dict | None = None) -> list[s
                 )
     if problems:
         return problems
-    expected = expected_schema(case)
     for label, observed in runs.items():
         for target, result in observed.items():
+            expected = _wanted(case, target, result["schema"])
             if result["schema"] != expected:
                 problems.append(
                     f"{target}{label}: schema {result['schema']} != oracle {expected}"
@@ -278,22 +318,26 @@ def compare(case: forms.Case, limited: dict, full: dict | None = None) -> list[s
             ]
             if nulls:
                 problems.append(f"{target}{label}: NULL in non_null columns {nulls}")
-    pg, my = (limited[target] for target in TARGETS)
-    if promised(case):
-        if pg["rows"] != my["rows"]:
-            problems.append(f"rows in order: {pg['rows']} != {my['rows']}")
-    elif case.limit is None:
-        if _bag(pg) != _bag(my):
-            problems.append(f"rows: {pg['rows']} != {my['rows']}")
-    elif full is None:
+    first, *others = limited
+    for other in others:
+        pg, my = limited[first], limited[other]
+        if promised(case):
+            if pg["rows"] != my["rows"]:
+                problems.append(f"{other} rows in order: {pg['rows']} != {my['rows']}")
+        elif case.limit is None:
+            if _bag(pg) != _bag(my):
+                problems.append(f"{other} rows: {pg['rows']} != {my['rows']}")
+        elif full is not None and _bag(full[first]) != _bag(full[other]):
+            problems.append(
+                f"{other} rows without limit: {full[first]['rows']}"
+                f" != {full[other]['rows']}"
+            )
+    if promised(case) or case.limit is None:
+        return problems
+    if full is None:
         problems.append("an unpromised order under LIMIT needs the complete result")
     else:
-        if _bag(full["postgres"]) != _bag(full["mysql"]):
-            problems.append(
-                f"rows without limit: {full['postgres']['rows']}"
-                f" != {full['mysql']['rows']}"
-            )
-        for target in TARGETS:
+        for target in limited:
             whole, part = _bag(full[target]), _bag(limited[target])
             if part - whole or part.total() != min(case.limit, whole.total()):
                 problems.append(
@@ -341,15 +385,45 @@ def _execute(query: Any, target: str, endpoint: tuple) -> dict:
     }
 
 
+def _inputs(case: forms.Case) -> tuple:
+    """The case's rows as the inputs of ``duckdb_arrow``: those it reads."""
+    import importlib
+
+    pa: Any = importlib.import_module("pyarrow")
+
+    from pietto.execution import DuckDBArrowInput
+
+    def column(kind: str) -> Any:
+        if kind in forms.DECIMALS:
+            return pa.decimal128(*map(int, kind[8:-1].split(",")))
+        return {"Int": pa.int64(), "Bool": pa.bool_()}[kind]
+
+    return tuple(
+        DuckDBArrowInput(
+            source,
+            pa.table(
+                {
+                    name: pa.array([row[i] for row in rows(case, source)], column(kind))
+                    for i, (name, kind, _) in enumerate(case.fields)
+                }
+            ),
+        )
+        for source in ("t", "u")[: 1 + (case.form == "join")]
+    )
+
+
 def _observe(case: forms.Case, root: Path, endpoints: dict) -> dict:
     from pietto.execution import CompileRejected, ExecutionError, compile_query
 
     observed = {}
-    for target in TARGETS:
+    for target in endpoints:
         project = root / target
-        project.mkdir(parents=True)
-        for name, text in forms.project_files(case, target).items():
-            (project / name).write_text(text, encoding="utf-8")
+        if target == "duckdb":
+            duckdb_files.generated_project(project, case)
+        else:
+            project.mkdir(parents=True)
+            for name, text in forms.project_files(case, target).items():
+                (project / name).write_text(text, encoding="utf-8")
         try:
             query = compile_query(
                 project,
@@ -362,7 +436,8 @@ def _observe(case: forms.Case, root: Path, endpoints: dict) -> dict:
         except (CompileRejected, ExecutionError) as error:
             observed[target] = {"error": ["compile_query", type(error).__name__]}
             continue
-        observed[target] = _execute(query, target, endpoints[target])
+        endpoint = endpoints[target] or (_inputs(case), None)
+        observed[target] = _execute(query, target, endpoint)
     return observed
 
 
@@ -502,23 +577,26 @@ def _engines(
                 signal.signal(stop, previous[stop])
 
 
-def campaign(directory: Path, seeds: range) -> dict:
-    """Run ``seeds`` on both engines and write ``report.json`` in ``directory``."""
+def campaign(directory: Path, seeds: range, profile: str = PROFILE) -> dict:
+    """Run ``seeds`` on every engine of ``profile`` and write ``report.json`` in
+    ``directory``."""
     from _pietto_execution_source_assurance_probe import manager
 
     directory.mkdir(mode=0o700)
     report: dict[str, Any] = {
-        "profile": PROFILE,
+        "profile": profile,
         "seeds": [seeds.start, seeds.stop],
-        "corpus_sha256": corpus_digest(seeds),
+        "corpus_sha256": corpus_digest(seeds, profile),
         "helper_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         "status": "STARTED",
         "cases": [],
         "disagreements": [],
     }
     with _engines(directory, directory, report) as (resources, endpoints):
+        if profile == forms.DECIMAL:
+            endpoints["duckdb"] = None  # in process, over the case's own rows
         for seed in seeds:
-            case = forms.generate(seed, PROFILE)
+            case = forms.generate(seed, profile)
             started = time.monotonic()
             for target in TARGETS:
                 for sql in table_sql(case, target):
@@ -1259,8 +1337,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--directory", type=Path, required=True)
     parser.add_argument("--first", type=int, default=SEEDS.start)
     parser.add_argument("--stop", type=int, default=SEEDS.stop)
+    parser.add_argument("--profile", choices=(PROFILE, forms.DECIMAL), default=PROFILE)
     args = parser.parse_args(argv)
-    report = campaign(args.directory, range(args.first, args.stop))
+    report = campaign(args.directory, range(args.first, args.stop), args.profile)
     print(report["status"], len(report["cases"]), report.get("disagreements"))
     return 0 if report["status"] == "COMPLETE" and not report["disagreements"] else 1
 

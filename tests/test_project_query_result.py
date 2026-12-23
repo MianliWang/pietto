@@ -1362,7 +1362,19 @@ def test_a_project_names_a_decimal_quotient_that_leaves_its_relation_untyped(
     assert single_file.run("emit-sql", head + quotient, "--dialect", "postgres")[0] == 1
 
 
-def test_a_set_operand_type_refusal_names_both_types(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("value", "other"),
+    (
+        ("c", "`v`, Decimal(12, 2)"),
+        (
+            "c + 1",
+            "`v`, a computed Decimal, whose digits a set operation does not read",
+        ),
+    ),
+)
+def test_a_set_operand_type_refusal_names_both_types(
+    tmp_path: Path, value: str, other: str
+) -> None:
     root = _project(
         tmp_path / "set-decimals",
         "shape Row:\n"
@@ -1371,7 +1383,7 @@ def test_a_set_operand_type_refusal_names_both_types(tmp_path: Path) -> None:
         "    c: Decimal(12, 2)\n"
         'source rows: Row = postgres.table("app.rows")\n'
         "query left:\n    from rows\n    select id, v = a\n"
-        "query right:\n    from rows\n    select id, v = c\n"
+        f"query right:\n    from rows\n    select id, v = {value}\n"
         "query both:\n    union all left, right\n",
     )
     out = io.StringIO()
@@ -1384,6 +1396,6 @@ def test_a_set_operand_type_refusal_names_both_types(tmp_path: Path) -> None:
             "PIE-S2343",
             "Set operand 2, field 2 requires exact compatible types and validated "
             "identical Decimal precision/scale; operand 1 has `v`, Decimal(10, 2), "
-            "and this one `v`, Decimal(12, 2).",
+            f"and this one {other}.",
         )
     ]

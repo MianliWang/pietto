@@ -43,6 +43,10 @@ impl RowBytes<'_> {
             let zeroed = self.family == "mysql"
                 && (self.kept_here || self.tested.is_some())
                 && item.right.realization().tag == "Float";
+            let casts = decimals::equality(
+                self.family,
+                &[item.left.realization(), item.right.realization()],
+            )?;
             self.syn("equality_open", &reference, "(")?;
             for (index, (scope, port, read)) in [
                 (&item.left_scope, &item.left_port, &item.left),
@@ -55,11 +59,13 @@ impl RowBytes<'_> {
                     self.syn("equality_operator", &reference, " = ")?;
                 }
                 let scope = scope.as_ref().ok_or("AttributeError: scope")?;
-                self.char_open(read.char_source(), &reference)?;
-                self.ident("equality_scope", &sub(port), &scope.name)?;
-                self.syn("equality_qualifier", &reference, ".")?;
-                self.ident("equality_column", &sub(&read.terminal), &read.name)?;
-                self.char_close(read.char_source(), &reference)?;
+                self.equality_side(casts[index], &reference, |r| {
+                    r.char_open(read.char_source(), &reference)?;
+                    r.ident("equality_scope", &sub(port), &scope.name)?;
+                    r.syn("equality_qualifier", &reference, ".")?;
+                    r.ident("equality_column", &sub(&read.terminal), &read.name)?;
+                    r.char_close(read.char_source(), &reference)
+                })?;
                 self.zero(zeroed, &reference)?;
             }
             self.syn("equality_close", &reference, ")")?;

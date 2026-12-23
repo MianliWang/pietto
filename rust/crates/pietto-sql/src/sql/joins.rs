@@ -34,11 +34,16 @@ pub fn _exists_keyword(kind: JoinKindIR) -> Option<&'static str> {
     }
 }
 
+/// The SQL of an equality of these two sides.
+pub type Equality = fn([&ExpressionIR; 2]) -> SqlResultOf<String>;
+
 /// py: `sql/joins.py:39`: what one SQL target lends the shared JOIN algorithm.
 #[derive(Clone, Copy)]
 pub struct JoinTarget<'a> {
     pub name: &'static str,
     pub render: &'a dyn Fn(&ExpressionIR) -> SqlResultOf<String>,
+    /// An equality of a relationship, where the target does not write `=` between its sides.
+    pub equality: Option<Equality>,
     /// The exception class the target raises, as a constructor.
     pub error: fn(String) -> SqlError,
     pub refuse_condition: fn(&ExpressionIR) -> SqlResultOf<()>,
@@ -54,6 +59,7 @@ fn postgres_error(message: String) -> SqlError {
 pub const POSTGRESQL: JoinTarget = JoinTarget {
     name: "PostgreSQL",
     render: &render_expression_sql,
+    equality: None,
     error: postgres_error,
     refuse_condition: refuse_text_null_condition,
     native_full: true,
@@ -108,9 +114,16 @@ pub fn render_join_sql(
         let mut conjuncts = Vec::new();
         for hop in &join.hops {
             for equality in &hop.equalities {
-                let left = (target.render)(&ExpressionIR::FieldRefIR(equality.left.clone()))?;
-                let right = (target.render)(&ExpressionIR::FieldRefIR(equality.right.clone()))?;
-                conjuncts.push(format!("{left} = {right}"));
+                let sides = [&equality.left, &equality.right]
+                    .map(|field| ExpressionIR::FieldRefIR(field.clone()));
+                conjuncts.push(match target.equality {
+                    Some(equality) => equality(sides.each_ref())?,
+                    None => format!(
+                        "{} = {}",
+                        (target.render)(&sides[0])?,
+                        (target.render)(&sides[1])?
+                    ),
+                });
             }
         }
         if let Some(condition) = &join.condition {
@@ -528,6 +541,11 @@ fn mysql_target_error(message: String) -> SqlError {
 pub const MYSQL: JoinTarget = JoinTarget {
     name: "MySQL",
     render: &crate::sql::mysql_expressions::render_mysql_expression,
+    equality: Some(|sides| {
+        crate::sql::mysql_expressions::tested("==", &sides, |sql| {
+            format!("{} = {}", sql[0], sql[1])
+        })
+    }),
     error: mysql_target_error,
     refuse_condition: mysql_refuse_condition,
     native_full: false,

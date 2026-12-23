@@ -1,8 +1,8 @@
-"""The two-database differential's rows, SQL, order promise and comparison.
+"""The differential's rows, SQL, order promise and comparison.
 
 The campaign of tests/_pietto_harness_generated_forms_differential.py runs only
 explicitly, under the engine slots, against owned PostgreSQL and MySQL
-containers. These tests open no database and need no Docker: they keep the
+containers and, for the decimal profile, DuckDB in process. These tests open no database and need no Docker: they keep the
 registered corpus, the domains of its rows, the SQL that loads them, which
 row orders the language promises, and that the comparison reports each kind
 of disagreement, holds each result to the generator's oracle and accepts
@@ -75,6 +75,7 @@ def both(pg, my=None):
 
 def test_registered_corpus_is_the_same_on_every_python() -> None:
     assert diff.corpus_digest(diff.SEEDS) == diff.CORPUS_SHA256
+    assert diff.corpus_digest(diff.SEEDS, forms.DECIMAL) == diff.DECIMAL_SHA256
 
 
 def test_rows_keep_the_contract_domains() -> None:
@@ -84,8 +85,17 @@ def test_rows_keep_the_contract_domains() -> None:
         len(text) <= 16 and "'" not in text and "\\" not in text
         for text in diff.POOL["Text"]
     )
-    for seed in diff.SEEDS:
-        current = forms.generate(seed, diff.PROFILE)
+    for kind in forms.DECIMALS:
+        precision, scale = map(int, kind[8:-1].split(","))
+        for value in diff.POOL[kind]:
+            assert abs(value) < 10 ** (precision - scale)
+            assert value.as_tuple().exponent == -scale
+    cases = [
+        forms.generate(seed, profile)
+        for seed in diff.SEEDS
+        for profile in (diff.PROFILE, forms.DECIMAL)
+    ]
+    for current in cases:
         for source in ("t", "u"):
             values = diff.rows(current, source)
             ids = [row[0] for row in values]
@@ -115,6 +125,43 @@ def test_table_sql_writes_the_contract_storage(target: str) -> None:
     assert len(inserts) == sum(bool(diff.rows(case(), s)) for s in ("t", "u"))
     granted = statements[-1] == "GRANT SELECT ON app.t, app.u TO pietto_query"
     assert granted is (target == "postgres")
+
+
+def test_a_decimal_keeps_its_digits_in_every_storage() -> None:
+    one = replace(case(), fields=(("id", "Int", False), ("f0", "Decimal(9, 4)", True)))
+    for target, name in (("postgres", "NUMERIC"), ("mysql", "DECIMAL")):
+        assert (
+            f"CREATE TABLE app.t (id BIGINT NOT NULL, f0 {name}(9, 4))"
+            in diff.table_sql(one, target)
+        )
+        assert diff._literal(Decimal("-0.0001"), target) == "-0.0001"
+    value = replace(one, items=(("v", ("field", "f0")),))
+    assert diff.expected_schema(value) == [["v", "decimal128(9, 4)", True]]
+    # Two values of one number with other decimal places are two results.
+    encoded = [diff.encode(Decimal(text)) for text in ("1.0", "1.00")]
+    assert encoded[0] != encoded[1]
+
+
+def test_comparison_holds_every_target_to_the_first() -> None:
+    rows, other = seen([[1], [2]]), seen([[1], [3]])
+    third = {"postgres": rows, "mysql": rows, "duckdb": other}
+    assert diff.compare(case(), third)
+    assert diff.compare(case(order=()), third)
+    assert diff.compare(case(), third | {"duckdb": rows}) == []
+
+
+def test_duckdb_says_whether_an_unknown_column_can_be_null() -> None:
+    """Only where Nullability v1 says nothing, and it then holds no NULL."""
+    unknown = case(items=(("v", ("arith", "+", ("field", "id"), ("field", "id"))),))
+    nullable = seen([[2]], schema=(("v", "int64", True),))
+    proved = seen([[2]], schema=(("v", "int64", False),))
+    observed = both(nullable) | {"duckdb": proved}
+    assert diff.compare(unknown, observed) == []
+    assert diff.compare(unknown, both(nullable, proved))
+    null = seen([[None]], schema=(("v", "int64", False),))
+    assert diff.compare(unknown, observed | {"duckdb": null})
+    declared = replace(unknown, items=(("v", ("field", "id")),))
+    assert diff.compare(declared, both(proved) | {"duckdb": nullable})
 
 
 def test_literals_keep_each_value_exactly() -> None:

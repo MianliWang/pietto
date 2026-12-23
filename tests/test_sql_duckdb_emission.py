@@ -691,17 +691,9 @@ def test_parameter_projection_keeps_read_order_type_and_nullability(
     assert all(c["correspondence"]["computed"] for c in doc["columns"])
 
 
-@pytest.mark.parametrize("expr", ("coalesce(cost, big)", 'lpad(note, amount, "0")'))
-def test_scalar_projection_requires_direct_exact_inputs(
-    tmp_path: Path, expr: str
-) -> None:
-    body = _selected("x = " + expr)
-    root = (
-        _typed(tmp_path / "p", body, contract(source_entry(fields=TYPED_FIELDS)))
-        if "cost" in expr
-        else write(tmp_path / "p", body, contract())
-    )
-    status, doc = emit(root, body)
+def test_scalar_projection_requires_direct_exact_inputs(tmp_path: Path) -> None:
+    body = _selected('x = lpad(note, amount, "0")')
+    status, doc = emit(write(tmp_path / "p", body, contract()), body)
     assert status == "BLOCKED"
     assert blockers(doc) == [("PIE-B1003", "select_expression_not_admitted")]
 
@@ -775,11 +767,16 @@ def test_median_uses_integer_images_and_rejects_other_interpolation(
     (
         ("cost + cost", "", 13, 2),
         ("cost * cost", "", 24, 4),
-        ("cost * 2", "", 31, 2),
+        # An Int literal has its written digits and any other Int 19.
+        ("cost * 2", "", 13, 2),
+        ("cost + 1000", "", 13, 2),
         ("+cost", "", 12, 2),
         ("-cost", "", 12, 2),
         ("id * cost", "", 31, 2),
         ("cost - id", "", 22, 2),
+        # At most 38 digits: a longer value fails the statement.
+        ("big - big", "", 38, 10),
+        ("cost * big", "", 38, 12),
         ("cost + p", "p: Decimal(12, 2)", 13, 2),
         ("cost * p", "p: Decimal(18, 5)", 30, 7),
         ("cost + p", "p: Decimal(8, 5)", 16, 5),
@@ -797,36 +794,40 @@ def test_decimal_arithmetic_proves_exact_arrow_shape(
     assert column["representation"] == dict(
         storage=dict(kind="arrow_decimal128", **shape),
         domain=dict(kind="decimal", **shape),
-        nullable=True,
+        nullable="cost" in expr,
     )
     if "*" in expr or " + " in expr or " - " in expr:
-        assert doc["sql"].count(" AS DECIMAL(38,") == 2
+        assert doc["sql"].count(" AS DECIMAL(38,") == 2 + (precision == 38)
         assert f' AS DECIMAL({precision},{scale})) AS "t"' in doc["sql"]
 
 
 @pytest.mark.parametrize(
     ("value", "parameters"),
-    (
-        ("big - big", ""),
-        ("cost + big", ""),
-        ("big * 2", ""),
-        ("cost * big", ""),
-        ("big + p", "p: Decimal(12, 2)"),
-    ),
+    (("big * big * big * big", ""), ("cost * p", "p: Decimal(38, 37)")),
 )
 def test_decimal_arithmetic_is_refused_at_the_result_field(
     tmp_path: Path, value: str, parameters: str
 ) -> None:
-    """A result outside Decimal128 stays refused. A parameter that only
-    the unsupported operation reads keeps the independent rule 9 blocker."""
+    """A result of more than 38 decimal places stays refused, by the one blocker of the
+    product, also where a parameter is read by it alone."""
     body = _selected(f"t = {value}", parameters)
     status, document = emit(_typed(tmp_path / "p", body), body)
-    expected = [("PIE-B1003", "select_expression_not_admitted")]
-    if parameters:
-        expected.append(("PIE-B1003", "parameter_not_admitted"))
-    assert (status, blockers(document)) == ("BLOCKED", expected)
+    assert (status, blockers(document)) == (
+        "BLOCKED",
+        [("PIE-B1002", "decimal_scale_limit_exceeded")],
+    )
+    assert "round" in document["blockers"][0]["suggestion"]
     location = document["blockers"][0]["location"]
-    assert (location["line"], location["column"]) == (14, 9)
+    assert (location["line"], location["column"]) == (14, 13)
+
+
+@pytest.mark.parametrize("value", ("price / price", "2.0 / price"))
+def test_a_float_quotient_that_is_the_only_field_is_admitted(
+    tmp_path: Path, value: str
+) -> None:
+    body = f"table result:\n    from orders\n    select x = {value}\n"
+    status, document = emit(write(tmp_path / "p", body, contract()), body)
+    assert status == "VERIFIED", document
 
 
 @pytest.mark.parametrize(
@@ -1514,9 +1515,17 @@ TYPED_KEYS = {name: k for k, (name, _kind, _nullable) in enumerate(TYPED_FIELDS)
 
 
 @pytest.mark.parametrize(
-    "kind", ("Decimal(12, 2)", "Decimal(13, 2)", "Decimal(12, 3)", "Int", "Float")
+    "kind",
+    (
+        "Decimal(12, 2)",
+        "Decimal(13, 2)",
+        "Decimal(12, 3)",
+        "Int",
+        "Decimal(38, 38)",
+        "Float",
+    ),
 )
-def test_decimal_join_keys_require_the_same_precision_and_scale(
+def test_decimal_join_keys_compare_exactly_within_38_digits(
     tmp_path: Path, kind: str
 ) -> None:
     header = (
@@ -1533,8 +1542,9 @@ def test_decimal_join_keys_require_the_same_precision_and_scale(
         "    select:\n        id = orders.id\n"
     )
     status, emitted = emit(write(tmp_path / "p", body, document, header), body)
-    if kind == "Decimal(12, 2)":
-        # A type alias and different nullability leave the equality intact.
+    if kind not in ("Decimal(38, 38)", "Float"):
+        # DuckDB compares both keys in one type that holds each value; a type
+        # alias and different nullability leave the equality intact.
         assert status == "VERIFIED" and emitted["sql"].endswith(' ON "c3" = "c5"')
         return
     assert (status, blockers(emitted)) == ("BLOCKED", [SHAPE_REFUSED])
@@ -1600,8 +1610,8 @@ B2_SUGGESTIONS = {
         " by inner, left, right or full joins on equalities of fields of one type, such as inner join"
         " customers on orders.customer_id == customers.id, then where, group"
         " by, having, select, order by and limit;"
-        " asof joins take a backward time test and optional equality keys."
-        " Use matching Decimal precision and scale for join keys."
+        " asof joins take a backward time test and optional equality keys,"
+        " of matching Decimal precision and scale."
         " Try simple projections in each block of a window, set operation or derived relation"
     ),
     "source_count_not_admitted": (
@@ -2215,16 +2225,11 @@ TYPED_REFUSALS = {
         "",
         [("PIE-B1003", "order_key_not_admitted")],
     ),
-    "incompatible_decimal_columns": ("where cost > big", "", FILTER),
-    "incompatible_decimal_list": ("where cost in (big, 0)", "", FILTER),
-    "incompatible_decimal_bounds": ("where big <= cost <= 1", "", FILTER),
-    "decimal_parameter_of_another_scale": (
-        "where cost > other",
-        "other: Decimal(12, 3)",
-        FILTER,
-    ),
+    # No DuckDB type holds 10 integer digits and 38 decimal places.
+    "wide_decimal_comparison": ("where cost > fine", "fine: Decimal(38, 38)", FILTER),
+    "wide_decimal_list": ("where cost in (fine, 0)", "fine: Decimal(38, 38)", FILTER),
+    "wide_decimal_bounds": ("where 0 <= big <= fine", "fine: Decimal(38, 38)", FILTER),
     "decimal_with_a_float_parameter": ("where cost > ratio", "ratio: Float", FILTER),
-    "decimal_with_an_int_parameter": ("where cost > n", "n: Int", FILTER),
     # DuckDB has no exact Decimal average for this window.
     "window_avg_of_a_decimal": (
         "select:\n        id\n        m = avg(cost) window(order by id)",
@@ -2242,19 +2247,6 @@ TYPED_REFUSALS = {
         "group by cost\n    select:\n        cost\n        last = max(at)\n"
         "    having last >= since",
         "since: Timestamp",
-        FILTER,
-    ),
-    # A Decimal output's kind never matches a literal's or a parameter's.
-    "having_on_a_decimal_output": (
-        "group by day\n    select:\n        day\n        top = max(cost)\n"
-        "    having top > 1",
-        "",
-        FILTER,
-    ),
-    "having_on_a_decimal_sum": (
-        "group by day\n    select:\n        day\n        total = sum(cost)\n"
-        "    having total > 0",
-        "",
         FILTER,
     ),
     "avg_of_a_decimal": (
@@ -2322,6 +2314,52 @@ def test_a_where_of_several_stages_takes_the_calendar_calls_of_a_select(
         "BLOCKED",
         [("PIE-B1003", "filter_predicate_not_admitted")],
     )
+
+
+@pytest.mark.parametrize(
+    ("clauses", "parameters", "sql"),
+    (
+        ("where cost > big", "", 'WHERE "c3" > "c4"'),
+        (
+            "where cost in (big, 0)",
+            "",
+            'WHERE "c3" IN ("c4", CAST(\'0\' AS DECIMAL(1,0)))',
+        ),
+        (
+            "where big <= cost <= 1",
+            "",
+            'WHERE "c3" BETWEEN "c4" AND CAST(\'1\' AS DECIMAL(1,0))',
+        ),
+        (
+            "where cost > other",
+            "other: Decimal(12, 3)",
+            'WHERE "c3" > CAST($1 AS DECIMAL(12,3))',
+        ),
+        ("where cost > n", "n: Int", 'WHERE "c3" > CAST($1 AS BIGINT)'),
+        (
+            "group by day\n    select:\n        day\n        total = sum(cost)\n"
+            "    having total > 0",
+            "",
+            "WHERE (\"f6\" > CAST('0' AS DECIMAL(1,0)))",
+        ),
+        (
+            "group by day\n    select:\n        day\n        top = max(cost)\n"
+            "    having top > 1",
+            "",
+            "WHERE (\"f6\" > CAST('1' AS DECIMAL(1,0)))",
+        ),
+    ),
+)
+def test_decimals_of_any_digits_compare_with_each_other_and_with_ints(
+    tmp_path: Path, clauses: str, parameters: str, sql: str
+) -> None:
+    head = f"query result({parameters}):" if parameters else "table result:"
+    body = f"{head}\n    from orders\n    {clauses}\n"
+    if "select:" not in clauses:
+        body += "    select:\n        id\n"
+    status, document = emit(_typed(tmp_path / "p", body), body)
+    assert status == "VERIFIED", document
+    assert sql in document["sql"]
 
 
 @pytest.mark.parametrize(
@@ -2861,16 +2899,16 @@ def test_a_staged_block_writes_the_one_stage_calls_and_checked_arithmetic(
     assert status == "VERIFIED", document
     assert document["sql"].endswith(
         ' SELECT "e0" AS "id", CAST(CAST(CAST(CAST("e3" AS DECIMAL(38,2)) *'
-        " CAST(CAST(2 AS BIGINT) AS DECIMAL(38,0)) AS DECIMAL(31,2)) AS"
-        ' DECIMAL(38,2)) - CAST("e3" AS DECIMAL(38,2)) AS DECIMAL(32,2)) AS "t",'
-        ' -("e3") AS "u", round("e3", CAST(-(CAST(1 AS BIGINT)) AS INTEGER)) AS "r"'
-        ' FROM "p0" AS "r"'
+        " CAST(CAST(2 AS BIGINT) AS DECIMAL(38,0)) AS DECIMAL(13,2)) AS"
+        ' DECIMAL(38,2)) - CAST("e3" AS DECIMAL(38,2)) AS DECIMAL(14,2)) AS "t",'
+        ' -("e3") AS "u", CAST(round("e3", CAST(-(CAST(1 AS BIGINT)) AS INTEGER))'
+        ' AS DECIMAL(11,0)) AS "r" FROM "p0" AS "r"'
     )
     shapes = [c["logical_type"]["parameters"] for c in document["columns"][1:]]
     assert shapes == [
-        {"precision": 32, "scale": 2},
+        {"precision": 14, "scale": 2},
         {"precision": 12, "scale": 2},
-        {"precision": 12, "scale": 0},
+        {"precision": 11, "scale": 0},
     ]
 
 
@@ -2910,10 +2948,10 @@ STAGED_REFUSALS = {
         "filter_predicate_not_admitted",
         'day >= "2024-02-30"',
     ),
-    "unequal_decimals": (
-        "select id, x = coalesce(cost, big)",
-        "select_expression_not_admitted",
-        "coalesce(cost, big)",
+    "too_fine_product": (
+        "select id, x = abs(big * big * big * big)",
+        "decimal_scale_limit_exceeded",
+        "big * big * big * big",
     ),
     "nul_text": (
         'where Text(id) == "a\x00b"\n    select id',
@@ -2936,7 +2974,8 @@ def test_a_refused_staged_node_is_named_at_its_own_site(
     body = _TYPED_BASE + f"table result:\n    from base\n    {clauses}\n"
     root = _typed(tmp_path / "p", body)
     status, document = emit(root, body)
-    assert (status, blockers(document)) == ("BLOCKED", [("PIE-B1003", detail)])
+    code = "PIE-B1002" if case == "too_fine_product" else "PIE-B1003"
+    assert (status, blockers(document)) == ("BLOCKED", [(code, detail)])
     location = document["blockers"][0]["location"]
     assert (location["line"], location["column"]) == _site(root, text)
 

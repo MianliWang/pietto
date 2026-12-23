@@ -19,7 +19,7 @@ use pietto_semantic::_generated_names::generated_name;
 use pietto_semantic::semantic::source_connectors::FILE_VALUES;
 
 use crate::sql::expressions::{
-    expression_uses_qualified_field, is_untyped_null, refuse_text_null_condition,
+    expression_uses_qualified_field, is_untyped_null, output_sql, refuse_text_null_condition,
     render_aggregate_window_call_sql, render_expression_sql, render_window_call_sql,
     render_window_components_sql,
 };
@@ -1204,6 +1204,7 @@ pub fn _render_projection(
     } else {
         render_expression_sql(expression)?
     };
+    let sql = output_sql(expression, sql);
     match name {
         None => Ok(sql),
         Some(name) => Ok(format!("{sql} AS {}", quote_identifier(name)?)),

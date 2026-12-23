@@ -4,7 +4,8 @@ Each registered case (tests/_pietto_harness_generated_forms.py) runs through
 single-file ``check``, ``explain`` and ``emit-sql`` for PostgreSQL and MySQL,
 and in an explicit-module project through ``compile_sql``,
 ``explain --project``, ``compile_query`` and ``export_bundle`` for PostgreSQL,
-and also for MySQL in the narrow profile. Every route must accept the case,
+and also for MySQL in the narrow and decimal profiles, and for DuckDB in the
+decimal one, which exports no bundle. Every route must accept the case,
 except that single-file ``explain`` describes no JOIN relation (PIE-I1000),
 and each route that reports result columns must report the oracle's names,
 types and nullability. A failure names the seed, the profile and the module,
@@ -23,11 +24,16 @@ from pathlib import Path
 from typing import Any
 
 import _pietto_harness_generated_forms as forms
+import _pietto_sql_duckdb as duckdb_files
 import pytest
 
 from pietto import _native, cli
 from pietto.compiler import compile_sql
 from pietto.execution import compile_query, export_bundle
+
+
+CASES = [(seed, profile) for profile in forms.PROFILES for seed in forms.SEEDS]
+CASES += [(seed, forms.DECIMAL) for seed in forms.DECIMAL_SEEDS]
 
 
 def _cli(*argv: str) -> tuple[int, dict]:
@@ -44,10 +50,17 @@ def _write(root: Path, files: dict[str, str]) -> Path:
     return root
 
 
+def _type(logical: dict) -> str:
+    digits = logical["parameters"]
+    if logical["name"] != "Decimal":
+        return logical["name"]
+    return f"Decimal({digits['precision']}, {digits['scale']})"
+
+
 def _emitted(document: dict) -> list:
     nullable = {True: forms.NULLABLE, False: forms.NON_NULL, "unknown": forms.UNKNOWN}
     return [
-        [c["label"], c["logical_type"]["name"], nullable[c["nullable"]]]
+        [c["label"], _type(c["logical_type"]), nullable[c["nullable"]]]
         for c in document["columns"]
     ]
 
@@ -57,9 +70,11 @@ def observe(case: forms.Case, root: Path) -> list[str]:
     expected = [list(column) for column in forms.expected_columns(case)]
     problems = []
 
-    def compare(route: str, columns: list) -> None:
-        if columns != expected:
-            problems.append(f"{route}: columns {columns} != oracle {expected}")
+    logical = [[name, kind.partition("(")[0], state] for name, kind, state in expected]
+
+    def compare(route: str, columns: list, wanted: list = expected) -> None:
+        if columns != wanted:
+            problems.append(f"{route}: columns {columns} != oracle {wanted}")
 
     for target in ("postgres", "mysql"):
         path = root / f"{target}.pietto"
@@ -91,6 +106,7 @@ def observe(case: forms.Case, root: Path) -> list[str]:
             compare(
                 f"explain {target}",
                 [[f["name"], f["type"]["name"], f["nullability"]] for f in fields],
+                logical,
             )
         code, report = _cli(
             "emit-sql", str(path), "--dialect", target, "--format", "json"
@@ -98,7 +114,7 @@ def observe(case: forms.Case, root: Path) -> list[str]:
         if code != 0:
             problems.append(f"emit-sql {target}: exit {code}, {report['diagnostics']}")
 
-    targets = ("postgres", "mysql") if case.profile == "narrow" else ("postgres",)
+    targets = ("postgres",) if case.profile == "broad" else ("postgres", "mysql")
     for target in targets:
         project = _write(root / f"project-{target}", forms.project_files(case, target))
         arguments: dict[str, Any] = {
@@ -136,12 +152,32 @@ def observe(case: forms.Case, root: Path) -> list[str]:
             compare(
                 f"explain --project {target}",
                 [[c["name"], c["type"]["name"], c["nullability"]] for c in columns],
+                logical,
+            )
+    if case.profile == forms.DECIMAL:
+        project = duckdb_files.generated_project(root / "project-duckdb", case)
+        emission = compile_sql(
+            project,
+            module="main.pietto",
+            kind="query",
+            name="q",
+            dialect="duckdb",
+            emission_contract="contract.json",
+        )
+        document = json.loads(emission.document)
+        if emission.status != "VERIFIED":
+            problems.append(f"compile_sql duckdb: {document['blockers']}")
+        else:
+            # A result column of the route is nullable or not, never unknown.
+            compare(
+                "compile_sql duckdb",
+                [column[:2] for column in _emitted(document)],
+                [column[:2] for column in expected],
             )
     return problems
 
 
-@pytest.mark.parametrize("profile", forms.PROFILES)
-@pytest.mark.parametrize("seed", forms.SEEDS)
+@pytest.mark.parametrize(("seed", "profile"), CASES)
 def test_generated_case_matches_the_oracle_on_every_route(
     seed: int, profile: str, tmp_path: Path
 ) -> None:
@@ -187,6 +223,10 @@ def test_registered_corpus_is_the_same_on_every_python() -> None:
         for profile in forms.PROFILES:
             digest.update(repr(forms.generate(seed, profile)).encode() + b"\n")
     assert digest.hexdigest() == forms.CORPUS_SHA256
+    digest = hashlib.sha256()
+    for seed in forms.DECIMAL_SEEDS:
+        digest.update(repr(forms.generate(seed, forms.DECIMAL)).encode() + b"\n")
+    assert digest.hexdigest() == forms.DECIMAL_SHA256
 
 
 def test_oracle_restates_the_documents_without_pietto() -> None:
@@ -308,3 +348,44 @@ def test_registered_corpus_reaches_every_oracle_rule() -> None:
         ("premise", f"join_{kind}_nullable") for kind in ("left", "right", "full")
     }
     assert not required - reached, required - reached
+
+
+def test_decimal_corpus_reaches_every_exact_form() -> None:
+    """The registered decimal seeds reach each form, each operation whose type
+    the oracle computes, and a type that its digits are cut to 38 for."""
+    cases = [forms.generate(seed, forms.DECIMAL) for seed in forms.DECIMAL_SEEDS]
+    reached = set().union(*map(_census, cases))
+    required = {("form", forms.DECIMAL, form) for form in forms.FORMS}
+    required |= {("join", kind) for kind in ("inner", "left", "right", "cross")}
+    tags = ("field", "let", "lit", "neg", "arith", "cmp", "bool", "isnone")
+    required |= {("node", tag, "") for tag in (*tags, "in", "if", "round")}
+    calls = ("abs", "coalesce", "nullif", "max", "min")
+    required |= {("node", "call", name) for name in calls}
+    required |= {("node", "agg", name) for name in ("count", "min", "max")}
+    assert not required - reached, required - reached
+    kinds = {kind for case in cases for _, kind, _ in forms.expected_columns(case)}
+    assert any(kind.startswith("Decimal(38, ") for kind in kinds), kinds
+
+
+def test_the_oracle_states_the_decimal_types_of_the_language() -> None:
+    """The types of docs/language.md (Decimal results), written out."""
+    fields = (("id", "Int", False), ("p", "Decimal(12, 2)", False))
+    fields += (("q", "Decimal(15, 4)", True), ("w", "Decimal(45, 2)", False))
+    case = replace(forms.generate(0, "narrow"), fields=fields, join=None)
+    p, q, w, n = (("field", name) for name in ("p", "q", "w", "id"))
+    one = ("lit", "Int", "1")
+    for expression, wanted in (
+        (("arith", "+", p, one), "Decimal(13, 2)"),
+        (("arith", "+", p, n), "Decimal(22, 2)"),
+        (("arith", "-", p, q), "Decimal(16, 4)"),
+        (("arith", "*", p, one), "Decimal(13, 2)"),
+        (("arith", "*", ("arith", "*", q, q), p), "Decimal(38, 10)"),
+        (("arith", "*", w, p), "Decimal(45, 4)"),
+        (("call", "coalesce", p, one), "Decimal(12, 2)"),
+        (("call", "max", n, q), "Decimal(23, 4)"),
+        (("if", ("isnone", q, True), q, p), "Decimal(15, 4)"),
+        (("round", q, 1), "Decimal(13, 1)"),
+        (("round", p, 5), "Decimal(15, 5)"),
+        (("neg", ("call", "abs", q)), "Decimal(15, 4)"),
+    ):
+        assert forms.typed(case, expression)[0] == wanted, expression

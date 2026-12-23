@@ -444,6 +444,7 @@ pub fn _build_grouped_scope(
             nullability: item.value_type.nullability,
             definition: None,
             elements: None,
+            digits: item.value_type.digits,
         };
         fields.insert(item.name.clone(), Arc::new(field));
     }
@@ -721,6 +722,7 @@ pub fn _field_value_type(field: &RowField) -> Arc<ValueType> {
         resolved_type: Arc::new((*field.resolved_type).clone()),
         nullability: field.nullability,
         kind: ValueTypeKind::Known,
+        digits: field.digits,
     })
 }
 

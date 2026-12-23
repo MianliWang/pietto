@@ -54,9 +54,7 @@
 {"code": "PIE-B1001", "detail": "internal_count_result_not_non_null_int", "family": null, "ok": "Use an expression whose result fits its actual source carrier, logical type and nullability. Keep unsupported expressions in check/plan; changing the contract or forcing a cast does not establish that proof."}
 {"code": "PIE-B1001", "detail": "date_trunc_unit_not_admitted", "family": null, "ok": "Use an already supported scalar form with its reviewed operand carriers, or keep this expression in check/plan. Do not use a cast or a different contract to force emission."}
 {"code": "PIE-B1001", "detail": "decimal_aggregate_range_proof_missing", "family": null, "ok": "Keep this expression in check/plan, or select a direct field with a reviewed carrier: the compiler lacks the required proof. Do not invent a range, meaning or bound in the contract."}
-{"code": "PIE-B1001", "detail": "decimal_comparison_parameters_conflict", "family": null, "ok": "Make the source and contract describe the same actual carrier and target premises. Keep incompatible operations separate; do not discard a conflicting requirement to force emission."}
 {"code": "PIE-B1001", "detail": "decimal_operand_not_admitted", "family": null, "ok": "Use an already supported scalar form with its reviewed operand carriers, or keep this expression in check/plan. Do not use a cast or a different contract to force emission."}
-{"code": "PIE-B1001", "detail": "decimal_result_out_of_range", "family": null, "ok": "Use an expression whose result fits its actual source carrier, logical type and nullability. Keep unsupported expressions in check/plan; changing the contract or forcing a cast does not establish that proof."}
 {"code": "PIE-B1001", "detail": "decimal_scale_mismatch", "family": null, "ok": "Use an already supported scalar form with its reviewed operand carriers, or keep this expression in check/plan. Do not use a cast or a different contract to force emission."}
 {"code": "PIE-B1001", "detail": "decimal_field_storage_missing", "family": null, "ok": "Keep this expression in check/plan, or select a direct field with a reviewed carrier: the compiler lacks the required proof. Do not invent a range, meaning or bound in the contract."}
 {"code": "PIE-B1001", "detail": "distinct_evidence_missing", "family": null, "ok": "Run check --project and resolve the declaration diagnostics or missing planning prerequisite, then emit again. Keep a still-unsupported declaration in check/plan rather than fabricating plan evidence."}
@@ -229,7 +227,6 @@
 {"code": "PIE-B1001", "detail": "internal_result_terminal_denominator", "family": null, "ok": "Re-emit from the original checked project and emission contract. If this correspondence error persists, report its code and detail; do not edit generated SQL or metadata."}
 {"code": "PIE-B1001", "detail": "internal_result_terminal_drift", "family": null, "ok": "Re-emit from the original checked project and emission contract. If this correspondence error persists, report its code and detail; do not edit generated SQL or metadata."}
 {"code": "PIE-B1001", "detail": "internal_result_visible_tuple_drift", "family": null, "ok": "Re-emit from the original checked project and emission contract. If this correspondence error persists, report its code and detail; do not edit generated SQL or metadata."}
-{"code": "PIE-B1001", "detail": "round_result_out_of_range", "family": null, "ok": "Use an expression whose result fits its actual source carrier, logical type and nullability. Keep unsupported expressions in check/plan; changing the contract or forcing a cast does not establish that proof."}
 {"code": "PIE-B1001", "detail": "round_digits_not_admitted", "family": null, "ok": "Use an already supported scalar form with its reviewed operand carriers, or keep this expression in check/plan. Do not use a cast or a different contract to force emission."}
 {"code": "PIE-B1001", "detail": "row_domain_premise_missing", "family": null, "ok": "add {\"key\":\"row_domain_matches\",\"scope\":\"source\",\"value\":true} to the source's \"premises\""}
 {"code": "PIE-B1001", "detail": "expression_not_admitted", "family": null, "ok": "Use an already supported scalar form with its reviewed operand carriers, or keep this expression in check/plan. Do not use a cast or a different contract to force emission."}
@@ -418,9 +415,7 @@
 {"code": "PIE-B1001", "detail": "internal_count_result_not_non_null_int", "family": "postgres", "ok": "Use an expression whose result fits its actual source carrier, logical type and nullability. Keep unsupported expressions in check/plan; changing the contract or forcing a cast does not establish that proof."}
 {"code": "PIE-B1001", "detail": "date_trunc_unit_not_admitted", "family": "postgres", "ok": "Use an already supported scalar form with its reviewed operand carriers, or keep this expression in check/plan. Do not use a cast or a different contract to force emission."}
 {"code": "PIE-B1001", "detail": "decimal_aggregate_range_proof_missing", "family": "postgres", "ok": "Keep this expression in check/plan, or select a direct field with a reviewed carrier: the compiler lacks the required proof. Do not invent a range, meaning or bound in the contract."}
-{"code": "PIE-B1001", "detail": "decimal_comparison_parameters_conflict", "family": "postgres", "ok": "Make the source and contract describe the same actual carrier and target premises. Keep incompatible operations separate; do not discard a conflicting requirement to force emission."}
 {"code": "PIE-B1001", "detail": "decimal_operand_not_admitted", "family": "postgres", "ok": "Use an already supported scalar form with its reviewed operand carriers, or keep this expression in check/plan. Do not use a cast or a different contract to force emission."}
-{"code": "PIE-B1001", "detail": "decimal_result_out_of_range", "family": "postgres", "ok": "Use an expression whose result fits its actual source carrier, logical type and nullability. Keep unsupported expressions in check/plan; changing the contract or forcing a cast does not establish that proof."}
 {"code": "PIE-B1001", "detail": "decimal_scale_mismatch", "family": "postgres", "ok": "Use an already supported scalar form with its reviewed operand carriers, or keep this expression in check/plan. Do not use a cast or a different contract to force emission."}
 {"code": "PIE-B1001", "detail": "decimal_field_storage_missing", "family": "postgres", "ok": "Keep this expression in check/plan, or select a direct field with a reviewed carrier: the compiler lacks the required proof. Do not invent a range, meaning or bound in the contract."}
 {"code": "PIE-B1001", "detail": "distinct_evidence_missing", "family": "postgres", "ok": "Run check --project and resolve the declaration diagnostics or missing planning prerequisite, then emit again. Keep a still-unsupported declaration in check/plan rather than fabricating plan evidence."}
@@ -593,7 +588,6 @@
 {"code": "PIE-B1001", "detail": "internal_result_terminal_denominator", "family": "postgres", "ok": "Re-emit from the original checked project and emission contract. If this correspondence error persists, report its code and detail; do not edit generated SQL or metadata."}
 {"code": "PIE-B1001", "detail": "internal_result_terminal_drift", "family": "postgres", "ok": "Re-emit from the original checked project and emission contract. If this correspondence error persists, report its code and detail; do not edit generated SQL or metadata."}
 {"code": "PIE-B1001", "detail": "internal_result_visible_tuple_drift", "family": "postgres", "ok": "Re-emit from the original checked project and emission contract. If this correspondence error persists, report its code and detail; do not edit generated SQL or metadata."}
-{"code": "PIE-B1001", "detail": "round_result_out_of_range", "family": "postgres", "ok": "Use an expression whose result fits its actual source carrier, logical type and nullability. Keep unsupported expressions in check/plan; changing the contract or forcing a cast does not establish that proof."}
 {"code": "PIE-B1001", "detail": "round_digits_not_admitted", "family": "postgres", "ok": "Use an already supported scalar form with its reviewed operand carriers, or keep this expression in check/plan. Do not use a cast or a different contract to force emission."}
 {"code": "PIE-B1001", "detail": "row_domain_premise_missing", "family": "postgres", "ok": "add {\"key\":\"row_domain_matches\",\"scope\":\"source\",\"value\":true} to the source's \"premises\""}
 {"code": "PIE-B1001", "detail": "expression_not_admitted", "family": "postgres", "ok": "Use an already supported scalar form with its reviewed operand carriers, or keep this expression in check/plan. Do not use a cast or a different contract to force emission."}
@@ -782,9 +776,7 @@
 {"code": "PIE-B1001", "detail": "internal_count_result_not_non_null_int", "family": "mysql", "ok": "Use an expression whose result fits its actual source carrier, logical type and nullability. Keep unsupported expressions in check/plan; changing the contract or forcing a cast does not establish that proof."}
 {"code": "PIE-B1001", "detail": "date_trunc_unit_not_admitted", "family": "mysql", "ok": "Use an already supported scalar form with its reviewed operand carriers, or keep this expression in check/plan. Do not use a cast or a different contract to force emission."}
 {"code": "PIE-B1001", "detail": "decimal_aggregate_range_proof_missing", "family": "mysql", "ok": "Keep this expression in check/plan, or select a direct field with a reviewed carrier: the compiler lacks the required proof. Do not invent a range, meaning or bound in the contract."}
-{"code": "PIE-B1001", "detail": "decimal_comparison_parameters_conflict", "family": "mysql", "ok": "Make the source and contract describe the same actual carrier and target premises. Keep incompatible operations separate; do not discard a conflicting requirement to force emission."}
 {"code": "PIE-B1001", "detail": "decimal_operand_not_admitted", "family": "mysql", "ok": "Use an already supported scalar form with its reviewed operand carriers, or keep this expression in check/plan. Do not use a cast or a different contract to force emission."}
-{"code": "PIE-B1001", "detail": "decimal_result_out_of_range", "family": "mysql", "ok": "Use an expression whose result fits its actual source carrier, logical type and nullability. Keep unsupported expressions in check/plan; changing the contract or forcing a cast does not establish that proof."}
 {"code": "PIE-B1001", "detail": "decimal_scale_mismatch", "family": "mysql", "ok": "Use an already supported scalar form with its reviewed operand carriers, or keep this expression in check/plan. Do not use a cast or a different contract to force emission."}
 {"code": "PIE-B1001", "detail": "decimal_field_storage_missing", "family": "mysql", "ok": "Keep this expression in check/plan, or select a direct field with a reviewed carrier: the compiler lacks the required proof. Do not invent a range, meaning or bound in the contract."}
 {"code": "PIE-B1001", "detail": "distinct_evidence_missing", "family": "mysql", "ok": "Run check --project and resolve the declaration diagnostics or missing planning prerequisite, then emit again. Keep a still-unsupported declaration in check/plan rather than fabricating plan evidence."}
@@ -957,7 +949,6 @@
 {"code": "PIE-B1001", "detail": "internal_result_terminal_denominator", "family": "mysql", "ok": "Re-emit from the original checked project and emission contract. If this correspondence error persists, report its code and detail; do not edit generated SQL or metadata."}
 {"code": "PIE-B1001", "detail": "internal_result_terminal_drift", "family": "mysql", "ok": "Re-emit from the original checked project and emission contract. If this correspondence error persists, report its code and detail; do not edit generated SQL or metadata."}
 {"code": "PIE-B1001", "detail": "internal_result_visible_tuple_drift", "family": "mysql", "ok": "Re-emit from the original checked project and emission contract. If this correspondence error persists, report its code and detail; do not edit generated SQL or metadata."}
-{"code": "PIE-B1001", "detail": "round_result_out_of_range", "family": "mysql", "ok": "Use an expression whose result fits its actual source carrier, logical type and nullability. Keep unsupported expressions in check/plan; changing the contract or forcing a cast does not establish that proof."}
 {"code": "PIE-B1001", "detail": "round_digits_not_admitted", "family": "mysql", "ok": "Use an already supported scalar form with its reviewed operand carriers, or keep this expression in check/plan. Do not use a cast or a different contract to force emission."}
 {"code": "PIE-B1001", "detail": "row_domain_premise_missing", "family": "mysql", "ok": "add {\"key\":\"row_domain_matches\",\"scope\":\"source\",\"value\":true} to the source's \"premises\""}
 {"code": "PIE-B1001", "detail": "expression_not_admitted", "family": "mysql", "ok": "Use an already supported scalar form with its reviewed operand carriers, or keep this expression in check/plan. Do not use a cast or a different contract to force emission."}
@@ -1146,9 +1137,7 @@
 {"code": "PIE-B1001", "detail": "internal_count_result_not_non_null_int", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B1001", "detail": "date_trunc_unit_not_admitted", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B1001", "detail": "decimal_aggregate_range_proof_missing", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
-{"code": "PIE-B1001", "detail": "decimal_comparison_parameters_conflict", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B1001", "detail": "decimal_operand_not_admitted", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
-{"code": "PIE-B1001", "detail": "decimal_result_out_of_range", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B1001", "detail": "decimal_scale_mismatch", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B1001", "detail": "decimal_field_storage_missing", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B1001", "detail": "distinct_evidence_missing", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
@@ -1321,7 +1310,6 @@
 {"code": "PIE-B1001", "detail": "internal_result_terminal_denominator", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B1001", "detail": "internal_result_terminal_drift", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B1001", "detail": "internal_result_visible_tuple_drift", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
-{"code": "PIE-B1001", "detail": "round_result_out_of_range", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B1001", "detail": "round_digits_not_admitted", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B1001", "detail": "row_domain_premise_missing", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B1001", "detail": "expression_not_admitted", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
@@ -1510,9 +1498,7 @@
 {"code": "PIE-B1008", "detail": "internal_count_result_not_non_null_int", "family": null, "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "date_trunc_unit_not_admitted", "family": null, "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "decimal_aggregate_range_proof_missing", "family": null, "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
-{"code": "PIE-B1008", "detail": "decimal_comparison_parameters_conflict", "family": null, "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "decimal_operand_not_admitted", "family": null, "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
-{"code": "PIE-B1008", "detail": "decimal_result_out_of_range", "family": null, "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "decimal_scale_mismatch", "family": null, "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "decimal_field_storage_missing", "family": null, "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "distinct_evidence_missing", "family": null, "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
@@ -1685,7 +1671,6 @@
 {"code": "PIE-B1008", "detail": "internal_result_terminal_denominator", "family": null, "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "internal_result_terminal_drift", "family": null, "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "internal_result_visible_tuple_drift", "family": null, "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
-{"code": "PIE-B1008", "detail": "round_result_out_of_range", "family": null, "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "round_digits_not_admitted", "family": null, "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "row_domain_premise_missing", "family": null, "ok": "add {\"key\":\"row_domain_matches\",\"scope\":\"source\",\"value\":true} to the source's \"premises\""}
 {"code": "PIE-B1008", "detail": "expression_not_admitted", "family": null, "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
@@ -1874,9 +1859,7 @@
 {"code": "PIE-B1008", "detail": "internal_count_result_not_non_null_int", "family": "postgres", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "date_trunc_unit_not_admitted", "family": "postgres", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "decimal_aggregate_range_proof_missing", "family": "postgres", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
-{"code": "PIE-B1008", "detail": "decimal_comparison_parameters_conflict", "family": "postgres", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "decimal_operand_not_admitted", "family": "postgres", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
-{"code": "PIE-B1008", "detail": "decimal_result_out_of_range", "family": "postgres", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "decimal_scale_mismatch", "family": "postgres", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "decimal_field_storage_missing", "family": "postgres", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "distinct_evidence_missing", "family": "postgres", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
@@ -2049,7 +2032,6 @@
 {"code": "PIE-B1008", "detail": "internal_result_terminal_denominator", "family": "postgres", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "internal_result_terminal_drift", "family": "postgres", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "internal_result_visible_tuple_drift", "family": "postgres", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
-{"code": "PIE-B1008", "detail": "round_result_out_of_range", "family": "postgres", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "round_digits_not_admitted", "family": "postgres", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "row_domain_premise_missing", "family": "postgres", "ok": "add {\"key\":\"row_domain_matches\",\"scope\":\"source\",\"value\":true} to the source's \"premises\""}
 {"code": "PIE-B1008", "detail": "expression_not_admitted", "family": "postgres", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
@@ -2238,9 +2220,7 @@
 {"code": "PIE-B1008", "detail": "internal_count_result_not_non_null_int", "family": "mysql", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "date_trunc_unit_not_admitted", "family": "mysql", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "decimal_aggregate_range_proof_missing", "family": "mysql", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
-{"code": "PIE-B1008", "detail": "decimal_comparison_parameters_conflict", "family": "mysql", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "decimal_operand_not_admitted", "family": "mysql", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
-{"code": "PIE-B1008", "detail": "decimal_result_out_of_range", "family": "mysql", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "decimal_scale_mismatch", "family": "mysql", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "decimal_field_storage_missing", "family": "mysql", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "distinct_evidence_missing", "family": "mysql", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
@@ -2413,7 +2393,6 @@
 {"code": "PIE-B1008", "detail": "internal_result_terminal_denominator", "family": "mysql", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "internal_result_terminal_drift", "family": "mysql", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "internal_result_visible_tuple_drift", "family": "mysql", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
-{"code": "PIE-B1008", "detail": "round_result_out_of_range", "family": "mysql", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "round_digits_not_admitted", "family": "mysql", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "row_domain_premise_missing", "family": "mysql", "ok": "add {\"key\":\"row_domain_matches\",\"scope\":\"source\",\"value\":true} to the source's \"premises\""}
 {"code": "PIE-B1008", "detail": "expression_not_admitted", "family": "mysql", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
@@ -2602,9 +2581,7 @@
 {"code": "PIE-B1008", "detail": "internal_count_result_not_non_null_int", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B1008", "detail": "date_trunc_unit_not_admitted", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B1008", "detail": "decimal_aggregate_range_proof_missing", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
-{"code": "PIE-B1008", "detail": "decimal_comparison_parameters_conflict", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B1008", "detail": "decimal_operand_not_admitted", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
-{"code": "PIE-B1008", "detail": "decimal_result_out_of_range", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B1008", "detail": "decimal_scale_mismatch", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B1008", "detail": "decimal_field_storage_missing", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B1008", "detail": "distinct_evidence_missing", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
@@ -2777,7 +2754,6 @@
 {"code": "PIE-B1008", "detail": "internal_result_terminal_denominator", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B1008", "detail": "internal_result_terminal_drift", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B1008", "detail": "internal_result_visible_tuple_drift", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
-{"code": "PIE-B1008", "detail": "round_result_out_of_range", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B1008", "detail": "round_digits_not_admitted", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B1008", "detail": "row_domain_premise_missing", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B1008", "detail": "expression_not_admitted", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
@@ -2966,9 +2942,7 @@
 {"code": "PIE-B9999", "detail": "internal_count_result_not_non_null_int", "error": "ValueError", "family": null, "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "date_trunc_unit_not_admitted", "error": "ValueError", "family": null, "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "decimal_aggregate_range_proof_missing", "error": "ValueError", "family": null, "message": "invalid blocker suggestion context"}
-{"code": "PIE-B9999", "detail": "decimal_comparison_parameters_conflict", "error": "ValueError", "family": null, "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "decimal_operand_not_admitted", "error": "ValueError", "family": null, "message": "invalid blocker suggestion context"}
-{"code": "PIE-B9999", "detail": "decimal_result_out_of_range", "error": "ValueError", "family": null, "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "decimal_scale_mismatch", "error": "ValueError", "family": null, "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "decimal_field_storage_missing", "error": "ValueError", "family": null, "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "distinct_evidence_missing", "error": "ValueError", "family": null, "message": "invalid blocker suggestion context"}
@@ -3141,7 +3115,6 @@
 {"code": "PIE-B9999", "detail": "internal_result_terminal_denominator", "error": "ValueError", "family": null, "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "internal_result_terminal_drift", "error": "ValueError", "family": null, "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "internal_result_visible_tuple_drift", "error": "ValueError", "family": null, "message": "invalid blocker suggestion context"}
-{"code": "PIE-B9999", "detail": "round_result_out_of_range", "error": "ValueError", "family": null, "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "round_digits_not_admitted", "error": "ValueError", "family": null, "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "row_domain_premise_missing", "error": "ValueError", "family": null, "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "expression_not_admitted", "error": "ValueError", "family": null, "message": "invalid blocker suggestion context"}
@@ -3330,9 +3303,7 @@
 {"code": "PIE-B9999", "detail": "internal_count_result_not_non_null_int", "error": "ValueError", "family": "postgres", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "date_trunc_unit_not_admitted", "error": "ValueError", "family": "postgres", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "decimal_aggregate_range_proof_missing", "error": "ValueError", "family": "postgres", "message": "invalid blocker suggestion context"}
-{"code": "PIE-B9999", "detail": "decimal_comparison_parameters_conflict", "error": "ValueError", "family": "postgres", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "decimal_operand_not_admitted", "error": "ValueError", "family": "postgres", "message": "invalid blocker suggestion context"}
-{"code": "PIE-B9999", "detail": "decimal_result_out_of_range", "error": "ValueError", "family": "postgres", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "decimal_scale_mismatch", "error": "ValueError", "family": "postgres", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "decimal_field_storage_missing", "error": "ValueError", "family": "postgres", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "distinct_evidence_missing", "error": "ValueError", "family": "postgres", "message": "invalid blocker suggestion context"}
@@ -3505,7 +3476,6 @@
 {"code": "PIE-B9999", "detail": "internal_result_terminal_denominator", "error": "ValueError", "family": "postgres", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "internal_result_terminal_drift", "error": "ValueError", "family": "postgres", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "internal_result_visible_tuple_drift", "error": "ValueError", "family": "postgres", "message": "invalid blocker suggestion context"}
-{"code": "PIE-B9999", "detail": "round_result_out_of_range", "error": "ValueError", "family": "postgres", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "round_digits_not_admitted", "error": "ValueError", "family": "postgres", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "row_domain_premise_missing", "error": "ValueError", "family": "postgres", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "expression_not_admitted", "error": "ValueError", "family": "postgres", "message": "invalid blocker suggestion context"}
@@ -3694,9 +3664,7 @@
 {"code": "PIE-B9999", "detail": "internal_count_result_not_non_null_int", "error": "ValueError", "family": "mysql", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "date_trunc_unit_not_admitted", "error": "ValueError", "family": "mysql", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "decimal_aggregate_range_proof_missing", "error": "ValueError", "family": "mysql", "message": "invalid blocker suggestion context"}
-{"code": "PIE-B9999", "detail": "decimal_comparison_parameters_conflict", "error": "ValueError", "family": "mysql", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "decimal_operand_not_admitted", "error": "ValueError", "family": "mysql", "message": "invalid blocker suggestion context"}
-{"code": "PIE-B9999", "detail": "decimal_result_out_of_range", "error": "ValueError", "family": "mysql", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "decimal_scale_mismatch", "error": "ValueError", "family": "mysql", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "decimal_field_storage_missing", "error": "ValueError", "family": "mysql", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "distinct_evidence_missing", "error": "ValueError", "family": "mysql", "message": "invalid blocker suggestion context"}
@@ -3869,7 +3837,6 @@
 {"code": "PIE-B9999", "detail": "internal_result_terminal_denominator", "error": "ValueError", "family": "mysql", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "internal_result_terminal_drift", "error": "ValueError", "family": "mysql", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "internal_result_visible_tuple_drift", "error": "ValueError", "family": "mysql", "message": "invalid blocker suggestion context"}
-{"code": "PIE-B9999", "detail": "round_result_out_of_range", "error": "ValueError", "family": "mysql", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "round_digits_not_admitted", "error": "ValueError", "family": "mysql", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "row_domain_premise_missing", "error": "ValueError", "family": "mysql", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "expression_not_admitted", "error": "ValueError", "family": "mysql", "message": "invalid blocker suggestion context"}
@@ -4058,9 +4025,7 @@
 {"code": "PIE-B9999", "detail": "internal_count_result_not_non_null_int", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "date_trunc_unit_not_admitted", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "decimal_aggregate_range_proof_missing", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
-{"code": "PIE-B9999", "detail": "decimal_comparison_parameters_conflict", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "decimal_operand_not_admitted", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
-{"code": "PIE-B9999", "detail": "decimal_result_out_of_range", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "decimal_scale_mismatch", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "decimal_field_storage_missing", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "distinct_evidence_missing", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
@@ -4233,7 +4198,6 @@
 {"code": "PIE-B9999", "detail": "internal_result_terminal_denominator", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "internal_result_terminal_drift", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "internal_result_visible_tuple_drift", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
-{"code": "PIE-B9999", "detail": "round_result_out_of_range", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "round_digits_not_admitted", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "row_domain_premise_missing", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "expression_not_admitted", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}

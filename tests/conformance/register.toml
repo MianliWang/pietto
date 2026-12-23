@@ -3192,6 +3192,78 @@ reproducer = "tests/test_sql_sqlite_emission.py::test_forms_outside_the_subset_a
 reason = "The PIE-B1000 reason of a relation that stays refused. 0.2.3 gave `SQLite single-file SQL has no JOIN yet`, or `no function abs yet`, before it looked further. SQLite writes both now, so the text names what is left: a source of another connector (160 cells), an any(...) read (8), a Date field (9) or an asof JOIN (2), some of them in one file. Codes, spans, order and exit status are equal."
 
 [[row]]
+id = "RG-N06-1"
+category = "R-OPEN"
+between = "anchor~current"
+cells = [
+    "file.check::json::inline/263c998b51a52d0c.pietto::E0",
+    "file.check::text::inline/263c998b51a52d0c.pietto::E0",
+    "file.emit-sql.mysql::json::inline/263c998b51a52d0c.pietto::E0",
+    "file.emit-sql.postgres::json::inline/263c998b51a52d0c.pietto::E0",
+]
+match = { count = 4, ids_sha256 = "77885b103f7cadcc77ff4aca92e8fb979f145442b9b1e6a03a65b9512ddf7350" }
+approved = { by = "lead", record = "c1 landing of lane n06 (numeric SPEC n06), 2026-12-23T06:42Z: RG-N06-1, -2 and -3 approved (numeric sheet D6 (a) of sheet v2, owner 2026-12-21; docs/decisions.md#one-type-for-a-computed-decimal-2026-12-21)" }
+authority = "numeric sheet D6 (a) of sheet v2 (owner, 2026-12-21); docs/decisions.md#one-type-for-a-computed-decimal-2026-12-21"
+reproducer = "tests/test_sql_decimal_scalar_expressions.py::test_a_selected_decimal_is_converted_to_its_one_type"
+reason = "A single file whose `coalesce` holds a Decimal and an Int checks and emits; 0.2.3 refused it with PIE-S2104. The same rule opens `price if qty > 0 else 0`, `nullif(price, 0)` and `max(price, 0)`, and in projects the MySQL and one-stage DuckDB computed Decimal operands and the PostgreSQL and MySQL comparisons, `between` and `in` lists of a Decimal with Int values. No corpus cell holds the project forms."
+
+[[row]]
+id = "RG-N06-2"
+category = "KNOWN_DIFFERENCE"
+between = "anchor~current"
+cells = [
+    "file.emit-sql.mysql::h-7bbc5f023dce::harvest/3650a1b64cc08a60::E0",
+    "file.emit-sql.mysql::json::docs/ebe225ff68a2ea30.pietto::E0",
+    "file.emit-sql.mysql::json::harvest-file/016b1e3fa03d8002.pietto::E0",
+    "file.emit-sql.mysql::json::harvest-file/069036a63149cdcf.pietto::E0",
+    "file.emit-sql.mysql::json::harvest-file/2826521998b88284.pietto::E0",
+    "file.emit-sql.mysql::json::harvest-file/3e852444e21fc47c.pietto::E0",
+    "file.emit-sql.mysql::json::harvest-file/8d111838406d7c0a.pietto::E0",
+    "file.emit-sql.mysql::json::harvest-file/951d00041f3c7a2e.pietto::E0",
+    "file.emit-sql.mysql::json::harvest-file/be8ecdb3add34d07.pietto::E0",
+    "file.emit-sql.mysql::json::harvest-file/f9d30c92da95da57.pietto::E0",
+    "file.emit-sql.mysql::json::inline/8fe9862c366d8050.pietto::E0",
+    "file.emit-sql.mysql::text::docs/ebe225ff68a2ea30.pietto::E0",
+    "file.emit-sql.postgres::h-a12573dc514e::harvest/06b06145ab66e2a4::E0",
+    "file.emit-sql.postgres::json::docs/f15afc8c9b21f5a9.pietto::E0",
+    "file.emit-sql.postgres::json::harvest-file/01196b1586338d27.pietto::E0",
+    "file.emit-sql.postgres::json::harvest-file/03715321ef7d8704.pietto::E0",
+    "file.emit-sql.postgres::json::harvest-file/04b43afa8e0b8abf.pietto::E0",
+    "file.emit-sql.postgres::json::harvest-file/0ec1157fbb27d71d.pietto::E0",
+    "file.emit-sql.postgres::json::harvest-file/18c306c42713bc72.pietto::E0",
+    "file.emit-sql.postgres::json::harvest-file/1ae58fb140264c04.pietto::E0",
+    "file.emit-sql.postgres::json::harvest-file/247cbc78a8acd0f5.pietto::E0",
+    "file.emit-sql.postgres::json::harvest-file/3ee65574ed5fd1b6.pietto::E0",
+    "file.emit-sql.postgres::json::harvest-file/3f75ee3df928d43e.pietto::E0",
+    "file.emit-sql.postgres::json::harvest-file/463166f6f7c52f5a.pietto::E0",
+    "file.emit-sql.postgres::json::harvest-file/7321bbfa366c1f55.pietto::E0",
+    "file.emit-sql.postgres::json::harvest-file/95c1b36ad94b8f51.pietto::E0",
+    "file.emit-sql.postgres::json::harvest-file/b956e84df6587c3b.pietto::E0",
+    "file.emit-sql.postgres::json::harvest-file/f5fa29175c9b7c20.pietto::E0",
+    "file.emit-sql.postgres::json::harvest-file/ff97c987b719c3b9.pietto::E0",
+    "file.emit-sql.postgres::json::inline/3ab8ff34d14a0c5c.pietto::E0",
+    "file.emit-sql.postgres::json::inline/4f15ce089f137d77.pietto::E0",
+    "file.emit-sql.postgres::json::inline/f1ebe6f435727160.pietto::E0",
+    "file.emit-sql.postgres::json::inline/f406d44a388387d3.pietto::E0",
+    "file.emit-sql.postgres::output::docs/f15afc8c9b21f5a9.pietto::E0",
+    "file.emit-sql.postgres::text::docs/f15afc8c9b21f5a9.pietto::E0",
+]
+match = { count = 35, ids_sha256 = "6aa005f17cec3770210f6b580c819f2c22fa370c665f19f095a5df71f7b583ee" }
+approved = { by = "lead", record = "c1 landing of lane n06 (numeric SPEC n06), 2026-12-23T06:42Z: RG-N06-1, -2 and -3 approved (numeric sheet D6 (a) of sheet v2, owner 2026-12-21; docs/decisions.md#one-type-for-a-computed-decimal-2026-12-21)" }
+reproducer = "tests/test_sql_decimal_scalar_expressions.py::test_a_decimal_total_is_converted_and_mysql_tests_one_past_its_type"
+reason = "The single-file SQL of a computed Decimal output is converted to its one type, such as `CAST(SUM(amount) AS DECIMAL(31, 2))`. Where the exact result can need more than 38 digits, a wider value fails: PostgreSQL's CAST does it, and MySQL SQL converts such a SUM or product with `JSON_VALUE(CAST(... AS JSON), '$' RETURNING DECIMAL(38, s) ERROR ON ERROR)`, which fails with error 1690, since its CAST would give the type's largest value. Values that fit are the ones that 0.2.3 gave."
+
+[[row]]
+id = "RG-N06-3"
+category = "KNOWN_DIFFERENCE"
+between = "anchor~current"
+cells = []
+match = { count = 0 }
+approved = { by = "lead", record = "c1 landing of lane n06 (numeric SPEC n06), 2026-12-23T06:42Z: RG-N06-1, -2 and -3 approved (numeric sheet D6 (a) of sheet v2, owner 2026-12-21; docs/decisions.md#one-type-for-a-computed-decimal-2026-12-21)" }
+reproducer = "tests/test_sql_decimal_scalar_expressions.py::test_a_project_decimal_has_the_type_of_a_single_file"
+reason = "The project JSON's precision of a computed Decimal is that of the one type on every target: `price + 1` over `Decimal(12, 2)` is (13, 2), where PostgreSQL had 13, MySQL 23 and DuckDB 22; an Int value counts 19 digits whatever its storage; `round(x, n)` with more places than `x` has gives `n` places. An operation that can pass 38 digits is VERIFIED with the evidence `target_checked_decimal_overflow`, where the target's own limit refused it."
+
+[[row]]
 id = "RG-P49-1"
 category = "R-REPAIR"
 between = "anchor~current"

@@ -37,3 +37,15 @@ pub mod project_sqlite_contract;
 pub mod project_sqlite_emission;
 pub mod project_sqlite_range;
 pub mod project_sqlite_sql;
+
+/// Test-only stand-in for a function that a test makes wrong (compiled only under `cargo test`,
+/// as pietto-cli-core's `seam`).
+#[cfg(test)]
+pub(crate) mod seam {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// The rules of DuckDB emission for computed Decimals made to give one digit too many.
+        pub(crate) static WIDER_DECIMAL_RULES: Cell<bool> = const { Cell::new(false) };
+    }
+}

@@ -1843,6 +1843,7 @@ pub fn analyze_window_computation(
         }),
         nullability: nullability_match.value,
         kind: ValueTypeKind::Known,
+        digits: Default::default(),
     };
     if result_type.nullability != EffectiveNullability::NonNull {
         panic!("AssertionError: recognized window result must be non-null");

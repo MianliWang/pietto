@@ -219,7 +219,7 @@ def test_the_rows_public_port_judges_public_facts_with_the_s05_s06_oracles(tmp_p
 
 @pytest.mark.parametrize("target", ["postgres", "mysql"])
 def test_the_rows_campaign_judges_the_word_of_each_float_failure(tmp_path, target):
-    """Every Float `/` case compiles, and a route that names another failure, or
+    """Every numeric failure case compiles, and a route that names another failure, or
     names one where two kinds are possible, fails the campaign."""
     from pietto.execution import compile_query
 

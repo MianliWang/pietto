@@ -68,6 +68,8 @@ class _State:
     document: Any
     enclosures: Any
     end: Any
+    equality_casts: Any
+    equality_side: Any
     equated: Any
     every_row: Any
     evidence: Any

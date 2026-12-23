@@ -190,21 +190,15 @@ impl<'a> _Writer<'a> {
                 self.syntax(")", "scalar_call_close", &reference)?;
             }
             "round" if family == "mysql" && tag == "Decimal" && matches!(operands.len(), 1 | 2) => {
-                // MySQL infers a different scale when digits is a placeholder.
-                // Anchor the exact static width after rounding in both policies.
-                let (p, s) = rows::_decimal_parameters(family, &value.realization)
-                    .ok_or_else(|| unrenderable("Decimal round"))?;
-                self.syntax("CAST(ROUND(", "scalar_call_open", &reference)?;
+                // MySQL infers a different scale when digits is a placeholder: the conversion
+                // around every Decimal `round` gives it its own.
+                self.syntax("ROUND(", "scalar_call_open", &reference)?;
                 self.scalar(&operands[0], alias)?;
                 if operands.len() == 2 {
                     self.syntax(", ", "scalar_call_separator", &reference)?;
                     self.scalar(&operands[1], alias)?;
                 }
-                self.syntax(
-                    &format!(") AS DECIMAL({p},{s}))"),
-                    "scalar_call_close",
-                    &reference,
-                )?;
+                self.syntax(")", "scalar_call_close", &reference)?;
             }
             "round" if family == "mysql" && tag == "Float" && operands.len() == 1 => {
                 // ROUND(DOUBLE) can take ties to even. Truncate first so
@@ -492,6 +486,12 @@ impl<'a> _Writer<'a> {
                 };
                 let keyed = (self.keyed.iter()).any(|key| std::ptr::eq(&**key, value));
                 let zeroed = self.zeroed(value);
+                let casts = rows::equality_operands(self.ast, family, value);
+                let side = |w: &mut Self, position: usize| {
+                    w.equality_side(casts[position], &reference, |w| {
+                        w.operand(value, position, alias)
+                    })
+                };
                 let stand_in = |operand| {
                     null_stand_in(&rows::realization_of(self.ast, operand, family).tag)
                         .filter(|_| keyed)
@@ -503,19 +503,19 @@ impl<'a> _Writer<'a> {
                         (1, " IS NULL) AND COALESCE("),
                         (0, &format!(", {a}) = COALESCE(")),
                     ] {
-                        self.operand(value, position, alias)?;
+                        side(self, position)?;
                         self.syntax(text, "scalar_call_separator", &reference)?;
                     }
-                    self.operand(value, 1, alias)?;
+                    side(self, 1)?;
                     self.syntax(&format!(", {b}))"), "scalar_call_close", &reference)?;
                 // A sum with zero gives MySQL no column to look up by.
                 } else if !zeroed && beside_equality(self.ast, &self.equated, operands) {
                     self.syntax("(COALESCE(", "scalar_call_open", &reference)?;
                     for (position, text) in [(0, ") <=> "), (1, " AND "), (0, " <=> COALESCE(")] {
-                        self.operand(value, position, alias)?;
+                        side(self, position)?;
                         self.syntax(text, "scalar_call_separator", &reference)?;
                     }
-                    self.operand(value, 1, alias)?;
+                    side(self, 1)?;
                     self.syntax("))", "scalar_call_close", &reference)?;
                 } else {
                     let operator = if postgres {
@@ -524,10 +524,10 @@ impl<'a> _Writer<'a> {
                         " <=> "
                     };
                     self.syntax("(", "scalar_call_open", &reference)?;
-                    self.operand(value, 0, alias)?;
+                    side(self, 0)?;
                     self.canonical_zero(zeroed, &reference)?;
                     self.syntax(operator, "scalar_call_separator", &reference)?;
-                    self.operand(value, 1, alias)?;
+                    side(self, 1)?;
                     self.canonical_zero(zeroed, &reference)?;
                     self.syntax(")", "scalar_call_close", &reference)?;
                 }

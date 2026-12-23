@@ -34,3 +34,6 @@ pub mod py;
 /// ```
 #[cfg(doctest)]
 pub struct TypeEnforcedForges;
+
+#[cfg(test)]
+mod forge_tests;

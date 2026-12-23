@@ -102,6 +102,7 @@ fn value_type(nullability: Nullability, kind: ValueTypeKind) -> Arc<ValueType> {
         }),
         nullability,
         kind,
+        digits: Default::default(),
     })
 }
 

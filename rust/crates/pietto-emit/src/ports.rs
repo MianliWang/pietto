@@ -383,9 +383,14 @@ impl pietto_project_core::ports::CompletionPort for CompletionPortImpl {
         tag: &str,
         nullable: &BoolOrStr,
         values: &[Arc<Realization>],
+        static_values: &[Option<(String, PyValue)>],
     ) -> RowResolved {
         crate::_project::project_sql_emission_rows::resolved_conditional_realization(
-            family, tag, nullable, values,
+            family,
+            tag,
+            nullable,
+            values,
+            static_values,
         )
     }
     fn resolved_like_realization(

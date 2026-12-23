@@ -217,11 +217,10 @@ def test_joined_string_agg_preserves_delimiters_and_order_keys(
 
 @pytest.mark.parametrize("policy", ("preserve_literals", "bind_safe_literals"))
 @pytest.mark.parametrize(
-    ("storage", "width", "digits"),
-    (("my_smallint", 16, 5), ("my_int", 32, 10), ("my_bigint", 64, 19)),
+    ("storage", "width"), (("my_smallint", 16), ("my_int", 32), ("my_bigint", 64))
 )
-def test_mysql_decimal_expressions_follow_physical_width(
-    tmp_path, policy, storage, width, digits
+def test_a_mysql_decimal_expression_has_one_type_for_every_int_storage(
+    tmp_path, policy, storage, width
 ):
     source, contract = probe.mysql_arithmetic(policy)
     key = contract["sources"][0]["fields"][0]["representation"]
@@ -233,15 +232,16 @@ def test_mysql_decimal_expressions_follow_physical_width(
     assert result["sql"].count("?") == (2 if policy == "bind_safe_literals" else 0)
     assert emission_public.decode_public(data) == result
     fields = [c["representation"] for c in result["columns"][1:]]
+    # An Int field has 19 digits and the literal the ones it writes.
     expected = [
         (11, 3),
         (11, 3),
-        (9 + digits, 2),
-        (max(7, digits) + 3, 2),
+        (28, 2),
+        (22, 2),
         (9, 2),
         (9, 2),
-        (29, 2),
-        (23, 2),
+        (10, 2),
+        (10, 2),
     ]
     for field, (precision, scale) in zip(fields, expected, strict=True):
         assert field["storage"] == dict(
@@ -256,26 +256,67 @@ def test_mysql_decimal_expressions_follow_physical_width(
 
 
 @pytest.mark.parametrize(
-    ("precision", "factor", "digits"),
-    ((45, "2", 20), (46, "2", 20), (46, "id", 19), (47, "id", 19)),
+    ("precision", "factor", "product"), ((45, "2", 45), (47, "id", 47), (9, "id", 38))
 )
-def test_mysql_decimal_product_never_silently_caps_precision(
-    tmp_path, precision, factor, digits
+def test_a_mysql_decimal_product_past_its_type_fails_instead_of_a_clamp(
+    tmp_path, precision, factor, product
 ):
-    source, contract = probe.mysql_decimal_sum(precision, 30)
-    source = source.replace("sum(money)", f"{factor} * money")
+    scale = min(precision, 30)
+    source, contract = probe.mysql_decimal_sum(precision, scale)
+    source = source.replace("sum(money)", f"{factor} * money * id")
     _, data = probe.compile_case(tmp_path, source, probe.encoded(contract))
     result = json.loads(data)
-    if precision + digits > 65:
-        assert result["status"] == "BLOCKED"
-        blocker = result["blockers"][0]
-        assert blocker["code"] == "PIE-B1002"
-        assert blocker["subject"]["detail"] == "decimal_result_out_of_range"
-    else:
-        assert result["status"] == "VERIFIED"
-        assert result["columns"][0]["representation"]["storage"] == dict(
-            kind="my_decimal", precision=65, scale=30
-        )
+    assert result["status"] == "VERIFIED", result
+    assert result["columns"][0]["representation"]["storage"] == dict(
+        kind="my_decimal", precision=product, scale=scale
+    )
+    # MySQL's CAST gives the largest value of a type for a larger one, and
+    # JSON_VALUE fails there.
+    returning = f"'$' RETURNING DECIMAL({product},{scale}) ERROR ON ERROR)"
+    assert result["sql"].count(f" AS JSON), {returning}") >= 1
+    assert emission_public.decode_public(data) == result
+
+
+@pytest.mark.parametrize(
+    ("precision", "scale", "expression", "code", "detail"),
+    (
+        # MySQL multiplies in nine words of nine digits and past them drops
+        # decimal places without an error.
+        (65, 30, "id * money", "PIE-B1004", "decimal_digits_limit_exceeded"),
+        (30, 30, "money * money", "PIE-B1002", "decimal_scale_limit_exceeded"),
+        # So it does in a sum of a value that it computed.
+        (
+            *(50, 0, "money - money + round(money, 30)"),
+            *("PIE-B1004", "decimal_digits_limit_exceeded"),
+        ),
+        # The other side may be the largest DECIMAL(65,30), which a clamped one equals.
+        (
+            *(65, 0, "money == round(money, 30)"),
+            *("PIE-B1004", "decimal_digits_limit_exceeded"),
+        ),
+    ),
+)
+def test_mysql_refuses_a_decimal_operation_that_it_cannot_hold(
+    tmp_path, precision, scale, expression, code, detail
+):
+    source, contract = probe.mysql_decimal_sum(precision, scale)
+    source = source.replace("sum(money)", expression)
+    _, data = probe.compile_case(tmp_path, source, probe.encoded(contract))
+    result = json.loads(data)
+    assert result["status"] == "BLOCKED"
+    assert [(b["code"], b["subject"]["detail"]) for b in result["blockers"]] == [
+        (code, detail)
+    ]
+
+
+def test_mysql_compares_decimals_that_no_type_holds_in_its_widest(tmp_path):
+    source, contract = probe.mysql_decimal_sum(50, 0)
+    source = source.replace("sum(money)", "money == round(money, 30)")
+    _, data = probe.compile_case(tmp_path, source, probe.encoded(contract))
+    document = json.loads(data)
+    assert document["status"] == "VERIFIED"
+    assert document["sql"].count("(CAST(`s0`.`money` AS DECIMAL(65,30)) = ") == 1
+    assert emission_public.decode_public(data) == document
 
 
 @pytest.mark.parametrize("target", TARGETS)
@@ -316,22 +357,38 @@ def test_mysql_checks_even_unread_decimal_declarations(tmp_path):
     ]
 
 
-def test_mysql_decimal_uses_native_width_of_a_signed_header_parameter(tmp_path):
-    source, contract = probe.mysql_decimal_sum(9, 2)
+@pytest.mark.parametrize(
+    ("policy", "digits", "precisions"),
+    (
+        ("preserve_literals", (9, 2), (22, 28, 11)),
+        ("preserve_literals", (38, 4), (38, 38, 38)),
+        ("bind_safe_literals", (38, 4), (38, 38, 38)),
+    ),
+)
+def test_a_mysql_decimal_meets_an_int_parameter_and_a_bound_literal(
+    tmp_path, policy, digits, precisions
+):
+    """An Int parameter has 19 digits; a bound literal, one that the policy sends, has
+    the ones it writes. Neither is written twice where the result may pass its type."""
+    source, contract = probe.mysql_decimal_sum(*digits)
     source = source.replace("query result:", "query result(factor: Int):").replace(
-        "total = sum(money)", "a = money + factor, b = factor * money"
+        "total = sum(money)",
+        "a = money + factor, b = factor * money, c = money * 12",
     )
     contract["environment"].append(
         dict(key="parameter_protocol", scope="statement", value="mysql_prepared")
     )
-    _, data = probe.compile_case(tmp_path, source, probe.encoded(contract))
+    _, data = probe.compile_case(tmp_path, source, probe.encoded(contract), policy)
     result = json.loads(data)
-    assert result["status"] == "VERIFIED"
-    assert result["sql"].count("CAST(? AS SIGNED)") == 2
-    assert [c["representation"]["storage"]["precision"] for c in result["columns"]] == [
-        23,
-        29,
-    ]
+    assert result["status"] == "VERIFIED", result["blockers"]
+    bound = policy == "bind_safe_literals"
+    assert result["sql"].count("CAST(? AS SIGNED)") == 2 + bound
+    assert (
+        tuple(c["representation"]["storage"]["precision"] for c in result["columns"])
+        == precisions
+    )
+    assert result["sql"].count("RETURNING DECIMAL(38,4)") == 3 * (digits == (38, 4))
+    assert emission_public.decode_public(data) == result
 
 
 @pytest.mark.parametrize("policy", ("preserve_literals", "bind_safe_literals"))
@@ -354,7 +411,9 @@ def test_mysql_decimal_round_anchors_scale_and_float_round_handles_ties(
     assert all(f["nullable"] is True for f in fields[:5])
     assert all(f["nullable"] is False for f in fields[5:])
     assert all(f["storage"] == {"kind": "my_double"} for f in fields[4:])
-    for field, (p, s) in zip(fields[:4], [(8, 0), (9, 1), (8, 0), (9, 2)], strict=True):
+    for field, (p, s) in zip(
+        fields[:4], [(8, 0), (9, 1), (8, 0), (37, 30)], strict=True
+    ):
         assert field["storage"] == dict(kind="my_decimal", precision=p, scale=s)
         assert field["domain"] == dict(kind="decimal", precision=p, scale=s)
         assert f" AS DECIMAL({p},{s}))" in sql

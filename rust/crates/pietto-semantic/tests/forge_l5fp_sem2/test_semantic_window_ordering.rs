@@ -574,6 +574,7 @@ fn exercise(group: u32, case: usize) {
                         resolved_type: known.resolved_type.clone(),
                         nullability: known.nullability,
                         kind: ValueTypeKind::Unknown,
+                        digits: Default::default(),
                     });
                     assert_py_err!(replace!(*binding, value_type = unknown; ast), ValueError);
                 }

@@ -19,6 +19,7 @@ use pietto_semantic::semantic::aggregates::{
     aggregate_argument_can_use_let_scope, effective_semantic_aggregate_argument_expression,
     semantic_aggregate_call_name,
 };
+use pietto_semantic::semantic::analyzer::declared_digits;
 use pietto_semantic::semantic::model::{
     RowField, RowSchema, SatisfyingResultPredicateInfo, SemanticModel,
 };
@@ -383,6 +384,7 @@ pub fn _shape_fields(
                 nullability: semantic_model.type_nullability[&node.type_expr],
                 definition: Some(field),
                 elements: None,
+                digits: declared_digits(ast, node.type_expr, &semantic_model.type_resolutions),
             }),
         );
     }
@@ -504,6 +506,7 @@ pub fn _callable_fields(
                 nullability: semantic_model.type_nullability[&node.r#type],
                 definition: None,
                 elements: None,
+                digits: Default::default(),
             }),
         );
     }

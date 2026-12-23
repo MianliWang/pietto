@@ -788,7 +788,7 @@
 ],
 [
 "PIE-B1002",
-"decimal_result_out_of_range"
+"decimal_scale_limit_exceeded"
 ],
 [
 "PIE-B1002",
@@ -937,10 +937,6 @@
 [
 "PIE-B1002",
 "internal_relationship_equality_type_pair_drift"
-],
-[
-"PIE-B1002",
-"round_result_out_of_range"
 ],
 [
 "PIE-B1002",
@@ -1596,6 +1592,10 @@
 ],
 [
 "PIE-B1004",
+"decimal_digits_limit_exceeded"
+],
+[
+"PIE-B1004",
 "expression_type_missing"
 ],
 [
@@ -1773,10 +1773,6 @@
 [
 "PIE-B1005",
 "client_encoding_premise_mismatch"
-],
-[
-"PIE-B1005",
-"decimal_comparison_parameters_conflict"
 ],
 [
 "PIE-B1005",

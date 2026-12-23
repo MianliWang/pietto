@@ -23,8 +23,10 @@ use pietto_semantic::semantic::aggregates::{
     aggregate_reads_let_values, generator_aggregate_result_value_type, ordered_value_result,
     semantic_aggregate_call_name, semantic_aggregate_result_value_type,
 };
+use pietto_semantic::semantic::analyzer::declared_digits;
 use pietto_semantic::semantic::catalog::is_builtin_function_name;
-use pietto_semantic::semantic::expressions::_canonical_value_type;
+use pietto_semantic::semantic::decimal_types::Digits;
+use pietto_semantic::semantic::expressions::{_canonical_value_type, written_digits};
 use pietto_semantic::semantic::generators::generator_of;
 use pietto_semantic::semantic::model::{
     AnyFieldReadInfo, AnyValueSemanticInfo, EffectiveNullability, ResolvedType, RowField,
@@ -209,6 +211,7 @@ pub static _UNKNOWN_VALUE_TYPE: LazyLock<Arc<ValueType>> = LazyLock::new(|| {
         resolved_type: _unknown_type("<unknown>"),
         nullability: EffectiveNullability::Unknown,
         kind: ValueTypeKind::Unknown,
+        digits: Default::default(),
     })
 });
 
@@ -287,7 +290,14 @@ pub fn lower_type_ref(
         .get(&type_expr)
         .copied()
         .unwrap_or(EffectiveNullability::Unknown);
-    _type_ref_from_semantics(&ast.get(type_expr).name, resolved, canonical, nullability)
+    let digits = declared_digits(ast, type_expr, &semantic_model.type_resolutions);
+    _type_ref_from_semantics(
+        &ast.get(type_expr).name,
+        resolved,
+        canonical,
+        nullability,
+        digits,
+    )
 }
 
 /// py: `ir/lowering.py:186`
@@ -305,6 +315,7 @@ pub fn lower_canonical_type_ref(
         kind: type_ref.canonical_kind,
         canonical_kind: type_ref.canonical_kind,
         nullability: type_ref.nullability,
+        digits: type_ref.digits,
     })
 }
 
@@ -327,7 +338,22 @@ pub fn lower_value_type(
         Some(resolved),
         Some(canonical),
         value_type.nullability,
+        value_type.digits,
     )
+}
+
+/// `value_type` of `expression`, with the digits of an `Int` literal that is written there.
+fn lower_expression_type(
+    ast: &Ast,
+    expression: Expr,
+    value_type: &ValueType,
+    semantic_model: &SemanticModel,
+) -> Arc<TypeRefIR> {
+    let mut lowered = lower_value_type(ast, value_type, semantic_model);
+    if let Some(digits) = written_digits(ast, expression) {
+        Arc::make_mut(&mut lowered).digits = Digits(Some(digits));
+    }
+    lowered
 }
 
 /// py: `ir/lowering.py:225`
@@ -412,6 +438,7 @@ pub fn lower_group_key_ref(
             resolved_type: field.resolved_type.clone(),
             nullability: field.nullability,
             kind: ValueTypeKind::Known,
+            digits: field.digits,
         },
         semantic_model,
     );
@@ -470,7 +497,7 @@ fn lower_aggregate_operand(
             .expression_value_types
             .get(&operand)
             .expect("KeyError: an aggregate window operand has a value type");
-        lower_value_type(ast, semantic, semantic_model)
+        lower_expression_type(ast, operand, semantic, semantic_model)
     };
     let span = || lower_span(span_of(ast, operand.raw()));
     match operand {
@@ -1363,8 +1390,9 @@ pub fn _lower_expr_node(
             .map(|item| rec(*item))
             .collect::<Lowered<Vec<_>>>()
     };
-    let value_type = lower_value_type(
+    let value_type = lower_expression_type(
         ast,
+        expression,
         semantic_model
             .expression_value_types
             .get(&expression)
@@ -1519,7 +1547,8 @@ pub fn _lower_expr_node(
                 lowered
             };
             // Each read copies the let's value: a `None` is of the type its
-            // read takes, as an inline `None` there is (D-12).
+            // read takes, as an inline `None` there is (D-12), and an `Int`
+            // has the digits of its read, not of a literal.
             if let ExpressionIR::LiteralIR(literal) = &lowered
                 && literal.value == StaticValue::None
                 && value_type.canonical_kind == TypeKindIR::Builtin
@@ -1530,7 +1559,19 @@ pub fn _lower_expr_node(
                     value_type,
                 })));
             }
-            return Ok(lowered);
+            return Ok(match lowered {
+                ExpressionIR::LiteralIR(mut literal) => {
+                    let literal_type = &mut Arc::make_mut(&mut literal).value_type;
+                    Arc::make_mut(literal_type).digits = value_type.digits;
+                    ExpressionIR::LiteralIR(literal)
+                }
+                ExpressionIR::UnaryIR(mut sign) => {
+                    let sign_type = &mut Arc::make_mut(&mut sign).value_type;
+                    Arc::make_mut(sign_type).digits = value_type.digits;
+                    ExpressionIR::UnaryIR(sign)
+                }
+                lowered => lowered,
+            });
         }
         if let Some(reads) = env.join_reads {
             return reads_field_ref(ast, reads, expression, &span, &value_type);
@@ -1969,6 +2010,7 @@ pub fn _lower_row_field(
                 Some(&field.resolved_type),
                 Some(&field.resolved_type),
                 field.nullability,
+                field.digits,
             ),
             None,
         ),
@@ -1987,6 +2029,7 @@ pub fn _type_ref_from_semantics(
     resolved: Option<&Arc<ResolvedType>>,
     canonical: Option<&Arc<ResolvedType>>,
     nullability: EffectiveNullability,
+    digits: Digits,
 ) -> Arc<TypeRefIR> {
     let resolved = resolved
         .cloned()
@@ -2002,6 +2045,7 @@ pub fn _type_ref_from_semantics(
         kind: type_kind(resolved.kind),
         canonical_kind: type_kind(canonical.kind),
         nullability: _lower_nullability(nullability),
+        digits,
     })
 }
 

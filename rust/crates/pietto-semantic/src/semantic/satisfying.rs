@@ -55,6 +55,7 @@ pub static _UNKNOWN_VALUE_TYPE: LazyLock<Arc<ValueType>> = LazyLock::new(|| {
         }),
         nullability: EffectiveNullability::Unknown,
         kind: ValueTypeKind::Unknown,
+        digits: Default::default(),
     })
 });
 
@@ -418,6 +419,7 @@ pub fn _typed_outputs(
                         nullability: value_type.nullability,
                         definition: None,
                         elements: None,
+                        digits: value_type.digits,
                     })),
                     ..(**output).clone()
                 }),
@@ -799,6 +801,7 @@ pub fn _aggregate_let_call_value_type(
             resolved_type: Arc::clone(&field.resolved_type),
             nullability: field.nullability,
             kind: ValueTypeKind::Known,
+            digits: field.digits,
         }),
         _ => Arc::clone(&_UNKNOWN_VALUE_TYPE),
     }
@@ -881,6 +884,7 @@ pub fn _name_value_type(
             resolved_type: Arc::clone(&field.resolved_type),
             nullability: field.nullability,
             kind: ValueTypeKind::Known,
+            digits: field.digits,
         }),
         _ => Arc::clone(&_UNKNOWN_VALUE_TYPE),
     }
@@ -901,6 +905,7 @@ pub fn _builtin_value_type(name: &str, nullability: EffectiveNullability) -> Arc
         }),
         nullability,
         kind: ValueTypeKind::Known,
+        digits: Default::default(),
     })
 }
 

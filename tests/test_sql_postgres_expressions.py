@@ -166,7 +166,7 @@ def test_text_cast_and_scalar_function_sql_shapes(tmp_path: Path) -> None:
         'd = date_trunc("minute", opened_at)',
         "e = Text(id)",
     ) == [
-        'round("amount", 2)',
+        'CAST(round("amount", 2) AS pg_catalog.numeric(9, 2))',
         'CASE WHEN abs(("ratio" - trunc("ratio"))) >= 0.5 THEN trunc("ratio") '
         '+ CASE WHEN "ratio" < 0 THEN -1.0 ELSE 1.0 END ELSE trunc("ratio") END',
         "CAST(date_trunc('month', CAST(\"opened_on\" AS timestamp)) AS date)",

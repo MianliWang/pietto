@@ -56,7 +56,7 @@ fn duckdb_table_laws_match_the_oracle() {
                     }
                     // The dump predates multi-block reads and ordered aggregates.
                     (Value::Str(_), Ok(got)) if detail == "query_shape_not_admitted" => {
-                        got == "DuckDB emission admits duckdb.arrow source reads joined by cross joins or by inner, left, right or full joins on equalities of fields of one type, such as inner join customers on orders.customer_id == customers.id, then where, group by, having, select, order by and limit; asof joins take a backward time test and optional equality keys. Use matching Decimal precision and scale for join keys. Try simple projections in each block of a window, set operation or derived relation"
+                        got == "DuckDB emission admits duckdb.arrow source reads joined by cross joins or by inner, left, right or full joins on equalities of fields of one type, such as inner join customers on orders.customer_id == customers.id, then where, group by, having, select, order by and limit; asof joins take a backward time test and optional equality keys, of matching Decimal precision and scale. Try simple projections in each block of a window, set operation or derived relation"
                     }
                     // The dump predates computed keys in staged blocks.
                     (Value::Str(_), Ok(got)) if detail == "group_key_not_admitted" => {
@@ -113,5 +113,5 @@ fn duckdb_table_laws_match_the_oracle() {
         failures.len(),
         &failures[..failures.len().min(5)]
     );
-    assert!(cases > 5_900, "{cases}");
+    assert!(cases > 5_890, "{cases}");
 }

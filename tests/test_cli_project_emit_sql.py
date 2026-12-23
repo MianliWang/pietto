@@ -2349,7 +2349,7 @@ def _reasons(tmp_path: Path, name: str, contract: dict[str, Any]) -> tuple[int, 
 REASONS_REFUSED = """
 query compared:
     from items
-    where amount >= 5
+    where amount >= price
     select id
 
 query joined_forms:
@@ -2377,11 +2377,12 @@ def test_a_refused_form_is_named_at_its_place_with_the_way_past_it(
         1,
         "pietto.sql-emission.v1 BLOCKED\n"
         "blocker PIE-B1003 UNSUPPORTED_RULE: comparison_types_not_admitted (main.pietto:51:5)\n"
-        "  hint: Compare two values of one type and carrier. A Date or Timestamp also"
-        " compares with the other of the two and with a Text literal that writes its"
-        ' value in full, such as "2024-03-01" or "2024-03-01 12:30:00". In place of'
-        " any other Text or number literal beside a Date or Decimal field, read a"
-        " header parameter of the field's type, such as `query q(since: Date):` with"
+        "  hint: Compare two values of one type and carrier, or a Decimal with an Int. A"
+        " Date or Timestamp also compares with the other of the two and with a Text"
+        ' literal that writes its value in full, such as "2024-03-01" or "2024-03-01'
+        ' 12:30:00". In place of any other Text literal, or a number with a decimal'
+        " point, beside a Date or Decimal field, read a header parameter of the field's"
+        " type, such as `query q(since: Date):` with"
         f" `where shipped >= since`; otherwise, {probe.SINGLE_FILE}.\n",
     )
     arguments[8] = "joined_forms"

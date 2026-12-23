@@ -257,6 +257,7 @@ pub fn render_sqlite_relation(relation: &RelationIR, sources: &Sources) -> SqlRe
     let target = JoinTarget {
         name: "SQLite",
         render: &|expression| statement.condition(expression, false, None),
+        equality: None,
         error: |message| sqlite_error(message),
         // SQLite takes a NULL where it takes a Boolean.
         refuse_condition: |_| Ok(()),

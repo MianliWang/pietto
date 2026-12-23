@@ -5,8 +5,6 @@ import pytest
 from _pietto_semantic_public import Checked, checked, output_types, relation, run, sql
 from _pietto_semantic_messages import aggregate_argument, decimal_division, staging
 
-_FORBIDDEN_PUBLIC_OUTPUT_TOKENS = ("DECIMAL(", "NUMERIC(", "precision", "scale")
-
 
 def test_decimal_precision_scale_direct_aggregates_remain_logical_decimal() -> None:
     source = _source(
@@ -80,16 +78,25 @@ def test_decimal_precision_scale_aggregate_expressions_preserve_existing_boundar
         ),
     ]
     text = "\n".join(sql(source).values())
-    assert 'SUM(("amount" + "tax")) AS "decimal_total"' in text
+    assert (
+        'CAST(SUM(("amount" + "tax")) AS pg_catalog.numeric(32, 2)) AS "decimal_total"'
+        in text
+    )
     assert 'AVG(("amount" - "tax")) AS "decimal_average"' in text
 
 
-def test_decimal_precision_scale_sql_output_remains_logical_and_unparameterized() -> (
-    None
-):
-    for connector, dialect in (
-        ("postgres.table", "postgres"),
-        ("mysql.table", "mysql"),
+def test_only_a_sum_converts_to_the_digits_of_its_type() -> None:
+    for connector, dialect, total in (
+        (
+            "postgres.table",
+            "postgres",
+            'CAST(SUM("amount") AS pg_catalog.numeric(31, 2)) AS "total"',
+        ),
+        (
+            "mysql.table",
+            "mysql",
+            "CAST(SUM(`amount`) AS DECIMAL(31, 2)) AS `total`",
+        ),
     ):
         artifacts = sql(
             _source(
@@ -105,8 +112,10 @@ def test_decimal_precision_scale_sql_output_remains_logical_and_unparameterized(
             dialect,
         )
 
-        assert artifacts
-        _assert_public_text_has_no_precision_scale("\n".join(artifacts.values()))
+        # An average has the target's own digits until the language gives it some.
+        text = "\n".join(artifacts.values())
+        assert total in text
+        assert text.count("CAST(") == 1
 
 
 def test_decimal_precision_scale_alias_aggregate_arguments_read_as_decimal() -> None:
@@ -124,20 +133,21 @@ def test_decimal_precision_scale_alias_aggregate_arguments_read_as_decimal() -> 
             "postgres.table",
             "postgres",
             "SELECT\n"
-            '    SUM("money") AS "alias_total",\n'
+            '    CAST(SUM("money") AS pg_catalog.numeric(31, 2)) AS "alias_total",\n'
             '    AVG("money") AS "alias_average",\n'
             '    MAX("money") AS "alias_largest",\n'
-            '    SUM(("money" + "amount")) AS "alias_mixed"\n'
+            '    CAST(SUM(("money" + "amount")) AS pg_catalog.numeric(32, 2))'
+            ' AS "alias_mixed"\n'
             'FROM "orders"',
         ),
         (
             "mysql.table",
             "mysql",
             "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
-            "    SUM(`money`) AS `alias_total`,\n"
+            "    CAST(SUM(`money`) AS DECIMAL(31, 2)) AS `alias_total`,\n"
             "    AVG(`money`) AS `alias_average`,\n"
             "    MAX(`money`) AS `alias_largest`,\n"
-            "    SUM((`money` + `amount`)) AS `alias_mixed`\n"
+            "    CAST(SUM((`money` + `amount`)) AS DECIMAL(32, 2)) AS `alias_mixed`\n"
             "FROM `orders`",
         ),
     ):
@@ -150,7 +160,6 @@ def test_decimal_precision_scale_alias_aggregate_arguments_read_as_decimal() -> 
             for name in ("alias_total", "alias_average", "alias_largest", "alias_mixed")
         }
         assert list(sql(source, dialect).values()) == [expected]
-        _assert_public_text_has_no_precision_scale(expected)
 
 
 @pytest.mark.parametrize(
@@ -239,8 +248,3 @@ def _errors(result: Checked) -> list[tuple[str, str]]:
         for diagnostic in result.diagnostics
         if diagnostic.severity == "error"
     ]
-
-
-def _assert_public_text_has_no_precision_scale(text: str) -> None:
-    for token in _FORBIDDEN_PUBLIC_OUTPUT_TOKENS:
-        assert token not in text

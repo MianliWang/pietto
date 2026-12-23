@@ -49,6 +49,9 @@ pub fn _join_condition(w: &mut _Writer<'_>, unit: &JoinBody) -> Raises<()> {
         let zeroed = (w.place.read || w.place.over_stored)
             && w.family() == "mysql"
             && item.left.realization().tag == "Float";
+        let sides = [item.left.realization(), item.right.realization()];
+        let casts = rows::equality_types(w.family(), &[sides[0], sides[1]])
+            .map_err(|_| unrenderable("JOIN equality types"))?;
         w.syntax("(", "equality_open", &reference)?;
         for (index, (scope, port, read)) in [
             (&item.left_scope, &item.left_port, &item.left),
@@ -63,15 +66,17 @@ pub fn _join_condition(w: &mut _Writer<'_>, unit: &JoinBody) -> Raises<()> {
             let scope = scope
                 .as_ref()
                 .ok_or_else(|| unrenderable("JOIN equality scope"))?;
-            w.char_open(read.char_source(), &reference)?;
-            w.identifier(&scope.name, "equality_scope", &Subject::from(port))?;
-            w.syntax(".", "equality_qualifier", &reference)?;
-            w.identifier(
-                &read.name,
-                "equality_column",
-                &Subject::from(&read.terminal),
-            )?;
-            w.char_close(read.char_source(), &reference)?;
+            w.equality_side(casts[index], &reference, |w| {
+                w.char_open(read.char_source(), &reference)?;
+                w.identifier(&scope.name, "equality_scope", &Subject::from(port))?;
+                w.syntax(".", "equality_qualifier", &reference)?;
+                w.identifier(
+                    &read.name,
+                    "equality_column",
+                    &Subject::from(&read.terminal),
+                )?;
+                w.char_close(read.char_source(), &reference)
+            })?;
             w.canonical_zero(zeroed, &reference)?;
         }
         w.syntax(")", "equality_close", &reference)?;

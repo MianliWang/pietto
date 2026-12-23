@@ -367,6 +367,7 @@ impl CompletionPort for Stub {
         tag: &str,
         nullable: &BoolOrStr,
         values: &[Arc<Realization>],
+        static_values: &[Option<(String, PyValue)>],
     ) -> RowResolved {
         Ok(dummy())
     }

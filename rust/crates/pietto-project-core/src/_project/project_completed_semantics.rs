@@ -3816,6 +3816,44 @@ pub fn compiled_literals(
         .collect()
 }
 
+/// The one type of `arguments`: their own where they agree, and Decimal for Decimals and Ints.
+fn _common_type(
+    arguments: &[Arc<pietto_semantic::semantic::model::ValueType>],
+) -> Option<&Arc<pietto_semantic::semantic::model::ResolvedType>> {
+    let first = &arguments.first()?.resolved_type;
+    if arguments.iter().all(|item| item.resolved_type == *first) {
+        return Some(first);
+    }
+    let numbers = (arguments.iter())
+        .all(|item| ["Decimal", "Int"].contains(&item.resolved_type.name.as_str()));
+    (arguments.iter().map(|item| &item.resolved_type))
+        .find(|item| numbers && item.name == "Decimal")
+}
+
+/// The type and value of each Int or Text literal among the operands of a call or a branch: for a
+/// conditional, `coalesce` or `nullif`, whose Decimal type counts its digits, of one that is
+/// written there; for any other function also of a `let`.
+fn _static_values(
+    records: &_CompiledRecords,
+    operands: &[impl std::borrow::Borrow<Address>],
+    facts: &[impl AsRef<CompiledScalarFact>],
+    token: &str,
+) -> _Compiled<Vec<Option<(String, crate::ports::PyValue)>>> {
+    use crate::ports::PyValue;
+    let named = !matches!(token, "if_else" | "coalesce" | "nullif");
+    (operands.iter().zip(facts))
+        .map(|(operand, fact)| {
+            let fact = fact.as_ref();
+            let literal =
+                fact.origin == "literal" && matches!(fact.value, PyValue::Int(_) | PyValue::Str(_));
+            let read = literal && (named || _compiled_written_literal(records, operand.borrow())?);
+            Ok(read.then(|| {
+                let tag = fact.value_type.resolved_type.name.clone();
+                (tag, fact.value.clone())
+            }))
+        })
+        .collect()
+}
 /// py: `_project/project_completed_semantics.py:2450`
 #[derive(Debug)]
 pub struct CompiledScalarFact {
@@ -3959,6 +3997,7 @@ pub fn _captured(
             resolved_type: Arc::clone(&typed.resolved_type),
             nullability,
             kind: ValueTypeKind::Known,
+            digits: Default::default(),
         }),
         realized.map(|realized| {
             Arc::new(crate::ports::Realization {
@@ -4013,6 +4052,7 @@ pub fn compiled_nested_value() -> Arc<pietto_semantic::semantic::model::ValueTyp
         }),
         nullability: EffectiveNullability::NonNull,
         kind: ValueTypeKind::Known,
+        digits: Default::default(),
     })
 }
 
@@ -4224,15 +4264,17 @@ pub fn _null_arithmetic_type(
             resolved_type: Arc::clone(&typed.resolved_type),
             nullability: EffectiveNullability::Nullable,
             kind: ValueTypeKind::Known,
+            digits: Default::default(),
         });
     }
     Arc::clone(typed)
 }
 
-/// py: `_project/project_completed_semantics.py:2663`. The operand a static Float fold reads,
-/// as emission and plain verification read it: a direct, possibly signed, literal, never a let
-/// or port read, whose fact carries its literal's origin and value.
-pub fn _compiled_float_literal(records: &_CompiledRecords, address: &Address) -> _Compiled<bool> {
+/// py: `_project/project_completed_semantics.py:2663`. The operand a static Float fold reads, and
+/// one that has the digits it writes beside a Decimal, as emission and plain verification read
+/// them: a direct, possibly signed, literal, never a let or port read, whose fact carries its
+/// literal's origin and value.
+pub fn _compiled_written_literal(records: &_CompiledRecords, address: &Address) -> _Compiled<bool> {
     let mut record = _compiled_at(records, address)?;
     while record.address.kind == "operation" && {
         let operator = record.get("operator")?;
@@ -4296,7 +4338,7 @@ fn compiled_repeatable(
         .collect::<_Compiled<Vec<_>>>()?;
     // A signed literal is an operation here and a literal to emission.
     let computed = match operands[..] {
-        [operand] => operand.kind == "operation" && !_compiled_float_literal(records, operand)?,
+        [operand] => operand.kind == "operation" && !_compiled_written_literal(records, operand)?,
         _ => false,
     };
     let copying = role == "scalar_call" && token == "round" && computed;
@@ -5146,6 +5188,7 @@ fn _value_type(
         }),
         nullability,
         kind: ValueTypeKind::Known,
+        digits: Default::default(),
     })
 }
 
@@ -5158,6 +5201,7 @@ fn _retyped(
         resolved_type: Arc::clone(resolved_type),
         nullability,
         kind: pietto_semantic::semantic::model::ValueTypeKind::Known,
+        digits: Default::default(),
     })
 }
 
@@ -6606,21 +6650,17 @@ pub fn derive_compiled_semantics(
                         .find_map(|problem| problem.map(str::to_owned));
                     result = bool_type(EffectiveNullability::Unknown);
                 } else if role == "conditional" && n == 3 {
-                    let branches = (&arguments[0], &arguments[2]);
-                    if !(arguments[1].resolved_type.name == "Bool"
-                        && branches.0.resolved_type == branches.1.resolved_type)
-                    {
+                    let branches = [arguments[0].clone(), arguments[2].clone()];
+                    let common = _common_type(&branches);
+                    if arguments[1].resolved_type.name != "Bool" || common.is_none() {
                         error = Some("conditional operands".to_owned());
                     }
                     result = _retyped(
-                        &branches.0.resolved_type,
-                        _widest([branches.0.nullability, branches.1.nullability])?,
+                        common.unwrap_or(&branches[0].resolved_type),
+                        _widest([branches[0].nullability, branches[1].nullability])?,
                     );
                 } else if role == "membership" && n > 0 {
-                    if !arguments
-                        .iter()
-                        .all(|item| item.resolved_type == arguments[0].resolved_type)
-                    {
+                    if _common_type(&arguments).is_none() {
                         error = Some("membership operands".to_owned());
                     }
                     result = bool_type(if n == 1 {
@@ -6692,20 +6732,8 @@ pub fn derive_compiled_semantics(
                         .collect::<_Compiled<Vec<_>>>()?;
                     let nullable = port.nullability(typed.nullability);
                     let tag = typed.resolved_type.name.as_str();
+                    let static_values = _static_values(records, &operands, &input_facts, token)?;
                     let resolved: crate::ports::RowResolved = if role == "scalar_call" {
-                        let static_values: Vec<Option<(String, PyValue)>> = input_facts
-                            .iter()
-                            .map(|fact| {
-                                (fact.origin == "literal"
-                                    && matches!(fact.value, PyValue::Int(_) | PyValue::Str(_)))
-                                .then(|| {
-                                    (
-                                        fact.value_type.resolved_type.name.clone(),
-                                        fact.value.clone(),
-                                    )
-                                })
-                            })
-                            .collect();
                         port.resolved_scalar_call_realization(
                             family,
                             token,
@@ -6717,7 +6745,13 @@ pub fn derive_compiled_semantics(
                             mysql_checked.contains(&*r),
                         )
                     } else if role == "conditional" {
-                        port.resolved_conditional_realization(family, tag, &nullable, &inputs)
+                        port.resolved_conditional_realization(
+                            family,
+                            tag,
+                            &nullable,
+                            &inputs,
+                            &static_values,
+                        )
                     } else if role == "membership" {
                         port.resolved_membership_realization(family, tag, &nullable, &inputs)
                     } else if role == "cast" {
@@ -6728,7 +6762,7 @@ pub fn derive_compiled_semantics(
                         Ok(port._bool(family, &nullable))
                     } else if role == "binary" {
                         let mut origins = Vec::new();
-                        for item in &input_facts {
+                        for (operand, item) in operands.iter().zip(&input_facts) {
                             let name = item.value_type.resolved_type.name.as_str();
                             let computed = matches!(family, "postgres" | "mysql")
                                 && ["read", "port", "operation"]
@@ -6741,10 +6775,10 @@ pub fn derive_compiled_semantics(
                                 port.proven_int_bounds(realization).is_some()
                             };
                             origins.push(
-                                if name == "Decimal"
-                                    && (item.origin == "field"
-                                        || computed
-                                            && item.realization.as_ref().is_some_and(decimal))
+                                if name == "Decimal" && item.origin == "field" {
+                                    Some("decimal_column")
+                                } else if name == "Decimal"
+                                    && (computed && item.realization.as_ref().is_some_and(decimal))
                                 {
                                     Some("decimal")
                                 } else if name == "Decimal" && item.origin == "parameter" {
@@ -6752,6 +6786,7 @@ pub fn derive_compiled_semantics(
                                 } else if name == "Int"
                                     && item.origin == "literal"
                                     && matches!(item.value, PyValue::Int(_))
+                                    && _compiled_written_literal(records, operand)?
                                 {
                                     Some("int_literal")
                                 } else if name == "Int"
@@ -6771,7 +6806,7 @@ pub fn derive_compiled_semantics(
                         let mut floats = Vec::new();
                         for (child, item) in operands.iter().zip(&input_facts) {
                             match item.value {
-                                _ if !_compiled_float_literal(records, child)? => break,
+                                _ if !_compiled_written_literal(records, child)? => break,
                                 PyValue::Float(number) if number.is_finite() => floats.push(number),
                                 _ => break,
                             }
@@ -7002,11 +7037,8 @@ fn _scalar_call_type(
         result = bool_type(EffectiveNullability::NonNull);
     } else if token == "coalesce" || token == "nullif" {
         let arity = if token == "coalesce" { n >= 2 } else { n == 2 };
-        if !(arity
-            && arguments
-                .iter()
-                .all(|item| item.resolved_type == arguments[0].resolved_type))
-        {
+        let common = _common_type(arguments);
+        if !arity || common.is_none() {
             error = Some("common call operands".to_owned());
         }
         let any = |wanted| arguments.iter().any(|item| item.nullability == wanted);
@@ -7029,7 +7061,7 @@ fn _scalar_call_type(
             }
         };
         let first = arguments.first().ok_or(SchemaError::Python("IndexError"))?;
-        result = _retyped(&first.resolved_type, nullability);
+        result = _retyped(common.unwrap_or(&first.resolved_type), nullability);
     } else {
         use pietto_semantic::semantic::catalog::CIVIL_DATE_PART_NAMES;
         let civil_part = CIVIL_DATE_PART_NAMES.contains(&token);
@@ -8437,21 +8469,17 @@ pub fn verify_compiled_semantics(
                         .map(str::to_owned);
                     result = bool_type(EffectiveNullability::Unknown);
                 } else if role == "conditional" && n == 3 {
-                    let branches = (&arguments[0], &arguments[2]);
-                    if !(arguments[1].resolved_type.name == "Bool"
-                        && branches.0.resolved_type == branches.1.resolved_type)
-                    {
+                    let branches = [arguments[0].clone(), arguments[2].clone()];
+                    let common = _common_type(&branches);
+                    if arguments[1].resolved_type.name != "Bool" || common.is_none() {
                         problem = Some("conditional operands".to_owned());
                     }
                     result = _retyped(
-                        &branches.0.resolved_type,
-                        _widest([branches.0.nullability, branches.1.nullability])?,
+                        common.unwrap_or(&branches[0].resolved_type),
+                        _widest([branches[0].nullability, branches[1].nullability])?,
                     );
                 } else if role == "membership" && n > 0 {
-                    if !arguments
-                        .iter()
-                        .all(|item| item.resolved_type == arguments[0].resolved_type)
-                    {
+                    if _common_type(&arguments).is_none() {
                         problem = Some("membership operands".to_owned());
                     }
                     result = bool_type(if n == 1 {
@@ -8540,19 +8568,7 @@ pub fn verify_compiled_semantics(
                     let nullable = port.nullability(typed.nullability);
                     let tag = typed.resolved_type.name.as_str();
                     if role == "scalar_call" {
-                        let static_values: Vec<Option<(String, PyValue)>> = inputs
-                            .iter()
-                            .map(|item| {
-                                (item.origin == "literal"
-                                    && matches!(item.value, PyValue::Int(_) | PyValue::Str(_)))
-                                .then(|| {
-                                    (
-                                        item.value_type.resolved_type.name.clone(),
-                                        item.value.clone(),
-                                    )
-                                })
-                            })
-                            .collect();
+                        let static_values = _static_values(records, &children, &inputs, token)?;
                         Some(domain(port.resolved_scalar_call_realization(
                             family,
                             token,
@@ -8564,11 +8580,13 @@ pub fn verify_compiled_semantics(
                             mysql_checked.contains(&current),
                         ))?)
                     } else if role == "conditional" {
+                        let static_values = _static_values(records, &children, &inputs, token)?;
                         Some(domain(port.resolved_conditional_realization(
                             family,
                             tag,
                             &nullable,
                             &required()?,
+                            &static_values,
                         ))?)
                     } else if role == "membership" {
                         Some(domain(port.resolved_membership_realization(
@@ -8614,21 +8632,19 @@ pub fn verify_compiled_semantics(
                         Some(Arc::new(_described_realization(tag, &expected, proven)?))
                     } else {
                         let mut origins = Vec::new();
-                        for item in &inputs {
+                        for (operand, item) in children.iter().zip(&inputs) {
                             let name = item.value_type.resolved_type.name.as_str();
                             let computed = matches!(family, "postgres" | "mysql")
                                 && ["read", "port", "operation"]
                                     .contains(&item.address.kind.as_str());
                             origins.push(
-                                if name == "Decimal"
-                                    && (item.origin == "field"
-                                        || computed
-                                            && item.realization.as_ref().is_some_and(
-                                                |realization| {
-                                                    port._decimal_parameters(family, realization)
-                                                        .is_some()
-                                                },
-                                            ))
+                                if name == "Decimal" && item.origin == "field" {
+                                    Some("decimal_column")
+                                } else if name == "Decimal"
+                                    && (computed
+                                        && item.realization.as_ref().is_some_and(|realization| {
+                                            port._decimal_parameters(family, realization).is_some()
+                                        }))
                                 {
                                     Some("decimal")
                                 } else if name == "Decimal" && item.origin == "parameter" {
@@ -8636,6 +8652,7 @@ pub fn verify_compiled_semantics(
                                 } else if name == "Int"
                                     && item.origin == "literal"
                                     && matches!(item.value, PyValue::Int(_))
+                                    && _compiled_written_literal(records, operand)?
                                 {
                                     Some("int_literal")
                                 } else if name == "Int"
@@ -8659,7 +8676,7 @@ pub fn verify_compiled_semantics(
                         let mut floats = Some(Vec::new());
                         for (child, item) in children.iter().zip(&inputs) {
                             match item.value {
-                                _ if !_compiled_float_literal(records, child)? => {
+                                _ if !_compiled_written_literal(records, child)? => {
                                     floats = None;
                                     break;
                                 }
@@ -8928,8 +8945,8 @@ mod tests {
             };
             records.insert(Arc::new(leaf), Arc::new(record));
         }
-        assert!(_compiled_float_literal(&records, &address("operation", 1)).unwrap());
-        assert!(!_compiled_float_literal(&records, &address("operation", 2)).unwrap());
+        assert!(_compiled_written_literal(&records, &address("operation", 1)).unwrap());
+        assert!(!_compiled_written_literal(&records, &address("operation", 2)).unwrap());
         let call = |role: &str, token: &str, operand: Address| Record {
             values: vec![
                 Value::Tuple(vec![Value::Str(role.into()), Value::Str(token.into())]),

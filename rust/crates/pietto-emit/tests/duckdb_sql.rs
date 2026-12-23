@@ -178,6 +178,7 @@ fn select(v: &Value) -> d::DuckDBSelect {
                         Value::Null => None,
                         a => Some(Arc::new(d::DuckDBComputed {
                             decimal_inputs: Vec::new(),
+                            digits: None,
                             operator: s(get(a, "op")),
                             operands: arr(get(a, "operands")).iter().map(term).collect(),
                             tag: s(get(a, "tag")),

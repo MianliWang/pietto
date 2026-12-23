@@ -74,6 +74,11 @@ pub fn _check_source(
                     nullability: type_nullability[&field.type_expr],
                     definition: Some(field_id),
                     elements: None,
+                    digits: crate::semantic::analyzer::declared_digits(
+                        ast,
+                        field.type_expr,
+                        type_resolutions,
+                    ),
                 }),
             );
         }

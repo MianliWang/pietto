@@ -159,6 +159,7 @@ pub fn dec_TypeRefIR(v: &V) -> TypeRefIR {
         kind: (|v| en(TypeKindIR::ALL, TypeKindIR::value, v))(get(v, "kind")),
         canonical_kind: (|v| en(TypeKindIR::ALL, TypeKindIR::value, v))(get(v, "canonical_kind")),
         nullability: (|v| en(NullabilityIR::ALL, NullabilityIR::value, v))(get(v, "nullability")),
+        digits: Default::default(),
     }
 }
 

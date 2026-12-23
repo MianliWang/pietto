@@ -2140,6 +2140,7 @@ pub fn resolved_result_type(
         }),
         nullability: nullable.value,
         kind: ValueTypeKind::Known,
+        digits: Default::default(),
     }))
 }
 

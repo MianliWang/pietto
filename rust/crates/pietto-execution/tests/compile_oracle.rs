@@ -177,6 +177,10 @@ fn duckdb_expectations(input: &str, want: &mut Vec<(&str, Json)>) {
             "b6d6f032c66cd1479f86ca2a39f8c803ca09c2d161819be73a0631eca7df16bf"
         }
         "C24/mixed-forward" => "3b1dd95092fbc0bc23799f6668cb90797dc2ea5cb9bf766048a9829f9fd585c3",
+        // The refusal names the comparison itself, not its `where`.
+        "C23/wide-decimal-forward" => {
+            "619207d26d22fa030ebf7c8f16f5a3a2eb2c81fe3d055c78218d4ce3b8103308"
+        }
         "C23/sum-decimal-forward" => {
             "58e2e826d602ed4e1483b2ab7aed9bd04eaf02b9b850e70806a90ee5e87db649"
         }
@@ -187,10 +191,10 @@ fn duckdb_expectations(input: &str, want: &mut Vec<(&str, Json)>) {
             "d4eee773b6f1f37a371b41be6de57a688414da6f85443d56aa4fdd0b4bd961a4"
         }
         "C26/right-join-nul-forward" => {
-            "9c09e1c73f99e8f450739be884776cbac5605827241d102e324f172d844bf07b"
+            "d17a39a5135c4bcfef3dc1056a08b82fc70a91a7025a0d1f86f7bf9ca99e255c"
         }
         "C26/right-join-parameter-forward" => {
-            "c3390004ca5d26337289cdc18ce08a9923496d63f379cdac95ca2dd8caf468c4"
+            "4ef367a9967a1aa617bc5e224c0d7df881f263268b67146c264932c9c9db683c"
         }
         _ => return,
     };
@@ -224,6 +228,10 @@ fn duckdb_expectations(input: &str, want: &mut Vec<(&str, Json)>) {
                 "Date and Timestamp fields",
                 "Date, Timestamp, UUID, Bytes and Json fields",
             )
+            .replace(
+                "filter_predicate_not_admitted (main.pietto:12:5)",
+                "filter_predicate_not_admitted (main.pietto:12:11)",
+            )
         } else if cell.starts_with("C26/") {
             text.replace(
                 "by inner or left joins on",
@@ -232,8 +240,8 @@ fn duckdb_expectations(input: &str, want: &mut Vec<(&str, Json)>) {
             .replace(
                 "right, full and cross joins, other on conditions, Decimal join keys, windows, \
                  qualify, distinct, set operations, relation lets and derived sources are not available on DuckDB",
-                "asof joins take a backward time test and optional equality keys. Use matching Decimal \
-                 precision and scale for join keys. Try simple projections in each block of a window, \
+                "asof joins take a backward time test and optional equality keys, of matching Decimal \
+                 precision and scale. Try simple projections in each block of a window, \
                  set operation or derived relation",
             )
         } else {

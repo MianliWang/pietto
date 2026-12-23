@@ -10,8 +10,11 @@ use pietto_ir::ir::model::{
     WindowFrameBoundIR, WindowFrameBoundKindIR, WindowFrameIR, WindowFrameUnitIR,
     WindowFunctionRoleIR, WindowOrderItemIR, aggregate_call_contract,
 };
+use pietto_semantic::semantic::decimal_types::DecimalType;
 
+use crate::sql::decimals;
 use crate::sql::failures::DATE_OUT_OF_RANGE;
+use crate::sql::relations::is_window;
 use crate::sql::render::{
     self, EXPRESSION_OVER_LIMIT, SqlError, SqlResultOf, quote_identifier,
     quote_qualified_identifier, render_literal, value_error,
@@ -239,11 +242,37 @@ pub fn expression_uses_qualified_field(expression: &ExpressionIR) -> bool {
 
 /// py: `sql/expressions.py:240`
 pub fn _render_expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String> {
-    render::expression(over_limit, || expression_sql(expression, nested))
+    render::expression(over_limit, || match decimals::checked(expression) {
+        // numeric arithmetic is exact, and this CAST fails where the value does not fit.
+        Some(digits) if !is_window(expression) => {
+            Ok(numeric_cast(&expression_sql(expression, false)?, digits))
+        }
+        _ => expression_sql(expression, nested),
+    })
 }
 
 fn over_limit() -> SqlError {
     value_error(EXPRESSION_OVER_LIMIT)
+}
+
+fn numeric_cast(sql: &str, digits: DecimalType) -> String {
+    let DecimalType { precision, scale } = digits;
+    format!("CAST({sql} AS pg_catalog.numeric({precision}, {scale}))")
+}
+
+/// The SQL of an output column: a computed Decimal has its Pietto type, which the arithmetic,
+/// the CASE and the SUM that PostgreSQL computes it with do not give it.
+pub(crate) fn output_sql(expression: &ExpressionIR, sql: String) -> String {
+    match decimals::output_type(expression) {
+        Some(digits) if !converted(expression) => numeric_cast(&sql, digits),
+        _ => sql,
+    }
+}
+
+/// Whether `_render_expression_sql` already converts a value: a window call is an output column
+/// alone, which `output_sql` converts.
+fn converted(expression: &ExpressionIR) -> bool {
+    !is_window(expression) && decimals::checked(expression).is_some()
 }
 
 fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String> {

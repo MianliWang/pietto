@@ -52,6 +52,7 @@ use crate::semantic::catalog::{
     is_builtin_function_name,
 };
 use crate::semantic::constructor_calls::written_extremum;
+use crate::semantic::decimal_types::{self, DecimalType, Digits, TooFine};
 use crate::semantic::model::{
     EffectiveNullability, ResolvedType, RowField, RowSchema, TypeKind, ValueType, ValueTypeKind,
 };
@@ -110,6 +111,7 @@ pub static _UNKNOWN_VALUE_TYPE: LazyLock<Arc<ValueType>> = LazyLock::new(|| {
         }),
         nullability: EffectiveNullability::Unknown,
         kind: ValueTypeKind::Unknown,
+        digits: Default::default(),
     })
 });
 
@@ -3221,6 +3223,7 @@ pub fn _callable_row_schema(
                 nullability: type_nullability[&parameter.r#type],
                 definition: None,
                 elements: None,
+                digits: Default::default(),
             }),
         );
     }
@@ -3252,6 +3255,11 @@ pub fn _shape_row_schema(
                 nullability: type_nullability[&node.type_expr],
                 definition: Some(field),
                 elements: None,
+                digits: crate::semantic::analyzer::declared_digits(
+                    ast,
+                    node.type_expr,
+                    type_resolutions,
+                ),
             }),
         );
     }
@@ -3910,6 +3918,7 @@ pub fn resolved_unary_value_type(
             resolved_type: operand_type.resolved_type.clone(),
             nullability: operand_type.nullability,
             kind: ValueTypeKind::Known,
+            digits: operand_type.digits,
         })
     };
     if operator == "not" {
@@ -4000,7 +4009,7 @@ pub fn _conditional_value_type(
         value_types,
         type_expansions,
         &[when_true_null, when_false_null],
-        false,
+        true,
     ) {
         when_true_type = branch_types[0].clone();
         when_false_type = branch_types[1].clone();
@@ -4051,7 +4060,7 @@ pub fn _conditional_value_type(
             let expected = _number_misfit(
                 ast,
                 &|types: &[Arc<ValueType>]| {
-                    if _shared_canonical_type(ast, types, type_expansions).is_some() {
+                    if _membership_canonical_type(ast, types, type_expansions).is_some() {
                         None
                     } else {
                         Some("same canonical branch types".to_owned())
@@ -4078,16 +4087,13 @@ pub fn _conditional_value_type(
         ));
         return unknown();
     }
-    let mut canonical = _shared_canonical_type(
-        ast,
-        &[when_true_type.clone(), when_false_type.clone()],
-        type_expansions,
-    );
+    let branches = [when_true_type.clone(), when_false_type.clone()];
+    let mut canonical = _membership_canonical_type(ast, &branches, type_expansions);
     if canonical.is_none() {
         canonical = _null_number_type(
             ast,
             &[node.when_true, node.when_false],
-            &[when_true_type.clone(), when_false_type.clone()],
+            &branches,
             row_schema,
             cx.bare_value_expressions,
             type_expansions,
@@ -4113,6 +4119,13 @@ pub fn _conditional_value_type(
         return unknown();
     };
     Arc::new(ValueType {
+        digits: _branch_digits(
+            ast,
+            &canonical,
+            &[node.when_true, node.when_false],
+            &branches,
+            type_expansions,
+        ),
         resolved_type: canonical,
         nullability: _join_nullability(&[when_true_type.nullability, when_false_type.nullability]),
         kind: ValueTypeKind::Known,
@@ -4514,6 +4527,27 @@ pub fn _binary_value_type(
             _ => _invalid_operator_operands_diagnostic(ast, whole, &expected),
         });
     }
+    if _is_builtin(&result, "Decimal") {
+        // A null operand adds no digit.
+        let digits = |operand: Expr, operand_type: &ValueType| {
+            if operand_type.kind == ValueTypeKind::Unknown {
+                return _reads_null_literal(ast, &[operand], row_schema, lets, false)
+                    .then_some(decimal_types::NULL);
+            }
+            _operand_digits(ast, operand, operand_type, type_expansions)
+        };
+        let typed = digits(node.left, &left_type)
+            .zip(digits(node.right, &right_type))
+            .and_then(|(left, right)| decimal_types::arithmetic(operator, left, right));
+        let digits = match typed.transpose() {
+            Ok(typed) => typed.map(|typed| typed.digits),
+            Err(fine) => {
+                diagnostics.push(_too_fine_diagnostic(ast, whole, fine));
+                None
+            }
+        };
+        return _with_digits(result, Digits(digits));
+    }
     result
 }
 
@@ -4562,6 +4596,7 @@ pub fn _canonical_value_type(
         resolved_type: canonical,
         nullability: value_type.nullability,
         kind: ValueTypeKind::Known,
+        digits: value_type.digits,
     })
 }
 
@@ -5031,6 +5066,7 @@ pub fn _membership_text_literal_types(
                     resolved_type: target.resolved_type.clone(),
                     nullability: value_type.nullability,
                     kind: ValueTypeKind::Known,
+                    digits: value_type.digits,
                 })
             } else {
                 value_type.clone()
@@ -5271,7 +5307,7 @@ pub fn _call_value_type(
             value_types,
             type_expansions,
             &nulls,
-            false,
+            true,
         );
         let Some(contextual) = contextual else {
             // Beside an argument of unknown type the arguments of known type
@@ -5300,7 +5336,7 @@ pub fn _call_value_type(
         };
         argument_types = contextual;
         let null_number = if argument_types.len() < 2
-            || _shared_canonical_type(ast, &argument_types, type_expansions).is_some()
+            || _membership_canonical_type(ast, &argument_types, type_expansions).is_some()
         {
             None
         } else {
@@ -5312,7 +5348,7 @@ pub fn _call_value_type(
                 cx.bare_value_expressions,
                 type_expansions,
                 false,
-                Some(&_shared_canonical_type),
+                Some(&_membership_canonical_type),
             )
         };
         if let Some(null_number) = null_number {
@@ -5665,6 +5701,9 @@ pub fn _call_value_type(
             }
         }
     }
+    let kept = Digits((argument_types.first()).and_then(|argument| {
+        (argument.digits.0).filter(|digits| function_name == "abs" && digits.precision > 0)
+    }));
     if explained
         && argument_types
             .iter()
@@ -5709,7 +5748,10 @@ pub fn _call_value_type(
         .iter()
         .map(|argument_type| argument_type.nullability)
         .collect();
-    _builtin_value_type(&signature.return_type, _join_nullability(&nullabilities))
+    _with_digits(
+        _builtin_value_type(&signature.return_type, _join_nullability(&nullabilities)),
+        kept,
+    )
 }
 
 /// The signature of `signature`'s function that a call with `argument_types` takes: a Timestamp
@@ -6342,6 +6384,7 @@ pub fn _null_number_type(
         resolved_type: widest.1.resolved_type.clone(),
         nullability: EffectiveNullability::Nullable,
         kind: ValueTypeKind::Known,
+        digits: Default::default(),
     }))
 }
 
@@ -6400,7 +6443,7 @@ pub fn _coalesce_value_type(
         ));
         return unknown();
     }
-    let Some(canonical) = _shared_canonical_type(ast, argument_types, type_expansions) else {
+    let Some(canonical) = _membership_canonical_type(ast, argument_types, type_expansions) else {
         diagnostics.push(_call_diagnostic(
             ast,
             expression,
@@ -6419,6 +6462,13 @@ pub fn _coalesce_value_type(
         EffectiveNullability::Nullable
     };
     Arc::new(ValueType {
+        digits: _branch_digits(
+            ast,
+            &canonical,
+            &ast.get(expression).arguments,
+            argument_types,
+            type_expansions,
+        ),
         resolved_type: canonical,
         nullability,
         kind: ValueTypeKind::Known,
@@ -6584,7 +6634,7 @@ pub fn _nullif_value_type(
         diagnostics.push(_wrong_arity_diagnostic(ast, expression, &_NULLIF_SIGNATURE));
         return unknown();
     }
-    let Some(canonical) = _shared_canonical_type(ast, argument_types, type_expansions) else {
+    let Some(canonical) = _membership_canonical_type(ast, argument_types, type_expansions) else {
         diagnostics.push(_call_diagnostic(
             ast,
             expression,
@@ -6595,6 +6645,13 @@ pub fn _nullif_value_type(
     };
     let left_nullability = argument_types[0].nullability;
     Arc::new(ValueType {
+        digits: _branch_digits(
+            ast,
+            &canonical,
+            &ast.get(expression).arguments,
+            argument_types,
+            type_expansions,
+        ),
         resolved_type: canonical,
         nullability: if left_nullability == EffectiveNullability::NonNull {
             EffectiveNullability::Nullable
@@ -6800,6 +6857,7 @@ pub fn _contextual_null_literal_type(resolved: &NullType) -> Arc<ValueType> {
         resolved_type,
         nullability: EffectiveNullability::Nullable,
         kind: ValueTypeKind::Known,
+        digits: Digits(Some(decimal_types::NULL)),
     })
 }
 
@@ -6896,6 +6954,7 @@ fn _contextual_null_literal_type_named(name: &str) -> Arc<ValueType> {
             .clone(),
         nullability: EffectiveNullability::Nullable,
         kind: ValueTypeKind::Known,
+        digits: Default::default(),
     })
 }
 
@@ -7143,14 +7202,24 @@ pub fn _round_value_type(
             return _builtin_value_type("Float", value.nullability);
         }
     } else if _is_canonical_builtin(ast, value, "Decimal", type_expansions) {
+        let rounded = |places: i128| {
+            // At most 30 places never pass the 38 that a computed value holds.
+            let digits = (value.digits.0)
+                .and_then(|digits| decimal_types::rounded(digits, places)?.ok())
+                .map(|rounded| rounded.digits);
+            _with_digits(
+                _builtin_value_type("Decimal", value.nullability),
+                Digits(digits),
+            )
+        };
         if argument_types.len() == 1 {
-            return _builtin_value_type("Decimal", value.nullability);
+            return rounded(0);
         }
         let scale = _static_literal(ast, ast.get(expression).arguments[1], lets);
         if let Some(StaticLiteral::Int(Some(scale))) = scale
             && (-30..=30).contains(&scale)
         {
-            return _builtin_value_type("Decimal", value.nullability);
+            return rounded(scale);
         }
     }
     // A value of unknown type, such as a refused aggregate, has nothing to
@@ -7549,6 +7618,89 @@ pub fn resolved_literal_value_type(value: &LiteralValue) -> Arc<ValueType> {
     _builtin_value_type(name, EffectiveNullability::NonNull)
 }
 
+/// `value_type` with other digits.
+#[must_use]
+pub fn _with_digits(value_type: Arc<ValueType>, digits: Digits) -> Arc<ValueType> {
+    let mut value_type = value_type;
+    Arc::make_mut(&mut value_type).digits = digits;
+    value_type
+}
+
+/// The digits of an `Int` literal written at `expression`, also under signs; None for every other
+/// value, one that a name reads included: the value of a constant or a `let` changes no type.
+#[must_use]
+pub fn written_digits(ast: &Ast, expression: Expr) -> Option<DecimalType> {
+    match expression {
+        Expr::LiteralExpr(literal) if !ast.reads_constant(literal) => {
+            match &ast.get(literal).value {
+                LiteralValue::Int(value) => {
+                    Some(decimal_types::int_literal(&value.decimal_unlimited()))
+                }
+                _ => None,
+            }
+        }
+        Expr::UnaryExpr(sign) if ast.get(sign).operator != "not" => {
+            written_digits(ast, ast.get(sign).operand)
+        }
+        _ => None,
+    }
+}
+
+/// The digits that `operand` of `value_type` has beside a Decimal: a Decimal's own, where they are
+/// known, and an `Int`'s.
+fn _operand_digits(
+    ast: &Ast,
+    operand: Expr,
+    value_type: &ValueType,
+    type_expansions: Option<&TypeExpansions>,
+) -> Option<DecimalType> {
+    if _is_canonical_builtin(ast, value_type, "Int", type_expansions) {
+        return Some(written_digits(ast, operand).unwrap_or(decimal_types::INT));
+    }
+    value_type.digits.0
+}
+
+/// The digits of one value of `branches`, whose common type is `resolved_type`.
+fn _branch_digits(
+    ast: &Ast,
+    resolved_type: &ResolvedType,
+    branches: &[Expr],
+    branch_types: &[Arc<ValueType>],
+    type_expansions: Option<&TypeExpansions>,
+) -> Digits {
+    let decimal = resolved_type.kind != TypeKind::Unknown
+        && branch_types
+            .iter()
+            .any(|branch| _is_canonical_builtin(ast, branch, "Decimal", type_expansions));
+    let digits = || -> Option<Vec<_>> {
+        (branches.iter().zip(branch_types))
+            .map(|(branch, branch_type)| {
+                _operand_digits(ast, *branch, branch_type, type_expansions)
+            })
+            .collect()
+    };
+    Digits(if decimal {
+        digits().map(|digits| decimal_types::branches(&digits).digits)
+    } else {
+        None
+    })
+}
+
+/// PIE-S2116: an operation whose exact value has more decimal places than a value can hold.
+fn _too_fine_diagnostic(ast: &Ast, expression: Expr, fine: TooFine) -> Arc<Diagnostic> {
+    Arc::new(Diagnostic::new(
+        "PIE-S2116",
+        Severity::Error,
+        format!(
+            "Invalid Decimal scale: the exact result needs {} decimal places; at most {}: round an \
+             operand first, round(x, n)",
+            fine.scale, fine.most
+        ),
+        _span_location(span_of(ast, expression)),
+        Some("round an operand first, round(x, n)".into()),
+    ))
+}
+
 /// py: `semantic/expressions.py:6236`
 pub fn _name_value_type(
     ast: &Ast,
@@ -7574,6 +7726,7 @@ pub fn _name_value_type(
             resolved_type: field.resolved_type.clone(),
             nullability: field.nullability,
             kind: ValueTypeKind::Known,
+            digits: field.digits,
         });
     }
     if let Some(value_type) = bare_value_types.and_then(|types| types.get(name)) {
@@ -7766,6 +7919,7 @@ pub fn _qualified_name_value_type(
         resolved_type: field.resolved_type.clone(),
         nullability: field.nullability,
         kind: ValueTypeKind::Known,
+        digits: field.digits,
     })
 }
 
@@ -7844,6 +7998,7 @@ pub fn _builtin_value_type(name: &str, nullability: EffectiveNullability) -> Arc
         }),
         nullability,
         kind: ValueTypeKind::Known,
+        digits: Default::default(),
     })
 }
 

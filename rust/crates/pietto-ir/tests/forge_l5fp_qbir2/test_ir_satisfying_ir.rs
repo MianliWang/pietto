@@ -39,6 +39,7 @@ fn builtin(name: &str, nullability: NullabilityIR) -> Arc<TypeRefIR> {
         kind: TypeKindIR::Builtin,
         canonical_kind: TypeKindIR::Builtin,
         nullability,
+        digits: Default::default(),
     })
 }
 

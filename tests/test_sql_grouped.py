@@ -565,7 +565,7 @@ def test_a_postgres_decimal_total_without_a_proof_emits_by_each_named_way(tmp_pa
     for name, text, precision in (
         ("sum", body.format("agg", "sum(amount * amount)"), 23),
         ("avg", body.format("agg", "avg(amount)"), 23),
-        ("wide", staged + body.format("priced", "sum(both)"), 24),
+        ("wide", body.format("agg", "sum(amount)"), 47),
     ):
         source, outcome = emitted(name, text, precision)
         (blocker,) = outcome["blockers"]
@@ -576,7 +576,8 @@ def test_a_postgres_decimal_total_without_a_proof_emits_by_each_named_way(tmp_pa
             f" {probe.SINGLE_FILE}."
         ) in blocker["suggestion"]
         assert probe.file_emits(source, "postgres"), name
-    _, outcome = emitted("staged", staged + body.format("priced", "sum(both)"), 23)
+    # A computed Decimal has at most 38 digits, whatever its operands declare.
+    _, outcome = emitted("staged", staged + body.format("priced", "sum(both)"), 24)
     assert outcome["status"] == "VERIFIED", outcome["blockers"]
 
 

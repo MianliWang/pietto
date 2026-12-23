@@ -15,21 +15,33 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use pietto_ast::ast_nodes::Ast;
-use pietto_emit::_project::project_sql_emission::{EmissionArtifact, EmissionOutcome};
-use pietto_emit::_project::project_sql_emission_ast::GeneratedRequirement;
+use pietto_emit::_project::project_sql_emission::{
+    EmissionArtifact, EmissionArtifactBase, EmissionOutcome,
+};
+use pietto_emit::_project::project_sql_emission_ast::{
+    GeneratedRequirement, OriginalRequirement, RowBody, RowColumn, RowValueColumn, SQLRowQuery,
+    Subject, Unit,
+};
 use pietto_emit::_project::project_sql_emission_cli::{_emit_owner, _prepare_emission_context};
-use pietto_emit::_project::project_sql_emission_rendering::{RenderedSQL, RenderingEvent};
+use pietto_emit::_project::project_sql_emission_rendering::{
+    RenderedSQL, RenderingEvent, render_row_sql,
+};
+use pietto_emit::_project::project_sql_emission_rows::{
+    Realization, RowValue, SQLOperation, StageColumn, decimal_cast,
+};
 use pietto_emit::_project::project_sql_emission_verification::{
-    verify_row_bytes, verify_row_generated_requirements, verify_sql_bytes,
+    verify_project_sql_emission, verify_row_bytes, verify_row_generated_requirements,
+    verify_sql_bytes,
 };
 use pietto_emit::py::{
-    EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome,
+    EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome, SQLRowQueryOrCompiledSQLQuery,
     SQLSelectOrSQLRowQueryOrSQLJoinQuery as Q,
 };
 use pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralPolicy;
-use pyvalue::PyStr;
+use pietto_semantic::semantic::decimal_types::DecimalType;
 use pyvalue::json::{Key, Value};
 use pyvalue::json_read::{Hooks, loads};
+use pyvalue::{PyInt, PyStr};
 
 fn get<'a>(value: &'a Value, name: &str) -> &'a Value {
     let Value::Object(pairs) = value else {
@@ -227,8 +239,18 @@ fn mysql_artifact(directory: &str, query: &str) -> Arc<EmissionOutcome> {
 }
 
 /// `mysql_artifact` on either server.
-#[allow(clippy::arc_with_non_send_sync)] // the plan's records are not `Send`/`Sync`
 fn project_artifact(family: &str, directory: &str, query: &str) -> Arc<EmissionOutcome> {
+    project_with(family, directory, query, &[])
+}
+
+/// `project_artifact` whose rows also hold these Decimal columns: name, precision and scale.
+#[allow(clippy::arc_with_non_send_sync)] // the plan's records are not `Send`/`Sync`
+fn project_with(
+    family: &str,
+    directory: &str,
+    query: &str,
+    decimals: &[(&str, i64, i64)],
+) -> Arc<EmissionOutcome> {
     let (release, encoding, storage, case) = if family == "mysql" {
         (
             "8.4.12",
@@ -244,9 +266,26 @@ fn project_artifact(family: &str, directory: &str, query: &str) -> Arc<EmissionO
             r#"{{"column":"{column}","name":"{column}","ordinal":{ordinal},"representation":{{"domain":{{"kind":"int_range","max":"5","min":"0"}},"nullable":{nullable},"storage":{{"kind":"{storage}"}}}}}}"#
         )
     };
+    let numeric = if family == "mysql" {
+        "my_decimal"
+    } else {
+        "pg_numeric"
+    };
+    let more: String = (decimals.iter().enumerate())
+        .map(|(at, (column, precision, scale))| {
+            let digits = format!(r#""precision":{precision},"scale":{scale}"#);
+            format!(
+                r#",{{"column":"{column}","name":"{column}","ordinal":{},"representation":{{"domain":{{"kind":"decimal",{digits}}},"nullable":false,"storage":{{"kind":"{numeric}",{digits}}}}}}}"#,
+                at + 2
+            )
+        })
+        .collect();
+    let declared: String = (decimals.iter())
+        .map(|(column, precision, scale)| format!("    {column}: Decimal({precision}, {scale})\n"))
+        .collect();
     let source = |name: &str| {
         format!(
-            r#"{{"fields":[{},{}],"premises":[{{"key":"row_domain_matches","scope":"source","value":true}},{{"key":"read_only_object","scope":"source","value":true}}],"relation":{{"name":"{name}","namespace":"app"}},"scan":"relation_rows","selector":{{"kind":"source","module":"main.pietto","name":"{name}"}}}}"#,
+            r#"{{"fields":[{},{}{more}],"premises":[{{"key":"row_domain_matches","scope":"source","value":true}},{{"key":"read_only_object","scope":"source","value":true}}],"relation":{{"name":"{name}","namespace":"app"}},"scan":"relation_rows","selector":{{"kind":"source","module":"main.pietto","name":"{name}"}}}}"#,
             field(0, "id", false),
             field(1, "key", true)
         )
@@ -257,7 +296,7 @@ fn project_artifact(family: &str, directory: &str, query: &str) -> Arc<EmissionO
         source("others")
     );
     let main = format!(
-        "shape Row:\n    id: Int\n    key: Int | None\nsource rows: Row = {family}.table(\"rows\")\nsource others: Row = {family}.table(\"others\")\n{query}"
+        "shape Row:\n    id: Int\n    key: Int | None\n{declared}source rows: Row = {family}.table(\"rows\")\nsource others: Row = {family}.table(\"others\")\n{query}"
     );
     emitted(directory, family, &main, &contract)
 }
@@ -350,7 +389,8 @@ fn verifies_edited(artifact: &dyn EmissionArtifact, edits: &[(&str, &str, &str, 
             usize::try_from(first.start).expect("start")..usize::try_from(last.end).expect("end");
         let written: Vec<u8> = sql.splice(range, text.bytes()).collect();
         assert_eq!(written, form.as_bytes());
-        let cut = i64::try_from(form.len() - text.len()).expect("cut");
+        let length = |text: &str| i64::try_from(text.len()).expect("length");
+        let cut = length(form) - length(text);
         cuts.push((first.start, last.end, cut));
     }
     let moved = |events: &[Arc<RenderingEvent>]| {
@@ -1802,4 +1842,259 @@ fn row_verifier_reads_the_value_spaces_from_the_bytes() {
         !verify_row_bytes(ast, &base.ast, &mutant).expect("verdict")
     });
     assert_eq!(refused, [true; 3]);
+}
+
+const MONEY: &[(&str, i64, i64)] = &[("price", 12, 2), ("rate", 30, 2)];
+
+/// The VERIFIED artifact of `r` = `value` over the Decimal columns of `MONEY`.
+fn money(directory: &str, family: &str, value: &str) -> Arc<dyn EmissionArtifact> {
+    let query = format!("query result:\n    from rows\n    select r = {value}\n");
+    let outcome = project_with(family, directory, &query, MONEY);
+    (outcome.artifact.clone()).unwrap_or_else(|| panic!("{family} {value}: {:?}", outcome.blockers))
+}
+
+/// The text that the statement holds from one role's first token to another's.
+fn written(artifact: &dyn EmissionArtifact, first: &str, last: &str) -> String {
+    let rendered = &artifact.base().expect("base").rendered;
+    let event = |role: &str| {
+        let found = rendered.events.iter().find(|event| event.role == role);
+        found.unwrap_or_else(|| panic!("no {role}"))
+    };
+    let at = |offset: i64| usize::try_from(offset).expect("offset");
+    let range = at(event(first).start)..at(event(last).end);
+    String::from_utf8(rendered.sql[range].to_vec()).expect("UTF-8")
+}
+
+/// A computed Decimal verifies inside the conversion to its own type, and neither bare nor
+/// converted to other digits.
+#[test]
+fn row_verifier_refuses_a_decimal_without_the_conversion_to_its_type() {
+    for (family, value) in [
+        ("postgres", "price + 1"),
+        ("mysql", "price + 1"),
+        ("postgres", "price if id > 0 else 0"),
+        ("mysql", "price if id > 0 else 0"),
+        ("postgres", "round(price, 1)"),
+        ("mysql", "round(price, 1)"),
+        ("postgres", "price * rate"),
+    ] {
+        let artifact = money("verification_decimal_cast", family, value);
+        let (open, close) = ("decimal_cast_open", "decimal_cast_close");
+        let ends = written(&*artifact, close, close);
+        let bare = [(close, close, &*ends, ""), (open, open, "CAST(", "")];
+        assert!(!verifies_edited(&*artifact, &bare), "{family} {value} bare");
+        let wide = DecimalType {
+            precision: 23,
+            scale: 2,
+        };
+        let other = decimal_cast(family, wide);
+        assert_eq!(ends.split('(').next(), other.split('(').next());
+        let swapped = [(close, close, &*ends, &*other)];
+        assert!(
+            !verifies_edited(&*artifact, &swapped),
+            "{family} {value} converted to another type"
+        );
+    }
+}
+
+/// A MySQL Decimal that its type may not hold verifies inside the JSON_VALUE of its own digits,
+/// which fails for a longer value; MySQL's CAST alone would clamp it.
+#[test]
+fn row_verifier_refuses_a_mysql_decimal_without_its_guard() {
+    let artifact = money("verification_decimal_guard", "mysql", "price * rate");
+    let (open, close) = ("decimal_guard_open", "decimal_guard_close");
+    let end = written(&*artifact, close, close);
+    assert_eq!(written(&*artifact, open, open), "JSON_VALUE(CAST(");
+    assert_eq!(
+        end,
+        " AS JSON), '$' RETURNING DECIMAL(38,4) ERROR ON ERROR)"
+    );
+    let unguarded = [
+        (close, close, &*end, " AS DECIMAL(38,4))"),
+        (open, open, "JSON_VALUE(CAST(", "CAST("),
+    ];
+    assert!(!verifies_edited(&*artifact, &unguarded));
+    for (part, other) in [
+        (" ERROR ON ERROR", ""),
+        ("ERROR ON", "NULL ON"),
+        ("(38,4)", "(39,4)"),
+        ("(38,4)", "(38,3)"),
+        ("'$'", "'$.a'"),
+    ] {
+        let changed = end.replacen(part, other, 1);
+        let swapped = [(close, close, &*end, &*changed)];
+        assert!(!verifies_edited(&*artifact, &swapped), "{part} as {other}");
+    }
+}
+
+/// A MySQL equality of an `Int` and a Decimal verifies with the `Int` in the type that holds both,
+/// and neither bare nor in a type that rounds or clamps a value.
+#[test]
+fn row_verifier_refuses_a_mysql_equality_in_a_type_that_does_not_hold_both_sides() {
+    for (number, value) in [
+        "id == price",
+        "price != id",
+        "id in (price)",
+        "same_value(id, price)",
+        "price <= id <= price",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let artifact = money(&format!("verification_equality_{number}"), "mysql", value);
+        let (open, close) = ("cast_open", "cast_close");
+        let end = written(&*artifact, close, close);
+        assert_eq!(end, " AS DECIMAL(21,2))", "{value}");
+        let bare = [(close, close, &*end, ""), (open, open, "CAST(", "")];
+        assert!(!verifies_edited(&*artifact, &bare), "{value} bare");
+        for other in [
+            " AS DECIMAL(20,2))",
+            " AS DECIMAL(21,1))",
+            " AS DECIMAL(20,0))",
+            " AS SIGNED)",
+        ] {
+            let swapped = [(close, close, &*end, other)];
+            assert!(!verifies_edited(&*artifact, &swapped), "{value} {other}");
+        }
+    }
+}
+
+/// The artifact whose one output is the same operation with another carrier, rendered again.
+#[allow(clippy::arc_with_non_send_sync)] // the plan's records are not `Send`/`Sync`
+fn with_carrier(base: &EmissionArtifactBase, realization: &Arc<Realization>) -> Vec<String> {
+    let Q::SQLRowQuery(query) = &base.ast else {
+        panic!("not a row query")
+    };
+    let [Unit::Row(body)] = &query.bodies[..] else {
+        panic!("not one body")
+    };
+    let [RowColumn::Value(column)] = &body.columns[..] else {
+        panic!("not one value")
+    };
+    let RowValue::SQLOperation(operation) = &column.value else {
+        panic!("not an operation")
+    };
+    let read = &column.column;
+    let column = RowValueColumn {
+        ordinal: column.ordinal,
+        export: column.export.clone(),
+        projection: column.projection.clone(),
+        site: column.site.clone(),
+        expression: column.expression.clone(),
+        value: RowValue::SQLOperation(Arc::new(SQLOperation {
+            original: operation.original.clone(),
+            kind: operation.kind.clone(),
+            operands: operation.operands.clone(),
+            repeats: operation.repeats.clone(),
+            realization: realization.clone(),
+        })),
+        symbol: column.symbol.clone(),
+        label: column.label.clone(),
+        column: Arc::new(StageColumn {
+            position: read.position,
+            name: read.name.clone(),
+            terminal: read.terminal.clone(),
+            realization: Some(realization.clone()),
+            field: read.field.clone(),
+            source_port: read.source_port.clone(),
+            literal: read.literal.clone(),
+            scope: read.scope.clone(),
+            aggregate: read.aggregate.clone(),
+            window: read.window.clone(),
+        }),
+        link: column.link.clone(),
+    };
+    let unit = Unit::Row(Arc::new(RowBody {
+        definition: body.definition.clone(),
+        block: body.block.clone(),
+        index: body.index,
+        scan: body.scan.clone(),
+        columns: vec![RowColumn::Value(Arc::new(column))],
+        terminals: body.terminals.clone(),
+        predicate: body.predicate.clone(),
+        r#final: body.r#final,
+        symbol: body.symbol.clone(),
+        cte_columns: body.cte_columns.clone(),
+        aggregation: body.aggregation.clone(),
+        window: body.window.clone(),
+        laterals: body.laterals.clone(),
+    }));
+    let query = Arc::new(SQLRowQuery {
+        request: query.request.clone(),
+        bodies: vec![unit.clone()],
+        nodes: query.nodes,
+    });
+    let subject = |subject: &Subject| match subject {
+        Subject::Unit(_) => Subject::Unit(unit.clone()),
+        Subject::Query(_) => Subject::Query(Q::SQLRowQuery(query.clone())),
+        other => other.clone(),
+    };
+    let rendered = render_row_sql(
+        &base.arena,
+        &SQLRowQueryOrCompiledSQLQuery::SQLRowQuery(query.clone()),
+    );
+    let forged: Arc<dyn EmissionArtifact> = Arc::new(EmissionArtifactBase {
+        arena: base.arena.clone(),
+        request: base.request.clone(),
+        ast: Q::SQLRowQuery(query.clone()),
+        rendered: rendered.expect("rendering"),
+        original_requirements: (base.original_requirements.iter())
+            .map(|item| OriginalRequirement {
+                entry: item.entry.clone(),
+                rule: item.rule.clone(),
+            })
+            .collect(),
+        generated_requirements: (base.generated_requirements.iter())
+            .map(|item| GeneratedRequirement {
+                subject: subject(&item.subject),
+                ..again(item)
+            })
+            .collect(),
+        fixed_values: base.fixed_values.clone(),
+        parameter_uses: base.parameter_uses.clone(),
+    });
+    verify_project_sql_emission(&forged, &base.request).issues
+}
+
+/// `price + 1` is a Decimal(13, 2): the verifier counts the digits of the operands itself and
+/// refuses an operation that carries the 23 digits of an unbounded Int, or any other.
+#[test]
+fn row_verifier_refuses_a_decimal_carrier_that_is_not_the_type_of_its_operands() {
+    for family in ["postgres", "mysql"] {
+        let artifact = money("verification_decimal_carrier", family, "price + 1");
+        let base = artifact.base().expect("base");
+        let carrier = |precision: i64, scale: i64| {
+            let number = |digits: i64| Value::Int(PyInt::from(digits));
+            let dict = |kind: &str| {
+                let kind = Value::Str(PyStr::from(kind));
+                let pairs = [("kind", kind), ("precision", number(precision))];
+                (pairs.into_iter().chain([("scale", number(scale))]))
+                    .map(|(key, value)| (key.to_owned(), value))
+                    .collect::<pietto_emit::_project::project_sql_emission_rows::Dict>()
+            };
+            let storage = if family == "mysql" {
+                "my_decimal"
+            } else {
+                "pg_numeric"
+            };
+            let unknown = pietto_emit::py::BoolOrStr::Str("unknown".to_owned());
+            Arc::new(Realization::new(
+                "Decimal",
+                dict(storage),
+                unknown,
+                dict("decimal"),
+                None,
+            ))
+        };
+        assert_eq!(with_carrier(base, &carrier(13, 2)), Vec::<String>::new());
+        for (precision, scale) in [(23, 2), (22, 2), (12, 2), (13, 3)] {
+            let issues = with_carrier(base, &carrier(precision, scale));
+            assert!(
+                issues
+                    .iter()
+                    .any(|issue| issue == "plan_ast_correspondence"),
+                "{family} ({precision}, {scale}): {issues:?}"
+            );
+        }
+    }
 }

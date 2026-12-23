@@ -90,6 +90,14 @@ fn action(detail: &str) -> Option<&'static str> {
 /// py: `_project/project_sql_emission_suggestions.py:64` (frozensets as sorted slices: only membership is read)
 pub const _GROUPS: &[(&[&str], &str)] = &[
     (
+        &["decimal_scale_limit_exceeded"],
+        "Round an operand first: round(x, n) keeps n decimal places. MySQL holds at most 30 decimal places in a Decimal, and a computed Decimal has at most 38 digits.",
+    ),
+    (
+        &["decimal_digits_limit_exceeded"],
+        "Round an operand to fewer decimal places first, such as round(a, 2) * b. MySQL computes +, - and * in nine groups of nine digits, counted apart before and after the decimal point, and past them it drops decimal places without an error; it compares in at most 65 digits, 30 of them decimal places.",
+    ),
+    (
         &[
             "generated_structure_limit_exceeded",
             "parameter_occurrence_limit_exceeded",
@@ -100,7 +108,6 @@ pub const _GROUPS: &[(&[&str], &str)] = &[
     ),
     (
         &[
-            "decimal_result_out_of_range",
             "distinct_field_storage_mismatch",
             "float_result_out_of_range",
             "group_key_out_of_range",
@@ -110,7 +117,6 @@ pub const _GROUPS: &[(&[&str], &str)] = &[
             "lpad_width_out_of_range",
             "contract_nullability_mismatch",
             "contract_storage_mismatch",
-            "round_result_out_of_range",
             "scalar_read_type_mismatch",
             "set_column_storage_mismatch",
             "substring_index_out_of_range",
@@ -173,7 +179,6 @@ pub const _GROUPS: &[(&[&str], &str)] = &[
     ),
     (
         &[
-            "decimal_comparison_parameters_conflict",
             "field_domain_premise_mismatch",
             "declared_scope_conflict",
             "window_count_limit_exceeded",
@@ -512,7 +517,7 @@ pub const _MYSQL_SUM_INT: &str = "On MySQL, the project sum(Int) forms that emit
 /// The conditional sum that MySQL has no range proof for, in the queries that it checks at run time.
 pub const MYSQL_CONDITIONAL_SUM: &str = "`sum(x.qty for x in group if test)` in three queries (`let` blocks for a header parameter): select `v = qty if test else None`, then `total = sum(v * 1)`, then `coalesce(total, 0)`";
 
-/// The way past a B1003, B1004 or B1005 refusal of a project, in user words, and past a storage or
+/// The way past a B1003 or B1004 refusal of a project, in user words, and past a storage or
 /// domain (B1002) that is not one of the field's type, which only the contract repairs. Another code
 /// with these details keeps its general action.
 pub(crate) fn named_way(code: &str, detail: &str, family: &str) -> Option<String> {
@@ -521,7 +526,6 @@ pub(crate) fn named_way(code: &str, detail: &str, family: &str) -> Option<String
         | "sum_range_proof_missing"
         | "text_case_result_bound_missing" => "PIE-B1004",
         "contract_storage_mismatch" => "PIE-B1002",
-        "decimal_comparison_parameters_conflict" => "PIE-B1005",
         "merged_expression_limit_exceeded" => "PIE-B1007",
         _ => "PIE-B1003",
     };
@@ -573,11 +577,11 @@ pub(crate) fn named_way(code: &str, detail: &str, family: &str) -> Option<String
             action(detail)?
         ),
         "comparison_types_not_admitted" => format!(
-            "Compare two values of one type and carrier. A Date or Timestamp also compares with the other of \
-             the two and with a Text literal that writes its value in full, such as \"2024-03-01\" or \
-             \"2024-03-01 12:30:00\". In place of any other Text or number literal beside a Date or Decimal \
-             field, read a header parameter of the field's type, such as `query q(since: Date):` with \
-             `where shipped >= since`; otherwise, {SINGLE_FILE}."
+            "Compare two values of one type and carrier, or a Decimal with an Int. A Date or Timestamp also \
+             compares with the other of the two and with a Text literal that writes its value in full, such as \
+             \"2024-03-01\" or \"2024-03-01 12:30:00\". In place of any other Text literal, or a number with a \
+             decimal point, beside a Date or Decimal field, read a header parameter of the field's type, such \
+             as `query q(since: Date):` with `where shipped >= since`; otherwise, {SINGLE_FILE}."
         ),
         "between_types_not_admitted" => format!(
             "Give every value of the range one type and carrier. Beside a Date or Timestamp, a Text literal \
@@ -590,10 +594,6 @@ pub(crate) fn named_way(code: &str, detail: &str, family: &str) -> Option<String
              its value in full, such as \"2024-03-01\" or \"2024-03-01 12:30:00\". A relation read takes a \
              value of its column's type: to filter by a literal write `where any(r.day == \"2024-03-01\" for r \
              in days)`, not `\"2024-03-01\" in days`. Otherwise, {SINGLE_FILE}."
-        ),
-        "decimal_comparison_parameters_conflict" => format!(
-            "A project compares only Decimals of one precision and scale. Declare a header parameter with \
-             those of its field; otherwise, {SINGLE_FILE}."
         ),
         "decimal_aggregate_range_proof_missing" if family == "mysql" => format!(
             "A MySQL project emits a Decimal sum only of a field read directly, over every row of one source \

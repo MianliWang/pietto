@@ -18,6 +18,7 @@ pub mod catalog;
 pub mod constants;
 pub mod constructor_calls;
 pub mod data_rules;
+pub mod decimal_types;
 pub mod emission_warnings;
 pub mod existence_generators;
 pub mod expressions;

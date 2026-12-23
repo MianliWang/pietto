@@ -17,6 +17,8 @@ struct Shape {
     tag: String,
     nullable: bool,
     decimal: Option<(i64, i64)>,
+    // The digits that an Int literal writes, which it has beside a Decimal.
+    written: Option<(i64, i64)>,
     bounds: Option<(i64, i64)>,
     // A direct aggregate argument has an origin even when the aggregate
     // changes its type or range. Only value-preserving reads reuse the domain.
@@ -29,6 +31,7 @@ impl Shape {
             tag: tag.into(),
             nullable,
             decimal: None,
+            written: None,
             bounds: None,
             source: None,
             source_domain: false,
@@ -36,6 +39,20 @@ impl Shape {
     }
     fn compatible(&self, other: &Self) -> bool {
         self.tag == other.tag && self.decimal == other.decimal
+    }
+    /// The digits of this value beside a Decimal; None for a value that is no exact number.
+    fn digits(&self) -> Option<(i64, i64)> {
+        match self.tag.as_str() {
+            "Decimal" => self.decimal,
+            "Int" => Some(self.written.unwrap_or(sql::INT_DIGITS)),
+            _ => None,
+        }
+    }
+    fn kind(&self) -> FieldKind {
+        match self.decimal {
+            Some((p, s)) => FieldKind::Decimal(p, s),
+            None => FieldKind::Name(self.tag.clone()),
+        }
     }
     fn representation(&self) -> Raises<Value> {
         let (storage, domain) = match self.tag.as_str() {
@@ -289,6 +306,8 @@ pub(super) struct Refusal {
     pub(super) subject: IdRef,
     pub(super) location: Option<Span>,
 }
+/// The rule of a Decimal operation whose exact result has too many decimal places.
+pub(super) const TOO_FINE: f64 = 8.3;
 impl Refusal {
     fn new(rule: f64, subject: &IdRef, location: Option<Span>) -> Self {
         let detail = match (rule * 10.0).round() as u32 {
@@ -298,6 +317,7 @@ impl Refusal {
             80 => "filter_predicate_not_admitted",
             81 => "order_key_not_admitted",
             82 => "text_literal_nul_not_admitted",
+            83 => "decimal_scale_limit_exceeded",
             160 => "generated_structure_limit_exceeded",
             _ => "query_shape_not_admitted",
         };
@@ -409,7 +429,10 @@ impl Builder<'_> {
         // A staged Decimal with no source field is one that an earlier block computed.
         self.computed |= slot.shape.tag == "Decimal" && slot.shape.source.is_none();
         self.part(subject, "identifier", "column", slot.name);
-        Some(slot.shape)
+        // A value that is read by a name, also a literal's, has the digits of its type.
+        let mut shape = slot.shape;
+        shape.written = None;
+        Some(shape)
     }
     fn relation(&mut self, producer: &IdRef) -> Option<()> {
         // All reads of a physical table name point to its definition, even
@@ -445,6 +468,7 @@ impl Builder<'_> {
         if let PyValue::Int(i) = &val {
             let n = i.decimal_unlimited().parse().ok()?;
             shape.bounds = Some((n, n));
+            shape.written = Some(sql::written_digits(&val));
         }
         let written = || -> Arc<str> {
             let (start, text, end) = sql::_literal(&val);
@@ -509,6 +533,7 @@ impl Builder<'_> {
         if let Some(bounds) = sql::checked_bounds(op, &[(i128::from(lo), i128::from(hi))]) {
             self.syntax(id, ")");
             out.bounds = Some(bounds);
+            out.written = input.written.filter(|_| op != "abs");
         } else {
             self.statement.code.get_mut(start)?.text = format!("CAST({prefix}CAST(").into();
             self.syntax(id, " AS HUGEINT)) AS BIGINT)");
@@ -572,7 +597,7 @@ impl Builder<'_> {
                 );
                 let right = self.subquery(&e.r#use, true)?;
                 self.syntax(id, ")");
-                (left.compatible(&right) && !data_column(&left.tag))
+                (comparable(&left.kind(), &right.kind(), &mut (0, 0)) && !data_column(&left.tag))
                     .then(|| Shape::new("Bool", true))
             }
             E::ProjectSQLAny(a) => {
@@ -617,7 +642,7 @@ impl Builder<'_> {
                     }
                 }
                 self.syntax(id, ")");
-                if !l.compatible(&r) || data_column(&l.tag) {
+                if !comparable(&l.kind(), &r.kind(), &mut (0, 0)) || data_column(&l.tag) {
                     return None;
                 }
                 Some(Shape::new("Bool", l.nullable || r.nullable))
@@ -662,9 +687,19 @@ impl Builder<'_> {
                     return None;
                 }
                 self.syntax(id, " THEN ");
-                let yes = self.branch(&c.when_true, depth)?;
+                let when_true = self.statement.code.len();
+                let mut yes = self.branch(&c.when_true, depth)?;
+                let separator = self.statement.code.len();
                 self.syntax(id, " ELSE ");
-                let no = self.branch(&c.when_false, depth)?;
+                let mut no = self.branch(&c.when_false, depth)?;
+                if let (Some(yes), Some(no)) = (&mut yes, &mut no) {
+                    let common = decimal_branches(&values.decimal_rules, [&*yes, &*no]);
+                    let rest = self.statement.code.split_off(separator);
+                    self.converted(id, when_true, yes, common, "CAST(");
+                    let when_false = self.statement.code.len() + 1;
+                    self.statement.code.extend(rest);
+                    self.converted(id, when_false, no, common, "CAST(");
+                }
                 self.syntax(id, " END");
                 // A None branch takes the other branch's type, as in one stage.
                 let (yes, no) = match (yes, no) {
@@ -899,11 +934,13 @@ impl Builder<'_> {
         }
         let start = self.statement.code.len();
         let shape = self.expression(id, depth + 1)?;
-        if shape.compatible(value) {
-            return Some(Some(shape));
-        }
         let end = self.statement.code.len();
-        self.typed(id, start..end, value, width).map(Some)
+        if !shape.compatible(value)
+            && let Some(typed) = self.typed(id, start..end, value, width)
+        {
+            return Some(Some(typed));
+        }
+        comparable(&value.kind(), &shape.kind(), width).then_some(Some(shape))
     }
     /// A conditional's branch: a None, or a value.
     fn branch(&mut self, id: &IdRef, depth: usize) -> Option<Option<Shape>> {
@@ -913,6 +950,27 @@ impl Builder<'_> {
             return Some(None);
         }
         self.expression(id, depth + 1).map(Some)
+    }
+    /// Converts the value written from `start` on to `common`, the Decimal type of its branches:
+    /// DuckDB's own common type drops decimal places past 38 digits.
+    fn converted(
+        &mut self,
+        id: &IdRef,
+        start: usize,
+        shape: &mut Shape,
+        common: Option<(i64, i64)>,
+        cast: &str,
+    ) {
+        let Some(common) = common.filter(|common| shape.decimal != Some(*common)) else {
+            return;
+        };
+        self.wider = true;
+        let value = self.statement.code.split_off(start);
+        self.syntax(id, cast);
+        self.statement.code.extend(value);
+        self.syntax(id, &format!(" AS DECIMAL{})", sql::_pair(&common)));
+        *shape = Shape::new("Decimal", shape.nullable);
+        shape.decimal = Some(common);
     }
     fn copy(&mut self, fragments: &[Fragment]) {
         for f in fragments {
@@ -966,8 +1024,7 @@ impl Builder<'_> {
     ) -> Option<Shape> {
         self.wider = true;
         let values = self.values;
-        let (mut operands, mut kinds, mut nulls, mut written) = (vec![], vec![], vec![], vec![]);
-        let mut decimal = None;
+        let (mut operands, mut shapes, mut written) = (vec![], vec![], vec![]);
         for (position, arg) in args.iter().enumerate() {
             let start = self.statement.code.len();
             if null_literal(values, arg) {
@@ -975,8 +1032,7 @@ impl Builder<'_> {
                 operands.push(Term::DuckDBLiteral(Arc::new(DuckDBLiteral {
                     value: PyValue::None,
                 })));
-                kinds.push(None);
-                nulls.push(true);
+                shapes.push(None);
             } else {
                 let shape = self.expression(arg, depth + 1)?;
                 // The table reads literal arguments, signed ones too, such as
@@ -994,12 +1050,7 @@ impl Builder<'_> {
                         extra_fields: Vec::new(),
                     })),
                 });
-                kinds.push(Some(match shape.decimal {
-                    Some((p, s)) => FieldKind::Decimal(p, s),
-                    None => FieldKind::Name(shape.tag.clone()),
-                }));
-                nulls.push(shape.nullable);
-                decimal = decimal.or(shape.decimal);
+                shapes.push(Some(shape));
             }
             if let (Some((_, bounds)), E::ProjectSQLParameterRead(read)) =
                 (fixed_argument(operator, position), values.expression(arg))
@@ -1009,21 +1060,50 @@ impl Builder<'_> {
             }
             written.push(self.statement.code.split_off(start));
         }
+        if matches!(operator, "coalesce" | "nullif") {
+            let common = decimal_branches(&values.decimal_rules, shapes.iter().flatten());
+            for (i, (shape, value)) in shapes.iter_mut().zip(&mut written).enumerate() {
+                if let Some(shape) = shape {
+                    let start = self.statement.code.len();
+                    self.statement.code.append(value);
+                    // `nullif` only compares its second value: one that the common type cannot
+                    // hold is another value, and the NULL of TRY_CAST keeps the first.
+                    let whole = |digits: Option<(i64, i64)>| digits.map(|(p, s)| p - s);
+                    let compared = operator == "nullif" && i == 1;
+                    let cast = if compared && whole(shape.digits()) > whole(common) {
+                        "TRY_CAST("
+                    } else {
+                        "CAST("
+                    };
+                    self.converted(id, start, shape, common, cast);
+                    *value = self.statement.code.split_off(start);
+                }
+            }
+        }
+        let kinds: Vec<_> = (shapes.iter())
+            .map(|shape| shape.as_ref().map(Shape::kind))
+            .collect();
+        let decimal = shapes.iter().flatten().find_map(|shape| shape.decimal);
+        let nulls: Vec<_> = (shapes.iter())
+            .map(|shape| shape.as_ref().is_none_or(|shape| shape.nullable))
+            .collect();
         let node = DuckDBComputed {
             decimal_inputs: match (operator, kinds.first()) {
                 ("round", Some(Some(FieldKind::Decimal(p, s)))) => vec![(*p, *s)],
                 _ => Vec::new(),
             },
+            digits: None,
             operator: operator.to_owned(),
             operands,
             tag: tag.to_owned(),
-        };
-        let (open, separator, close) = node.scalar_form()?;
+        }
+        .typed(&values.decimal_rules);
+        let (open, separator, close) = node.form()?;
         if !scalar_types(&node, &kinds) {
             return None;
         }
         if !open.is_empty() {
-            self.syntax(id, open);
+            self.syntax(id, &open);
         }
         for (i, fragments) in written.iter().enumerate() {
             if i > 0 && !separator.is_empty() {
@@ -1044,7 +1124,7 @@ impl Builder<'_> {
             }
         }
         if !close.is_empty() {
-            self.syntax(id, close);
+            self.syntax(id, &close);
         }
         let nullable = match operator {
             "same_value" | "now" => false,
@@ -1062,7 +1142,7 @@ impl Builder<'_> {
         Some(out)
     }
     /// Decimal `+`, `-` and `*` as one stage writes them: each operand widened to 38
-    /// digits at its own scale, the result cast to its proved shape; an `Int` is (19, 0).
+    /// digits at its own scale, the result cast to its shape, past which it fails.
     fn exact(
         &mut self,
         id: &IdRef,
@@ -1073,16 +1153,19 @@ impl Builder<'_> {
         r: &Shape,
     ) -> Option<Shape> {
         self.wider = true;
-        let input = |s: &Shape| match s.tag.as_str() {
-            "Decimal" => s.decimal,
-            "Int" => Some((19, 0)),
-            _ => None,
-        };
-        let inputs = [input(l)?, input(r)?];
+        let inputs = [l.digits()?, r.digits()?];
         if l.tag != "Decimal" && r.tag != "Decimal" {
             return None;
         }
-        let result = sql::decimal_result(op.trim(), &inputs)?;
+        let operator = op.trim();
+        let Some(result) = (self.values.decimal_rules.arithmetic)(operator, inputs) else {
+            if matches!(operator, "+" | "-" | "*") {
+                let node = self.values.expression(id).node();
+                let location = self.values.ast.node(node).span().cloned();
+                self.refuse(TOO_FINE, id, location);
+            }
+            return None;
+        };
         self.statement.code.get_mut(start)?.text = "CAST(CAST(".into();
         self.statement.code.get_mut(middle)?.text =
             format!(" AS DECIMAL(38,{})){op}CAST(", inputs[0].1).into();
@@ -2508,6 +2591,7 @@ impl Builder<'_> {
                 "string_agg" if shape.tag == "Text" => {}
                 "first" | "last" | "min" | "max" if tag == shape.tag => {
                     result = shape;
+                    result.written = None;
                     result.nullable = nullable;
                 }
                 _ => return None,
@@ -2535,6 +2619,17 @@ impl Builder<'_> {
         self.finite_end(id, guard);
         Some(result)
     }
+}
+/// The common type of a Decimal's branches; None where none of them is a Decimal, or one is no
+/// exact number.
+fn decimal_branches<'s>(
+    rules: &sql::DecimalRules,
+    values: impl IntoIterator<Item = &'s Shape>,
+) -> Option<(i64, i64)> {
+    let values: Vec<_> = values.into_iter().collect();
+    let digits: Vec<_> = values.iter().map(|s| s.digits()).collect::<Option<_>>()?;
+    let decimal = values.iter().any(|s| s.tag == "Decimal");
+    (rules.branches)(&digits).filter(|_| decimal)
 }
 fn null_literal(values: &_Values<'_>, id: &Ref) -> bool {
     matches!(values.expression(id), E::ProjectSQLLiteral(l)
@@ -2759,6 +2854,21 @@ fn checked_row(values: &_Values<'_>) -> bool {
     })
 }
 
+// A Decimal computation, or a test of Decimals: one stage writes only a part of them.
+fn decimal_value(values: &_Values<'_>) -> bool {
+    let decimal = |e: &ProjectSQLExpression| e.value_type().resolved_type.name == "Decimal";
+    values.plan.expressions.iter().any(|e| match e {
+        E::ProjectSQLBinary(_)
+        | E::ProjectSQLUnary(_)
+        | E::ProjectSQLConditional(_)
+        | E::ProjectSQLScalarCall(_) => decimal(e),
+        E::ProjectSQLComparison(_) | E::ProjectSQLBetween(_) | E::ProjectSQLMembership(_) => {
+            (_operands(values.ast, e).iter()).any(|v| decimal(values.expression(v)))
+        }
+        _ => false,
+    })
+}
+
 // A Float quotient always needs a stage: one stage writes no Float `/`.
 fn float_division(values: &_Values<'_>) -> bool {
     values.plan.expressions.iter().any(|e| {
@@ -2795,7 +2905,7 @@ pub(super) fn build(
         .filter(|d| !is_source_definition(d))
         .collect();
     // Why the first staged path took a statement. A `let` value and a Float quotient, of
-    // which one stage writes neither, came later.
+    // which one stage writes neither, and a Decimal computation came later.
     let first = defs.len() > 1
         || !plan.expression_block_uses.is_empty()
         || !plan.values_bodies.is_empty()
@@ -2807,7 +2917,7 @@ pub(super) fn build(
             .any(|a| values.aggregate(a).is_none())
         || composed_projection(values)
         || checked_row(values);
-    if !first && plan.let_values.is_empty() && !float_division(values) {
+    if !first && plan.let_values.is_empty() && !float_division(values) && !decimal_value(values) {
         return (Err(None), false);
     }
     let Some(selected) = plan.exports.first().map(|e| &e.owner) else {

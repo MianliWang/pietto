@@ -462,6 +462,7 @@ fn rows_carrier_laws_match_the_oracle() {
                 "Date",
                 &nullable(&a[2]),
                 &group(&a[3]),
+                &[None, None, None],
             )
         {
             // MySQL chooses between two Dates by PostgreSQL's rule, which the oracle has.
@@ -481,24 +482,6 @@ fn rows_carrier_laws_match_the_oracle() {
             let plain = |value: Arc<Realization>| finite(&value).unwrap_or(value);
             updated = binary(a, &plain(real(&a[4])), &plain(real(&a[5])));
             &updated
-        } else if name == "decimal_operand_parameters"
-            && a[0] == s("mysql")
-            && want != &Value::Null
-            && let Some(origin @ ("int" | "int_parameter" | "int_literal")) =
-                opt_text(&a[2]).as_deref()
-        {
-            // Only signed fields retain a physical width. CAST(... AS SIGNED)
-            // contributes twenty decimal digits, even for a literal.
-            let input = real(&a[1]);
-            let storage = text(&input.storage["kind"]);
-            match (origin, storage.as_str()) {
-                ("int", "my_smallint" | "my_int" | "my_bigint") => want,
-                ("int_literal" | "int_parameter", "my_signed_int") => {
-                    updated = Value::Array(vec![big(20), big(0)]);
-                    &updated
-                }
-                _ => &Value::Null,
-            }
         } else if name == "resolved_scalar_call_realization"
             && a[0..4] == [s("mysql"), s("CALLABLE"), s("now"), s("Timestamp")]
             && a[4] == Value::Bool(false)
@@ -727,6 +710,7 @@ fn rows_carrier_laws_match_the_oracle() {
                 &text(&a[1]),
                 &nullable(&a[2]),
                 &group(&a[3]),
+                &[None, None, None],
             )),
             "resolved_membership_realization" => law(rows::resolved_membership_realization(
                 &text(&a[0]),

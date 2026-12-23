@@ -307,6 +307,7 @@ fn check_case(case: &Value) -> (usize, Vec<String>) {
         }),
         nullability: EffectiveNullability::NonNull,
         kind: ValueTypeKind::Known,
+        digits: Default::default(),
     });
     let mut bad = Vec::new();
     for call in &calls {

@@ -1894,6 +1894,7 @@ mod semantic_verifier {
                 resolved_type,
                 nullability,
                 kind,
+                digits: Default::default(),
             }),
             None,
         )
@@ -2526,6 +2527,7 @@ mod argument_law {
                     }),
                     nullability: EffectiveNullability::Nullable,
                     kind: ValueTypeKind::Known,
+                    digits: Default::default(),
                 })
             })
             .collect();

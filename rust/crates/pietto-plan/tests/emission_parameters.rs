@@ -315,6 +315,7 @@ mod chains {
             } else {
                 ValueTypeKind::Unknown
             },
+            digits: Default::default(),
         })
     }
 

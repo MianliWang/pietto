@@ -1049,6 +1049,7 @@ impl Analysis<'_> {
                     resolved_type: _BOOL.resolved_type.clone(),
                     nullability: EffectiveNullability::Nullable,
                     kind: ValueTypeKind::Known,
+                    digits: Default::default(),
                 });
                 types.insert(predicate, inferred.clone());
             }
@@ -1222,6 +1223,7 @@ pub static _BOOL: std::sync::LazyLock<std::sync::Arc<pietto_semantic::semantic::
             }),
             nullability: EffectiveNullability::NonNull,
             kind: ValueTypeKind::Known,
+            digits: Default::default(),
         })
     });
 
@@ -1237,6 +1239,7 @@ pub static _UNKNOWN: std::sync::LazyLock<
         }),
         nullability: EffectiveNullability::Unknown,
         kind: ValueTypeKind::Unknown,
+        digits: Default::default(),
     })
 });
 

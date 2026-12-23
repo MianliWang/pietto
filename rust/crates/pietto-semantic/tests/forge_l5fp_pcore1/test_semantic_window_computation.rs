@@ -41,6 +41,7 @@ fn schema() -> Arc<RowSchema> {
             nullability,
             definition: None,
             elements: None,
+            digits: Default::default(),
         })
     };
     Arc::new(RowSchema {

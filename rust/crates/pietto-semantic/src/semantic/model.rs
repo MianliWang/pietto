@@ -162,6 +162,7 @@ pub struct ValueType {
     pub resolved_type: std::sync::Arc<crate::semantic::model::ResolvedType>,
     pub nullability: crate::semantic::model::EffectiveNullability,
     pub kind: crate::semantic::model::ValueTypeKind,
+    pub digits: crate::semantic::decimal_types::Digits,
 }
 
 /// py: `semantic/model.py:103`
@@ -187,6 +188,7 @@ pub struct RowField {
     pub nullability: crate::semantic::model::EffectiveNullability,
     pub definition: Option<pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::FieldDef>>,
     pub elements: Option<std::sync::Arc<crate::semantic::model::RowSchema>>,
+    pub digits: crate::semantic::decimal_types::Digits,
 }
 
 /// py: `semantic/model.py:134`
@@ -371,10 +373,6 @@ pub struct SemanticModel {
         pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::TypeExpr>,
         std::sync::Arc<crate::semantic::model::DecimalPrecisionScale>,
     >,
-    pub decimal_expression_precision_scales: indexmap::IndexMap<
-        pietto_ast::ast_nodes::Expr,
-        std::sync::Arc<crate::semantic::model::DecimalPrecisionScale>,
-    >,
     pub source_row_schemas: indexmap::IndexMap<
         pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::SourceDef>,
         std::sync::Arc<crate::semantic::model::RowSchema>,
@@ -510,14 +508,13 @@ impl SemanticModel {
     ) -> Option<std::sync::Arc<crate::semantic::model::DecimalPrecisionScale>> {
         self.decimal_precision_scales.get(&type_expr).cloned()
     }
-    /// py: line 592
-    pub fn decimal_expression_precision_scale_for(
+    /// The digits of the Decimal value `expression`, where they are known.
+    #[must_use]
+    pub fn decimal_type_for(
         &self,
         expression: pietto_ast::ast_nodes::Expr,
-    ) -> Option<std::sync::Arc<crate::semantic::model::DecimalPrecisionScale>> {
-        self.decimal_expression_precision_scales
-            .get(&expression)
-            .cloned()
+    ) -> Option<crate::semantic::decimal_types::DecimalType> {
+        (self.expression_value_types.get(&expression))?.digits.0
     }
     /// native: the digits each declared field of each source holds, by the source's name and
     /// the field's, which the IR does not carry: a `Decimal(p, s)` field, also through type

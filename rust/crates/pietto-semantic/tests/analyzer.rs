@@ -320,6 +320,16 @@ fn composed_fanout_diagnostics(dump: &str, cell: &str, lines: &[&str]) -> Option
     ])
 }
 
+/// A `coalesce` of a Decimal and an Int has a Decimal type, so this script keeps only the
+/// refusal of its derived cycle.
+fn decimal_branch_diagnostics(dump: &str, lines: &[&str]) -> Option<Vec<String>> {
+    if dump != "inline/263c998b51a52d0c.pietto.ast.json" {
+        return None;
+    }
+    let kept = lines.iter().filter(|line| !line.contains("PIE-S2104"));
+    Some(kept.map(|line| (*line).to_owned()).collect())
+}
+
 /// The script whose single-file aggregates now also have a project's outer JOIN proof.
 pub(crate) const OUTER_JOIN_SCRIPT: &str = "inline/4afd0fdb63170420.pietto";
 
@@ -530,6 +540,7 @@ fn analyzer_matches_the_oracle() {
             want.sort_unstable();
             let revised = distinct_diagnostics(dump, cell, &want)
                 .or_else(|| composed_fanout_diagnostics(dump, cell, &want))
+                .or_else(|| decimal_branch_diagnostics(dump, &want))
                 .or_else(|| outer_join_diagnostics(dump, cell, &want))
                 .or_else(|| first_over_join_diagnostics(dump, cell, &want));
             if let Some(lines) = &revised {
