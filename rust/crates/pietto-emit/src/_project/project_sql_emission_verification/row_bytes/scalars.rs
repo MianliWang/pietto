@@ -278,8 +278,10 @@ impl RowBytes<'_> {
         let ast = self.ast;
         let nodes = parameters::value_nodes(value);
         let (leaf, wrappers) = nodes.split_last().ok_or("IndexError")?;
+        // The renderer's role: the tag, "" for an untagged leaf (Python's None; a compiled NULL).
+        let tag = parameters::tag_of(ast, leaf.original()).unwrap_or_default();
         let mut opened = Vec::new();
-        for node in wrappers {
+        for (index, node) in wrappers.iter().enumerate() {
             opened.push((node, self.t.offset));
             let reference = sub(node.original().r#ref());
             if let ValueNode::SQLUnary(_) = node {
@@ -287,13 +289,13 @@ impl RowBytes<'_> {
                     .original()
                     .operator(ast)
                     .ok_or("AttributeError: operator")?;
-                self.syn("unary_open", &reference, &format!("({operator}"))?;
+                let literal = !matches!(nodes[index + 1], ValueNode::SQLUnary(_));
+                let open = parameters::sign_open(self.family, tag, operator, literal);
+                self.syn("unary_open", &reference, open)?;
             } else {
                 self.syn("anchor_open", &reference, "CAST(")?;
             }
         }
-        // The renderer's role: the tag, "" for an untagged leaf (Python's None; a compiled NULL).
-        let tag = parameters::tag_of(ast, leaf.original()).unwrap_or_default();
         match leaf {
             ValueNode::SQLParameter(parameter) => {
                 let placeholder = if self.pg() {
@@ -353,7 +355,8 @@ impl RowBytes<'_> {
                 if !matches!(operator, "+" | "-") {
                     return Err("ValueError: unary operator");
                 }
-                self.syn("unary_open", &reference, &format!("({operator}"))?;
+                let open = parameters::sign_open(self.family, tag, operator, false);
+                self.syn("unary_open", &reference, open)?;
                 self.operand(value, 0, alias)?;
                 self.syn("unary_close", &reference, ")")?;
                 self.span("unary", &reference, start);

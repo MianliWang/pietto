@@ -1429,8 +1429,9 @@ def test_visible_integer_order_key_preserves_the_projection(target, key):
     quote, width = ('"', "BIGINT") if target == "postgres" else ("`", "SIGNED")
     field = f"{quote}t0{quote}.{quote}c2{quote}"
     operand = f"CAST({field} AS {width})"
+    minus = "-" if target == "postgres" else "CAST(0 AS SIGNED) - "
     expression = (
-        f"(-{operand})"
+        f"({minus}{operand})"
         if key == "-i"
         else f"({operand} {key[2]} CAST({key[-1]} AS {width}))"
     )

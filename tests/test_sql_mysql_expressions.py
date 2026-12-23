@@ -252,6 +252,54 @@ def test_unary_ir_renders_approved_operators(
 @pytest.mark.parametrize(
     ("expression", "expected"),
     [
+        ("-(-2)", "CAST(0 AS SIGNED) - (-2)"),
+        ("-(-(-2))", "CAST(0 AS SIGNED) - (CAST(0 AS SIGNED) - (-2))"),
+        ("count * -(1 - 3)", "`count` * (CAST(0 AS SIGNED) - (1 - 3))"),
+        ("-abs(-2)", "CAST(0 AS SIGNED) - ABS((-2))"),
+        # MySQL folds the null test of a NOT NULL column, and with it the CASE.
+        (
+            "-(1 if id is None else -2)",
+            "CAST(0 AS SIGNED) - (CASE WHEN (`id` IS NULL) THEN 1 ELSE (-2) END)",
+        ),
+        # Never such a constant. `0 - x` of an UNSIGNED column would fail.
+        ("-(2 if id > 0 else -2)", "-(CASE WHEN (`id` > 0) THEN 2 ELSE (-2) END)"),
+        ("-count", "-`count`"),
+        ("-(-count)", "-(-`count`)"),
+        ("-(count - 2)", "-(`count` - 2)"),
+        ("-(-1.5)", "-(-1.5)"),
+    ],
+)
+def test_the_negation_of_a_possible_constant_stays_a_bigint(
+    expression: str, expected: str, tmp_path: Path
+) -> None:
+    """MySQL types `-x` of a constant below zero as a DECIMAL, which passes the end of a
+    signed 64-bit Int without an error."""
+    assert _selected(tmp_path, f"a = {expression}") == (
+        f"SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    {expected} AS `a`\nFROM `t`"
+    )
+
+
+def test_the_negation_of_a_constant_of_another_table_stays_a_bigint(
+    tmp_path: Path,
+) -> None:
+    """MySQL merges the CTE that writes the constant, wherever the file writes it."""
+    source = SHAPE + (
+        "query q:\n    from middle\n"
+        "    where any(o.age == middle.age and -o.low > 0 for o in middle)\n"
+        "    select:\n        a = -low\n        b = -age\n    order by -low * age\n"
+        "table middle:\n    from first\n    select:\n        low\n        age\n"
+        "table first:\n    from t\n    select:\n        low = -2\n        age\n"
+    )
+    run = cli_public.emit_sql(tmp_path, source, "mysql", "--format", "json")
+    assert run.code == 0, run.out
+    (sql,) = (a["sql"] for a in run.json["artifacts"] if a["name"] == "q")
+    assert sql.count("CAST(0 AS SIGNED) - ") == 3
+    assert "-`age` AS `b`" in sql
+
+
+@pytest.mark.parametrize(
+    ("expression", "expected"),
+    [
         ("1 + 2", "1 + 2"),
         ("1 - 2", "1 - 2"),
         ("1 * 2", "1 * 2"),

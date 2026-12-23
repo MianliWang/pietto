@@ -1748,20 +1748,13 @@ def judge_target(target: str, facts: dict) -> dict[str, Any]:
         ):
             read = fact["routes"]["mysql_rows"]
             outcome = read.get("outcome", {})
-            # MySQL returns a DECIMAL without the overflow, which the reader refuses
-            # before it reads a row, so no rollback is acknowledged.
-            decimal = variant == "numeric_negated_overflow"
-            primary = (
-                ["PIE-R3005", "EXECUTION_METADATA", "query", None, "ResultError"]
-                if decimal
-                else [
-                    "PIE-R3003",
-                    "float_overflow" if variant == "spread_overflow" else None,
-                    "query",
-                    "22003",
-                    "DataError",
-                ]
-            )
+            primary = [
+                "PIE-R3003",
+                "float_overflow" if variant == "spread_overflow" else None,
+                "query",
+                "22003",
+                "DataError",
+            ]
             raised = read.get("raised") or {}
             refused = (
                 outcome.get("primary") == primary
@@ -1773,8 +1766,7 @@ def judge_target(target: str, facts: dict) -> dict[str, Any]:
                 and read.get("schema")
                 == expected_schema(case, variant, compiled["columns"])
                 and outcome.get("end") == outcome.get("delivery") == "FAILED"
-                and outcome.get("transaction")
-                == ("UNKNOWN" if decimal else "ROLLBACK_ACK")
+                and outcome.get("transaction") == "ROLLBACK_ACK"
                 and outcome.get("rows") == outcome.get("batches") == 0
                 and read.get("rows") == []
                 and outcome.get("cleanup_failures") == []

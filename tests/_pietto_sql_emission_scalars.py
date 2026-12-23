@@ -24,6 +24,9 @@ from _pietto_sql_emission_document import (
 from _pietto_sql_emission_parameters import _fixed_payload, _fixed_physical
 from _pietto_sql_emission_state import _State
 
+# A MySQL Int negation of anything but a literal: `-x` of a constant below zero is a DECIMAL.
+_ZERO_MINUS = "(CAST(0 AS SIGNED) - "
+
 
 class _Scalars(_State):
     def expression_ref(self, positional, allow_seen=False):
@@ -47,15 +50,22 @@ class _Scalars(_State):
         )
         return subject
 
+    def sign_of(self, opening, tag, literal=False):
+        """The operator of a sign whose opening is the one its operand calls for."""
+        zero_minus = self.family == "mysql" and tag == "Int" and not literal
+        _need(opening in {"(+", _ZERO_MINUS if zero_minus else "(-"}, "sign opening")
+        return "+" if opening == "(+" else "-"
+
     def scalar(self, projection, positional=True, repeated=False):
         signs, requirements = [], []
         start_ref = None
         while self.peek() == "unary_open":
             original = self.expression_ref(positional, repeated)
             interval, text = self.take("syntax", "unary_open", subject=original)
-            _need(text in {"(+", "(-"})
-            _need(self.unary_evidence[original["position"]]["operator"] == text[1])
-            signs.append((original, text[1], interval["start"]))
+            _need(text in {"(+", "(-", _ZERO_MINUS})
+            sign = "-" if text == _ZERO_MINUS else text[1]
+            _need(self.unary_evidence[original["position"]]["operator"] == sign)
+            signs.append((original, text, interval["start"]))
             self.scalar_ids.add(original["position"])
             self.seen_expressions.add(original["position"])
             start_ref = start_ref or original
@@ -196,8 +206,9 @@ class _Scalars(_State):
         self.expected_ranges.append(
             ("anchor", original, opened["start"], closed["end"])
         )
-        for sign_ref, sign, start in reversed(signs):
+        for index, (sign_ref, opening, start) in enumerate(reversed(signs)):
             _need(tag in {"Int", "Float"})
+            sign = self.sign_of(opening, tag, literal=index == 0)
             _need(type(payload) in {int, float})
             assert isinstance(payload, (int, float))
             _need(self.within(self.cause(original), self.cause(sign_ref)))
@@ -630,14 +641,15 @@ class _Scalars(_State):
             }
         if role == "unary_open":
             _, text = self.take("syntax", "unary_open", subject=original)
-            _need(text in {"(+", "(-"}, "unary operator")
+            _need(text in {"(+", "(-", _ZERO_MINUS}, "unary operator")
             operand, widened = self.widened_operand(block, port_kind, original)
             closed, _ = self.take("syntax", "unary_close", ")", original)
             self.expected_ranges.append(("unary", original, start, closed["end"]))
             return {
                 "kind": "sign",
                 "expression": original,
-                "operator": text[1],
+                "operator": "-" if text == _ZERO_MINUS else text[1],
+                "opening": text,
                 "operands": [operand],
                 "widened": widened,
             }
@@ -2387,6 +2399,7 @@ class _Scalars(_State):
             raise AssertionError
 
         if node["kind"] == "sign":
+            self.sign_of(node["opening"], operands[0]["tag"])
             if operands[0]["tag"] == "Decimal":
                 _need(self.family in {"postgres", "mysql"}, "Decimal sign target")
                 result = {

@@ -1028,6 +1028,17 @@ pub fn scalar_token(tag: &str, value: &PyValue, family: &str) -> String {
     }
 }
 
+/// The opening of a sign. Where MySQL knows `x` as a negative constant when it resolves the
+/// statement (through a merged stage or view too), it types `-x` as a DECIMAL, which passes the
+/// end of a signed 64-bit Int without an error. `0 - x` stays a BIGINT. A `literal` has no sign.
+pub fn sign_open(family: &str, tag: &str, operator: &str, literal: bool) -> &'static str {
+    match (family, tag, operator) {
+        ("mysql", "Int", "-") if !literal => "(CAST(0 AS SIGNED) - ",
+        (_, _, "+") => "(+",
+        _ => "(-",
+    }
+}
+
 /// py: `_project/project_sql_emission_parameters.py:414`
 /// The closing text of a CAST anchor; a Decimal header-parameter read passes its storage
 /// `(precision, scale)`, which the cast names.

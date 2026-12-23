@@ -63,8 +63,10 @@ impl<'a> _Writer<'a> {
         let (leaf, wrappers) = nodes
             .split_last()
             .ok_or_else(|| unrenderable("empty constant"))?;
+        // Python's role is the tag, None ("" here) for an untagged leaf such as a compiled NULL.
+        let tag = parameters::tag_of(ast, leaf.original()).unwrap_or_default();
         let mut opened = Vec::new();
-        for node in wrappers {
+        for (index, node) in wrappers.iter().enumerate() {
             opened.push((node, self.offset));
             let reference = Subject::from(node.original().r#ref());
             if let ValueNode::SQLUnary(_) = node {
@@ -72,13 +74,13 @@ impl<'a> _Writer<'a> {
                     .original()
                     .operator(ast)
                     .ok_or_else(|| unrenderable("unary operator"))?;
-                self.syntax(&format!("({operator}"), "unary_open", &reference)?;
+                let literal = !matches!(nodes[index + 1], ValueNode::SQLUnary(_));
+                let open = parameters::sign_open(self.family(), tag, operator, literal);
+                self.syntax(open, "unary_open", &reference)?;
             } else {
                 self.syntax("CAST(", "anchor_open", &reference)?;
             }
         }
-        // Python's role is the tag, None ("" here) for an untagged leaf such as a compiled NULL.
-        let tag = parameters::tag_of(ast, leaf.original()).unwrap_or_default();
         match leaf {
             ValueNode::SQLParameter(parameter) => {
                 let text = self.placeholder(parameter.r#use.server_index);
@@ -363,7 +365,8 @@ impl<'a> _Writer<'a> {
                     .original
                     .operator(ast)
                     .ok_or_else(|| unrenderable("operator"))?;
-                self.syntax(&format!("({operator}"), "unary_open", &reference)?;
+                let open = parameters::sign_open(family, tag, operator, false);
+                self.syntax(open, "unary_open", &reference)?;
                 self.operand(value, 0, alias)?;
                 self.syntax(")", "unary_close", &reference)?;
                 self.enclose("unary", &reference, start);

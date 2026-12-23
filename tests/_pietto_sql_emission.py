@@ -2797,7 +2797,7 @@ query result:
         elif variant == "numeric_sum_overflow":
             body += "    select bad = sum(amount + id)\n"
         elif variant == "numeric_negated_overflow":
-            # MySQL computes this in DECIMAL, which does not overflow at 2**63 - 1.
+            # MySQL would type `-(-2)` as DECIMAL, which does not overflow at 2**63 - 1.
             body += "    select bad = amount * -(-2) - amount\n"
         elif variant.startswith("wide_"):
             body += """    select:

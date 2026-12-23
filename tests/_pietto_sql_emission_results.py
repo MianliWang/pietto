@@ -210,12 +210,17 @@ class _Results(_State):
                 )
                 if operation is not None:
                     token, opening = operation
+                    negative = (
+                        "(-CAST("
+                        if self.family == "postgres"
+                        else "(CAST(0 AS SIGNED) - CAST("
+                    )
                     _need(
                         final
                         and distinct is None
                         and token["subject"] == item
                         and read["realization"]["tag"] == "Int"
-                        and opening in ("(CAST(", "(-CAST("),
+                        and opening in ("(CAST(", negative),
                         "computed ORDER input",
                     )
                     order_width = "BIGINT" if self.family == "postgres" else "SIGNED"

@@ -227,9 +227,8 @@ pub const CODES: &[(&str, i64)] = &[
 
 /// MySQL's other type of a computed integer or Boolean result. An expression over SMALLINT or
 /// TINYINT fields alone keeps their type, and a temporary table holds NULLIF over a narrow
-/// field as INT, or as BIGINT from ten display characters. DECIMAL is not one: MySQL computes
-/// the negation of a negative constant, and many expressions over it, in DECIMAL, which does
-/// not overflow where the signed 64-bit operation fails.
+/// field as INT, or as BIGINT from ten display characters. DECIMAL is not one: it does not
+/// overflow where the signed 64-bit operation fails.
 const MYSQL_COMPUTED_CODES: &[(&str, i64)] = &[
     ("my_signed_bool", 1),
     ("my_signed_int", 2),

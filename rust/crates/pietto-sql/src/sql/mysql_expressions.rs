@@ -15,7 +15,8 @@
     clippy::enum_variant_names
 )] // Python names kept (RS-6)
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use pietto_ir::ir::model::{
@@ -26,7 +27,7 @@ use pietto_ir::ir::model::{
 };
 
 use crate::sql::expressions::{
-    _approved_round_scale, _builtin_type_name, _has_builtin_type, _same_value_type,
+    _approved_round_scale, _builtin_type_name, _has_builtin_type, _same_value_type, int_value,
     null_number_operand_sql, one_character_text_literal, render_group_test, totals_float,
 };
 use crate::sql::failures::{
@@ -34,7 +35,7 @@ use crate::sql::failures::{
 };
 use crate::sql::mysql_render::{mysql_error, quote, quote_qualified_identifier, render_literal};
 use crate::sql::postgres::OUTPUT_LIMIT_BYTES;
-use crate::sql::relations::source_order;
+use crate::sql::relations::{Relations, source_order};
 use crate::sql::render::{EXPRESSION_OVER_LIMIT, SqlResultOf};
 use crate::sql::window_strategy::{
     MYSQL_EXCLUDE_REFUSAL, MYSQL_GROUPS_OFFSET_REFUSAL, WindowTargetDialect,
@@ -206,6 +207,80 @@ fn is_builtin(expression: &ExpressionIR, name: &str) -> bool {
     _builtin_type_name(expression) == Some(name)
 }
 
+/// The outputs of a file's relations that MySQL may know as constants, as it merges the CTE
+/// that writes one.
+pub type Constants = HashMap<Arc<SymbolId>, HashSet<String>>;
+
+thread_local! {
+    /// Those of the file being emitted: an expression names an output and does not hold its
+    /// value.
+    static CONSTANTS: RefCell<Constants> = RefCell::default();
+}
+
+/// `render` with `constants` at hand.
+pub fn with_constants<T>(constants: &mut Constants, render: impl FnOnce() -> T) -> T {
+    let mut swap = || CONSTANTS.with_borrow_mut(|held| std::mem::swap(held, constants));
+    swap();
+    let rendered = render();
+    swap();
+    rendered
+}
+
+pub fn constant_outputs(relations: &Relations) -> Constants {
+    let mut found = Constants::new();
+    let mut count = 0;
+    loop {
+        for (symbol, relation) in relations {
+            for output in &relation.projections {
+                if let Some(name) = &output.name
+                    && may_be_constant(&output.expression, &found)
+                {
+                    found
+                        .entry(symbol.clone())
+                        .or_default()
+                        .insert(name.clone());
+                }
+            }
+        }
+        // A relation may read one that the file writes after it.
+        let now = found.values().map(HashSet::len).sum();
+        if now == count {
+            return found;
+        }
+        count = now;
+    }
+}
+
+/// Whether MySQL may know the value when it resolves the statement: it reads no column, or only
+/// in a null test, which MySQL folds for a NOT NULL column.
+fn may_be_constant(expression: &ExpressionIR, constants: &Constants) -> bool {
+    let output = |relation, name| {
+        (constants.get(relation)).is_some_and(|names: &HashSet<String>| names.contains(name))
+    };
+    match expression {
+        ExpressionIR::FieldRefIR(read) => (read.field.as_ref())
+            .and_then(|field| Some(output(field.owner.as_ref()?, &field.name)))
+            .unwrap_or(false),
+        ExpressionIR::AnyFieldIR(read) => output(&read.relation, &read.name),
+        ExpressionIR::IsNullIR(_) => true,
+        ExpressionIR::AggregateCallIR(_)
+        | ExpressionIR::WindowCallIR(_)
+        | ExpressionIR::AggregateWindowCallIR(_)
+        | ExpressionIR::ExistsIR(_) => false,
+        _ => (expression.expression_fields().into_iter())
+            .all(|part| may_be_constant(part, constants)),
+    }
+}
+
+/// Whether `-` of the operand is written `0 - x`: MySQL types `-x` of a constant below zero as a
+/// DECIMAL, which passes the end of a signed 64-bit Int without an error. Another operand keeps
+/// `-`, since `0 - x` of an UNSIGNED column fails.
+fn negates_constant(operand: &ExpressionIR) -> bool {
+    is_builtin(operand, "Int")
+        && int_value(operand).is_none_or(|value| value < 0)
+        && CONSTANTS.with_borrow(|constants| may_be_constant(operand, constants))
+}
+
 /// py: `sql/mysql_expressions.py:158`: one supported Semantic IR expression as MySQL SQL.
 pub fn render_mysql_expression(expression: &ExpressionIR) -> SqlResultOf<String> {
     _render_mysql_expression(expression, false)
@@ -373,7 +448,10 @@ fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String
             _render_mysql_expression(&between.upper, true)?
         ),
         ExpressionIR::UnaryIR(unary) => {
-            let operator = _supported_operator(_UNARY_OPERATORS, &unary.operator, "unary")?;
+            let mut operator = _supported_operator(_UNARY_OPERATORS, &unary.operator, "unary")?;
+            if operator == "-" && negates_constant(&unary.operand) {
+                operator = "CAST(0 AS SIGNED) - ";
+            }
             let mut operand = _render_mysql_expression(&unary.operand, true)?;
             // A negative literal gets parentheses: `--` may start a comment.
             if operand.starts_with(['-', '+']) {

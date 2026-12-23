@@ -69,6 +69,37 @@ def test_signed_minimum_keeps_neighbouring_slot_order_and_sign(tmp_path, target)
     )
 
 
+@pytest.mark.parametrize("policy", ("preserve_literals", "bind_safe_literals"))
+@pytest.mark.parametrize(
+    ("expression", "negations"),
+    [
+        ("-2", 0),
+        ("-(-2)", 1),
+        ("-(-(-2))", 2),
+        ("-(1 - 3)", 1),
+        # The source may be a view whose column is a constant.
+        ("-id", 1),
+        ("-abs(id)", 1),
+        ("id * -(-2)", 1),
+    ],
+)
+def test_mysql_negates_all_but_a_literal_from_zero(
+    tmp_path, policy, expression, negations
+):
+    """MySQL types `-x` of a constant below zero as a DECIMAL, which passes the end of a
+    signed 64-bit Int without an error."""
+    body = f"""query result:
+    from rows
+    select id, n = {expression}
+"""
+    _, data = emit(tmp_path, "mysql", body, policy)
+    doc = emission_public.decode_public(data)
+    assert doc["status"] == "VERIFIED"
+    assert doc["sql"].count("(CAST(0 AS SIGNED) - ") == negations
+    assert doc["sql"].count("(-") == doc["sql"].count("(-CAST(")
+    _verify_execution_replay(tmp_path, "mysql", "query", policy)
+
+
 @pytest.mark.parametrize("target", TARGETS)
 @pytest.mark.parametrize(
     "value",

@@ -2188,7 +2188,7 @@ impl<'a> _Bytes<'a> {
 
     fn scalar(&mut self, value: ScalarNode<'_>, alias: &str) -> Result<(), Raised> {
         use pietto_plan::_project::project_sql_emission_parameters::{
-            anchor_suffix, literal_token,
+            anchor_suffix, literal_token, sign_open, tag_of, value_nodes,
         };
         use pietto_plan::py::{SQLAnchorOrSQLUnary as AU, SQLLiteralOrSQLParameter as LP};
         match value {
@@ -2210,7 +2210,9 @@ impl<'a> _Bytes<'a> {
                 self.take(&anchor_suffix("pg_timestamp", None)?)?;
             }
             ScalarNode::Row(RowValue::SQLOperation(operation)) => {
-                self.take("(")?;
+                if operation.kind != "sign" {
+                    self.take("(")?;
+                }
                 if operation.kind == "sign" {
                     let operator = self.operator(operation)?.ok_or_else(|| {
                         Raised::new(
@@ -2218,7 +2220,8 @@ impl<'a> _Bytes<'a> {
                             "startswith first arg must be str or a tuple of str, not NoneType",
                         )
                     })?;
-                    self.take(&operator)?;
+                    let tag = &operation.realization.tag;
+                    self.take(sign_open(self.family, tag, &operator, false))?;
                     self.scalar(ScalarNode::Row(&operation.operands[0]), alias)?;
                 } else if operation.kind == "null_test" {
                     self.scalar(ScalarNode::Row(&operation.operands[0]), alias)?;
@@ -2261,7 +2264,12 @@ impl<'a> _Bytes<'a> {
                     .operator(&self.arena)
                     .ok_or_else(|| Raised::new("AttributeError", "the original has no operator"))?
                     .to_owned();
-                self.take(&format!("({operator}"))?;
+                let nodes = value_nodes(&Constant::SQLUnary(unary.clone()));
+                let tag = (nodes.last())
+                    .and_then(|leaf| tag_of(&self.arena, leaf.original()))
+                    .unwrap_or_default();
+                let literal = matches!(unary.operand, AU::SQLAnchor(_));
+                self.take(sign_open(self.family, tag, &operator, literal))?;
                 match &unary.operand {
                     AU::SQLAnchor(anchor) => self.scalar(ScalarNode::Anchor(anchor), alias)?,
                     AU::SQLUnary(inner) => self.scalar(ScalarNode::Unary(inner), alias)?,

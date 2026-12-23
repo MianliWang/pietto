@@ -79,27 +79,23 @@ impl<'a> Tokens<'a> {
     pub(crate) fn scalar(&mut self, ast: &Ast, family: &str, value: &Chain) -> Check<()> {
         let nodes = parameters::value_nodes(value);
         let (leaf, wrappers) = nodes.split_last().ok_or("IndexError")?;
+        let tag = parameters::tag_of(ast, leaf.original()).ok_or("TypeError")?;
         let mut opened = Vec::new();
-        for node in wrappers {
+        for (index, node) in wrappers.iter().enumerate() {
             opened.push((node, self.offset));
             let subject = RenderSubject::from(node.original().r#ref());
             match node {
                 ValueNode::SQLUnary(unary) => {
                     let operator = unary.original.operator(ast).ok_or("AttributeError")?;
-                    self.take(
-                        "syntax",
-                        "unary_open",
-                        &subject,
-                        Some(&format!("({operator}")),
-                        false,
-                    )?;
+                    let literal = !matches!(nodes[index + 1], ValueNode::SQLUnary(_));
+                    let open = parameters::sign_open(family, tag, operator, literal);
+                    self.take("syntax", "unary_open", &subject, Some(open), false)?;
                 }
                 _ => {
                     self.take("syntax", "anchor_open", &subject, Some("CAST("), false)?;
                 }
             }
         }
-        let tag = parameters::tag_of(ast, leaf.original()).ok_or("TypeError")?;
         match leaf {
             ValueNode::SQLParameter(parameter) => {
                 let placeholder = if family == "postgres" {

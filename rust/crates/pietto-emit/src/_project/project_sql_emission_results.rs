@@ -925,7 +925,9 @@ pub(super) fn key_tokens(
     };
     let close = format!(" AS {ty}))");
     match op {
-        IntKey::Negate => ("(-CAST(", None, close),
+        IntKey::Negate if family == "postgres" => ("(-CAST(", None, close),
+        // `parameters::sign_open`: the port may be a constant below zero to MySQL.
+        IntKey::Negate => ("(CAST(0 AS SIGNED) - CAST(", None, close),
         IntKey::Binary(op, n) => ("(CAST(", Some((format!(" AS {ty}) {op} CAST("), n)), close),
     }
 }

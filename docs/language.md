@@ -6242,8 +6242,20 @@ ends in `limit`; Pietto cannot tell a view from a table, and the cast makes
 each `BIGINT`. A set operation therefore reads it as a 64-bit `Int`, as the
 set operation rules above state. A `min` or `max` over a window, or of
 such an already cast extreme read from another query, keeps its argument's
-carrier and no second cast. PostgreSQL
-single-file and project SQL emission emit `sum(Int)` as
+carrier and no second cast.
+
+MySQL types `-x` as `DECIMAL` where it knows `x` as a constant below zero when
+it resolves the statement, also through a view or a query that it merges, and a
+`DECIMAL` passes the end of signed 64 bits without an error. MySQL project SQL
+therefore writes the negation of an `Int`, except of a literal, as
+`(CAST(0 AS SIGNED) - x)`, which is `BIGINT`. Single-file SQL writes
+`CAST(0 AS SIGNED) - x` where the value of `x` comes from no source column, as
+in `-(-2)`, or in `-low` after `low = -2` in another table. It keeps `-x` over
+a source column, because `0 - x` of an `UNSIGNED` column fails with error 1690
+and a single file does not say which columns are; there the negation of a MySQL
+view's own constant below zero is still a `DECIMAL`.
+
+PostgreSQL single-file and project SQL emission emit `sum(Int)` as
 `CAST(SUM(CAST(x AS pg_catalog.int8)) AS pg_catalog.int8)`: the
 sum accumulates exactly and its result is a nullable `Int` over the whole
 signed 64-bit range, and a sum outside that range is the run-time error

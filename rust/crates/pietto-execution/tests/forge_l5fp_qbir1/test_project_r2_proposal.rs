@@ -235,17 +235,40 @@ fn test_mysql_r2_keeps_extended_numeric_forms_unqualified() {
         ])]),
     )]);
     for policy in ["preserve", "bind-safe"] {
-        for (body, qualified) in [
-            ("where id >= -9223372036854775808\n    select id", false),
-            ("select low = -9223372036854775808", false),
-            ("where id >= -9223372036854775807\n    select id", true),
+        for (body, qualified, fixed) in [
+            (
+                "where id >= -9223372036854775808\n    select id",
+                false,
+                None,
+            ),
+            ("select low = -9223372036854775808", false, None),
+            (
+                "where id >= -9223372036854775807\n    select id",
+                true,
+                Some(i64::MAX),
+            ),
+            ("where id >= -(-2)\n    select id", true, Some(2)),
             (
                 "select id\n\ntable unused:\n    from nums\n    select low = -9223372036854775808",
                 true,
+                None,
             ),
         ] {
-            let (replay, query) = compile_body(policy, body);
+            let (mut replay, query) = compile_body(policy, body);
             assert_eq!(query._main_emits, Some(qualified), "{policy}: {body}");
+            if qualified {
+                replay.queries.push(Some(query.clone()));
+                let fixed = fixed.filter(|_| policy == "bind-safe");
+                let int = |n: i64| {
+                    Json::Object(vec![(key("int"), Json::Str(n.to_string().as_str().into()))])
+                };
+                let values = fixed.into_iter().map(int).collect();
+                let mut bound = save.clone();
+                *field(field(&mut bound, "args"), "values") =
+                    Json::Object(vec![(key("tuple"), Json::Array(values))]);
+                let (stage, reason) = first_page_on_mysql(&refined(&replay, &bound));
+                assert_eq!((stage.as_str(), reason), ("read", None), "{policy}: {body}");
+            }
             let query = Value::Object(Instance::CompiledQuery(query));
             let expected = if qualified {
                 workspace()

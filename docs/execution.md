@@ -2403,11 +2403,10 @@ or a successful semantic check alone establishes none of those premises.
   compiled range fits; `TEXT` or a longer text type for `Text`; and `BLOB` for
   `Bytes` stored as `VARBINARY(n)` with `n` over 512. The Arrow type stays that of
   `pa.schema(result)`, and every value is checked against the compiled range
-  or width. MySQL computes the negation of a negative constant, such as
-  `-(-7)`, and many expressions or window values over it, in `DECIMAL`, which
-  does not fail where the signed 64-bit operation overflows. The rows route
-  refuses such an `Int` result with `PIE-R3005` (`EXECUTION_METADATA`),
-  whatever its values.
+  or width. MySQL would compute the negation of a negative constant, such as
+  `-(-7)`, in `DECIMAL`, which does not fail where the signed 64-bit operation
+  overflows, so Pietto writes it as
+  [`CAST(0 AS SIGNED) - x`](language.md#aggregates-and-grouping), a `BIGINT`.
 - A `string_agg` result of PostgreSQL has no declared width. Only the limits
   bound it: a row that needs more than `batch_bytes` fails the attempt with
   `PIE-R3004`.

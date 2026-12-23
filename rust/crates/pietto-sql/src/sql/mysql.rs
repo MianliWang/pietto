@@ -8,6 +8,7 @@ use pietto_ir::ir::model::{DefinitionIR, ScriptIR};
 use pietto_semantic::semantic::model::DeclaredDigits;
 
 use crate::sql::model::{SqlArtifact, SqlArtifactKind, SqlResult};
+use crate::sql::mysql_expressions::{constant_outputs, with_constants};
 use crate::sql::mysql_relations::{
     MySqlEmission, adds_window_doubles, refuse_clamped_sums, render_mysql_relation,
 };
@@ -65,6 +66,7 @@ fn emit(
             _ => {}
         }
     }
+    let mut constants = constant_outputs(&relations);
     let mut emission = MySqlEmission::new(asof_beside_full);
     let mut artifacts = Vec::new();
     let mut diagnostics = Vec::new();
@@ -73,9 +75,10 @@ fn emit(
         let DefinitionIR::RelationIR(relation) = definition else {
             continue;
         };
-        match render_mysql_relation(relation, &sources, &relations, &mut emission, true, None)
-            .and_then(|sql| hinted(sql, adds_window_doubles(relation, &relations)?))
-        {
+        let rendered = with_constants(&mut constants, || {
+            render_mysql_relation(relation, &sources, &relations, &mut emission, true, None)
+        });
+        match rendered.and_then(|sql| hinted(sql, adds_window_doubles(relation, &relations)?)) {
             Ok(sql) => {
                 emitted = emitted.saturating_add(sql.len());
                 if emitted > limit {
