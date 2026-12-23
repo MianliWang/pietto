@@ -1029,7 +1029,7 @@ PLACES: tuple[tuple[tuple[str, ...], str, str, str, str | None], ...] = (
         ("duckdb",),
         f"{SIDES}query result:\n    union all a, b\n",
         "select_expression_not_admitted",
-        "for a set operation that is also refused with `query_shape_not_admitted` |",
+        "for a set operation whose shape is refused too |",
         "query result:",
     ),
     (

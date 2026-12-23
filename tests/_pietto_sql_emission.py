@@ -2878,7 +2878,7 @@ query result:
         body = """    select distinct:
         direct = qty % qty
         nested = (qty + qty - qty) % (qty + qty)
-        missing = qty % (qty - qty)
+        missing = nullif(qty, qty) % (qty + qty)
 """
     elif variant == "window":
         body = """    let prior = window(order by id rows between 1 preceding and 1 preceding)

@@ -541,6 +541,21 @@ def _validated_once() -> Any:
         yield
 
 
+@pytest.mark.parametrize("target", cases.TARGETS)
+def test_the_legacy_case_expects_what_the_compiler_emits(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], target: str
+) -> None:
+    from pietto import cli
+
+    source = tmp_path / "legacy.pietto"
+    source.write_text(cases.legacy_source(target), encoding="utf-8")
+    status = cli.main(["emit-sql", str(source), "--dialect", target, "--format=json"])
+    assert status == 0
+    assert json.loads(capsys.readouterr().out)["artifacts"] == [
+        {"kind": "relation", "name": "legacy_rows", "sql": cases.legacy_sql(target)}
+    ]
+
+
 @pytest.fixture(scope="module")
 def valid_receipts(
     tmp_path_factory: pytest.TempPathFactory,
