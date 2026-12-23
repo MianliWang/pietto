@@ -386,6 +386,7 @@ pub const WORDS: &[Word] = &[
     word("set_operand_storage_missing", &["PIE-B1004"], &[]),
     word("set_operation_evidence_missing", &["PIE-B1003"], &[]),
     word("set_row_types_not_admitted", &["PIE-B1003"], &[]),
+    word("set_text_width_limit_exceeded", &["PIE-B1003"], &[]),
     word("sign_operand_not_admitted", &["PIE-B1003"], &[]),
     word("sign_operand_type_mismatch", &["PIE-B1003"], &[]),
     Word {
@@ -462,6 +463,7 @@ pub const WORDS: &[Word] = &[
     word("text_length_out_of_range", &["PIE-B1002"], &[]),
     word("text_literal_nul_not_admitted", &["PIE-B1003"], &[]),
     word("text_replace_result_bound_missing", &["PIE-B1004"], &[]),
+    word("text_replace_result_out_of_range", &["PIE-B1002"], &[]),
     word("unary_operator_not_admitted", &["PIE-B1003"], &[]),
     word("unary_result_out_of_range", &["PIE-B1002"], &[]),
     word("unary_result_unrepresentable", &["PIE-B1002"], &[]),

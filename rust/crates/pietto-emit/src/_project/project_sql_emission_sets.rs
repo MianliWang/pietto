@@ -440,6 +440,17 @@ pub fn resolved_column_realization(
             if matches!(storage.get("length"), Some(Value::Null)) {
                 return Err(("PIE-B1002", "set_column_storage_mismatch"));
             }
+            // With a TEXT in the row, MySQL's hash table for INTERSECT and EXCEPT can end the
+            // statement with error 1037 where its buffer is just full.
+            if kind != SetOperationKind::Union
+                && storage.get("kind") == Some(&rows::str_value("my_utf8mb4_text"))
+                && inputs.iter().any(|item| {
+                    let width = item.domain.get("max_characters").and_then(rows::int_wide);
+                    !item.binding && width.is_some_and(|w| w > rows::MYSQL_VARCHAR_CHARACTERS)
+                })
+            {
+                return Err(("PIE-B1003", "set_text_width_limit_exceeded"));
+            }
             let zero = Value::Int(pyvalue::PyInt::from(0i64));
             let widths =
                 || (inputs.iter()).map(|item| item.domain.get("max_characters").unwrap_or(&zero));

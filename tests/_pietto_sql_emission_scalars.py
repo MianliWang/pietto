@@ -745,25 +745,24 @@ class _Scalars(_State):
             }
         if role == "cast_open":
             _, opening = self.take("syntax", "cast_open", subject=original)
-            text_cast = opening == "(CAST("
-            _need(
-                opening == ("(CAST(" if text_cast else "CAST(")
-                and (not text_cast or self.family == "postgres"),
-                "cast spelling",
-            )
             operand = self.row_parse(block, port_kind)
             _, token = self.take("syntax", "cast_close", subject=original)
-            _need(
-                token
-                == (
-                    ' AS pg_catalog.text) COLLATE "C")'
-                    if text_cast
-                    else " AS pg_catalog.float8)"
-                    if self.family == "postgres"
-                    else " AS DOUBLE)"
-                ),
-                "cast spelling",
+            to_text, to_float = (
+                (
+                    ("(CAST(", ' AS pg_catalog.text) COLLATE "C")'),
+                    ("CAST(", " AS pg_catalog.float8)"),
+                )
+                if self.family == "postgres"
+                else (
+                    (
+                        "CAST(",
+                        " AS CHAR(20) CHARACTER SET utf8mb4) COLLATE utf8mb4_0900_bin",
+                    ),
+                    ("CAST(", " AS DOUBLE)"),
+                )
             )
+            text_cast = (opening, token) == to_text
+            _need(text_cast or (opening, token) == to_float, "cast spelling")
             self.expected_ranges.append(
                 ("cast", original, start, self.lexical[self.cursor - 1][0]["end"])
             )
@@ -1022,7 +1021,12 @@ class _Scalars(_State):
                 _need(not widened, "int8 widening")
                 self.take("syntax", "scalar_call_separator", ", ", original)
                 operands = [first, self.row_parse(block, port_kind)]
-                name, close = "nullif", ") AS CHAR) AS DATETIME(6))"
+                name = "nullif"
+                _, close = self.lexical[self.cursor]
+                _need(
+                    close in {") AS CHAR) AS DATETIME(6))", ") AS CHAR) AS DATE)"},
+                    "nullif text cast",
+                )
             elif opening == "CAST(" and self.family == "postgres":
                 operands, name, close = (
                     [self.row_parse(block, port_kind)],
@@ -1098,7 +1102,7 @@ class _Scalars(_State):
                 "name": name,
                 "operands": operands,
                 "widened": name == "abs" and widened,
-                "text_cast": opening == "CAST(CAST(NULLIF(",
+                "text_cast": close if opening == "CAST(CAST(NULLIF(" else None,
                 "round_cast": round_cast,
             }
         if role == "exists_open":
@@ -2202,15 +2206,19 @@ class _Scalars(_State):
                 )
                 text_carrier_result(operands)
                 return self.row_bool("unknown" if name == "matches" else nullable)
-            # MySQL types a NULLIF of DATETIMEs as VARCHAR: only that call, and
-            # every such call, casts its text back to DATETIME(6).
+            # MySQL types a NULLIF of DATETIMEs or DATEs as VARCHAR: only that
+            # call, and every such call, casts its text back to its type.
             _need(
-                node.get("text_cast", False)
+                node.get("text_cast")
                 == (
-                    name == "nullif"
+                    {
+                        "Timestamp": ") AS CHAR) AS DATETIME(6))",
+                        "Date": ") AS CHAR) AS DATE)",
+                    }.get(carrier["tag"])
+                    if name == "nullif"
                     and self.family == "mysql"
                     and carrier is not None
-                    and carrier["tag"] == "Timestamp"
+                    else None
                 ),
                 "nullif text cast",
             )
@@ -2435,7 +2443,12 @@ class _Scalars(_State):
                             if self.family == "postgres"
                             else "my_double"
                         }
-                        and operands[0]["domain"] == FINITE_FLOAT,
+                        and (
+                            operands[0]["domain"] == FINITE_FLOAT
+                            # A window distribution, from 0 to 1.
+                            or self.family == "postgres"
+                            and operands[0]["domain"] == {"kind": "float64"}
+                        ),
                         "finite Float literal/sign",
                     )
                 else:
@@ -2605,7 +2618,12 @@ class _Scalars(_State):
                                 if self.family == "postgres"
                                 else "my_double"
                             }
-                            and item["domain"] == FINITE_FLOAT
+                            and (
+                                item["domain"] == FINITE_FLOAT
+                                # A window distribution, from 0 to 1.
+                                or self.family == "postgres"
+                                and item["domain"] == {"kind": "float64"}
+                            )
                             for item in operands
                         ),
                         "finite Float literal operands",
@@ -2862,16 +2880,18 @@ class _Scalars(_State):
             )
             self.row_interval(operands[0])
             if node["operator"] == "int_to_text":
-                _need(self.family == "postgres", "Text cast family")
+                mysql = self.family == "mysql"
                 result = {
                     "tag": "Text",
-                    "storage": {"kind": "pg_text"},
+                    "storage": {"kind": "my_varchar", "length": 20}
+                    if mysql
+                    else {"kind": "pg_text"},
                     "nullable": nullable,
                     "domain": {
                         "kind": "text",
                         "max_characters": 20,
-                        "encoding": "UTF8",
-                        "collation": "C",
+                        "encoding": "utf8mb4" if mysql else "UTF8",
+                        "collation": "utf8mb4_0900_bin" if mysql else "C",
                         "padding": "NO PAD",
                     },
                 }

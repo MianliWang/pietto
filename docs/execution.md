@@ -981,6 +981,9 @@ An `add_months` whose result is outside 1000-01-01 to 9999-12-31 is
 guard in the SQL raises its own error, so the word does not depend on what else
 the statement computes. The text says to filter the rows first; not every filter
 or `limit` acts [before the shift](language.md#dates-out-of-range).
+The guard of a project `lpad` whose width can leave the signed 32-bit range
+does the same: a result above 268,435,454 characters is `PIE-R3003` with the
+`detail` `lpad_result_limit_exceeded` on `postgres_rows` and `postgres_adbc`.
 
 `Failure` also has two optional keyword-only fields. When a
 [declared-key check](#declared-key-verification) finds a duplicate on

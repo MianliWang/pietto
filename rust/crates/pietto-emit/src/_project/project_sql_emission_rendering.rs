@@ -242,6 +242,8 @@ pub struct _Writer<'a> {
     pub subjects: Option<&'a IndexMap<MapSubject, Arc<ProjectSQLMappedSubject>>>,
     pub clock_index: Option<i64>,
     pub clock_reads: i64,
+    /// Whether an operand is written again, after the read that raises its own failures.
+    unguarded: bool,
     /// Whether MySQL reads the conditions being written inside an outer JOIN.
     outer: bool,
     /// The existence and membership tests of such a condition that compare with 1.
@@ -316,6 +318,7 @@ impl<'a> _Writer<'a> {
             subjects,
             clock_index: None,
             clock_reads: 0,
+            unguarded: false,
             outer: false,
             compared: Vec::new(),
             markers: HashMap::new(),

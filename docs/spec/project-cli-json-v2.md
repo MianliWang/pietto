@@ -733,13 +733,12 @@ one (a `Float %` outside the `0.1.12` (Phase77 S15) cell, and a `Float /` whose
 guard cannot write an operand again, that the
 [language page](../language.md#float-division) states; the suggestion of this
 `/` names the operand in a `let`), and a PostgreSQL one with an operand whose carrier is not the reviewed
-finite `pg_float8` carrier, such as a `percent_rank` or `cume_dist` result
-read from another relation, whose window distribution carrier is admitted for
-comparisons but not for `/` or `%`. On either target, one with an operand
-refused on its own reports that operand's refusal instead, as the operand
-alone reports it: PIE-B1003 `sign_operand_type_mismatch` for MySQL
-`-ratio / ratio` and `-ratio % ratio`, and PIE-B1003
-`float_operand_not_admitted` for `(f * 2.0) / 2.0` over such a result `f`.
+finite `pg_float8` carrier, such as `None`. (PostgreSQL emits one over a
+`percent_rank` or `cume_dist` result read from another relation, a finite value
+from 0 to 1.) On either target, one with an operand refused on its own reports
+that operand's refusal instead, as the operand alone reports it: PIE-B1003
+`sign_operand_type_mismatch` for MySQL `-ratio / ratio` and
+`-ratio % ratio`.
 Both literal policies refuse it alike. In `0.1.10` such a `/` was BLOCKED with
 `binary_operator_not_admitted`, and a `Float %` failed `check --project` with
 PIE-S2105, which the BLOCKED `emit-sql --project` document carried as a
@@ -1088,8 +1087,9 @@ v1 reader rejects v2 by its tag. v2 is v1 with these differences:
   storage `my_utf8mb4_text` and a Text operation result is `my_varchar` with
   `"length": null`. A range or width that does not depend on a binding is
   still proven statically: `cutoff * 0` has domain `[0, 0]`, and a conditional
-  takes its range or width from its branches. A binding fixes the exact domain
-  without changing the SQL.
+  takes its range or width from its branches. A MySQL Text operation proven
+  wider than 16,383 characters has storage `my_utf8mb4_text` and that width.
+  A binding fixes the exact domain without changing the SQL.
 
 `fixed_values` still lists bind-safe literal slots only. In `--format text` a
 v2 document prints its tag in the banner and adds a `parameters (N):` block

@@ -4264,11 +4264,12 @@ pub fn _compiled_float_literal(records: &_CompiledRecords, address: &Address) ->
     Ok(record.address.kind == "literal")
 }
 
-/// The MySQL operations that render a value more than once accept leaves
-/// or a single sign over an inline Float. Literal validity and type are
-/// checked before either replay reaches the scalar call.
+/// The MySQL operations that render a value more than once accept leaves;
+/// a Float `round` also accepts what it can write five times. Literal
+/// validity and type are checked before either replay reaches the scalar call.
 fn compiled_repeatable_operands(
     records: &_CompiledRecords,
+    token: &str,
     tag: &str,
     children: &[impl std::borrow::Borrow<Address>],
 ) -> _Compiled<bool> {
@@ -4278,19 +4279,51 @@ fn compiled_repeatable_operands(
     {
         return Ok(true);
     }
-    let [child] = children else {
-        return Ok(false);
-    };
-    let address = child.borrow();
-    if tag != "Float" || address.kind != "operation" {
-        return Ok(false);
+    match children {
+        [child] if token == "round" && tag == "Float" => {
+            compiled_repeatable(records, child.borrow(), 0)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Whether MySQL's Float `round` may write this value again: it reads no
+/// header parameter and no other relation, and `copies`, the Float quotients
+/// and computed Float `round` calls above it, stays below two.
+fn compiled_repeatable(
+    records: &_CompiledRecords,
+    address: &Address,
+    copies: usize,
+) -> _Compiled<bool> {
+    if address.kind != "operation" {
+        return Ok(matches!(
+            address.kind.as_str(),
+            "read" | "literal" | "null_literal"
+        ));
     }
     let record = _compiled_at(records, address)?;
-    let operator = record.get("operator")?;
-    Ok(
-        (operator.is_pair("unary", "+") || operator.is_pair("unary", "-"))
-            && matches!(_compiled_tuple(record.get("operands")?)?, [Value::Address(leaf)] if leaf.kind == "literal"),
-    )
+    let [Value::Str(role), Value::Str(token)] = _compiled_tuple(record.get("operator")?)? else {
+        return _compiled_fail("COMPILED_OPERATOR");
+    };
+    if matches!(role.as_str(), "exists" | "scalar" | "relation_membership") {
+        return Ok(false);
+    }
+    let operands = (_compiled_tuple(record.get("operands")?)?.iter())
+        .map(_compiled_address)
+        .collect::<_Compiled<Vec<_>>>()?;
+    let computed = matches!(operands[..], [operand] if operand.kind == "operation");
+    let copying = token == "/" || role == "scalar_call" && token == "round" && computed;
+    let float = copying && _declared(record.get("logical")?)?.resolved_type.name == "Float";
+    let copies = copies + usize::from(float);
+    if copies == 2 {
+        return Ok(false);
+    }
+    for operand in operands {
+        if !compiled_repeatable(records, operand, copies)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// py: `_project/project_completed_semantics.py:2676`. R01 from the bundle's records
@@ -7483,7 +7516,7 @@ pub fn derive_compiled_semantics(
                             Some(static_values.as_slice()),
                             rows_both_sides,
                             float_cell.as_ref(),
-                            compiled_repeatable_operands(records, tag, &operands)?,
+                            compiled_repeatable_operands(records, token, tag, &operands)?,
                             mysql_checked.contains(&*r),
                         );
                         if token == "same_value"
@@ -9330,7 +9363,7 @@ pub fn verify_compiled_semantics(
                             Some(static_values.as_slice()),
                             rows_both_sides,
                             float_cell.as_ref(),
-                            compiled_repeatable_operands(records, tag, &children)?,
+                            compiled_repeatable_operands(records, token, tag, &children)?,
                             mysql_checked.contains(&current),
                         ))?;
                         need(
@@ -9744,12 +9777,38 @@ mod tests {
         assert!(reads(3).unwrap() && reads(4).unwrap());
         assert!(_compiled_float_literal(&records, &address("operation", 1)).unwrap());
         assert!(!_compiled_float_literal(&records, &address("operation", 2)).unwrap());
-        let repeatable = |position| {
-            compiled_repeatable_operands(&records, "Float", &[address("operation", position)])
-                .unwrap()
+        let call = |role: &str, token: &str, operand: Address| Record {
+            values: vec![
+                Value::Tuple(vec![Value::Str(role.into()), Value::Str(token.into())]),
+                Value::Tuple(vec![Value::Address(operand)]),
+                Value::Tuple(vec![
+                    Value::Str("Float".into()),
+                    Value::Str("nullable".into()),
+                ]),
+                Value::None,
+            ],
+            address: address("operation", 0),
         };
-        assert!(repeatable(0));
-        assert!(!repeatable(1) && !repeatable(2) && !repeatable(3) && !repeatable(4));
+        for (position, role, token, operand) in [
+            (5, "scalar_call", "round", address("read", 0)),
+            (6, "scalar_call", "round", address("operation", 5)),
+            (7, "scalar_call", "round", address("operation", 6)),
+            (8, "arithmetic", "/", address("operation", 6)),
+            (10, "scalar", "scalar", address("read", 0)),
+        ] {
+            let mut record = call(role, token, operand);
+            record.address.position = position;
+            records.insert(Arc::new(record.address.clone()), Arc::new(record));
+        }
+        let repeatable = |token, tag, position| {
+            let operand = [address("operation", position)];
+            compiled_repeatable_operands(&records, token, tag, &operand).unwrap()
+        };
+        let rounds = |position| repeatable("round", "Float", position);
+        assert!(rounds(0) && rounds(3) && rounds(5) && rounds(6));
+        // A header parameter, a third level of copies and another relation.
+        assert!(!rounds(2) && !rounds(7) && !rounds(8) && !rounds(10));
+        assert!(!repeatable("lpad", "Float", 0) && !repeatable("round", "Decimal", 0));
         // `records[address]` of a missing record is Python's KeyError.
         assert!(_compiled_reads_row(&records, &address("operation", 9)).is_err());
     }

@@ -1465,13 +1465,13 @@ refuses a `my_text` column in more places:
 - `first` and `last`, as the value or in their `order by`;
 - `lag` and `lead` with a default;
 - the `on` of a FULL JOIN;
-- a set operation beside a `VARCHAR` or `CHAR` column or a function's result.
+- a set operation beside a `VARCHAR` or `CHAR` column or a function's result
+  of at most 16383 characters.
 
 A `max_characters` above 16383 is more than a MySQL `VARCHAR` holds. MySQL
-project emission then also refuses the column in `in` and `not in`, and where
-its text goes into a new value: `coalesce`, `nullif`, `concat`, `trim`,
-`replace`, `lpad`, `lower`, `upper`, `max` or `min` of two values and
-`x if test else y`. Declare the length that the data has, not the bytes that the
+project emission then also refuses the column in `intersect` and `except`, and
+it refuses a `concat`, `replace`, `lower` or `upper` whose result can pass
+16777216 characters ([Expressions](language.md#expressions)). Declare the length that the data has, not the bytes that the
 column holds: `{"kind": "my_text", "length": 65535}` with a `max_characters` of
 2000 takes them all.
 
@@ -1671,9 +1671,9 @@ carrying, `==` and `!=`, `count`, `count_distinct`, DISTINCT, GROUP BY and
 (INNER, LEFT, RIGHT). Both targets also admit a Date column derived by
 `date_of(ts)` in a table or query that the JOIN reads. Use `add_months`
 for calendar offsets. Date has no literal, parsing, general arithmetic
-operators or time-zone conversion. On PostgreSQL two Date values of one carrier also make a
+operators or time-zone conversion. Two Date values of one carrier also make a
 conditional (`a if c else b`), so `max(a, b)` and `min(a, b)` of two Date
-values; MySQL refuses it (`conditional_not_admitted`). Timestamp and Date values of one carrier
+values, a `coalesce` and a `nullif`. Timestamp and Date values of one carrier
 also compare with `<`, `<=`, `>`, `>=` and an inclusive comparison chain, in
 WHERE and in a JOIN ON condition alike, order a result or a window, and are
 `min` and `max` arguments, whose result keeps the carrier and admits NULL
@@ -1870,7 +1870,9 @@ are one partition and peers of a window order, a FULL JOIN matches them, and
 a merged row shows some member's value. PostgreSQL's float8 `=` and btree
 order compare them equal and its float8 hash hashes both as one value, so
 this holds whatever plan PostgreSQL picks. A `percent_rank` or `cume_dist`
-result is a finite value in [0, 1] and never `-0.0`. An offset `RANGE` frame
+result is a finite value in [0, 1] and never `-0.0`, so another relation
+that reads it computes with it as with a `Float` field: `+`, `-`, `*`, `/`,
+`%` and a sign, with the same evidence. An offset `RANGE` frame
 still needs a non-null `Int` order key, and `count_distinct`, `min` and `max`
 of a distribution result stay BLOCKED.
 
@@ -2215,9 +2217,9 @@ query orders_and_customers:
 - A scalar call, list, chain, conditional or cast in the condition goes into the
   LEFT JOINs [as below](#a-form-beside-a-join).
 - A test over one side needs no `union all`: with `k = id if region == 3 else
-  None` in a query over that side, `full join` matches `k`. On MySQL that key is
-  no Date. On PostgreSQL that FULL JOIN is refused in turn where the statement
-  reads a Date, Timestamp or UUID column through a JOIN.
+  None` in a query over that side, `full join` matches `k`. On PostgreSQL that
+  FULL JOIN is refused in turn where the statement reads a Date, Timestamp or
+  UUID column through a JOIN.
 - No query of a project compares two types, Decimals of two precisions or
   scales, such as `amount > 1.5`, or, on MySQL, two Float fields. On PostgreSQL a
   header parameter of the field's type can stand for that literal in `k`.
@@ -2369,10 +2371,9 @@ comparison, a conditional or a cast directly in a SELECT item. In another place:
   a constant column beside it, such as `found = 1`, tells apart. Comparisons that
   read `scalar one.h` twice need a second `let` with the same lines.
 - Some types pass in no query of a project: Decimals of two precisions or scales
-  in one form, Dates in `coalesce`, `nullif` or a list with a `None` item, and on
-  MySQL Dates in a conditional and `Text(qty)` of an Int. A single file emits
-  them, unless the source uses a form that it refuses, such as an imported name,
-  a header parameter or a set operation.
+  in one form, and Dates in a list with a `None` item. A single file emits them,
+  unless the source uses a form that it refuses, such as an imported name, a
+  header parameter or a set operation.
 
 ```pietto PIE-S2346 PIE-S2345 PIE-S2345 PIE-S2351 PIE-S2349
 shape Order:

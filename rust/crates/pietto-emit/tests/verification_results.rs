@@ -325,6 +325,15 @@ fn run(variable: &str, name: &str) {
             assert_eq!(found, answer, "{line}");
             equal += 1;
         } else if text(name) == "resolved_row_realization"
+            && args[..2] == [s("postgres"), s("unary")]
+            && args[3] == s("Float")
+            && let [index] = items(&args[5])
+            && let Some(result) =
+                crate::rows_carriers::distribution_sign(r(index), nullable(&args[4]))
+        {
+            assert_eq!(found, Ok(encode(&result)), "{line}");
+            equal += 1;
+        } else if text(name) == "resolved_row_realization"
             && (args[1] == s("comparison") && args[8] != Value::Null
                 || args[1] == s("between") && args[2] == Value::Null)
             && let Some(result) = crate::rows_carriers::comparison_bool(

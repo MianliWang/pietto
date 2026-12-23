@@ -1891,7 +1891,11 @@ fn native_context_requires_temptable_temporary_tables() {
 fn growing_text_artifact(expression: &str) -> Artifact {
     let from = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/corpus/project/A_window_frame/rows/mysql");
-    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("mysql_scripted/upper");
+    // A directory for each test: they run at the same time.
+    let test = std::thread::current()
+        .name()
+        .map(|name| name.replace("::", "_"));
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(test.expect("a named test thread"));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).expect("project dir");
     for name in ["contract.json", "pietto.toml"] {
@@ -1924,7 +1928,11 @@ fn growing_text_artifact(expression: &str) -> Artifact {
 /// operation identity is the artifact's own, immutable here: no retry can swap it.)
 #[test]
 fn packet_premise_rejects_tiny_capacity_and_retains_exact_operation_identity() {
-    for expression in ["upper(text)", "concat(text, text)"] {
+    for expression in [
+        "upper(text)",
+        "concat(text, text)",
+        "replace(text, text, text)",
+    ] {
         let artifact = growing_text_artifact(expression);
         let probe = owner(&artifact, 3306, ExecutionLimits::default());
         let needs = mysql_text_packet_requirements(&probe)
@@ -1949,6 +1957,19 @@ fn packet_premise_rejects_tiny_capacity_and_retains_exact_operation_identity() {
             }
         }
     }
+}
+
+/// A growing Text past a VARCHAR, here of 64 * 64 * 64 characters, needs four bytes for each.
+#[test]
+fn packet_premise_holds_a_text_past_a_varchar() {
+    let artifact = growing_text_artifact("replace(replace(text, text, text), \"a\", text)");
+    let probe = owner(&artifact, 3306, ExecutionLimits::default());
+    let needs = mysql_text_packet_requirements(&probe)
+        .map_err(|e| raised(&e))
+        .expect("needs");
+    let mut needs: Vec<i64> = needs.iter().map(|(_, need)| *need).collect();
+    needs.sort_unstable();
+    assert_eq!(needs, [64 * 64 * 4, 64 * 64 * 64 * 4]);
 }
 
 /// `test_access_and_value_mutation_precede_any_connection` and

@@ -1355,24 +1355,22 @@ def _typed(directory, target, body):
     return public(outcome), probe.file_emits(source, target)
 
 
-# Forms over types that no query of a project takes in them, and those of MySQL alone.
+# Forms over types that no query of a project takes in them, and those that one takes later.
 _TYPED_FORMS = {
-    "postgres": {
-        "comparison": "lhs.fee < r.cost",
-        "chain": "lhs.fee <= r.cost <= lhs.fee",
-        "list": "lhs.fee in (r.cost, r.cost)",
-        "not in": "lhs.fee not in (r.cost, r.cost)",
-        "same_value": "same_value(lhs.fee, r.cost)",
-        "list with None": "lhs.fee in (r.cost, None)",
-        "coalesce": "coalesce(lhs.fee, r.cost) is None",
-        "nullif": "nullif(lhs.fee, r.cost) is None",
-        "conditional": "(lhs.fee if lhs.id > 1 else r.cost) is None",
-        "coalesce of Dates": "coalesce(lhs.due, r.day) is None",
-        "nullif of Dates": "nullif(lhs.due, r.day) is None",
-        "list of Dates with None": "lhs.due in (r.day, None)",
-    }
+    "comparison": "lhs.fee < r.cost",
+    "chain": "lhs.fee <= r.cost <= lhs.fee",
+    "list": "lhs.fee in (r.cost, r.cost)",
+    "not in": "lhs.fee not in (r.cost, r.cost)",
+    "same_value": "same_value(lhs.fee, r.cost)",
+    "list with None": "lhs.fee in (r.cost, None)",
+    "coalesce": "coalesce(lhs.fee, r.cost) is None",
+    "nullif": "nullif(lhs.fee, r.cost) is None",
+    "conditional": "(lhs.fee if lhs.id > 1 else r.cost) is None",
+    "list of Dates with None": "lhs.due in (r.day, None)",
 }
-_TYPED_FORMS["mysql"] = _TYPED_FORMS["postgres"] | {
+_LATER_FORMS = {
+    "coalesce of Dates": "coalesce(lhs.due, r.day) is None",
+    "nullif of Dates": "nullif(lhs.due, r.day) is None",
     "conditional of Dates": "(lhs.due if lhs.id > 1 else r.day) is None",
     "Text of an Int": 'Text(lhs.qty) == "1"',
 }
@@ -1380,9 +1378,10 @@ _TYPED_FORMS["mysql"] = _TYPED_FORMS["postgres"] | {
 
 @pytest.mark.parametrize("target", TARGETS)
 def test_a_form_over_types_that_no_project_takes_gets_the_single_file(tmp_path, target):
-    """The query that the hint names first refuses it too, so the hint says where to go."""
+    """The query that the hint names first refuses it too, so the hint says where to go; it
+    takes the forms over Dates and the `Text` of an Int."""
     rows = "    from lhs\n    let r = rhs\n    left join r on r.id == lhs.id{}\n"
-    for name, test in _TYPED_FORMS[target].items():
+    for name, test in (_TYPED_FORMS | _LATER_FORMS).items():
         for place, body in (
             ("where", f"{rows.format('')}    where {test}\n"),
             ("on", rows.format(f" and {test}")),
@@ -1404,7 +1403,8 @@ def test_a_form_over_types_that_no_project_takes_gets_the_single_file(tmp_path, 
             f"table joined:\n{rows.format('')}    select id = lhs.id, {columns}\n"
             f"query result:\n    from joined\n    where {later}\n    select id\n",
         )
-        assert (doc["status"], one_file) == ("BLOCKED", True), name
+        status = "VERIFIED" if name in _LATER_FORMS else "BLOCKED"
+        assert (doc["status"], one_file) == (status, True), name
 
 
 @pytest.mark.parametrize("target", TARGETS)
@@ -1445,7 +1445,7 @@ _FULL_FIELDS = {
     ),
     "mysql": (
         "fields of its two sides that have one type other than Float and are no `TEXT` columns",
-        "the key of that side, unless it is a Date",
+        "the key of that side",
     ),
 }
 

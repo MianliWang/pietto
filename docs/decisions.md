@@ -3195,3 +3195,29 @@ Toronto (recorded 2026-12-22T03:54:20Z): "approve all your recommendations".
 - It ships in the same `0.2.x` release as the check of aggregates inside a
   composition (K5), so no release refuses the FULL JOIN programs that K5
   alone would refuse.
+
+## Date choices, text and rounding forms in projects, 2026-12-21
+
+The owner approved decision sheet v4 on 2026-12-21, in Toronto: "approve all
+your recommendations". This entry covers its Q33, option A, and the forms that
+its general rule on two-database differentials opens beside it.
+
+- A MySQL project takes a conditional, `max(a, b)` and `min(a, b)` of two
+  `Date` values. This replaces R18 of D77.29 for them. `coalesce` and `nullif`
+  of `Date` values open on PostgreSQL and MySQL.
+- A MySQL project takes `Text(n)` of an `Int`, a `replace` whose search or
+  replacement is a column, and a `round` of a computed `Float` whose operand the
+  statement can write five times.
+- MySQL cuts a `REPLACE` that adds characters in a stored table, so project
+  SQL casts it to its bound. R15 of D77.29 stays for `max_allowed_packet`:
+  the route compares the bound with the server's packet, and no guard is added.
+- `concat`, `replace`, `lower` and `upper` take a bound of up to 16,777,216
+  characters on MySQL, what the default packet holds. INTERSECT and EXCEPT over
+  one that can pass 16,383 characters stay refused: at one of 62 sizes of
+  `set_operations_buffer_size`, the default 256 KiB, MySQL 8.4.12 ended an
+  `except all` of 3,000 rows with error 1037.
+- A PostgreSQL project takes an `lpad` to any `Int` width with a proven bound.
+  The width is tested before it is cast, and one above what the server can pad
+  to fails by name.
+- A PostgreSQL project computes with a `percent_rank` or `cume_dist` result of
+  another relation as with any finite `Float`.

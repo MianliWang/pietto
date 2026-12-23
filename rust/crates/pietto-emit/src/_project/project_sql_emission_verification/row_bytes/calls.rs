@@ -2,7 +2,7 @@
 
 use super::*;
 
-use pietto_sql::sql::failures::{DATE_OUT_OF_RANGE, MYSQL_DATE_RAISE};
+use pietto_sql::sql::failures::{DATE_OUT_OF_RANGE, LPAD_RESULT_LIMIT, MYSQL_DATE_RAISE};
 
 /// The verifier's own scalar-call spelling table (`KeyError` for another family).
 fn call_spelling(family: &str, name: &str) -> Check<Option<&'static str>> {
@@ -152,8 +152,46 @@ impl RowBytes<'_> {
                     format!(", 0), 108000) MONTH), INTERVAL {MYSQL_DATE_RAISE}("),
                     format!(", {last}"),
                 ];
+                // A width that may leave int4 is read behind its own range.
+                let wide = name == "lpad"
+                    && pg
+                    && rows::proven_int_bounds(&rows::realization_of(
+                        self.ast,
+                        at(1)?,
+                        self.family,
+                    ))
+                    .is_none_or(|(low, high)| low < -2_147_483_648 || high > 2_147_483_647);
+                let failed = format!(" THEN CAST('{LPAD_RESULT_LIMIT}' || left(");
                 // Each operand's position and the text after it.
                 let (open, rest): (&str, &[(usize, &str)]) = match (name, self.family) {
+                    ("lpad", "postgres") if wide && self.guarded => (
+                        "(CASE WHEN length(",
+                        &[
+                            (0, ") >= "),
+                            (1, " THEN "),
+                            (0, " ELSE lpad("),
+                            (0, ", CASE WHEN "),
+                            (1, " BETWEEN 0 AND 268435454 THEN CAST("),
+                            (1, " AS pg_catalog.int4) END, "),
+                            (2, ") END)"),
+                        ],
+                    ),
+                    ("lpad", "postgres") if wide => (
+                        "(CASE WHEN length(",
+                        &[
+                            (0, ") >= "),
+                            (1, " THEN "),
+                            (0, " ELSE lpad("),
+                            (0, ", CASE WHEN "),
+                            (1, " BETWEEN 0 AND 268435454 THEN CAST("),
+                            (1, " AS pg_catalog.int4) WHEN length("),
+                            (0, ") < "),
+                            (1, &failed),
+                            (0, ", CAST("),
+                            (1, " * 0 AS pg_catalog.int4)) AS pg_catalog.int4) END, "),
+                            (2, ") END)"),
+                        ],
+                    ),
                     ("lpad", "postgres") => (
                         "(CASE WHEN length(",
                         &[
@@ -205,7 +243,10 @@ impl RowBytes<'_> {
                 }
                 self.syn("scalar_call_open", &reference, open)?;
                 for (index, (position, text)) in rest.iter().enumerate() {
+                    let guarded = self.guarded;
+                    self.guarded |= rest[..index].iter().any(|(read, _)| read == position);
                     self.scalar(at(*position)?, alias)?;
+                    self.guarded = guarded;
                     let role = if index + 1 == rest.len() {
                         "scalar_call_close"
                     } else {
@@ -380,22 +421,36 @@ impl RowBytes<'_> {
                 let Some(spelling) = spelling.filter(|_| !operands.is_empty()) else {
                     return Err("ValueError: scalar call spelling");
                 };
-                let (opening, closing) = if name == "concat" && self.family == "mysql" {
-                    // CONCAT metadata depends on storage widths and literal bytes.
+                // MySQL types CONCAT by its operands' storage, and a REPLACE that adds characters
+                // too short; the cast gives the width that they reach.
+                let characters = |operand: &RowValue| {
+                    let realization = rows::realization_of(self.ast, operand, self.family);
+                    (realization.domain.get("max_characters")).and_then(rows::int_wide)
+                };
+                let cast = name == "concat"
+                    || name == "replace"
+                        && characters(at(0)?) > Some(0)
+                        && characters(at(2)?) > Some(1);
+                let (opening, closing) = if cast && self.family == "mysql" {
                     let Some(width) = value
                         .realization
                         .domain
                         .get("max_characters")
                         .and_then(rows::int_wide)
-                        .filter(|w| (0..=16383).contains(w))
+                        .filter(|w| (0..=16_777_216).contains(w))
                     else {
-                        return Err("ValueError: concat width");
+                        return Err("ValueError: text width");
                     };
                     (
-                        "CAST(CONCAT(".to_owned(),
+                        format!("CAST({spelling}("),
                         format!(
                             ") AS CHAR({width}) CHARACTER SET utf8mb4) COLLATE utf8mb4_0900_bin"
                         ),
+                    )
+                } else if name == "nullif" && self.family == "mysql" && tag == "Date" {
+                    (
+                        "CAST(CAST(NULLIF(".to_owned(),
+                        ") AS CHAR) AS DATE)".to_owned(),
                     )
                 } else if name == "nullif" && self.family == "mysql" && tag == "Timestamp" {
                     // MySQL types this NULLIF as VARCHAR; the cast of its

@@ -115,6 +115,7 @@ pub const _GROUPS: &[(&[&str], &str)] = &[
             "set_column_storage_mismatch",
             "substring_index_out_of_range",
             "text_length_out_of_range",
+            "text_replace_result_out_of_range",
             "unary_result_unrepresentable",
             "values_cell_unrepresentable",
             "window_default_out_of_range",
@@ -399,6 +400,10 @@ pub const _ACTIONS: &[(&str, &str)] = &[
     (
         "set_row_types_not_admitted",
         "Use Int, Bool, Text, Decimal or Float with exact matching carriers. Timestamp is limited to UNION ALL/DISTINCT; keep other unreviewed set carriers in check --project.",
+    ),
+    (
+        "set_text_width_limit_exceeded",
+        "MySQL can fail an INTERSECT or EXCEPT over a text that can pass 16,383 characters. Shorten the text in both operands, for example with substr(text, 1, 1000), or compare a key instead.",
     ),
     (
         "conditional_count_not_admitted",

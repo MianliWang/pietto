@@ -242,6 +242,31 @@ pub(crate) fn comparison_bool(
     ))
 }
 
+/// A window distribution in PostgreSQL as the finite Float it is. The oracles refused to
+/// compute with one.
+pub(crate) fn finite(value: &Realization) -> Option<Arc<Realization>> {
+    (value.tag == "Float"
+        && value.storage == rows::dict(&[("kind", "pg_float8")])
+        && value.domain == rows::dict(rows::DISTRIBUTION_FLOAT))
+    .then(|| {
+        Arc::new(Realization::new(
+            "Float",
+            value.storage.clone(),
+            value.nullable.clone(),
+            rows::dict(rows::FINITE_FLOAT),
+            None,
+        ))
+    })
+}
+
+/// The sign of one, a finite Float too.
+pub(crate) fn distribution_sign(value: &Realization, nullable: BoolOrStr) -> Option<Realization> {
+    finite(value).map(|value| Realization {
+        nullable,
+        ..Arc::unwrap_or_clone(value)
+    })
+}
+
 #[test]
 fn rows_carrier_laws_match_the_oracle() {
     let data = match std::env::var("ROWS_CARRIERS_VECTORS") {
@@ -260,6 +285,38 @@ fn rows_carrier_laws_match_the_oracle() {
         .collect();
     let real = |v: &Value| catalog[usize::try_from(int(v)).unwrap()].clone();
     let group = |v: &Value| items(v).iter().map(real).collect::<Vec<_>>();
+    // The two operands come apart: a finite Float must stand for a window distribution.
+    let binary = |a: &[Value], left: &Arc<Realization>, right: &Arc<Realization>| {
+        let origins = match &a[7] {
+            Value::Null => None,
+            list => Some(items(list).iter().map(opt_text).collect::<Vec<_>>()),
+        };
+        let floats = match &a[8] {
+            Value::Null => None,
+            pair => {
+                let f = |v: &Value| match v {
+                    Value::Float(f) => *f,
+                    other => panic!("float {other:?}"),
+                };
+                Some((f(&items(pair)[0]), f(&items(pair)[1])))
+            }
+        };
+        law(rows::resolved_binary_realization(
+            &text(&a[0]),
+            &text(&a[1]),
+            &text(&a[2]),
+            &nullable(&a[3]),
+            left,
+            right,
+            flag(&a[6]),
+            origins.as_deref(),
+            floats.as_ref(),
+            flag(&a[9]),
+            flag(&a[10]),
+            flag(&a[11]),
+            flag(&a[12]),
+        ))
+    };
     let (mut cases, mut failures) = (0, Vec::new());
     let quiet = crate::thread_hook::thread_panic_hook(|_| {});
     for raw in lines {
@@ -321,6 +378,79 @@ fn rows_carrier_laws_match_the_oracle() {
                 rows::dict(&[("kind", "uuid"), ("encoding", "standard_bytes")]),
                 None,
             )));
+            &updated
+        } else if name == "_text_result"
+            && a[0] == s("mysql")
+            && matches!(&a[3], Value::Int(_))
+            && int(&a[3]) > 16383
+            && let Some(longest) = rows::_text_result(
+                "mysql",
+                &real(&a[1]),
+                &nullable(&a[2]),
+                Some(&Value::Int(PyInt::from(16383))),
+            )
+        {
+            // The oracle refused a text of more characters than a VARCHAR holds; it is a TEXT.
+            let mut domain = longest.domain.clone();
+            domain.insert("max_characters".to_owned(), a[3].clone());
+            let storage = rows::dict(&[("kind", "my_utf8mb4_text")]);
+            updated = encode(Some(&Realization::new(
+                "Text",
+                storage,
+                nullable(&a[2]),
+                domain,
+                None,
+            )));
+            &updated
+        } else if name == "resolved_cast_realization"
+            && a[..2] == [s("mysql"), s("Text")]
+            && real(&a[3]).tag == "Int"
+            && rows::resolved_cast_realization("mysql", "Float", &nullable(&a[2]), &real(&a[3]))
+                .is_ok()
+        {
+            // MySQL's text of an Int, of which the oracle cast only a Float.
+            let mut storage = rows::dict(&[("kind", "my_varchar")]);
+            storage.insert("length".to_owned(), big(20));
+            let mut domain = rows::dict(&[("kind", "text")]);
+            domain.insert("max_characters".to_owned(), big(20));
+            domain.extend(rows::dict(&[
+                ("encoding", "utf8mb4"),
+                ("collation", "utf8mb4_0900_bin"),
+                ("padding", "NO PAD"),
+            ]));
+            updated = law(Ok(Arc::new(Realization::new(
+                "Text",
+                storage,
+                nullable(&a[2]),
+                domain,
+                None,
+            ))));
+            &updated
+        } else if name == "resolved_conditional_realization"
+            && a[..2] == [s("mysql"), s("Date")]
+            && let Ok(result) = rows::resolved_conditional_realization(
+                "postgres",
+                "Date",
+                &nullable(&a[2]),
+                &group(&a[3]),
+            )
+        {
+            // MySQL chooses between two Dates by PostgreSQL's rule, which the oracle has.
+            updated = law(Ok(result));
+            &updated
+        } else if name == "float_sign"
+            && a[0] == s("postgres")
+            && let Some(result) = distribution_sign(&real(&a[1]), nullable(&a[2]))
+        {
+            updated = encode(Some(&result));
+            &updated
+        } else if name == "resolved_binary_realization"
+            && a[0] == s("postgres")
+            && [4, 5].iter().any(|i| finite(&real(&a[*i])).is_some())
+        {
+            // PostgreSQL computes with a window distribution as with any finite Float.
+            let plain = |value: Arc<Realization>| finite(&value).unwrap_or(value);
+            updated = binary(a, &plain(real(&a[4])), &plain(real(&a[5])));
             &updated
         } else if name == "decimal_operand_parameters"
             && a[0] == s("mysql")
@@ -577,37 +707,7 @@ fn rows_carrier_laws_match_the_oracle() {
                 )
             }
             "null_cast_close" => s(&rows::null_cast_close(&text(&a[0]))),
-            "resolved_binary_realization" => {
-                let origins = match &a[7] {
-                    Value::Null => None,
-                    list => Some(items(list).iter().map(opt_text).collect::<Vec<_>>()),
-                };
-                let floats = match &a[8] {
-                    Value::Null => None,
-                    pair => {
-                        let f = |v: &Value| match v {
-                            Value::Float(f) => *f,
-                            other => panic!("float {other:?}"),
-                        };
-                        Some((f(&items(pair)[0]), f(&items(pair)[1])))
-                    }
-                };
-                law(rows::resolved_binary_realization(
-                    &text(&a[0]),
-                    &text(&a[1]),
-                    &text(&a[2]),
-                    &nullable(&a[3]),
-                    &real(&a[4]),
-                    &real(&a[5]),
-                    flag(&a[6]),
-                    origins.as_deref(),
-                    floats.as_ref(),
-                    flag(&a[9]),
-                    flag(&a[10]),
-                    flag(&a[11]),
-                    flag(&a[12]),
-                ))
-            }
+            "resolved_binary_realization" => binary(a, &real(&a[4]), &real(&a[5])),
             "_null_int_arithmetic" => law(rows::_null_int_arithmetic(
                 &text(&a[0]),
                 &real(&a[1]),

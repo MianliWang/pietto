@@ -454,24 +454,18 @@ impl<'a> _Writer<'a> {
                 return Ok(());
             }
             ("cast", [operand]) => {
-                let physical = match (tag, family) {
-                    ("Float", "postgres") => "pg_catalog.float8",
-                    ("Float", _) => "DOUBLE",
-                    _ => "pg_catalog.text",
+                let (open, close) = match (tag, family) {
+                    ("Float", "postgres") => ("CAST(", " AS pg_catalog.float8)"),
+                    ("Float", _) => ("CAST(", " AS DOUBLE)"),
+                    (_, "postgres") => ("(CAST(", " AS pg_catalog.text) COLLATE \"C\")"),
+                    _ => (
+                        "CAST(",
+                        " AS CHAR(20) CHARACTER SET utf8mb4) COLLATE utf8mb4_0900_bin",
+                    ),
                 };
-                let text = tag == "Text";
-                self.syntax(
-                    if text { "(CAST(" } else { "CAST(" },
-                    "cast_open",
-                    &reference,
-                )?;
+                self.syntax(open, "cast_open", &reference)?;
                 self.scalar(operand, alias)?;
-                let close = if text {
-                    format!(" AS {physical}) COLLATE \"C\")")
-                } else {
-                    format!(" AS {physical})")
-                };
-                self.syntax(&close, "cast_close", &reference)?;
+                self.syntax(close, "cast_close", &reference)?;
                 self.enclose("cast", &reference, start);
                 return Ok(());
             }

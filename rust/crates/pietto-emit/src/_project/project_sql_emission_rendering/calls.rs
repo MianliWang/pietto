@@ -2,7 +2,7 @@
 
 use super::*;
 
-use pietto_sql::sql::failures::{DATE_OUT_OF_RANGE, MYSQL_DATE_RAISE};
+use pietto_sql::sql::failures::{DATE_OUT_OF_RANGE, LPAD_RESULT_LIMIT, MYSQL_DATE_RAISE};
 
 /// A family-specific spelling for a scalar call.
 fn call_spelling(family: &str, name: &str) -> Option<&'static str> {
@@ -172,10 +172,52 @@ impl<'a> _Writer<'a> {
                     format!(", 0), 108000) MONTH), INTERVAL {MYSQL_DATE_RAISE}("),
                     ", DATE_SUB(DATE '9999-12-31', INTERVAL LEAST(GREATEST(",
                 );
+                let wide = name == "lpad"
+                    && postgres
+                    && operands.get(1).is_some_and(|width| {
+                        rows::postgres_guarded_pad(&rows::realization_of(self.ast, width, family))
+                    });
+                let held = format!(
+                    " BETWEEN 0 AND {} THEN CAST(",
+                    rows::POSTGRES_PAD_CHARACTERS
+                );
+                let limit = format!(" THEN CAST('{LPAD_RESULT_LIMIT}' || left(");
                 // The text before each operand, which these positions name, then the closing
                 // text. lpad never truncates a longer text, as both servers' LPAD() does.
                 // add_months reads its date once (`pietto_sql`'s `_render_call` says how it fails).
                 let (texts, positions): (&[&str], &[usize]) = match (name, family) {
+                    // Of a width that int4 may not hold: a NULL text or width gives NULL. The
+                    // failure reads both operands, or PostgreSQL would fold it while it plans.
+                    ("lpad", "postgres") if wide && self.unguarded => (
+                        &[
+                            "(CASE WHEN length(",
+                            ") >= ",
+                            " THEN ",
+                            " ELSE lpad(",
+                            ", CASE WHEN ",
+                            &held,
+                            " AS pg_catalog.int4) END, ",
+                            ") END)",
+                        ],
+                        &[0, 1, 0, 0, 1, 1, 2],
+                    ),
+                    ("lpad", "postgres") if wide => (
+                        &[
+                            "(CASE WHEN length(",
+                            ") >= ",
+                            " THEN ",
+                            " ELSE lpad(",
+                            ", CASE WHEN ",
+                            &held,
+                            " AS pg_catalog.int4) WHEN length(",
+                            ") < ",
+                            &limit,
+                            ", CAST(",
+                            " * 0 AS pg_catalog.int4)) AS pg_catalog.int4) END, ",
+                            ") END)",
+                        ],
+                        &[0, 1, 0, 0, 1, 1, 0, 1, 0, 1, 2],
+                    ),
                     ("lpad", "postgres") => (
                         &[
                             "(CASE WHEN length(",
@@ -237,12 +279,15 @@ impl<'a> _Writer<'a> {
                     };
                     self.syntax(text, role, &reference)?;
                     if let Some(&position) = positions.get(index) {
+                        let unguarded = self.unguarded;
+                        self.unguarded |= positions[..index].contains(&position);
                         self.scalar(
                             operands
                                 .get(position)
                                 .ok_or_else(|| unrenderable("scalar call"))?,
                             alias,
                         )?;
+                        self.unguarded = unguarded;
                     }
                 }
             }
@@ -436,19 +481,22 @@ impl<'a> _Writer<'a> {
                 let Some(spelling) = spelling.filter(|_| !operands.is_empty()) else {
                     return Err(unrenderable("scalar call"));
                 };
-                let (opening, closing) = if name == "concat" && family == "mysql" {
-                    // CONCAT metadata depends on storage widths and literal bytes.
-                    let Some(width) = value
-                        .realization
-                        .domain
-                        .get("max_characters")
-                        .and_then(rows::int_wide)
-                        .filter(|w| (0..=16383).contains(w))
+                let width = |realization: &rows::Realization| {
+                    (realization.domain.get("max_characters")).and_then(rows::int_wide)
+                };
+                let longer = name == "replace"
+                    && width(&value.realization)
+                        > width(&rows::realization_of(self.ast, &operands[0], family));
+                let (opening, closing) = if family == "mysql" && (name == "concat" || longer) {
+                    // CONCAT metadata depends on storage widths and literal bytes, and MySQL
+                    // types a REPLACE that adds characters too short: a stored one is cut.
+                    let Some(width) = width(&value.realization)
+                        .filter(|w| (0..=rows::MYSQL_PACKET_CHARACTERS).contains(w))
                     else {
                         return Err(unrenderable("scalar call"));
                     };
                     (
-                        "CAST(CONCAT(".to_owned(),
+                        format!("CAST({spelling}("),
                         format!(
                             ") AS CHAR({width}) CHARACTER SET utf8mb4) COLLATE utf8mb4_0900_bin"
                         ),
@@ -459,6 +507,11 @@ impl<'a> _Writer<'a> {
                     (
                         "CAST(CAST(NULLIF(".to_owned(),
                         ") AS CHAR) AS DATETIME(6))".to_owned(),
+                    )
+                } else if name == "nullif" && family == "mysql" && tag == "Date" {
+                    (
+                        "CAST(CAST(NULLIF(".to_owned(),
+                        ") AS CHAR) AS DATE)".to_owned(),
                     )
                 } else {
                     (format!("{spelling}("), ")".to_owned())

@@ -797,7 +797,7 @@ and [DuckDB projects](spec/duckdb-arrow-route-v1.md#admission).
 
 | Feature | PostgreSQL single file | MySQL single file | PostgreSQL project | MySQL project |
 | --- | --- | --- | --- | --- |
-| `concat(a, b)` ([Expressions](#expressions)) | `(a \|\| b)` | `CONCAT(a, b)` | emitted; refused for only `None` (PIE-B1003) or a binding-width `Text` (PIE-B1004) | emitted for a common text profile and a known result width up to 16,383 |
+| `concat(a, b)` ([Expressions](#expressions)) | `(a \|\| b)` | `CONCAT(a, b)` | emitted; refused for only `None` (PIE-B1003) or a binding-width `Text` (PIE-B1004) | emitted for a common text profile and a known result width up to 16,777,216 characters |
 | `same_value(a, b)` ([Expressions](#expressions)) | `(a IS NOT DISTINCT FROM b)` | `(a <=> b)` | select items, WHERE and `let`, select items after a JOIN; `Float` where `==` is, not `Bool`, not in a WHERE after a JOIN, and in a JOIN `on` only in the null-safe JOIN statements of [Expressions](#expressions) | as PostgreSQL, a `Float` only beside an operand that reads no row or of two `Float` fields in the qualified forms of [Float values](#float-values) or in those null-safe JOIN statements (other two row `Float` operands PIE-B1003), and not a GROUP BY key or DISTINCT column |
 | `stddev(x)` ([Aggregates](#aggregates-and-grouping)) | `Int` and `Float` | `Float` (`STDDEV_SAMP`); `Int` refused (PIE-B1000) | `Int` and `Float` | refused: `Int` PIE-B1003, `Float` PIE-B1004, except `STDDEV_SAMP` as the only select item of a global aggregate over one direct nullable `Float` field of one source with no `let`, other clause or header parameter |
 | `variance(x)`, `pvariance(x)`, `pstdev(x)` ([Aggregates](#aggregates-and-grouping)) | `Int` and `Float` (`VAR_SAMP`, `VAR_POP`, `SQRT` of `VAR_POP`) | `Float` (`VAR_SAMP`, `VAR_POP`, `STDDEV_POP`); `Int` refused (PIE-B1000) | `Int` and `Float` | refused: `Int` PIE-B1003, `Float` PIE-B1004, except `VAR_SAMP`, `VAR_POP`, `STDDEV_POP` in the shape of `stddev` |
@@ -805,8 +805,8 @@ and [DuckDB projects](spec/duckdb-arrow-route-v1.md#admission).
 | `first(x, order by k, id)`, `last(...)` ([Aggregates](#aggregates-and-grouping)) | `(ARRAY_AGG(x ORDER BY k ASC, id ASC))[1]`; `last` flips every direction | refused (PIE-B1000) | as a file; the value keeps its carrier; a key orders as a relation ORDER BY key (R19), else PIE-B1003 `first_last_order_key_not_admitted` | `MAX(CASE WHEN <rank> = 1 THEN x END)` over a `ROW_NUMBER()` derived table, only in the qualified forms that [Aggregates](#aggregates-and-grouping) lists; otherwise refused (PIE-B1003 `first_last_not_admitted`) |
 | `sum(1 for o in group if t)`, `sum(o.f for o in group if t)` ([Aggregates](#aggregates-and-grouping)) | `COUNT(CASE WHEN t THEN 1 END)`; `COALESCE(CAST(SUM(CASE WHEN t THEN CAST(f AS pg_catalog.int8) END) AS pg_catalog.int8), 0)` | count `COUNT(CASE WHEN t THEN 1 END)`; sum refused (PIE-B1000) | as PostgreSQL single file, `schema_version = 2` (PIE-S2334 in a `schema_version = 1` project); no JOIN inputs | the same count for a field-reading Boolean test. The sum needs the [checked MySQL sum forms](#aggregates-and-grouping) or is PIE-B1004 |
 | `any(t for o in group)`, `all(t for o in group)` ([Aggregates](#aggregates-and-grouping)) | `(COUNT(CASE WHEN t THEN 1 END) > 0)`; `(COUNT(CASE WHEN t THEN NULL ELSE 1 END) = 0)` | as PostgreSQL, an integer 0/1 | as PostgreSQL single file, `schema_version = 2` (PIE-S2334 in a `schema_version = 1` project); no JOIN inputs | as single-file MySQL for a Boolean test that reads a field |
-| `max(a, b)`, `min(a, b)` ([Expressions](#expressions)) | `CASE WHEN` of `<`/`>` and `IS NOT NULL`; `Int`, `Decimal`, `Float`, `Text`, `Date`, `Timestamp`, `UUID`, `Bool` | as PostgreSQL; a `Bool` result arrives as an integer 0, 1 or NULL, as every computed `Bool` does on MySQL | `Int`, `Decimal`, `Float`, `Text`, `Date`, `Timestamp`, `UUID` as their comparison and conditional are; `Bool` refused (PIE-B1003) | as PostgreSQL project, except `Date`, refused (PIE-B1003) |
-| `lpad(s, width, fill)` ([Expressions](#expressions)) | `CASE WHEN length(s) >= width THEN s ELSE lpad(...) END`; a literal width outside the signed 32-bit range refused (PIE-S2385 at check) | `CASE WHEN CHAR_LENGTH(s) >= width THEN s ELSE LPAD(...) END` | emitted for a width proven in the signed 32-bit range; refused otherwise (PIE-B1002, PIE-B1004) | direct reads and literals with width proven in 0 to 256 |
+| `max(a, b)`, `min(a, b)` ([Expressions](#expressions)) | `CASE WHEN` of `<`/`>` and `IS NOT NULL`; `Int`, `Decimal`, `Float`, `Text`, `Date`, `Timestamp`, `UUID`, `Bool` | as PostgreSQL; a `Bool` result arrives as an integer 0, 1 or NULL, as every computed `Bool` does on MySQL | `Int`, `Decimal`, `Float`, `Text`, `Date`, `Timestamp`, `UUID` as their comparison and conditional are; `Bool` refused (PIE-B1003) | as PostgreSQL project |
+| `lpad(s, width, fill)` ([Expressions](#expressions)) | `CASE WHEN length(s) >= width THEN s ELSE lpad(...) END`; a literal width outside the signed 32-bit range refused (PIE-S2385 at check) | `CASE WHEN CHAR_LENGTH(s) >= width THEN s ELSE LPAD(...) END` | emitted for a width with a proven bound; one that can leave the signed 32-bit range has a guard, and a result above 268,435,454 characters fails with `lpad_result_limit_exceeded`; refused for a width with no value in that range (PIE-B1002) and for one without a bound (PIE-B1004) | direct reads and literals with width proven in 0 to 256 |
 | `add_months(d, n)` ([Expressions](#expressions)) | `d + make_interval(years => 8000, months => n)` in a guard, less 8000 years | `DATE_ADD(d, INTERVAL n MONTH)`, `d` in a guard | emitted; a `None` argument refused (PIE-B1003) | as single-file MySQL for a Date and an integer month offset |
 | `quarter`, `weekday`, `day_of_year`, `iso_year`, `iso_week`, `second`, `microsecond`, `months_between`, `add_months` of a `Timestamp`, `date_trunc` units `quarter`, `week` and `second` ([Expressions](#expressions)) | refused (PIE-B1000) | refused (PIE-B1000) | refused (PIE-B1003 `call_signature_not_admitted`; a unit `date_trunc_unit_not_admitted`; an ORDER BY key `order_expression_not_admitted`; in a JOIN `on` `join_on_expression_not_admitted`) | as PostgreSQL project |
 | `now()` ([Expressions](#expressions)) | `(statement_timestamp() AT TIME ZONE 'UTC')`, in SELECT items and WHERE | `UTC_TIMESTAMP(6)`, in SELECT items and WHERE | emitted, compiled and bound as a template | `UTC_TIMESTAMP(6)` in SELECT items and WHERE, including `date_of(now())` |
@@ -2364,7 +2364,10 @@ every column`)`, compares the numbered rows with INTERSECT DISTINCT or EXCEPT
 DISTINCT, and reads the set from a derived table, a final one too; the numbers
 cost a sort of each operand, and five or more text columns of 8,000 characters
 overflow the default `sort_buffer_size` of that sort with error 1038 until it
-is raised.
+is raised. An INTERSECT or EXCEPT over a text that can pass 16,383
+characters is refused on MySQL with PIE-B1003 `set_text_width_limit_exceeded`:
+MySQL ended one with error 1037 where its rows just filled
+`set_operations_buffer_size`. UNION takes such a text.
 `except all a, b, c` takes away the copies in `b` and in `c` together, so there
 one number runs through the UNION ALL of `b` and `c`. An index lookup in
 MySQL's table of a UNION DISTINCT finds no NULL, so a MySQL relation that is a
@@ -5267,9 +5270,19 @@ their widths (a `None` argument adds none); it refuses `concat` of only
 `text_concat_result_bound_missing`). MySQL projects also require a common
 text profile and a known total width. MySQL computes a CONCAT type from
 physical widths and the bytes of a literal. Pietto casts the result to the
-sum of the character bounds, up to 16,383 characters, using utf8mb4 and
-`utf8mb4_0900_bin`. The execution route checks space for four bytes per
-character against the server's packet limit before running the query.
+sum of the character bounds, using utf8mb4 and `utf8mb4_0900_bin`. A bound
+of up to 16,383 characters is a `VARCHAR` and a longer one a `TEXT`, up to
+16,777,216 characters, four bytes each of which fill MySQL's default
+`max_allowed_packet` of 64 MiB; a longer `concat` is refused (PIE-B1003). The
+execution route checks space for four bytes per character against the
+server's packet limit before running the query. SQL that you run yourself on a
+server with a smaller limit can give NULL for such a value, with a warning and
+no error. An `intersect` or `except` over a text that can pass 16,383
+characters is refused (PIE-B1003 `set_text_width_limit_exceeded`). MySQL sorts
+long texts, columns and computed ones alike, only in a `sort_buffer_size`
+several times their size: with the default 256 KiB an `order by` or a window
+took texts of 20,000 bytes and ended with error 1038 at 30,000, which a route
+reports as PIE-R3003. Raise it for such texts.
 For example, `concat(code, "雪", code)` with a 64-character code has a
 129-character bound. A query
 header parameter read in a `concat` argument is PIE-S2355, as for `replace`.
@@ -5310,11 +5323,19 @@ values as the width, or as an `add_months` argument, is PIE-S2385
 which function lpad does not take` (`... add_months does not take`), and
 PostgreSQL emission refuses it.
 PostgreSQL project SQL gives the result the text's profile and a width of the
-larger of the text's width and the width's upper bound; it refuses a width
-whose proven range leaves the signed 32-bit range, such as an `Int` field
-stored as `bigint` (PIE-B1002 `lpad_width_out_of_range`), a text or
-width with no proven bound, a `None` width included (PIE-B1004 `lpad_result_bound_missing`), and a
-`None` text (PIE-B1003 `call_signature_not_admitted`).
+larger of the text's width and the width's upper bound. A width whose proven
+range leaves the signed 32-bit range, such as an `Int` field stored as
+`bigint`, stands behind a guard, `lpad(s, CASE WHEN width BETWEEN 0 AND
+268435454 THEN CAST(width AS pg_catalog.int4) WHEN length(s) < width THEN
+<failure> END, 'f')`: 268,435,454 characters are the most that `lpad` gives in
+a UTF8 database, and a larger width beside a shorter text fails the statement,
+which `execute()` reports as PIE-R3003 with the detail
+`lpad_result_limit_exceeded` ([errors](execution.md#errors)). A `None` text or
+width gives `None` there too. It refuses a width with no value in the signed
+32-bit range, such as `3000000000` (PIE-B1002
+`lpad_width_out_of_range`), a text or width with no proven bound, a
+`None` width included (PIE-B1004 `lpad_result_bound_missing`), and a `None`
+text (PIE-B1003 `call_signature_not_admitted`).
 MySQL project SQL emits the same `CASE WHEN CHAR_LENGTH(s) >= width THEN s
 ELSE LPAD(s, width, 'f') END` as in a file. The operands must be direct
 reads or literals, with a proven width argument in 0 to 256. This avoids
@@ -5642,10 +5663,13 @@ MySQL's ROUND of a DOUBLE follows the C library and may round a tie to even,
 so MySQL SQL rounds a Float as PostgreSQL SQL does, from its
 integer part: `CASE WHEN ABS(x - TRUNCATE(x, 0)) >= 0.5 THEN TRUNCATE(x, 0) +
 CASE WHEN x < 0 THEN -1.0 ELSE 1.0 END ELSE TRUNCATE(x, 0) END`, which is
-exact. MySQL project SQL accepts a Float field or a literal with at most
-one leading sign here. The literal in `round(-2.5)` stays inline under
-either literal policy. Because the formula repeats the operand, nested
-Float calls are refused (PIE-B1003). Both targets must round the same
+exact. MySQL project SQL accepts a Float field, a literal with at most one
+leading sign, and a computed Float such as `round(coalesce(x, y))` or
+`round(x / y)`. The literal in `round(-2.5)` stays inline under either
+literal policy. Because the formula writes the operand five times, an operand
+that holds a read of another relation, or two quotients or computed `round`
+calls inside each other, is refused (PIE-B1003). Both targets must round the
+same
 value, so single-file
 MySQL refuses (PIE-B1000) a
 Float `+`, `-`, `*` or `/` without a DOUBLE operand anywhere in the argument.
@@ -5690,11 +5714,10 @@ comparison with a field, and a `DATE` of the years 1 to 99, such as
 a comparison with a field and the parts of a `date_trunc` or an
 `add_months`, and one of the years 100 to 999 as no date in the last two.
 So MySQL SQL, in a single file and in a project, writes a `nullif` of
-`Timestamp` values as `CAST(CAST(NULLIF(a, b) AS CHAR) AS DATETIME(6))`,
-and a single file writes one of `Date` values as
-`CAST(CAST(NULLIF(a, b) AS CHAR) AS DATE)`: the text is exact, while a
-`CAST` of the `NULLIF` itself would read it as a number too. A MySQL
-project refuses a `nullif` of `Date` values (PIE-B1003).
+`Timestamp` values as `CAST(CAST(NULLIF(a, b) AS CHAR) AS DATETIME(6))`
+and one of `Date` values as `CAST(CAST(NULLIF(a, b) AS CHAR) AS DATE)`: the
+text is exact, while a `CAST` of the `NULLIF` itself would read it as a
+number too.
 
 MySQL 8.4 computes a constant expression once, and in a condition the `IS NULL`
 of a `NULLIF` takes a first value so computed for NULL when the second is a
@@ -5731,6 +5754,25 @@ MySQL and DuckDB map other letters too, each by its own table.
 `replace(text, search, replacement)` is `None` when any argument is `None`. An
 empty `search` leaves the text as it is. SQLite's `REPLACE` would return that
 text beside a `None` replacement too, so SQLite SQL tests such a replacement.
+
+MySQL types a `REPLACE` that can add characters too short: by those it adds
+alone, or by the text alone where the search is as wide as the replacement. A
+stored intermediate table (`GROUP BY`, `DISTINCT`, a set operation, a window, a
+`LIMIT` below) then cuts the value to that type without an error. MySQL
+project SQL therefore casts a `replace` whose replacement can be longer than
+one character to its bound, the text's characters times the replacement's, as
+`CAST(REPLACE(s, a, b) AS CHAR(n) CHARACTER SET utf8mb4) COLLATE
+utf8mb4_0900_bin`. The search and the replacement can be columns. As for
+`concat`, a bound above 16,383 characters is a `TEXT`, and one above 16,777,216
+is refused (PIE-B1002 `text_replace_result_out_of_range`). A single file has no
+column lengths, so its MySQL SQL writes the bare `REPLACE(s, a, b)`, which such
+a table can cut: use a project for a text that grows.
+
+`Text(n)` of an `Int` is its decimal digits with a leading `-` for a negative
+one, at most 20 characters. PostgreSQL project SQL writes
+`(CAST(n AS pg_catalog.text) COLLATE "C")`, and MySQL project SQL
+`CAST(n AS CHAR(20) CHARACTER SET utf8mb4) COLLATE utf8mb4_0900_bin`, so the
+text compares and groups as a `Text` field does.
 
 In a single file, MySQL SQL writes `contains(value, part)` as
 `INSTR(value, part) > 0`. `INSTR` compares under its first argument's collation,

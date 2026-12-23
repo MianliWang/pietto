@@ -445,13 +445,18 @@ impl RowBytes<'_> {
                 return Ok(());
             }
             "cast" => {
-                let open = if tag == "Text" { "(CAST(" } else { "CAST(" };
+                let open = if tag == "Text" && pg {
+                    "(CAST("
+                } else {
+                    "CAST("
+                };
                 self.syn("cast_open", &reference, open)?;
                 self.scalar(at(0)?, alias)?;
                 let close = match tag {
                     "Float" if pg => " AS pg_catalog.float8)",
                     "Float" => " AS DOUBLE)",
-                    _ => " AS pg_catalog.text) COLLATE \"C\")",
+                    _ if pg => " AS pg_catalog.text) COLLATE \"C\")",
+                    _ => " AS CHAR(20) CHARACTER SET utf8mb4) COLLATE utf8mb4_0900_bin",
                 };
                 self.syn("cast_close", &reference, close)?;
                 self.span("cast", &reference, start);

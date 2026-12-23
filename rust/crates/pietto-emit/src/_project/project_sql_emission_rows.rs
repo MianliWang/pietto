@@ -2851,9 +2851,18 @@ pub fn mysql_guarded_quotient(ast: &Ast, family: &str, operation: &SQLOperation)
         && operation.realization.tag == "Float"
 }
 
-/// Whether MYSQL_QUOTIENT_GUARD may repeat these operands: they read no parameter, whose `?` is
-/// one read, and no other relation, and no quotient of theirs holds another, which would multiply
-/// the SQL at each level.
+/// Whether one realized operation is a Float `round` of a computed value, which MySQL SQL writes
+/// five times.
+fn computed_round(operation: &SQLOperation) -> bool {
+    operation.kind == "scalar_call"
+        && operation.original.callee_name() == Some("round")
+        && operation.realization.tag == "Float"
+        && matches!(operation.operands[..], [RowValue::SQLOperation(_)])
+}
+
+/// Whether MYSQL_QUOTIENT_GUARD or a Float `round` may repeat these operands: they read no
+/// parameter, whose `?` is one read, and no other relation, and no quotient or computed `round`
+/// of theirs holds another, which would multiply the SQL at each level.
 fn mysql_quotient_operands(ast: &Ast, values: &[RowValue], quotients: usize) -> bool {
     use pietto_plan::_project::project_sql_emission_parameters::{ValueNode, value_nodes};
     values.iter().all(|value| match value {
@@ -2866,8 +2875,9 @@ fn mysql_quotient_operands(ast: &Ast, values: &[RowValue], quotients: usize) -> 
                 )
             }),
         RowValue::SQLOperation(operation) => {
-            let quotients =
-                quotients + usize::from(mysql_guarded_quotient(ast, "mysql", operation));
+            let repeats =
+                mysql_guarded_quotient(ast, "mysql", operation) || computed_round(operation);
+            let quotients = quotients + usize::from(repeats);
             quotients < 2 && mysql_quotient_operands(ast, &operation.operands, quotients)
         }
         _ => false,
@@ -9806,6 +9816,13 @@ pub fn _membership_carrier_matches(first: &Realization, value: &Realization) -> 
     }
 }
 
+/// The longest `VARCHAR` of utf8mb4 characters; a longer computed text is `my_utf8mb4_text`.
+pub(crate) const MYSQL_VARCHAR_CHARACTERS: i128 = 16383;
+
+/// The utf8mb4 characters that the default `max_allowed_packet` of 64 MiB holds, past which
+/// MySQL's `lower`, `upper`, `replace` and `concat` can give NULL.
+pub const MYSQL_PACKET_CHARACTERS: i128 = 16_777_216;
+
 /// py: `_project/project_sql_emission_rows.py:6779`
 /// `maximum` is the Python value (`None` for None or a missing key).
 pub fn _text_result(
@@ -9854,15 +9871,22 @@ pub fn _text_result(
                     .storage
                     .get("length")
                     .and_then(int_wide)
-                    .is_some_and(|length| characters <= length && length <= 16383);
-            if width > 16383
-                || !(dict_eq(&value.storage, &dict(&[("kind", "my_utf8mb4_text")])) || varchar)
+                    .is_some_and(|length| {
+                        characters <= length && length <= MYSQL_VARCHAR_CHARACTERS
+                    });
+            let text = dict(&[("kind", "my_utf8mb4_text")]);
+            if !(dict_eq(&value.storage, &text) || varchar)
+                || width > MYSQL_VARCHAR_CHARACTERS && !extended_expressions(family)
             {
                 return None;
             }
-            let mut storage = dict(&[("kind", "my_varchar")]);
-            storage.insert("length".to_owned(), maximum.expect("int").clone());
-            storage
+            if width > MYSQL_VARCHAR_CHARACTERS {
+                text
+            } else {
+                let mut storage = dict(&[("kind", "my_varchar")]);
+                storage.insert("length".to_owned(), maximum.expect("int").clone());
+                storage
+            }
         }
         _ => return None,
     };
@@ -11083,7 +11107,7 @@ pub fn float_sign(
     nullable: &crate::py::BoolOrStr,
     mysql_float: bool,
 ) -> Option<std::sync::Arc<Realization>> {
-    if !(family == "postgres" && float_carrier(inner, Some(family), false)
+    if !(family == "postgres" && float_carrier(inner, Some(family), true)
         || family == "mysql" && mysql_float && mysql_float_operands(std::slice::from_ref(inner)))
     {
         return None;
@@ -11579,9 +11603,10 @@ pub fn resolved_binary_realization(
         ));
     }
     if tag == "Float" && left.tag == "Float" && right.tag == "Float" {
+        // A window distribution is a finite Float from 0 to 1.
         let postgres_carriers = family == "postgres"
-            && float_carrier(left, Some(family), false)
-            && float_carrier(right, Some(family), false);
+            && float_carrier(left, Some(family), true)
+            && float_carrier(right, Some(family), true);
         if remainder {
             return Ok(realized(
                 "Float",
@@ -13427,7 +13452,8 @@ pub fn _scalar_call(
         Some(&statics),
         rows_both_sides,
         float_cell.as_ref(),
-        repeatable_scalar_operands(ast, &values),
+        repeatable_scalar_operands(ast, &values)
+            || symbol.name == "round" && mysql_quotient_operands(ast, &values, 0),
         family == "mysql" && mysql_checked_cell(ast, &plan, expression, &values),
     )?;
     Ok(operation(expression, "scalar_call", values, checked))
@@ -13487,10 +13513,8 @@ pub fn resolved_conditional_realization(
         "Text" => return _text_carrier_result(family, &branches, nullable, None).ok_or(REFUSED),
         "Int" => return _int_carrier_result(family, &branches, nullable, false).ok_or(REFUSED),
         "Bool" => return _bool_carrier_result(family, &branches, nullable, false).ok_or(REFUSED),
-        // A Date one (so `max(a, b)` of two Date values) is PostgreSQL only until
-        // MySQL has its own differential.
         "Decimal" | "Float" | "Timestamp" | "UUID" => {}
-        "Date" if family == "postgres" => {}
+        "Date" if extended_expressions(family) => {}
         _ => return Err(REFUSED),
     }
     if branches.iter().any(|branch| {
@@ -13730,22 +13754,25 @@ pub fn resolved_cast_realization(
         return Err(REFUSED);
     }
     if tag == "Text" {
-        if family != "postgres" {
+        if !extended_expressions(family) {
             return Err(REFUSED);
         }
+        // A signed 64-bit value has at most 20 characters.
+        let (storage, encoding, collation) = if family == "postgres" {
+            (dict(&[("kind", "pg_text")]), "UTF8", "C")
+        } else {
+            let mut storage = dict(&[("kind", "my_varchar")]);
+            storage.insert("length".to_owned(), int_value(20));
+            (storage, "utf8mb4", "utf8mb4_0900_bin")
+        };
         let mut domain = dict(&[("kind", "text")]);
         domain.insert("max_characters".to_owned(), int_value(20));
         domain.extend(dict(&[
-            ("encoding", "UTF8"),
-            ("collation", "C"),
+            ("encoding", encoding),
+            ("collation", collation),
             ("padding", "NO PAD"),
         ]));
-        return Ok(realized(
-            "Text",
-            dict(&[("kind", "pg_text")]),
-            nullable,
-            domain,
-        ));
+        return Ok(realized("Text", storage, nullable, domain));
     }
     if tag != "Float" {
         return Err(REFUSED);
@@ -13795,6 +13822,7 @@ pub fn _static_literal_value(ast: &Ast, value: &RowValue) -> StaticValue {
 
 /// MySQL LPAD and Float rounding repeat operands. Limit them to leaves
 /// or, for unary rounding only, one sign over a finite inline Float.
+/// Rounding also takes what `mysql_quotient_operands` admits.
 pub(super) fn repeatable_scalar_operands(ast: &Ast, values: &[RowValue]) -> bool {
     use pietto_plan::py::{SQLAnchorOrSQLUnary, SQLLiteralOrSQLParameter};
     if let [value @ RowValue::SQLUnary(unary)] = values {
@@ -13849,6 +13877,14 @@ pub(super) fn mysql_truncation_format(value: &StaticValue) -> Option<(&'static s
 /// An int dict value of any width.
 fn wide_value(value: i128) -> pyvalue::json::Value {
     pyvalue::json::Value::Int(pyvalue::PyInt::from(value))
+}
+
+/// The longest text that a PostgreSQL database of UTF8 text pads to.
+pub const POSTGRES_PAD_CHARACTERS: i64 = 268_435_454;
+
+/// Whether a PostgreSQL `lpad` writes its width behind a guard: its proven range leaves int4.
+pub fn postgres_guarded_pad(width: &Realization) -> bool {
+    proven_int_bounds(width).is_none_or(|(low, high)| !int4_bounds(&[low, high]))
 }
 
 /// `-(1 << 31) <= bound <= (1 << 31) - 1` for every bound.
@@ -14029,8 +14065,17 @@ pub fn resolved_scalar_call_realization(
             return Ok(result);
         }
     }
+    // A route compares the bound of each of these with the server's packet.
+    let packet = if extended_expressions(family) {
+        MYSQL_PACKET_CHARACTERS
+    } else {
+        MYSQL_VARCHAR_CHARACTERS
+    };
+    let checked_text =
+        |maximum: Option<i128>| postgres || maximum.is_none_or(|maximum| maximum <= packet);
     if (name == "lower" || name == "upper") && values.len() == 1 && tag == "Text" {
         return _text_result(family, value, nullable, value.domain.get("max_characters"))
+            .filter(|_| checked_text(max_characters(value)))
             .ok_or(("PIE-B1004", "text_case_result_bound_missing"));
     }
     if name == "len" && values.len() == 1 && value.tag == "Text" && tag == "Int" {
@@ -14093,13 +14138,17 @@ pub fn resolved_scalar_call_realization(
         let maximum = input_maximum
             .checked_mul(replacement_maximum.max(1))
             .expect("width product within i128");
+        if !checked_text(Some(maximum)) {
+            return Err(("PIE-B1002", "text_replace_result_out_of_range"));
+        }
         if let Some(result) = text_result(text, Some(maximum)) {
             return Ok(result);
         }
     }
     if name == "lpad" {
-        // Never truncates, so as wide as the text or the width; PostgreSQL
-        // lpad() takes an int4 width. The MySQL form repeats only leaves.
+        // Never truncates, so as wide as the text or the width. PostgreSQL's
+        // guard fails a width that its lpad() cannot give; a range without an
+        // int4 is refused. The MySQL form repeats only leaves.
         if !(postgres || family == "mysql" && leaf_operands) || values.len() != 3 || tag != "Text" {
             return Err(SIGNATURE);
         }
@@ -14122,10 +14171,17 @@ pub fn resolved_scalar_call_realization(
         let (Some(bounds), Some(maximum)) = (bounds, max_characters(text)) else {
             return Err(("PIE-B1004", "lpad_result_bound_missing"));
         };
-        if !int4_bounds(&[bounds.0, bounds.1]) {
+        let wide = !int4_bounds(&[bounds.0, bounds.1]);
+        let some = bounds.0 <= i32::MAX.into() && bounds.1 >= i32::MIN.into();
+        if wide && !(postgres && some) {
             return Err(("PIE-B1002", "lpad_width_out_of_range"));
         }
-        if let Some(result) = text_result(text, Some(maximum.max(bounds.1.into()))) {
+        let padded = if wide {
+            bounds.1.min(POSTGRES_PAD_CHARACTERS)
+        } else {
+            bounds.1
+        };
+        if let Some(result) = text_result(text, Some(maximum.max(padded.into()))) {
             return Ok(result);
         }
     }
@@ -14173,8 +14229,10 @@ pub fn resolved_scalar_call_realization(
             .into_iter()
             .try_fold(0_i128, i128::checked_add)
             .ok_or(("PIE-B1004", "text_concat_result_bound_missing"))?;
-        let total = wide_value(total);
-        if let Some(result) = _text_carrier_result(family, values, nullable, Some(&total)) {
+        if checked_text(Some(total))
+            && let Some(result) =
+                _text_carrier_result(family, values, nullable, Some(&wide_value(total)))
+        {
             return Ok(result);
         }
     }
@@ -14222,7 +14280,8 @@ pub fn resolved_scalar_call_realization(
             return _bool_carrier_result(family, values, nullable, preserve_input).ok_or(SIGNATURE);
         }
         if let Some(carrier) = carrier
-            && ["Decimal", "Float", "Timestamp", "UUID"].contains(&tag)
+            && (["Decimal", "Float", "Timestamp", "UUID"].contains(&tag)
+                || tag == "Date" && extended_expressions(family))
             && values[1..].iter().all(|item| {
                 item.tag == carrier.tag
                     && (_typed_null(item)

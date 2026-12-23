@@ -351,6 +351,25 @@ fn a_date_outside_its_range_is_named_by_its_guard() {
     assert_eq!(duckdb("Pietto Date out of range"), None);
 }
 
+/// PostgreSQL's `lpad` to a width above what the server gives is named by what its guard raised,
+/// whatever the statement records and its sources compute.
+#[test]
+fn an_lpad_past_its_limit_is_named_by_its_guard() {
+    use pietto_sql::sql::failures::LPAD_RESULT_LIMIT;
+    let postgres = |state: &str, text: &str| {
+        let mut raised = Raised::new(("psycopg.errors", "DataError"), text);
+        raised.sqlstate = Some(state.to_owned());
+        errors::numeric_word(&raised, &[], true)
+    };
+    let raised = format!("invalid input syntax for type integer: \"{LPAD_RESULT_LIMIT}\"");
+    assert_eq!(
+        postgres("22P02", &raised),
+        Some("lpad_result_limit_exceeded")
+    );
+    assert_eq!(postgres("22003", &raised), None);
+    assert_eq!(postgres("54000", "requested length too large"), None);
+}
+
 /// tests/test_execution_api_errors.py::test_public_errors_carry_no_credential_or_chained_driver_exception
 ///
 /// Python cleared the ambient `PG*`/TLS/`PSYCOPG_IMPL` variables and stubbed the PyArrow pin

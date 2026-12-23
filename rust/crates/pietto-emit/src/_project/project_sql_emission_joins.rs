@@ -727,7 +727,7 @@ pub fn refused_form_way(
     };
     let beside = beside_any(plan, site.owner(), rewritten);
     let sums = staged_sum(ast, plan, family);
-    // Such as `coalesce` over Dates, a conditional over Decimals of two scales or MySQL's `Text(qty)`.
+    // Such as a conditional over Decimals of two scales.
     Some(format!(
         "{way}{beside}{sums} If it is refused there too, {SINGLE_FILE}."
     ))
@@ -752,17 +752,10 @@ pub fn refused_full_way(
     family: &str,
     typed: bool,
 ) -> String {
-    // MySQL admits no conditional over a Date (`conditional_not_admitted`).
-    let (fields, key) = if family == "mysql" {
-        (
-            "fields of its two sides that have one type other than Float and are no `TEXT` columns",
-            "the key of that side, unless it is a Date",
-        )
+    let fields = if family == "mysql" {
+        "fields of its two sides that have one type other than Float and are no `TEXT` columns"
     } else {
-        (
-            "Int or Float fields of its two sides that have one stored type",
-            "the key of that side",
-        )
+        "Int or Float fields of its two sides that have one stored type"
     };
     let rest = if !typed {
         format!(
@@ -784,7 +777,7 @@ pub fn refused_full_way(
     };
     format!(
         "A FULL JOIN `on` takes only equalities, joined by `and`, between {fields}. Put a test over one \
-         side in {key}, in a query or `let` block that the JOIN reads, such as `k = id if region == 3 \
+         side in the key of that side, in a query or `let` block that the JOIN reads, such as `k = id if region == 3 \
          else None`. {rest}"
     )
 }

@@ -578,37 +578,23 @@ def test_wrong_python_types_raise_before_the_project_is_read(
 # A Float `/` or `%` that the target cannot realize is a classified refusal,
 # returned by compile_sql and raised as CompileRejected by compile_query: a
 # MySQL `/` of three nested levels or `%` below another operation, and a
-# PostgreSQL one over a window distribution result read from another relation.
-DISTRIBUTION = """query ranked:
-    from rows
-    select:
-        id
-        f = cume_dist() window(order by id)
-"""
+# PostgreSQL one with a `None` operand.
 FLOAT_REFUSALS = (
-    (
-        "mysql",
-        "rows",
-        "ratio / (ratio / (ratio / ratio))",
-        "float_division_not_admitted",
-    ),
+    ("mysql", "ratio / (ratio / (ratio / ratio))", "float_division_not_admitted"),
     # S15 opens a MySQL `%` over fields only as a whole SELECT item.
     (
         "mysql",
-        "rows",
         "ratio % ratio * ratio",
         "float_remainder_not_admitted",
     ),
-    ("postgres", "ranked", "f / 2.0", "float_division_not_admitted"),
-    ("postgres", "ranked", "f % 2.0", "float_remainder_not_admitted"),
+    ("postgres", "ratio / None", "float_division_not_admitted"),
+    ("postgres", "None % ratio", "float_remainder_not_admitted"),
 )
 
 
-def float_refusal(tmp_path: Path, target: str, relation: str, value: str) -> Path:
-    body = f"query result:\n    from {relation}\n    select:\n        id\n"
-    item = probe.parameterized_fixture(
-        target, f"{DISTRIBUTION}{body}        g = {value}\n"
-    )
+def selected_value(tmp_path: Path, target: str, value: str) -> Path:
+    body = "query result:\n    from rows\n    select:\n        id\n"
+    item = probe.parameterized_fixture(target, f"{body}        g = {value}\n")
     root = tmp_path / "project"
     root.mkdir()
     (root / "pietto.toml").write_text(probe.CONFIG)
@@ -618,11 +604,30 @@ def float_refusal(tmp_path: Path, target: str, relation: str, value: str) -> Pat
     return root
 
 
-@pytest.mark.parametrize("target,relation,value,detail", FLOAT_REFUSALS)
-def test_compile_query_raises_the_typed_refusal_of_an_unrealized_float_operation(
-    tmp_path: Path, target: str, relation: str, value: str, detail: str
+@pytest.mark.parametrize(
+    "target,value",
+    [
+        ("mysql", "round(coalesce(ratio, 2.0))"),
+        ("mysql", "round(round(coalesce(ratio, 2.0)))"),
+        ("mysql", "Text(id)"),
+        ("mysql", "replace(text, text, text)"),
+        ("postgres", 'lpad(text, id, "0")'),
+    ],
+)
+def test_compile_query_reads_back_a_form_that_the_sql_writes_more_than_once(
+    tmp_path: Path, target: str, value: str
 ) -> None:
-    root = float_refusal(tmp_path, target, relation, value)
+    """A compiled query is replayed from its own records before it is returned."""
+    root = selected_value(tmp_path, target, value)
+    query = execution.compile_query(root, **single(target, kind="query"))
+    assert json.loads(query.emission)["status"] == "VERIFIED"
+
+
+@pytest.mark.parametrize("target,value,detail", FLOAT_REFUSALS)
+def test_compile_query_raises_the_typed_refusal_of_an_unrealized_float_operation(
+    tmp_path: Path, target: str, value: str, detail: str
+) -> None:
+    root = selected_value(tmp_path, target, value)
     values = single(target, kind="query")
     with pytest.raises(execution.CompileRejected) as refused:
         execution.compile_query(root, **values)

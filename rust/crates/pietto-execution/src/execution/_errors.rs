@@ -1023,8 +1023,8 @@ fn _sqlite_guard(text: &str) -> Option<&'static str> {
 /// one SQLSTATE and a translated message to several kinds, and `computing` says that a source of
 /// the statement can raise them too. MySQL's error 1690 quotes what failed: one of Pietto's
 /// guards, the first shared by an `Int` sum and an underflow, or a DOUBLE operation; any other
-/// `Int` operation quotes itself. A Date outside its range fails by a guard on both servers;
-/// PostgreSQL's error quotes its text.
+/// `Int` operation quotes itself. A Date outside its range fails by a guard on both servers, and
+/// PostgreSQL's `lpad` to a width above its limit by another; PostgreSQL's error quotes its text.
 pub fn numeric_word(
     error: &Raised,
     evidence: &[(&str, &str)],
@@ -1036,8 +1036,8 @@ pub fn numeric_word(
         TARGET_CHECKED_SIGNED64 as INT, TARGET_CHECKED_SIGNED64_DIVISION as INT_DIVISION,
     };
     use pietto_sql::sql::failures::{
-        DATE_OUT_OF_RANGE, MYSQL_FLOAT_DIVISION_BY_ZERO, MYSQL_FLOAT_UNDERFLOW, mysql_date_raised,
-        mysql_raised,
+        DATE_OUT_OF_RANGE, LPAD_RESULT_LIMIT, MYSQL_FLOAT_DIVISION_BY_ZERO, MYSQL_FLOAT_UNDERFLOW,
+        mysql_date_raised, mysql_raised,
     };
     let mysql = error.module == "mysql.connector.errors";
     let kinds: &[&str] = if mysql {
@@ -1057,6 +1057,9 @@ pub fn numeric_word(
         match error.sqlstate.as_deref() {
             Some("22007") if error.text.contains(DATE_OUT_OF_RANGE) => {
                 return Some("date_out_of_range");
+            }
+            Some("22P02") if error.text.contains(LPAD_RESULT_LIMIT) => {
+                return Some("lpad_result_limit_exceeded");
             }
             _ if computing => return None,
             Some("22003") => &[INT, INT_DIVISION, DECIMAL, OVERFLOW, UNDERFLOW],

@@ -96,6 +96,7 @@ pub(super) fn verify(
             Some(request) => Tokens::new(request, rendered),
             None => Tokens::compiled(family, rendered),
         },
+        guarded: false,
         outer: false,
         compared: Vec::new(),
         markers: HashMap::new(),
@@ -191,6 +192,8 @@ struct RowBytes<'a> {
     /// Phase88 88A: a rewritten statement's checked records; each site reads as its form.
     rewrite: Option<&'a ProjectSQLRewrite>,
     t: Tokens<'a>,
+    /// Whether an earlier read of the operand at hand stood under its guards.
+    guarded: bool,
     /// Whether MySQL reads the conditions at hand inside an outer JOIN, and the existence and
     /// membership tests of such a condition, which must compare with 1.
     outer: bool,

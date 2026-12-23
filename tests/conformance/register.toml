@@ -7749,6 +7749,29 @@ release = "next"
 reason = "MySQL SQL writes an Int negation as (CAST(0 AS SIGNED) - x), in a single file only where no source column decides x (lane completion, K2a, 90-q03): MySQL 8.4.12 types -x as DECIMAL where it knows x as a constant below zero, and a DECIMAL passes the end of signed 64 bits, so a statement returned rows where it has to fail with SQLSTATE 22003, and mysql_rows refused the others with PIE-R3005. Beside this form, each cell differs from its anchor by the hint of RG-P95-1, which holds it too."
 
 [[row]]
+id = "RG-Q11-1"
+category = "KNOWN_DIFFERENCE"
+between = "anchor~current"
+cells = [
+    "project.emit.postgres::h-2d8347c97f13::harvest/127195a2b5770e96::E0",
+    "project.emit.postgres::h-2d8347c97f13::harvest/6d2ba503846ae6fd::E0",
+    "project.emit.postgres::h-912801abe82d::harvest/127195a2b5770e96::E0",
+    "project.emit.postgres::h-912801abe82d::harvest/6d2ba503846ae6fd::E0",
+    "project.emit.postgres::json-h-06be42416102::harvest/127195a2b5770e96::E0",
+    "project.emit.postgres::json-h-06be42416102::harvest/6d2ba503846ae6fd::E0",
+    "project.emit.postgres::json-h-285d27e8e0bd::harvest/127195a2b5770e96::E0",
+    "project.emit.postgres::json-h-285d27e8e0bd::harvest/6d2ba503846ae6fd::E0",
+    "project.emit.postgres::json-h-58031c98acac::harvest/127195a2b5770e96::E0",
+    "project.emit.postgres::json-h-58031c98acac::harvest/6d2ba503846ae6fd::E0",
+    "project.emit.postgres::json-h-9c1012e4f3ff::harvest/127195a2b5770e96::E0",
+    "project.emit.postgres::json-h-9c1012e4f3ff::harvest/6d2ba503846ae6fd::E0",
+]
+match = { count = 12, ids_sha256 = "2edc20a414b313910fd56f939b2e5759d11a1015770c8ad911bb56a28b18c3c7" }
+approved = { by = "lead", record = "c1 landing dispatch train2 2026-12-22: approved for the integration tree (lane K2c, W-DIST-ARITH-PG, b-k2c register-draft.toml RG-K2C-1; b-k2c-a-attack and b-k2c-b-attack: sound)" }
+reproducer = "tests/test_sql_project_scalar_expressions.py::test_postgres_computes_over_a_window_distribution"
+reason = "Project emit-sql for PostgreSQL gives SQL for `/` and `%` where an operand is a window distribution (cume_dist or percent_rank), which 0.2.3 refused with PIE-B1003 (`float_division_not_realized`, `float_remainder_exact_binary64_not_realized`); the value is a finite binary64, as a Float field's is. The refusal on MySQL is unchanged."
+
+[[row]]
 id = "RG-Q12-1"
 category = "R-OPEN"
 between = "anchor~current"

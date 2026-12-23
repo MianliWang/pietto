@@ -3023,66 +3023,45 @@ def test_each_public_blocker_suggestion_is_the_text_hint(tmp_path, target):
     assert probe.encoded(batch_document(batch)["items"][0]["document"]) == data
 
 
-RANKED = """query ranked:
-    from rows
-    select:
-        id
-        f = cume_dist() window(order by id)
-"""
-
-
 @pytest.mark.parametrize("policy", ["preserve", "bind-safe"])
 @pytest.mark.parametrize(
-    "target,relation,value,detail",
+    "target,value,detail",
     [
         # The guard repeats a MySQL quotient's operands: at most two levels.
         (
             "mysql",
-            "rows",
             "ratio / (ratio / (ratio / ratio))",
             "float_division_not_admitted",
         ),
-        ("mysql", "rows", "ratio % 0.1", "float_remainder_not_admitted"),
+        ("mysql", "ratio % 0.1", "float_remainder_not_admitted"),
         # S15 opens a MySQL `%` over fields only as a whole SELECT item.
         (
             "mysql",
-            "rows",
             "ratio % ratio * ratio",
             "float_remainder_not_admitted",
         ),
-        ("postgres", "rows", "ratio / None", "float_division_not_admitted"),
+        ("postgres", "ratio / None", "float_division_not_admitted"),
         (
             "postgres",
-            "rows",
             "None % ratio",
-            "float_remainder_not_admitted",
-        ),
-        ("postgres", "ranked", "f / 2.0", "float_division_not_admitted"),
-        (
-            "postgres",
-            "ranked",
-            "f % 2.0",
             "float_remainder_not_admitted",
         ),
         # The form these are located and remedied as, still refused on MySQL
         # (R08 opens a field over a literal of 2 or more only).
-        ("mysql", "rows", "id / 1", "binary_operator_not_admitted"),
+        ("mysql", "id / 1", "binary_operator_not_admitted"),
     ],
 )
 def test_project_float_division_and_remainder_are_deterministic_refusals(
-    tmp_path: Path, target: str, relation: str, value: str, detail: str, policy: str
+    tmp_path: Path, target: str, value: str, detail: str, policy: str
 ) -> None:
     """A Float `/` or `%` the target cannot realize, a MySQL `/` of three nested
-    levels or `%` over a literal, a PostgreSQL one with a `None` operand and one
-    over a distribution result read from another relation, is refused at its select
-    item, alike in JSON and text and for both literal policies. The MySQL `/` names
-    the `let` that works, any other has the suggestion of
-    `binary_operator_not_admitted`."""
+    levels or `%` over a literal and a PostgreSQL one with a `None` operand, is
+    refused at its select item, alike in JSON and text and for both literal
+    policies. The MySQL `/` names the `let` that works, any other has the
+    suggestion of `binary_operator_not_admitted`."""
     item = "g = " + value
-    body = (
-        f"query result:\n    from {relation}\n    select:\n        id\n        {item}\n"
-    )
-    case = probe.parameterized_fixture(target, RANKED + body)
+    body = f"query result:\n    from rows\n    select:\n        id\n        {item}\n"
+    case = probe.parameterized_fixture(target, body)
     root = tmp_path / "project"
     root.mkdir()
     (root / "pietto.toml").write_text(probe.CONFIG)

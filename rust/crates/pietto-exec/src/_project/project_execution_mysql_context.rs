@@ -13,7 +13,9 @@ use pietto_emit::_project::project_sql_emission_ast::{
     Producer, Unit, ValueRoot, inline_body, inline_values, row_value_roots,
 };
 use pietto_emit::_project::project_sql_emission_rendering::MYSQL_HINT;
-use pietto_emit::_project::project_sql_emission_rows::{RowOriginal, RowValue, value_nodes};
+use pietto_emit::_project::project_sql_emission_rows::{
+    MYSQL_PACKET_CHARACTERS, RowOriginal, RowValue, value_nodes,
+};
 use pietto_emit::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery as Q;
 use pietto_ir::ir::model::{SymbolId, SymbolNamespace};
 use pietto_plan::_project::project_sql_emission_parameters::{OriginalRef, PyValue};
@@ -308,9 +310,10 @@ pub fn mysql_text_packet_requirements(
                 Some(JsonValue::Int(maximum)) => maximum.decimal_unlimited().parse::<i64>().ok(),
                 _ => None,
             };
-            let Some(maximum) =
-                maximum.filter(|m| node.realization.tag == "Text" && (0..=16383).contains(m))
-            else {
+            let Some(maximum) = maximum.filter(|m| {
+                node.realization.tag == "Text"
+                    && (0..=MYSQL_PACKET_CHARACTERS).contains(&i128::from(*m))
+            }) else {
                 return Err(exec("MYSQL_TEXT_PACKET_BOUND"));
             };
             requirements.push((node.original.original_ref(), maximum * 4));

@@ -725,6 +725,62 @@ fn row_verifier_refuses_a_mysql_float_total_without_its_guard() {
     }
 }
 
+/// PostgreSQL's `lpad` over a `bigint` width verifies only with its guard: not with another
+/// bound or failure, nor with a failure that PostgreSQL can fold while it plans.
+#[test]
+fn row_verifier_refuses_a_wide_lpad_without_its_guard() {
+    use pietto_sql::sql::failures::LPAD_RESULT_LIMIT;
+    let body =
+        "query result:\n    from rows\n    select t = lpad(Text(id), id * 1000000000, \"0\")\n";
+    let between = "scalar_call_separator";
+    let held = |last: &str| format!(" BETWEEN 0 AND {last} THEN CAST(");
+    let failed = |text: &str| format!(" THEN CAST('{text}' || left(");
+    let read = |form: &str| format!("{form} AS pg_catalog.int4)) AS pg_catalog.int4) END, ");
+    for (name, form, text) in [
+        ("limit", held("268435454"), held("268435455")),
+        ("text", failed(LPAD_RESULT_LIMIT), failed("Pietto lpad")),
+        ("read", read(" * 0"), read("")),
+    ] {
+        let name = format!("verification_wide_lpad_{name}");
+        refuses_rewritten_tokens("postgres", &name, body, &[(between, Some(&form), &text)]);
+    }
+}
+
+/// A MySQL text that is typed too short is cut in a stored table: a growing `replace`, a
+/// `NULLIF` of Dates and an Int's text verify only with their casts.
+#[test]
+fn row_verifier_refuses_a_mysql_value_without_its_type() {
+    let refuses = |name: &str, value: &str, splices: &[(&str, Option<&str>, &str)]| {
+        let body = format!("query result:\n    from rows\n    select v = {value}\n");
+        let name = format!("verification_mysql_type_{name}");
+        refuses_rewritten_tokens("mysql", &name, &body, splices);
+    };
+    let text = |characters: &str| {
+        format!(" AS CHAR({characters}) CHARACTER SET utf8mb4) COLLATE utf8mb4_0900_bin")
+    };
+    refuses(
+        "integer",
+        "Text(id)",
+        &[("cast_close", Some(&text("20")), &text("19"))],
+    );
+    let open = |form| ("scalar_call_open", Some(form), "REPLACE(");
+    let close = ("scalar_call_close", None, ")");
+    refuses(
+        "replace",
+        "replace(Text(id), \"1\", \"ab\")",
+        &[open("CAST(REPLACE("), close],
+    );
+    refuses(
+        "nullif",
+        "nullif(date_of(now()), add_months(date_of(now()), 1))",
+        &[(
+            "scalar_call_close",
+            Some(") AS CHAR) AS DATE)"),
+            ") AS CHAR) AS DATETIME(6))",
+        )],
+    );
+}
+
 /// Beside the semijoin of a test that reads no outer row MySQL drops the filter of another
 /// semijoin: a WHERE with the bare test does not verify.
 #[test]

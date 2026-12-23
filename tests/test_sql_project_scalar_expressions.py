@@ -367,13 +367,37 @@ def test_mysql_float_round_reuses_one_literal_site(tmp_path, policy):
     assert not result["parameter_uses"]
 
 
-def test_mysql_float_round_rejects_repeated_nested_calls(tmp_path):
-    source, contract = probe.mysql_rounding("preserve_literals")
-    source = source.replace("round(ratio)", "round(round(ratio))")
-    _, data = probe.compile_case(tmp_path, source, probe.encoded(contract))
-    result = json.loads(data)
-    assert result["status"] == "BLOCKED"
-    assert result["blockers"][0]["subject"]["detail"] == "call_signature_not_admitted"
+@pytest.mark.parametrize(
+    ("value", "policy", "copies"),
+    [
+        ("round(ratio)", "preserve_literals", 5),
+        ("coalesce(ratio, 2.0)", "preserve_literals", 5),
+        ("round(coalesce(ratio, 2.0))", "preserve_literals", 25),
+        ("ratio / 2.0", "preserve_literals", 5),
+        ("round(round(coalesce(ratio, 2.0)))", "preserve_literals", None),
+        ("coalesce(ratio, 2.0)", "bind_safe_literals", 5),
+    ],
+)
+def test_a_mysql_float_round_writes_no_slot_and_no_deeper_round(
+    tmp_path, value, policy, copies
+):
+    """MySQL's round writes a computed operand five times, so its literals stay
+    inline, and rounds nested three deep would multiply the statement."""
+    source, contract = probe.mysql_rounding(policy)
+    source = source.replace("round(ratio)", f"round({value})")
+    _, data = probe.compile_case(tmp_path, source, probe.encoded(contract), policy)
+    document = json.loads(data)
+    if copies is None:
+        assert [b["subject"]["detail"] for b in document["blockers"]] == [
+            "call_signature_not_admitted"
+        ]
+        return
+    assert document["status"] == "VERIFIED", document["blockers"]
+    assert "?" not in document["sql"]
+    calls = document["sql"].count("COALESCE(") + document["sql"].count(" / ")
+    assert calls == (
+        0 if value == "round(ratio)" else copies * (2 if "/" in value else 1)
+    )
 
 
 def _arithmetic_evidence(document):
@@ -563,21 +587,259 @@ def test_mysql_concat_declares_the_sum_of_character_bounds(
         ]
 
 
-def test_mysql_concat_requires_a_result_width_that_fits_its_carrier(tmp_path):
-    body = "table result:\n    from rows\n    select joined = concat(text, text)\n"
+def mysql_text(tmp_path, value, length, name="result", rest=""):
+    """`select item = value` over a `text` of ``length`` characters, as the table
+    ``name``, with ``rest`` after it."""
+    body = f"table {name}:\n    from rows\n    select item = {value}\n{rest}"
     item = probe.parameterized_fixture(
         "mysql", body, "preserve_literals", protocol=False
     )
     contract = json.loads(item["contract"])
     text = contract["sources"][0]["fields"][2]["representation"]
-    text["storage"]["length"] = 8192
-    text["domain"]["max_characters"] = 8192
+    text["storage"]["length"] = text["domain"]["max_characters"] = length
     _, data = probe.compile_case(tmp_path, item["source"], json.dumps(contract))
-    document = json.loads(data)
-    assert document["status"] == "BLOCKED" and "sql" not in document
-    assert [b["subject"]["detail"] for b in document["blockers"]] == [
-        "call_signature_not_admitted"
+    return json.loads(data)
+
+
+@pytest.mark.parametrize(
+    ("value", "length", "width"),
+    [
+        ("concat(text, text)", 8191, 16382),
+        ("concat(text, text)", 8192, 16384),
+        ("replace(text, text, text)", 127, 16129),
+        ("replace(text, text, text)", 128, 16384),
+        ("replace(text, text, text)", 4096, 16777216),
+        ("lower(replace(text, text, text))", 4096, 16777216),
+    ],
+)
+def test_a_mysql_text_past_a_varchar_is_a_text(tmp_path, value, length, width):
+    """A computed text of up to 16,383 characters is a VARCHAR, a longer one a
+    TEXT, up to what a packet of 64 MiB holds."""
+    document = mysql_text(tmp_path, value, length)
+    assert document["status"] == "VERIFIED", document["blockers"]
+    (column,) = document["columns"]
+    assert column["representation"]["domain"]["max_characters"] == width
+    assert column["representation"]["storage"] == (
+        {"kind": "my_varchar", "length": width}
+        if width <= 16383
+        else {"kind": "my_utf8mb4_text"}
+    )
+    cast = f" AS CHAR({width}) CHARACTER SET utf8mb4) COLLATE utf8mb4_0900_bin"
+    assert cast in document["sql"]
+
+
+@pytest.mark.parametrize(
+    ("value", "code", "detail"),
+    [
+        (
+            "replace(text, text, text)",
+            "PIE-B1002",
+            "text_replace_result_out_of_range",
+        ),
+        (
+            'concat(replace(text, "a", text), text)',
+            "PIE-B1002",
+            "text_replace_result_out_of_range",
+        ),
+    ],
+)
+def test_a_mysql_text_past_its_packet_is_refused(tmp_path, value, code, detail):
+    document = mysql_text(tmp_path, value, 4097)
+    assert document["status"] == "BLOCKED"
+    assert [(b["code"], b["subject"]["detail"]) for b in document["blockers"]] == [
+        (code, detail)
     ]
+
+
+@pytest.mark.parametrize(
+    ("operation", "length", "admitted"),
+    [
+        ("union distinct", 128, True),
+        ("intersect distinct", 127, True),
+        ("intersect distinct", 128, False),
+        ("intersect all", 128, False),
+        ("except distinct", 128, False),
+        ("except all", 128, False),
+    ],
+)
+def test_mysql_compares_no_texts_past_a_varchar_in_intersect_and_except(
+    tmp_path, operation, length, admitted
+):
+    """MySQL can end these with error 1037 where a row of the set holds a TEXT."""
+    document = mysql_text(
+        tmp_path,
+        "replace(text, text, text)",
+        length,
+        "one",
+        "\ntable two:\n    from rows\n    select item = replace(text, text, text)\n"
+        f"\ntable result:\n    {operation} one, two\n",
+    )
+    assert document["status"] == ("VERIFIED" if admitted else "BLOCKED")
+    assert [
+        (b["code"], b["subject"]["detail"]) for b in document.get("blockers", ())
+    ] == ([] if admitted else [("PIE-B1003", "set_text_width_limit_exceeded")])
+
+
+def test_a_mysql_concat_past_its_packet_is_refused(tmp_path):
+    document = mysql_text(tmp_path, "concat(replace(text, text, text), text)", 4096)
+    assert [(b["code"], b["subject"]["detail"]) for b in document["blockers"]] == [
+        ("PIE-B1003", "call_signature_not_admitted")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("value", "width"),
+    [
+        ('replace(text, "a", "bc")', 128),
+        ("replace(text, text, text)", 4096),
+        ('replace(text, "ab", "c")', None),
+        ('replace(text, "a", "")', None),
+    ],
+)
+def test_a_mysql_replace_that_can_grow_is_typed_by_its_bound(tmp_path, value, width):
+    """MySQL types REPLACE too short where a character becomes several, and
+    cuts the value in a stored table."""
+    _, data = emit(
+        tmp_path, "mysql", f"table result:\n    from rows\n    select item = {value}\n"
+    )
+    document = json.loads(data)
+    assert document["status"] == "VERIFIED"
+    assert document["sql"].count("CAST(REPLACE(") == (width is not None)
+    if width is not None:
+        close = f" AS CHAR({width}) CHARACTER SET utf8mb4) COLLATE utf8mb4_0900_bin"
+        assert document["sql"].count(close) == 1
+
+
+@pytest.mark.parametrize("policy", ("preserve_literals", "bind_safe_literals"))
+def test_mysql_writes_an_int_as_a_text_of_twenty_characters(tmp_path, policy):
+    _, data = emit(
+        tmp_path,
+        "mysql",
+        'query result:\n    from rows\n    where Text(id) != "0"\n'
+        "    select item = Text(id), size = len(Text(id))\n",
+        policy,
+    )
+    document = emission_public.decode_public(data)
+    assert document["status"] == "VERIFIED", document["blockers"]
+    cast = " AS CHAR(20) CHARACTER SET utf8mb4) COLLATE utf8mb4_0900_bin"
+    assert document["sql"].count(cast) == 3
+    item, size = [c["representation"] for c in document["columns"]]
+    assert item == {
+        "storage": {"kind": "my_varchar", "length": 20},
+        "nullable": False,
+        "domain": {
+            "kind": "text",
+            "max_characters": 20,
+            "encoding": "utf8mb4",
+            "collation": "utf8mb4_0900_bin",
+            "padding": "NO PAD",
+        },
+    }
+    assert size["domain"] == {"kind": "int_range", "min": "0", "max": "20"}
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    ("value", "form"),
+    [
+        ("coalesce(d2, d)", {"postgres": "COALESCE(", "mysql": "COALESCE("}),
+        (
+            "nullif(d, d2)",
+            {"postgres": "NULLIF(", "mysql": "CAST(CAST(NULLIF("},
+        ),
+        ("d if id > 0 else d2", {"postgres": "CASE WHEN", "mysql": "CASE WHEN"}),
+        ("max(d, d2)", {"postgres": "CASE WHEN", "mysql": "CASE WHEN"}),
+        ("min(d, d2)", {"postgres": "CASE WHEN", "mysql": "CASE WHEN"}),
+    ],
+)
+def test_two_dates_make_one_date(tmp_path, target, value, form):
+    """MySQL types NULLIF of two Dates as a text; the cast gives the Date."""
+    body = f"    from rows\n    where ({value}) >= d\n    select item = {value}\n"
+    _, data = probe.temporal_case(tmp_path, target, body)
+    document = emission_public.decode_public(data)
+    assert document["status"] == "VERIFIED", document["blockers"]
+    assert document["sql"].count(form[target]) >= 2
+    if value.startswith("nullif") and target == "mysql":
+        assert document["sql"].count(") AS CHAR) AS DATE)") == 2
+    (column,) = document["columns"]
+    assert column["representation"] == {
+        "storage": {"kind": "pg_date" if target == "postgres" else "my_date"},
+        "nullable": not value.startswith("coalesce"),
+        "domain": {"kind": "date"},
+    }
+
+
+def test_a_postgres_lpad_width_past_int4_is_guarded(tmp_path):
+    """The width of a `bigint` is cast only where the server can pad to it;
+    another one above the text's length fails by name."""
+    body = 'query result:\n    from rows\n    select item = lpad({}, id, "0")\n'
+    _, data = emit(tmp_path, "postgres", body.format("text"))
+    document = json.loads(data)
+    assert document["status"] == "VERIFIED", document["blockers"]
+    text, width = '"s0"."text `""é"', '"s0"."order.id"'
+    assert (
+        f"(CASE WHEN length({text}) >= {width} THEN {text} ELSE lpad({text}, "
+        f"CASE WHEN {width} BETWEEN 0 AND 268435454"
+        f" THEN CAST({width} AS pg_catalog.int4)"
+        f" WHEN length({text}) < {width} THEN CAST('Pietto lpad result limit"
+        " exceeded: the width is above 268435454 characters; use a smaller"
+        f" width' || left({text}, CAST({width} * 0 AS pg_catalog.int4))"
+        " AS pg_catalog.int4) END, "
+    ) in document["sql"]
+    (column,) = document["columns"]
+    assert column["representation"]["domain"]["max_characters"] == 268435454
+
+
+def test_a_nested_postgres_lpad_writes_its_failure_once(tmp_path):
+    body = "query result:\n    from rows\n    select item = {}\n"
+    value = 'lpad(lpad(text, id, "0"), id, "1")'
+    _, data = emit(tmp_path, "postgres", body.format(value))
+    document = json.loads(data)
+    assert document["status"] == "VERIFIED", document["blockers"]
+    assert document["sql"].count("Pietto lpad result limit") == 2
+
+
+@pytest.mark.parametrize(
+    ("width", "admitted"),
+    [("2147483647", True), ("id if id < 5 else 5", True), ("-3000000000", False)],
+)
+def test_a_postgres_lpad_needs_a_width_of_int4(tmp_path, width, admitted):
+    body = f'query result:\n    from rows\n    select item = lpad(text, {width}, "0")\n'
+    _, data = emit(tmp_path, "postgres", body)
+    document = json.loads(data)
+    assert document["status"] == ("VERIFIED" if admitted else "BLOCKED")
+    if not admitted:
+        assert [
+            (b["code"], b["subject"]["detail"]) for b in document.get("blockers", [])
+        ] == [("PIE-B1002", "lpad_width_out_of_range")]
+
+
+RANKED_BODY = """query ranked:
+    from rows
+    select:
+        id
+        f = cume_dist() window(order by id)
+query result:
+    from ranked
+    where f * 2.0 > 0.5
+    select:
+        id
+        g = {}
+"""
+
+
+@pytest.mark.parametrize(
+    "value", ["f * 2.0", "f + f", "1.0 - f", "-f", "f / 2.0", "f % 2.0", "f / f"]
+)
+@pytest.mark.parametrize("policy", ("preserve_literals", "bind_safe_literals"))
+def test_postgres_computes_over_a_window_distribution(tmp_path, value, policy):
+    _, data = emit(tmp_path, "postgres", RANKED_BODY.format(value), policy)
+    # The replay has no PostgreSQL remainder.
+    read = json.loads if "%" in value else emission_public.decode_public
+    document = read(data)
+    assert document["status"] == "VERIFIED", document["blockers"]
+    domain = document["columns"][1]["representation"]["domain"]
+    assert domain == probe.FINITE_FLOAT
 
 
 ADD_MONTHS_BODY = """    from rows
@@ -701,7 +963,6 @@ LPAD_NOW_REFUSAL_BLOCKERS = {
 }
 # The PostgreSQL refusals of the same bodies (every other one is VERIFIED).
 LPAD_NOW_REFUSAL_POSTGRES = {
-    "width_field": [("PIE-B1002", "lpad_width_out_of_range")],
     "grouped_without_aggregate": [
         ("PIE-B1003", "semantic_check_failed"),
         ("PIE-B1003", "output_evidence_missing"),

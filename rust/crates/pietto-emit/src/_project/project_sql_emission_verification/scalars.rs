@@ -381,7 +381,11 @@ pub fn _row_realization(
                 Some(statics.as_slice()),
                 rows_both_sides,
                 float_cell.as_ref(),
-                rows::repeatable_scalar_operands(ast, operand_values),
+                rows::repeatable_scalar_operands(ast, operand_values)
+                    || symbol.name == "round"
+                        && operand_values
+                            .iter()
+                            .all(|value| _repeatable(ast, value, 0)),
                 mysql,
             )
         }
@@ -490,16 +494,19 @@ pub(super) fn chain_of(value: &RowValue) -> Option<Chain> {
     }
 }
 
-/// Whether the quotient guard may write this operand again: no `?`, no read of another relation
-/// and at most one quotient above any of its leaves.
-fn _repeatable(ast: &Ast, value: &RowValue, quotients: usize) -> bool {
+/// Whether the quotient guard or MySQL's Float `round` may write this operand again: no `?`, no
+/// read of another relation and at most one quotient or `round` of an operation above any of its
+/// leaves.
+fn _repeatable(ast: &Ast, value: &RowValue, copying: usize) -> bool {
     if let RowValue::SQLOperation(operation) = value {
-        let divides = operation.kind == "arithmetic"
-            && operation.realization.tag == "Float"
-            && operator(ast, &operation.original) == Some("/");
-        return !(divides && quotients > 0)
+        let divides =
+            operation.kind == "arithmetic" && operator(ast, &operation.original) == Some("/");
+        let rounds = operation.original.callee_name() == Some("round")
+            && matches!(operation.operands.first(), Some(RowValue::SQLOperation(_)));
+        let copies = operation.realization.tag == "Float" && (divides || rounds);
+        return !(copies && copying > 0)
             && (operation.operands.iter())
-                .all(|operand| _repeatable(ast, operand, quotients + usize::from(divides)));
+                .all(|operand| _repeatable(ast, operand, copying + usize::from(copies)));
     }
     if let Some(chain) = chain_of(value) {
         let nodes = parameters::value_nodes(&chain);
@@ -1026,9 +1033,10 @@ pub fn resolved_row_realization(
         if binary && matches!(operator, Some("/" | "%")) {
             // PostgreSQL's float8 `/` and the exact remainder fail what they cannot give; a
             // MySQL `/` stands under its guard, and a MySQL `%` in its cell.
-            let carried = (operands.iter()).all(|item| _float_carrier(item, Some(family), false))
-                && (family == "postgres"
-                    || operator == Some("/") && operands.iter().all(|item| !item.binding));
+            let postgres = family == "postgres";
+            let carried = (operands.iter())
+                .all(|item| _float_carrier(item, Some(family), postgres))
+                && (postgres || operator == Some("/") && operands.iter().all(|item| !item.binding));
             if !remainder && !carried {
                 return Err("float division or remainder");
             }
@@ -1064,7 +1072,7 @@ pub fn resolved_row_realization(
                     })
                     && operands
                         .iter()
-                        .all(|item| _float_carrier(item, Some("postgres"), false));
+                        .all(|item| _float_carrier(item, Some("postgres"), true));
                 let mysql = family == "mysql"
                     && mysql_float
                     && (if unary {

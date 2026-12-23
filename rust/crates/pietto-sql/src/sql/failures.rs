@@ -3,13 +3,17 @@
 //! server's error.
 //!
 //! PostgreSQL casts the text to a type that cannot read it. It computes a cast of a literal while
-//! it plans, so the text comes from a subquery, `(SELECT 'text')`. DuckDB has `error()`. MySQL has
+//! it plans, so the text comes from a subquery, `(SELECT 'text')`, or is joined to a part of the
+//! operands. DuckDB has `error()`. MySQL has
 //! no error of its own text outside a routine: [`mysql_raise`] and [`MYSQL_DATE_RAISE`].
 
 #![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
 /// `date_out_of_range`.
 pub const DATE_OUT_OF_RANGE: &str = "Pietto Date out of range: the result is outside 1000-01-01 to 9999-12-31; filter the rows first";
+
+/// `lpad_result_limit_exceeded`, of a text that a PostgreSQL database cannot hold.
+pub const LPAD_RESULT_LIMIT: &str = "Pietto lpad result limit exceeded: the width is above 268435454 characters; use a smaller width";
 
 /// A Float product or quotient that rounds to zero, and an Int sum outside signed 64 bits.
 pub const MYSQL_FLOAT_UNDERFLOW: u8 = 1;
