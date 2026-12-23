@@ -1474,14 +1474,18 @@ _PAD_GUARD = (
 )
 
 
-def _pad_item(tmp_path, item, target="mysql"):
-    """The emission of one selected `p` and the SQL of its value."""
+def _pad_document(tmp_path, item, target="mysql"):
+    """The emission of one selected `p`, verified or refused."""
     _, data = emit(
         tmp_path, target, f"query result:\n    from rows\n    select p = {item}\n"
     )
-    document = json.loads(data)
-    if document["status"] != "VERIFIED":
-        return document, None
+    return json.loads(data)
+
+
+def _pad_item(tmp_path, item, target="mysql"):
+    """The verified emission of one selected `p` and the SQL of its value."""
+    document = _pad_document(tmp_path, item, target)
+    assert document["status"] == "VERIFIED", document
     rest = document["sql"].split("*/ " if target == "mysql" else "SELECT ", 1)[1]
     return document, rest.split(" AS `p` FROM " if target == "mysql" else ' AS "p"')[0]
 
@@ -1574,7 +1578,7 @@ def test_mysql_project_reads_a_text_wider_than_a_varchar(tmp_path, item, refusal
     # A route checks the last four against the server's packet by the bound of
     # their result, which this text passes; a narrower one reads it by substr().
     for width, expected in ((16384, None), (16777216, None), (16777217, refusal)):
-        document, _ = _pad_item(
+        document = _pad_document(
             tmp_path / str(width), item.format(f'lpad(text, {width}, "0")')
         )
         if item.startswith("concat") and width > 16384:
@@ -1590,12 +1594,12 @@ def test_mysql_project_nested_lpad_grows_by_one_table_a_level(tmp_path):
     # level, up to the 64 that a MySQL statement nests here.
     def nested(levels):
         item = "lpad(" * levels + "text" + ', 5, "0")' * levels
-        return _pad_item(tmp_path / str(levels), item)
+        return tmp_path / str(levels), item
 
-    lengths = [len(nested(levels)[1]) for levels in (2, 3, 4)]
+    lengths = [len(_pad_item(*nested(levels))[1]) for levels in (2, 3, 4)]
     assert lengths[1] - lengths[0] == lengths[2] - lengths[1]
-    assert nested(32)[1].count("AS `pad`") == 31
-    document, _ = nested(33)
+    assert _pad_item(*nested(32))[1].count("AS `pad`") == 31
+    document = _pad_document(*nested(33))
     assert [
         (blocker["code"], blocker["subject"]["detail"])
         for blocker in document.get("blockers", [])
