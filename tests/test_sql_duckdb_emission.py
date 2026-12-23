@@ -2193,7 +2193,7 @@ TYPED_REFUSALS = {
             ("decimal_scale_beyond_38", "big > 0.00000000001"),
         )
     },
-    # A select takes year(day); the where of a single query takes no call but a Bool one.
+    # A select takes year(day); the where of a one-stage query takes no call but a Bool one.
     "calendar_call_in_a_where": ("where year(day) == 2024", "", FILTER),
     "calendar_call_as_an_order_key": (
         "select:\n        id\n    order by year(day)",
@@ -2267,19 +2267,40 @@ def test_typed_forms_beyond_the_route_are_refused(tmp_path: Path, case: str) -> 
     assert (status, blockers(document)) == ("BLOCKED", expected)
 
 
-def test_a_where_over_an_earlier_table_takes_the_calendar_calls_of_a_select(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    ("body", "column"),
+    [
+        pytest.param(
+            "table days:\n    from orders\n    select id, day\n\n"
+            "table result:\n    from days\n    where {} == 1\n    select id\n",
+            "e",
+            id="over_an_earlier_table",
+        ),
+        # Emitted by itself, `days` is refused: `calendar_call_in_a_where` above.
+        pytest.param(
+            "table days:\n    from orders\n    where {} == 1\n    select id\n\n"
+            "table result:\n    from days\n    select id\n",
+            "c",
+            id="in_an_earlier_table",
+        ),
+        pytest.param(
+            "table result:\n    from orders\n    where {} == 1\n    select:\n"
+            "        id\n        n = row_number() window(order by id)\n",
+            "c",
+            id="beside_a_window",
+        ),
+    ],
+)
+def test_a_where_of_several_stages_takes_the_calendar_calls_of_a_select(
+    tmp_path: Path, body: str, column: str
 ) -> None:
     documents = {}
     for call in ("year(day)", "quarter(day)"):
-        body = (
-            "table days:\n    from orders\n    select id, day\n\n"
-            f"table result:\n    from days\n    where {call} == 1\n    select id\n"
-        )
-        documents[call] = emit(_typed(tmp_path / call[:4], body), body)
+        text = body.format(call)
+        documents[call] = emit(_typed(tmp_path / call[:4], text), text)
     status, document = documents["year(day)"]
     assert status == "VERIFIED", document
-    assert ' WHERE (year("e' in document["sql"]
+    assert f' WHERE (year("{column}' in document["sql"]
     # A call that no select takes is refused there too.
     status, document = documents["quarter(day)"]
     assert (status, blockers(document)) == (

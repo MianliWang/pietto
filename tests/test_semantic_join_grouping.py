@@ -5654,6 +5654,23 @@ _LINES_WITHOUT_ORDER = (
         ),
         pytest.param(
             _LINES_WITHOUT_ORDER
+            + "    left join payments on payments.id == orders.id\n"
+            "    left join customers on customers.id == payments.id\n",
+            ("orders",),
+            "sum(customers.region)",
+            "repeated by JOIN orders",
+            id="of_an_input_that_determines_it_through_another",
+        ),
+        pytest.param(
+            "    from lines\n    left join orders on orders.id == 3\n"
+            "    left join payments on payments.order_id == lines.order_id\n",
+            ("orders",),
+            "count(payments.paid)",
+            "repeated by JOIN orders and JOIN payments",
+            id="beside_one_whose_on_reads_no_earlier_input",
+        ),
+        pytest.param(
+            _LINES_WITHOUT_ORDER
             + "    left join payments on payments.order_id == orders.customer_id "
             "or payments.channel == 3\n",
             ("orders",),

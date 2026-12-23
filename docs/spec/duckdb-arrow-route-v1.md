@@ -276,8 +276,10 @@ are refused before DuckDB can choose a common type.
   `filter_predicate_not_admitted`, as an `order by` key
   `order_key_not_admitted` and in a JOIN `on` `query_shape_not_admitted`. The
   last three hold for the calendar calls that a `select` takes too, such as
-  `year`, but for a `where` over an earlier table or query, which takes them
-  (`where year(day) == 2024`).
+  `year`, but a `where` takes them (`where year(day) == 2024`) in a statement
+  built in [multiple stages](#multiple-stages), such as one with a window or one
+  that reads an earlier table or query, there in the `where` of that table too.
+  Emitted by itself, a table that one stage writes refuses it.
   `add_months(day, n)` shifts by an integral
   number of calendar months and clamps the day at month end. DuckDB's own
   dates go on past both ends of Pietto's, so a check, whose `error()` message

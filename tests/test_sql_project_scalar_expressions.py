@@ -1019,6 +1019,49 @@ def test_mysql_compares_no_texts_past_a_varchar_in_intersect_and_except(
     ] == ([] if admitted else [("PIE-B1003", "set_text_width_limit_exceeded")])
 
 
+@pytest.mark.parametrize("operation", ["union all", "union distinct", "except all"])
+@pytest.mark.parametrize(
+    ("other", "varchar"),
+    [
+        ("varchar", True),
+        ("char", True),
+        ('concat("x", "y")', True),
+        ("substr(replace(long, long, long), 1, 5)", True),
+        ('"x"', False),
+        ("text", False),
+    ],
+)
+def test_a_mysql_union_takes_a_long_text_beside_a_short_one_that_is_no_varchar(
+    tmp_path, operation, other, varchar
+):
+    """The storage decides, not the length: each other text here is short."""
+    columns = {
+        "long": probe.text_column("my_varchar", length=250, most=250),
+        "varchar": probe.text_column("my_varchar", length=8),
+        "char": probe.text_column("my_char", length=8),
+        "text": probe.text_column("my_text", length=65535),
+    }
+    _, data = probe.temporal_case(
+        tmp_path,
+        "mysql",
+        f"    {operation} one, two\n\n"
+        "table one:\n    from rows\n    select item = replace(long, long, long)\n\n"
+        f"table two:\n    from rows\n    select item = {other}\n",
+        fields=[(name, "Text", False) for name in columns],
+        representations=columns,
+    )
+    document = json.loads(data)
+    refusal = []
+    if varchar:
+        refusal = [("PIE-B1002", "set_column_storage_mismatch")]
+    elif operation == "except all":
+        refusal = [("PIE-B1003", "set_text_width_limit_exceeded")]
+    assert [
+        (b["code"], b["subject"]["detail"]) for b in document.get("blockers", ())
+    ] == refusal
+    assert document["status"] == ("BLOCKED" if refusal else "VERIFIED")
+
+
 def test_a_mysql_concat_past_its_packet_is_refused(tmp_path):
     document = mysql_text(tmp_path, "concat(replace(text, text, text), text)", 4096)
     assert [(b["code"], b["subject"]["detail"]) for b in document["blockers"]] == [
