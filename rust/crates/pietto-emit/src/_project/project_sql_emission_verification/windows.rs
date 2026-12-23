@@ -96,8 +96,8 @@ pub fn _window_result_realization(
     )
 }
 
-/// The origin class of a window value read: `aggregate`, `literal`, `field`, `window` or
-/// `unsupported`.
+/// The origin class of a window value read: `aggregate`, `literal`, `field`, `window`,
+/// `computed` or `unsupported`.
 fn _window_origin(read: &StageColumn) -> &'static str {
     use pietto_plan::py::SQLAnchorOrSQLUnary as Signed;
     if let Some(aggregate) = &read.aggregate {
@@ -129,6 +129,7 @@ fn _window_origin(read: &StageColumn) -> &'static str {
     match (&read.field, &read.window) {
         (Some(_), None) => "field",
         (None, Some(_)) => "window",
+        (None, None) => "computed",
         _ => "unsupported",
     }
 }
@@ -151,7 +152,14 @@ pub fn resolved_window_value_result(
         return Err("window value result logical type");
     }
     if family == "mysql" && tag == "Bool" {
-        return Err("MySQL Bool window value result outside Phase66");
+        // A computed Bool, whatever the storage of the value.
+        return Ok(Realization::new(
+            tag,
+            dict(&[("kind", "my_signed_bool")]),
+            nullable,
+            dict(&[("kind", "bool01")]),
+            None,
+        ));
     }
     if tag == "Text" {
         let width = windowing::text_default_width(default, family);
@@ -313,12 +321,12 @@ pub fn resolved_window_integer_result(
             .expect("a reviewed width")
             .1
     } else {
+        let signed = kind_in(&[("my_signed_int", 20)]);
         let display = match origin {
-            "aggregate" => {
-                kind_in(_MYSQL_FIELD_DISPLAY).or_else(|| kind_in(&[("my_signed_int", 20)]))
+            "aggregate" | "field" | "window" | "computed" => {
+                kind_in(_MYSQL_FIELD_DISPLAY).or(signed)
             }
-            "literal" => kind_in(&[("my_signed_int", 21)]),
-            "field" | "window" => kind_in(_MYSQL_FIELD_DISPLAY),
+            "literal" => signed.map(|_| 21),
             _ => None,
         };
         let Some(mut display) = display else {
@@ -332,7 +340,14 @@ pub fn resolved_window_integer_result(
             }
             display = display.max(number.to_string().len() as i64 + 1);
         }
-        if display < 10 { "my_int" } else { "my_bigint" }
+        match origin {
+            // The window value of a computed Int, a VALUES column's too, is a computed Int, of a
+            // type that MySQL picks.
+            "computed" => "my_signed_int",
+            "field" | "window" if signed.is_some() => "my_signed_int",
+            _ if display < 10 => "my_int",
+            _ => "my_bigint",
+        }
     };
     let storage = dict(&[("kind", storage)]);
     let limits = rows::signed_range(&storage);

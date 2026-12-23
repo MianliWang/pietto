@@ -877,7 +877,9 @@ which has no `argument_cast` ([why](../language.md#windows)). For signed integer
 the argument to DOUBLE. A `sum` window computes the exact frame sum in
 an inner SELECT. The outer SELECT checks both bounds before returning
 a signed result. Its guard uses `frame_guard_open`, `frame_guard_high`,
-`frame_guard_low` and `frame_guard_close` on that window.
+`frame_guard_low` and `frame_guard_close` on that window. MySQL writes a
+`GROUPS` frame without an offset as `RANGE`, so its `window_frame_unit` token
+is `RANGE BETWEEN `.
 
 A `Text` result column that reads a source column gives the storage of the
 target's text values, whatever [the column's own](../project-package.md#text-storages)
@@ -1019,7 +1021,10 @@ no row, as every row is NULL.
 On MySQL a computed `Bool` GROUP BY key or SELECT DISTINCT column
 (`a == b`, `same_value(a, b)`) arrives as a 4-byte `INT` (protocol LONG)
 although its declared storage is `my_signed_bool`; its values stay 0, 1 or
-NULL, and Pietto's reader accepts it.
+NULL, and Pietto's reader accepts it. A MySQL `lag`, `lead`, `first_value`,
+`last_value` or `nth_value` of a `Bool` has the storage `my_signed_bool`, and
+one of an `Int` that another relation computes (`my_signed_int`) stays a
+`my_signed_int`; MySQL sends either as an `INT` or a `BIGINT`.
 
 `pietto.sql-emission.v1` stays frozen. Only a `VERIFIED` document whose
 selected query declares header parameters is tagged

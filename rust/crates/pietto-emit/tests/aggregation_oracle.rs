@@ -244,6 +244,46 @@ pub(crate) fn float_set(kind: SetOperationKind, inputs: &[&Realization]) -> Opti
     })
 }
 
+// MySQL has gained the window values of a Bool and of a computed Int since the
+// dump. The latter keep the bounds that the dump holds for a grouped value.
+pub(crate) fn opened_window_value(
+    r: &Realization,
+    origin: &str,
+    default: Option<&str>,
+    nullable: &BoolOrStr,
+) -> Option<Realization> {
+    let storage = |kind| rows::dict(&[("kind", kind)]);
+    if r.tag == "Bool" {
+        let domain = rows::dict(&[("kind", "bool01")]);
+        let nullable = BoolOrStr::Bool(*nullable != BoolOrStr::Bool(false));
+        return Some(Realization::new(
+            "Bool",
+            storage("my_signed_bool"),
+            nullable,
+            domain,
+            None,
+        ));
+    }
+    let kind = r.storage.get("kind").map(text);
+    let computed = matches!(
+        (origin, kind.as_deref()),
+        (
+            "computed",
+            Some("my_smallint" | "my_int" | "my_bigint" | "my_signed_int")
+        ) | ("field" | "window", Some("my_signed_int"))
+    );
+    if r.tag != "Int" || !computed {
+        return None;
+    }
+    let mut wide = r.clone();
+    wide.storage = storage("my_signed_int");
+    let retained = ("Int".to_owned(), nullable.clone());
+    let (grouped, _) = win::resolved_value_result("mysql", &wide, "aggregate", default, &retained);
+    let mut result = Realization::clone(&*grouped?);
+    result.storage = wide.storage;
+    Some(result)
+}
+
 // The historical oracle supplied a whole-query pairing bit even for invalid
 // low-level inputs. Re-evaluate the affected domains independently of that bit.
 fn mysql_aggregate_expected(
@@ -366,6 +406,10 @@ fn mysql_aggregate_expected(
                 return None;
             }
             let value = get(index)?;
+            // A window counts a Text or Bool as the grouped count does since the dump.
+            if args[1] == s("count") && matches!(value.tag.as_str(), "Text" | "Bool") {
+                return Some(problem(agg::group_key_problem(value, false, false)));
+            }
             let pg = args[0] == s("postgres")
                 && value.tag == "Float"
                 && value.storage.get("kind") == Some(&s("pg_float8"))
@@ -402,6 +446,43 @@ fn mysql_aggregate_expected(
                     Some("my_int" | "my_bigint" | "my_smallint" | "my_signed_int")
                 );
             invalid.then(|| Value::Array(vec![s("PIE-B1004"), s("avg_range_proof_missing")]))
+        }
+        "resolved_value_result" | "resolved_integer_value_result" | "window_result_realization"
+            if args[0] == s("mysql")
+                && let Value::Array(answer) = old
+                && [
+                    "window_bool_result_not_admitted",
+                    "window_int_argument_not_admitted",
+                ]
+                .iter()
+                .any(|detail| answer[1] == Value::Array(vec![s("PIE-B1002"), s(detail)])) =>
+        {
+            // The window vectors' arguments read a column of no known origin.
+            let argument = |role| {
+                let found = items(&args[2])
+                    .iter()
+                    .find(|item| items(item)[0] == s(role));
+                found.map(items)
+            };
+            let (index, origin, default, kept) = if law == "window_result_realization" {
+                let default = argument("default").and_then(|item| opt_text(&item[2]));
+                let index = &argument("value")?[1];
+                (index, "computed".to_owned(), default, args.get(3))
+            } else {
+                let default = opt_text(&args[3]);
+                (&args[1], text(&args[2]), default, args.get(4))
+            };
+            let nullable = kept.map_or(BoolOrStr::Bool(true), |kept| nullable(&items(kept)[1]));
+            let result = opened_window_value(get(index)?, &origin, default.as_deref(), &nullable)?;
+            let result = if law == "resolved_integer_value_result" {
+                Value::Array(vec![
+                    encode_dict(&result.storage),
+                    encode_dict(&result.domain),
+                ])
+            } else {
+                encode(Some(&result))
+            };
+            Some(Value::Array(vec![result, Value::Null]))
         }
         "resolved_value_result" if args[0] == s("mysql") && items(&args[4])[0] == s("Text") => {
             invalid_mysql_default(get(&args[1])?, &args[3]).then(text_refusal)

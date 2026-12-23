@@ -117,11 +117,16 @@ impl RowBytes<'_> {
             if !specification.partitions.is_empty() || !specification.orders.is_empty() {
                 self.syn("window_frame_separator", reference, " ")?;
             }
-            let unit = windowing::UNIT_SPELLING
-                .iter()
-                .find(|(unit, _)| *unit == frame.unit)
-                .map(|(_, spelling)| *spelling)
-                .ok_or("KeyError: frame unit")?;
+            // Without an offset, MySQL's RANGE frame holds the rows of a GROUPS frame.
+            let unit = if self.family == "mysql" && frame.unit == "groups" {
+                "RANGE"
+            } else {
+                windowing::UNIT_SPELLING
+                    .iter()
+                    .find(|(unit, _)| *unit == frame.unit)
+                    .map(|(_, spelling)| *spelling)
+                    .ok_or("KeyError: frame unit")?
+            };
             self.syn("window_frame_unit", reference, &format!("{unit} BETWEEN "))?;
             self.syn("window_frame_start", reference, &frame.start.1)?;
             self.syn("window_frame_and", reference, " AND ")?;

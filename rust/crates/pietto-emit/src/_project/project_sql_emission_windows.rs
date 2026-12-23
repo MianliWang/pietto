@@ -139,7 +139,8 @@ pub const DEMAND_RULES: &[(&str, &str)] = &[
 pub const FRAME_UNIT_TARGETS: &[(&str, &[&str])] = &[
     ("rows", &["postgres", "mysql"]),
     ("range", &["postgres", "mysql"]),
-    ("groups", &["postgres"]),
+    // On MySQL only without an offset (`frame_problem`).
+    ("groups", &["postgres", "mysql"]),
 ];
 
 /// py: `_project/project_sql_emission_windows.py:106`
@@ -169,6 +170,18 @@ pub const OFFSET_BOUNDS: &[(&str, &str)] = &[
 /// py: `_project/project_sql_emission_windows.py:118`
 pub const UNIT_SPELLING: &[(&str, &str)] =
     &[("rows", "ROWS"), ("range", "RANGE"), ("groups", "GROUPS")];
+
+/// The SQL word of a frame's unit. MySQL has no GROUPS: a frame without an offset holds the same
+/// groups of peers as the RANGE frame of its bounds.
+pub fn unit_spelling(family: &str, unit: &str) -> Option<&'static str> {
+    let unit = match (family, unit) {
+        ("mysql", "groups") => "range",
+        _ => unit,
+    };
+    (UNIT_SPELLING.iter())
+        .find(|(name, _)| *name == unit)
+        .map(|(_, spelling)| *spelling)
+}
 
 /// py: `_project/project_sql_emission_windows.py:119`
 #[allow(non_snake_case)] // Python's table name (RS-6)
@@ -644,7 +657,12 @@ pub fn frame_problem(frame: Option<&WindowFrameSpec>, target: &str) -> Option<(S
     let Some((_, targets)) = FRAME_UNIT_TARGETS.iter().find(|(u, _)| *u == unit) else {
         return problem("PIE-B1003", "window_frame_unit_not_admitted");
     };
-    if !targets.contains(&target) {
+    let offset = [&frame.start, &frame.end]
+        .iter()
+        .any(|bound| OFFSET_BOUNDS.iter().any(|(kind, _)| *kind == bound.0));
+    if !targets.contains(&target)
+        || target == "mysql" && unit == "groups" && (offset || !rows::extended_expressions(target))
+    {
         return problem("PIE-B1003", &format!("window_frame_{unit}_not_admitted"));
     }
     match frame.exclusion {
@@ -1664,11 +1682,12 @@ pub fn argument_read_problem(
             );
         }
     }
-    if function == "count" && matches!(tag, Some("Text" | "Bool")) {
-        return problem(
-            "PIE-B1003",
-            &format!("{function}_argument_type_not_admitted"),
-        );
+    // `0.1.11` refused this window on MySQL, so R2 still refuses it.
+    if function == "count"
+        && matches!(tag, Some("Text" | "Bool"))
+        && !rows::extended_expressions(family)
+    {
+        return problem("PIE-B1003", "count_argument_type_not_admitted");
     }
     grouping::resolved_argument_problem(
         function,
@@ -2004,7 +2023,11 @@ pub fn resolved_value_result(
         return refuse("PIE-B1002", "internal_window_result_logical_type_drift");
     }
     if family == "mysql" && tag == "Bool" {
-        return refuse("PIE-B1002", "window_bool_result_not_admitted");
+        if !rows::extended_expressions(family) {
+            return refuse("PIE-B1002", "window_bool_result_not_admitted");
+        }
+        // MySQL returns the value of a TINYINT(1) or a computed Bool as an integer of its own.
+        return (Some(rows::_bool(family, &BoolOrStr::Bool(nullable))), None);
     }
     if tag == "Text" {
         let width = text_default_width(default, family);
@@ -2089,7 +2112,7 @@ pub fn integer_value_result(
 }
 
 /// py: `_project/project_sql_emission_windows.py:1356`: the existing materialization classes
-/// used by MySQL's width law.
+/// used by MySQL's width law; `computed` is a value that the read relation computes.
 pub fn integer_origin(read: &rows::StageColumn) -> &'static str {
     use pietto_plan::py::{SQLAnchorOrSQLUnary as AU, SQLNullOrSQLAnchorOrSQLUnary as C};
     if let Some(aggregate) = &read.aggregate {
@@ -2120,6 +2143,7 @@ pub fn integer_origin(read: &rows::StageColumn) -> &'static str {
     match (&read.field, &read.window) {
         (Some(_), None) => "field",
         (None, Some(_)) => "window",
+        (None, None) => "computed",
         _ => "unsupported",
     }
 }
@@ -2170,12 +2194,15 @@ pub fn resolved_integer_value_result(
     } else {
         let display_of =
             |table: &[(&str, i64)]| table.iter().find(|(k, _)| kind_is(k)).map(|(_, d)| *d);
+        let signed = kind_is("my_signed_int").then_some(20);
+        // A value that the read relation computes, a VALUES column, or an earlier window's
+        // value of either.
+        let computed = rows::extended_expressions(family)
+            && (origin == "computed" || matches!(origin, "field" | "window") && signed.is_some());
         let mut display = match origin {
-            "aggregate" => {
-                display_of(MYSQL_DISPLAY).or_else(|| kind_is("my_signed_int").then_some(20))
-            }
-            "literal" => kind_is("my_signed_int").then_some(21),
-            "field" | "window" => display_of(MYSQL_DISPLAY),
+            "literal" => signed.map(|_| 21),
+            "field" | "window" if !computed => display_of(MYSQL_DISPLAY),
+            _ if computed || origin == "aggregate" => display_of(MYSQL_DISPLAY).or(signed),
             _ => None,
         };
         let Some(mut shown) = display.take() else {
@@ -2189,7 +2216,11 @@ pub fn resolved_integer_value_result(
             }
             shown = shown.max(number.to_string().len() as i64 + 1);
         }
-        if shown < MYSQL_BIGINT_DISPLAY {
+        if computed {
+            // MySQL types this value by its expression or by the temporary table that holds it,
+            // so the result stays a computed Int.
+            "my_signed_int"
+        } else if shown < MYSQL_BIGINT_DISPLAY {
             "my_int"
         } else {
             "my_bigint"

@@ -8436,8 +8436,11 @@ offset first, for `count(x)` and `sum(x)` too, with PIE-B1003
 PIE-S2104 at `check`. A SQLite project writes a keyless `count()` window in
 the default frame only ([SQLite projects](#sqlite-projects)).
 MySQL project SQL emits `count()` with a partition or order key, and
-`count(x)` for a direct `Int`, `Float`, `Decimal`, `Date`, `Timestamp` or `UUID`
-field. `min(x)` and `max(x)` accept the same fields except `UUID`. Both
+`count(x)` for a direct field of each type that PostgreSQL project SQL counts:
+`Int`, `Float`, `Decimal`, `Text`, `Bool`, `Date`, `Timestamp` and `UUID`. It
+counts the rows of the frame whose `x` is not None, so a `False` and an empty
+text count. `min(x)` and `max(x)` accept a direct `Int`, `Float`, `Decimal`,
+`Date` or `Timestamp` field. Both
 PostgreSQL and MySQL retain the input precision and scale for a Decimal
 window extremum and the finite binary64 representation for a Float extremum.
 An empty frame gives zero for counts and NULL for extrema. MySQL may
@@ -8610,9 +8613,13 @@ never inherited from a named-window template. `check` accepts these forms, but
 unsupported backend combinations such as PostgreSQL/MySQL `IGNORE NULLS`,
 `FROM LAST`, MySQL GROUPS with an offset bound, MySQL EXCLUDE CURRENT ROW,
 GROUP or TIES, or the PostgreSQL EXCLUDE TIES frames below fail closed when SQL
-is emitted (project MySQL emission keeps its own GROUPS and EXCLUDE limits):
-single-file `emit-sql` reports `PIE-B1000`, and project SQL emission reports
-the table or query BLOCKED with `PIE-B1003`.
+is emitted: single-file `emit-sql` reports `PIE-B1000`, and project SQL
+emission reports the table or query BLOCKED with `PIE-B1003`.
+
+MySQL has no GROUPS frame. MySQL SQL of both modes writes a GROUPS frame whose
+bounds are `unbounded` or `current row` as the RANGE frame of the same bounds,
+which holds the same rows: without an offset both units take whole groups of
+peers.
 
 PostgreSQL 18.6 reads `first_value`, `last_value` and `nth_value` with EXCLUDE
 TIES as if every frame held the current row. Over a ROWS frame that leaves it

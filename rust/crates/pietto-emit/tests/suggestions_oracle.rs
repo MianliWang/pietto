@@ -60,6 +60,9 @@ fn blocker_suggestions_match_the_oracle() {
                     "count_distinct_tuple_not_admitted" => {
                         "For a MySQL distinct tuple use direct Int, Bool or binary-collated NO PAD Text fields. Check other tuples for PostgreSQL."
                     }
+                    "window_frame_groups_not_admitted" if family.as_deref() == Some("mysql") => {
+                        "MySQL emits a GROUPS frame whose bounds are unbounded or current row. Use such bounds, or check this window for PostgreSQL."
+                    }
                     "window_aggregate_not_admitted" => {
                         "For a MySQL sum or avg window use a direct signed Int field. Check this aggregate window for PostgreSQL."
                     }

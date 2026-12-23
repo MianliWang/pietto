@@ -7177,7 +7177,11 @@ pub fn derive_compiled_semantics(
                                     "unsupported"
                                 }
                             } else {
-                                argument.origin.as_str()
+                                match argument.origin.as_str() {
+                                    // The relation read computes it (a held parameter too).
+                                    "unsupported" | "parameter" => "computed",
+                                    origin => origin,
+                                }
                             };
                             port.resolved_value_result(
                                 family,
@@ -9044,7 +9048,11 @@ pub fn verify_compiled_semantics(
                                 "unsupported"
                             }
                         } else {
-                            argument.origin.as_str()
+                            match argument.origin.as_str() {
+                                // The relation read computes it (a held parameter too).
+                                "unsupported" | "parameter" => "computed",
+                                origin => origin,
+                            }
                         };
                         Some(
                             port.resolved_window_value_result(

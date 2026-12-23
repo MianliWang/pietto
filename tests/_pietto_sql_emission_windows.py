@@ -242,16 +242,13 @@ class _Windows(_State):
         _need(value is not None, "a window value result needs its own argument")
         assert value is not None
         tag = value["realization"]["tag"]
-        # B1: MySQL returns a Bool value's window result as an INT, which no
-        # reviewed storage describes, so no Phase66 document may publish one.
-        _need(
-            self.family != "mysql" or tag != "Bool",
-            "MySQL publishes no Bool window value result in Phase66",
-        )
         storage, domain = (
             value["realization"]["storage"],
             value["realization"]["domain"],
         )
+        if self.family == "mysql" and tag == "Bool":
+            # MySQL returns the value as an integer, as it returns a computed Bool.
+            storage = {"kind": "my_signed_bool"}
         proof = None
         if tag == "Int":
             storage, domain, proof = self.window_integer(value, literal)
@@ -277,7 +274,8 @@ class _Windows(_State):
         own literal type (int4, int8 beyond signed32). MySQL's result is INT
         below ten display characters of a source column or earlier window result
         (6, 11, 20 by field class) or of a d-digit default literal (d + 1), and
-        BIGINT from ten. Grouped results read materialized fields; literal
+        BIGINT from ten. The value of a computed Int stays a computed Int, whose
+        type MySQL picks. Grouped results read materialized fields; literal
         carriers retain their checked SIGNED anchor (display 21). A non-null
         default widens the interval to its least enclosure, never further.
         """
@@ -303,7 +301,7 @@ class _Windows(_State):
                 bits = max(bits, 32 if number < 1 << 31 else 64)
             result = {16: "pg_int2", 32: "pg_int4", 64: "pg_int8"}[bits]
         else:
-            origin = value.get("origin")
+            origin, computed = value.get("origin"), False
             fields = {"my_smallint": 6, "my_int": 11, "my_bigint": 20}
             if origin is not None and origin["role"] in {
                 "aggregate_result",
@@ -315,19 +313,24 @@ class _Windows(_State):
                 # its literal/native parameter and every unary sign.
                 display = 21 if kind == "my_signed_int" else None
             else:
-                reviewed = (
-                    value["field"] is not None
-                    and origin is None
-                    or value["field"] is None
-                    and origin is not None
-                    and origin["role"] == "window_result"
+                window = origin is not None and origin["role"] == "window_result"
+                reviewed = origin is None or value["field"] is None and window
+                display = (
+                    {**fields, "my_signed_int": 20}.get(kind) if reviewed else None
                 )
-                display = fields.get(kind) if reviewed else None
+                # Neither a field, a group nor a literal: the read relation computes
+                # it, or a window reads such a value.
+                computed = value["field"] is None and (
+                    not window or kind == "my_signed_int"
+                )
+                _need(computed or kind != "my_signed_int", "no field is computed")
             _need(display is not None, "a MySQL window value reads a reviewed carrier")
             assert display is not None
             if number is not None:
                 display = max(display, len(str(number)) + 1)
             result = "my_int" if display < 10 else "my_bigint"
+            if computed:
+                result = "my_signed_int"
         bits = SIGNED_BITS[result]
         _need(
             -(1 << (bits - 1)) <= low and high <= (1 << (bits - 1)) - 1,

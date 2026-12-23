@@ -1333,6 +1333,24 @@ release = "next"
 reason = "emit-sql --project --all whose selectors match no owner: the emission_selector error said No public project owner matches the supplied selectors., although a batch emits every module-level owner, exported or not; it now says No project owner matches the supplied selectors. (and, when --module names a module of a dependency package, the single-owner message that names that package). Exit 2, INPUT_REJECTED and the error kind are unchanged. compile_all_sql's docstring, which the pietto.compiler surface cell lists, said Compile every public table and query and now says Compile every module-level table and query, exported or not. A CLI error text and a docstring, not a diagnostic's text, so the difference is recorded under PL.150 (2). The pietto.compiler surface cell also lists compile_sql's and compile_all_sql's signatures, which gain the keyword rewrite_rules: str = 'off' after literal_policy (PL.161 (6) P88-3 A, lane p88-s1; alpha, docs/language.md Rewrite rules). It also lists lineage (T07, Q16b; alpha, docs/spec/lineage-v1.md) with the keywords project, module, uses and emission_contract (T08), and the module docstring's sentence about it. Each cell's stdout with the old texts and signatures put back equals its anchor."
 
 [[row]]
+id = "RG-K2W-1"
+category = "KNOWN_DIFFERENCE"
+between = "anchor~current"
+cells = [
+    "api.compiler::compile-all-sql::project/A_window_groups/exclude/mysql::E0",
+    "api.compiler::compile-sql::project/A_window_groups/exclude/mysql::E0",
+    "project.emit.bundle::compile-query-export::project/A_window_groups/exclude/mysql::E0",
+    "project.emit.mysql::all-json::project/A_window_groups/exclude/mysql::E0",
+    "project.emit.mysql::all-output::project/A_window_groups/exclude/mysql::E0",
+    "project.emit.mysql::json::project/A_window_groups/exclude/mysql::E0",
+    "project.emit.mysql::text::project/A_window_groups/exclude/mysql::E0",
+]
+match = { count = 7, ids_sha256 = "ceab214c60c5b0ce821df0e7193770d151850e9b5219e790af5212e81060cda6" }
+approved = { by = "lead", record = "c1 landing dispatch train4 2026-12-22: approved for the integration tree (lane completion K2w, b-k2w/register-draft.toml, b-k2w-check2/verdict.json; sheet v4, general rule A, owner 2026-12-22T03:54Z)" }
+reproducer = "tests/test_sql_emission_verification.py::test_mysql_refuses_a_groups_frame_with_an_exclusion_by_its_exclusion"
+reason = "A MySQL project writes a GROUPS frame without an offset as the RANGE frame of its bounds, so a GROUPS frame with EXCLUDE CURRENT ROW, GROUP or TIES is refused for its exclusion: PIE-B1003 window_frame_exclusion_not_admitted, where 0.2.3 named the unit, window_frame_groups_approved_non_support_on_mysql, with the suggestion of each word. The status, the code, the reason and the location are equal. RG-Q12-1, which renames the words, holds these cells too."
+
+[[row]]
 id = "RG-L2DEBTS-1"
 category = "R-REPAIR"
 between = "anchor~current"

@@ -3221,3 +3221,31 @@ its general rule on two-database differentials opens beside it.
   to fails by name.
 - A PostgreSQL project computes with a `percent_rank` or `cume_dist` result of
   another relation as with any finite `Float`.
+
+## Project windows that single files already emit, 2026-12-21
+
+The owner approved the recommendations of decision sheet v4 on the evening of
+2026-12-21 in Toronto (recorded 2026-12-22T03:54Z): "approve all your
+recommendations". This entry covers its question Q34, option A, and the three
+MySQL window forms that its first general rule lets the lead open.
+
+- `count(x)` over a window takes a `Text` or `Bool` field in PostgreSQL and
+  MySQL projects, as it does in a group and in a single file. It counts the
+  values that are not None ([Windows](language.md#windows)).
+- A MySQL project writes a GROUPS frame without an offset as the RANGE frame
+  of its bounds, as a single file does since 2026-10-27. A GROUPS offset and
+  an EXCLUDE other than NO OTHERS stay refused on MySQL (Phase66 R15).
+- A MySQL project emits `lag`, `lead`, `first_value`, `last_value` and
+  `nth_value` of a `Bool`, and of an `Int` that another relation computes.
+  Phase66 left both out of its scope, and no decision refused them. MySQL
+  sends such a value as an `INT` or a `BIGINT`, so its storage is that of a
+  computed `Bool` or `Int`.
+- Each form opened after a comparison of both databases whose clauses, data
+  and MySQL settings were written down before it ran. No result differed once
+  PostgreSQL put NULL where MySQL puts it in a window's order: the language
+  leaves that place to the target.
+- MySQL R2 keeps refusing the forms that open here (D77.67).
+
+For these forms it replaces the `Int` domain of D77.11 and the paired cells
+and the owner's answer that D77.21, D77.24 and D77.29 ask for. Their text
+stays as it was written. `Float` window keys are decided apart (Q31).

@@ -2013,9 +2013,11 @@ one argument.
 MySQL projects emit `COUNT(DISTINCT a, b, ...)` for a tuple of direct signed
 `Int` and `Bool` fields and text fields of `VARCHAR` and `CHAR` columns. Text uses `utf8mb4_0900_bin` with
 NO PAD. A tuple containing a NULL is skipped. Windows support `count()`
-with a partition or order key and `count` over `Int`, `Date`, `Timestamp`
-and `UUID` fields. Window `min` and `max` support `Int`, `Date` and
-`Timestamp` fields. A narrow integer extremum is cast to `SIGNED`.
+with a partition or order key and `count` over `Int`, `Float`, `Decimal`,
+`Text`, `Bool`, `Date`, `Timestamp` and `UUID` fields. Window `min` and `max`
+support `Int`, `Float`, `Decimal`, `Date` and `Timestamp` fields. A narrow
+integer extremum is cast to `SIGNED`. [Windows](language.md#windows) states
+their results.
 
 PostgreSQL projects also emit signed-`Int` `/` and `%`, same-type `Float`
 `/` and exact binary64 `%`, and a static `Text` literal default of `lag` or

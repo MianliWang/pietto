@@ -2063,8 +2063,7 @@ def test_a_window_value_of_a_shape_field_blocks_as_any_window_of_its_source(
 def test_a_window_of_a_join_relation_computed_column_emits(tmp_path, target):
     """A later relation's `last_value` and `lag` of a JOIN relation's computed
     columns, `v = r.id + 1` and `w = k + 1` with `k = r.id`, emit verified
-    PostgreSQL; MySQL blocks the integer window result, as for any computed
-    integer value. Before, `check --project` refused both windows with
+    SQL. Before, `check --project` refused both windows with
     PIE-S2104 `value type must be concrete`."""
     window = "window(order by id)\n"
     item = probe.join_witness(
@@ -2093,37 +2092,30 @@ def test_a_window_of_a_join_relation_computed_column_emits(tmp_path, target):
     )
     published = public(outcome)
 
-    if target == "mysql":
-        assert (published["status"], published["diagnostics"]) == ("BLOCKED", [])
-        assert [
-            (b["code"], b["subject"]["detail"], b["location"]["line"])
-            for b in published["blockers"]
-        ] == [
-            (
-                "PIE-B1002",
-                "window_int_argument_not_admitted",
-                # The `last = last_value(v) ...` line of the query.
-                19,
-            )
-        ]
-        return
     assert published["status"] == "VERIFIED"
-    assert published["sql"] == (
-        'WITH "p0" ("c0", "c1", "c2", "c3") AS (SELECT "m0"."order.id" AS "c0", '
-        '"m0"."key value" AS "c1", "m1"."order.id" AS "c2", "m1"."key value" AS '
-        '"c3" FROM "public"."phase66 lhs é" AS "m0" INNER JOIN "public"."phase66 '
-        'rhs é" AS "m1" ON ("m0"."key value" = "m1"."key value")), "p1" ("c0", '
-        '"c1", "c2", "c3", "c4") AS (SELECT "t0"."c0" AS "c0", "t0"."c1" AS "c1", '
-        '"t0"."c2" AS "c2", "t0"."c3" AS "c3", "t0"."c2" AS "c4" FROM "p0" AS '
-        '"t0"), "p2" ("c0", "c1", "c2") AS (SELECT "t1"."c0" AS "c0", ("t1"."c2" '
-        '+ CAST(1 AS pg_catalog.int8)) AS "c1", ("t1"."c4" + CAST(1 AS '
-        'pg_catalog.int8)) AS "c2" FROM "p1" AS "t1"), "p3" ("c0", "c1", "c2", '
-        '"c3", "c4") AS (SELECT "s2"."c0" AS "c0", "s2"."c1" AS "c1", "s2"."c2" AS '
-        '"c2", LAST_VALUE("s2"."c1") OVER (ORDER BY "s2"."c0" ASC RANGE BETWEEN '
-        'UNBOUNDED PRECEDING AND CURRENT ROW) AS "c3", LAG("s2"."c2") OVER (ORDER '
-        'BY "s2"."c0" ASC) AS "c4" FROM "p2" AS "s2") SELECT "t3"."c0" AS "id", '
-        '"t3"."c3" AS "last", "t3"."c4" AS "previous" FROM "p3" AS "t3"'
-    )
+    if target == "mysql":
+        # MySQL types the value of a computed Int, so each result stays one.
+        assert [
+            c["representation"]["storage"]["kind"] for c in published["columns"]
+        ] == ["my_int", "my_signed_int", "my_signed_int"]
+        assert "LAST_VALUE(`s2`.`c1`) OVER (" in published["sql"]
+    else:
+        assert published["sql"] == (
+            'WITH "p0" ("c0", "c1", "c2", "c3") AS (SELECT "m0"."order.id" AS "c0", '
+            '"m0"."key value" AS "c1", "m1"."order.id" AS "c2", "m1"."key value" AS '
+            '"c3" FROM "public"."phase66 lhs é" AS "m0" INNER JOIN "public"."phase66 '
+            'rhs é" AS "m1" ON ("m0"."key value" = "m1"."key value")), "p1" ("c0", '
+            '"c1", "c2", "c3", "c4") AS (SELECT "t0"."c0" AS "c0", "t0"."c1" AS "c1", '
+            '"t0"."c2" AS "c2", "t0"."c3" AS "c3", "t0"."c2" AS "c4" FROM "p0" AS '
+            '"t0"), "p2" ("c0", "c1", "c2") AS (SELECT "t1"."c0" AS "c0", ("t1"."c2" '
+            '+ CAST(1 AS pg_catalog.int8)) AS "c1", ("t1"."c4" + CAST(1 AS '
+            'pg_catalog.int8)) AS "c2" FROM "p1" AS "t1"), "p3" ("c0", "c1", "c2", '
+            '"c3", "c4") AS (SELECT "s2"."c0" AS "c0", "s2"."c1" AS "c1", "s2"."c2" AS '
+            '"c2", LAST_VALUE("s2"."c1") OVER (ORDER BY "s2"."c0" ASC RANGE BETWEEN '
+            'UNBOUNDED PRECEDING AND CURRENT ROW) AS "c3", LAG("s2"."c2") OVER (ORDER '
+            'BY "s2"."c0" ASC) AS "c4" FROM "p2" AS "s2") SELECT "t3"."c0" AS "id", '
+            '"t3"."c3" AS "last", "t3"."c4" AS "previous" FROM "p3" AS "t3"'
+        )
     assert [
         (column["label"], column["logical_type"]["name"], column["nullable"])
         for column in published["columns"]

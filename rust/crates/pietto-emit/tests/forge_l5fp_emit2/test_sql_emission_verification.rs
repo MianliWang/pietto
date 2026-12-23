@@ -13,6 +13,7 @@ use pietto_emit::_project::project_sql_emission_ast::{
 use pietto_emit::_project::project_sql_emission_inspection::{
     InspectionArtifact, InspectionRequest, inspect_project_sql_emission,
 };
+use pietto_emit::_project::project_sql_emission_paired::closed;
 use pietto_emit::_project::project_sql_emission_rendering::render_row_sql;
 use pietto_emit::_project::project_sql_emission_rows::{Dict, Realization, RowValue, StageColumn};
 use pietto_emit::_project::project_sql_emission_verification::{
@@ -956,7 +957,6 @@ fn test_the_walk_refuses_an_unreviewed_mysql_carrier_class() {
     };
     let blocked = Some((ORIGIN_BLOCKED.0.to_owned(), ORIGIN_BLOCKED.1.to_owned()));
     for (name, read) in [
-        ("none", origin_read(&real.read, "my_int", &[])),
         ("aggregate", with_aggregate),
         ("literal", with_literal),
         ("field and window", both),
@@ -971,14 +971,38 @@ fn test_the_walk_refuses_an_unreviewed_mysql_carrier_class() {
             "{name}"
         );
     }
-    let field_only = origin_read(&real.read, "my_signed_int", &["field"]);
+    // A value that the read relation computes, a VALUES column (the compiled query's field of
+    // that storage) and a window over either stay a computed Int;
+    // R2's profile keeps the refusal.
     let window_only = StageColumn {
         window: window.window.clone(),
         ..origin_read(&real.read, "my_signed_int", &[])
     };
-    for (name, read) in [("field", field_only), ("window", window_only)] {
+    for (name, read) in [
+        ("computed", origin_read(&real.read, "my_int", &[])),
+        (
+            "computed signed",
+            origin_read(&real.read, "my_signed_int", &[]),
+        ),
+        (
+            "values",
+            origin_read(&real.read, "my_signed_int", &["field"]),
+        ),
+        ("window", window_only),
+    ] {
+        let expected = (storage("my_signed_int"), int_domain("3", "7"));
         assert_eq!(
             integer_value_result("mysql", &read, None),
+            (Some(expected.clone()), None),
+            "{name}"
+        );
+        assert_eq!(
+            _window_integer_result("mysql", &read, None),
+            Ok(expected),
+            "{name}"
+        );
+        assert_eq!(
+            closed(|| integer_value_result("mysql", &read, None)),
             (None, blocked.clone()),
             "{name}"
         );

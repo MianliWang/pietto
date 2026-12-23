@@ -149,6 +149,109 @@ def test_mysql_join_frame_and_statistics_replay(tmp_path, variant, policy):
     _assert_replays(tmp_path, "query", "result", policy)
 
 
+# How a relation comes by the Int `v` that a later window reads.
+_COMPUTED = {
+    "expression": "table read:\n    from rows\n    select id, v = id % 7\n",
+    "scalar read": "table top:\n    from rows\n    select h = max(id)\n"
+    "table read:\n    from rows\n    select id, v = scalar top.h\n",
+    "text length": "table read:\n    from rows\n    select id, v = len(text)\n",
+    "union": "table left:\n    from rows\n    select id, v = id\n"
+    "table right:\n    from rows\n    select id, v = id % 7\n"
+    "table read:\n    union all left, right\n",
+    "values": "table read:\n    values(id: Int, v: Int | None):\n"
+    "        1, 2\n        2, None\n",
+    "window sum": "table read:\n    from rows\n    select:\n        id\n"
+    "        v = sum(id) window(partition by flag)\n",
+}
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+@pytest.mark.parametrize("read", _COMPUTED)
+def test_a_window_over_a_computed_int_replays(tmp_path, target, read):
+    import _pietto_sql_emission as probe
+
+    body = (
+        _COMPUTED[read]
+        + """table once:
+    from read
+    select:
+        id
+        w = lag(v) window(order by id)
+query result:
+    from once
+    select:
+        id
+        x = last_value(w) window(order by id)
+"""
+    )
+    item = probe.parameterized_fixture(target, body)
+    probe.write_case(tmp_path, item["source"])
+    (tmp_path / "contract.json").write_text(item["contract"], encoding="utf-8")
+    _assert_replays(tmp_path, "query", "result", "preserve", target)
+
+
+@pytest.mark.parametrize("policy", ("preserve", "bind-safe"))
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+@pytest.mark.parametrize("optional", ("", " | None"))
+def test_a_window_over_a_parameter_that_a_let_holds_replays(
+    tmp_path, target, optional, policy
+):
+    import _pietto_sql_emission as probe
+
+    body = f"""query result(step: Int{optional}):
+    let read:
+        from rows
+        select:
+            id
+            v = step
+    let once:
+        from read
+        select:
+            id
+            v
+            w = lag(v) window(order by id)
+    from once
+    select:
+        id
+        first = first_value(v) window(order by id)
+        last = last_value(w) window(order by id)
+        after = lead(v, 1, 7) window(order by id)
+        second = nth_value(v, 2) window(order by id)
+    qualify lag(v) window(order by id) is not None
+"""
+    item = probe.parameterized_fixture(target, body)
+    probe.write_case(tmp_path, item["source"])
+    (tmp_path / "contract.json").write_text(item["contract"], encoding="utf-8")
+    _assert_replays(tmp_path, "query", "result", policy, target)
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+def test_text_and_bool_windows_and_group_frames_replay(tmp_path, target):
+    import _pietto_sql_emission as probe
+
+    body = """table read:
+    from rows
+    select:
+        id
+        flag
+        text
+        tested = id > 0
+        before = lag(flag) window(order by id)
+query result:
+    from read
+    select:
+        id
+        texts = count(text) window(order by flag groups current row)
+        flags = count(before) window(partition by text)
+        first = first_value(tested) window(order by id)
+        again = lead(before) window(order by id)
+"""
+    item = probe.parameterized_fixture(target, body)
+    probe.write_case(tmp_path, item["source"])
+    (tmp_path / "contract.json").write_text(item["contract"], encoding="utf-8")
+    _assert_replays(tmp_path, "query", "result", "preserve", target)
+
+
 def test_mysql_average_of_an_integer_replays(tmp_path):
     import _pietto_sql_emission as probe
 

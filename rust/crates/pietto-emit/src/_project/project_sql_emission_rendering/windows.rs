@@ -51,10 +51,7 @@ pub fn _window_specification(
         if !specification.partitions.is_empty() || !specification.orders.is_empty() {
             w.syntax(" ", "window_frame_separator", reference)?;
         }
-        let unit = windowing::UNIT_SPELLING
-            .iter()
-            .find(|(unit, _)| *unit == frame.unit)
-            .map(|(_, spelling)| *spelling)
+        let unit = windowing::unit_spelling(w.family(), &frame.unit)
             .ok_or_else(|| unrenderable("window frame unit"))?;
         w.syntax(&format!("{unit} BETWEEN "), "window_frame_unit", reference)?;
         w.syntax(&frame.start.1, "window_frame_start", reference)?;

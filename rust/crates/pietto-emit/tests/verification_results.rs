@@ -358,6 +358,28 @@ fn run(variable: &str, name: &str) {
         {
             assert_eq!(found, Err("window Text default"), "{line}");
             equal += 1;
+        } else if text(name).starts_with("resolved_window_")
+            && (line.contains("MySQL Bool window value result outside Phase66")
+                || line.contains("MySQL window value carrier outside the reviewed classes"))
+            && let Some(result) = crate::aggregation_oracle::opened_window_value(
+                r(&args[1]),
+                &text(&args[2]),
+                optional(&args[3]).as_deref(),
+                &args
+                    .get(4)
+                    .map_or(BoolOrStr::Bool(true), |kept| retained(kept).1),
+            )
+        {
+            let answer = if text(name) == "resolved_window_value_result" {
+                encode(&result)
+            } else {
+                Value::Array(vec![
+                    dict_value(&result.storage),
+                    dict_value(&result.domain),
+                ])
+            };
+            assert_eq!(found, Ok(answer), "{line}");
+            equal += 1;
         } else if text(name) == "resolved_set_column_realization"
             && field(expected, "message") == Some(&s("set comparison domain"))
             && let inputs = items(&args[3]).iter().map(r).collect::<Vec<_>>()

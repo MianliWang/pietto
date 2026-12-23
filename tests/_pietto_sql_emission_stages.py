@@ -1387,7 +1387,7 @@ class _Stages(_State):
                     field_value = value["realization"]
                     tag = field_value["tag"]
                     _need(
-                        tag == "Int"
+                        tag in {"Int", "Text", "Bool"}
                         and function == "count"
                         or tag in {"Decimal", "Float"}
                         and (

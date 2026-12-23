@@ -661,6 +661,39 @@ def test_groups_share_the_count_domain_only_where_admitted():
 
 
 @pytest.mark.parametrize(
+    "bounds",
+    (
+        "unbounded preceding and current row",
+        "current row and current row",
+        "current row and unbounded following",
+        "unbounded preceding and unbounded following",
+    ),
+)
+@pytest.mark.parametrize("call", ("first_value(id)", "max(money)", "count(text)"))
+def test_mysql_writes_a_groups_frame_without_an_offset_as_range(call, bounds):
+    window = _window(call, f"groups between {bounds}", order="flag")
+    written = {t: _build(_item(t, window)) for t in TARGETS}
+    ranged = _build(_item("mysql", window.replace("groups between", "range between")))
+    assert all(_decodes(outcome) is None for outcome in written.values())
+    # Both units take whole groups of peers, so MySQL's statements are one text.
+    assert _sql(written["mysql"]) == _sql(ranged)
+    assert f" RANGE BETWEEN {bounds.upper()})" in _sql(written["mysql"])
+    assert f" GROUPS BETWEEN {bounds.upper()})" in _sql(written["postgres"])
+    forged = {**written["mysql"]}
+    forged["sql"] = forged["sql"].replace(" RANGE ", " ROWS  ", 1)
+    assert _decodes(forged) is not None
+
+
+def test_mysql_refuses_a_groups_frame_with_an_exclusion_by_its_exclusion():
+    window = _window("first_value(id)", "groups current row exclude {}")
+    assert _build(_item("mysql", window.format("no others")))["status"] == "VERIFIED"
+    for excluded in ("current row", "group", "ties"):
+        assert _refusal(_build(_item("mysql", window.format(excluded)))) == [
+            ("PIE-B1003", "window_frame_exclusion_not_admitted")
+        ]
+
+
+@pytest.mark.parametrize(
     "call,frame,misread",
     (
         ("first_value(id)", "1 following and 2 following", True),
@@ -1172,20 +1205,13 @@ query result:
         record_id = rid
         w = first_value(m) window(order by rid)
 """
-ORIGIN_BLOCKED = (
-    "PIE-B1002",
-    "window_int_argument_not_admitted",
-)
 
 
 @pytest.mark.parametrize("target", TARGETS)
 def test_an_arithmetic_window_value_meets_its_carrier_rules(target):
-    # Checked addition reaches the window on both targets. MySQL still
-    # refuses a computed FIRST_VALUE input by origin at either source width.
+    # Checked addition reaches the window on both targets.
     computed = _build(_widths_item(target, COMPUTED))
-    if target == "mysql":
-        assert _refusal(computed) == [ORIGIN_BLOCKED]
-    else:
+    if target == "postgres":
         assert '("s0"."rid" + CAST(1 AS pg_catalog.int8)) AS "c1"' in _sql(
             computed
         ) and 'FIRST_VALUE("s1"."c1") OVER (' in _sql(computed)
@@ -1197,8 +1223,11 @@ def test_an_arithmetic_window_value_meets_its_carrier_rules(target):
             if "overflow" in evidence
         ] == ["target_checked_signed64_narrowing"]
     narrow = _build(_widths_item(target, COMPUTED.replace("rid + 1", "s + 1")))
+    # MySQL types the value of a computed Int as it likes: the result stays one.
+    assert _representations(narrow)["w"] == _int_representation(
+        "pg_int8" if target == "postgres" else "my_signed_int", -32767, 32768
+    )
     if target == "mysql":
-        assert _refusal(narrow) == [ORIGIN_BLOCKED]
         return
     assert _sql(narrow) == (
         'WITH "p0" ("c0", "c1") AS (SELECT "s0"."rid" AS "c0", '
@@ -1212,10 +1241,29 @@ def test_an_arithmetic_window_value_meets_its_carrier_rules(target):
     )
 
 
-BOOL_BLOCKED = (
-    "PIE-B1002",
-    "window_bool_result_not_admitted",
-)
+def test_a_mysql_window_over_a_computed_int_keeps_its_default_and_storage():
+    calls = COMPUTED.replace("first_value(bumped)", "lag(bumped, 1, {})").replace(
+        "rid + 1", "coalesce(s, 0)"
+    )
+    wide = _build(_widths_item("mysql", calls.format(3000000000)))
+    published = _representations(wide)["w"]
+    assert published["storage"] == {"kind": "my_signed_int"}
+    assert published["domain"]["max"] == "3000000000" and not published["nullable"]
+    # A second window reads the first one's result in the same storage.
+    twice = _build(
+        _widths_item(
+            "mysql",
+            COMPUTED.replace("query result:", "table second:")
+            + "query result:\n    from second\n    select:\n        record_id\n"
+            "        z = last_value(w) window(order by record_id)\n",
+        )
+    )
+    assert _representations(twice)["z"]["storage"] == {"kind": "my_signed_int"}
+    forged = json.loads(json.dumps(twice))
+    forged["columns"][1]["representation"]["storage"] = {"kind": "my_bigint"}
+    assert _decodes(forged) is not None
+
+
 BOOL_CALLS = (
     ("first_value(flag)", ROWS1),
     ("last_value(flag)", ROWS1),
@@ -1236,25 +1284,41 @@ query result:
 """
 
 
+@pytest.mark.parametrize("target", TARGETS)
 @pytest.mark.parametrize("call,frame", BOOL_CALLS)
-def test_mysql_bool_window_values_are_an_explicit_boundary(call, frame):
-    blocked = _build(_item("mysql", _window(call, frame)))
-    assert blocked["status"] == "BLOCKED" and blocked["artifact"] is None
-    assert _refusal(blocked) == [BOOL_BLOCKED]
-    assert blocked["status"] == "BLOCKED"
-    assert _build(_item("postgres", _window(call, frame)))["status"] == "VERIFIED"
+def test_a_bool_window_value_is_a_computed_bool(target, call, frame):
+    outcome = _build(_item(target, _window(call, frame)))
+    assert _representations(outcome)["w"] == {
+        "storage": {"kind": "pg_bool" if target == "postgres" else "my_signed_bool"},
+        "nullable": True,
+        "domain": {"kind": "bool01"},
+    }
+    if target == "mysql":
+        # MySQL sends an INT or a BIGINT, never the field's TINYINT(1).
+        forged = json.loads(json.dumps(outcome))
+        forged["columns"][1]["representation"]["storage"] = {"kind": "my_bool01"}
+        assert _decodes(forged) is not None
 
 
-def test_the_bool_boundary_follows_the_logical_type_not_the_source_spelling():
-    blocked = _build(_item("mysql", CARRIED_BOOL))
-    assert _refusal(blocked) == [BOOL_BLOCKED]
-    # Neighbouring MySQL controls stay published: an Int window value and an
-    # ordinary Bool column.
+@pytest.mark.parametrize("target", TARGETS)
+def test_a_bool_window_value_follows_its_logical_type_and_takes_no_default(target):
+    carried = _representations(_build(_item(target, CARRIED_BOOL)))["w"]
     assert (
-        _build(_item("mysql", _window("first_value(id)", ROWS1)))["status"]
-        == "VERIFIED"
+        carried
+        == _representations(_build(_item(target, _window("first_value(flag)"))))["w"]
     )
-    assert _build(probe.fixture("mysql"))["status"] == "VERIFIED"
+    refused = _build(_item(target, _window("lag(flag, 1, False)")))
+    assert _refusal(refused) == [("PIE-B1003", "window_default_not_admitted")]
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("field", ("text", "flag"))
+def test_a_window_counts_the_values_of_a_text_or_bool(target, field):
+    outcome = _build(_item(target, _window(f"count({field})", ROWS1)))
+    assert "COUNT(" in _sql(outcome) and "COUNT(*)" not in _sql(outcome)
+    assert _representations(outcome)["w"] == _int_representation(
+        "pg_int8" if target == "postgres" else "my_bigint", 0, I64_MAX, False
+    )
 
 
 # -- current generation and the corrective contract ----------------------------

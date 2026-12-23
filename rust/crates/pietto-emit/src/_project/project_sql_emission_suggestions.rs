@@ -643,6 +643,9 @@ pub fn blocker_suggestion(code: &str, detail: &str, family: Option<&str>) -> Str
     {
         return "Use the aggregate's reviewed direct argument carrier, or keep it in check/plan; do not coerce its input to force emission.".to_owned();
     }
+    if detail == "window_frame_groups_not_admitted" && family == Some("mysql") {
+        return "MySQL emits a GROUPS frame whose bounds are unbounded or current row. Use such bounds, or check this window for PostgreSQL.".to_owned();
+    }
     if ["rows", "range", "groups"]
         .iter()
         .any(|unit| detail == format!("window_frame_{unit}_not_admitted"))
