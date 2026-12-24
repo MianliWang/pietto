@@ -90,8 +90,9 @@ pub use calls::now;
 pub use collect::{_carriers, _collect_lateral, _ordinal, _unnest_rows};
 pub use joins::{_join_condition, _join_relation, _join_select};
 pub use mysql::{
-    MYSQL_EVERY_ROW_READ_TWICE, MYSQL_JOIN_CHAIN_READ_LIMIT, MYSQL_STORED_READ_TWICE,
-    MYSQL_TIED_WINDOWS, laterals_apart, limited_units, mysql_repeated_read,
+    INNER_JOIN, Joins, MYSQL_EVERY_ROW_READ_TWICE, MYSQL_JOIN_CHAIN_READ_LIMIT,
+    MYSQL_STORED_READ_TWICE, MYSQL_TIED_WINDOWS, NO_JOINS, OUTER_JOIN, both, laterals_apart,
+    limited_units, misruns, mysql_repeated_read, test_joins,
 };
 use mysql::{
     Place, keeps, lateral_body, limited, mysql_copies, null_extensions, nullable_units,

@@ -13,7 +13,7 @@
     clippy::enum_variant_names
 )] // Python names kept (RS-6)
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use pietto_ast::ast_nodes::Ast;
 use pietto_emit::_project::project_sql_emission_aggregation::AggregateValueColumn;
@@ -34,6 +34,8 @@ use crate::_project::project_execution_binding_verification::{
 };
 use crate::_project::project_guard_program::{GuardControl, GuardStatement};
 use crate::_project::project_refinement::statement_units;
+use crate::_project::project_refinement_forms::Written;
+use crate::_project::project_refinement_order::Coordinate;
 use crate::py::{
     ArtifactFields, EmissionArtifactOrCompiledEmissionArtifact as Artifact, IntOrExpr,
     SelectOrSetQuery, ValueError,
@@ -504,6 +506,23 @@ pub fn disjunction(mut items: Vec<Arc<Expr>>) -> Arc<Expr> {
     Expr::new("or", items.into_iter().map(Arg::Expr).collect())
 }
 
+/// The PostgreSQL type of a key column with this tag.
+const POSTGRES_TYPES: &[(&str, &str)] = &[
+    ("Int", "BIGINT"),
+    ("Bool", "BOOLEAN"),
+    ("Text", "TEXT"),
+    ("Decimal", "NUMERIC"),
+];
+
+/// The NULL that a row of one UNION ALL branch holds in another branch's key. PostgreSQL gives
+/// the first two branches their types before it reads a third, so there the NULL has a type.
+pub fn absent_key(family: &str, branches: usize, key: &Coordinate) -> Arc<Expr> {
+    let named = POSTGRES_TYPES.iter().find(|(tag, _)| *tag == key.tag);
+    let typed = named.filter(|_| family == "postgres" && branches > 2);
+    let typed = typed.map(|(_, name)| Arg::Str((*name).to_owned()));
+    Expr::new("null", typed.into_iter().collect())
+}
+
 /// py: `_project/project_refinement_rendering.py:130`
 pub fn null_equal(left: &Arc<Expr>, right: &Arc<Expr>) -> Arc<Expr> {
     let one = |kind: &str, a: &Arc<Expr>| Expr::new(kind, vec![Arg::Expr(a.clone())]);
@@ -760,7 +779,10 @@ impl Renderer<'_, '_> {
                 };
                 self.emit(&n.to_string())?;
             }
-            "null" => self.emit("NULL")?,
+            "null" => match a.first() {
+                Some(Arg::Str(name)) => self.emit(&format!("CAST(NULL AS {name})"))?,
+                _ => self.emit("NULL")?,
+            },
             "and" | "or" => {
                 self.emit("(")?;
                 if a.is_empty() {
@@ -977,12 +999,7 @@ impl Renderer<'_, '_> {
         // Explicit casts type NULL and Decimal controls; original binding sites and their
         // domains remain owned by S04.
         let names: &[(&str, &str)] = if postgres {
-            &[
-                ("Int", "BIGINT"),
-                ("Bool", "BOOLEAN"),
-                ("Text", "TEXT"),
-                ("Decimal", "NUMERIC"),
-            ]
+            POSTGRES_TYPES
         } else {
             &[
                 ("Int", "SIGNED"),
@@ -1130,42 +1147,25 @@ impl Renderer<'_, '_> {
     }
 }
 
-/// py: `_project/project_refinement_rendering.py:193`
-/// Render checked syntax with distinct original-slot and page-use domains; `clock` is the
-/// statement time an R2 page binds at every `now()` read. As an emitted statement, one that reads
-/// an index in order is written again with its tests of a Float for zero.
-pub fn render(
-    statement: &Arc<Statement>,
-    artifact: &Artifact,
-    page_values: &[PyValue],
-    _guards: Option<&GuardStatement>,
-    clock: Option<&PyValue>,
-) -> Result<NativeStatement, Raised> {
-    let written = |in_order| render_in(statement, artifact, page_values, _guards, clock, in_order);
-    let (native, zero_tests) = written(false)?;
-    if zero_tests && reads_in_order(&native.sql) {
-        return Ok(written(true)?.0);
-    }
-    Ok(native)
-}
-
-/// `render`, and whether a test of a Float for zero has another form in a statement that reads an
-/// index `in_order`.
-fn render_in(
-    statement: &Arc<Statement>,
-    artifact: &Artifact,
-    page_values: &[PyValue],
-    _guards: Option<&GuardStatement>,
-    clock: Option<&PyValue>,
+/// The writer of a whole statement and where the hint of a MySQL one goes. `as_emitted` writes
+/// each `now()` read as the emitted SQL does, `in_order` a test of a Float for zero as in a
+/// statement that reads an index in order.
+fn write<'a>(
+    statement: &Statement,
+    artifact: &'a Artifact,
+    page_values: &'a [PyValue],
+    guards: Option<&'a GuardStatement>,
+    clock: Option<&'a PyValue>,
+    as_emitted: bool,
     in_order: bool,
-) -> Result<(NativeStatement, bool), Raised> {
+) -> Result<(Renderer<'a, 'a>, usize), Raised> {
+    static NO_ARENA: LazyLock<Ast> = LazyLock::new(Ast::default);
     let fields = artifact.fields();
     let family = fields.family();
-    if clock.is_some() && (_guards.is_some() || family != "postgres") {
+    if clock.is_some() && (guards.is_some() || family != "postgres") {
         // A guard statement and MySQL SQL never bind a statement time.
         return Err(refused("REFINEMENT_STATEMENT_CLOCK"));
     }
-    let empty = Ast::default();
     let (mut w, subject) = match fields {
         ArtifactFields::Project(a) => (
             _Writer::new(&a.arena, &a.request),
@@ -1173,7 +1173,7 @@ fn render_in(
         ),
         // The compiled renderer reads no project arena.
         ArtifactFields::Compiled(a) => (
-            _Writer::compiled(&empty, &a.request),
+            _Writer::compiled(&NO_ARENA, &a.request),
             Subject::CompiledScope,
         ),
     };
@@ -1185,7 +1185,7 @@ fn render_in(
         .max()
         .unwrap_or(0);
     let clock_index = page_base + page_values.len() as i64 + 1;
-    if clock.is_some() {
+    if clock.is_some() && !as_emitted {
         w.clock_index = Some(clock_index);
     }
     w.read_text_sources();
@@ -1201,7 +1201,7 @@ fn render_in(
         page_base,
         clock_index,
         clock,
-        guards: _guards,
+        guards,
         needs: MysqlNeeds::default(),
     };
     if !statement.ctes.is_empty() {
@@ -1231,6 +1231,62 @@ fn render_in(
     r.emit("SELECT ")?;
     let hint_at = r.w.chunks.len();
     r.select(&statement.query)?;
+    Ok((r, hint_at))
+}
+
+/// What `take` says of `statement`, written with each `now()` read as in the emitted SQL and with
+/// each test of a Float for zero as `in_order` says.
+pub(crate) fn as_emitted<T>(
+    statement: &Statement,
+    artifact: &Artifact,
+    page_values: &[PyValue],
+    clock: Option<&PyValue>,
+    in_order: bool,
+    take: impl FnOnce(&Written<'_>) -> Result<T, Raised>,
+) -> Result<T, Raised> {
+    let (r, _) = write(
+        statement,
+        artifact,
+        page_values,
+        None,
+        clock,
+        true,
+        in_order,
+    )?;
+    take(&Written {
+        sql: &r.w.chunks,
+        events: &r.w.events,
+        values: &r.w.expression_ranges,
+    })
+}
+
+/// py: `_project/project_refinement_rendering.py:193`
+/// Render checked syntax with distinct original-slot and page-use domains; `clock` is the
+/// statement time an R2 page binds at every `now()` read. As an emitted statement, one that reads
+/// an index in order is written again with its tests of a Float for zero.
+pub fn render(
+    statement: &Arc<Statement>,
+    artifact: &Artifact,
+    page_values: &[PyValue],
+    guards: Option<&GuardStatement>,
+    clock: Option<&PyValue>,
+) -> Result<NativeStatement, Raised> {
+    let family = artifact.fields().family();
+    let written = |in_order| {
+        write(
+            statement,
+            artifact,
+            page_values,
+            guards,
+            clock,
+            false,
+            in_order,
+        )
+    };
+    let (mut r, mut hint_at) = written(false)?;
+    if r.w.zero_tests && reads_in_order(&r.w.chunks) {
+        (r, hint_at) = written(true)?;
+    }
     if family == "mysql" {
         // The hint tells what the whole statement holds.
         r.needs.again = plans_again(&r.w.chunks);
@@ -1274,11 +1330,10 @@ fn render_in(
     if sql.len() as i64 > r.w.limit {
         return Err(Raised::new(SQLSizeLimit::CLASS, "SQL byte limit exceeded."));
     }
-    let native = NativeStatement {
+    Ok(NativeStatement {
         statement: statement.clone(),
         sql,
         uses,
         arguments,
-    };
-    Ok((native, r.w.zero_tests))
+    })
 }

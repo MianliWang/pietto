@@ -4271,3 +4271,33 @@ sentence that every other statement keeps the server's default.
   gave their rows within the 10 s limit only with JIT; the largest scans took up to
   2.5 times as long without it.
 - Other clients of the emitted SQL set `jit` themselves; the language page says when.
+
+## Recovery pages keep the rules of the emitted SQL, 2026-12-23
+
+A defect repair under PL.150: released versions write such pages too. R2 reads a
+result in statements of its own, and each rule that the emitter has against the
+wrong rows of a server was written for the emitted SQL alone.
+
+- A page is another statement for the same rows, so it keeps every such rule, from
+  the function that the emitter asks. The writer of the emitted SQL writes the
+  values of a page and gives its hint. The emitter's count of the JOINs that MySQL
+  runs wrongly once per outer row reads the syntax of a page too, a relation that
+  MySQL stores has one definition for each read of a page, and a test that reads no
+  field of the tested row is compared with 1. The recursion that pairs the copies of
+  a row in INTERSECT ALL and EXCEPT ALL is the pages' own: its step reads relations
+  that MySQL computed before it, since a hash antijoin inside the recursion repeats
+  and loses rows on MySQL 8.4.12 and 8.4.13.
+- R2 compares, before a workspace or a connection, how the page and the emitted SQL
+  write each value, and knows every other part of the emitted SQL: one that pages
+  keep by the same form, or by a form of their own, as they write each window
+  themselves, whether the SQL defines it in place or by name. A part that it does
+  not know refuses the query. So a rule that is added to the emitter alone gives a
+  refusal and a failing test, never a saved wrong row.
+- Not taken: to refuse the queries that the pages answered wrongly. The rules are
+  the emitter's, and a page with them takes longer only where it was at risk: on
+  200,000 rows 1.4 times as long with a second definition, and 4.2 to 4.6 seconds in
+  place of 0.2 to 0.6 with a relation that is computed once.
+- The guards of a refined run have no caller, so they keep their statements. A path
+  that runs one gives its relations the same treatment first.
+- PL.106 (3) stands: a MySQL first page that R2 cannot read still ends its attempt
+  `FAILED`, with no public reason, and is not refused before.

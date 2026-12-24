@@ -33,10 +33,12 @@ _CROSS_R2 = """query result:
     from rows
     let second = rows
     cross join second
+    let ranked = window(partition by second.id order by rows.id)
     where rows.id > 0
     select:
         record_id = rows.id
         shifted = second.id + 1
+        place = row_number() window ranked
 """
 
 

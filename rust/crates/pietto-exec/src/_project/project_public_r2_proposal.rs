@@ -18,7 +18,7 @@ use pietto_plan::_project::project_sql_plan::Raised;
 use crate::_project::project_execution_source::{RetainedSourceRequirement, verify_requirement};
 use crate::_project::project_execution_template::{ExecutionBinding, ExecutionTemplate};
 use crate::_project::project_refinement::{
-    LiveR2Witness, RefinedQuery, prepare_live_r2_refinement,
+    _readable_first_page, LiveR2Witness, RefinedQuery, prepare_live_r2_refinement,
 };
 
 /// py: `_project/project_public_r2_proposal.py:22`
@@ -119,7 +119,8 @@ pub fn retained_requirements(
 /// `check_live_refinement`).
 ///
 /// # Errors
-/// `PUBLIC_R2_LIVE_QUERY`, `_prepare_for_template`'s, then `_refuse_unqualified`'s.
+/// `PUBLIC_R2_LIVE_QUERY`, `_prepare_for_template`'s, `_refuse_unqualified`'s, then, on MySQL,
+/// `_readable_first_page`'s.
 pub fn prepare_live_refinement(
     origin: &str,
     template: &Arc<ExecutionTemplate>,
@@ -131,7 +132,11 @@ pub fn prepare_live_refinement(
         return Err(Raised::value_error("PUBLIC_R2_LIVE_QUERY"));
     }
     let prepared = _prepare_for_template(binding, inputs, template, false)?;
-    _refuse_unqualified(binding.artifact.fields().family(), main_emits)?;
+    let family = binding.artifact.fields().family();
+    _refuse_unqualified(family, main_emits)?;
+    if family == "mysql" {
+        _readable_first_page(&prepared.refinement)?;
+    }
     let mut issued = _LIVE_R2_PREPARATIONS
         .lock()
         .unwrap_or_else(|e| e.into_inner());

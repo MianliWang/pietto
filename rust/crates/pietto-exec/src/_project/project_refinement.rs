@@ -538,8 +538,8 @@ pub fn check_live_r2_refinement(
 /// no witness.
 ///
 /// # Errors
-/// `_live_root`'s, `_live_shape`'s, `prepare_guarded_output`'s, the refinement's and
-/// `_readable_first_page`'s refusals.
+/// `_live_root`'s, `_live_shape`'s, `prepare_guarded_output`'s, the refinement's and, on
+/// PostgreSQL, `_readable_first_page`'s refusals.
 pub fn prepare_live_r2_refinement(
     template: &Arc<ExecutionTemplate>,
     binding: &Arc<ExecutionBinding>,
@@ -560,10 +560,14 @@ pub fn prepare_live_r2_refinement(
         None => None,
     };
     let policy = Arc::new(TieRefinement::default());
+    let readable = |value: &RefinedQuery| match value.original.fields().family() {
+        "mysql" => Ok(()),
+        _ => _readable_first_page(value),
+    };
     if let Some(expected) = expected {
         let value =
             prepare_refinement(&artifact, &expected, &policy, output, Some(binding.clone()))?;
-        _readable_first_page(&value)?;
+        readable(&value)?;
         return Ok((value, None));
     }
     let value = _prepare_refinement(
@@ -573,7 +577,7 @@ pub fn prepare_live_r2_refinement(
         output,
         Some(binding.clone()),
     )?;
-    _readable_first_page(&value)?;
+    readable(&value)?;
     let witness = Arc::new(LiveR2Witness {
         template: template.clone(),
         binding: binding.clone(),
@@ -606,20 +610,21 @@ fn is_value_error(class: &str) -> bool {
 }
 
 /// py: `_project/project_refinement.py:390`
-/// Refuse, last in preparation, a PostgreSQL query whose first page R2 does not read: that page
-/// would fail closed after a workspace and a connection. On MySQL a `now()` read is refused
-/// earlier and a form that no native qualification covers after this (D77.67).
+/// Refuse, last in preparation, a query whose first page writes a value of the query otherwise
+/// than the emitted SQL, and a PostgreSQL query whose first page R2 does not read: that page would
+/// fail closed after a workspace and a connection, as it still does on MySQL (PL.106). There a
+/// form that no native qualification covers is refused before this (D77.67), so its caller asks
+/// for it.
 ///
 /// # Errors
 /// `_compiled_now`'s; `ValueError` PUBLIC_R2_STATEMENT_SNAPSHOT (a `now()` reader) or
-/// REFINEMENT_NATIVE_SQL when the first page does not render or verify with a `ValueError`.
+/// REFINEMENT_NATIVE_SQL when the first page does not render, verify or keep the emitted forms
+/// with a `ValueError`; on MySQL also REFINEMENT_RESOURCE_LIMIT.
 pub fn _readable_first_page(value: &RefinedQuery) -> Result<(), Raised> {
+    use crate::_project::project_refinement_forms::same_forms;
     use crate::_project::project_refinement_rendering::render;
     use crate::_project::project_refinement_verification::{page_syntax, verify_native};
     use pietto_plan::_project::project_sql_emission_parameters::PyValue;
-    if value.original.fields().family() == "mysql" {
-        return Ok(());
-    }
     // The compiled records, not the statement: a `now()` read the statement does not render as
     // a clock read must still be refused here.
     let now = _compiled_now(&value.original)?;
@@ -634,9 +639,20 @@ pub fn _readable_first_page(value: &RefinedQuery) -> Result<(), Raised> {
             clock.as_ref(),
         )?;
         verify_native(&native, value, None, Some(1), clock.as_ref())?;
-        Ok(())
+        same_forms(
+            &native.statement,
+            &value.original,
+            &controls,
+            clock.as_ref(),
+        )
     };
+    let mysql = value.original.fields().family() == "mysql";
     match first() {
+        Err(raised) if mysql && is_value_error(raised.class) => match raised.message.as_str() {
+            "REFINEMENT_EMITTED_FORM" => Err(Raised::value_error("REFINEMENT_NATIVE_SQL")),
+            "REFINEMENT_RESOURCE_LIMIT" => Err(raised),
+            _ => Ok(()),
+        },
         Err(raised) if is_value_error(raised.class) => Err(Raised::value_error(if now {
             "PUBLIC_R2_STATEMENT_SNAPSHOT"
         } else {

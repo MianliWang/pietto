@@ -1,0 +1,401 @@
+{
+  "module": "shape Row:\n    row_key = unique(id)\n    id: Int\n    a: Int | None\n    b: Int | None\n    m: Decimal(6, 2) | None\n    n: Decimal(6, 2) | None\n    x: Float | None\n    y: Float | None\n    s: Text | None\n    d: Date | None\n    p: Timestamp | None\n    h: Text | None\nsource t: Row = {target}.table(\"app.t\")\nsource u: Row = {target}.table(\"app.u\")\n",
+  "contracts": {
+    "mysql": {"format":"pietto.emission-contract.v1","target":{"family":"mysql","release":"8.4.12"},"sources":[{"selector":{"module":"main.pietto","kind":"source","name":"t"},"relation":{"namespace":"app","name":"t"},"scan":"relation_rows","fields":[{"ordinal":0,"name":"id","column":"id","representation":{"storage":{"kind":"my_bigint"},"domain":{"kind":"int_range","min":"-9223372036854775808","max":"9223372036854775807"},"nullable":false}},{"ordinal":1,"name":"a","column":"a","representation":{"storage":{"kind":"my_bigint"},"domain":{"kind":"int_range","min":"-9223372036854775808","max":"9223372036854775807"},"nullable":true}},{"ordinal":2,"name":"b","column":"b","representation":{"storage":{"kind":"my_bigint"},"domain":{"kind":"int_range","min":"-9223372036854775808","max":"9223372036854775807"},"nullable":true}},{"ordinal":3,"name":"m","column":"m","representation":{"storage":{"kind":"my_decimal","precision":6,"scale":2},"domain":{"kind":"decimal","precision":6,"scale":2},"nullable":true}},{"ordinal":4,"name":"n","column":"n","representation":{"storage":{"kind":"my_decimal","precision":6,"scale":2},"domain":{"kind":"decimal","precision":6,"scale":2},"nullable":true}},{"ordinal":5,"name":"x","column":"x","representation":{"storage":{"kind":"my_double"},"domain":{"kind":"finite_float","format":"binary64"},"nullable":true}},{"ordinal":6,"name":"y","column":"y","representation":{"storage":{"kind":"my_double"},"domain":{"kind":"finite_float","format":"binary64"},"nullable":true}},{"ordinal":7,"name":"s","column":"s","representation":{"storage":{"kind":"my_varchar","length":8},"domain":{"kind":"text","max_characters":8,"padding":"NO PAD","encoding":"utf8mb4","collation":"utf8mb4_0900_bin"},"nullable":true}},{"ordinal":8,"name":"d","column":"d","representation":{"storage":{"kind":"my_date"},"domain":{"kind":"date"},"nullable":true}},{"ordinal":9,"name":"p","column":"p","representation":{"storage":{"kind":"my_datetime","fractional_seconds":6},"domain":{"kind":"timestamp"},"nullable":true}},{"ordinal":10,"name":"h","column":"h","representation":{"storage":{"kind":"my_char","length":5},"domain":{"kind":"text","max_characters":5,"padding":"NO PAD","encoding":"utf8mb4","collation":"utf8mb4_0900_bin"},"nullable":true}}],"premises":[{"key":"row_domain_matches","scope":"source","value":true},{"key":"read_only_object","scope":"source","value":true}]},{"selector":{"module":"main.pietto","kind":"source","name":"u"},"relation":{"namespace":"app","name":"u"},"scan":"relation_rows","fields":[{"ordinal":0,"name":"id","column":"id","representation":{"storage":{"kind":"my_bigint"},"domain":{"kind":"int_range","min":"-9223372036854775808","max":"9223372036854775807"},"nullable":false}},{"ordinal":1,"name":"a","column":"a","representation":{"storage":{"kind":"my_bigint"},"domain":{"kind":"int_range","min":"-9223372036854775808","max":"9223372036854775807"},"nullable":true}},{"ordinal":2,"name":"b","column":"b","representation":{"storage":{"kind":"my_bigint"},"domain":{"kind":"int_range","min":"-9223372036854775808","max":"9223372036854775807"},"nullable":true}},{"ordinal":3,"name":"m","column":"m","representation":{"storage":{"kind":"my_decimal","precision":6,"scale":2},"domain":{"kind":"decimal","precision":6,"scale":2},"nullable":true}},{"ordinal":4,"name":"n","column":"n","representation":{"storage":{"kind":"my_decimal","precision":6,"scale":2},"domain":{"kind":"decimal","precision":6,"scale":2},"nullable":true}},{"ordinal":5,"name":"x","column":"x","representation":{"storage":{"kind":"my_double"},"domain":{"kind":"finite_float","format":"binary64"},"nullable":true}},{"ordinal":6,"name":"y","column":"y","representation":{"storage":{"kind":"my_double"},"domain":{"kind":"finite_float","format":"binary64"},"nullable":true}},{"ordinal":7,"name":"s","column":"s","representation":{"storage":{"kind":"my_varchar","length":8},"domain":{"kind":"text","max_characters":8,"padding":"NO PAD","encoding":"utf8mb4","collation":"utf8mb4_0900_bin"},"nullable":true}},{"ordinal":8,"name":"d","column":"d","representation":{"storage":{"kind":"my_date"},"domain":{"kind":"date"},"nullable":true}},{"ordinal":9,"name":"p","column":"p","representation":{"storage":{"kind":"my_datetime","fractional_seconds":6},"domain":{"kind":"timestamp"},"nullable":true}},{"ordinal":10,"name":"h","column":"h","representation":{"storage":{"kind":"my_char","length":5},"domain":{"kind":"text","max_characters":5,"padding":"NO PAD","encoding":"utf8mb4","collation":"utf8mb4_0900_bin"},"nullable":true}}],"premises":[{"key":"row_domain_matches","scope":"source","value":true},{"key":"read_only_object","scope":"source","value":true}]}],"environment":[{"key":"client_encoding","scope":"statement","value":"utf8mb4"},{"key":"operator_environment","scope":"statement","value":"builtin_only"},{"key":"identifier_case","scope":"statement","value":"lower_case_table_names=0"},{"key":"parameter_protocol","scope":"statement","value":"mysql_prepared"}]},
+    "postgres": {"format":"pietto.emission-contract.v1","target":{"family":"postgres","release":"18.6"},"sources":[{"selector":{"module":"main.pietto","kind":"source","name":"t"},"relation":{"namespace":"app","name":"t"},"scan":"relation_rows","fields":[{"ordinal":0,"name":"id","column":"id","representation":{"storage":{"kind":"pg_int8"},"domain":{"kind":"int_range","min":"-9223372036854775808","max":"9223372036854775807"},"nullable":false}},{"ordinal":1,"name":"a","column":"a","representation":{"storage":{"kind":"pg_int8"},"domain":{"kind":"int_range","min":"-9223372036854775808","max":"9223372036854775807"},"nullable":true}},{"ordinal":2,"name":"b","column":"b","representation":{"storage":{"kind":"pg_int8"},"domain":{"kind":"int_range","min":"-9223372036854775808","max":"9223372036854775807"},"nullable":true}},{"ordinal":3,"name":"m","column":"m","representation":{"storage":{"kind":"pg_numeric","precision":6,"scale":2},"domain":{"kind":"decimal","precision":6,"scale":2},"nullable":true}},{"ordinal":4,"name":"n","column":"n","representation":{"storage":{"kind":"pg_numeric","precision":6,"scale":2},"domain":{"kind":"decimal","precision":6,"scale":2},"nullable":true}},{"ordinal":5,"name":"x","column":"x","representation":{"storage":{"kind":"pg_float8"},"domain":{"kind":"finite_float","format":"binary64"},"nullable":true}},{"ordinal":6,"name":"y","column":"y","representation":{"storage":{"kind":"pg_float8"},"domain":{"kind":"finite_float","format":"binary64"},"nullable":true}},{"ordinal":7,"name":"s","column":"s","representation":{"storage":{"kind":"pg_text"},"domain":{"kind":"text","max_characters":8,"padding":"NO PAD","encoding":"UTF8","collation":"C"},"nullable":true}},{"ordinal":8,"name":"d","column":"d","representation":{"storage":{"kind":"pg_date"},"domain":{"kind":"date"},"nullable":true}},{"ordinal":9,"name":"p","column":"p","representation":{"storage":{"kind":"pg_timestamp","fractional_seconds":6},"domain":{"kind":"timestamp"},"nullable":true}},{"ordinal":10,"name":"h","column":"h","representation":{"storage":{"kind":"pg_char","length":5},"domain":{"kind":"text","max_characters":5,"padding":"NO PAD","encoding":"UTF8","collation":"C"},"nullable":true}}],"premises":[{"key":"row_domain_matches","scope":"source","value":true},{"key":"read_only_object","scope":"source","value":true}]},{"selector":{"module":"main.pietto","kind":"source","name":"u"},"relation":{"namespace":"app","name":"u"},"scan":"relation_rows","fields":[{"ordinal":0,"name":"id","column":"id","representation":{"storage":{"kind":"pg_int8"},"domain":{"kind":"int_range","min":"-9223372036854775808","max":"9223372036854775807"},"nullable":false}},{"ordinal":1,"name":"a","column":"a","representation":{"storage":{"kind":"pg_int8"},"domain":{"kind":"int_range","min":"-9223372036854775808","max":"9223372036854775807"},"nullable":true}},{"ordinal":2,"name":"b","column":"b","representation":{"storage":{"kind":"pg_int8"},"domain":{"kind":"int_range","min":"-9223372036854775808","max":"9223372036854775807"},"nullable":true}},{"ordinal":3,"name":"m","column":"m","representation":{"storage":{"kind":"pg_numeric","precision":6,"scale":2},"domain":{"kind":"decimal","precision":6,"scale":2},"nullable":true}},{"ordinal":4,"name":"n","column":"n","representation":{"storage":{"kind":"pg_numeric","precision":6,"scale":2},"domain":{"kind":"decimal","precision":6,"scale":2},"nullable":true}},{"ordinal":5,"name":"x","column":"x","representation":{"storage":{"kind":"pg_float8"},"domain":{"kind":"finite_float","format":"binary64"},"nullable":true}},{"ordinal":6,"name":"y","column":"y","representation":{"storage":{"kind":"pg_float8"},"domain":{"kind":"finite_float","format":"binary64"},"nullable":true}},{"ordinal":7,"name":"s","column":"s","representation":{"storage":{"kind":"pg_text"},"domain":{"kind":"text","max_characters":8,"padding":"NO PAD","encoding":"UTF8","collation":"C"},"nullable":true}},{"ordinal":8,"name":"d","column":"d","representation":{"storage":{"kind":"pg_date"},"domain":{"kind":"date"},"nullable":true}},{"ordinal":9,"name":"p","column":"p","representation":{"storage":{"kind":"pg_timestamp","fractional_seconds":6},"domain":{"kind":"timestamp"},"nullable":true}},{"ordinal":10,"name":"h","column":"h","representation":{"storage":{"kind":"pg_char","length":5},"domain":{"kind":"text","max_characters":5,"padding":"NO PAD","encoding":"UTF8","collation":"C"},"nullable":true}}],"premises":[{"key":"row_domain_matches","scope":"source","value":true},{"key":"read_only_object","scope":"source","value":true}]}],"environment":[{"key":"client_encoding","scope":"statement","value":"UTF8"},{"key":"operator_environment","scope":"statement","value":"builtin_only"},{"key":"identifier_case","scope":"statement","value":"quoted_exact"},{"key":"parameter_protocol","scope":"statement","value":"postgres_extended"}]}
+  },
+  "rules": [
+    {
+      "rule": "a comparison of a Date with a Timestamp",
+      "program": "query q:\n    from t\n    let r = u\n    inner join r on r.p == t.d\n    select id = t.id, other = r.id\n",
+      "mysql": {
+        "emitted": "= CAST(`m0`.`d` AS DATETIME(6))",
+        "refused": "recovery_form_not_admitted"
+      }
+    },
+    {
+      "rule": "same_value in a JOIN",
+      "program": "query q:\n    from t\n    let r = u\n    inner join r on same_value(r.s, t.s)\n    select id = t.id, other = r.id\n",
+      "mysql": {
+        "emitted": " <=> ",
+        "refused": "recovery_form_not_admitted"
+      },
+      "postgres": {
+        "emitted": " IS NULL) = (",
+        "refused": "refinement_sql_not_admitted"
+      }
+    },
+    {
+      "rule": "a filter with same_value",
+      "program": "query q:\n    from t\n    where same_value(a, b)\n    select id\n",
+      "mysql": {
+        "emitted": " <=> ",
+        "refused": "refinement_sql_not_admitted"
+      },
+      "postgres": {
+        "emitted": "IS NOT DISTINCT FROM",
+        "refused": "refinement_sql_not_admitted"
+      }
+    },
+    {
+      "rule": "two Float columns: one zero",
+      "program": "query q:\n    from t\n    where any(o.x == t.x for o in u)\n    select id = t.id\n",
+      "mysql": {
+        "emitted": " + 0e0 = ",
+        "refused": "recovery_form_not_admitted"
+      }
+    },
+    {
+      "rule": "a Float of a stored relation beside zero",
+      "program": "table groups:\n    from t\n    group by a\n    select a, big = max(x)\nquery q:\n    from groups\n    where big == 0.0\n    select a\n",
+      "mysql": {
+        "emitted": " + 0e0 = ",
+        "page": " >= CAST(0.0e0 AS DOUBLE)"
+      }
+    },
+    {
+      "rule": "a Float total",
+      "program": "query q:\n    from t\n    select total = sum(x)\n",
+      "mysql": {
+        "emitted": "CASE WHEN ABS(SUM(",
+        "refused": "recovery_form_not_admitted"
+      },
+      "postgres": {
+        "emitted": " + 0.0",
+        "page": " + 0.0"
+      }
+    },
+    {
+      "rule": "a Float product that rounds to zero",
+      "program": "query q:\n    from t\n    select id, v = x * y\n",
+      "mysql": {
+        "emitted": "CASE WHEN (`s0`.`x` * `s0`.`y`) = 0",
+        "refused": "recovery_form_not_admitted"
+      },
+      "postgres": {
+        "emitted": "(\"s0\".\"x\" * \"s0\".\"y\")",
+        "page": "\"x\" * "
+      }
+    },
+    {
+      "rule": "a Float divided by zero",
+      "program": "query q:\n    from t\n    select id, v = x / y\n",
+      "mysql": {
+        "emitted": "CAST(4 AS SIGNED)",
+        "refused": "recovery_form_not_admitted"
+      }
+    },
+    {
+      "rule": "an Int divided by zero",
+      "program": "query q:\n    from t\n    select id, v = a / b\n",
+      "mysql": {
+        "emitted": "CAST(5 AS SIGNED)",
+        "refused": "recovery_form_not_admitted"
+      }
+    },
+    {
+      "rule": "the remainder of an Int divided by zero",
+      "program": "query q:\n    from t\n    select id, v = a % b\n",
+      "mysql": {
+        "emitted": "CAST(5 AS SIGNED)",
+        "refused": "recovery_form_not_admitted"
+      }
+    },
+    {
+      "rule": "the negation of an Int",
+      "program": "query q:\n    from t\n    select id, v = -a\n",
+      "mysql": {
+        "emitted": "(CAST(0 AS SIGNED) - ",
+        "refused": "recovery_form_not_admitted"
+      }
+    },
+    {
+      "rule": "the lowest value of a window's rows",
+      "program": "query q:\n    from t\n    select:\n        id\n        low = min(a) window(order by a rows unbounded preceding)\n",
+      "mysql": {
+        "emitted": "MIN(COALESCE(",
+        "refused": "internal_refinement_window_function"
+      }
+    },
+    {
+      "rule": "INTERSECT and EXCEPT without a hash table",
+      "program": "table one:\n    from t\n    select a, b\ntable two:\n    from u\n    select a, b\ntable both:\n    except distinct:\n        from one\n        from two\nquery q:\n    from both\n    select a, b\n",
+      "mysql": {
+        "emitted": "hash_set_operations=off",
+        "page": "hash_set_operations=off"
+      }
+    },
+    {
+      "rule": "INTERSECT and EXCEPT read from a copy",
+      "program": "table one:\n    from t\n    select a, b\ntable two:\n    from u\n    select a, b\ntable both:\n    intersect distinct:\n        from one\n        from two\nquery q:\n    from both\n    select a, b\n",
+      "mysql": {
+        "emitted": " LIMIT 18446744073709551615",
+        "page": "INTERSECT DISTINCT"
+      }
+    },
+    {
+      "rule": "a column of a set that can be None on one side",
+      "program": "table one:\n    from t\n    select a, b\ntable two:\n    from u\n    select a, b\ntable both:\n    except distinct:\n        from one\n        from two\nquery q:\n    from both\n    where a is None\n    select a, b\n",
+      "mysql": {
+        "emitted": "IF(TRUE, ",
+        "page": "CASE WHEN "
+      }
+    },
+    {
+      "rule": "the copies of a row of INTERSECT ALL",
+      "program": "table one:\n    from t\n    select a, b\ntable two:\n    from u\n    select a, b\ntable both:\n    intersect all:\n        from one\n        from two\nquery q:\n    from both\n    select a, b\n",
+      "mysql": {
+        "emitted": "ROW_NUMBER() OVER (PARTITION BY ",
+        "page": "WITH RECURSIVE "
+      }
+    },
+    {
+      "rule": "the copies of a value that can be None in INTERSECT ALL, by a recursion over stored rows",
+      "program": "table one:\n    from t\n    select s\ntable two:\n    from u\n    select s\nquery q:\n    intersect all:\n        from one\n        from two\n",
+      "mysql": {
+        "emitted": "ROW_NUMBER() OVER (PARTITION BY ",
+        "page": " LIMIT 9223372036854775807), `__pietto_r2_unit2fold0pairs` ("
+      }
+    },
+    {
+      "rule": "the copies of a value that can be None in EXCEPT ALL, by a recursion over stored rows",
+      "program": "table one:\n    from t\n    select s\ntable two:\n    from u\n    select s\nquery q:\n    except all:\n        from one\n        from two\n",
+      "mysql": {
+        "emitted": "ROW_NUMBER() OVER (PARTITION BY ",
+        "page": " LIMIT 9223372036854775807), `__pietto_r2_unit2fold0pairs` ("
+      }
+    },
+    {
+      "rule": "None in a UNION DISTINCT",
+      "program": "table one:\n    from t\n    select a, b\ntable two:\n    from u\n    select a, b\ntable both:\n    union distinct:\n        from one\n        from two\nquery q:\n    from t\n    let r = both\n    inner join r on r.a == t.a or r.a is None\n    select id = t.id, b = r.b\n",
+      "mysql": {
+        "emitted": "UNION ALL",
+        "page": "UNION ALL"
+      }
+    },
+    {
+      "rule": "a computed column behind an outer JOIN",
+      "program": "table known:\n    from u\n    select id, found = 1\nquery q:\n    from t\n    let k = known\n    left join k on k.id == t.a\n    where k.found is None\n    select id = t.id\n",
+      "mysql": {
+        "emitted": "IS NULL, NULL, ",
+        "page": "nullable1` ("
+      }
+    },
+    {
+      "rule": "two reads of a stored relation",
+      "program": "table groups:\n    from t\n    group by a\n    select a, n = count()\nquery q:\n    from t\n    let l = groups\n    let r = groups\n    inner join l on l.a == t.a\n    inner join r on r.a == t.b\n    select id = t.id, n = l.n, m = r.n\n",
+      "mysql": {
+        "emitted": " LIMIT 18446744073709551615",
+        "page": "copy2` ("
+      }
+    },
+    {
+      "rule": "the JOINs of a relation run once per row by a test",
+      "program": "table chain:\n    from t\n    let top = u\n    left join top on t.b == 1\n    inner join u on t.id == u.id\n    select id = t.id, top_id = top.id\nquery q:\n    from t\n    where any(c.id == t.a and c.top_id == t.b for c in chain)\n    select id = t.id\n",
+      "mysql": {
+        "emitted": " LIMIT 18446744073709551615",
+        "page": " LIMIT 9223372036854775807"
+      }
+    },
+    {
+      "rule": "the JOINs of a relation run once per row by an outer JOIN",
+      "program": "table chain:\n    from t\n    let top = u\n    left join top on t.b == 1\n    inner join u on t.id == u.id\n    select id = t.id, top_id = top.id\nquery q:\n    from t\n    let c = chain\n    left join c on c.id == t.a\n    select id = t.id, top_id = c.top_id\n",
+      "mysql": {
+        "emitted": " LIMIT 18446744073709551615",
+        "page": "SELECT DISTINCT "
+      }
+    },
+    {
+      "rule": "a test that reads no field of its row",
+      "program": "query q:\n    from t\n    where any(z.id > 1 for z in u) and any(o.id == t.id and o.id == 7 for o in u)\n    select id = t.id\n",
+      "mysql": {
+        "emitted": ") = 1)",
+        "page": ") = 1)"
+      }
+    },
+    {
+      "rule": "a test before an outer JOIN",
+      "program": "query q:\n    from t\n    where not any(z.id == t.a and z.b > 1 for z in u)\n    let r = u\n    left join r on r.a == t.a\n    select id = t.id, other = r.id\n",
+      "mysql": {
+        "emitted": "NOT EXISTS (",
+        "page": "NOT EXISTS ("
+      }
+    },
+    {
+      "rule": "an equality of a Decimal with an Int",
+      "program": "query q:\n    from t\n    where m == a\n    select id\n",
+      "mysql": {
+        "emitted": "CAST(`s0`.`a` AS DECIMAL(",
+        "page": "CAST(`s0`.`a` AS DECIMAL("
+      }
+    },
+    {
+      "rule": "a computed Decimal in its own type",
+      "program": "query q:\n    from t\n    select id, v = m + n\n",
+      "mysql": {
+        "emitted": " AS DECIMAL(",
+        "page": " AS DECIMAL("
+      },
+      "postgres": {
+        "emitted": " AS pg_catalog.numeric(",
+        "page": " AS pg_catalog.numeric("
+      }
+    },
+    {
+      "rule": "the product of two Decimals",
+      "program": "query q:\n    from t\n    select id, v = m * n\n",
+      "mysql": {
+        "emitted": " AS DECIMAL(",
+        "page": " AS DECIMAL("
+      },
+      "postgres": {
+        "emitted": " AS pg_catalog.numeric(",
+        "page": " AS pg_catalog.numeric("
+      }
+    },
+    {
+      "rule": "a computed Decimal in a filter",
+      "program": "query q:\n    from t\n    where m + n == m\n    select id\n",
+      "mysql": {
+        "emitted": " AS DECIMAL(",
+        "page": " AS DECIMAL("
+      },
+      "postgres": {
+        "emitted": " AS pg_catalog.numeric(",
+        "page": " AS pg_catalog.numeric("
+      }
+    },
+    {
+      "rule": "a Float group key: one zero",
+      "program": "query q:\n    from t\n    group by x\n    select x, rows = count()\n",
+      "mysql": {
+        "emitted": "ANY_VALUE(",
+        "refused": "refinement_comparison_not_admitted"
+      }
+    },
+    {
+      "rule": "a JOIN beside a LATERAL table",
+      "program": "query q:\n    let lowest:\n        capture r\n        from t\n        where t.a == r.a\n        select id\n        order by id\n        limit 2\n    from t\n    let r = u\n    inner join r on r.b == t.b\n    let l = lowest\n    left join l on True\n    select id = t.id, low = l.id\n",
+      "mysql": {
+        "emitted": " HAVING TRUE",
+        "refused": "refinement_lateral_join_not_admitted"
+      }
+    },
+    {
+      "rule": "a test of rows that MySQL stores for each row",
+      "program": "query q:\n    let lowest:\n        capture u\n        from t\n        where t.a == u.a\n        select id\n        order by id\n        limit 2\n    from u\n    where id in lowest\n    select id\n",
+      "mysql": {
+        "emitted": ")) = 1)",
+        "refused": "refinement_relation_read_not_admitted"
+      }
+    },
+    {
+      "rule": "a key that a part of a UNION ALL does not have",
+      "program": "table one:\n    from t\n    select a, b\ntable two:\n    from u\n    select a, b\ntable three:\n    from t\n    select a, b\nquery q:\n    union all:\n        from one\n        from two\n        from three\n",
+      "postgres": {
+        "emitted": "UNION ALL",
+        "page": "CAST(NULL AS BIGINT)"
+      }
+    },
+    {
+      "rule": "a window with a name that two functions use",
+      "program": "query q:\n    from t\n    let w = window(partition by b order by a, id)\n    select:\n        id\n        n = row_number() window w\n        k = rank() window w\n",
+      "mysql": {
+        "emitted": " WINDOW ",
+        "page": "ROW_NUMBER() OVER ("
+      },
+      "postgres": {
+        "emitted": " WINDOW ",
+        "page": "ROW_NUMBER() OVER ("
+      }
+    },
+    {
+      "rule": "two windows with names in a relation",
+      "program": "table numbered:\n    from t\n    let w = window(partition by b order by a desc, id)\n    let v = window(order by id)\n    select:\n        id\n        n = row_number() window w\n        k = row_number() window v\nquery q:\n    from numbered\n    where n == 1\n    select id, k\n",
+      "mysql": {
+        "emitted": " WINDOW ",
+        "page": " DESC, "
+      },
+      "postgres": {
+        "emitted": " WINDOW ",
+        "page": " DESC, "
+      }
+    },
+    {
+      "rule": "the frame of a window with a name",
+      "program": "query q:\n    from t\n    let w = window(partition by b order by id rows between 1 preceding and current row)\n    select:\n        id\n        v = first_value(a) window w\n",
+      "mysql": {
+        "emitted": " ROWS BETWEEN ",
+        "page": "FIRST_VALUE("
+      },
+      "postgres": {
+        "emitted": " ROWS BETWEEN ",
+        "page": "FIRST_VALUE("
+      }
+    },
+    {
+      "rule": "a char(n) column that a relation passes on",
+      "program": "table some:\n    from t\n    where a > 0\n    select id, h\nquery q:\n    from some\n    select id, h\n",
+      "postgres": {
+        "emitted": "CAST(\"s0\".\"h\" AS pg_catalog.text) AS ",
+        "page": " AS pg_catalog.text)"
+      }
+    },
+    {
+      "rule": "a char(n) column of a source that no relation reads",
+      "program": "table some:\n    from t\n    where a > 0\n    select id, s\nquery q:\n    from some\n    select id, s\n",
+      "postgres": {
+        "emitted": ".\"h\" AS pg_catalog.text)",
+        "page": " AS pg_catalog.text)"
+      }
+    },
+    {
+      "rule": "a product of Decimals in its own type",
+      "program": "query q:\n    from t\n    where m * n > m\n    select id, v = m * n\n",
+      "mysql": {
+        "emitted": " AS DECIMAL(12,4)) > ",
+        "page": " AS DECIMAL(12,4)) > "
+      },
+      "postgres": {
+        "emitted": " AS pg_catalog.numeric(12, 4)) > ",
+        "page": " AS pg_catalog.numeric(12, 4)) > "
+      }
+    },
+    {
+      "rule": "a product of Decimals with different scales",
+      "program": "query q:\n    from t\n    select id, v = m * g\n",
+      "mysql": {
+        "emitted": " AS DECIMAL(26,12))",
+        "page": " AS DECIMAL(26,12))"
+      },
+      "postgres": {
+        "emitted": " AS pg_catalog.numeric(26, 12))",
+        "page": " AS pg_catalog.numeric(26, 12))"
+      }
+    },
+    {
+      "rule": "a group that MySQL reads from an index: MAX",
+      "program": "query q:\n    from t\n    where a == 1 or b <= 5\n    group by a\n    select a, high = max(b)\n",
+      "mysql": {
+        "emitted": "MAX(COALESCE(",
+        "page": "MAX(COALESCE("
+      }
+    },
+    {
+      "rule": "a group that MySQL reads from an index: distinct values counted",
+      "program": "query q:\n    from t\n    where a == 1 or b <= 5\n    select n = count_distinct(a)\n",
+      "mysql": {
+        "emitted": "COUNT(DISTINCT COALESCE(",
+        "page": "COUNT(DISTINCT COALESCE("
+      }
+    },
+    {
+      "rule": "a group that MySQL reads from an index: DISTINCT",
+      "program": "query q:\n    from t\n    where a == 1 or b <= 5\n    select distinct a\n",
+      "mysql": {
+        "emitted": " HAVING COUNT(*) > 0",
+        "page": "SELECT DISTINCT CASE WHEN "
+      }
+    }
+  ]
+}

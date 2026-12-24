@@ -11429,7 +11429,7 @@ pub fn resolved_binary_realization(
         if other && (left.tag == "Int" || right.tag == "Int") {
             return Err(("PIE-B1003", "arithmetic_operand_not_admitted"));
         }
-        if other && left_parameters.1 != right_parameters.1 {
+        if other && operator != "*" && left_parameters.1 != right_parameters.1 {
             return Err(("PIE-B1003", "decimal_scale_mismatch"));
         }
         let digits = |(precision, scale)| DecimalType { precision, scale };

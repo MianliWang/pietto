@@ -639,6 +639,56 @@ SHAPES = (
         other=True,
         bindings=({"cut": 1, "label": "a "}, {"cut": 0, "label": TEXT}),
     ),
+    # The copies of each row in INTERSECT ALL and EXCEPT ALL of two JOINs, over
+    # columns without an index and with NULL: R2 pairs them by a recursion.
+    Shape(
+        "set_intersect_all",
+        """query result:
+    let paired:
+        from rows
+        let k = other
+        cross join k
+        select:
+            f = k.flag
+            t = rows.text
+    let part:
+        from rows
+        let k = other
+        cross join k
+        where rows.id > 0
+        select:
+            f = k.flag
+            t = rows.text
+    intersect all:
+        from paired
+        from part
+""",
+        other=True,
+    ),
+    Shape(
+        "set_except_all",
+        """query result:
+    let paired:
+        from rows
+        let k = other
+        cross join k
+        select:
+            f = k.flag
+            t = rows.text
+    let part:
+        from rows
+        let k = other
+        cross join k
+        where rows.id > 1 and k.id > 0
+        select:
+            f = k.flag
+            t = rows.text
+    except all:
+        from paired
+        from part
+""",
+        other=True,
+    ),
     # S11: a parameter read by a let and by the body; nine rows, so R2
     # recovers the saved binding, and R1 and R2 refuse its restatements.
     Shape(

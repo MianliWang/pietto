@@ -168,7 +168,8 @@ pub(crate) fn refined_names(
 }
 
 /// py: `_project/project_guard_lowering.py:66`
-/// Complete refined producer terminals; no page predicate enters a guard.
+/// Complete refined producer terminals; no page predicate enters a guard. No released path runs
+/// one: a path that does takes it through `mysql_reads` first, as a page does.
 ///
 /// # Errors
 /// `ValueError` GUARD_REFINED_STATEMENT; Python's unpacking `ValueError`, `AttributeError` of

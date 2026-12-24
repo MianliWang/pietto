@@ -252,7 +252,7 @@ query checked:
             private = ("90000337", "80000673", "journey_keys", "key value", "order.id")
             if (
                 failure.code != "PIE-R2007"
-                or failure.detail != target.upper() + "_SOURCE_UNIQUE"
+                or failure.detail != "source_key_duplicate"
                 or failure.phase != "admission"
                 or failure.relation != (namespace, "journey_keys")
                 or failure.key_fields != ("key value", "order.id")

@@ -2,6 +2,7 @@
 
 import json
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -1117,6 +1118,54 @@ def test_recovery_keeps_mysql_values_over_aggregates_refused(tmp_path, value):
 def test_decimal_arithmetic_on_a_group_key_compiles_and_replays(tmp_path, target, body):
     query, _, _ = _grouped_query(tmp_path, target, body)
     assert query.slots == ()
+
+
+# One program for each rule that keeps rows right on a server: what the emitted SQL holds
+# of it, and what recovery does. The crate's recovery_rules.rs reads the pages of the same
+# table.
+_RULES = json.loads(
+    (
+        Path(__file__).parents[1]
+        / "rust/crates/pietto-execution/tests/fixtures/recovery_rules.json"
+    ).read_text("utf-8")
+)
+
+
+@pytest.mark.parametrize(
+    ("rule", "target"),
+    [
+        pytest.param(rule, target, id=f"{rule['rule']}: {target}")
+        for rule in _RULES["rules"]
+        for target in ("mysql", "postgres")
+        if target in rule
+    ],
+)
+def test_recovery_takes_or_refuses_each_rule_that_keeps_rows_right(
+    tmp_path, rule, target
+):
+    contract = _RULES["contracts"][target]
+    # The crate's test keeps the release that its contracts name.
+    contract["target"]["release"] = {"postgres": "18.7", "mysql": "8.4.13"}[target]
+    module = _RULES["module"].replace("{target}", target) + rule["program"]
+    (tmp_path / "pietto.toml").write_text(
+        'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n', encoding="utf-8"
+    )
+    (tmp_path / "main.pietto").write_text(module, encoding="utf-8")
+    (tmp_path / "contract.json").write_text(json.dumps(contract), encoding="utf-8")
+    query, bundle = _assert_replays(tmp_path, "query", "q", "preserve", target)
+    assert query.emission is not None
+    emitted = json.loads(query.emission)
+    assert rule[target]["emitted"] in emitted["sql"]
+    # The sources that the query reads.
+    sources = emitted["request"]["contract"]["sources"]
+    refused = (tmp_path, query, bundle, *sources)
+    word = rule[target].get("refused")
+    # MySQL refuses a page that it cannot read only at the first page of an attempt (PL.106).
+    if word and (target, word) != ("mysql", "refinement_sql_not_admitted"):
+        _assert_order_unqualified(*refused, word=word)
+    else:
+        with pytest.raises(AssertionError, match="PIE-R1009"):
+            _assert_order_unqualified(*refused, word="")
 
 
 def _live_request(tmp_path, query, sources, parameters=None) -> dict[str, Any]:

@@ -87,11 +87,16 @@ fn scanned(body: &RowBody) -> Option<Unit> {
 
 /// The JOINs of the SQL that MySQL runs as one once it has merged each CTE that it can: the outer
 /// ones, all of them with the semijoins, and the antijoins. Two of each are enough to know.
-type Joins = [usize; 3];
+/// R2's pages count those of their own SQL and ask the same questions.
+pub type Joins = [usize; 3];
 
-const NO_JOINS: Joins = [0; 3];
+pub const NO_JOINS: Joins = [0; 3];
 
-fn both(one: Joins, other: Joins) -> Joins {
+/// The JOIN of an INNER or CROSS JOIN, and of a LEFT or RIGHT one.
+pub const INNER_JOIN: Joins = [0, 1, 0];
+pub const OUTER_JOIN: Joins = [1, 1, 0];
+
+pub fn both(one: Joins, other: Joins) -> Joins {
     std::array::from_fn(|kind| (one[kind] + other[kind]).min(2))
 }
 
@@ -99,8 +104,20 @@ fn both(one: Joins, other: Joins) -> Joins {
 /// it runs a hash join again whose build input is an outer hash join or a hash antijoin, that
 /// input's first row is the last one of the run before, so rows are lost or repeated
 /// (b-myd/REPORT.md 1.3, b-en14/PREP.md 3). Antijoins alone build on the tables that they test.
-fn misruns([outer, joins, anti]: Joins) -> bool {
+pub fn misruns([outer, joins, anti]: Joins) -> bool {
     outer > 0 && joins > 1 || anti > 0 && joins > 0
+}
+
+/// The JOINs that a test adds whose SQL holds the JOINs `inside`: those of a semijoin's SQL stand
+/// beside its reader's, but an antijoin's SQL is its build input.
+pub fn test_joins(inside: Joins, semijoin: bool) -> Joins {
+    if semijoin {
+        both(tested(true), inside)
+    } else if misruns(both(BUILT, inside)) {
+        both(tested(false), BUILT)
+    } else {
+        tested(false)
+    }
 }
 
 /// Counts the `Joins` of a statement's units in the order of their definitions.
@@ -130,10 +147,10 @@ impl JoinCount<'_> {
             Unit::Join(join) if join.membership.is_none() => {
                 use AuthoredJoinKind::{Left, Right};
                 if matches!(join.kind(), Left | Right) {
-                    [1, 1, 0]
+                    OUTER_JOIN
                 } else {
                     let on = join.predicate.as_ref().filter(|_| bare);
-                    both([0, 1, 0], self.tests(on, Place::Once))
+                    both(INNER_JOIN, self.tests(on, Place::Once))
                 }
             }
             Unit::Join(join) if bare => {
@@ -160,8 +177,7 @@ impl JoinCount<'_> {
         }
     }
 
-    /// The JOINs that a test of `producer` on `condition` adds: those of a semijoin's SQL stand
-    /// beside its reader's, but an antijoin's SQL is its build input.
+    /// The JOINs that a test of `producer` on `condition` adds.
     fn test(
         &self,
         producer: &Producer,
@@ -170,13 +186,7 @@ impl JoinCount<'_> {
         semijoin: bool,
     ) -> Joins {
         let inside = both(self.producer(producer), self.tests(condition, place));
-        if semijoin {
-            both(tested(true), inside)
-        } else if misruns(both(BUILT, inside)) {
-            both(tested(false), BUILT)
-        } else {
-            tested(false)
-        }
+        test_joins(inside, semijoin)
     }
 
     fn tests(&self, condition: Option<&RowValue>, place: Place) -> Joins {

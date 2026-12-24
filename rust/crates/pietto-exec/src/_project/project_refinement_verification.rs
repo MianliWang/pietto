@@ -33,8 +33,8 @@ use pietto_emit::_project::project_sql_emission_rendering::{
 };
 use pietto_emit::_project::project_sql_emission_results::RowResultUse;
 use pietto_emit::_project::project_sql_emission_rows::{
-    Realization, RowValue, SQLBlockRead, SQLOperation, StageColumn, char_column, int_of,
-    realization_of,
+    self as rows, Realization, RowValue, SQLBlockRead, SQLOperation, StageColumn, char_column,
+    int_of, realization_of,
 };
 use pietto_emit::_project::project_sql_emission_sets::SetBody;
 use pietto_emit::_project::project_sql_emission_verification::{_zero_test, value_spaces};
@@ -54,6 +54,7 @@ use pietto_results::_project::project_result_output::{
     Column, GeneralOutput, OutputUnit, label_of, source_read_columns, verify_output,
 };
 use pietto_semantic::py::ValidatedFrameOrValidatedFrameNotApplicable as ValidatedFrame;
+use pietto_semantic::semantic::decimal_types::DecimalType;
 
 use crate::_project::project_execution::results_raised;
 use crate::_project::project_execution_binding_verification::{
@@ -70,10 +71,11 @@ use crate::_project::project_refinement_order::{
     Coordinate, CoordinateAddress as A, before, check_coordinates, equality, integer_coordinate,
     scalar_coordinate,
 };
+use crate::_project::project_refinement_reads::{mysql_reads, mysql_reads_hold};
 use crate::_project::project_refinement_rendering::{
     _now, _parameters, Arg, CTE, Expr, Join, NativeStatement, Order, ParameterLeaf, ParameterUse,
-    Relation, Select, SetQuery, Source, Statement, Syntax, UseOwnerValue, conjunction, disjunction,
-    integer, original_aggregate, py_str, r#ref, syntax_resources,
+    Relation, Select, SetQuery, Source, Statement, Syntax, UseOwnerValue, absent_key, conjunction,
+    disjunction, integer, original_aggregate, py_str, r#ref, syntax_resources,
 };
 use crate::_project::project_refinement_windows::{CHOICE, PEERS};
 use crate::ports::is_artifact;
@@ -1422,7 +1424,9 @@ impl<'a> _Rules<'a> {
                     if other == branch {
                         keys.extend(Self::reads(&alias, &part.keys));
                     } else {
-                        keys.extend(part.keys.iter().map(|_| Expr::new("null", Vec::new())));
+                        let absent =
+                            |key: &Arc<Coordinate>| absent_key(self.family, operands.len(), key);
+                        keys.extend(part.coordinates.iter().map(absent));
                     }
                 }
                 let mut columns = zipped(public, &Self::reads(&alias, public))?;
@@ -2260,13 +2264,6 @@ impl<'a> _Bytes<'a> {
         self.scalar(ScalarNode::Row(value), alias)
     }
 
-    /// An operand of a comparison, coalesced where MySQL would misread the equality.
-    fn operand(&mut self, value: &RowValue, pushed: bool, alias: &str) -> Result<(), Raised> {
-        self.take(if pushed { "COALESCE(" } else { "" })?;
-        self.scalar(ScalarNode::Row(value), alias)?;
-        self.take(if pushed { ")" } else { "" })
-    }
-
     fn scalar(&mut self, value: ScalarNode<'_>, alias: &str) -> Result<(), Raised> {
         let kept = self.kept;
         self.kept = match &value {
@@ -2314,59 +2311,20 @@ impl<'a> _Bytes<'a> {
                 } else {
                     ZeroTest::Plain
                 };
-                if operation.kind != "sign" {
-                    self.take("(")?;
+                match rows::decimal_conversion(&self.arena, self.family, operation) {
+                    None => self.operation(operation, test, alias)?,
+                    Some(computed) => {
+                        let [open, close] = if self.family == "mysql" && computed.checked {
+                            rows::decimal_guard(computed.digits)
+                        } else {
+                            let close = rows::decimal_cast(self.family, computed.digits);
+                            ["CAST(".to_owned(), close]
+                        };
+                        self.take(&open)?;
+                        self.operation(operation, test, alias)?;
+                        self.take(&close)?;
+                    }
                 }
-                if operation.kind == "sign" {
-                    let operator = self.operator(operation)?.ok_or_else(|| {
-                        Raised::new(
-                            "TypeError",
-                            "startswith first arg must be str or a tuple of str, not NoneType",
-                        )
-                    })?;
-                    let tag = &operation.realization.tag;
-                    self.take(sign_open(self.family, tag, &operator, false))?;
-                    self.scalar(ScalarNode::Row(&operation.operands[0]), alias)?;
-                } else if operation.kind == "null_test" {
-                    self.scalar(ScalarNode::Row(&operation.operands[0]), alias)?;
-                    self.take(if operation.original.negated(&self.arena) {
-                        " IS NOT NULL"
-                    } else {
-                        " IS NULL"
-                    })?;
-                } else if test != ZeroTest::Plain {
-                    let operator = self.operator(operation)?.unwrap_or_default();
-                    self.float_equality(test, &operator, |bytes, side| {
-                        bytes.scalar(ScalarNode::Row(&operation.operands[side]), alias)
-                    })?;
-                } else {
-                    let first = operation
-                        .operands
-                        .first()
-                        .ok_or_else(|| Raised::new("IndexError", "tuple index out of range"))?;
-                    let pushed = self.pushed.get(operation).copied();
-                    self.operand(first, pushed == Some(0), alias)?;
-                    let Some(operator) = self.operator(operation)? else {
-                        return Err(Raised::value_error("REFINEMENT_SCALAR_OPERATOR"));
-                    };
-                    let operator = match operator.as_str() {
-                        "==" => "=".to_owned(),
-                        "!=" => "<>".to_owned(),
-                        _ => operator,
-                    };
-                    let operator = if operation.kind == "logical" {
-                        operator.to_uppercase()
-                    } else {
-                        operator
-                    };
-                    self.take(&format!(" {operator} "))?;
-                    let second = operation
-                        .operands
-                        .get(1)
-                        .ok_or_else(|| Raised::new("IndexError", "tuple index out of range"))?;
-                    self.operand(second, pushed == Some(1), alias)?;
-                }
-                self.take(")")?;
             }
             ScalarNode::Row(RowValue::SQLUnary(unary)) | ScalarNode::Unary(unary) => {
                 let operator = unary
@@ -2501,6 +2459,88 @@ impl<'a> _Bytes<'a> {
         pair([0, 1], &format!(" + 0e0{equal}"), " + 0e0")
     }
 
+    /// An operation without the conversion of its own Decimal type, with an equality as `test` says.
+    fn operation(
+        &mut self,
+        operation: &SQLOperation,
+        test: ZeroTest,
+        alias: &str,
+    ) -> Result<(), Raised> {
+        use pietto_plan::_project::project_sql_emission_parameters::sign_open;
+        if operation.kind == "sign" {
+            let operator = self.operator(operation)?.ok_or_else(|| {
+                Raised::new(
+                    "TypeError",
+                    "startswith first arg must be str or a tuple of str, not NoneType",
+                )
+            })?;
+            let tag = &operation.realization.tag;
+            self.take(sign_open(self.family, tag, &operator, false))?;
+            self.scalar(ScalarNode::Row(&operation.operands[0]), alias)?;
+            return self.take(")");
+        }
+        self.take("(")?;
+        if operation.kind == "null_test" {
+            self.scalar(ScalarNode::Row(&operation.operands[0]), alias)?;
+            let negated = operation.original.negated(&self.arena);
+            return self.take(if negated {
+                " IS NOT NULL)"
+            } else {
+                " IS NULL)"
+            });
+        }
+        if test != ZeroTest::Plain {
+            let operator = self.operator(operation)?.unwrap_or_default();
+            self.float_equality(test, &operator, |bytes, side| {
+                bytes.scalar(ScalarNode::Row(&operation.operands[side]), alias)
+            })?;
+            return self.take(")");
+        }
+        let casts = rows::equality_operands(&self.arena, self.family, operation);
+        self.operand(operation, 0, casts.first().copied().flatten(), alias)?;
+        let Some(operator) = self.operator(operation)? else {
+            return Err(Raised::value_error("REFINEMENT_SCALAR_OPERATOR"));
+        };
+        let operator = match operator.as_str() {
+            "==" => "=".to_owned(),
+            "!=" => "<>".to_owned(),
+            _ if operation.kind == "logical" => operator.to_uppercase(),
+            _ => operator,
+        };
+        self.take(&format!(" {operator} "))?;
+        self.operand(operation, 1, casts.get(1).copied().flatten(), alias)?;
+        self.take(")")
+    }
+
+    /// One side of an operation, under the CAST that a MySQL equality of two exact numbers needs,
+    /// or coalesced where MySQL would misread the equality.
+    fn operand(
+        &mut self,
+        operation: &SQLOperation,
+        position: usize,
+        cast: Option<DecimalType>,
+        alias: &str,
+    ) -> Result<(), Raised> {
+        let operand = (operation.operands.get(position))
+            .ok_or_else(|| Raised::new("IndexError", "tuple index out of range"))?;
+        if let Some(digits) = cast {
+            self.take("CAST(")?;
+            self.operand(operation, position, None, alias)?;
+            return self.take(&rows::decimal_cast(self.family, digits));
+        }
+        // The arithmetic of a target is exact, so an inner result that fits needs no conversion.
+        if rows::nested_decimal(operation, operand)
+            && let RowValue::SQLOperation(nested) = operand
+            && !rows::decimal_computed(&self.arena, self.family, nested).is_some_and(|c| c.checked)
+        {
+            return self.operation(nested, ZeroTest::Plain, alias);
+        }
+        let pushed = self.pushed.get(operation) == Some(&position);
+        self.take(if pushed { "COALESCE(" } else { "" })?;
+        self.scalar(ScalarNode::Row(operand), alias)?;
+        self.take(if pushed { ")" } else { "" })
+    }
+
     fn list_exprs(&mut self, items: &[Arc<Expr>], separator: &str) -> Result<(), Raised> {
         for (i, item) in items.iter().enumerate() {
             if i > 0 {
@@ -2582,7 +2622,10 @@ impl<'a> _Bytes<'a> {
                 };
                 self.take(&n.to_string())?;
             }
-            "null" => self.take("NULL")?,
+            "null" => match args.first() {
+                Some(Arg::Str(name)) => self.take(&format!("CAST(NULL AS {name})"))?,
+                _ => self.take("NULL")?,
+            },
             "and" | "or" => {
                 self.take("(")?;
                 if args.is_empty() {
@@ -3046,7 +3089,8 @@ pub fn _page_coordinates(value: &RefinedQuery) -> Vec<Arc<Coordinate>> {
 }
 
 /// py: `_project/project_refinement_verification.py:1554`
-/// One page's syntax: a continuation reads every coordinate.
+/// One page's syntax: a continuation reads every coordinate, and on MySQL its relations are those
+/// of `mysql_reads`.
 pub fn _page_statement(value: &RefinedQuery, continuation: bool) -> Result<Statement, Raised> {
     let coordinates = _page_coordinates(value);
     let mut predicate = None;
@@ -3105,10 +3149,17 @@ pub fn _page_statement(value: &RefinedQuery, continuation: bool) -> Result<State
     let mut query = (*value.statement.query).clone();
     query.r#where = predicate;
     query.limit = Some(IntOrExpr::Expr(limit));
-    Ok(Statement {
+    let statement = Statement {
         ctes: value.statement.ctes.clone(),
         query: Arc::new(query),
         recursive: value.statement.recursive,
+    };
+    let fields = value.original.fields();
+    Ok(match fields.family() {
+        "mysql" => {
+            mysql_reads(statement, fields.limits().nodes).map_err(|e| Raised::value_error(&e.0))?
+        }
+        _ => statement,
     })
 }
 
@@ -3133,6 +3184,9 @@ pub fn verify_native(
             Some(size) => page_syntax(value, frontier, size)?,
         };
         _need(same(&*native.statement, &expected), "PAGE_STATEMENT")?;
+        // The whole statement is no page: no released path runs it.
+        let page = size.is_some() && value.original.fields().family() == "mysql";
+        _need(!page || mysql_reads_hold(&native.statement), "MYSQL_READS")?;
         let limits = _syntax_resources(&native.statement, value.original.fields())?;
         _need(
             native.sql.len() as i64 <= limits.sql_bytes

@@ -471,19 +471,20 @@ a MySQL query in one of the paired forms (Wave A
 `recovery_paired_form_not_admitted`, since its refined statement is no form.
 These checks
 read the live query alone, so `recover` makes them in this order also when
-its restated `values` or `parameters` cannot bind. Last, on PostgreSQL, they
-render the bound query's first page and refuse a query whose SQL R2 does not
-read (see the R2 boundary below) with `refinement_sql_not_admitted`, or with
-`recovery_statement_time_not_admitted` when the query reads `now()`. This check
-renders the bound query, so `recover` makes it only when its restated values
-and parameters bind.
-Ordinary execution on every route, an ordinary
-`save` and bundles accept them. Last, on MySQL, `save_recoverable` and
-`recover` refuse a query in a form that `0.1.11` refused, one that
+its restated `values` or `parameters` cannot bind. Then, on MySQL, they refuse
+a query in a form that `0.1.11` refused, one that
 Phase77 opened in `0.1.12`, with `recovery_form_not_admitted` (see the R2
 boundary below); `compile_query` records which forms those are, so
 `recover` makes this check also when its restated values or parameters
-cannot bind. Before all of these R2 checks,
+cannot bind. Last, they render the bound query's first page. They refuse a
+query with `refinement_sql_not_admitted` when that page does not keep a rule of
+the query's SQL (see below) and, on PostgreSQL, when R2 does not read the page
+(see the R2 boundary below); a PostgreSQL query that reads `now()` has
+`recovery_statement_time_not_admitted` instead. This check
+renders the bound query, so `recover` makes it only when its restated values
+and parameters bind.
+Ordinary execution on every route, an ordinary
+`save` and bundles accept them. Before all of these R2 checks,
 `save_recoverable`, and `recover` when its restated values and parameters
 bind, refuse a result wider than one batch (see [Results](#results)) with
 `PIE-R1004` (`result_width_limit_exceeded`).
@@ -509,6 +510,35 @@ the compiled source order, with one declaration for every source, including
 guarded and refined sources. An ordinary `save`, a source-free reader/export,
 and a loaded bundle never acquire this authority. R2 uses the same factual
 operation replay and possible `SaveCloseHandle` rule as ordinary save.
+
+R2 does not send the query's own SQL. It writes pages, statements that find the
+same rows with a key for each row, so that a later page starts after the last
+row it saved. A page keeps every rule that keeps the rows of the query's SQL
+right, such as the CAST of a computed `Decimal` to its type and the optimizer
+hint of a MySQL statement. It leaves out the `+ 0e0` that MySQL SQL writes beside
+some `Float` comparisons, which only `MEMORY` temporary tables need: no route
+reads your rows in a session that has them. A query whose SQL needs a rule that a
+page does not have is refused with `refinement_sql_not_admitted` before any
+workspace access or connection; `execute` and `save` accept it.
+
+MySQL can lose rows of a relation that it stores when a statement reads it twice,
+so a MySQL page defines such a relation once for each read and computes it once
+for each. A relation whose JOINs MySQL would run again for each row is computed
+once, behind a `LIMIT`, and every page computes it again: on tables of 200,000
+rows a page of such a query took 4.2 to 4.6 seconds (measured with 10,000 rows,
+more than a page holds), where `execute` took 1 to 2 for the whole result. Save a
+large result of one with the largest `batch_rows`, 4096, or with `save`.
+Such copies multiply with the inputs of an `intersect all` or `except all`: on
+MySQL one of four or more inputs, and some with three or with another such set
+inside, mostly where the inputs are JOINs, are refused with
+`refinement_resource_limit_exceeded` before any workspace access or connection. The
+pages of these two compare the rows of an input with each other, so at some hundred
+rows an input, or some 40 with three inputs or such a set inside, a page can pass the
+10 second limit of a statement, and the attempt ends `FAILED`. `execute` and `save`
+run the query's own SQL, which numbers equal rows instead.
+
+The database chooses which of several tied rows a `limit` or a numbering takes,
+so for such a query a saved result can hold other tied rows than one `execute`.
 
 R2 pages bind their own placeholders beside the query's: every page binds its
 row count, and a continuation page one value per recovery coordinate wherever
@@ -2605,7 +2635,9 @@ or a successful semantic check alone establishes none of those premises.
   not read the null-safe comparison of `same_value` wherever it appears (a
   SELECT item, WHERE, a `let` or a JOIN `on`, where PostgreSQL writes it with
   `COALESCE`), an ordered `first` or `last`,
-  or a LIMIT or window function argument that reads a header parameter either. Modern
+  or a LIMIT or window function argument that reads a header parameter either. It
+  reads the CAST that Pietto itself adds to a computed `Decimal` or to an equality
+  of two exact numbers. Modern
   source spellings such as an inclusive comparison chain or `Float(value)`
   still lower to the corresponding SQL operations and do not remove this
   boundary. On PostgreSQL, `save_recoverable` and `recover` render the first
@@ -2631,7 +2663,8 @@ or a successful semantic check alone establishes none of those premises.
   and values computed from aggregates, such as `count() + 1`, with
   PIE-R1004 `recovery_form_not_admitted` before any workspace access or
   connection: no native qualification has run R2's refined statement of any
-  of them. It is the last R2 check, so a query that another one refuses
+  of them. Only the check that a first page keeps the rules of the query's SQL
+  comes after it, so a query that another one refuses
   keeps that refusal: a paired form (`recovery_paired_form_not_admitted`), a
   query that reads `now()` (`recovery_statement_time_not_admitted`), a
   [`Float` key](language.md#mysql-float-keys) of GROUP BY or DISTINCT,
@@ -2644,9 +2677,9 @@ or a successful semantic check alone establishes none of those premises.
   `save()`).
   `recover` makes the check also when its restated values or parameters
   cannot bind. This check does not apply to ordinary execution, an ordinary
-  `save`, bundles or PostgreSQL, and R2 of a MySQL query that `0.1.11`
-  compiled does not change, but for one repair: every page has an order, so it
-  tests a `Float` for a value that can be zero
+  `save`, bundles or PostgreSQL, and it takes every MySQL query that `0.1.11`
+  compiled. Every page has an order, so it tests a `Float` for a value that
+  can be zero
   [as an emitted statement with an order does](language.md#a-float-equality-that-mysql-answers-from-an-index).
 - R2 refines a `where any(...)` or `where not any(...)` test, the rewrite of
   a retired `semi join` or `anti join`, as the JOIN it replaces only when it

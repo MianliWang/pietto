@@ -44,6 +44,8 @@ mod forge_l5fx_jobs;
 mod identity;
 #[path = "key_verification.rs"]
 mod key_verification;
+#[path = "recovery_rules.rs"]
+mod recovery_rules;
 
 /// Every `tests/*.rs` file is a module here or a `[[test]]` target of its own, so a file added
 /// later cannot silently stop running.

@@ -74,6 +74,7 @@ CORRELATED_READS = "S14 docs/language.md correlated scalar/IN; docs/execution.md
 ORDERED_READS = "S14 docs/language.md ORDER BY/LIMIT reads"
 SERIES = "S15 docs/language.md generate_series; docs/execution.md R2 and MySQL"
 SAVED_PARAMETERS = "S11 docs/execution.md#parameters (saved bindings, R2)"
+SETS = "docs/language.md set operations ALL; docs/execution.md R2"
 CAPTURED_PARAMETERS = "S11 docs/language.md header reads in lets with capture lines"
 # A scalar read of more than one row (docs/execution.md Errors) on every
 # route, and the attempt the server's error ends (docs/execution.md Terminal
@@ -455,6 +456,42 @@ ORACLES: dict[str, dict[str, Any]] = {
         "rows": [
             _times(2, BIG, None) + _times(2, 0, BIG),
             _times(2, BIG, None) + [_row(0, None)] + _times(2, 1, BIG),
+        ],
+        "negatives": {},
+        "vectors": {},
+    },
+    # paired: each text of rows beside each flag of p0, so (true, t) twice,
+    # (false, t) and (NULL, t) once for each of the four rows. INTERSECT ALL
+    # keeps the twelve of the ids above 0.
+    "set_intersect_all": {
+        "compile": (V1, [], [], 0, 0),
+        "bundle": _cell(OK, SETS),
+        "routes": _plain_routes(SETS),
+        "rows": [
+            _times(4, True, TRAIL)
+            + _times(2, False, TRAIL)
+            + _times(2, None, TRAIL)
+            + _times(2, True, "a ")
+            + _times(1, False, "a ")
+            + _times(1, None, "a ")
+        ],
+        "negatives": {},
+        "vectors": {},
+    },
+    # EXCEPT ALL takes the two BIG rows beside the p0 ids above 0 (true twice,
+    # NULL once) away: six of the sixteen.
+    "set_except_all": {
+        "compile": (V1, [], [], 0, 0),
+        "bundle": _cell(OK, SETS),
+        "routes": _plain_routes(SETS),
+        "rows": [
+            _times(2, False, TRAIL)
+            + _times(2, True, "A")
+            + _times(1, False, "A")
+            + _times(1, None, "A")
+            + _times(2, True, "a ")
+            + _times(1, False, "a ")
+            + _times(1, None, "a ")
         ],
         "negatives": {},
         "vectors": {},

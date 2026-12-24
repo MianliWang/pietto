@@ -1653,7 +1653,8 @@ one row, several rows) and `in`/`not in` reads, correlated `exists`, `scalar`
 and `in`/`not in` reads, CROSS, INNER and LEFT LATERAL joins (with a top-1 let),
 `in` over correlated ORDER BY/LIMIT lets,
 `generate_series` alone and joined with a source (MySQL BLOCKED), header
-parameters read inside lets with capture lines, and one parameterized query
+parameters read inside lets with capture lines, `intersect all` and `except all`
+of two JOINs over columns without an index, and one parameterized query
 that R2 recovers. `tests/test_harness_execution_api.py` runs each shape's
 database-free facts against the checkout and the native steps against a
 stand-in owner bound to the real public signatures. Each target's worker stops

@@ -44,7 +44,7 @@ use crate::_project::project_refinement_order::{
     Coordinate, CoordinateAddress as A, before, equality, integer_coordinate, scalar_coordinate,
 };
 use crate::_project::project_refinement_rendering::{
-    Arg, CTE, Expr, Join, Order, Relation, Select, SetQuery, Source, Statement, Syntax,
+    Arg, CTE, Expr, Join, Order, Relation, Select, SetQuery, Source, Statement, Syntax, absent_key,
     conjunction, integer, original_aggregate, r#ref, syntax_work,
 };
 use crate::_project::project_refinement_windows::{WindowRequest, lower_window};
@@ -677,8 +677,8 @@ impl Lowering<'_> {
                     if k == j {
                         key_exprs.extend(values(&alias, &other.key_names));
                     } else {
-                        let null = Expr::new("null", Vec::new());
-                        key_exprs.extend(std::iter::repeat_n(null, other.key_names.len()));
+                        let keys = other.coordinates.iter();
+                        key_exprs.extend(keys.map(|k| absent_key(self.family, operands.len(), k)));
                     }
                 }
                 let mut columns = pairs(public_names, values(&alias, public_names))?;
