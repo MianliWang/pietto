@@ -25,7 +25,7 @@ forge-hooks = ["pietto-emit/forge-hooks"]
 arrow-array = { version = "=60.2.0", default-features = false }
 arrow-data = { version = "=60.2.0", default-features = false }
 arrow-schema = { version = "=60.2.0", default-features = false }
-indexmap = "=2.14.2"
+indexmap = "=2.15.0"
 pietto-drivers = { path = "../pietto-drivers", default-features = false, features = ["sqlite"] }
 pietto-diag = { path = "../pietto-diag" }
 pietto-exec = { path = "../pietto-exec" }
@@ -50,7 +50,7 @@ pietto-project-base = { path = "../pietto-project-base", features = ["forge-coun
 # tests/forge_l5fp_exec3.rs replaces the PostgreSQL owner's `/dev/null` stat (`forge-hooks`).
 pietto-exec = { path = "../pietto-exec", features = ["fault-seam", "forge-hooks"] }
 # tests/forge_l5fp_exec3.rs: the PostgreSQL stub's TLS (`api.server_tls`), the version pietto-drivers pins.
-rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+rustls = { version = "=0.23.49", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 arrow-ipc = { version = "=60.2.0", default-features = false }
 # tests/forge_l5fx_jobs.rs: the jobs group's forge fixtures (pietto-jobs/tests/forge) and the
 # controlled source behind the runtime's owner (L5-FORGE-INDEX Q2(b)).

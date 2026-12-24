@@ -17,7 +17,7 @@ forge-counters = []
 forge-release = []
 
 [dependencies]
-indexmap = "=2.14.2"
+indexmap = "=2.15.0"
 pyvalue = { path = "../pyvalue" }
 
 [dev-dependencies]
