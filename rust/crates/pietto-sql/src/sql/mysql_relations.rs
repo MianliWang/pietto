@@ -886,7 +886,7 @@ pub fn _with_dependencies(
     let rerun = &emission.facts.rerun;
     if let Some(twice) = stored_read_twice(dependencies, &stored, rerun, &bodies, &sql) {
         let mut message = format!(
-            "Its SQL reads relation {} more than once, and MySQL keeps that relation in one temporary table for the whole statement: MySQL 8.4.12 loses rows of a second read once that table leaves memory, and 8.4.13 can still fail with error 1146. Pietto reads a copy of the relation for each of two reads, but no third, nor a copy of a relation that picks among tied rows by a limit or a row-order window, which can differ; read the relation once, or emit the statement for PostgreSQL",
+            "Its SQL reads relation {} more than once, and MySQL keeps that relation in one temporary table for the whole statement: MySQL 8.4.12 loses rows of a second read once that table leaves memory, and 8.4.13 can still fail with error 1146, or lose rows of an INTERSECT or EXCEPT. Pietto reads a copy of the relation for each of two reads, but no third, nor a copy of a relation that picks among tied rows by a limit or a row-order window, which can differ; read the relation once, or emit the statement for PostgreSQL",
             twice.name
         );
         if emission.facts.rerun.contains(&twice.symbol) {

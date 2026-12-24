@@ -1719,7 +1719,8 @@ def test_mysql_copies_a_relation_that_a_full_join_reads_twice(
         "MySQL SQL emission is not implemented for RelationIR: result. Its SQL reads "
         "relation kept more than once, and MySQL keeps that relation in one temporary "
         "table for the whole statement: MySQL 8.4.12 loses rows of a second read once "
-        "that table leaves memory, and 8.4.13 can still fail with error 1146. "
+        "that table leaves memory, and 8.4.13 can still fail with error 1146, or lose "
+        "rows of an INTERSECT or EXCEPT. "
     )
     assert any(message.startswith(expected) for message in messages) == (copies is None)
     assert run.code == (1 if copies is None else 0), run.json
