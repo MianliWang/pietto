@@ -463,8 +463,8 @@ def generated_project(root: Path, case: Any) -> Path:
 def fenced_ctes(document: dict[str, Any]) -> dict[str, bool]:
     """Each CTE of a staged statement, read from its tokens alone, and whether
     it is `AS MATERIALIZED (`. Asserts the route page's rules for multiple
-    stages: a CTE that two or more later tokens read, and a JOIN stage over
-    one, is fenced, and no other is; and a later token reads every column of
+    stages: a CTE that two or more later tokens read, a JOIN stage over one,
+    and a stage that numbers its rows is fenced, and no other is; and a later token reads every column of
     a stage, but in a stage of one column and in one that keeps its columns:
     DISTINCT, an ordering by position, a set other than UNION ALL, VALUES."""
     sql = document["sql"].encode()
@@ -489,7 +489,8 @@ def fenced_ctes(document: dict[str, Any]) -> dict[str, bool]:
         joined = any(k == "syntax" and " JOIN " in t for t, k, _ in body)
         inputs = [t for t, _, r in body if r == "relation"]
         shared = reads[name] > 1 or joined and any(reads.get(t, 0) > 1 for t in inputs)
-        assert fenced == shared, (name, document["sql"])
+        numbers = any(t.startswith("row_number(") for t, _, _ in body)
+        assert fenced == (shared or numbers), (name, document["sql"])
         keeps = any(
             r in ("distinct", "order_key")
             or (r == "set_operation" and t.strip() != "UNION ALL")

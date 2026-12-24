@@ -159,7 +159,9 @@ parameters and fields of type `Int`, `Float`, `Text`, `Bool`, `Date`,
 the columns of its own inputs by position. A stage that later stages read
 two or more times is a shared computation, written `AS MATERIALIZED`. A
 JOIN stage that reads such a stage is written `AS MATERIALIZED` too, so
-that DuckDB keeps the written join order there. DuckDB inlines every other
+that DuckDB keeps the written join order there. So is a stage that computes
+`row_number()`, since DuckDB otherwise joins the rows that a later `where`
+keeps to a second read of the table. DuckDB inlines every other
 stage. Each stage selects only the columns that a later stage reads, in
 their order, or its first column when no later stage reads one. A stage
 with `select distinct`, a set operation other than `union all` and a VALUES

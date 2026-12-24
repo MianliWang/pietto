@@ -1531,9 +1531,10 @@ impl Builder<'_> {
         self.ctes.push((name.into(), at, joined));
         self.syntax(id, " AS MATERIALIZED (");
     }
-    /// A CTE that two or more fragments after it read, and a JOIN stage over such a CTE,
-    /// keep `AS MATERIALIZED (`: the first is a shared computation, and the second keeps
-    /// DuckDB from joining two reads of it first. DuckDB inlines any other CTE.
+    /// A CTE that two or more fragments after it read, a stage that numbers its rows, and a
+    /// JOIN stage over a CTE of the first kind keep `AS MATERIALIZED (`: the first is a shared
+    /// computation, and the last keeps DuckDB from joining two reads of it first. DuckDB
+    /// inlines any other CTE.
     fn fence(&mut self) {
         let code = &mut self.statement.code;
         // The definition and at least two reads.
@@ -1550,7 +1551,9 @@ impl Builder<'_> {
             .collect();
         for (name, at, joined) in &self.ctes {
             if !shared.contains(name.as_str())
-                && !joined.iter().any(|j| shared.contains(j.as_str()))
+                && !joined
+                    .iter()
+                    .any(|j| j == name || shared.contains(j.as_str()))
                 && let Some(fence) = code.get_mut(*at)
             {
                 fence.text = " AS (".into();
@@ -2208,7 +2211,16 @@ impl Builder<'_> {
             &b.predecessor
         };
         if !last {
-            self.cte(id, &name, vec![]);
+            // Above an inlined `row_number() = 1` DuckDB reads the table a second time and joins
+            // it to the kept rows, which is dearer when most rows are kept: its own name keeps
+            // the fence of the stage that numbers.
+            let numbers = self
+                .values
+                .plan
+                .windows
+                .iter()
+                .any(|w| w.block == b.r#ref && w.function.name == "row_number");
+            self.cte(id, &name, if numbers { vec![name.clone()] } else { vec![] });
         } else if !self.ctes.is_empty() {
             self.syntax(id, " ");
         }

@@ -3177,8 +3177,8 @@ STAGED_FENCES = {
         0,
     ),
     "read_twice": (_BASE + "table result:\n    union all base, base\n", 1),
-    "shared_ranked_stage": (RANKED_JOINS, 3),
-    "shared_on_the_left": (RANKED_FIRST, 3),
+    "shared_ranked_stage": (RANKED_JOINS, 4),
+    "shared_on_the_left": (RANKED_FIRST, 4),
     "unread_fields": (
         _BASE + "table result:\n    from base\n    where ok\n    select id\n",
         0,
