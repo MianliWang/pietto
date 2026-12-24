@@ -121,6 +121,11 @@ pub struct Guards {
     /// of each that can fail: by the address of its read, or by the output that passes it on.
     pub bare_reads: HashMap<usize, String>,
     pub bare_outputs: HashMap<(Unit, usize), String>,
+    /// The CTEs behind a LEFT or RIGHT JOIN that MySQL merges and of which a guard asks what they keep, but
+    /// none of whose columns there has a value in each row that they read: a row that they remove,
+    /// with NULL in all of these, reads as one that the JOIN leaves out. A LIMIT that keeps every
+    /// row has MySQL remove it first, and then no guard asks.
+    pub untold: HashSet<Unit>,
 }
 
 #[derive(Clone)]
@@ -158,6 +163,9 @@ struct Output {
     behind: bool,
     /// Whether it reads a column of a stored CTE that MySQL never computes for a condition.
     stored: bool,
+    /// Whether it has a value in each row that the unit reads, also in one that the unit removes.
+    /// None where the type of its column tells that.
+    valued: Option<bool>,
 }
 
 /// What MySQL does with a CTE where a reader has conditions on it.
@@ -345,6 +353,7 @@ type Inputs = HashMap<String, (Arc<SQLSymbol>, Unit)>;
 struct Body<'a> {
     ast: &'a Ast,
     units: &'a HashMap<Unit, Reads>,
+    valued: &'a Valued,
     inputs: Inputs,
     /// The body's only alias.
     alias: Option<String>,
@@ -352,6 +361,8 @@ struct Body<'a> {
     kept: Vec<String>,
     /// Those of them whose row its JOIN can leave out, with the columns that can tell it.
     extended: HashMap<String, (Arc<SQLSymbol>, Vec<Arc<StageColumn>>)>,
+    /// Whether it is a FULL JOIN.
+    is_full: bool,
     /// Its own conditions so far, and whether they are all there.
     own: Vec<Measured>,
     complete: bool,
@@ -453,22 +464,31 @@ impl Body<'_> {
     }
 
     /// The columns of an input by which a test of `tables` passes a row that the JOIN leaves out:
-    /// one that a row never has NULL in, or all that readers find. None where it has none.
-    fn missing(&self, alias: &str, tables: &Tables) -> Option<Missing> {
+    /// one that a row never has NULL in, or all those of `tables` that readers find. None where it
+    /// has none. `removed`: whether MySQL can test a condition of the reader on a row that the test
+    /// keeps out. The column asked has a value in such a row too, and is one of another table where
+    /// those of `tables` have none.
+    fn missing(&self, alias: &str, tables: &Tables, removed: bool) -> Option<Missing> {
         let (symbol, telling) = self.extended.get(alias)?;
-        let columns = telling.iter().filter(|column| {
+        let (own, others): (Vec<_>, Vec<_>) = telling.iter().partition(|column| {
             let reach = self.reach(std::iter::once((Some(symbol), *column)));
             outermost(&reach.tables).is_subset(tables)
         });
-        let mut columns: Vec<_> = columns
+        let unit = self.inputs.get(alias).map(|(_, unit)| unit);
+        let has_value = |column: &&Arc<StageColumn>| never_null(self.valued, unit, column);
+        let one = if removed && !own.iter().any(has_value) {
+            others.into_iter().find(has_value)
+        } else {
+            let declared = |column: &&Arc<StageColumn>| {
+                column.realization().nullable == BoolOrStr::Bool(false)
+                    && (!removed || has_value(column))
+            };
+            own.iter().copied().find(declared)
+        };
+        let columns = one.map_or(own, |one| vec![one]).into_iter();
+        let columns: Missing = columns
             .map(|column| (symbol.clone(), column.clone()))
             .collect();
-        let is_declared = |(_, column): &(_, Arc<StageColumn>)| {
-            column.realization().nullable == BoolOrStr::Bool(false)
-        };
-        if let Some(declared) = columns.iter().position(is_declared) {
-            columns = vec![columns.swap_remove(declared)];
-        }
         (!columns.is_empty()).then_some(columns)
     }
 
@@ -493,7 +513,10 @@ impl Body<'_> {
                     continue;
                 }
                 let missing = match self.extended.contains_key(*alias) {
-                    true => self.missing(alias, tables),
+                    true => {
+                        let removed = !self.is_full && merges_filter(self.units, unit, *place);
+                        self.missing(alias, tables, removed)
+                    }
                     false => Some(Missing::new()),
                 };
                 let Some(missing) = missing else { continue };
@@ -530,7 +553,7 @@ impl Body<'_> {
             let mut reach = self.reach_of(test);
             let of = outermost(&reach.tables);
             let missing = match extended {
-                Some(alias) => self.missing(alias, &of),
+                Some(alias) => self.missing(alias, &of, false),
                 None => Some(Missing::new()),
             };
             let missing = missing.filter(|_| !once && size <= GUARD_SIZE);
@@ -697,6 +720,33 @@ impl Body<'_> {
         }
     }
 
+    fn valued_column(&self, (alias, column): Column<'_>) -> bool {
+        let unit = self.name(alias).and_then(|name| self.inputs.get(name));
+        never_null(self.valued, unit.map(|(_, unit)| unit), column)
+    }
+
+    /// Whether a value is NULL for no row that the body reads.
+    fn valued(&self, value: &RowValue) -> bool {
+        if let Some(column) = column(value) {
+            return self.valued_column(column);
+        }
+        let mut found = parts(value).iter().map(|part| self.valued(part));
+        match value {
+            RowValue::SQLOperation(operation) if !rows::mysql_subquery(value) => {
+                let name =
+                    (operation.original.callee_name()).filter(|_| operation.kind == "scalar_call");
+                match (operation.kind.as_str(), name) {
+                    ("null_test", _) | (_, Some("same_value" | "now")) => true,
+                    (_, Some("coalesce")) => found.any(|valued| valued),
+                    (_, Some("nullif")) => false,
+                    ("conditional", _) => found.step_by(2).all(|valued| valued),
+                    _ => found.all(|valued| valued),
+                }
+            }
+            _ => rows::realization_of(self.ast, value, "mysql").nullable == BoolOrStr::Bool(false),
+        }
+    }
+
     fn computed(&self, value: &RowValue) -> Output {
         let (reach, tests) = (self.reach_of(value), self.tests(value));
         Output {
@@ -709,6 +759,7 @@ impl Body<'_> {
             tests,
             stored: (nodes(value).into_iter().filter_map(column))
                 .any(|column| self.stored(column).is_some()),
+            valued: Some(self.valued(value)),
         }
     }
 
@@ -734,8 +785,32 @@ impl Body<'_> {
             reads: read.into_iter().map(|read| (0, read)).collect(),
             tests,
             stored: self.stored((alias, column)).is_some(),
+            valued: Some(self.valued_column((alias, column))),
         }
     }
+}
+
+/// The outputs of the units with the `valued` of each.
+type Valued = HashMap<(Unit, usize), bool>;
+
+/// Whether each row that the JOINs and filters of a unit read has a value in a column of it.
+fn never_null(valued: &Valued, unit: Option<&Unit>, column: &StageColumn) -> bool {
+    let place = unit.and_then(|unit| Some((unit.clone(), position(unit, &column.name)?)));
+    let found = place.and_then(|place| valued.get(&place).copied());
+    found.unwrap_or_else(|| column.realization().nullable == BoolOrStr::Bool(false))
+}
+
+/// Whether MySQL merges a unit and, with it, a filter that a `kept` of it tells of. What it pushes
+/// into a CTE that it stores it tests after the filters there.
+fn merges_filter(told: &HashMap<Unit, Reads>, unit: &Unit, place: usize) -> bool {
+    let merged = told.get(unit).filter(|told| !told.stored || is_full(unit));
+    let kept = merged.and_then(|told| told.kept.get(place));
+    kept.is_some_and(|kept| {
+        kept.tests.iter().any(|test| match &test.test {
+            Test::Kept(_, below, place, _) => merges_filter(told, below, *place),
+            Test::Condition(..) => true,
+        })
+    })
 }
 
 /// MySQL joins a row before it knows that it is there: no condition comes after a test of that.
@@ -862,6 +937,7 @@ struct Walk<'a> {
     filled: &'a dyn Fn(&JoinColumn) -> bool,
     read: &'a dyn Fn(&Unit) -> Reading,
     told: HashMap<Unit, Reads>,
+    valued: Valued,
     /// The outputs that conditions read, and those that their guards read.
     needs: Vec<(Unit, usize)>,
     reads: Vec<Read>,
@@ -882,10 +958,12 @@ impl Walk<'_> {
         let mut body = Body {
             ast: self.ast,
             units: &self.told,
+            valued: &self.valued,
             inputs: read,
             alias: None,
             kept: Vec::new(),
             extended: HashMap::new(),
+            is_full: is_full(unit),
             own: Vec::new(),
             complete: true,
             needs: Vec::new(),
@@ -924,6 +1002,7 @@ impl Walk<'_> {
                                 .map(|read| (0, read))
                                 .collect(),
                             reach: body.reach(columns()),
+                            valued: Some(columns().all(|column| body.valued_column(column))),
                             ..Output::default()
                         }
                     })
@@ -934,8 +1013,12 @@ impl Walk<'_> {
         self.needs.append(&mut body.needs);
         self.reads.append(&mut body.reads);
         self.found.values.extend(std::mem::take(&mut body.values));
+        let valued = outputs.iter().enumerate();
+        let valued = valued.filter_map(|(at, output)| Some(((unit.clone(), at), output.valued?)));
+        let valued: Vec<_> = valued.collect();
         let read = (self.read)(unit);
         if read == Reading::Stored {
+            self.valued.extend(valued);
             return;
         }
         // The one group of no key is there without a row too.
@@ -959,6 +1042,7 @@ impl Walk<'_> {
             outputs,
         };
         self.told.insert(unit.clone(), told);
+        self.valued.extend(valued);
     }
 }
 
@@ -982,6 +1066,7 @@ pub fn guards(
         filled,
         read,
         told: HashMap::new(),
+        valued: HashMap::new(),
         needs: Vec::new(),
         reads: Vec::new(),
         order: Vec::new(),
@@ -992,6 +1077,7 @@ pub fn guards(
     }
     let Walk {
         told,
+        valued,
         needs,
         reads,
         order,
@@ -1004,7 +1090,7 @@ pub fn guards(
     let mut needs: HashMap<_, _> = needs.into_iter().map(|read| (read, true)).collect();
     let mut asked = Asked::default();
     for tests in found.values.values() {
-        asked.tests(tests);
+        asked.tests(&told, &valued, None, tests);
     }
     asked.bare(&mut found, &told, None, &reads);
     for unit in order.iter().rev() {
@@ -1017,7 +1103,7 @@ pub fn guards(
                 continue;
             }
             let mut tests = joined(kept.tests.clone());
-            asked.tests(&tests);
+            asked.tests(&told, &valued, Some(unit), &tests);
             if let [(Test::Condition(value, missing), after)] = &mut tests[..]
                 && missing.is_empty()
                 && !is_test(value)
@@ -1042,7 +1128,7 @@ pub fn guards(
             }
             if (is_tested || output.behind) && !output.tests.is_empty() {
                 let tests = joined(output.tests.clone());
-                asked.tests(&tests);
+                asked.tests(&told, &valued, Some(unit), &tests);
                 asked.bare(&mut found, &told, Some(&output_of), &output.reads);
                 found.outputs.insert(output_of, tests);
             }
@@ -1051,6 +1137,7 @@ pub fn guards(
             found.told.insert(unit.clone(), columns);
         }
     }
+    found.untold = asked.untold;
     found
 }
 
@@ -1059,13 +1146,31 @@ pub fn guards(
 struct Asked {
     kept: HashSet<(Unit, usize)>,
     outputs: HashSet<(Unit, usize)>,
+    untold: HashSet<Unit>,
 }
 
 impl Asked {
-    fn tests(&mut self, tests: &KeptTests) {
+    /// The tests that stand in `body`. MySQL makes no inner JOIN of a FULL JOIN, so it tests what
+    /// it pushes into one after the filters of the inputs.
+    fn tests(
+        &mut self,
+        told: &HashMap<Unit, Reads>,
+        valued: &Valued,
+        body: Option<&Unit>,
+        tests: &KeptTests,
+    ) {
         for (test, _) in tests {
-            if let Test::Kept(_, unit, place, _) = test {
-                self.kept.insert((unit.clone(), *place));
+            let Test::Kept(_, unit, place, missing) = test else {
+                continue;
+            };
+            self.kept.insert((unit.clone(), *place));
+            let mut columns = missing.iter().map(|(_, column)| column);
+            if !missing.is_empty()
+                && !columns.any(|column| never_null(valued, Some(unit), column))
+                && !body.is_some_and(is_full)
+                && merges_filter(told, unit, *place)
+            {
+                self.untold.insert(unit.clone());
             }
         }
     }
@@ -1129,8 +1234,8 @@ fn row_outputs(body: &mut Body<'_>, row: &RowBody) -> Vec<Output> {
 }
 
 /// The columns of an input whose row a JOIN can leave out that its readers find NULL there, without
-/// those that MySQL can fail to compute unless only all of them tell such a row and Pietto's SQL can
-/// fail for none. None of a let with a capture: MySQL runs it for each row of the other input unless
+/// those that MySQL can fail to compute unless only all of them tell such a row: MySQL stores the
+/// input then if Pietto's SQL can fail for one. None of a let with a capture: MySQL runs it for each row of the other input unless
 /// a condition on a value of it lets it start from the let's tables.
 fn telling(
     body: &Body<'_>,
@@ -1150,24 +1255,20 @@ fn telling(
             && !filled(column)
     });
     // To ask a column that can fail is to compute it.
-    let output_is = |column: &JoinColumn, is: fn(&Output) -> bool| {
+    let (failing, told): (Vec<_>, Vec<_>) = own.partition(|column| {
         let read = body.read(Some(&input.symbol), &column.read);
-        read.is_some_and(|read| body.computed_output(&read).is_some_and(is))
-    };
-    let (failing, told): (Vec<_>, Vec<_>) =
-        own.partition(|column| output_is(column, |output| output.fails));
-    let matched = if join.kind() == AuthoredJoinKind::Full {
-        HashSet::new()
-    } else {
-        let kind = AuthoredJoinKind::Inner;
-        null_rejected_ports(body.ast, kind, &join.equalities, join.predicate.as_ref())
-    };
+        read.is_some_and(|read| {
+            body.computed_output(&read)
+                .is_some_and(|output| output.fails)
+        })
+    });
+    let kind = AuthoredJoinKind::Inner;
+    let matched = null_rejected_ports(body.ast, kind, &join.equalities, join.predicate.as_ref());
     let tells = |column: &&Arc<JoinColumn>| {
         column.read.realization().nullable == BoolOrStr::Bool(false)
             || matched.contains(&column.r#match.r#ref())
     };
-    let raises = |column: &&Arc<JoinColumn>| output_is(column, |output| output.raises);
-    let columns = if failing.is_empty() || told.iter().any(tells) || failing.iter().any(raises) {
+    let columns = if failing.is_empty() || told.iter().any(tells) {
         told
     } else {
         [told, failing].concat()
@@ -1203,6 +1304,9 @@ fn join_outputs(
     let (extended, kept): (Vec<_>, Vec<_>) = (sides.into_iter())
         .take(if join.membership.is_none() { 2 } else { 1 })
         .partition(|(_, is_extended)| *is_extended);
+    let filling: HashSet<_> = (extended.iter())
+        .map(|(input, _)| input.symbol.name.clone())
+        .collect();
     body.kept
         .extend(kept.iter().map(|(input, _)| input.symbol.name.clone()));
     for pair in &join.equalities {
@@ -1239,7 +1343,13 @@ fn join_outputs(
         }
     }
     let outputs = join.columns.iter().filter_map(|column| match column {
-        JoinOutput::Column(column) => Some(body.passed(column.scope.as_ref(), &column.read)),
+        JoinOutput::Column(column) => {
+            let mut output = body.passed(column.scope.as_ref(), &column.read);
+            let is_filled =
+                (column.scope.as_ref()).is_some_and(|scope| filling.contains(&scope.name));
+            output.valued = output.valued.map(|valued| valued && !is_filled);
+            Some(output)
+        }
         JoinOutput::Group(_) => Some(Output::default()),
         JoinOutput::Withheld(_) => None,
     });

@@ -1249,14 +1249,15 @@ pub fn mysql_reads_once_computed(units: &[Unit], rendered: &RenderedSQL) -> bool
 /// NULL only for a missing row; the set holds the relations without such a column, and one that has
 /// none and a value for which Pietto's SQL can fail: a guard above the JOIN could not tell its rows.
 /// Such a relation ends in a LIMIT, so MySQL stores it, and the map takes its outputs as stored,
-/// as it takes those of the other units that end in the same LIMIT (`unmerged_lets`,
-/// `rerun_relations`, `laterals_apart` and `kept`, the last of `mysql_copies`), which the set holds
-/// too. The last map is `laterals_apart`.
+/// as it takes those of the other units that end in the same LIMIT (`unmerged_lets`, the `untold`
+/// of `Guards`, `rerun_relations`, `laterals_apart` and `kept`, the last of `mysql_copies`), which
+/// the set holds too. The last map is `laterals_apart`.
 #[allow(clippy::type_complexity)] // the three maps of a statement
 pub(super) fn null_extensions(
     ast: &Ast,
     units: &[Unit],
     merged: &HashSet<Unit>,
+    untold: &HashSet<Unit>,
     kept: &HashSet<Unit>,
 ) -> (
     HashMap<PlanRef, Arc<StageColumn>>,
@@ -1264,6 +1265,7 @@ pub(super) fn null_extensions(
     HashMap<Unit, bool>,
 ) {
     let mut stored = kept_apart(ast, units, merged);
+    stored.extend(untold.iter().cloned());
     stored.extend(rerun_relations(ast, units, merged, &stored));
     stored.extend(kept.iter().cloned());
     let apart = laterals_apart(ast, units, merged, &stored);

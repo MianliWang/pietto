@@ -281,7 +281,20 @@ fn render_units(w: &mut _Writer<'_>, units: &[Unit]) -> Raises<()> {
     if w.family() == "mysql" {
         w.nullable = nullable_units(units);
         w.equated = equated_types(w.ast, units);
-        (w.markers, w.stored, w.apart) = null_extensions(w.ast, units, &w.nullable, &w.whole);
+        loop {
+            (w.markers, w.stored, w.apart) =
+                null_extensions(w.ast, units, &w.nullable, &w.untold, &w.whole);
+            let read = |unit: &Unit| {
+                Reading::of(unit, w.apart.contains_key(unit), w.stored.contains(unit))
+            };
+            let filled = |column: &JoinColumn| w.markers.contains_key(&column.r#match.r#ref());
+            w.guards = guards(w.ast, units, &filled, &read);
+            let known = w.untold.len();
+            w.untold.extend(w.guards.untold.iter().cloned());
+            if w.untold.len() == known {
+                break;
+            }
+        }
         w.readers = stored_readers(units, &w.stored, &w.apart);
         // A read of a copy or of `shared` ends in a LIMIT too, and so does an INTERSECT or EXCEPT that MySQL computes.
         let counted = (units.iter())
@@ -292,10 +305,6 @@ fn render_units(w: &mut _Writer<'_>, units: &[Unit]) -> Raises<()> {
             .chain(counted);
         let limited = limited.cloned().collect();
         w.pushed = pushed_equalities(w.ast, units, &limited, &w.apart, &w.markers);
-        let read =
-            |unit: &Unit| Reading::of(unit, w.apart.contains_key(unit), w.stored.contains(unit));
-        let filled = |column: &JoinColumn| w.markers.contains_key(&column.r#match.r#ref());
-        w.guards = guards(w.ast, units, &filled, &read);
     }
     if !cte_units.is_empty() {
         let scope = w.scope()?;
@@ -344,21 +353,24 @@ fn render_all<'a>(make: impl Fn() -> _Writer<'a>, units: &[Unit]) -> Raises<_Wri
             break [copied, shared];
         }
         kept.extend(w.whole);
+        let untold = w.untold;
         w = make();
         w.whole = kept;
+        w.untold = untold;
         render_units(&mut w, units)?;
     };
     let in_order = w.zero_tests && reads_in_order(&w.chunks);
     w.needs.again = w.family() == "mysql" && plans_again(&w.chunks);
     let mut plain = !copied.is_empty() || !shared.is_empty() || in_order;
     while plain || w.hinted != w.needs {
-        let (needs, whole) = (w.needs, w.whole);
+        let (needs, whole, untold) = (w.needs, w.whole, w.untold);
         w = make();
         w.needs = needs;
         w.in_order = in_order;
         w.copied.clone_from(&copied);
         w.shared.clone_from(&shared);
         w.whole = whole;
+        w.untold = untold;
         render_units(&mut w, units)?;
         // A copy reads tables of its own, which a CTE read twice does not tell apart.
         w.needs.again = w.family() == "mysql" && plans_again(&w.chunks);

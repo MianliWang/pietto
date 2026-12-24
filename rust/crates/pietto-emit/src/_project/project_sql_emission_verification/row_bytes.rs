@@ -157,25 +157,45 @@ pub(super) fn verify(
     if family == "mysql" {
         let ends;
         [parameters, tied, ends] = body_facts(ctes, rendered, &r.settled);
-        let (_, mut stored) = extended_values(ast, units, &r.extended, &HashSet::new());
-        // The LATERAL bodies that MySQL keeps apart end in the same LIMIT, so MySQL computes
-        // none of their values again either.
-        stored.extend(unmerged_bodies(units));
-        stored.extend(rerun_units(ast, units, &r.extended, &stored));
-        // The other CTEs that the statement ends so: `reads_hold` tells below which must.
-        loop {
-            r.apart = laterals_apart(ast, units, &r.extended, &stored);
-            let apart: HashSet<Unit> = limited_units(&r.apart).collect();
-            let known = |&&i: &&usize| !stored.contains(&ctes[i]) && !apart.contains(&ctes[i]);
-            let more: Vec<usize> = ends.intersection(&tied).filter(known).copied().collect();
-            stored.extend(more.iter().map(|&i| ctes[i].clone()));
-            if more.is_empty() {
-                stored.extend(apart);
-                break;
+        let (mut untold, mut whole) = (HashSet::new(), false);
+        let stored = loop {
+            let (_, mut stored) = extended_values(ast, units, &r.extended, &HashSet::new());
+            // The LATERAL bodies that MySQL keeps apart end in the same LIMIT, so MySQL computes
+            // none of their values again either, and so do the CTEs that a guard cannot ask.
+            stored.extend(unmerged_bodies(units));
+            stored.extend(untold.iter().cloned());
+            stored.extend(rerun_units(ast, units, &r.extended, &stored));
+            limits.clear();
+            // The other CTEs that the statement ends so, once `untold` is known without them:
+            // `reads_hold` tells below which must.
+            loop {
+                r.apart = laterals_apart(ast, units, &r.extended, &stored);
+                let apart: HashSet<Unit> = limited_units(&r.apart).collect();
+                let known = |&&i: &&usize| !stored.contains(&ctes[i]) && !apart.contains(&ctes[i]);
+                let more = ends.intersection(&tied).filter(|_| whole).filter(known);
+                let more: Vec<usize> = more.copied().collect();
+                stored.extend(more.iter().map(|&i| ctes[i].clone()));
+                if more.is_empty() {
+                    stored.extend(apart);
+                    break;
+                }
+                limits.extend(more);
             }
-            limits.extend(more);
-        }
-        (r.markers, _) = extended_values(ast, units, &r.extended, &stored);
+            (r.markers, _) = extended_values(ast, units, &r.extended, &stored);
+            let filled = |column: &JoinColumn| r.markers.contains_key(&column.r#match.r#ref());
+            r.guards = guards(ast, units, &filled, &|unit| {
+                Reading::of(unit, r.apart.contains_key(unit), stored.contains(unit))
+            });
+            let known = untold.len();
+            untold.extend(r.guards.untold.iter().cloned());
+            if untold.len() == known {
+                let mut others = ends.intersection(&tied);
+                if whole || others.all(|&i| stored.contains(&ctes[i])) {
+                    break stored;
+                }
+                whole = true;
+            }
+        };
         r.kept = kept_rows(units, &stored, &r.apart);
         // A read by a copy, or of all rows of a name, ends in a LIMIT too, and so does an INTERSECT
         // or EXCEPT in whose table MySQL keeps the removed rows.
@@ -192,10 +212,6 @@ pub(super) fn verify(
             }
         }
         r.pushed = pushed_equalities(ast, units, &limited, &r.apart, &r.markers);
-        let filled = |column: &JoinColumn| r.markers.contains_key(&column.r#match.r#ref());
-        r.guards = guards(ast, units, &filled, &|unit| {
-            Reading::of(unit, r.apart.contains_key(unit), stored.contains(unit))
-        });
         r.stored = stored;
         r.equated = equated_types(ast, units);
     }

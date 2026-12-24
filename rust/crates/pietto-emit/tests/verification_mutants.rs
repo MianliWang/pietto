@@ -768,6 +768,17 @@ fn row_verifier_refuses_a_limit_for_values_that_are_null_by_themselves() {
     );
 }
 
+/// A guard above the JOIN cannot tell the rows that this filter removes from missing ones.
+#[test]
+fn row_verifier_refuses_a_filtered_relation_without_a_key_that_mysql_may_merge() {
+    refuses_rewritten_tokens(
+        "mysql",
+        "verification_removed_rows",
+        "table g:\n    from others\n    where id != 2\n    select q = key\ntable h:\n    from rows\n    let k = g\n    left join k on True\n    select id = rows.id, r = 7 / coalesce(k.q, 0)\nquery result:\n    from h\n    where r > 1\n    select id\n",
+        &[("every_row", None, "")],
+    );
+}
+
 /// The values of a relation that a LIMIT keeps MySQL from merging are stored: a later outer JOIN
 /// reads them as they are, here through `j`, which reads `k` once.
 #[test]

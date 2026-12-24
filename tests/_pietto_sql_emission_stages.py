@@ -1615,6 +1615,13 @@ class _Stages(_State):
                     "limited": (read or {}).get("limited", False),
                     "left_out": (root or read or {}).get("left_out"),
                     "raises": (root or read or {}).get("raises", False),
+                    **(
+                        {"never_none": root["never_none"]}
+                        if root is not None and "never_none" in root
+                        else {"never_none": self.never_none(read)}
+                        if read is not None
+                        else {}
+                    ),
                 }
             )
             columns.append(

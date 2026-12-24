@@ -1134,8 +1134,10 @@ of a NULL is ([which values are](../language.md#mysql-project-values-behind-an-o
 additive `ranges` roles are the `syntax` roles `null_extension_open` (`IF(`),
 `null_extension_qualifier`, `null_extension_then` (` IS NULL, NULL, `) and
 `null_extension_close` (`)`) and the `identifier` roles `null_extension_scope`
-and `null_extension_column`. A relation with such a value and no column to test ends in the
-`syntax` role `every_row` (` LIMIT 18446744073709551615`), and so does one with
+and `null_extension_column`. A relation with such a value and no column to test ends in
+the `syntax` role `every_row` (` LIMIT 18446744073709551615`). So does one with no such
+column and a value that has a check, one of which a LEFT or RIGHT JOIN reads no column that is
+never None where a [guard](../language.md#filtered-values) above asks for its filter, and one with
 [an outer JOIN or a `not any` filter beside another JOIN](../language.md#mysql-relations-with-an-outer-join-and-another-join)
 that MySQL would run once per row of its reader. A relation that MySQL must keep
 [apart from a LATERAL table](../language.md#mysql-joins-beside-a-lateral-table)

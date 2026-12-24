@@ -78,6 +78,8 @@ class _FixedDecoder(
         self.scan_occurrences, self.statements = _scan_occurrences(
             self.document, self.contract, self.premises, self.family
         )
+        # The columns that a guard asks beside a `kept`, with its CTE and that of the guard.
+        self.beside_kept: list[tuple[Any, Any, list[str]]] = []
         self.setted = any(
             r.get("denominator") == "generated" and r.get("kind") == "set_operation"
             for r in self.document["requirements"]

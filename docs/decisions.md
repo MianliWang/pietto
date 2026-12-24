@@ -4458,6 +4458,16 @@ computed column of a LEFT JOIN took up to 244 times as long as in `0.2.7`.
   one of its values, as for `amount / quantity`. The guard of an operation above the
   JOIN tests whether the row is there or is one that the filter keeps, and has no
   column for the first. A `let` with a `capture` has no such guard and no LIMIT.
+- A relation keeps the LIMIT too where such a guard asks for the filter of the relation,
+  or of one below it that MySQL merges with it, and a LEFT or RIGHT JOIN reads no column
+  of it that is never None (the lead, 2026-12-23). A row that the filter removes, with NULL in each
+  column read, passed for a missing one, and `1000 / coalesce(k.fee, 0)` failed for it
+  with error 1690; so did one over a plain field `fee = b` before this change. A column
+  that only the ON of an INNER JOIN keeps from None counts as one that can be None.
+  A relation that MySQL stores, as one with groups is, needs no LIMIT, nor does one that
+  a FULL JOIN reads: there MySQL tests a reader's condition after the filter. The guard asks a column that is never None
+  also where it is of another table than the value. Every other guard keeps its text. Not taken: to pass such a column of the source on as `kept` is, since a source
+  or a grouped relation can have none, and the LIMIT would still be needed.
 - A FULL JOIN keeps the `IF` and the LIMIT for every computed value, as before. In the
   SELECT that keeps the rows of a side, MySQL 8.4.12 and 8.4.13 take `(b * 2) IS NULL`
   over a `NOT NULL` column for a constant and can compute it before they have read a

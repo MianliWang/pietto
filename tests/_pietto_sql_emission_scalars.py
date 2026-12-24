@@ -2272,6 +2272,18 @@ class _Scalars(_State):
         """Whether MySQL computes a column where it is read by SQL with a failure of Pietto's."""
         return column.get("value", False) and column.get("raises", False)
 
+    def never_none_operation(self, node, operands):
+        """`never_none` of an operation over its resolved operands."""
+        found = [item.get("never_none", item["nullable"] is False) for item in operands]
+        name = node["name"] if node["kind"] == "scalar_call" else node["kind"]
+        if name in {"null_test", "same_value", "now"}:
+            return True
+        if name == "coalesce":
+            return any(found)
+        if name == "conditional":
+            return found[0] and found[2]
+        return name != "nullif" and all(found)
+
     def left_out(self, node, result, operands, limits):
         """`left_out_column` of an operation over its resolved operands."""
         parts = [item.get("left_out", (None, None))[limits] for item in operands]
@@ -2477,6 +2489,7 @@ class _Scalars(_State):
                 or read["realization"]["nullable"] is False,
                 "left_out": self.left_out_column(read),
                 "raises": self.raises_column(read),
+                "never_none": self.never_none(read),
             }
         if node["kind"] == "capture":
             _need(bool(self.capture_frames), "a captured field outside its reading row")
@@ -3985,4 +3998,5 @@ class _Scalars(_State):
             "raises": node.get("guarded") is True
             or bool(result.get("checked_decimal"))
             or any(item.get("raises", False) for item in operands),
+            "never_none": self.never_none_operation(node, operands),
         }

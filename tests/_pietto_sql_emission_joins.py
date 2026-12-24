@@ -25,6 +25,20 @@ class _Joins(_State):
         nullable = column["realization"]["nullable"]
         return (column.get("derived") if nullable is None else nullable) is False
 
+    def never_none(self, column):
+        """Whether each row that a relation reads has a value in a column, also a row that its
+        filter or the ON of an INNER JOIN removes."""
+        return column.get("never_none", self.never_null(column))
+
+    def tells(self, column, limits=True):
+        """Whether a column has a value in each row that a relation reads and none in the row
+        that an outer JOIN leaves out."""
+        return (
+            self.never_none(column)
+            and not self.raises_column(column)
+            and self.left_out_column(column)[limits] == "null"
+        )
+
     def recomputed(self, column):
         """A value that MySQL computes where it is read: no LIMIT stores it on its way."""
         return column.get("value", False) and not column.get("limited", False)
@@ -45,6 +59,9 @@ class _Joins(_State):
         found = {}
         for side in nulls if self.family == "mysql" else ():
             columns = [c for c in inputs[side]["columns"] if c.get("group") is None]
+            merges = kind != "full" and inputs[side]["kind"] in {"join", "named"}
+            if merges and not any(self.tells(c, limits=False) for c in columns):
+                inputs[side]["body"]["untold"] = True
             # No filter of a let with a capture counts above its JOIN.
             raises = inputs[side]["kind"] != "lateral" and any(
                 self.raises_column(c) for c in columns
@@ -753,6 +770,7 @@ class _Joins(_State):
                     "limited": carrier.get("limited", False),
                     "left_out": carrier.get("left_out"),
                     "raises": carrier.get("raises", False),
+                    "never_none": side not in nulls and self.never_none(carrier),
                 }
             )
             columns.append({"port": item["port"], "nulled": nulled})

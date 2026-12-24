@@ -397,6 +397,7 @@ class _Mysql(_State):
                     )
                     if parts[count] == "kept_scope":
                         _need(texts[count : count + 2] == [alias, "."], "a kept column")
+                        self.beside_kept.append((cte, below, columns))
                         used.add((below, texts[count + 2]))
                         continue
                     own = test[count:-1]
@@ -706,7 +707,24 @@ class _Mysql(_State):
 
     def kept_relations(self):
         """Each reason for a CTE to end in a LIMIT that keeps every row or in HAVING TRUE,
-        then the reads of the CTEs that MySQL stores."""
+        then the reads of the CTEs that MySQL stores. With NULL in the column that a guard
+        asks, a row that is not kept reads as one that a LEFT or RIGHT JOIN leaves out."""
+        filtered = self.merged_filters() if self.beside_kept else ()
+        for reader, name, columns in self.beside_kept:
+            body = self.row_ctes.get(reader, {})
+            is_full = body.get("join") and body.get("stored")
+            _need(
+                is_full
+                or name not in filtered
+                or any(
+                    c["name"] in columns and self.tells(c)
+                    for c in self.row_ctes[name]["outgoing"]
+                ),
+                "a kept column beside one that has a value in each row",
+            )
+        for name in self.untold_ctes():
+            if "every_row" in self.row_ctes[name]:
+                self.row_ctes[name]["every_row"] = None
         for name in self.rerun_ctes():
             _need(
                 self.row_ctes[name].get("every_row"),
@@ -825,6 +843,38 @@ class _Mysql(_State):
             if body[-1] in kept or tested and (pair or outside) or pair and reads:
                 ordered = "zeros"
             _need(form == ordered, "canonical Float zeros")
+
+    def merged_filters(self):
+        """The CTEs that MySQL merges with a filter of their own or of one below. It tests what
+        it pushes into a CTE that it stores after the filters there."""
+        filtered, body, stored = set(), None, False
+        for interval, text in self.lexical:
+            role = interval["role"]
+            if role in {"cte_name", "with_body"}:
+                body = text if role == "cte_name" else None
+                table = self.row_ctes.get(body, {})
+                stored = table.get("stored") is not None and not table.get("join")
+            elif stored or body is None:
+                continue
+            elif (
+                text == " WHERE "
+                or role == "join_kind"
+                and text.split()[0] in {"INNER", "CROSS"}
+                or text in filtered
+                and role.endswith("_reference")
+            ):
+                filtered.add(body)
+        return filtered
+
+    def untold_ctes(self):
+        """The CTEs behind a LEFT or RIGHT JOIN no column of which tells a row that a filter removes
+        from one that the JOIN leaves out, in a statement with SQL that can fail. Whether a
+        value above the JOIN needs that is the compiler's to find: the LIMIT leaves no guard."""
+        failures = (*_FAILURES, " LPAD(", " MONTH)")
+        if not any(mark in self.document["sql"] for mark in failures):
+            return []
+        filtered = self.merged_filters()
+        return [name for name in filtered if self.row_ctes[name].get("untold")]
 
     def tied_ctes(self):
         """The CTEs whose own SQL picks among tied rows: an authored LIMIT, a window over the

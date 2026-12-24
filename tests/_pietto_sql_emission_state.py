@@ -27,6 +27,7 @@ class _State:
     aggregate_parse: Any
     aggregate_realization: Any
     any_frames: Any
+    beside_kept: Any
     bind_scan: Any
     bodies: Any
     body: Any
@@ -140,11 +141,14 @@ class _State:
     literal_origin: Any
     mapping: Any
     membership_constant_refs: Any
+    merged_filters: Any
     mixes_a_read: Any
     mysql_global_cell: Any
     mysql_signed_operand: Any
     name: Any
     naming: Any
+    never_none: Any
+    never_none_operation: Any
     never_null: Any
     next_requirement: Any
     next_row_definition: Any
@@ -268,6 +272,7 @@ class _State:
     tag: Any
     take: Any
     term: Any
+    tells: Any
     terminal_producers: Any
     test: Any
     tests: Any
@@ -277,6 +282,7 @@ class _State:
     totals: Any
     unary_evidence: Any
     unnest_relation: Any
+    untold_ctes: Any
     used: Any
     used_slots: Any
     uses: Any

@@ -615,6 +615,9 @@ _FILLED = {
     "key in (1, 2)": False,
     "1 <= key <= 3": False,
     "key + 1 if id > 2 else key * 2": False,
+    "Float(key) if id > 2 else Float(id)": False,
+    'label if id > 2 else concat(label, "z")': False,
+    "key > 1 if id > 2 else key < 9": False,
     'label like "a%"': False,
     'concat(label, coalesce(label, "x"))': False,
     "lower(label)": False,
@@ -630,6 +633,11 @@ _FILLED = {
     "key > 1 and id is not None": True,
     "key > 1 or key is None": True,
     "coalesce(key, 0) in (1, 2)": True,
+    # The bounds and the options do not count.
+    "coalesce(key, 0) in (key, 3)": True,
+    "1 <= coalesce(key, 0) <= key": True,
+    "key in ()": True,
+    "now()": True,
     "nullif(coalesce(key, 1), key)": True,
     # The sum in it can fail for the row that is not there.
     "key + (coalesce(key, 9223372036854775807) + 1)": True,
@@ -686,12 +694,12 @@ _FAILS = "q = key + 9223372036854775807"
     ("columns", "asked"),
     [
         (f"id, {_FAILS}", "(`m1`.`c0` IS NULL OR `m1`.`kept`)"),
-        (_FAILS, "(`m1`.`c0` IS NULL OR `m1`.`kept`)"),
-        (
-            f"key, {_FAILS}",
-            "(`m1`.`c0` IS NULL AND `m1`.`c1` IS NULL OR `m1`.`kept`)",
-        ),
+        ("q = id * 2", "(`m1`.`c0` IS NULL OR `m1`.`kept`)"),
         (f"id, v = 7 / key, {_FAILS}", "(`m1`.`c0` IS NULL OR `m1`.`kept`)"),
+        # Each of these is None in a removed row whose `key` is: it would read as a missing one.
+        (_FAILS, None),
+        (f"key, {_FAILS}", None),
+        ("q = key", None),
         # Pietto's own SQL can fail to compute `v` for a row that the filter removes, so no
         # column can be asked: MySQL stores the relation, without those rows.
         (f"key, v = 7 / key, {_FAILS}", None),
@@ -713,6 +721,138 @@ def test_mysql_asks_each_column_whether_a_row_is_left_out(tmp_path, columns, ask
     assert re.findall(r"\([^()]* OR `m1`\.`kept`\)", doc["sql"]) == (
         [asked] if asked else []
     )
+
+
+# Relations `g` that a filter at any depth leaves rows out of, and how the SQL then tells a row
+# that the JOIN of `h` misses: by a column of `g` that is never None, or not at all, and `g`
+# ends in the LIMIT.
+_REMOVED = {
+    "field": ("table g:\n    from rhs\n    where id != 2\n    select q = key\n", None),
+    "below": (
+        "table f:\n    from rhs\n    where id != 2\n    select key\n"
+        "table g:\n    from f\n    select q = key * 2\n",
+        None,
+    ),
+    # No other row of `g` has a None, but the rows that the ON removes do.
+    "narrowed": (
+        "table g:\n    from rhs\n    let l = lhs\n"
+        "    inner join l on rhs.key is not None and rhs.id != 2\n    select q = rhs.key\n",
+        None,
+    ),
+    "narrowed sum": (
+        "table g:\n    from rhs\n    let l = lhs\n"
+        "    inner join l on rhs.key is not None and rhs.id != 2\n"
+        "    select q = rhs.key + 1\n",
+        None,
+    ),
+    # MySQL stores the groups, and tests a reader's condition on a key after the filter.
+    "group": (
+        "table g:\n    from rhs\n    where id != 2\n    group by key\n"
+        "    select q = key, top = max(key)\n",
+        "(`m1`.`c0` IS NULL AND `m1`.`c1` IS NULL OR `m1`.`kept`)",
+    ),
+    "its own JOIN": (
+        "table g:\n    from rhs\n    let l = lhs\n    left join l on l.id == rhs.id\n"
+        "    where rhs.id != 2\n    select q = rhs.key, r = l.key\n",
+        None,
+    ),
+    # `r` is None in a row of `g` without a partner.
+    "its own JOIN, key": (
+        "table g:\n    from rhs\n    let l = lhs\n    left join l on l.id == rhs.id\n"
+        "    where rhs.id != 2\n    select q = rhs.key, r = l.id\n",
+        None,
+    ),
+    "key of another table": (
+        "table g:\n    from rhs\n    let l = lhs\n    inner join l on l.key == rhs.id\n"
+        "    where rhs.id != 2\n    select q = rhs.key, r = l.id\n",
+        "(`m1`.`c1` IS NULL OR `m1`.`kept`)",
+    ),
+    # Pietto's type of a test says nothing of None; `r` has a value in each row.
+    "test": (
+        "table g:\n    from rhs\n    where key != 0\n    select q = key, r = not (id > 1)\n",
+        "(`m1`.`c0` IS NULL AND `m1`.`c1` IS NULL OR `m1`.`kept`)",
+    ),
+    "no filter": ("table g:\n    from rhs\n    select q = key\n", ""),
+}
+
+
+@pytest.mark.parametrize("kind", ["left", "right"])
+@pytest.mark.parametrize("shape", _REMOVED)
+def test_mysql_takes_no_row_that_a_filter_removes_for_a_missing_one(
+    tmp_path, shape, kind
+):
+    """MySQL can test `7 / coalesce(k.q, 0)` on a row before the filter of `g` does."""
+    relation, asked = _REMOVED[shape]
+    left, right = ("g", "lhs") if kind == "right" else ("lhs", "g")
+    k, other = ("g", "k") if kind == "right" else ("k", "lhs")
+    body = (
+        f"{relation}table h:\n    from {left}\n    let k = {right}\n"
+        f"    {kind} join k on {k}.q == {other}.id\n"
+        f"    select a = {other}.id, r = 7 / coalesce({k}.q, 0)\nquery result:\n    from h\n"
+        "    where r > 1\n    select a\n"
+    )
+    doc = public(emit(tmp_path, "mysql", body))
+    assert doc["status"] == "VERIFIED", doc["blockers"]
+    assert (" LIMIT 18446744073709551615" in doc["sql"]) is (asked is None)
+    form = r"\(`m\d`[^()]* OR `m\d`\.`kept`\)"
+    found = {re.sub("`m\\d`", "`m1`", item) for item in re.findall(form, doc["sql"])}
+    assert found == ({asked} if asked else set())
+
+
+@pytest.mark.parametrize(("kind", "value"), [("left", "q"), ("full", "r")])
+def test_mysql_stores_no_relation_that_needs_no_limit(tmp_path, kind, value):
+    """No guard asks for the filter, or MySQL makes no inner JOIN of a FULL JOIN and tests the
+    condition after the filter."""
+    body = (
+        "table g:\n    from rhs\n    where id != 2\n    select q = key\n"
+        f"table h:\n    from lhs\n    let k = g\n    {kind} join k on k.q == lhs.id\n"
+        "    select a = lhs.id, k.q, r = 7 / coalesce(k.q, 0)\nquery result:\n    from h\n"
+        f"    where {value} > 1\n    select a, r\n"
+    )
+    doc = public(emit(tmp_path, "mysql", body))
+    assert doc["status"] == "VERIFIED"
+    assert " LIMIT " not in doc["sql"]
+    assert (" IS NULL OR `m1`.`kept`)" in doc["sql"]) is (kind == "full")
+
+
+def test_mysql_asks_a_full_join_for_a_column_of_the_tested_table(tmp_path):
+    """MySQL makes no inner JOIN of it, so no column of another table is needed."""
+    relation, _ = _REMOVED["key of another table"]
+    body = (
+        f"{relation}table h:\n    from lhs\n    let k = g\n    full join k on k.q == lhs.id\n"
+        "    select a = lhs.id, r = 7 / coalesce(k.q, 0)\nquery result:\n    from h\n"
+        "    where r > 1\n    select a\n"
+    )
+    doc = public(emit(tmp_path, "mysql", body))
+    assert doc["status"] == "VERIFIED"
+    assert "(`m1`.`c0` IS NULL OR `m1`.`kept`)" in doc["sql"].replace("`m3`", "`m1`")
+
+
+def test_mysql_asks_the_columns_that_the_on_compares(tmp_path):
+    """Neither `q`, which it can fail to compute, nor all three columns."""
+    body = (
+        f"table g:\n    from rhs\n    select key, half = nullif(key, 2), {_FAILS}\n"
+        "table h:\n    from lhs\n    let k = g\n"
+        "    left join k on k.key == lhs.id and k.half != 0\n"
+        "    select a = lhs.id, r = 7 / k.half, k.q\nquery result:\n    from h\n"
+        "    where r > 1\n    select a\n"
+    )
+    doc = public(emit(tmp_path, "mysql", body))
+    assert doc["status"] == "VERIFIED"
+    assert "(`m1`.`c0` IS NULL AND `m1`.`c1` IS NULL OR " in doc["sql"]
+
+
+def test_the_replay_refuses_a_kept_row_beside_a_column_that_can_be_none(tmp_path):
+    body = (
+        "table g:\n    from rhs\n    where key != 0\n    select id, q = key\n"
+        "table h:\n    from lhs\n    let k = g\n    left join k on True\n"
+        "    select a = lhs.id, r = 7 / k.q\nquery result:\n    from h\n"
+        "    where r > 1\n    select a\n"
+    )
+    doc = public(emit(tmp_path, "mysql", body))
+    assert "(`m1`.`c0` IS NULL OR `m1`.`kept`)" in doc["sql"]
+    with pytest.raises(ValueError, match="a value in each row"):
+        public(reformed(doc, {"kept_missing_column": "`c1`"}))
 
 
 def test_the_replay_refuses_a_filled_value_that_is_null_by_itself(tmp_path):
@@ -2762,6 +2902,7 @@ _TYPED_FIELDS = (
     ("cost", "Decimal(12, 3)", True),
     ("day", "Date", False),
     ("due", "Date", True),
+    ("stamp", "Timestamp", False),
 )
 _TYPED_HEADER = (
     "shape Row:\n"
@@ -2796,11 +2937,14 @@ def _typed(directory, target, body):
         ("day if id > 1 else day", True),
         ("due if id > 1 else day", True),
         ("year(day if id > 1 else day)", True),
+        ("stamp if id > 1 else stamp", True),
+        ("date_of(stamp if id > 1 else stamp)", True),
         ('(day if id > 1 else day) > "2020-01-01"', True),
         ("fee if id > 1 else fee", False),
         ("fee * 2", False),
         ('due > "2020-01-01"', False),
         ("year(day)", False),
+        ("date_of(stamp)", False),
     ],
 )
 def test_mysql_writes_a_conditional_of_dates_behind_an_outer_join(

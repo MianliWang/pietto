@@ -3116,16 +3116,30 @@ is, also through earlier relations, a field of the relation and:
   of a part of a date or a time, such as `year`.
 
 Behind a LEFT or RIGHT JOIN each other value has the IF, and the JOIN stays an outer
-one for MySQL whatever a condition on it says; write `inner join` where that is meant. These are a
-constant, a parameter, `now()`, a `coalesce`, an `is None`, a `same_value`, a
-conditional with one of them as a result or of another type, which MySQL can take
-for a `Date` or a `Timestamp` that is never None, a value that reads another relation
-(`any`, `in`, `scalar`) or is an `lpad` with a calculated text or width, and in
-a LATERAL let a captured field alone. So is a value with a part that is not None
-for the missing row and can fail there, such as the inner sum of
-`price + (coalesce(fee, 0) + 1)` over `Int` fields, and one that reads a computed
-value of the captured row. A written value that is a constant, such as `7`, also
-keeps MySQL from carrying a condition `id == 7` across the JOIN.
+one for MySQL whatever a condition on it says; write `inner join` where that is meant.
+These are a constant, a parameter, `now()`, a `coalesce`, an `is None`, a `same_value`,
+a conditional with one of them as a result or of another type, which MySQL can take for
+a `Date` or a `Timestamp` that is never None, a value that reads another relation
+(`any`, `in`, `scalar`) or is an `lpad` with a calculated text or width, and in a
+LATERAL let a value that reads captured fields alone, and an `in` with no option. So is
+a value with a part that is not None for the missing row and has a check or a type that
+it can leave, such as the inner sum of `price + (coalesce(fee, 0) + 1)` or the
+difference in `price * (100 - coalesce(discount, 0))` over `Int` fields. Pietto does
+not look whether such a part can fail for that row; the second cannot. The same holds
+for a value that reads a computed value of the captured row. A written value that is a
+constant, such as `7`, also keeps MySQL from carrying a condition `id == 7` across the
+JOIN.
+
+Where the `on` of an outer JOIN reads such a column, or a field, of a relation that a LEFT
+JOIN joined before on the side that can have no row, MySQL makes that LEFT JOIN an inner one
+and, without an index on the columns that it compares, a cross product, as in `0.2.7`:
+two tables of 2,000 rows took 0.2 seconds, of 20,000 rows 18. An index on them avoids it
+where both are fields, but not where one is computed, such as `a * 2`.
+
+Over fields that are never None, MySQL's result metadata calls such a column NOT NULL,
+although it is NULL in a row without a partner, as it did in `0.2.7`. The rows, and
+those of a `CREATE TABLE ... AS SELECT`, hold the NULL; read the nullability from
+Pietto's own `columns`.
 
 In a single file, MySQL takes a `Date` or a `Timestamp` that a `coalesce`, a `max`, a `min`
 or a conditional computes from fields that are never None for a value that is never None
@@ -3139,15 +3153,20 @@ None for a constant, and can compute it before it has read a row: now and then s
 statement failed with `BIGINT value is out of range`. The IF costs no time there.
 
 A relation that selects a value with the IF and no column to test ends in
-`LIMIT 18446744073709551615`, MySQL's largest, and MySQL then stores all its rows
-first. So does one without such a column that selects a value whose check can fail,
-such as `amount / quantity`, unless it is a LATERAL let: a
-[guard](#filtered-values) above the JOIN could not tell which of its rows the JOIN
-misses. Select its key as well to avoid that. A LATERAL let that needs the LIMIT is
-computed again for each row that it reads, which takes time quadratic in the rows
-without an index on the columns that it reads from the outer row. Each output of a
-grouped, windowed, DISTINCT or limited relation, of a set operation or of `values`
-is a stored column and has neither form.
+`LIMIT 18446744073709551615`, MySQL's largest, and MySQL then stores all its rows first,
+with each value of them, also one that nothing reads. So does one without such a column
+that selects a value whose check can fail, such as `amount / quantity`, unless it is a
+LATERAL let: a [guard](#filtered-values) above the JOIN could not tell which of its rows
+the JOIN misses. So does one of which a LEFT
+or RIGHT JOIN reads no field that is never None, where such a guard asks for the filter
+of the relation or of one below it: a row that the filter removes, with None in each column
+read, would pass for a missing one, and `1000 / coalesce(k.fee, 0)` or
+`add_months(k.paid, 1)` would fail for it. A statement with such an `add_months` took 1.6 s
+in place of 0.05 s, over 2,000 and 20,000 rows. Select its key as well to avoid that. A
+LATERAL let that needs the LIMIT is computed again for each row that it reads, which takes time quadratic in the rows without an
+index on the columns that it reads from the outer row. Each output of a grouped,
+windowed, DISTINCT or limited relation, of a set operation or of `values` is a stored
+column and has neither form.
 
 Pietto cannot tell a MySQL view from a table, so it writes each column of a
 source view as a field, and MySQL may compute one that the view computes for
@@ -5788,9 +5807,12 @@ DECIMAL, a `decimal(46,5)`, not a `decimal(26,5)`, and `Text(amount / quantity)`
 
 Such a JOIN can leave out the row of a filtered relation, and then the value is
 computed as for any other row of the JOIN: the SQL tests
-``(`r`.`id` IS NULL OR `r`.`kept`)`` or ``(`r`.`id` IS NULL OR `r`.`quantity` <>
-0)``, with a column that is never None in the relation, or else with each column
-that the JOIN reads of it.
+``(`r`.`id` IS NULL OR `r`.`kept`)`` or
+``(`r`.`id` IS NULL OR `r`.`quantity` <> 0)``, with a column that is never None in the
+relation. A relation that MySQL merges and of which a LEFT or RIGHT JOIN reads no such
+column [ends in a LIMIT](#mysql-project-values-behind-an-outer-join) instead. In a FULL
+JOIN, for a relation that MySQL stores and for a test in the `on`, the SQL tests each
+column that the JOIN reads.
 
 MySQL computes what holds no aggregate for each group before the `having`, and
 the rest after it. The SQL of a relation with a `having` therefore has no CASE in
@@ -5838,11 +5860,16 @@ whether the statement fails for a row that they remove:
 - one in the `where` or `having` that holds the value itself, also in a `let` that
   it reads: `where a / b > 5 and b != 0`. In the plans that were tried a test in front,
   `where b != 0 and a / b > 5`, holds, but not where a JOIN compares `b` with a column
-  of another table, which MySQL then tests in its place: put it in an earlier relation;
+  of another table, which MySQL then tests in its place, nor in an `any` over a relation
+  with an outer JOIN: put it in an earlier relation;
 - in a project, one after a relation that also has an `lpad` of a computed text, such as
   `lpad(lower(name), 5, "0")`: MySQL stores that relation first. Put the filter into it;
-- one of a relation with an outer JOIN of its own that another outer JOIN reads,
-  where each column that this JOIN reads of it can be None or can fail itself;
+- a test in the `on` of a LEFT or RIGHT JOIN of the table that can have no row, where
+  each column that the JOIN reads of the tested table can be None; filter it before the
+  JOIN;
+- in a single file, one of a relation that a LEFT or RIGHT JOIN reads, for a value that
+  fails for None too, such as `7 % coalesce(k.v, 0)`, where the removed row has None in
+  each column of the relation that the reader reads;
 - in a single file, one before a `group by` key that can fail, in a relation that
   has windows over its groups;
 - a `qualify`: MySQL computes each output, with its check, before it knows which rows

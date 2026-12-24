@@ -288,6 +288,8 @@ pub struct _Writer<'a> {
     /// The CTEs that a MySQL statement reads more than once and MySQL would merge, although two
     /// computations of one may pick other tied rows: `mysql_copies`.
     whole: HashSet<Unit>,
+    /// The `untold` of `Guards` found so far.
+    untold: HashSet<Unit>,
     /// The LIMITs and windows written so far that give the same rows each time: `settled_limit` and
     /// `settled_window`.
     settled: HashSet<Subject>,
@@ -416,6 +418,7 @@ impl<'a> _Writer<'a> {
             copied: HashSet::new(),
             shared: HashSet::new(),
             whole: HashSet::new(),
+            untold: HashSet::new(),
             settled: HashSet::new(),
             readers: HashSet::new(),
             place: Standing::default(),
