@@ -26,7 +26,7 @@ forge-counters = [
 forge-hooks = []
 
 [dependencies]
-indexmap = "=2.14.2"
+indexmap = "=2.15.0"
 pietto-observe = { path = "../pietto-observe" }
 pietto-ast = { path = "../pietto-ast" }
 pietto-semantic = { path = "../pietto-semantic" }

@@ -19,7 +19,7 @@ workspace = true
 forge-counters = []
 
 [dependencies]
-indexmap = "=2.14.2"
+indexmap = "=2.15.0"
 pietto-ast = { path = "../pietto-ast" }
 pietto-observe = { path = "../pietto-observe" }
 pietto-diag = { path = "../pietto-diag" }

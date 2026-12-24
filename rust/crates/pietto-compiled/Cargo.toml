@@ -16,7 +16,7 @@ workspace = true
 forge-hooks = ["pietto-emit/forge-hooks", "pietto-project-core/forge-hooks"]
 
 [dependencies]
-indexmap = "=2.14.2"
+indexmap = "=2.15.0"
 pietto-project-base = { path = "../pietto-project-base" }
 pietto-project-core = { path = "../pietto-project-core" }
 pietto-plan = { path = "../pietto-plan" }

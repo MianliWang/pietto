@@ -67,9 +67,9 @@ pietto-adbc = { path = "../pietto-adbc", optional = true }
 arrow-array = { version = "=60.2.0", optional = true, default-features = false }
 arrow-schema = { version = "=60.2.0", optional = true, default-features = false }
 postgres-protocol = { version = "=0.6.13", optional = true }
-rustls = { version = "=0.23.46", optional = true, default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+rustls = { version = "=0.23.49", optional = true, default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 # The digests of the MySQL scramble and of channel binding, from the TLS provider's crypto library.
-aws-lc-rs = { version = "=1.19.0", optional = true, default-features = false, features = ["aws-lc-sys"] }
+aws-lc-rs = { version = "=1.20.0", optional = true, default-features = false, features = ["aws-lc-sys"] }
 bytes = { version = "=1.12.2", optional = true }
 fallible-iterator = { version = "=0.2.0", optional = true }
 rusqlite = { version = "=0.40.0", optional = true, default-features = false, features = ["bundled", "hooks", "limits"] }
