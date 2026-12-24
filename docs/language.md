@@ -3098,18 +3098,51 @@ project, the JOIN therefore writes such a value as
 relation passes on unchanged and that is NULL only in a missing row: one that
 the `on` of a LEFT or RIGHT JOIN compares, or else one that is never None.
 
-A relation that selects no such column ends in `LIMIT 18446744073709551615`,
-MySQL's largest, and MySQL then stores all its rows first. Select its key as well to
-avoid that. Other columns keep their SQL: fields
-of a source, also through other relations, and each output of a grouped,
-windowed, DISTINCT or limited relation, of a set operation or of `values`. A
-condition on a written value that drops the rows without a partner, such as
-`where k.total > 5`, no longer lets MySQL plan the JOIN as an inner JOIN;
-write `inner join` where that is meant. A written value that is a constant,
-such as `7`, also keeps MySQL from carrying a condition `id == 7` across the
-JOIN. A LATERAL let that needs the LIMIT is computed again for each row that
-it reads, which takes time quadratic in the rows without an index on the
-columns that it reads from the outer row.
+A value that is None in each row whose fields are all None needs no such form,
+because MySQL computes None for the missing row as well. A LEFT or RIGHT JOIN
+writes it as a column, like a field, and a condition such as `where k.margin > 5` over
+`margin = price - cost` lets MySQL plan the JOIN as an inner JOIN. Such a value
+is, also through earlier relations, a field of the relation and:
+
+- a sign, a `+`, `-`, `*`, `/`, `%`, a comparison or a `like` with such a value on
+  one side, and `not` of one;
+- an `and` or `or` of two such values;
+- `x in (1, 2)` and `1 <= x <= 3`, where `x` is one;
+- `a if test else b` of `Int`, `Float`, `Decimal`, `Text` or `Bool`, where `a` and `b`
+  both are;
+- a conversion to `Float` or `Text` of one, a `nullif` whose first argument is
+  one, and a call with one as an argument of `abs`, `sign`, `round`, `lower`,
+  `upper`, `trim`, `len`, `substr`, `replace`, `concat`, `lpad`, `contains`,
+  `starts_with`, `ends_with`, `matches`, `date_of`, `date_trunc`, `add_months` or
+  of a part of a date or a time, such as `year`.
+
+Behind a LEFT or RIGHT JOIN each other value has the IF, and the JOIN stays an outer
+one for MySQL whatever a condition on it says; write `inner join` where that is meant. These are a
+constant, a parameter, `now()`, a `coalesce`, an `is None`, a `same_value`, a
+conditional with one of them as a result or of another type, which MySQL can take
+for a `Date` or a `Timestamp` that is never None, a value that reads another relation
+(`any`, `in`, `scalar`) or is an `lpad` with a calculated text or width, and in
+a LATERAL let a captured field alone. So is a value with a part that is not None
+for the missing row and can fail there, such as the inner sum of
+`price + (coalesce(fee, 0) + 1)` over `Int` fields, and one that reads a computed
+value of the captured row. A written value that is a constant, such as `7`, also
+keeps MySQL from carrying a condition `id == 7` across the JOIN.
+
+A FULL JOIN writes each computed value with the IF. In the SELECT that keeps a row
+of its side, MySQL takes a test such as `price * 2 is None` over a column without
+None for a constant, and can compute it before it has read a row: now and then such a
+statement failed with `BIGINT value is out of range`. The IF costs no time there.
+
+A relation that selects a value with the IF and no column to test ends in
+`LIMIT 18446744073709551615`, MySQL's largest, and MySQL then stores all its rows
+first. So does one without such a column that selects a value whose check can fail,
+such as `amount / quantity`, unless it is a LATERAL let: a
+[guard](#filtered-values) above the JOIN could not tell which of its rows the JOIN
+misses. Select its key as well to avoid that. A LATERAL let that needs the LIMIT is
+computed again for each row that it reads, which takes time quadratic in the rows
+without an index on the columns that it reads from the outer row. Each output of a
+grouped, windowed, DISTINCT or limited relation, of a set operation or of `values`
+is a stored column and has neither form.
 
 Pietto cannot tell a MySQL view from a table, so it writes each column of a
 source view as a field, and MySQL may compute one that the view computes for
@@ -3444,8 +3477,9 @@ each one whose SQL ends in a `LIMIT`:
   another relation, such as `known = customer_id in known_ids`, or is an `lpad`
   with a calculated text or width ([in full](#relation-blocks-in-projects)), and
   one that a `left join` reads where it selects a captured field or a computed
-  value and neither a field of its own table that is never `None` nor one that
-  the `on` compares ([why](#mysql-project-values-behind-an-outer-join));
+  value that is not `None` without a row, and neither a field of its own table that
+  is never `None` nor one that the `on` compares
+  ([which values are](#mysql-project-values-behind-an-outer-join));
 - an `asof` JOIN of a single file.
 
 MySQL computes such a table for one row and keeps its rows until it reads the
@@ -5771,8 +5805,8 @@ whether the statement fails for a row that they remove:
 - one that can fail itself, after one of these;
 - one in the `where` or `having` that holds the value itself, also in a `let` that
   it reads: `where a / b > 5 and b != 0`;
-- one of a relation that an outer JOIN reads, where each column that the JOIN
-  reads of it can fail itself;
+- one of a relation with an outer JOIN of its own that another outer JOIN reads,
+  where each column that this JOIN reads of it can be None or can fail itself;
 - in a single file, one before a `group by` key that can fail, in a relation that
   has windows over its groups;
 - one past the first 200 or so names, constants and operations that MySQL makes

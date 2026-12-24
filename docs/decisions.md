@@ -4428,3 +4428,50 @@ number of reads (EN-7).
   `= 1` were right too, so `<> 0` is a precaution, and it costs nothing.
 - Not taken: `derived_condition_pushdown=off` in the hint of such a statement. No row
   and no error depended on it once the LIMIT stands around each read.
+
+## MySQL values that are None without a row by themselves, 2026-12-23
+
+The lead ordered this on 2026-12-23 as a repair before `0.2.8`: a condition on a
+computed column of a LEFT JOIN took up to 244 times as long as in `0.2.7`.
+
+- Behind a LEFT or RIGHT JOIN, a value of the side that can have no row is written
+  `IF(<column> IS NULL, NULL, <value>)` only where MySQL would not find it NULL there
+  by itself. A value that is NULL wherever the fields that it reads are keeps its
+  bare form, and a relation with such values alone has no `LIMIT
+  18446744073709551615`. MySQL then sees that a later `margin > 5` drops the rows
+  without a partner, and plans an inner JOIN. This replaces the rule that every
+  computed value of such a side has the `IF`.
+- Which values these are is decided from the form of the value alone, by a list: what
+  is not on it keeps the `IF`. The renderer, the verifier and the replay of the tests
+  each have the rule; the replay does not read the queries with header parameters.
+- A value with a part that is not NULL without a row and can fail there, such as
+  `price + (coalesce(fee, 0) + 1)`, keeps the `IF`: the bare form could fail the
+  statement for a row that is not there.
+- A conditional of a `Date` or a `Timestamp` keeps the `IF`: over columns without NULL,
+  MySQL 8.4.12 and 8.4.13 take it for a value that is never NULL, and `not (v > c)` kept
+  the rows without a partner. 65 kinds of values under 65 tests, over nullable and
+  `NOT NULL` columns, in 30 settings and three kinds of JOIN, gave wrong rows for these
+  two alone (3,088,800 runs).
+- The column that the `IF` tests is still one that the relation passes on, never a
+  computed one, so the test costs no computation and fails for no row.
+- A relation without such a column keeps the LIMIT where Pietto's own SQL can fail for
+  one of its values, as for `amount / quantity`. The guard of an operation above the
+  JOIN tests whether the row is there or is one that the filter keeps, and has no
+  column for the first. A `let` with a `capture` has no such guard and no LIMIT.
+- A FULL JOIN keeps the `IF` and the LIMIT for every computed value, as before. In the
+  SELECT that keeps the rows of a side, MySQL 8.4.12 and 8.4.13 take `(b * 2) IS NULL`
+  over a `NOT NULL` column for a constant and can compute it before they have read a
+  row: 13 of 151,036 runs of the bare form failed with error 1690, none of 151,424 with
+  the `IF`. The `IF` costs nothing there (36 statements, median 1.01 of `0.2.7`).
+- A known cost: an error for a row that only a filter on another table, an `any` or an
+  `in` removes, such as `100 / o.quantity` above such a filter, can come where the
+  outer JOIN hid it before. The language page says of these filters that MySQL's plan
+  decides, and PostgreSQL's does too.
+- Measured on 8.4.12 and 8.4.13.1 against PostgreSQL 18.7: 14,074 generated projects,
+  8,970 of them with changed SQL, in 30 sessions of the optimizer and of the memory for
+  temporary tables, gave no wrong row in the final form. A condition on a sum that a
+  joined `let` computes takes 17.6 ms where it took 4,246, and 14.8 in `0.2.7`; the
+  median of 178 timed statements is 1.01 of `0.2.7`.
+- Not taken: `IF(<column> IS NULL, <column> <> <column>, <value>)`, which also lets
+  MySQL plan the inner JOIN. It is longer than the bare form, keeps the type for some
+  types only, and failed in a FULL JOIN as the bare form did.

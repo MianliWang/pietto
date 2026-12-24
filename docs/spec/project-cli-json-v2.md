@@ -1126,12 +1126,13 @@ the subject of the `parameter` range right after it, and they follow from the
 text alone, never from a value.
 
 On a side that an outer JOIN fills with NULL, a MySQL project writes a value
-that the joined relation computes as `IF(<column> IS NULL, NULL, <value>)`
-([why](../language.md#mysql-project-values-behind-an-outer-join)). The
+that the joined relation computes as `IF(<column> IS NULL, NULL, <value>)`,
+unless the JOIN is a LEFT or RIGHT one and the value is NULL there by itself, as a sum
+of a NULL is ([which values are](../language.md#mysql-project-values-behind-an-outer-join)). The
 additive `ranges` roles are the `syntax` roles `null_extension_open` (`IF(`),
 `null_extension_qualifier`, `null_extension_then` (` IS NULL, NULL, `) and
 `null_extension_close` (`)`) and the `identifier` roles `null_extension_scope`
-and `null_extension_column`. A relation that has no column to test ends in the
+and `null_extension_column`. A relation with such a value and no column to test ends in the
 `syntax` role `every_row` (` LIMIT 18446744073709551615`), and so does one with
 [an outer JOIN or a `not any` filter beside another JOIN](../language.md#mysql-relations-with-an-outer-join-and-another-join)
 that MySQL would run once per row of its reader. A relation that MySQL must keep

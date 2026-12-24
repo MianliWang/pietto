@@ -31,7 +31,7 @@ use crate::_project::project_sql_emission_ast::{
     Producer, RowBody, RowColumn, SQLSymbol, Unit, inline_body, unit_column,
 };
 use crate::_project::project_sql_emission_joins::{
-    JoinBody, JoinColumn, JoinInput, JoinOutput, value_id,
+    JoinBody, JoinColumn, JoinInput, JoinOutput, null_rejected_ports, value_id,
 };
 use crate::_project::project_sql_emission_rendering::{now, scanned};
 use crate::_project::project_sql_emission_rows::{
@@ -245,7 +245,7 @@ fn column(value: &RowValue) -> Option<Column<'_>> {
 
 /// Whether an operation holds a failure of Pietto's, where MySQL alone gives another value. One of
 /// `upper` or `lower` has none.
-fn raises_itself(ast: &Ast, value: &RowValue) -> bool {
+pub(super) fn raises_itself(ast: &Ast, value: &RowValue) -> bool {
     let RowValue::SQLOperation(operation) = value else {
         return false;
     };
@@ -258,7 +258,7 @@ fn raises_itself(ast: &Ast, value: &RowValue) -> bool {
 
 /// Whether MySQL can fail to compute an operation, by a failure of Pietto's or by a number outside
 /// its type.
-fn fails_itself(ast: &Ast, value: &RowValue) -> bool {
+pub(super) fn fails_itself(ast: &Ast, value: &RowValue) -> bool {
     let RowValue::SQLOperation(operation) = value else {
         return false;
     };
@@ -1128,9 +1128,10 @@ fn row_outputs(body: &mut Body<'_>, row: &RowBody) -> Vec<Output> {
     outputs.collect()
 }
 
-/// The columns of an input whose row a JOIN can leave out that its readers find NULL there, and that
-/// cost no computation. None of a let with a capture: MySQL runs it for each row of the other input
-/// unless a condition on a value of it lets it start from the let's tables.
+/// The columns of an input whose row a JOIN can leave out that its readers find NULL there, without
+/// those that MySQL can fail to compute unless only all of them tell such a row and Pietto's SQL can
+/// fail for none. None of a let with a capture: MySQL runs it for each row of the other input unless
+/// a condition on a value of it lets it start from the let's tables.
 fn telling(
     body: &Body<'_>,
     join: &JoinBody,
@@ -1149,16 +1150,29 @@ fn telling(
             && !filled(column)
     });
     // To ask a column that can fail is to compute it.
-    let can_fail = |read: &Arc<StageColumn>| {
-        let read = body.read(Some(&input.symbol), read);
-        read.is_some_and(|read| {
-            body.computed_output(&read)
-                .is_some_and(|output| output.fails)
-        })
+    let output_is = |column: &JoinColumn, is: fn(&Output) -> bool| {
+        let read = body.read(Some(&input.symbol), &column.read);
+        read.is_some_and(|read| body.computed_output(&read).is_some_and(is))
     };
-    own.map(|column| column.read.clone())
-        .filter(|read| !can_fail(read))
-        .collect()
+    let (failing, told): (Vec<_>, Vec<_>) =
+        own.partition(|column| output_is(column, |output| output.fails));
+    let matched = if join.kind() == AuthoredJoinKind::Full {
+        HashSet::new()
+    } else {
+        let kind = AuthoredJoinKind::Inner;
+        null_rejected_ports(body.ast, kind, &join.equalities, join.predicate.as_ref())
+    };
+    let tells = |column: &&Arc<JoinColumn>| {
+        column.read.realization().nullable == BoolOrStr::Bool(false)
+            || matched.contains(&column.r#match.r#ref())
+    };
+    let raises = |column: &&Arc<JoinColumn>| output_is(column, |output| output.raises);
+    let columns = if failing.is_empty() || told.iter().any(tells) || failing.iter().any(raises) {
+        told
+    } else {
+        [told, failing].concat()
+    };
+    columns.iter().map(|column| column.read.clone()).collect()
 }
 
 /// The conjuncts of the ON of a JOIN that read one input: a key has two, and tests no value of one.

@@ -88,6 +88,7 @@ class _State:
     extension_markers: Any
     family: Any
     field_uses: Any
+    filled: Any
     fixed: Any
     float_failures: Any
     float_equalities: Any
@@ -130,6 +131,8 @@ class _State:
     lateral_row: Any
     laterals_apart: Any
     leaves_out: Any
+    left_out: Any
+    left_out_column: Any
     lexed: Any
     lexical: Any
     limits: Any
@@ -174,6 +177,7 @@ class _State:
     protocols: Any
     provenance: Any
     r: Any
+    raises_column: Any
     read_cte: Any
     reads_hold: Any
     reads_in_order: Any

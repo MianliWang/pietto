@@ -2,6 +2,8 @@
 
 use super::*;
 
+use crate::_project::project_sql_emission_guards::{fails_itself, raises_itself};
+
 impl RowBytes<'_> {
     fn told_column(&mut self, alias: &str, name: &str, subject: &RenderSubject) -> Check<()> {
         self.ident("kept_scope", subject, alias)?;
@@ -869,63 +871,193 @@ pub(super) fn unmerged_bodies(units: &[Unit]) -> HashSet<Unit> {
     found
 }
 
+/// What MySQL finds for a value of a row that is not there, whose columns are all NULL.
+#[derive(Clone, Copy, PartialEq)]
+enum Filled {
+    Null,
+    Other,
+    /// It can fail to compute the value.
+    Unknown,
+}
+
+/// The calls that are NULL where any argument is.
+const STRICT_CALLS: &[&str] = &[
+    "lower",
+    "upper",
+    "trim",
+    "len",
+    "substr",
+    "replace",
+    "lpad",
+    "concat",
+    "contains",
+    "starts_with",
+    "ends_with",
+    "matches",
+    "abs",
+    "sign",
+    "round",
+    "date_of",
+    "date_trunc",
+    "add_months",
+    "months_between",
+    "year",
+    "month",
+    "day",
+    "quarter",
+    "weekday",
+    "day_of_year",
+    "iso_year",
+    "iso_week",
+    "hour",
+    "minute",
+    "second",
+    "microsecond",
+];
+
+/// `Filled` of a value whose operands are read first, and whether Pietto's SQL can fail to compute
+/// it for another row; `known` has both for the columns that are values.
+fn filled(ast: &Ast, value: &RowValue, known: &HashMap<PlanRef, (Filled, bool)>) -> (Filled, bool) {
+    use Filled::{Null, Other, Unknown};
+    let operation = match value {
+        RowValue::SQLStageReference(read) => {
+            return (known.get(&read.column.terminal).copied()).unwrap_or((Null, false));
+        }
+        RowValue::SQLCapturedReference(read) if !rows::mysql_field_column(&read.column) => {
+            return (Unknown, false);
+        }
+        value if reads_subquery(value) => return (Unknown, false),
+        RowValue::SQLListOperation(_) => return (Unknown, false),
+        RowValue::SQLOperation(operation) => operation,
+        _ => return (Other, false),
+    };
+    let mut checked = raises_itself(ast, value);
+    let mut parts = Vec::new();
+    for part in &operation.operands {
+        let (part, fails) = filled(ast, part, known);
+        checked |= fails;
+        parts.push(part);
+    }
+    let null = |at: usize| parts.get(at) == Some(&Null);
+    let is_null = match operation.kind.as_str() {
+        "sign" | "not" | "cast" | "arithmetic" | "comparison" => null(0) || null(1),
+        "logical" => null(0) && null(1),
+        "between" => null(0),
+        // With no option it is written as a constant.
+        "membership" => null(0) && parts.len() > 1,
+        // One of a Date or a Timestamp is not NULL to MySQL's comparisons.
+        "conditional" => {
+            ["Int", "Float", "Decimal", "Text", "Bool"].contains(&&*operation.realization.tag)
+                && null(0)
+                && null(2)
+        }
+        "scalar_call" => match operation.original.callee_name() {
+            Some("nullif") => null(0),
+            name => name.is_some_and(|name| STRICT_CALLS.contains(&name)) && parts.contains(&Null),
+        },
+        _ => false,
+    };
+    let found = if parts.contains(&Unknown) {
+        Unknown
+    } else if is_null {
+        Null
+    } else if fails_itself(ast, value) {
+        Unknown
+    } else {
+        Other
+    };
+    (found, checked)
+}
+
+/// `filled` of each value that a unit publishes, also of one that it passes on.
+fn filled_columns(
+    ast: &Ast,
+    unit: &Unit,
+    known: &HashMap<PlanRef, (Filled, bool)>,
+) -> Vec<(PlanRef, (Filled, bool))> {
+    use crate::py::ResultColumnOrResultGroupColumn as R;
+    use AuthoredJoinKind as Kind;
+    let mut found = Vec::new();
+    let mut reading = |column: &StageColumn, read: &StageColumn| {
+        let value = known.get(&read.terminal);
+        found.extend(value.map(|value| (column.terminal.clone(), *value)));
+    };
+    match unit {
+        Unit::Row(body) => {
+            let mut values = Vec::new();
+            for column in &body.columns {
+                match column {
+                    RowColumn::Carry(c) => reading(&c.column, &c.read),
+                    RowColumn::Value(c) => match &c.value {
+                        RowValue::SQLStageReference(r) => reading(&c.column, &r.column),
+                        value => {
+                            values.push((c.column.terminal.clone(), filled(ast, value, known)));
+                        }
+                    },
+                    _ => {}
+                }
+            }
+            found.extend(values);
+        }
+        Unit::Result(body) => {
+            for column in &body.columns {
+                if let R::ResultColumn(c) = column {
+                    reading(&c.column, &c.read);
+                }
+            }
+        }
+        Unit::Join(body) => {
+            let width = body.inputs.0.columns.len();
+            for (position, column) in body.columns.iter().enumerate() {
+                let extended = if position < width {
+                    Kind::Right
+                } else {
+                    Kind::Left
+                };
+                if let JoinOutput::Column(c) = column
+                    && body.kind() != extended
+                {
+                    reading(&c.column, &c.read);
+                }
+            }
+        }
+        Unit::Set(_) | Unit::Values(_) => {}
+    }
+    found
+}
+
 /// The values that an outer JOIN NULL-extends. MySQL computes one of a unit that it merges for
-/// a missing row as for any other, and a constant one only once. Each stands under the port
-/// that reads it, with the first column of its input that is NULL in no other row, because the
-/// ON compares it or else as declared; an input without such a column is in the set, and a
-/// LIMIT keeps its unit from a merge. The units of `materialized` have such a LIMIT, and MySQL
-/// computes none of their values again.
+/// a missing row as for any other, and a constant one only once. Each that is not NULL there by
+/// itself (`Filled`), and each of a FULL JOIN, whose test for NULL MySQL can compute before it has
+/// read a row, stands under the port that reads it, with the first column of its input that is no
+/// value and NULL in no other row, because the ON compares it or else as declared; an input
+/// without such a column is in the set, as is one with a value for which Pietto's SQL can fail, since
+/// no guard above the JOIN could tell a missing row; a LIMIT keeps its unit from a merge. The units of
+/// `materialized` have such a LIMIT, and MySQL computes none of their values again.
 pub(super) fn extended_values(
     ast: &Ast,
     units: &[Unit],
     extended: &HashSet<Unit>,
     materialized: &HashSet<Unit>,
 ) -> (HashMap<PlanRef, Arc<StageColumn>>, HashSet<Unit>) {
-    use crate::py::ResultColumnOrResultGroupColumn as R;
     use AuthoredJoinKind as Kind;
-    // What each column of an extended unit reads, None for a value.
-    let mut reads = HashMap::new();
-    let mut reading = |column: &StageColumn, read: Option<&Arc<StageColumn>>| {
-        let read = read.map(|read| read.terminal.clone());
-        reads.insert(column.terminal.clone(), read);
-    };
-    for unit in extended.difference(materialized) {
-        match unit {
-            Unit::Row(body) => {
-                for column in &body.columns {
-                    match column {
-                        RowColumn::Carry(c) => reading(&c.column, Some(&c.read)),
-                        RowColumn::Value(c) => match &c.value {
-                            RowValue::SQLStageReference(r) => reading(&c.column, Some(&r.column)),
-                            _ => reading(&c.column, None),
-                        },
-                        _ => {}
-                    }
-                }
+    let mut known = HashMap::new();
+    for unit in units {
+        // The body of a LATERAL let is none of the units: its levels, the innermost first.
+        let mut levels = vec![unit.clone()];
+        if let Unit::Join(join) = unit
+            && let Producer::Unit(body) = &join.inputs.1.producer
+            && _inline_body(body)
+        {
+            levels.push(body.clone());
+            while let Some(inner) = levels.last().and_then(_inline_reads) {
+                levels.push(Unit::Row(inner));
             }
-            Unit::Result(body) => {
-                for column in &body.columns {
-                    if let R::ResultColumn(c) = column {
-                        reading(&c.column, Some(&c.read));
-                    }
-                }
+        }
+        for unit in levels.iter().rev() {
+            if extended.contains(unit) && !materialized.contains(unit) {
+                known.extend(filled_columns(ast, unit, &known));
             }
-            Unit::Join(body) => {
-                let width = body.inputs.0.columns.len();
-                for (position, column) in body.columns.iter().enumerate() {
-                    let filled = if position < width {
-                        Kind::Right
-                    } else {
-                        Kind::Left
-                    };
-                    if let JoinOutput::Column(c) = column
-                        && body.kind() != filled
-                    {
-                        reading(&c.column, Some(&c.read));
-                    }
-                }
-            }
-            Unit::Set(_) | Unit::Values(_) => {}
         }
     }
     let (mut markers, mut stored) = (HashMap::new(), HashSet::new());
@@ -948,16 +1080,16 @@ pub(super) fn extended_values(
         };
         for input in kept {
             let (mut values, mut compared, mut declared) = (Vec::new(), None, None);
+            let mut checked = false;
             for (port, column) in input.ports.iter().zip(&input.columns) {
                 let ReadColumn::StageColumn(column) = column else {
                     continue;
                 };
-                let mut terminal = &column.terminal;
-                while let Some(Some(read)) = reads.get(terminal) {
-                    terminal = read;
-                }
-                if reads.contains_key(terminal) {
-                    values.push(port.clone());
+                if let Some((value, fails)) = known.get(&column.terminal) {
+                    if *value != Filled::Null || join.kind() == Kind::Full {
+                        values.push(port.clone());
+                    }
+                    checked |= fails;
                 } else if matched.contains(port) {
                     compared.get_or_insert(column.clone());
                 } else if column.realization().nullable == BoolOrStr::Bool(false) {
@@ -968,7 +1100,9 @@ pub(super) fn extended_values(
                 (Some(marker), _) => {
                     markers.extend(values.into_iter().map(|port| (port, marker.clone())));
                 }
-                (None, Producer::Unit(unit)) if !values.is_empty() => {
+                (None, Producer::Unit(unit))
+                    if !values.is_empty() || checked && !_inline_body(unit) =>
+                {
                     stored.insert(unit.clone());
                 }
                 _ => {}
@@ -976,4 +1110,21 @@ pub(super) fn extended_values(
         }
     }
     (markers, stored)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::STRICT_CALLS;
+    use pietto_semantic::semantic::catalog::{BUILTIN_FUNCTIONS, SPECIAL_BUILTIN_FUNCTION_NAMES};
+
+    #[test]
+    fn each_function_of_the_registry_is_null_for_a_null_argument_or_named_here() {
+        let names = BUILTIN_FUNCTIONS.keys().map(String::as_str);
+        let mut others: Vec<_> = names
+            .chain(SPECIAL_BUILTIN_FUNCTION_NAMES.iter().copied())
+            .filter(|name| !STRICT_CALLS.contains(name))
+            .collect();
+        others.sort_unstable();
+        assert_eq!(others, ["coalesce", "now", "nullif", "same_value"]);
+    }
 }

@@ -1613,6 +1613,8 @@ class _Stages(_State):
                         else read.get("value", False)
                     ),
                     "limited": (read or {}).get("limited", False),
+                    "left_out": (root or read or {}).get("left_out"),
+                    "raises": (root or read or {}).get("raises", False),
                 }
             )
             columns.append(

@@ -195,7 +195,7 @@ _KEPT = (
     "query result:\n    from g\n    where v > 5\n    select id\n"
 )
 _LEFT_OUT = (
-    "query f:\n    from rows\n    where flag\n    select id, w = id * id\n"
+    "query f:\n    from rows\n    where flag\n    select id, w = coalesce(id, 0)\n"
     "query g:\n    from rows\n    left join f on f.id == rows.id\n"
     "    select rows.id, v = 7 / coalesce(f.id, 1), f.w\n"
     "query result:\n    from g\n    where v > 5\n    select id, w\n"

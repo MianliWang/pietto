@@ -29,14 +29,29 @@ class _Joins(_State):
         """A value that MySQL computes where it is read: no LIMIT stores it on its way."""
         return column.get("value", False) and not column.get("limited", False)
 
+    def filled(self, kind, column, limits=True):
+        """A value that MySQL finds, or can fail to, for a row that an outer JOIN leaves out. It
+        can compute any value of a FULL JOIN before it has read a row."""
+        if kind == "full":
+            return self.recomputed(column) if limits else column.get("value", False)
+        return self.left_out_column(column)[limits] != "null"
+
     def extension_markers(self, kind, inputs, nulls, equalities, predicate):
         """By each NULL-extended side whose input publishes values that MySQL computes for a
-        missing row too, the other columns that are NULL only there. An input without one
-        is a relation that MySQL may not merge."""
+        missing row too, and that are not NULL there by themselves, or of a FULL JOIN, the
+        columns that are no such computation and NULL only there. An input without one is a
+        relation that MySQL may not merge, also where Pietto's SQL can fail for one of its
+        values: no guard above the JOIN could tell a missing row."""
         found = {}
         for side in nulls if self.family == "mysql" else ():
             columns = [c for c in inputs[side]["columns"] if c.get("group") is None]
-            if not any(c.get("value", False) for c in columns):
+            # No filter of a let with a capture counts above its JOIN.
+            raises = inputs[side]["kind"] != "lateral" and any(
+                self.raises_column(c) for c in columns
+            )
+            if not raises and not any(
+                self.filled(kind, c, limits=False) for c in columns
+            ):
                 continue
             # Only a FULL JOIN keeps a row of the side that its ON does not match.
             matched = (
@@ -406,7 +421,7 @@ class _Joins(_State):
                     m["name"] == name and m["terminal"] == key["subject"]
                     for m in matches
                 )
-                and not (told and self.recomputed(read[0]))
+                and not (told and self.filled("full", read[0]))
             ),
             "FULL orphan test must read a left equality key",
         )
@@ -694,7 +709,7 @@ class _Joins(_State):
                 and item["terminal"] == carrier["terminal"],
                 "a published JOIN port must carry its own pre-match column",
             )
-            telling = markers.get(side, []) if self.recomputed(carrier) else []
+            telling = markers.get(side, []) if self.filled(kind, carrier) else []
             _need(
                 item["marker"]
                 in [(item["alias"], c["name"], c["terminal"]) for c in telling]
@@ -736,6 +751,8 @@ class _Joins(_State):
                     else None,
                     "value": side not in nulls and carrier.get("value", False),
                     "limited": carrier.get("limited", False),
+                    "left_out": carrier.get("left_out"),
+                    "raises": carrier.get("raises", False),
                 }
             )
             columns.append({"port": item["port"], "nulled": nulled})

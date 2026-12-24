@@ -757,6 +757,17 @@ fn row_verifier_refuses_a_bare_value_behind_a_mysql_outer_join() {
     }
 }
 
+/// A value that is NULL by itself without a row has no LIMIT: MySQL may merge its relation.
+#[test]
+fn row_verifier_refuses_a_limit_for_values_that_are_null_by_themselves() {
+    refuses_rewritten_tokens(
+        "mysql",
+        "verification_strict_values",
+        "table sums:\n    from others\n    select plus = key + 1, small = not (key > 3)\nquery result:\n    from rows\n    let s = sums\n    left join s on True\n    where s.plus > 5\n    select id = rows.id, small = s.small\n",
+        &[("cte_body_close", None, " LIMIT 18446744073709551615)")],
+    );
+}
+
 /// The values of a relation that a LIMIT keeps MySQL from merging are stored: a later outer JOIN
 /// reads them as they are, here through `j`, which reads `k` once.
 #[test]

@@ -2,6 +2,10 @@
 
 use super::*;
 
+use pietto_semantic::semantic::join_rows::_null_propagating_call;
+
+use crate::_project::project_sql_emission_guards::{fails_itself, raises_itself};
+
 fn told_column(w: &mut _Writer<'_>, alias: &str, name: &str, subject: &Subject) -> Raises<()> {
     w.identifier(alias, "kept_scope", subject)?;
     w.syntax(".", "kept_qualifier", subject)?;
@@ -1240,8 +1244,10 @@ pub fn mysql_reads_once_computed(units: &[Unit], rendered: &RenderedSQL) -> bool
 
 /// What the NULL-extended inputs of a MySQL statement's JOINs need. MySQL computes a value of a
 /// relation that it merges where the value is read, so for a missing row too, and a constant value
-/// once for the whole statement. The map gives the port of each published value a column of the same
-/// input that is NULL only for a missing row; the set holds the relations without such a column.
+/// once for the whole statement. The map gives the port of each published value that is not NULL
+/// there by itself (`absent`), and of each one in a FULL JOIN, a column of the same input that is
+/// NULL only for a missing row; the set holds the relations without such a column, and one that has
+/// none and a value for which Pietto's SQL can fail: a guard above the JOIN could not tell its rows.
 /// Such a relation ends in a LIMIT, so MySQL stores it, and the map takes its outputs as stored,
 /// as it takes those of the other units that end in the same LIMIT (`unmerged_lets`,
 /// `rerun_relations`, `laterals_apart` and `kept`, the last of `mysql_copies`), which the set holds
@@ -1279,6 +1285,68 @@ fn kept_apart(ast: &Ast, units: &[Unit], merged: &HashSet<Unit>) -> HashSet<Unit
     stored
 }
 
+/// What a value of a relation is in a row whose columns are all NULL, as MySQL reads a row that an
+/// outer JOIN misses, None where computing it can fail there.
+#[derive(Clone, Copy)]
+struct Absent {
+    null: bool,
+    /// Whether Pietto's SQL can fail to compute it for another row.
+    raises: bool,
+}
+
+/// `Absent` of a value; `values` holds it for the columns that are values themselves.
+fn absent(
+    ast: &Ast,
+    value: &RowValue,
+    values: &HashMap<PlanRef, Option<Absent>>,
+) -> Option<Absent> {
+    let one = |null| Absent {
+        null,
+        raises: false,
+    };
+    let operation = match value {
+        RowValue::SQLStageReference(read) => {
+            return (values.get(&read.column.terminal).copied()).unwrap_or(Some(one(true)));
+        }
+        // The row around is there, and a value of it can fail.
+        RowValue::SQLCapturedReference(read) => {
+            return rows::mysql_field_column(&read.column).then_some(one(false));
+        }
+        RowValue::SQLOperation(operation) if !rows::mysql_subquery(value) => operation,
+        RowValue::SQLOperation(_) | RowValue::SQLBlockRead(_) | RowValue::SQLListOperation(_) => {
+            return None;
+        }
+        _ => return Some(one(false)),
+    };
+    let parts: Vec<Absent> = (operation.operands.iter())
+        .map(|operand| absent(ast, operand, values))
+        .collect::<Option<_>>()?;
+    let operands: Vec<bool> = parts.iter().map(|part| part.null).collect();
+    let any = operands.contains(&true);
+    let null = match (operation.kind.as_str(), operands.as_slice()) {
+        ("sign" | "arithmetic" | "comparison" | "not" | "cast", _) => any,
+        ("logical", operands) => !operands.contains(&false),
+        ("between", [tested, ..]) => *tested,
+        // An `in` of no option is a constant.
+        ("membership", [tested, _, ..]) => *tested,
+        // MySQL takes a CASE of dates over columns without NULL for one without NULL there.
+        ("conditional", [yes, _, no]) => {
+            let tag = operation.realization.tag.as_str();
+            *yes && *no && matches!(tag, "Int" | "Float" | "Decimal" | "Text" | "Bool")
+        }
+        ("scalar_call", operands) => match operation.original.callee_name() {
+            Some("nullif") => operands.first() == Some(&true),
+            Some(name) => {
+                any && (_null_propagating_call(name) || matches!(name, "round" | "date_trunc"))
+            }
+            None => false,
+        },
+        _ => false,
+    };
+    let raises = raises_itself(ast, value) || parts.iter().any(|part| part.raises);
+    (null || !fails_itself(ast, value)).then_some(Absent { null, raises })
+}
+
 /// `null_extensions` with the outputs of the `limited` relations taken as stored.
 fn extension_pass(
     ast: &Ast,
@@ -1287,53 +1355,65 @@ fn extension_pass(
     limited: &HashSet<Unit>,
 ) -> (HashMap<PlanRef, Arc<StageColumn>>, HashSet<Unit>) {
     use crate::py::ResultColumnOrResultGroupColumn as R;
-    // The terminal that a column of a merged relation passes on, None for a value.
-    let mut sources = HashMap::new();
-    let mut pass = |column: &StageColumn, read: Option<&StageColumn>| {
-        let read = read.map(|read| read.terminal.clone());
-        sources.insert(column.terminal.clone(), read);
-    };
-    for unit in merged.difference(limited) {
-        match unit {
-            Unit::Row(body) => body.columns.iter().for_each(|column| match column {
-                RowColumn::Carry(c) => pass(&c.column, Some(&c.read)),
-                RowColumn::Value(c) => match &c.value {
-                    RowValue::SQLStageReference(read) => pass(&c.column, Some(&read.column)),
-                    _ => pass(&c.column, None),
-                },
-                _ => {}
-            }),
-            Unit::Result(body) => body.columns.iter().for_each(|column| {
-                if let R::ResultColumn(c) = column {
-                    pass(&c.column, Some(&c.read));
-                }
-            }),
-            Unit::Join(join) => {
-                let kept = join_sides(join)
-                    .into_iter()
-                    .filter(|(_, extended, _)| !extended);
-                (kept.flat_map(|(_, _, columns)| columns))
-                    .for_each(|c| pass(&c.column, Some(&c.read)));
-            }
-            Unit::Set(_) | Unit::Values(_) => {}
-        }
+    // The columns of merged relations that are values: `absent`.
+    let mut values: HashMap<PlanRef, Option<Absent>> = HashMap::new();
+    // Each unit after those that it reads; the body of a `let` stands in its reader.
+    let levels = units.iter().flat_map(|unit| {
+        let body = match unit {
+            Unit::Join(join) => lateral_body(join),
+            _ => None,
+        };
+        let body = body.map_or(Vec::new(), inline_chain);
+        body.into_iter().chain([unit.clone()])
+    });
+    for unit in levels.filter(|unit| merged.contains(unit) && !limited.contains(unit)) {
+        let passed = |column: &StageColumn, read: &StageColumn| {
+            Some((column.terminal.clone(), *values.get(&read.terminal)?))
+        };
+        let found: Vec<_> = match &unit {
+            Unit::Row(body) => (body.columns.iter())
+                .filter_map(|column| match column {
+                    RowColumn::Carry(c) => passed(&c.column, &c.read),
+                    RowColumn::Value(c) => match &c.value {
+                        RowValue::SQLStageReference(read) => passed(&c.column, &read.column),
+                        value => Some((c.column.terminal.clone(), absent(ast, value, &values))),
+                    },
+                    _ => None,
+                })
+                .collect(),
+            Unit::Result(body) => (body.columns.iter())
+                .filter_map(|column| match column {
+                    R::ResultColumn(c) => passed(&c.column, &c.read),
+                    R::ResultGroupColumn(_) => None,
+                })
+                .collect(),
+            Unit::Join(join) => (join_sides(join).into_iter())
+                .filter(|(_, extended, _)| !extended)
+                .flat_map(|(_, _, columns)| columns)
+                .filter_map(|c| passed(&c.column, &c.read))
+                .collect(),
+            Unit::Set(_) | Unit::Values(_) => Vec::new(),
+        };
+        values.extend(found);
     }
-    let value = |column: &StageColumn| {
-        let mut terminal = &column.terminal;
-        loop {
-            match sources.get(terminal) {
-                Some(Some(read)) => terminal = read,
-                source => return source.is_some(),
-            }
-        }
-    };
     let (mut markers, mut stored) = (HashMap::new(), HashSet::new());
     for unit in units {
         let Unit::Join(join) = unit else { continue };
         for (input, extended, columns) in join_sides(join) {
-            let (values, columns): (Vec<_>, Vec<_>) =
-                columns.into_iter().partition(|c| value(&c.read));
-            if !extended || values.is_empty() {
+            let (computed, columns): (Vec<_>, Vec<_>) = (columns.into_iter())
+                .partition(|column| values.contains_key(&column.read.terminal));
+            // In the SELECT of a FULL JOIN that keeps a row of this side, MySQL takes `(b * 2) IS
+            // NULL` over a column without NULL for a constant, and can compute it before it has read
+            // a row: b-strictval/REPORT.md. An IF hides the column, and costs no time there.
+            let full = join.kind() == AuthoredJoinKind::Full;
+            let state = |column: &&Arc<JoinColumn>| values.get(&column.read.terminal).copied()?;
+            let filled: Vec<_> = (computed.iter())
+                .filter(|column| full || !state(column).is_some_and(|value| value.null))
+                .collect();
+            // No filter of a let with a capture counts above its JOIN.
+            let raises = lateral_body(join).is_none_or(|_| Arc::ptr_eq(input, &join.inputs.0))
+                && (computed.iter()).any(|column| state(column).is_some_and(|value| value.raises));
+            if !extended || filled.is_empty() && !raises {
                 continue;
             }
             // The ports that are not NULL in a matched row. A FULL JOIN also keeps the other rows.
@@ -1350,7 +1430,7 @@ fn extension_pass(
                 .find(|c| matched.contains(&c.r#match.r#ref()))
                 .or_else(|| columns.iter().find(declared));
             if let Some(marker) = marker {
-                markers.extend((values.iter()).map(|c| (c.r#match.r#ref(), marker.read.clone())));
+                markers.extend((filled.iter()).map(|c| (c.r#match.r#ref(), marker.read.clone())));
             } else if let Producer::Unit(unit) = &input.producer {
                 stored.insert(unit.clone());
             }

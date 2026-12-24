@@ -18,9 +18,15 @@ query strangers:
 ```
 
 The JOIN now writes such a column as ``IF(`m1`.`c0` IS NULL, NULL, `m1`.`c1`)``,
-or ends the relation in `LIMIT 18446744073709551615`. A LATERAL let
-with that LIMIT is computed again for each outer row. `mysql_rows` refuses
-`MEMORY` temporary tables and computed source view columns.
+or ends the relation in `LIMIT 18446744073709551615`: a constant, a `coalesce`, an
+`is None`, a `same_value`, a conditional with one of them as a result and a value
+that reads another relation, and each computed value of a FULL JOIN. Behind a LEFT or
+RIGHT JOIN, a value that is None wherever the fields that it reads are, such as
+`price - cost`, keeps its SQL, and so MySQL still plans the JOIN as an inner one under
+a condition such as `where k.margin > 5`;
+[the language page](../language.md#mysql-project-values-behind-an-outer-join) lists
+both kinds. A LATERAL let with that LIMIT is computed again for each outer row.
+`mysql_rows` refuses `MEMORY` temporary tables and computed source view columns.
 
 A value longer than the whole `max_bytes` now fails the attempt with
 PIE-R3004 like any read past the limit, with a PIE-R5001 cleanup failure where

@@ -434,6 +434,15 @@ table marked:
     let m = marks
     left join m on True
     select id = lhs.id, mark = m.mark
+table sums:
+    from rhs
+    select id, plus = key + 1, found = 1, twice = key * 2 > 3
+table sums_on:
+    from sums
+    select plus, next = plus + 1, both = found + 1
+table alone:
+    from rhs
+    select plus = key + 1, small = not (key > 3)
 """
 _READS = {
     # A query of `_VALUES`, then each filled value of its MySQL SQL: the JOIN input, its
@@ -488,6 +497,40 @@ _READS = {
         "    select a = lhs.id, b = w.mark",
         [],
     ),
+    # A value that is NULL wherever `key` is needs neither: MySQL finds it NULL there.
+    "strict": (
+        "from lhs\n    let s = sums\n    left join s on s.id == lhs.key\n"
+        "    select a = lhs.id, b = s.plus, c = s.found, d = s.twice",
+        ["m1 c0 c2 c4"],
+    ),
+    # `both` reads the constant of `sums`, and `next` a value that is NULL by itself.
+    "strict through another": (
+        "from lhs\n    let c = sums_on\n    left join c on c.plus == lhs.key\n"
+        "    select a = lhs.id, b = c.plus, c = c.next",
+        [],
+    ),
+    "strict alone": (
+        "from lhs\n    let o = alone\n    left join o on True\n"
+        "    where o.plus is None\n    select a = lhs.id, b = o.small",
+        [],
+    ),
+    # MySQL can compute `plus is None` of a FULL JOIN before it has read a row.
+    "strict full": (
+        "from sums\n    let l = lhs\n    full join l on l.id == sums.plus\n"
+        "    select a = l.id, b = sums.twice",
+        ["m0 c0 c1 c1", "m0 c0 c2 c2", "m0 c0 c3 c3"] * 2,
+    ),
+    "strict full alone": (
+        "from alone\n    let l = lhs\n    full join l on l.id == alone.plus\n"
+        "    select a = l.id, b = alone.small",
+        [],
+    ),
+    "strict lateral": (
+        "let last:\n        capture lhs\n        from rhs\n        where rhs.key == lhs.id\n"
+        "        select plus = rhs.key + lhs.id\n    from lhs\n    left join last on True\n"
+        "    where last.plus > 3\n    select a = lhs.id, b = last.plus",
+        [],
+    ),
     "inner": (
         "from lhs\n    let k = known\n    inner join k on k.id == lhs.key\n"
         "    select a = lhs.id, b = k.found",
@@ -529,9 +572,13 @@ def test_mysql_fills_the_values_of_an_outer_join_with_null(
     assert found == (filled if mysql else [])
     assert len(re.findall(r"\bIF\(", doc["sql"])) == len(found)
     limits = doc["sql"].count(" LIMIT 18446744073709551615)")
-    assert limits == (mysql and shape in ("no key", "stored"))
+    stored = {"no key": 1, "stored": 1, "strict through another": 1}
+    # Each arm of the FULL JOIN reads the stored relation as a whole too.
+    stored["strict full alone"] = 3
+    assert limits == mysql * stored.get(shape, 0)
     # The second arm tells its rows by that column too, as its key is a value.
-    assert ("WHERE `m0`.`c0` IS NULL)" in doc["sql"]) == (mysql and shape == "full")
+    orphans = mysql and shape in ("full", "strict full", "strict full alone")
+    assert ("WHERE `m0`.`c0` IS NULL)" in doc["sql"]) == orphans
 
 
 @pytest.mark.parametrize("shape", ["left", "no key", "proved"])
@@ -546,6 +593,134 @@ def test_the_replay_refuses_a_bare_value_behind_an_outer_join(tmp_path, shape):
     assert added
     with pytest.raises(ValueError, match="NULL-extended|values alone"):
         public(reformed(doc, added))
+
+
+# Each value of a relation `r`, and whether the JOIN has to write it: what MySQL computes for a
+# row without a partner is NULL, or a value or an error.
+_FILLED = {
+    "key + 1": False,
+    "-key": False,
+    "key * (2 if key is None else 3)": False,
+    "key - coalesce(id, 0)": False,
+    "key / 2": False,
+    "key % id": False,
+    "Float(key) * 1.5": False,
+    "abs(key)": False,
+    "nullif(key, 2)": False,
+    "key == id": False,
+    "key != 2": False,
+    "not (key < 3)": False,
+    "key > 1 and id < 9": False,
+    "key > 1 or id < 9": False,
+    "key in (1, 2)": False,
+    "1 <= key <= 3": False,
+    "key + 1 if id > 2 else key * 2": False,
+    'label like "a%"': False,
+    'concat(label, coalesce(label, "x"))': False,
+    "lower(label)": False,
+    "len(label)": False,
+    'starts_with(label, "a")': False,
+    "Text(key)": False,
+    "1": True,
+    "coalesce(key, 0)": True,
+    "key is None": True,
+    "same_value(key, 2)": True,
+    "1 if key > 2 else 0": True,
+    "key if key > 2 else 0": True,
+    "key > 1 and id is not None": True,
+    "key > 1 or key is None": True,
+    "coalesce(key, 0) in (1, 2)": True,
+    "nullif(coalesce(key, 1), key)": True,
+    # The sum in it can fail for the row that is not there.
+    "key + (coalesce(key, 9223372036854775807) + 1)": True,
+}
+
+
+@pytest.mark.parametrize("value", _FILLED)
+def test_mysql_writes_a_value_that_is_not_null_without_a_row(tmp_path, value):
+    body = (
+        f"table r:\n    from rhs\n    select id, v = {value}\nquery result:\n    from lhs\n"
+        "    let k = r\n    left join k on k.id == lhs.key\n    select a = lhs.id, b = k.v\n"
+    )
+    item = probe.labelled_join_witness("mysql", body)
+    _, outcome = probe.compile_case(
+        tmp_path, item["source"], item["contract"], item["policy"]
+    )
+    doc = public(outcome)
+    assert doc["status"] == "VERIFIED"
+    assert ("IF(`m1`.`c0` IS NULL, NULL, `m1`.`c1`)" in doc["sql"]) == _FILLED[value]
+
+
+@pytest.mark.parametrize("value", ["lhs.key + rhs.key", "l.more + rhs.key"])
+def test_mysql_writes_a_let_that_reads_a_computed_value_of_its_row(tmp_path, value):
+    """The row of a `let` with a capture is there without a partner too: a sum of it can
+    fail then, a field cannot."""
+    row = value.partition(".")[0]
+    body = (
+        "table l:\n    from lhs\n    select id, more = key + 1\nquery result:\n"
+        f"    let last:\n        capture {row}\n        from rhs\n        where rhs.id == {row}.id\n"
+        f"        select id, v = {value}\n    from {row}\n    left join last on True\n"
+        f"    select a = {row}.id, b = last.v\n"
+    )
+    doc = public(emit(tmp_path, "mysql", body))
+    assert doc["status"] == "VERIFIED"
+    assert (" IS NULL, NULL, " in doc["sql"]) == (row == "l")
+
+
+def test_mysql_merges_a_let_with_a_capture_whose_value_can_fail(tmp_path):
+    """Its rows need no LIMIT for a guard above the JOIN, which counts no filter of the let."""
+    body = (
+        "query result:\n    let last:\n        capture lhs\n        from rhs\n"
+        "        where rhs.key == lhs.id\n        select rate = 7 / rhs.key\n    from lhs\n"
+        "    left join last on True\n    select a = lhs.id, b = last.rate\n"
+    )
+    doc = public(emit(tmp_path, "mysql", body))
+    assert doc["status"] == "VERIFIED"
+    assert " LIMIT " not in doc["sql"] and " IS NULL, NULL, " not in doc["sql"]
+
+
+_FAILS = "q = key + 9223372036854775807"
+
+
+@pytest.mark.parametrize(
+    ("columns", "asked"),
+    [
+        (f"id, {_FAILS}", "(`m1`.`c0` IS NULL OR `m1`.`kept`)"),
+        (_FAILS, "(`m1`.`c0` IS NULL OR `m1`.`kept`)"),
+        (
+            f"key, {_FAILS}",
+            "(`m1`.`c0` IS NULL AND `m1`.`c1` IS NULL OR `m1`.`kept`)",
+        ),
+        (f"id, v = 7 / key, {_FAILS}", "(`m1`.`c0` IS NULL OR `m1`.`kept`)"),
+        # Pietto's own SQL can fail to compute `v` for a row that the filter removes, so no
+        # column can be asked: MySQL stores the relation, without those rows.
+        (f"key, v = 7 / key, {_FAILS}", None),
+        (f"key, v = 7 + coalesce(7 / key, 0) - key, {_FAILS}", None),
+    ],
+)
+def test_mysql_asks_each_column_whether_a_row_is_left_out(tmp_path, columns, asked):
+    """`key` alone can be None in a row that is there, and the guard of `7 / k.q` would
+    then compute it for a row that the filter of `g` removes."""
+    body = (
+        f"table g:\n    from rhs\n    where key != 0\n    select {columns}\n"
+        "table h:\n    from lhs\n    let k = g\n    left join k on True\n"
+        "    select a = lhs.id, r = 7 / k.q\nquery result:\n    from h\n"
+        "    where r > 1\n    select a\n"
+    )
+    doc = public(emit(tmp_path, "mysql", body))
+    assert doc["status"] == "VERIFIED"
+    assert (" LIMIT " in doc["sql"]) is (asked is None)
+    assert re.findall(r"\([^()]* OR `m1`\.`kept`\)", doc["sql"]) == (
+        [asked] if asked else []
+    )
+
+
+def test_the_replay_refuses_a_filled_value_that_is_null_by_itself(tmp_path):
+    """The IF would keep MySQL from planning the JOIN as an inner one."""
+    body = f"{_VALUES}query result:\n    {_READS['strict'][0]}\n"
+    doc = public(emit(tmp_path, "mysql", body))
+    with pytest.raises(ValueError, match="a column that tells"):
+        public(wrapped(doc, "c3", "c0"))
 
 
 def wrapped(doc, label, witness):
@@ -2613,6 +2788,34 @@ def _typed(directory, target, body):
         directory, {"main.pietto": source}, json.dumps(contract)
     )
     return public(outcome), probe.file_emits(source, target)
+
+
+@pytest.mark.parametrize(
+    ("value", "is_filled"),
+    [
+        ("day if id > 1 else day", True),
+        ("due if id > 1 else day", True),
+        ("year(day if id > 1 else day)", True),
+        ('(day if id > 1 else day) > "2020-01-01"', True),
+        ("fee if id > 1 else fee", False),
+        ("fee * 2", False),
+        ('due > "2020-01-01"', False),
+        ("year(day)", False),
+    ],
+)
+def test_mysql_writes_a_conditional_of_dates_behind_an_outer_join(
+    tmp_path, value, is_filled
+):
+    """Over columns that are never None, MySQL takes a CASE of dates for a value that is
+    never NULL: `not (v > "2021-01-01")` kept the rows without a partner."""
+    body = (
+        f"table r:\n    from rhs\n    select id, v = {value}\nquery result:\n    from lhs\n"
+        "    let k = r\n    left join k on k.id == lhs.qty\n    select a = lhs.id, b = k.v\n"
+    )
+    doc, _ = _typed(tmp_path, "mysql", body)
+    assert doc["status"] == "VERIFIED", doc["blockers"]
+    form = "IF(`m1`.`c0` IS NULL, NULL, `m1`.`c1`)"
+    assert (form in doc["sql"]) is is_filled
 
 
 def test_mysql_coalesces_no_side_of_an_equality_that_it_reads_through_a_cast(tmp_path):

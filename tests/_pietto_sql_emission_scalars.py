@@ -2258,6 +2258,65 @@ class _Scalars(_State):
         guarded = self.family == "mysql" and checked
         _need(cast == (guarded, close), "Decimal conversion")
 
+    def left_out_column(self, column):
+        """What a column is in a row that an outer JOIN leaves out, without and with the
+        LIMITs that store a relation: "null", another "value", or None where MySQL can fail
+        to compute it. Only a value that MySQL computes where it is read is no "null"."""
+        if not column.get("value", False):
+            return ("null", "null")
+        # A relation read has no entry of its own.
+        plain, limited = column.get("left_out") or (None, None)
+        return (plain, "null" if column.get("limited", False) else limited)
+
+    def raises_column(self, column):
+        """Whether MySQL computes a column where it is read by SQL with a failure of Pietto's."""
+        return column.get("value", False) and column.get("raises", False)
+
+    def left_out(self, node, result, operands, limits):
+        """`left_out_column` of an operation over its resolved operands."""
+        parts = [item.get("left_out", (None, None))[limits] for item in operands]
+        if None in parts:
+            return None
+        nulls = [part == "null" for part in parts]
+        kind = node["kind"]
+        if kind in {"sign", "arithmetic", "comparison", "not", "cast"}:
+            null = any(nulls)
+        elif kind == "logical":
+            null = all(nulls)
+        elif kind == "between":
+            null = nulls[0]
+        elif kind == "membership":
+            null = node.get("constant") is None and nulls[0]
+        elif kind == "conditional":
+            # MySQL takes one of a Date or a Timestamp for a value that is never NULL.
+            plain = {"Int", "Float", "Decimal", "Text", "Bool"}
+            null = result["tag"] in plain and nulls[0] and nulls[2]
+        elif kind == "scalar_call" and node["name"] == "nullif":
+            null = nulls[0]
+        else:
+            null = (
+                kind == "scalar_call"
+                and node["name"] not in {"coalesce", "same_value", "now"}
+                and any(nulls)
+            )
+        if null:
+            return "null"
+        # The least Int has no quotient by -1, which a literal divisor leaves unguarded.
+        least = node.get("operator") == " DIV " and all(
+            low <= bound <= high
+            for bound, (low, high) in zip(
+                (I64_MIN, -1), map(self.row_interval, operands), strict=True
+            )
+        )
+        fails = (
+            least
+            or node.get("guarded") is True
+            or result.get("checked")
+            or result.get("checked_binary64")
+            or result.get("checked_decimal")
+        )
+        return None if fails else "value"
+
     def row_resolve(
         self,
         node,
@@ -2297,6 +2356,7 @@ class _Scalars(_State):
                     "null": True,
                     "root": value["expression"],
                     "value": value,
+                    "left_out": ("value", "value"),
                 }
             civil = value["civil"]
             realization = (
@@ -2320,7 +2380,12 @@ class _Scalars(_State):
                         )
                     )
                     self.row_rules[subject["position"]] = "R04"
-            return {**realization, "root": value["expression"], "value": value}
+            return {
+                **realization,
+                "root": value["expression"],
+                "value": value,
+                "left_out": ("value", "value"),
+            }
         if node["kind"] == "reference" and node.get("frame") is not None:
             # S6: one column of the row an enclosing `any` read scans.
             matches = [
@@ -2410,6 +2475,8 @@ class _Scalars(_State):
                 or read["realization"]["nullable"] is not True,
                 "proof": read.get("proof", False)
                 or read["realization"]["nullable"] is False,
+                "left_out": self.left_out_column(read),
+                "raises": self.raises_column(read),
             }
         if node["kind"] == "capture":
             _need(bool(self.capture_frames), "a captured field outside its reading row")
@@ -2437,10 +2504,18 @@ class _Scalars(_State):
                     )
                 )
             self.row_rules[node["expression"]["position"]] = "R01"
+            # The row around is there, and a computed value of it can fail.
+            field = (
+                read.get("field") is not None
+                and read.get("source_port") is not None
+                and read.get("literal") is None
+                and read.get("origin") is None
+            )
             return {
                 **read["realization"],
                 "root": node["expression"],
                 "strict": read["realization"]["nullable"] is not True,
+                "left_out": ("value" if field else None,) * 2,
             }
         original = node["expression"]
         if node["kind"] == "exists":
@@ -3904,4 +3979,10 @@ class _Scalars(_State):
             "strict": result_strict,
             "proof": result_proof,
             "derived": derived,
+            "left_out": tuple(
+                self.left_out(node, result, operands, limits) for limits in (0, 1)
+            ),
+            "raises": node.get("guarded") is True
+            or bool(result.get("checked_decimal"))
+            or any(item.get("raises", False) for item in operands),
         }
