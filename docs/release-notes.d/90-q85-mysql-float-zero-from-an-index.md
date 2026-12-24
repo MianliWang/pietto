@@ -22,7 +22,8 @@ write SQL of their own for each page of a result, which had the fault too: the q
 above was saved as a NULL and 0.
 
 MySQL SQL of both modes, and that of those pages, now writes such a test as a range,
-which compares the values and still uses the index.
+which compares the values and still uses the index, but for one of an ENUM or a SET and
+for a test with an `any(...)` in an `any(...)`.
 
 **Emit again** the MySQL SQL of each statement that has an `order by`, a `min` or a
 `max` and
@@ -86,6 +87,14 @@ uses no index of `x` now: 17 ms for the latest five rows and 96 for the MAX, 0.3
 before. A range of a header parameter, `lo <= wanted <= hi`, uses no index of `hi` now:
 where that index found the few rows of 500,000, the latest five take 166 ms, 1.1 before.
 One that starts with `lo` serves as before.
+
+In a single file, a column of a source without a shape can be an ENUM or a SET, from whose
+index MySQL reads no range. A test of one for `"0"` reads the whole table now: where 400 of
+500,000 rows match it takes 160 ms on an ENUM and 220 on a SET, 2 before, and the latest
+five rows 2 to 3 ms, 0.3 before. Give the source a shape that declares the column as
+`Text`, and the test keeps `=` and its time. A test of a column of no stated type that
+holds an `any(...)` within another `any(...)` is `COALESCE(a = b)`, which uses no index:
+155 ms for 400 of 500,000 rows and 2.4 for the latest five, 2 and 0.5 before.
 
 A test over a source table of `ENGINE=MEMORY` with an index on the `Float` can still
 miss a zero. Details:

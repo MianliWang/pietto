@@ -21,10 +21,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use pietto_ir::ir::model::{
-    AggregateCallIR, AggregateWindowCallIR, CallIR, ExpressionIR, LiteralIR, NullabilityIR,
-    OrderDirectionIR, RelationIR, StaticValue, SymbolId, SymbolNamespace, TypeKindIR, WindowCallIR,
-    WindowFrameBoundIR, WindowFrameBoundKindIR, WindowFrameExclusionIR, WindowFrameIR,
-    WindowFrameUnitIR, WindowFunctionRoleIR, WindowOrderItemIR, WindowSpecIR,
+    AggregateCallIR, AggregateWindowCallIR, BetweenIR, CallIR, ExpressionIR, LiteralIR,
+    NullabilityIR, OrderDirectionIR, RelationIR, StaticValue, SymbolId, SymbolNamespace,
+    TypeKindIR, WindowCallIR, WindowFrameBoundIR, WindowFrameBoundKindIR, WindowFrameExclusionIR,
+    WindowFrameIR, WindowFrameUnitIR, WindowFunctionRoleIR, WindowOrderItemIR, WindowSpecIR,
     aggregate_call_contract,
 };
 use pietto_semantic::semantic::model::DeclaredDigits;
@@ -633,11 +633,7 @@ fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String
         }
         ExpressionIR::BetweenIR(between) => {
             let (value, lower, upper) = (&between.value, &between.lower, &between.upper);
-            let double = |operand| compared(operand) == Some(Operand::Double);
-            if !double(value) && double(lower) != double(upper)
-                || typed_time(value, lower) != typed_time(value, upper)
-            {
-                // MySQL compares the three as one type; here each pair has its own.
+            if is_split(between) {
                 let one = |test: &str, bound: &ExpressionIR| {
                     tested(test, &[value, bound], |sql| {
                         format!("{} {test} {}", sql[0], sql[1])
@@ -725,6 +721,15 @@ fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String
         }
     };
     Ok(if nested { format!("({sql})") } else { sql })
+}
+
+/// Whether the SQL of a range is a test for each bound: MySQL compares the three values of a
+/// BETWEEN as one type, and here each pair has its own.
+pub fn is_split(range: &BetweenIR) -> bool {
+    let (value, lower, upper) = (&range.value, &range.lower, &range.upper);
+    let double = |operand| compared(operand) == Some(Operand::Double);
+    !double(value) && double(lower) != double(upper)
+        || typed_time(value, lower) != typed_time(value, upper)
 }
 
 /// The test `test` of the first two `operands`, which `write` places in it, in the form that their

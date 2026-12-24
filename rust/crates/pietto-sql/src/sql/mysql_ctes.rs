@@ -28,7 +28,7 @@ use pietto_ir::ir::model::{
 use crate::sql::expressions::_builtin_type_name;
 use crate::sql::joins::{_exists_keyword, ConditionOf, full_join_key, joined_tests, rowless};
 use crate::sql::mysql_expressions::{
-    _FUNCTION_ARITIES, is_choice, is_computed_once, is_double_key, is_literal,
+    _FUNCTION_ARITIES, is_choice, is_computed_once, is_double_key, is_literal, is_split,
     render_mysql_expression, with_reader,
 };
 use crate::sql::mysql_laterals::{Select, kept_apart};
@@ -752,16 +752,25 @@ impl Ctes {
             with_reader(&name, || {
                 let mut apart = (**item).clone();
                 let type_of = |part: &ExpressionIR| self.type_of(item, part);
+                let is_constant = |part: &ExpressionIR| match part {
+                    ExpressionIR::AnyFieldIR(field) => {
+                        let column = self.column(&field.relation, &field.name, "");
+                        column.constant.is_some()
+                    }
+                    _ => self.reader(item, "").is_constant(part),
+                };
+                let tests =
+                    |part: &ExpressionIR, kept| zero_tests(part, &type_of, &is_constant, kept);
                 let qualify = apart.qualify.take().map(|mut item| {
                     let part = &mut Arc::make_mut(&mut item).expression;
-                    *part = zero_tests(part, &type_of, Kept::True);
+                    *part = tests(part, Kept::True);
                     item
                 });
                 for place in places(&mut apart) {
                     match place {
                         // An `any` in it has a condition of its own.
-                        Place::Expression(part) => *part = zero_tests(part, &type_of, Kept::Any),
-                        Place::Condition(part, _) => *part = zero_tests(part, &type_of, Kept::True),
+                        Place::Expression(part) => *part = tests(part, Kept::Any),
+                        Place::Condition(part, _) => *part = tests(part, Kept::True),
                         Place::Field(_) | Place::Window(_) => {}
                     }
                 }
@@ -2522,8 +2531,11 @@ fn zeros_apart(
     if !compared {
         return apart;
     }
+    // The SQL casts an `Any` beside a DOUBLE to one (`mysql_pairs`), and that can be -0.0 too. Of a
+    // split range it casts one only in the test with the DOUBLE, and the other compares its value.
+    let casts = !matches!(&apart, ExpressionIR::BetweenIR(node) if is_split(node));
     apart.map_expression_fields(|item| {
-        if double(item) {
+        if double(item) || casts && _builtin_type_name(item) == Some("Any") {
             canonical_zero(item)
         } else {
             item.clone()
@@ -2541,6 +2553,7 @@ fn has_two_zeros(value: &ExpressionIR) -> bool {
 fn zero_tests(
     expression: &ExpressionIR,
     type_of: &dyn Fn(&ExpressionIR) -> Option<Stated>,
+    is_constant: &dyn Fn(&ExpressionIR) -> bool,
     kept: Kept,
 ) -> ExpressionIR {
     let inside = match expression {
@@ -2549,7 +2562,8 @@ fn zero_tests(
         ExpressionIR::UnaryIR(node) if node.operator == "not" => kept.negated(),
         _ => Kept::Any,
     };
-    let apart = expression.map_expression_fields(|part| zero_tests(part, type_of, inside));
+    let apart =
+        expression.map_expression_fields(|part| zero_tests(part, type_of, is_constant, inside));
     let negated = |test: bool| if test { "!=" } else { "==" };
     let (operator, left, right, range) = match &apart {
         ExpressionIR::ComparisonIR(node) if is_equality(node) => {
@@ -2592,9 +2606,24 @@ fn zero_tests(
         return apart;
     }
     let is_text = types.contains(&Some(Stated::ZeroText));
-    let untyped = types.contains(&None);
-    // `Ctes::zeros_apart` has written it as sums, or as one beside a number that is no DOUBLE.
+    // Beside a DOUBLE the SQL casts an `Any` to one (`mysql_pairs`), whose sum is that value.
     let sides = [left, right, upper];
+    let is_any = |item: &ExpressionIR| _builtin_type_name(item) == Some("Any");
+    let double = sides.iter().any(|item| has_two_zeros(item));
+    let untyped = (sides.iter().zip(types))
+        .any(|(item, stated)| stated.is_none() && !(double && is_any(item)));
+    // Each copy of an `any` holds its tests again, so an `any` in an `any` stands once. A test that
+    // MySQL computes needs one copy, reads no index and compares each type as `=` does.
+    let is_any_test = |item: &ExpressionIR| matches!(item, ExpressionIR::ExistsIR(_));
+    let copies_tests = untyped
+        && source_order(sides.map(Clone::clone).to_vec())
+            .filter(is_any_test)
+            .any(|item| {
+                source_order(vec![item])
+                    .skip(1)
+                    .any(|part| is_any_test(&part))
+            });
+    // `Ctes::zeros_apart` has written it as sums, or as one beside a number that is no DOUBLE.
     if !untyped
         && sides.iter().any(|item| is_zero_sum(item))
         && (sides.iter()).all(|item| is_zero_sum(item) || !has_two_zeros(item))
@@ -2638,17 +2667,22 @@ fn zero_tests(
             compare(left, high, upper),
         )
     };
+    let zeros = || match &apart {
+        ExpressionIR::CallIR(_) => apart.map_expression_fields(canonical_zero),
+        _ => compare(&canonical_zero(left), operator, &canonical_zero(right)),
+    };
     let [value, bound] = [left, right].map(zero_operand);
     if let Some(node) = range {
         let top = zero_operand(upper);
         let alike = unqualified(right) == unqualified(upper);
         return match range_test(kept, value, bound, top) {
             ZeroTest::Plain => apart,
+            _ if copies_tests => coalesce(vec![apart.clone()]),
             ZeroTest::Bounds if !untyped => bounded(),
             // MySQL takes a BETWEEN of one bound twice for an equality, but not one of two texts
             // such as '0' and '0.0', between which it compares a date otherwise than with each.
             _ if is_text && !alike && [bound, top] == [Operand::Zero; 2] => apart,
-            _ if is_text || value_type.is_none() && alike => bounded(),
+            _ if is_text || untyped && value_type.is_none() && alike => bounded(),
             // The parts of one BETWEEN have one type, by which MySQL compares a text as a number.
             _ => {
                 let mut node = (**node).clone();
@@ -2659,22 +2693,37 @@ fn zero_tests(
     }
     match zero_test(operator, kept, value, bound) {
         ZeroTest::Plain => apart,
+        _ if copies_tests => coalesce(vec![apart.clone()]),
         ZeroTest::Bounds => bounded(),
         // A column of no stated type can be a DATETIME, a YEAR, an ENUM or a JSON value, whose sum
-        // is another value. No JOIN reads one, so none loses its hash.
-        _ if untyped && operator == "same_value" => {
-            let nulls = binary(is_null(left), "and", is_null(right));
-            binary(bounded(), "or", nulls)
+        // is another value than the one that `=` compares with a constant. MySQL compares it with
+        // another column as a number, but for a JSON value, so there the sums give a JOIN its hash.
+        _ if untyped => {
+            let test = if operator == "same_value" {
+                binary(
+                    bounded(),
+                    "or",
+                    binary(is_null(left), "and", is_null(right)),
+                )
+            } else {
+                bounded()
+            };
+            let columns = [value, bound] == [Operand::Field; 2];
+            let stated = |item: &ExpressionIR| _builtin_type_name(item).is_some();
+            if columns
+                && operator != "!="
+                && stated(left)
+                && stated(right)
+                && !is_constant(left)
+                && !is_constant(right)
+            {
+                binary(test, "and", zeros())
+            } else {
+                test
+            }
         }
-        _ if untyped => bounded(),
-        ZeroTest::Join => {
-            let zeros = compare(&canonical_zero(left), "==", &canonical_zero(right));
-            binary(bounded(), joined, zeros)
-        }
-        ZeroTest::Listed { .. } | ZeroTest::Zeros => match &apart {
-            ExpressionIR::CallIR(_) => apart.map_expression_fields(canonical_zero),
-            _ => compare(&canonical_zero(left), operator, &canonical_zero(right)),
-        },
+        ZeroTest::Join => binary(bounded(), joined, zeros()),
+        ZeroTest::Listed { .. } | ZeroTest::Zeros => zeros(),
     }
 }
 

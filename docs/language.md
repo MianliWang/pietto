@@ -1531,11 +1531,14 @@ the sums with zero, which are `0.0` for both zeros. A project writes
 
 Each operand of such a comparison takes the zero, a constant and the bounds of
 a range too, because a constant can be `-0.0`. A single file also compares a
-Float with an Int or a Decimal column, which it
+Float with an `Any`, an Int or a Decimal column, which it
 [casts to DOUBLE](#mysql-comparisons-of-two-types), and adds zero to the Float
-alone: in an `any(...)` also to a constant such as `-Float(0)` beside such a column
-of the row outside. A DECIMAL has no `-0.0`, so a Float that MySQL computes as
-one takes no zero, nor does a Float literal, as a single file writes `0.0` as one.
+and the `Any` alone: in an `any(...)` also to a constant such as `-Float(0)`
+beside such a column of the row outside. An `Any` in a range with one Float bound and one
+of another type takes no zero: MySQL SQL tests it with each bound apart, and the sum of a
+text or a date is another value than the one that the other bound meets. A DECIMAL has no
+`-0.0`, so a Float that MySQL computes as one takes no zero, nor does a Float literal, as
+a single file writes `0.0` as one.
 MySQL makes no semijoin table with such a literal as the key of a Float, so in an
 `any(...)` of a single file the row outside keeps its column where it is compared
 with literals alone, unless MySQL stores that row's relation.
@@ -1604,6 +1607,23 @@ sum reads it in an equality: `x == zero` is the range `x >= zero AND x <= zero` 
 type keep `a = b`, for they may be texts. A range of one between two different numbers keeps
 its BETWEEN, `x BETWEEN 0 AND (zero + 0.0)`. One has no form where only one bound is a
 number, or between two different text literals, as in `"0" <= x <= "0.0"`.
+
+MySQL reads no range from an index of an ENUM or a SET, so over such a column the range
+reads the whole table. Where 400 of 500,000 rows match, the test takes 160 ms on an ENUM
+and 220 on a SET, and a lookup of the value 2; the latest five by `id` take 2 to 3 ms and
+not 0.3. Give the source a shape that declares the column as `Text`, and `x == "0"` stays
+`x = '0'`.
+
+An `Any` field counts as such a column too, with two differences. Beside a `Float`, MySQL
+SQL [compares both as DOUBLEs](#mysql-comparisons-of-two-types), so the forms of the table
+hold. And two columns, one of them an `Int` or a `Decimal`, keep the sums beside the range
+for the hash of a JOIN, unless a relation below computes one of them as a constant.
+
+A range writes its value twice, and `same_value` three times. Where such a test, beside
+a value of no stated type, holds an `any(...)` within another `any(...)`, it is therefore
+`COALESCE(a = b)`, which holds each once. MySQL computes it for every row, without an
+index: where 400 of 500,000 rows match, in 155 ms, and 2 as a range. With one level of
+`any(...)` the test stays a range.
 
 A source table of `ENGINE=MEMORY` with an index on the `Float` still finds a zero by its
 bits, in every statement, also in one without an order. Pietto cannot tell such a table.

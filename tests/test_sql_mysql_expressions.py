@@ -1564,3 +1564,165 @@ def test_no_sum_reads_a_column_that_can_be_a_date_or_an_enum(
     assert "+" not in where and "`k`" in where
     # Nor is one looked up in an index by its bits, for it can be a Float too.
     assert not re.search(r" (=|<=>|<>|IN|BETWEEN) ", where), where
+
+
+_ANY_SHAPE = """
+shape Row:
+    id: Int
+    a: Int
+    y: Float | None
+    j: Any | None
+source r: Row = mysql.table("r")
+source u: Row = mysql.table("u")
+"""
+
+
+def _any_sql(directory: Path, body: str) -> str:
+    """The SQL of the last relation of ``body``, over two sources with an ``Any`` column."""
+    run = cli_public.emit_sql(directory, _ANY_SHAPE + body, "mysql", "--format", "json")
+    assert run.code == 0, run.out
+    return run.json["artifacts"][-1]["sql"]
+
+
+@pytest.mark.parametrize(
+    ("start", "test"),
+    [
+        # A value that is always None, and a column that can be a date.
+        ("nullif(None, None)", "same_value({y}, {value})"),
+        ("nullif(None, None)", "{y} == {value}"),
+        ("nullif(None, None)", "not ({y} != {value})"),
+        ("nullif(None, None)", "{y} == 0.0 and {value} == 0"),
+        ("{j}", "same_value({y}, {value})"),
+        ("{j}", "{y} == {value}"),
+        ("{j}", "{a} == {value}"),
+        ("{j}", "same_value({value}, 0)"),
+        ("{j}", "0 <= {value} <= 0"),
+        ("{j}", "{y} <= {value} <= {y}"),
+    ],
+)
+def test_nested_tests_for_zero_grow_by_the_step(
+    start: str, test: str, tmp_path: Path
+) -> None:
+    """Each `any` stands once in the SQL, for a second copy would hold every test in it again."""
+
+    def names(prefix: str) -> dict[str, str]:
+        return {name: prefix + name for name in "ayj"}
+
+    def condition(depth: int, prefix: str) -> str:
+        value = start.format(**names(prefix))
+        if depth:
+            inner = condition(depth - 1, f"z{depth}.")
+            value = f"({value} if any({inner} for z{depth} in r) else None)"
+        return test.format(value=value, **names(prefix))
+
+    sizes = [
+        len(
+            _any_sql(
+                tmp_path,
+                f"query q:\n    from r\n    where {condition(depth, '')}\n"
+                "    select id\n    order by id desc\n",
+            )
+        )
+        for depth in (3, 5, 7)
+    ]
+    assert sizes[2] - sizes[1] == sizes[1] - sizes[0]
+
+
+@pytest.mark.parametrize(
+    ("condition", "expected"),
+    [
+        # The SQL reads an `Any` beside a DOUBLE as one.
+        (
+            "r.y == b.j",
+            "((`r`.`y` >= CAST(`b`.`j` AS DOUBLE)) AND (`r`.`y` <= CAST(`b`.`j` AS DOUBLE))) "
+            "AND ((`r`.`y` + 0.0) = CAST((`b`.`j` + 0.0) AS DOUBLE))",
+        ),
+        (
+            "same_value(r.j, b.y)",
+            "(CAST((`r`.`j` + 0.0) AS DOUBLE) <=> (`b`.`y` + 0.0))",
+        ),
+        # A JSON column equals no Int where only its sum does, so the range stays.
+        (
+            "r.a == b.j",
+            "((`r`.`a` >= `b`.`j`) AND (`r`.`a` <= `b`.`j`)) AND ((`r`.`a` + 0.0) = "
+            "(`b`.`j` + 0.0) AND COALESCE((`r`.`a` + 0.0) = (`b`.`j` + 0.0)))",
+        ),
+        # A DATETIME equals 20240101, and its sum is 20240101000000.
+        ("r.j == b.day", "(`r`.`j` >= `b`.`day`) AND (`r`.`j` <= `b`.`day`)"),
+    ],
+)
+def test_an_ordered_join_over_an_any_column_keeps_an_equality_for_its_hash(
+    condition: str, expected: str, tmp_path: Path
+) -> None:
+    sql = _any_sql(
+        tmp_path,
+        "table b:\n    from u\n    select:\n        id\n        y\n        j\n"
+        "        day = 20240101\n"
+        f"query q:\n    from r\n    inner join b on {condition}\n"
+        "    select first = r.id\n    order by first desc\n",
+    )
+    assert f" ON {expected}\nORDER BY" in sql
+
+
+@pytest.mark.parametrize("order", ["", "    order by id desc\n"])
+def test_an_any_that_compares_an_any_column_keeps_an_equality_for_its_hash(
+    tmp_path: Path, order: str
+) -> None:
+    def tests(condition: str) -> str:
+        body = f"query q:\n    from r\n    where any({condition} for z in u)\n    select id\n"
+        return _any_sql(tmp_path, body + order).split("WHERE ", 2)[2]
+
+    # MySQL can look the DOUBLE of the row outside up in a table that finds it by its bits.
+    assert tests("z.y == r.j").startswith(
+        "(`_pietto_value_1`.`y` + 0.0) = CAST((`r`.`j` + 0.0) AS DOUBLE))"
+    )
+    assert (" + 0.0) = (" in tests("z.j == r.a")) == bool(order)
+
+
+@pytest.mark.parametrize("order", ["", "    order by id desc\n"])
+@pytest.mark.parametrize(
+    ("condition", "tests"),
+    [
+        ("{y} <= {j} <= {a}", ["CAST({j} AS DOUBLE) >= ", "{j} <= {a}"]),
+        ('{y} <= {j} <= "m"', ["CAST({j} AS DOUBLE) >= ", "{j} <= 'm'"]),
+        ("5 <= {j} <= {y}", ["{j} >= 5", "CAST({j} AS DOUBLE) <= "]),
+        ("{y} <= {a} <= {j}", ["CAST({a} AS DOUBLE) >= ", "{a} <= {j}"]),
+        (
+            "{y} <= coalesce({j}, None) <= {day}",
+            ["CAST(COALESCE({j}, NULL) AS DOUBLE) >= ", "COALESCE({j}, NULL) <= {day}"],
+        ),
+    ],
+)
+def test_a_range_of_a_float_and_another_type_reads_the_bare_any_column_beside_the_other(
+    condition: str, tests: list[str], order: str, tmp_path: Path
+) -> None:
+    """The sum of a text, a date or a JSON value is another value than the one it compares."""
+    stored = (
+        "table b:\n    from u\n    select:\n        id\n        a\n        y\n        j\n"
+        "        day = 20240101\n    order by id\n    limit 9\n"
+    )
+    columns = ("y", "j", "a", "day")
+    for prefix, quoted, where in (
+        ("", "`{}`", "    from b\n    where {}\n"),
+        ("z.", "`_pietto_value_1`.`{}`", "    from r\n    where any({} for z in b)\n"),
+    ):
+        test = condition.format(**{name: prefix + name for name in columns})
+        sql = _any_sql(
+            tmp_path, f"{stored}query q:\n{where.format(test)}    select id\n{order}"
+        ).rsplit("WHERE ", 1)[1]
+        for part in tests:
+            assert part.format(**{n: quoted.format(n) for n in columns}) in sql, sql
+
+
+@pytest.mark.parametrize("source", ["r", "bare"])
+def test_a_test_with_one_any_keeps_its_range(source: str, tmp_path: Path) -> None:
+    """MySQL reads the range from an index, and a COALESCE of the test from none."""
+    sql = _any_sql(
+        tmp_path,
+        'source bare = mysql.table("r")\n'
+        f"query q:\n    from {source}\n"
+        "    where j == (5 if any(z.a == 1 for z in u) else 0)\n"
+        "    select id\n    order by id desc\n",
+    )
+    assert "(`j` >= (CASE " in sql and "(`j` <= (CASE " in sql
+    assert "COALESCE" not in sql

@@ -4006,7 +4006,18 @@ SELECT id FROM t WHERE x = 0e0 ORDER BY id DESC;  -- 4, 2 and not 4, 2, 1
   the same text.
 - A column of a source without a shape takes no sum in an equality. It can be a DATETIME, a
   YEAR, an ENUM or a JSON value, whose sum is another value; the range compares each as
-  `=` does.
+  `=` does. MySQL reads no range from an index of an ENUM or a SET, a cost that a shape
+  avoids. An `Any` field, which a JOIN and an `any` can read, takes the sums beside a
+  DOUBLE, to which the SQL casts it anyway, and beside the range where it meets a column of
+  numbers that is no constant: without an equality a JOIN of 20,000 rows took 24 seconds
+  and not 0.1. MySQL compares a DATETIME with a constant 20240101 as a date, so there the
+  range stands alone.
+- A test of a value of no stated type that holds an `any` within an `any` is
+  `COALESCE(a = b)`, with one copy of each: every level doubled the SQL as a range. It
+  uses no index, so a test with one level of `any` stays a range.
+- The SQL of a range with one Float bound and one of another type is two tests, and casts an
+  `Any` to DOUBLE only in the one with the Float. So the `Any` takes no sum there: that of a
+  text, a date or a JSON value is another value than the one that the other bound meets.
 - One module, `mysql_zeros` of `pietto-sql`, holds the rule for both modes and for the
   pages that `pietto-exec` writes. Each verifier derives a form again from what it reads.
   The guard statement keeps `=`: it reads each source through a relation that MySQL

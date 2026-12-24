@@ -47,6 +47,7 @@ column and an index on it.
 | The same, `x in r` and `x not in r` of a `Float` | `x IN (SELECT e.c ...)` | `x + 0e0 IN (SELECT e.c + 0e0 ...)` |
 | `pietto emit-sql FILE --dialect mysql`, two `Float` columns in `any(...)` or over a stored relation | `x = y` | `(x + 0.0) = (y + 0.0)` |
 | The same, a `Float` and an `Int` or `Decimal` column | `x = n` | `(x + 0.0) = CAST(n AS DOUBLE)` |
+| The same, a `Float` and an `Any` column, which can hold a `-0.0` too | `x = c` | `(x + 0.0) = CAST((c + 0.0) AS DOUBLE)` |
 | A project, a `Float` of a stored relation, or of the row outside an `any(...)` or a let, beside a literal or a parameter, or in a range that reads one | `x = CAST(0.0e0 AS DOUBLE)`, `x BETWEEN a AND b` | `x + 0e0 = CAST(0.0e0 AS DOUBLE) + 0e0`, `x + 0e0 BETWEEN a + 0e0 AND b + 0e0` |
 | A single file, a `Float` of a stored relation beside a literal, or in a range | `x = 0.0`, `x BETWEEN 0.5 AND 1.5` | `(x + 0.0) = 0.0`, `(x + 0.0) BETWEEN 0.5 AND 1.5` |
 | The same, or of the row outside an `any(...)`, beside a constant such as `Float(0)` | `x = CAST(0 AS DOUBLE)` | `(x + 0.0) = (CAST(0 AS DOUBLE) + 0.0)` |
