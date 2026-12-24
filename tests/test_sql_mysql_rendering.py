@@ -93,22 +93,27 @@ def test_a_mysql_statement_pins_its_switches_after_its_own_select(
 
 @pytest.mark.parametrize(
     ("bound", "switch"),
-    [("v.age", ",index_merge_intersection=off"), ("1", "")],
-    ids=["field", "literal"],
+    [
+        ("<= v.age", ",index_merge_intersection=off"),
+        (">= 2154.5", ",index_merge_intersection=off"),
+        ("<= 1", ""),
+    ],
+    ids=["field", "literal that rounds to the greatest year", "literal"],
 )
 def test_a_mysql_file_intersects_no_indexes_beside_a_bound_that_can_be_an_equality(
     tmp_path: Path, bound: str, switch: str
 ) -> None:
     """MySQL puts the 0 of `v.age == 0` in the place of `v.age` elsewhere, reads
     `u.age <= 0` as `==` where 0 is the type's least value, and loses rows where it
-    intersects the indexes of two such tests."""
+    intersects the indexes of two such tests. Beside a YEAR it rounds 2154.5 to 2155,
+    the greatest one."""
 
     source = f"""{SOURCE}query result:
     from users
     let v = users
     cross join v
     where v.age == 0 and any(
-        u.name != users.name or (u.name == "a" and u.age <= {bound}) for u in users)
+        u.name != users.name or (u.name == "a" and u.age {bound}) for u in users)
     select:
         id = users.id
 """

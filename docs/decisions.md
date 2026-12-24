@@ -4120,7 +4120,8 @@ in only for correctness, with a recorded measurement of what it cures.
   `IS NULL`, `<>` becomes `=` and a BOOLEAN column `= 0`. A bound at the last value
   of an integer type or of YEAR, such as `<= 0` for an UNSIGNED column, becomes `=`.
   The text does not tell the column's type, so a literal that ends any of these
-  types counts. MySQL first evaluates functions of constants and puts constants in
+  types counts, and so does one between 2154 and 2155, which MySQL rounds beside a
+  YEAR. MySQL first evaluates functions of constants and puts constants in
   the place of columns: that of a relation below, and the one that an equality
   anywhere in the statement gives a column. So a `<=` or `>=`, or a `<` or `>` under a
   NOT, counts beside everything but a literal of another value. The last two never

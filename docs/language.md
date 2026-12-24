@@ -3216,7 +3216,8 @@ Pietto turns the switch off where the conditions on some relation, in every `on`
   `not (r.p or r.a is not None)`, and a bound at the last value of an integer
   type, as in `r.a <= 0` over an `UNSIGNED` column. Every `<=` and `>=` counts, as
   in `r.a <= t.a`, unless a literal of another value stands there, because the
-  other side can have such a value. So do `<` and `>` under a `not`;
+  other side can have such a value. So do `<` and `>` under a `not`. A literal such
+  as 2154.5 counts too: beside a `YEAR` column MySQL rounds it to 2155, the last year;
 - one that compares it with another relation, an `in` over a query included,
   wherever that `in` stands;
 - one that is no equality: an `or`, an `in` list, a bound, `!=`, `like`,

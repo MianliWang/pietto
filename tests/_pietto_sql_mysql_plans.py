@@ -302,10 +302,12 @@ class _Statement:
             for i in words
         ):
             return True
-        number = literals[0].removesuffix("e0").partition(".")[0]
+        number, point, _ = literals[0].removesuffix("e0").partition(".")
         sign = -1 if "-" in (self.words[i] for i in words) else 1
         if number.isdigit():
-            return int(number) * sign in values
+            value = int(number) * sign
+            # MySQL rounds 2154.5 to 2155 beside a YEAR.
+            return value in values or point == "." and value == 2154 and 2155 in values
         return not number.startswith("'")
 
     def filter(self, at: int, end: int) -> None:

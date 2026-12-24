@@ -717,10 +717,12 @@ impl<'a> Scan<'a> {
             if least {
                 whole == 0 || minus && [7, 15, 23, 31, 63].iter().any(|bits| whole == 1 << bits)
             } else {
-                // 2155 is that of YEAR.
+                // 2155 is that of YEAR, to which MySQL rounds 2154.5.
                 let bits = [7, 8, 15, 16, 23, 24, 31, 32, 63, 64];
                 !minus
-                    && (whole == 2155 || bits.iter().any(|bits| whole == u64::MAX >> (64 - bits)))
+                    && (whole == 2155
+                        || whole == 2154 && literal.contains(&b'.')
+                        || bits.iter().any(|bits| whole == u64::MAX >> (64 - bits)))
             }
         })
     }
