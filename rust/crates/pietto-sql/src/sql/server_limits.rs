@@ -919,6 +919,8 @@ impl<'a> Scan<'a> {
             self.inputs(range.clone(), &mut held);
         }
         let mut items = Vec::new();
+        // The relation of which it selects all columns, as MySQL's SQL reads one more than once.
+        let mut whole = None;
         let (mut listed, mut keys) = (0u64, 0u64);
         // The columns that its JOINs carry; no JOIN computes the EXISTS or IN of an item.
         let (mut carried, joins) = (Vec::new(), held.joins);
@@ -926,6 +928,9 @@ impl<'a> Scan<'a> {
         for (clause, range) in &clauses {
             match clause {
                 Clause::Items => {
+                    if range.len() == 1 && self.is(range.start, b"*") {
+                        whole = self.scope.last().map(|(_, relation, _)| relation.clone());
+                    }
                     let mut at = range.start;
                     while at < range.end {
                         let end = self.find(at..range.end, &[b","]);
@@ -1052,7 +1057,22 @@ impl<'a> Scan<'a> {
             }
             (name, column)
         });
-        let mut columns = columns.collect();
+        let mut columns: IndexMap<_, _> = columns.collect();
+        if let Some(whole) = whole {
+            // Its rows, which MySQL keeps: no filter on them reaches the tables below.
+            let rows = whole.columns.iter().map(|(name, column)| {
+                let (tables, test) = (0, column.test);
+                (
+                    *name,
+                    Column {
+                        tables,
+                        test,
+                        ..ONE
+                    },
+                )
+            });
+            columns = rows.collect();
+        }
         if apart {
             self.keep(&mut columns);
         }
@@ -1197,8 +1217,8 @@ impl<'a> Scan<'a> {
             filter: false,
         };
         let mut groups = vec![group(range.clone())];
-        // Where the operand of the last NOT ends.
-        let mut negated = range.start;
+        // Where the operand of the last NOT ends, and the last EXISTS or IN over a query.
+        let (mut negated, mut asked) = (range.start, usize::MAX);
         let mut sources = Vec::new();
         let (mut own, mut computed) = (0u64, 0u64);
         let mut at = range.start;
@@ -1241,6 +1261,10 @@ impl<'a> Scan<'a> {
             // The points of a test here, and whether it is no equality.
             let test = match text {
                 b"=" | b"<=>" => Some((2, under)),
+                // `EXISTS (...) <> 0` and `(v IN (...)) <> 0` test no column but as `= 1` does.
+                b"<>" if at == asked || at == asked.saturating_add(1) && self.is(asked, b")") => {
+                    Some((2, under))
+                }
                 b"<>" => Some((2 * usize::from(under), !under)),
                 b"<" | b"<=" | b">" | b">=" => {
                     let folds = (groups.last())
@@ -1399,7 +1423,10 @@ impl<'a> Scan<'a> {
                     self.nonnull = self.nonnull.min(nonnull);
                     next = self.after(at);
                     held.subquery = true;
-                    held.joins += u64::from(matches!(self.text(at - 1), b"EXISTS" | b"IN"));
+                    if matches!(self.text(at - 1), b"EXISTS" | b"IN") {
+                        held.joins += 1;
+                        asked = next;
+                    }
                     held.nesting = held.nesting.max(query.nesting);
                     held.copies = held.copies.saturating_add(query.copies);
                     let text = self.inside(at).len() == 2 && self.text(at + 2).starts_with(b"'");

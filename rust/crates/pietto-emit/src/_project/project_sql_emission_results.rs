@@ -28,7 +28,9 @@ use pietto_plan::_project::project_sql_plan_results::{
     ProjectSQLResultPort,
 };
 
-use crate::_project::project_sql_emission_ast::{HasPlanRef, OrCompiled, SQLSymbol};
+use crate::_project::project_sql_emission_ast::{
+    HasPlanRef, OrCompiled, RowBody, RowColumn, SQLSymbol, Scan,
+};
 use crate::_project::project_sql_emission_nested::{CollectColumn, CollectLateral, CollectOrdinal};
 use crate::_project::project_sql_emission_rows::{PlanRef, StageColumn};
 use crate::py::ResultColumnOrResultGroupColumn as R;
@@ -39,7 +41,7 @@ use pietto_project_core::moved::_project::project_query_block_ir::CompiledIRRefe
 
 use crate::_project::project_sql_emission_aggregation as grouping;
 use crate::_project::project_sql_emission_rows::{self as rows, SQLParameterRead};
-use crate::_project::project_sql_emission_windows::count_parameter;
+use crate::_project::project_sql_emission_windows::{WindowSpecification, count_parameter};
 use pietto_plan::_project::project_sql_emission_parameters::Uses;
 use pietto_semantic::semantic::relation_limits::resolved_limit;
 
@@ -443,6 +445,85 @@ impl ResultOrder {
             self.items.len()
         )
     }
+}
+
+/// Whether the LIMIT of `body` keeps the same rows each time that the server computes it, as no two
+/// of the rows that it sorts are equal on every ORDER BY key (`hold_key`).
+pub fn settled_limit(body: &RowResultBody) -> bool {
+    let Some(order) = &body.order else {
+        return false;
+    };
+    let rows = &body.scan.body;
+    let direct = |item: &&Arc<ResultOrderItem>| item.integer_key.is_none();
+    hold_key(
+        rows,
+        &mut (order.items.iter().filter(direct)).map(|item| shown_field(rows, &item.read)),
+    )
+}
+
+/// The same of a window of `body`: each row has one place in its partition.
+pub fn settled_window(body: &RowBody, window: &WindowSpecification) -> bool {
+    let partitions = window.partitions.iter().map(|(_, read)| read);
+    let reads = partitions.chain(window.orders.iter().map(|item| &item.read));
+    hold_key(body, &mut reads.map(|read| read_field(body, read)))
+}
+
+/// Whether `body` takes its rows one by one from one source, and `fields` of that source, by their
+/// ordinals, hold every field of a `unique` key of it whose fields are never None.
+fn hold_key(body: &RowBody, fields: &mut dyn Iterator<Item = Option<i64>>) -> bool {
+    use pietto_project_core::_project::project_row_keys::ProjectRowUniquenessStrength;
+    let mut rows = body;
+    let source = loop {
+        match (&rows.scan, &rows.aggregation) {
+            (Scan::Source(scan), None) => break &scan.source,
+            (Scan::Stage(stage), None) => rows = &stage.body,
+            _ => return false,
+        }
+    };
+    let keys = match source {
+        OrCompiled::Project(source) => &source.source.active_properties.relational.keys,
+        OrCompiled::Compiled(source) => &source.source.properties.relational.keys,
+    };
+    let fields: HashSet<i64> = fields.flatten().collect();
+    keys.iter().any(|key| {
+        key.strength == ProjectRowUniquenessStrength::Strict
+            && (key.determinants.iter())
+                .all(|class| (class.members.iter()).any(|m| fields.contains(&m.field_position)))
+    })
+}
+
+/// The source's field that `read`, a column of what `body` reads, holds unchanged.
+fn read_field(body: &RowBody, read: &StageColumn) -> Option<i64> {
+    match &body.scan {
+        Scan::Source(scan) => (scan.realization.fields.iter())
+            .find(|field| field.column == read.name)
+            .map(|field| field.ordinal),
+        Scan::Stage(stage) => shown_field(&stage.body, read),
+        _ => None,
+    }
+}
+
+/// The same of a column that `body` itself gives.
+fn shown_field(body: &RowBody, read: &StageColumn) -> Option<i64> {
+    let own = match &body.scan {
+        Scan::Source(scan) => &scan.symbol.name,
+        Scan::Stage(stage) => &stage.symbol.name,
+        _ => return None,
+    };
+    let column = body.columns.iter().find_map(|column| match column {
+        RowColumn::Carry(c) if c.column.name == read.name => Some(&c.read),
+        // Not a field of a row that a let captures.
+        RowColumn::Value(c) if c.column.name == read.name => match &c.value {
+            rows::RowValue::SQLStageReference(r)
+                if (r.scope.as_ref()).is_none_or(|scope| scope.name == *own) =>
+            {
+                Some(&r.column)
+            }
+            _ => None,
+        },
+        _ => None,
+    })?;
+    read_field(body, column)
 }
 
 /// py: `_project/project_sql_emission_results.py:299`

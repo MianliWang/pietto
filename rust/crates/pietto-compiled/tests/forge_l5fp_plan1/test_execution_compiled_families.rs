@@ -4,8 +4,8 @@
 //! `stage2/prep/l5fp-plan1/gen_compare_tests.py` over the `_compare` rows; the inputs are the
 //! recorded parameter cases (`tests/fixtures/forge_l5fp_plan1/compare.json.gz`).
 //! Six SQLs are kept by hand: the JOIN of `W_join_values/left_marker/mysql` fills values with NULL,
-//! and five MySQL cases that read a relation that MySQL stores twice now read a copy of it for each
-//! read. The two such cases whose relation picks among tied rows by its `limit`, which MySQL
+//! and five MySQL cases that read a relation that MySQL stores twice now select all its rows by its name
+//! for each read. The two such cases whose relation picks among tied rows by its `limit`, which MySQL
 //! emission refuses, are dropped by hand.
 //!
 //! The `replayed` rows (iteration 2, `stage2/prep/l5fp-plan1/record_replay.py`): every

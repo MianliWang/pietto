@@ -1,6 +1,7 @@
 //! Re-read of stage bodies.
 
 use super::*;
+use crate::_project::project_sql_emission_results::settled_window;
 
 /// `column.export.ref` of one stage column.
 pub(super) fn export_subject(column: &RowColumn) -> RenderSubject {
@@ -337,6 +338,16 @@ impl RowBytes<'_> {
                 return Err("ValueError: grouping outside its aggregation stage");
             }
             _ => {}
+        }
+        for column in body.window.iter().flat_map(|stage| &stage.columns) {
+            if settled_window(body, &column.specification) {
+                self.settled.insert(sub(&column.window.r#ref()));
+            }
+        }
+        for named in body.window.iter().flat_map(|stage| &stage.definitions) {
+            if settled_window(body, &named.specification) {
+                self.settled.insert(sub(&named.symbol.binding));
+            }
         }
         self.window_clause(body.window.as_deref(), alias)?;
         if let Some(predicate) = &body.predicate {

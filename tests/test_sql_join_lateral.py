@@ -13,6 +13,7 @@ installed emission path from an ordinary authored project.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -224,6 +225,10 @@ def _over(relation: str) -> str:
 
 _ORDER = "        order by:\n            key desc\n            id\n"
 _IDS = "table ids:\n    from rhs\n    select id\n"
+# `filled` without a choice among tied rows: a value of its let reads a relation.
+_TESTING = _IDS + _FILLED.replace(_ORDER + "        limit 2\n", "").replace(
+    "v = rhs.key", "v = id in ids"
+).replace("v = m1.v", "v = m1.id")
 # With an INNER JOIN of the let, which MySQL may run once per outer row.
 _FILLED_IN = _FILLED.replace("left join m1", "inner join m1")
 _FILLED_IDS = f"{_FILLED_IN}table ids:\n    from filled\n    select id\n"
@@ -338,12 +343,12 @@ _APART = {
         "    left join filled on filled.id == lhs.id\n    select b = filled.v\n",
         (0, 0),
     ),
-    # Each read has a copy of the relation's SQL, and the relation keeps its own.
+    # Its JOIN picks among tied rows, so MySQL computes it once and reads it by its name.
     "in a relation that is read three times": (
         f"{_FILLED}query result:\n    from filled\n    let f = filled\n"
         "    inner join f on f.id == filled.id\n    let g = filled\n"
         "    inner join g on g.id == filled.id\n    select b = g.v\n",
-        (4, 0),
+        (0, 2),
     ),
     "in a relation that is read six times": (
         _FILLED
@@ -355,7 +360,7 @@ _APART = {
         )
         + f"table every:\n    union all {', '.join(f't{n}' for n in range(6))}\n"
         "query result:\n    from every\n    select b = v\n",
-        (7, 0),
+        (0, 2),
     ),
     # The let itself ends in the second LIMIT, as a value of it reads both a field and a
     # relation: MySQL does not merge it.
@@ -493,13 +498,16 @@ def test_mysql_refuses_a_value_that_each_table_doubles_over_an_outer_join(
     assert blocker["subject"]["detail"] == "merged_expression_limit_exceeded"
 
 
-def test_mysql_refuses_a_62nd_read_of_a_relation_apart_from_a_lateral_table(
-    tmp_path: Path,
+@pytest.mark.parametrize("reads", (61, 62))
+def test_mysql_copies_a_relation_apart_from_a_lateral_table_for_61_reads(
+    tmp_path: Path, reads: int
 ) -> None:
-    """Each read has a copy of the relation's SQL, 61 at most, also in the parts of a UNION ALL."""
-    names = [f"t{n}" for n in range(62)]
+    """MySQL would compute the relation for each read that it merges, so each read has a copy
+    of its SQL. From the 62nd on, where a JOIN can hold no copy more, each read selects all
+    rows of its name."""
+    names = [f"t{n}" for n in range(reads)]
     body = (
-        _FILLED
+        _TESTING
         + "".join(
             f"table {name}:\n    from filled\n    let j = rhs\n"
             "    inner join j on j.id == filled.id\n    select v = filled.v\n"
@@ -512,22 +520,24 @@ def test_mysql_refuses_a_62nd_read_of_a_relation_apart_from_a_lateral_table(
     _, raw = probe.compile_case(
         tmp_path, item["source"], item["contract"], item["policy"]
     )
-    (blocker,) = json.loads(raw)["blockers"]
-    assert blocker["subject"]["detail"] == "relation_read_limit_exceeded"
-    assert "61" in blocker["suggestion"]
+    document = json.loads(raw)
+    assert document["status"] == "VERIFIED", document["blockers"]
+    roles = [item["role"] for item in document["ranges"]]
+    forms = [roles.count(role) for role in ("copy_open", "shared_open")]
+    assert forms == ([61, 0] if reads == 61 else [0, 62])
+    assert emission_public.decode_public(raw) == document
 
 
-def test_a_mysql_relation_with_a_parameter_beside_a_lateral_table_is_read_once(
+def test_a_mysql_relation_with_a_parameter_beside_a_lateral_table_is_read_by_name(
     tmp_path: Path,
 ) -> None:
-    """MySQL reads a copy of such a relation's SQL for each read, and a copy would repeat its
-    parameter: a second read is refused."""
-    filled = _FILLED.replace("v = m1.v", "v = m1.v + 7")
+    """A copy of such a relation's SQL would repeat its parameter."""
+    filled = _TESTING.replace("v = m1.id", "v = m1.id + 7")
     twice = (
         f"{filled}query result:\n    from filled\n    let f = filled\n"
         "    inner join f on f.id == filled.id\n    select b = f.v\n"
     )
-    details = []
+    forms = []
     for policy in ("preserve_literals", "bind_safe_literals"):
         item = probe.join_witness("mysql", twice, policy=policy)
         directory = tmp_path / policy
@@ -535,34 +545,34 @@ def test_a_mysql_relation_with_a_parameter_beside_a_lateral_table_is_read_once(
         _, raw = probe.compile_case(
             directory, item["source"], item["contract"], item["policy"]
         )
-        blockers = json.loads(raw).get("blockers", [])
-        details.append([(b["code"], b["subject"]["detail"]) for b in blockers])
-    assert details == [[], [("PIE-B1003", "relation_read_limit_exceeded")]]
+        document = json.loads(raw)
+        assert document["status"] == "VERIFIED", document["blockers"]
+        roles = [item["role"] for item in document["ranges"]]
+        forms.append([roles.count(role) for role in ("copy_open", "shared_open")])
+        assert emission_public.decode_public(raw) == document
+    assert forms == [[2, 0], [0, 2]]
 
 
-def test_a_mysql_relation_that_it_stores_anyway_is_not_copied_with_tied_rows(
+def test_two_reads_of_a_mysql_relation_share_one_choice_among_tied_rows(
     tmp_path: Path,
 ) -> None:
-    """MySQL stores a relation with a test of its row in the select list, so its reads share
-    one choice among tied rows, where two copies could make two: a second read is refused."""
-    marked = (
+    """MySQL stores a relation with a test of its row in the select list: both reads
+    select all rows of its name, where two copies could pick other tied rows."""
+    body = (
         f"{_FILLED}table few:\n    from filled\n    where filled.id <= 1\n    select v\n"
         "table marked:\n    from filled\n    select:\n        id\n        known = v in few\n"
+        "query result:\n    from marked\n    let m = marked\n"
+        "    inner join m on m.id == marked.id\n    select b = marked.id\n"
     )
-    details = []
-    for again in ("", "    let m = marked\n    inner join m on m.id == marked.id\n"):
-        body = (
-            f"{marked}query result:\n    from marked\n{again}    select b = marked.id\n"
-        )
-        item = probe.join_witness("mysql", body)
-        directory = tmp_path / str(len(details))
-        directory.mkdir()
-        _, raw = probe.compile_case(
-            directory, item["source"], item["contract"], item["policy"]
-        )
-        blockers = json.loads(raw).get("blockers", [])
-        details.append([(b["code"], b["subject"]["detail"]) for b in blockers])
-    assert details == [[], [("PIE-B1003", "relation_read_limit_exceeded")]]
+    item = probe.join_witness("mysql", body)
+    _, raw = probe.compile_case(
+        tmp_path, item["source"], item["contract"], item["policy"]
+    )
+    document = json.loads(raw)
+    assert document["status"] == "VERIFIED", document["blockers"]
+    # `filled`, which `marked` and `few` read, and both reads of `marked`.
+    names = re.findall(r"\(SELECT \* FROM (`p\d+`) LIMIT ", document["sql"])
+    assert [names.count(name) for name in dict.fromkeys(names)] == [1, 2]
 
 
 @pytest.mark.parametrize(

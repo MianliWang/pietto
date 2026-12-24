@@ -779,23 +779,42 @@ def test_a_mysql_float_guard_beside_an_aggregate_reads_a_relation_let(
     ],
     ids=("limit", "distinct", "grouped"),
 )
-def test_a_mysql_float_guard_reads_a_stored_scalar_through_a_table(
+def test_a_mysql_float_guard_repeats_the_read_of_a_stored_scalar(
     tmp_path, operator, relation
 ):
-    """MySQL keeps such a relation in one temporary table, which a statement may read
-    once or twice; the guard reads its operand three or four times."""
+    """The guard reads its operand three or four times, and MySQL keeps such a relation in
+    one temporary table: a read of its name selects all its rows. MySQL merges the SELECT list
+    of a grouped relation, which reads the groups once in the text for all of its reads."""
     read = "scalar tops.h" if "ratio" in relation else "Float(scalar tops.h)"
-    tops = f"table tops:\n    from rows\n{relation}\n"
-    query = "query result:\n    from {}\n    select id, r = ratio {} {}\n"
-    refused = _refusal(tmp_path, "guard", tops + query.format("rows", operator, read))
+    body = (
+        f"table tops:\n    from rows\n{relation}\nquery result:\n    from rows\n"
+        f"    select id, r = ratio {operator} {read}\n"
+    )
+    document = emission_public.decode_public(emit(tmp_path, "mysql", body)[1])
+    assert document["status"] == "VERIFIED", document["blockers"]
+    named = document["sql"].count("(SELECT * FROM ")
+    assert named == 1 if "group by" in relation else named >= 3
+
+
+@pytest.mark.parametrize("operator", ("*", "/"))
+def test_a_mysql_float_guard_that_reads_an_intersect_names_the_output(
+    tmp_path, operator
+):
+    """MySQL merges `r` into each copy of the guard's operand, and each of them would read
+    MySQL's own INTERSECT."""
+    head = (
+        "table seen:\n    from rows\n    select id\n"
+        "table common:\n    intersect distinct seen, seen\n"
+        "table most:\n    from rows\n    group by id\n    select id, h = max(ratio)\n"
+        "table r:\n    from most\n    where id == 1 and id in common\n    select h\n"
+    )
+    query = f"query result:\n    from {{}}\n    select id, v = ratio {operator} {{}}\n"
+    refused = _refusal(tmp_path, "written", head + query.format("rows", "scalar r.h"))
     assert refused is not None
     assert refused[0] == "relation_read_limit_exceeded"
-    assert (
-        "select the `scalar` as a column of a table or a relation `let`" in refused[1]
-    )
-    table = f"table w:\n    from rows\n    select id, ratio, k = {read}\n\n"
-    over = query.format("w", operator, "k")
-    assert _refusal(tmp_path, "table", tops + table + over) is None
+    assert "`select id, price, rate = scalar r.h`" in refused[1]
+    way = "table w:\n    from rows\n    select id, ratio, rate = scalar r.h\n"
+    assert _refusal(tmp_path, "way", head + way + query.format("w", "rate")) is None
 
 
 @pytest.mark.parametrize("operator", ("*", "/"))
@@ -813,8 +832,8 @@ def test_a_mysql_float_guard_reads_a_stored_scalar_through_a_table(
             "    let top:\n        from other\n        where ratio > z\n"
             "        select h = ratio\n        order by id\n        limit 1\n",
             "ratio {} scalar top.h",
-            "scalar top.h",
-            "relation_read_limit_exceeded",
+            None,
+            None,
         ),
         (
             "    let top:\n        capture rows\n        from other\n"
@@ -831,10 +850,14 @@ def test_a_mysql_float_guard_and_a_relation_that_reads_a_parameter(
     tmp_path, operator, relation, written, way, detail
 ):
     """A table reads no parameter: a relation `let` holds the read, and beside a
-    relation with `capture` lines each branch holds the operation."""
+    relation with `capture` lines each branch holds the operation. A `scalar` of a relation
+    that MySQL computes once for all its reads needs neither."""
     head = f"{OTHER}query result(z: Float):\n{relation}"
     body = f"    from rows\n    select id, r = {written.format(operator)}\n"
     refused = _refusal(tmp_path, "written", head + body, BIND)
+    if detail is None:
+        assert refused is None
+        return
     assert refused is not None
     assert refused[0] == detail
     if way is None:
@@ -849,11 +872,7 @@ def test_a_mysql_float_guard_and_a_relation_that_reads_a_parameter(
         body = "    from rows\n    select id, r = scalar top.h\n"
         assert _refusal(tmp_path, "inside", inside + body, BIND) is None
         return
-    named = {
-        RELATION_OPERAND: "A relation `let` can hold it in place of the table",
-        "relation_read_limit_exceeded": "of a table or a relation `let` first",
-    }
-    assert named[detail] in refused[1]
+    assert "A relation `let` can hold it in place of the table" in refused[1]
     body = (
         f"    let w:\n        from rows\n        select id, ratio, k = {way}\n"
         f"    from w\n    select id, r = ratio {operator} k\n"
@@ -2003,43 +2022,34 @@ TOP = (
 
 @pytest.mark.parametrize("operator", ("/", "%"))
 @pytest.mark.parametrize(
-    ("value", "stored"),
+    ("value", "named", "text"),
     [
-        ("id {} scalar top.m", None),
-        ("(scalar top.m) {} id", None),
-        ("id {} (7 if id in top else 3)", None),
-        # The CTE and the copy of it that each read has.
-        ("id {} (id if id in seen else 2)", ("SELECT DISTINCT", 3)),
+        ("id {} scalar top.m", 2, " DESC LIMIT 1)"),
+        ("(scalar top.m) {} id", 2, " DESC LIMIT 1)"),
+        ("id {} (7 if id in top else 3)", 2, " DESC LIMIT 1)"),
+        ("id {} (id if id in seen else 2)", 2, "SELECT DISTINCT"),
         (
             "id {} (id if any(s.id > rows.id for s in seen) else 2)",
-            ("SELECT DISTINCT", 3),
+            2,
+            "SELECT DISTINCT",
         ),
-        # A relation of one row is read by its name.
-        ("(scalar last.m) {} id", ("MAX(", 1)),
+        # A relation of one row is read by its bare name.
+        ("(scalar last.m) {} id", 0, "MAX("),
     ],
 )
 def test_a_mysql_int_division_reads_each_operand_twice(
-    tmp_path, operator, value, stored
+    tmp_path, operator, value, named, text
 ):
     """The guard writes an operand twice, and so reads a relation that MySQL stores
-    twice: through copies, which may not pick among tied rows."""
+    twice: all its rows by its name, so that MySQL computes it once."""
     value = value.format(operator)
     body = f"{TOP}query result:\n    from rows\n    select id, r = {value}\n"
     _, data = emit(tmp_path, "mysql", body)
     document = emission_public.decode_public(data)
-    if stored is None:
-        (blocker,) = document["blockers"]
-        assert blocker["code"] == "PIE-B1003"
-        assert blocker["subject"]["detail"] == "relation_read_limit_exceeded"
-        assert blocker["suggestion"].endswith(
-            "select what an operand reads from this relation as an output of another "
-            "relation, and use that output in the / or %."
-        )
-    else:
-        text, copies = stored
-        assert document["status"] == "VERIFIED"
-        assert document["sql"].count(text) == copies
-        _verify_execution_replay(tmp_path, "mysql", "query")
+    assert document["status"] == "VERIFIED", document["blockers"]
+    assert document["sql"].count("(SELECT * FROM ") == named
+    assert document["sql"].count(text) == 1
+    _verify_execution_replay(tmp_path, "mysql", "query")
 
 
 @pytest.mark.parametrize("operator", ("/", "%"))
@@ -2071,61 +2081,25 @@ def test_a_mysql_int_division_takes_an_output_that_reads_a_relation(
     _verify_execution_replay(tmp_path, "mysql", "query", "bind_safe_literals")
 
 
-_HALF = (
-    "query half:\n    from rows\n    where id > 0\n    select m = 5 if id > 1 else 6\n"
-)
-_CHAIN = (
-    "query chain:\n    from rows\n    let o = rows\n    left join o on o.id == rows.id\n"
-    "    let p = rows\n    inner join p on p.id == rows.id\n    select id = o.id\n"
-)
-
-
 @pytest.mark.parametrize("operator", ("/", "%"))
-@pytest.mark.parametrize(
-    ("detail", "read", "join", "value", "policy"),
-    [
-        # `bind-safe` writes a `?` for the divisor, so the guard reads the dividend again.
-        ("relation", "scalar top.m", "", "({m}) {op} 7", "bind_safe_literals"),
-        (
-            "relation",
-            "rows.id if rows.id in seen else 2",
-            "",
-            "{t}.id {op} ({t}.id {op} ({m}))",
-            "preserve_literals",
-        ),
-        (
-            "outer_relation",
-            "rows.id if rows.id in half else 2",
-            "    let h = half\n    left join h on h.m == {t}.id\n",
-            "h.m {op} ({m})",
-            "preserve_literals",
-        ),
-        (
-            "outer_join_chain",
-            "rows.id if any(c.id == rows.id for c in chain) else 2",
-            "",
-            "{t}.id {op} ({t}.id {op} ({m}))",
-            "preserve_literals",
-        ),
-    ],
-)
-def test_a_mysql_int_division_that_reads_a_relation_too_often_names_the_output(
-    tmp_path, operator, detail, read, join, value, policy
+def test_a_mysql_int_division_that_reads_an_intersect_names_the_output(
+    tmp_path, operator
 ):
-    """Each refusal of a further read, whichever relation it names, says that a guard
-    repeats its operands and that an output of another relation is read once."""
+    """MySQL SQL reads its own INTERSECT once: the refusal says that a guard repeats its
+    operands and that an output of another relation is read once."""
 
     def document(name, first, table, operand):
-        item = value.format(t=table, m=operand, op=operator)
         body = (
-            f"{TOP}{_HALF}{_CHAIN}{first}query result:\n    from {table}\n"
-            f"{join.format(t=table)}    select id = {table}.id, r = {item}\n"
+            "query seen:\n    from rows\n    select id\n"
+            f"query common:\n    intersect distinct seen, seen\n{first}query result:\n"
+            f"    from {table}\n    select id, r = id {operator} ({operand})\n"
         )
         (tmp_path / name).mkdir()
-        return json.loads(emit(tmp_path / name, "mysql", body, policy)[1])
+        return json.loads(emit(tmp_path / name, "mysql", body)[1])
 
+    read = "id if id in common else 2"
     (blocker,) = document("inline", "", "rows", read)["blockers"]
-    assert blocker["subject"]["detail"] == f"{detail}_read_limit_exceeded"
+    assert blocker["subject"]["detail"] == "relation_read_limit_exceeded"
     assert blocker["suggestion"].endswith(
         " An Int / or % writes each operand twice, and one inside another more often, unless"
         " the SQL holds its divisor as a literal such as 7, which bind-safe binds instead:"
@@ -2133,7 +2107,7 @@ def test_a_mysql_int_division_that_reads_a_relation_too_often_names_the_output(
         " and use that output in the / or %."
     )
     first = f"query first:\n    from rows\n    select id, m = {read}\n"
-    assert document("output", first, "first", "first.m")["status"] == "VERIFIED"
+    assert document("output", first, "first", "m")["status"] == "VERIFIED"
 
 
 # The letters whose lower-case or upper-case pair is longer in UTF-8, each with the pair.

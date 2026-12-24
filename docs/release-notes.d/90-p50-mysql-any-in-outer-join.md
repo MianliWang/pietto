@@ -20,7 +20,7 @@ A `not any(...)` there lost rows when its test compared one column with a
 column of each side of the JOIN, as `p.order_id == o.id and p.order_id ==
 customers.id` does: MySQL applied their equality to the JOIN.
 
-MySQL SQL now writes `= 1` after these tests, and MySQL evaluates them once for
+MySQL SQL now writes `<> 0` after these tests, and MySQL evaluates them once for
 each row whose values they read: index the columns that a large subquery
 compares. Tests under `or`, other places and the other targets keep their SQL,
 and so do the tests of such a relation that ends with

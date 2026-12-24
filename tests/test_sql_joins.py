@@ -130,14 +130,14 @@ _PAIR = "lhs.id == r.id"
         ("inner", f"{_PAIR} and {_HELD}", 0),
     ],
 )
-def test_mysql_compares_an_outer_join_existence_test_with_one(
+def test_mysql_compares_an_outer_join_existence_test(
     tmp_path, target, kind, on, compared
 ):
     """MySQL makes a semijoin of an existence test that holds whenever the ON does, and
     inside an outer JOIN drops its other conditions or repeats rows."""
     doc = public(emit(tmp_path, target, kinds_body(kind, predicate=on)))
     assert doc["status"] == "VERIFIED"
-    assert doc["sql"].count(") = 1)") == (compared if target == "mysql" else 0)
+    assert doc["sql"].count(") <> 0)") == (compared if target == "mysql" else 0)
 
 
 _EXTENDED = {
@@ -201,7 +201,7 @@ def test_mysql_compares_each_test_that_an_outer_join_reaches(tmp_path, target, s
     doc = public(emit(tmp_path, target, body))
     assert doc["status"] == "VERIFIED"
     compared = target == "mysql" and shape not in {"plain", "limit"}
-    assert doc["sql"].count(") = 1)") == compared
+    assert doc["sql"].count(") <> 0)") == compared
 
 
 _ROWLESS = "any(e.key > 1 for e in rhs)"
@@ -227,14 +227,14 @@ _ROWLESS_BODY = (
         (f"not {_ROWLESS}\n{LATER_JOIN}    where lhs.id in keys", 0),
     ],
 )
-def test_mysql_compares_a_test_that_reads_no_outer_row_with_one(
+def test_mysql_compares_a_test_that_reads_no_outer_row(
     tmp_path, target, where, compared
 ):
     """Beside the semijoin of a test that reads no field of the row it tests, MySQL
     drops the conditions of the other semijoins of the same WHERE."""
     doc = public(emit(tmp_path, target, _ROWLESS_BODY.format(where)))
     assert doc["status"] == "VERIFIED"
-    assert doc["sql"].count(") = 1)") == (compared if target == "mysql" else 0)
+    assert doc["sql"].count(") <> 0)") == (compared if target == "mysql" else 0)
 
 
 _CAPTURE_BODY = (
@@ -262,7 +262,7 @@ def test_mysql_compares_a_capturing_let_that_reads_no_captured_field(
     """A capturing let whose body reads none of its captured fields reads no outer row."""
     doc = public(emit(tmp_path, target, body))
     assert doc["status"] == "VERIFIED"
-    assert doc["sql"].count(") = 1)") == (compared if target == "mysql" else 0)
+    assert doc["sql"].count(") <> 0)") == (compared if target == "mysql" else 0)
 
 
 _STORED_BODY = (
@@ -289,14 +289,14 @@ _NEWEST_ID = "id\n        order by id desc\n        limit 1"
         ("v = id > 2", "exists u", 0),
     ],
 )
-def test_mysql_compares_a_let_that_it_stores_for_each_row_with_one(
+def test_mysql_compares_a_let_that_it_stores_for_each_row(
     tmp_path, target, select, where, compared
 ):
     """In a semijoin over a hash join that has left memory, MySQL tests a row by the
     stored rows of another."""
     doc = public(emit(tmp_path, target, _STORED_BODY.format(select, where)))
     assert doc["status"] == "VERIFIED"
-    assert doc["sql"].count(") = 1)") == (compared if target == "mysql" else 0)
+    assert doc["sql"].count(") <> 0)") == (compared if target == "mysql" else 0)
 
 
 _HIDDEN_BODY = (
@@ -370,7 +370,7 @@ _STAGE = ("membership_open", b" WHERE EXISTS ("), ("membership_close", b")")
         (
             kinds_body("inner", predicate=f"{_PAIR} and {_HELD}"),
             ("exists_open", b"(EXISTS ("),
-            ("exists_close", b") = 1)"),
+            ("exists_close", b") <> 0)"),
         ),
         (_ROWLESS_BODY.format(f"{_ROWLESS} and lhs.id in keys"), *_EXISTS),
         # An `=`, as the hint of a statement with a bound tells the forms apart too.
@@ -390,7 +390,7 @@ def test_the_replay_refuses_the_other_form_of_an_existence_test(
     doc = public(emit(tmp_path, "mysql", body))
     forms = {role: text.decode() for role, text in (opening, closing)}
     assert [item["role"] for item in doc["ranges"] if item["role"] in forms] == [*forms]
-    with pytest.raises(ValueError, match="compare with 1"):
+    with pytest.raises(ValueError, match="compare with 0"):
         public(reformed(doc, forms))
 
 
@@ -1008,123 +1008,198 @@ table numbered:
     select:
         id
         row = row_number() window(order by key)
+table summed:
+    from rhs
+    select:
+        id
+        row = row_number() window(order by key)
+        total = sum(id) window(partition by key)
+table latest:
+    let recent:
+        capture lhs
+        from rhs
+        where rhs.id >= lhs.id
+        select id
+        order by key
+        limit 1
+    from lhs
+    let r = recent
+    cross join r
+    select id = lhs.id, row = r.id
+table tested:
+    let recent:
+        capture lhs
+        from rhs
+        where rhs.id >= lhs.id
+        select id
+        order by key
+        limit 1
+    from lhs
+    where lhs.id {test}
+    select id, key
 """
-# A query that reads a relation which MySQL stores in one temporary table, how often,
-# the literal policy, and on MySQL: "copied" (each read a copy of the relation's SQL),
-# None (read by name), or the refusal's detail and the relation that it names.
+# A query that reads a relation, the literal policy, and on MySQL: "named" (each read
+# selects every row of the relation's name), "kept" (so read, of a relation that MySQL
+# would merge but for its LIMIT), None (read by its bare name), or the relation that it
+# refuses to read more than once.
 _FULL = "from lhs\n    let {a} = {table}\n    full join {a} on {a}.{key} == lhs.id\n"
+_LIMITED = ("in recent", "not in recent", "== scalar recent.id")
 _TWICE = {
     "every_row": (
         "from lhs\n    let m = marks\n    left join m on True\n    let p = paired\n"
         "    left join p on p.id == lhs.key\n    select a = lhs.id, b = p.mark",
-        "copied",
+        "named",
     ),
     "every_row_thrice": (
         "from lhs\n"
         + "".join(f"    let {a} = marks\n    left join {a} on True\n" for a in "uvw")
         + "    select a = lhs.id, b = u.mark, c = v.mark, d = w.mark",
-        ("outer_relation_read_limit_exceeded", "marks"),
+        "named",
     ),
     "limit": (
         _FULL.format(a="x", table="limited", key="id")
         + "    select a = lhs.id, b = x.key",
-        ("relation_read_limit_exceeded", "limited"),
+        "named",
     ),
     "numbered": (
         _FULL.format(a="n", table="numbered", key="id")
         + "    select a = lhs.id, b = n.row",
-        ("relation_read_limit_exceeded", "numbered"),
+        "named",
     ),
+    "summed": (
+        _FULL.format(a="n", table="summed", key="id")
+        + "    select a = lhs.id, b = n.row, c = n.total",
+        "kept",
+    ),
+    "summed, three reads": (
+        _FULL.format(a="n", table="summed", key="id")
+        + "    let m = summed\n    left join m on m.id == lhs.id\n"
+        + "    select a = lhs.id, b = n.row, c = m.row",
+        "kept",
+    ),
+    "summed once": (
+        "from lhs\n    let n = summed\n    left join n on n.id == lhs.id\n"
+        "    select a = lhs.id, b = n.row",
+        None,
+    ),
+    "limited let": (
+        "from latest\n    let n = latest\n    left join n on n.id == latest.id\n"
+        "    select a = latest.row, b = n.row",
+        "kept",
+    ),
+    "limited let, three operands": (
+        "union all:\n        from latest\n        from latest\n        from latest",
+        "kept",
+    ),
+    "limited let, three reads": (
+        "from latest\n    let n = latest\n    left join n on n.id == latest.id\n"
+        "    let m = latest\n    left join m on m.id == latest.id\n"
+        "    select a = latest.row, b = n.row, c = m.row",
+        "kept",
+    ),
+    **{
+        f"where {test}": (
+            "from lhs\n    let n = tested\n    left join n on n.id == lhs.id\n"
+            "    let m = tested\n    left join m on m.id == lhs.key\n"
+            "    select a = lhs.id, b = n.key, c = m.key",
+            "kept",
+        )
+        for test in _LIMITED
+    },
     "distinct": (
         _FULL.format(a="o", table="once", key="id")
         + "    select a = lhs.id, b = o.found",
-        "copied",
+        "named",
     ),
     "group": (
         _FULL.format(a="t", table="totals", key="key")
         + "    select a = lhs.id, b = t.n",
-        "copied",
+        "named",
     ),
     "window": (
         _FULL.format(a="w", table="placed", key="id")
         + "    select a = lhs.id, b = w.place",
-        "copied",
+        "named",
     ),
     "set": (
         _FULL.format(a="u", table="both", key="id")
         + "    select a = lhs.id, b = u.key",
-        "copied",
+        "named",
     ),
     "values": (
         _FULL.format(a="v", table="seeds", key="id")
         + "    select a = lhs.id, b = v.key",
-        "copied",
+        "named",
     ),
     "subquery": (
         _FULL.format(a="q", table="asked", key="id")
         + "    select a = lhs.id, b = q.seen",
-        "copied",
+        "named",
     ),
     "pad": (
         _FULL.format(a="p", table="padded", key="id")
         + "    select a = lhs.id, b = p.code",
-        "copied",
+        "named",
     ),
     "full": (
         _FULL.format(a="f", table="paired_full", key="id")
         + "    select a = lhs.id, b = f.rid",
-        "copied",
+        "named",
     ),
     "self": (
         "from totals\n    let t = totals\n    inner join t on t.key == totals.key\n"
         "    select a = totals.key, b = t.n",
-        "copied",
+        "named",
     ),
     "merged": (
         _FULL.format(a="k", table="kept", key="key") + "    select a = lhs.id, b = k.n",
-        "copied",
+        "named",
     ),
     "three": (
         _FULL.format(a="t", table="totals", key="key")
         + "    let u = totals\n    left join u on u.key == lhs.key\n"
         "    select a = lhs.id, b = t.n, c = u.n",
-        ("relation_read_limit_exceeded", "totals"),
+        "named",
     ),
     "intersect": (
         _FULL.format(a="c", table="common", key="id")
         + "    select a = lhs.id, b = c.key",
-        ("relation_read_limit_exceeded", "common"),
+        "common",
     ),
     "except": (
         _FULL.format(a="e", table="rest", key="id")
         + "    select a = lhs.id, b = e.key",
-        ("relation_read_limit_exceeded", "rest"),
+        "rest",
     ),
     "float intersect": (
         _FULL.format(a="c", table="common_part", key="id")
         + "    select a = lhs.id, b = c.part",
-        "copied",
+        "named",
     ),
     "float intersect three": (
         _FULL.format(a="c", table="common_part", key="id")
         + "    let d = common_part\n    left join d on d.id == lhs.key\n"
         "    select a = lhs.id, b = c.part, e = d.part",
-        ("relation_read_limit_exceeded", "common_part"),
+        "named",
     ),
     "parameter": (
         _FULL.format(a="b", table="bumped", key="id")
         + "    select a = lhs.id, b = b.seen",
-        ("relation_read_limit_exceeded", "bumped"),
+        "named",
         "bind_safe_literals",
     ),
     "literal": (
         _FULL.format(a="b", table="bumped", key="id")
         + "    select a = lhs.id, b = b.seen",
-        "copied",
+        "named",
     ),
     "operands": (
         "union all:\n        from limited\n        from limited\n        from limited",
-        ("relation_read_limit_exceeded", "limited"),
+        "named",
+    ),
+    "seven": (
+        "union all:\n" + "\n".join(["        from totals"] * 7),
+        "named",
     ),
     "aggregate": (
         _FULL.format(a="o", table="overall", key="n")
@@ -1146,60 +1221,254 @@ _TWICE = {
 
 @pytest.mark.parametrize("target", TARGETS)
 @pytest.mark.parametrize("shape", _TWICE)
-def test_mysql_copies_a_stored_relation_that_a_statement_reads_twice(
+def test_mysql_reads_every_row_of_a_stored_relation_that_it_reads_more_than_once(
     tmp_path, target, shape
 ):
-    """MySQL keeps such a relation in one temporary table for the statement and loses
-    rows of its second read once that table leaves memory, so each of two reads reads a
-    copy of the relation's SQL, which MySQL computes apart; the definition stays, read
-    nowhere. A third read, a relation that picks among tied rows (a limit or a window
-    over the order of tied rows), which two copies could pick differently, MySQL's own
-    INTERSECT or EXCEPT, or a copy that would repeat a parameter is refused at the first JOIN
-    that reads it, with the relation's own declaration beside it, or at that
-    declaration."""
+    """MySQL keeps such a relation in one temporary table for the statement, and 8.4.12
+    loses rows of the later reads of its bare name once that table leaves memory: each read
+    is a SELECT of all its rows, which MySQL computes once. MySQL merges a relation with a
+    `sum` window or a limited let, joined or read by its `where`, into each read and so
+    would pick other tied rows for each: it ends in a LIMIT too. Two reads of MySQL's own
+    INTERSECT or EXCEPT are refused at the first JOIN that reads it, with its own
+    declaration beside it."""
     query, expected, *policy = _TWICE[shape]
-    body = f"{_VALUES}{_STORED}query result:\n    {query}\n"
+    test = shape.removeprefix("where ")
+    stored = _STORED.replace("{test}", test if test in _LIMITED else _LIMITED[0])
+    body = f"{_VALUES}{stored}query result:\n    {query}\n"
     raw = emit(tmp_path, target, body, policy=(policy or ["preserve_literals"])[0])
-    # The decoder reads no `lpad`.
-    doc = document(raw) if shape == "pad" else public(raw)
-    if target == "postgres" or expected in (None, "copied"):
+    # The decoder reads no `lpad` and no `sum` window of an Int; Rust mutants hold the latter.
+    doc = (document if shape == "pad" or shape.startswith("summed") else public)(raw)
+    if target == "postgres" or expected in (None, "named", "kept"):
         assert doc["status"] == "VERIFIED"
-        sql, ranges = doc["sql"].encode(), doc["ranges"]
-        names = {
-            json.dumps(item["subject"]): sql[item["start"] : item["end"]]
-            for item in ranges
-            if item["role"] == "cte_name"
-        }
-        copied = {json.dumps(i["subject"]) for i in ranges if i["role"] == "copy_open"}
-        named = {
-            sql[i["start"] : i["end"]]
-            for i in ranges
-            if i["kind"] == "identifier" and i["role"].endswith("_reference")
-        }
-        # A copy stands where a read of its CTE would; nothing reads that CTE by name.
-        assert bool(copied) == (target == "mysql" and expected == "copied")
-        assert copied <= set(names) and not {names[c] for c in copied} & named
+        ranges = doc["ranges"]
+        named = target == "mysql" and expected is not None
+        opened = [i for i in ranges if i["role"] == "shared_open"]
+        # A relation that MySQL merges reads a stored one once in the text for all its reads.
+        assert bool(opened) == named
+        assert doc["sql"].count("(SELECT * FROM ") == len(opened)
+        assert doc["sql"].count(" LIMIT 18446744073709551615)") >= len(opened)
+        limits = [i for i in ranges if i["role"] == "every_row"]
+        if not shape.startswith("every_row"):
+            assert len(limits) == (target == "mysql" and expected == "kept")
+        assert not any(i["role"].startswith("copy_") for i in ranges)
         return
     assert doc["status"] == "BLOCKED"
-    detail, table = expected
     (blocker,) = doc["blockers"]
-    assert (blocker["code"], blocker["subject"]["detail"]) == ("PIE-B1003", detail)
-    fails = "8.4.13 can still fail with error 1146"
-    # MySQL stores `marks` of `every_row_thrice` only for Pietto's LIMIT: it is no set.
-    if shape != "every_row_thrice":
-        # `float intersect` above: a set whose rows hold a Float has its copy.
-        told = "an INTERSECT or EXCEPT whose rows hold no Float,"
-        assert told in blocker["suggestion"]
-        fails += ", or lose rows of an INTERSECT or EXCEPT"
-    assert f"{fails}, so Pietto gives" in blocker["suggestion"]
+    assert (blocker["code"], blocker["subject"]["detail"]) == (
+        "PIE-B1003",
+        "relation_read_limit_exceeded",
+    )
+    # `float intersect` above: a set whose rows hold a Float has another form.
+    assert "an INTERSECT or EXCEPT whose rows hold no Float" in blocker["suggestion"]
     lines = probe.join_witness(target, body)["source"].splitlines()
-    declared = lines.index(f"table {table}:") + 1
+    declared = lines.index(f"table {expected}:") + 1
     related = [item["line"] for item in blocker["related"] if item is not None]
-    if shape == "operands":
-        assert (blocker["location"]["line"], related) == (declared, [])
-    else:
-        joined = lines.index(query.split("\n")[2]) + 1
-        assert (blocker["location"]["line"], related) == (joined, [declared])
+    joined = lines.index(query.split("\n")[2]) + 1
+    assert (blocker["location"]["line"], related) == (joined, [declared])
+
+
+def _let(
+    picked,
+    read="    let r = recent\n    cross join r\n    select id = lhs.id, row = r.v",
+):
+    return (
+        "    let recent:\n        capture lhs\n        from rhs\n"
+        f"        where rhs.id >= lhs.id\n        {picked}\n        limit 1\n"
+        f"    from lhs\n{read}\n"
+    )
+
+
+def _placed(
+    window, source="    from lhs\n", total="sum(lhs.id) window(partition by lhs.key)"
+):
+    return f"{source}    select:\n        id = lhs.id\n        row = {window}\n        total = {total}\n"
+
+
+_HALVED = "    from lhs\n    let d = lhs.id % 2\n"
+# The key of the shape, a relation that MySQL would merge, and whether it must store the
+# relation for two reads, as the relation's picks among tied rows could differ.
+_SETTLED = {
+    "let": ("unique(id)", _let("select v = rhs.id\n        order by id desc"), False),
+    "let, key last": (
+        "unique(id)",
+        _let("select v = rhs.id\n        order by key, id"),
+        False,
+    ),
+    "let, two fields": (
+        "unique(id, twin)",
+        _let("select v = rhs.id\n        order by twin, id"),
+        False,
+    ),
+    "tested let": (
+        "unique(id)",
+        _let(
+            "select v = rhs.id\n        order by id desc",
+            "    where lhs.id in recent\n    select id = lhs.id, row = lhs.key",
+        ),
+        False,
+    ),
+    "let, one of two fields": (
+        "unique(id, twin)",
+        _let("select v = rhs.id\n        order by id"),
+        True,
+    ),
+    "let, no key": (None, _let("select v = rhs.id\n        order by id desc"), True),
+    "let, no order": ("unique(id)", _let("select v = rhs.id"), True),
+    # Two rows may both have None there.
+    "let, nullable": (
+        "unique(key)",
+        _let("select v = rhs.id\n        order by key"),
+        True,
+    ),
+    "window": (
+        "unique(id)",
+        _placed("row_number() window(partition by lhs.key order by lhs.id)"),
+        False,
+    ),
+    "window, partition": (
+        "unique(id, twin)",
+        _placed("lag(lhs.key) window(partition by lhs.twin order by lhs.id)"),
+        False,
+    ),
+    "window, frame": (
+        "unique(id)",
+        _placed(
+            "max(lhs.key) window(order by lhs.id rows between 1 preceding and current row)"
+        ),
+        False,
+    ),
+    "window over a value": (
+        "unique(id)",
+        _placed("row_number() window(order by d, lhs.id)", _HALVED),
+        False,
+    ),
+    "window over a value alone": (
+        "unique(id)",
+        _placed("row_number() window(order by d)", _HALVED),
+        True,
+    ),
+    "named window": (
+        "unique(id)",
+        _placed(
+            "last_value(lhs.key) window w",
+            "    from lhs\n    let w = window(order by lhs.id"
+            " rows between 2 preceding and current row)\n",
+        ),
+        False,
+    ),
+    "named window, tied": (
+        "unique(id)",
+        _placed(
+            "last_value(lhs.key) window w",
+            "    from lhs\n    let w = window(order by lhs.key"
+            " rows between 2 preceding and current row)\n",
+        ),
+        True,
+    ),
+    "window, one tied": (
+        "unique(id)",
+        _placed(
+            "row_number() window(order by lhs.id)",
+            total="sum(lhs.id) window(partition by lhs.key)\n"
+            "        n = ntile(2) window(order by lhs.key)",
+        ),
+        True,
+    ),
+    "window, tied frame": (
+        "unique(id)",
+        _placed(
+            "max(lhs.id) window(order by lhs.key rows between 1 preceding and current row)"
+        ),
+        True,
+    ),
+    "window, no key": (None, _placed("row_number() window(order by lhs.id)"), True),
+    "window over a join": (
+        "unique(id)",
+        _placed(
+            "row_number() window(order by lhs.id)",
+            "    from lhs\n    let r = rhs\n    left join r on r.key == lhs.key\n",
+        ),
+        True,
+    ),
+}
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("shape", _SETTLED)
+def test_mysql_stores_a_relation_that_it_would_merge_only_where_rows_can_tie(
+    tmp_path, target, shape
+):
+    """Where the order of a let's `limit` or of a window holds a whole `unique` key of its
+    source, each read of the relation has the same rows, so MySQL may merge it into each
+    read, where it can look up the few rows that a condition keeps."""
+    key, relation, stored = _SETTLED[shape]
+    body = (
+        f"table latest:\n{relation}query result:\n    from latest\n    let n = latest\n"
+        "    left join n on n.id == latest.id\n    where latest.id == 5\n"
+        "    select a = latest.row, b = n.row\n"
+    )
+    item = probe.join_witness(target, body)
+    contract = json.loads(item["contract"])
+    for source in contract["sources"]:
+        twin = {**source["fields"][0], "ordinal": 2, "name": "twin", "column": "twin"}
+        source["fields"].append(twin)
+    nullable = "    key: Int | None\n"
+    keys = f"    row_key = {key}\n" if key else ""
+    _, outcome = probe.compile_case(
+        tmp_path,
+        item["source"].replace(nullable, f"{nullable}    twin: Int\n{keys}"),
+        json.dumps(contract),
+        item["policy"],
+    )
+    # The decoder reads no `sum` window of an Int.
+    doc = (document if "window" in shape else public)(outcome)
+    assert doc["status"] == "VERIFIED", doc["blockers"]
+    whole = [i for i in doc["ranges"] if i["role"] == "every_row"]
+    assert len(whole) == (target == "mysql" and stored)
+    assert ("(SELECT * FROM " in doc["sql"]) == (target == "mysql" and stored)
+
+
+@pytest.mark.parametrize("read", ("full join", "two joins"))
+@pytest.mark.parametrize("operation", ("intersect", "except"))
+@pytest.mark.parametrize("kept", ("distinct", "all"))
+def test_mysql_takes_the_advice_of_a_refused_second_read_of_a_set(
+    tmp_path, kept, operation, read
+):
+    """A FULL JOIN takes both of its reads from one authored read, so a second declaration
+    of the set does not help it: the refusal names a relation that MySQL stores."""
+    query = (
+        "from lhs\n    let c = {0}\n    full join c on c.id == lhs.id\n"
+        "    select a = lhs.id, b = c.key"
+        if read == "full join"
+        else "from lhs\n    let c = {0}\n    left join c on c.id == lhs.id\n"
+        "    let d = {0}\n    left join d on d.id == lhs.key\n"
+        "    select a = lhs.id, b = c.key, c = d.key"
+    )
+    number = "n = row_number() window(order by id)"
+    columns = (
+        " distinct id, key"
+        if kept == "distinct"
+        else f":\n        id\n        key\n        {number}"
+    )
+    tables = (
+        f"table common:\n    {operation} {kept}:\n        from lhs\n        from rhs\n"
+        f"table w:\n    from common\n    select{columns}\n"
+    )
+
+    def result(table):
+        (tmp_path / table).mkdir()
+        body = f"{tables}query result:\n    {query.format(table)}\n"
+        return public(emit(tmp_path / table, "mysql", body))
+
+    (blocker,) = result("common")["blockers"]
+    assert blocker["subject"]["detail"] == "relation_read_limit_exceeded"
+    for part in (
+        "`table w:` with `from common` and `select distinct id, key`",
+        f"select `id`, `key` and `{number}` in `w` instead",
+    ):
+        assert part in blocker["suggestion"]
+    doc = result("w")
+    assert doc["status"] == "VERIFIED", doc["blockers"]
 
 
 _CHAINED = """table outer:
@@ -1219,6 +1488,13 @@ table chained:
     let r = rhs
     inner join r on lhs.id == r.id
     select id = lhs.id, xid = x.id
+table stamped:
+    from lhs
+    let x = lhs
+    left join x on lhs.id == 3
+    let r = rhs
+    inner join r on lhs.id == r.id
+    select id = lhs.id, xid = x.id, stamp = 7
 table ids:
     from chained
     select id
@@ -1298,7 +1574,7 @@ _TOP = (
     "        select id\n        order by id desc\n        limit 1\n    "
 )
 # A query that reads a relation, and how many of its SQL's relations end in MySQL's largest
-# LIMIT, a copy for each of two reads among them, or the relation that it refuses.
+# LIMIT, each of two or more reads of one among them, or the relation that it refuses.
 _RERUN = {
     "left": (_LEFT.format("chained") + _READ, 1),
     "right": (
@@ -1332,14 +1608,14 @@ _RERUN = {
     "subquery output": (_LEFT.format("asked") + _READ, 1),
     "chain of outer joins": (_LEFT.format("above") + _READ, 1),
     # A test inside the reader's own test is the other JOIN, and one in the relation's WHERE;
-    # inside an outer JOIN each compares with 1 and is none.
+    # inside an outer JOIN each is compared and is none.
     "nested any": (
         _ANY.format(
             "not ", "c.id == lhs.key and any(r.key == c.id for r in rhs)", "outer"
         ),
         1,
     ),
-    # Also where the outer `any` compares with 1, before a RIGHT JOIN.
+    # Also where the outer `any` compares with 0, before a RIGHT JOIN.
     "nested any before a right join": (
         "from lhs\n    let c = rhs\n    where any(\n"
         "        o.id == lhs.key and any(r.key == o.id for r in rhs) for o in outer\n"
@@ -1400,7 +1676,7 @@ _RERUN = {
         + _TOP.format("o", "chained")
         + "from lhs\n    where lhs.id in m and lhs.id not in n\n"
         "    select id, last = lhs.id in o",
-        "chained",
+        4,
     ),
     "two ordered lets over an intersection": (
         _TOP.format("m", "shared")
@@ -1408,25 +1684,36 @@ _RERUN = {
         + "from lhs\n    where lhs.id in m\n    select id, last = lhs.id in n",
         "shared",
     ),
+    "twice with a parameter": (
+        _LEFT.format("stamped")
+        + "    where any(e.id == lhs.id for e in stamped)\n"
+        + _READ,
+        3,
+        "bind_safe_literals",
+    ),
+    # A FULL JOIN after a JOIN whose ON tests a parameter reads those rows twice.
+    "full join with a parameter": (
+        """from lhs
+    let x = lhs
+    left join x on lhs.id == x.key
+    let r = rhs
+    inner join r on lhs.id == r.id and r.key == 5
+    let z = rhs
+    full join z on z.id == lhs.key
+    select a = lhs.id, b = x.id, c = z.id""",
+        3,
+        "bind_safe_literals",
+    ),
     "three joins": (
         _LEFT.format("chained")
         + "    let d = chained\n    left join d on d.id == lhs.id\n"
         "    let e = chained\n    left join e on e.id == lhs.id\n" + _READ,
-        "chained",
+        4,
     ),
-    # MySQL stores this one without the LIMIT too, so its refusal keeps its reason.
     "three joins of a subquery output": (
         _LEFT.format("asked") + "    let d = asked\n    left join d on d.id == lhs.id\n"
         "    let e = asked\n    left join e on e.id == lhs.id\n" + _READ,
-        "asked",
-    ),
-    # It needs the LIMIT for its constant too, but its key would not help here.
-    "three joins of a constant": (
-        "from lhs\n    let c = unmarked\n    left join c on lhs.key > 1\n"
-        "    let d = unmarked\n    left join d on lhs.key > 1\n"
-        "    let e = unmarked\n    left join e on lhs.key > 1\n"
-        "    select a = c.seven, b = d.seven, c = e.seven",
-        "unmarked",
+        4,
     ),
     "three tests": (
         _ANY.format("", "c.id == lhs.key", "chained").replace(
@@ -1434,7 +1721,7 @@ _RERUN = {
             " or any(d.id == lhs.id for d in chained)"
             " or any(e.xid == lhs.id for e in chained)\n    select",
         ),
-        "chained",
+        4,
     ),
 }
 
@@ -1447,107 +1734,30 @@ def test_mysql_computes_once_a_relation_that_it_would_run_again(
     """MySQL 8.4.12 and 8.4.13 can return wrong rows where they run the SQL of a relation with an
     outer JOIN or a `not any` filter beside another JOIN once per row of an outer JOIN, a
     test or a let that reads it: such a relation ends in a LIMIT that keeps every row, so
-    MySQL computes it once.
-    Two reads read copies of it, and a third is refused at the first JOIN that reads it,
-    or at the relation's declaration."""
-    query, expected = _RERUN[shape]
+    MySQL computes it once, for any number of reads. MySQL's own INTERSECT is refused at its
+    declaration where no JOIN reads it twice."""
+    query, expected, *policy = _RERUN[shape]
     body = f"{_VALUES}{_CHAINED}query result:\n    {query}\n"
-    doc = public(emit(tmp_path, target, body))
+    doc = public(
+        emit(tmp_path, target, body, policy=(policy or ["preserve_literals"])[0])
+    )
     if target == "postgres" or isinstance(expected, int):
         assert doc["status"] == "VERIFIED", doc["blockers"]
         limits = expected if target == "mysql" else 0
         assert doc["sql"].count(" LIMIT 18446744073709551615") == limits
+        named = doc["sql"].count("(SELECT * FROM ")
+        assert named == (limits - 1 if limits > 1 else 0)
         return
     assert doc["status"] == "BLOCKED"
     (blocker,) = doc["blockers"]
     assert (blocker["code"], blocker["subject"]["detail"]) == (
         "PIE-B1003",
-        "relation_read_limit_exceeded"
-        if expected in {"asked", "shared"}
-        else "outer_join_chain_read_limit_exceeded",
+        "relation_read_limit_exceeded",
     )
-    if expected not in {"asked", "shared"}:
-        assert "MySQL 8.4.12 and 8.4.13 can return" in blocker["suggestion"]
-        assert "MySQL compute the relation once" in blocker["suggestion"]
     lines = probe.join_witness(target, body)["source"].splitlines()
     declared = lines.index(f"table {expected}:") + 1
-    related = [item["line"] for item in blocker["related"] if item is not None]
-    if "ordered let" in shape or shape == "three tests":
-        assert (blocker["location"]["line"], related) == (declared, [])
-    else:
-        joined = lines.index(query.split("\n")[2]) + 1
-        assert (blocker["location"]["line"], related) == (joined, [declared])
-
-
-# A relation read a third time, and a FULL JOIN after a JOIN whose ON tests a parameter
-# against its own input or against the left one, as written and as the refusal advises.
-_THREE = _RERUN["three joins"][0]
-_FULL = """from lhs
-    let x = lhs
-    left join x on lhs.id == x.key
-    let r = rhs
-    inner join r on lhs.id == r.id and r.key == 5
-    let z = rhs
-    full join z on z.id == lhs.key
-    select a = lhs.id, b = x.id, c = z.id"""
-_FULL_LEFT = """from lhs
-    let r = rhs
-    inner join r on lhs.id == r.id
-    let x = rhs
-    left join x on lhs.id == x.id and lhs.key == 5
-    let z = rhs
-    full join z on z.id == lhs.key
-    select a = lhs.id, b = x.id, c = z.id"""
-_ADVICE = {
-    "three reads": (_THREE, _THREE.replace("let e = chained", "let e = again"), 4),
-    "full join": (
-        _FULL,
-        "let picked:\n        from rhs\n        select id, hit = rhs.key == 5\n    "
-        + _FULL.replace("r = rhs", "r = picked").replace("r.key == 5", "r.hit"),
-        3,
-    ),
-    "full join of the left input": (
-        _FULL_LEFT,
-        "let picked:\n        from lhs\n        select id, key, hit = lhs.key == 5\n    "
-        + _FULL_LEFT.replace("lhs.key == 5", "lhs.hit").replace("lhs", "picked"),
-        3,
-    ),
-}
-
-
-@pytest.mark.parametrize("name", _ADVICE)
-def test_mysql_takes_the_advice_of_a_refused_read_of_a_joined_relation(tmp_path, name):
-    """Each way that the refusal of a further read names is one that MySQL emission takes:
-    a second declaration of the relation, or the parameter's test in a let that the JOIN
-    reads, which keeps the rows that a LEFT JOIN keeps."""
-    refused, advised, limits = _ADVICE[name]
-    chained = _CHAINED.split("table chained:")[1].split("table ids:")[0]
-
-    def result(directory, query):
-        body = f"{_CHAINED}table again:{chained}query result:\n    {query}\n"
-        (tmp_path / directory).mkdir()
-        return public(
-            emit(
-                tmp_path / directory,
-                "mysql",
-                body,
-                policy="preserve_literals"
-                if name == "three reads"
-                else "bind_safe_literals",
-            )
-        )
-
-    (blocker,) = result("refused", refused)["blockers"]
-    assert blocker["subject"]["detail"] == "outer_join_chain_read_limit_exceeded"
-    for part in (
-        "a FULL JOIN reads each of its inputs twice",
-        "Declare it again under another name",
-        "compute the parameter's test in a let and read that column in the ON",
-    ):
-        assert part in blocker["suggestion"]
-    doc = result("advised", advised)
-    assert doc["status"] == "VERIFIED", doc["blockers"]
-    assert doc["sql"].count(" LIMIT 18446744073709551615") == limits
+    assert blocker["location"]["line"] == declared
+    assert not any(blocker["related"])
 
 
 _BESIDE = "c.id == lhs.key and not any(r.key == c.id for r in rhs)"
@@ -1613,11 +1823,11 @@ def test_mysql_compares_a_not_any_beside_an_any_that_it_may_run_again(
 ):
     """MySQL 8.4.12 and 8.4.13 also return wrong rows where they run the antijoin of a `not any` beside
     the semijoin of an `any` once per outer row. No relation holds the JOINs of a test's own
-    condition, or of a let's WHERE, so the `not any` compares with 1 there and is no JOIN."""
+    condition, or of a let's WHERE, so the `not any` compares with 0 there and is no JOIN."""
     doc = public(emit(tmp_path, target, f"{_CHAINED}query result:\n    {query}\n"))
     assert doc["status"] == "VERIFIED", (doc["blockers"], doc["diagnostics"])
     expected = compared if target == "mysql" else 0
-    assert len(re.findall(r"\) = 1\)", doc["sql"])) == expected
+    assert len(re.findall(r"\) <> 0\)", doc["sql"])) == expected
     assert " LIMIT 18446744073709551615" not in doc["sql"]
 
 
@@ -2560,11 +2770,11 @@ def test_a_full_join_on_another_condition_emits_as_a_union(tmp_path, target):
 
 
 @pytest.mark.parametrize("target", TARGETS)
-def test_a_full_join_key_on_a_parameter_over_joined_rows_takes_one_more_block(
+def test_a_full_join_reads_a_key_on_a_parameter_from_a_block_of_joined_rows(
     tmp_path, target
 ):
-    """A MySQL FULL JOIN reads each side twice, and a copy of a relation with an outer JOIN
-    and another JOIN holds no parameter."""
+    """The advice of the refused condition: a let computes the key, and a MySQL FULL JOIN
+    reads that block twice by its name."""
 
     def emitted(name, body):
         source = {"main.pietto": _PROVED_HEADER.format(target=target) + body}
@@ -2583,11 +2793,7 @@ def test_a_full_join_key_on_a_parameter_over_joined_rows_takes_one_more_block(
         f"{query}{joins}    let t = rhs\n    full join t on lhs.id == t.id and lhs.key > low\n"
         "    select a = lhs.id, b = t.id\n",
     )["blockers"]
-    more = (
-        "such as `k = id if region == 3 else None`. Where JOINs make the rows of that block, the"
-        " FULL JOIN reads one more block, which only selects its columns. Write any other"
-    )
-    assert (more in blocker["suggestion"]) == (target == "mysql")
+    assert "such as `k = id if region == 3 else None`" in blocker["suggestion"]
     block = (
         f"{query}    let keyed:\n"
         + "".join(f"    {line}\n" for line in joins.splitlines())
@@ -2598,12 +2804,6 @@ def test_a_full_join_key_on_a_parameter_over_joined_rows_takes_one_more_block(
         "    select a = {0}.a, b = t.id\n"
     )
     one = emitted("one block", block + full.format("keyed"))
-    if target == "mysql":
-        (blocker,) = one["blockers"]
-        word = "outer_join_chain_read_limit_exceeded"
-        assert blocker["subject"]["detail"] == word
-        columns = "    let columns:\n        from keyed\n        select a, k\n"
-        one = emitted("two blocks", block + columns + full.format("columns"))
     assert one["status"] == "VERIFIED", one["blockers"]
 
 

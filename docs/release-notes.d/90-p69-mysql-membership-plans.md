@@ -14,5 +14,5 @@ settings:
 
 Such a relation is now `SELECT DISTINCT` over a `UNION ALL`, up to twice as
 slow where a JOIN or `in` reads a large set, and such a test is compared with
-1, which MySQL evaluates once, in single files too. Other targets keep their
+0, which MySQL evaluates once, in single files too. Other targets keep their
 SQL.

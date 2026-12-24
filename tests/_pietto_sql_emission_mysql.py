@@ -549,7 +549,7 @@ class _Mysql(_State):
         return found
 
     def rule_compared(self, tests, nullable, place):
-        """The tests of a condition that compare with 1, so that MySQL joins them not: all
+        """The tests of a condition that compare with 0, so that MySQL joins them not: all
         of them inside an outer JOIN; but in a test, a semijoin that reads no row and any
         test over rows that MySQL stores for each tested row; and an antijoin beside
         another semijoin in SQL that MySQL may run once per outer row."""
@@ -713,9 +713,17 @@ class _Mysql(_State):
                 "a relation whose JOINs MySQL would run again keeps every row",
             )
             self.row_ctes[name]["every_row"] = None
-        ctes = self.row_ctes.items()
-        stored = {name for name, body in ctes if body.get("every_row", "") is None}
-        apart = self.laterals_apart(stored)
+        ctes, kept, tied = self.row_ctes.items(), set(), self.tied_ctes()
+        while True:
+            stored = {name for name, body in ctes if body.get("every_row", "") is None}
+            apart = self.laterals_apart(stored)
+            limited = {name for name in tied if self.row_ctes[name].get("every_row")}
+            limited -= {name for name, limit in apart.items() if limit}
+            if not limited:
+                break
+            kept |= limited
+            for name in limited:
+                self.row_ctes[name]["every_row"] = None
         for name, limit in apart.items():
             end = "every_row" if limit else "kept_apart"
             _need(
@@ -723,7 +731,7 @@ class _Mysql(_State):
                 "a relation with a JOIN stays apart from a LATERAL table",
             )
             self.row_ctes[name][end] = None
-        _need(not self.stored_read_twice(apart), "a stored relation read twice")
+        _need(self.reads_hold(apart, kept, tied), "a stored relation read twice")
 
     def repeated_tokens(self, tokens, ranges, *, right_join=None, join=" RIGHT JOIN "):
         """Check one repeated SQL fragment and all nested byte ranges."""
@@ -818,35 +826,52 @@ class _Mysql(_State):
                 ordered = "zeros"
             _need(form == ordered, "canonical Float zeros")
 
-    def stored_read_twice(self, apart):
-        """Whether the statement reads a CTE that MySQL stores in one temporary table with
-        more than one row more than once, once each merged CTE stands in its readers, but
-        through two copies of its SQL: a read through a merged CTE counts once for each read
-        of it, and a copy is a read where it stands. A copied CTE is a UNION, a set read as
-        groups or holds no parameter, and nothing reads it by name. MySQL 8.4.12 loses
-        rows of a second read of such a table once it leaves memory, 8.4.13 does not; both
-        compute each copy apart, as they compute each read of a relation that they merge:
-        one that stays ``apart`` from a LATERAL table is copied for each of up to 61 reads."""
-
-        def stored(name):
-            body = self.row_ctes[name]
-            kept = "every_row" in body or "kept_apart" in body
-            return True if kept else body.get("stored")
-
-        reads = {name: [] for name in [*self.row_ctes, None]}
-        named, copied, parameters, tied = set(), set(), set(), set()
-        body = None
+    def tied_ctes(self):
+        """The CTEs whose own SQL picks among tied rows: an authored LIMIT, a window over the
+        order of tied rows or a ROWS frame."""
+        found, body = set(), None
         for interval, text in self.lexical:
             role = interval["role"]
-            # An authored LIMIT, a window over the order of tied rows or a ROWS frame.
-            if body is not None and (
+            if role in {"cte_name", "with_body"}:
+                body = text if role == "cte_name" else None
+            elif body is not None and (
                 role == "limit"
                 or role == "window_open"
                 and text in MYSQL_TIED_WINDOWS
                 or role == "window_frame_unit"
                 and text.startswith("ROWS")
             ):
-                tied.add(body)
+                found.add(body)
+        return found
+
+    def reads_hold(self, apart, kept, tied):
+        """Whether each CTE that MySQL stores in one temporary table with more than one row is
+        read as MySQL 8.4.12, which can lose rows of a second read once that table leaves
+        memory, reads it right.
+
+        Each merged CTE stands in its readers: a read through it counts once for each read
+        of it, and a copy of a CTE's SQL is a read where it stands. A CTE that is read more
+        than once is read by name, each time in a SELECT of all its rows. MySQL's own
+        INTERSECT and EXCEPT are read once. Copies stand for one that stays ``apart`` from
+        a LATERAL table, for up to 61 reads, as MySQL computes each read of a relation that
+        it merges, but not where it picks among ``tied`` rows, which could be others, or
+        holds a parameter, which they would repeat. A CTE that MySQL would merge and that
+        picks among tied rows itself is ``kept`` whole by a LIMIT for a second read, as
+        MySQL would compute it again. The document does not hold the ``unique`` keys of a
+        source, by which its rows may have no ties, so such a CTE may stand without that
+        LIMIT here; the verifier of the compiler reads the keys."""
+
+        def stored(name):
+            body = self.row_ctes[name]
+            whole = "every_row" in body or "kept_apart" in body
+            return True if whole and name not in kept - once else body.get("stored")
+
+        reads = {name: [] for name in [*self.row_ctes, None]}
+        named, shared, copied, parameters = set(), set(), set(), set()
+        once: set[str] = set()
+        body, role = None, None
+        for interval, text in self.lexical:
+            before, role = role, interval["role"]
             if role == "cte_name":
                 body = text
             elif role == "with_body":
@@ -863,11 +888,13 @@ class _Mysql(_State):
                 and text in self.row_ctes
             ):
                 reads[body].append(text)
-                named.add(text)
+                (shared if before == "shared_open" else named).add(text)
             elif interval["kind"] == "parameter" and body is not None:
                 parameters.add(body)
         times = dict.fromkeys(self.row_ctes, 0)
         for reader in [None, *reversed(self.row_ctes)]:
+            if reader in kept and times[reader] > 1 and stored(reader) is None:
+                once.add(reader)
             each = (
                 1
                 if reader is None
@@ -880,27 +907,19 @@ class _Mysql(_State):
             for read in reads[reader]:
                 times[read] = min(times[read] + each, 62)
 
-        def reach(name):
-            seen, pending = {name}, [name]
-            while pending:
-                for read in reads[pending.pop()]:
-                    if read not in seen:
-                        seen.add(read)
-                        pending.append(read)
-            return seen
-
         def held(name):
-            if name not in copied:
-                return stored(name) is not True or times[name] <= 1
+            if stored(name) is not True or times[name] < 2:
+                return name not in copied | shared
             body = self.row_ctes[name]
-            if name in apart:
-                return times[name] <= 61 and name not in parameters
-            # What a copy reads is computed again for each copy: none may pick among tied rows.
-            return (
-                stored(name) is True
-                and times[name] == 2
-                and not reach(name) & tied
-                and (body.get("union") if body.get("set") else name not in parameters)
+            if body.get("set") and not body.get("union"):
+                return False
+            copies = (
+                name in apart and times[name] <= 61 and name not in tied | parameters
             )
+            return (name in copied, name in shared) == (copies, not copies)
 
-        return bool(named & copied) or not all(held(name) for name in self.row_ctes)
+        return (
+            once == kept
+            and not named & (copied | shared)
+            and all(held(name) for name in self.row_ctes)
+        )

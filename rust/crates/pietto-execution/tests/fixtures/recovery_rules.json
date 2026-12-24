@@ -209,8 +209,8 @@
       "rule": "a test that reads no field of its row",
       "program": "query q:\n    from t\n    where any(z.id > 1 for z in u) and any(o.id == t.id and o.id == 7 for o in u)\n    select id = t.id\n",
       "mysql": {
-        "emitted": ") = 1)",
-        "page": ") = 1)"
+        "emitted": ") <> 0)",
+        "page": ") <> 0)"
       }
     },
     {
@@ -285,7 +285,7 @@
       "rule": "a test of rows that MySQL stores for each row",
       "program": "query q:\n    let lowest:\n        capture u\n        from t\n        where t.a == u.a\n        select id\n        order by id\n        limit 2\n    from u\n    where id in lowest\n    select id\n",
       "mysql": {
-        "emitted": ")) = 1)",
+        "emitted": ")) <> 0)",
         "refused": "refinement_relation_read_not_admitted"
       }
     },

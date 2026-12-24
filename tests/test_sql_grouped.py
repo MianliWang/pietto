@@ -1050,7 +1050,8 @@ def test_mysql_stores_a_relation_whose_windows_are_float_totals(
     tmp_path, argument, stored
 ):
     """MySQL merges a relation whose window sum of an Int stands in a derived table, and
-    keeps one with a Float total in a temporary table, which a statement reads twice at most."""
+    keeps the Float totals of one in a temporary table. It merges the SELECT list over them, whose
+    read selects all their rows, once in the text for the three JOINs."""
     joins = "".join(
         f"    let {name} = running\n    left join {name} on {name}.rid == agg.rid\n"
         for name in ("one", "two", "three")
@@ -1070,8 +1071,8 @@ query result:
 """
     # Not `public`: the replay reads no guarded Int sum in a relation that a JOIN reads.
     result = document(emit_source(tmp_path, "mysql", body))
-    details = [item["subject"]["detail"] for item in result.get("blockers", ())]
-    assert details == (["relation_read_limit_exceeded"] if stored else [])
+    assert result["status"] == "VERIFIED", result["blockers"]
+    assert result["sql"].count("(SELECT * FROM ") == stored
 
 
 @pytest.mark.parametrize("target", TARGETS)

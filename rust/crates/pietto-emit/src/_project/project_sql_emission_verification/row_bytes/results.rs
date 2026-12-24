@@ -1,7 +1,7 @@
 //! Re-read of result bodies.
 
 use super::*;
-use crate::_project::project_sql_emission_results::LimitValue;
+use crate::_project::project_sql_emission_results::{LimitValue, settled_limit};
 
 /// `{"asc": " ASC", "desc": " DESC"}[direction]`.
 pub(super) fn direction(direction: &str) -> Check<&'static str> {
@@ -199,6 +199,9 @@ impl RowBytes<'_> {
         if let Some(limit) = &body.limit {
             let reference = sub(&limit.limit.r#ref());
             self.syn("limit", &reference, " LIMIT ")?;
+            if settled_limit(body) {
+                self.settled.insert(reference.clone());
+            }
             if let Some(read) = limit.parameter() {
                 return self.count(read);
             }

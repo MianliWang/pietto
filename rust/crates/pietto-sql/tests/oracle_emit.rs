@@ -288,27 +288,25 @@ fn compare(
                 && s_ref(get(&record, "id")) == "inline/f080ba69eff5fc41.pietto" =>
             {
                 // Both branches of `full`'s FULL JOIN read `k`, which MySQL keeps for its window in
-                // one temporary table: each reads a copy of its SQL, which ends in a LIMIT.
+                // one temporary table: each reads all its rows by its name.
                 let old = oracle_text(expected);
-                let (_, rest) = old.split_once("WITH `k` AS (\n").expect("k");
-                let (body, _) = rest.split_once("\n)\n").expect("k body");
                 let read = "JOIN `k` AS `kk`";
                 assert_eq!(old.matches(read).count(), 2);
-                let copy = format!("JOIN (\n{body}\nLIMIT 18446744073709551615\n) AS `kk`");
+                let rows = "JOIN (\nSELECT *\nFROM `k`\nLIMIT 18446744073709551615\n) AS `kk`";
                 // A Float beside an Int, which MySQL compares as two DOUBLE.
                 let test = "END > `__pietto_qualify_0`";
                 assert_eq!(old.matches(test).count(), 1);
                 let old = old.replace(test, "END > CAST(`__pietto_qualify_0` AS DOUBLE)");
-                float_windows("inline/f080ba69eff5fc41.pietto", old.replace(read, &copy))
+                float_windows("inline/f080ba69eff5fc41.pietto", old.replace(read, rows))
             }
             None if label.starts_with("mysql")
                 && s_ref(get(&record, "id")) == "tests/fixtures/mysql/join_mvp.pietto" =>
             {
-                // Only the existence test that enters a RIGHT JOIN's ON compares with 1.
+                // Only the existence test that enters a RIGHT JOIN's ON compares with 0.
                 let old = oracle_text(expected);
                 let test = "AND (EXISTS (SELECT 1 FROM `shop`.`orders` AS `_pietto_any_1` WHERE `customers`.`id` = `_pietto_any_1`.`customer_id`)";
                 assert_eq!(old.matches(test).count(), 1);
-                old.replace(test, &format!("{test} = 1"))
+                old.replace(test, &format!("{test} <> 0"))
             }
             None if label.starts_with("mysql") => whole_letter_case(&float_windows(
                 s_ref(get(&record, "id")),

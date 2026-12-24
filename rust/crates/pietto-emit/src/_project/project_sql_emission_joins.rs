@@ -468,18 +468,10 @@ pub fn refused_full_way(
     };
     let stage = helper_query(plan);
     let beside = (join.site.as_ref()).map_or("", |on| beside_blocks(plan, &on.owner, None));
-    // A MySQL FULL JOIN reads each side twice, and a copy of a JOIN chain holds no parameter
-    // (`outer_join_chain_read_limit_exceeded`).
-    let copied = if family == "mysql" && !plan.parameters.is_empty() {
-        " Where JOINs make the rows of that block, the FULL JOIN reads one more block, which only selects \
-         its columns."
-    } else {
-        ""
-    };
     format!(
         "A FULL JOIN `on` takes only `==` and `same_value`, joined by `and`, between {fields}. Put a test over one \
          side in the key of that side, in {stage} that the JOIN reads, such as `k = id if region == 3 \
-         else None`.{copied}{beside} {rest}"
+         else None`.{beside} {rest}"
     )
 }
 

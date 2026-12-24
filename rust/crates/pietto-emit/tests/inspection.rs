@@ -4,8 +4,8 @@
 //! column types, parameter-token positions, `ranges_of` origin entries and the plan scope, `at`.
 //! One record is kept by hand: the JOIN of `W_join_values/left_marker/mysql` fills values with NULL.
 //! The queries of `O_result_sharing/order_limit_self_join` and `S_set_boundaries/distinct_operand`,
-//! which read a relation that MySQL stores twice, are dropped: round 4 of lane marker refused both,
-//! and the second now reads a copy of that relation for each read, which this record does not hold.
+//! which read a relation that MySQL stores twice, are dropped: each read now selects all rows of that
+//! relation by its name, which this record does not hold.
 //! So is `V_join_nullsafe/inner_nulls/postgres`, whose `same_value` JOIN PostgreSQL now writes by `=`.
 //! The fixtures' MySQL facts hold the statement's optimizer hint, added by hand.
 

@@ -185,6 +185,9 @@ pub fn _result_select(w: &mut _Writer<'_>, body: &Arc<RowResultBody>) -> Raises<
     }
     if let Some(limit) = &body.limit {
         let reference = Subject::from(&limit.limit.r#ref());
+        if resulting::settled_limit(body) {
+            w.settled.insert(reference.clone());
+        }
         w.syntax(" LIMIT ", "limit", &reference)?;
         match &limit.value {
             LimitValue::Static(value) => {

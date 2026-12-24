@@ -234,6 +234,16 @@ pub fn _grouping_tail(w: &mut _Writer<'_>, body: &Arc<RowBody>, alias: &str) -> 
         let reference = Subject::from(&stage.aggregation.r#ref());
         kept_keys(w, &Unit::Row(body.clone()), alias, &reference)?;
     }
+    for column in body.window.iter().flat_map(|stage| &stage.columns) {
+        if resulting::settled_window(body, &column.specification) {
+            w.settled.insert(Subject::from(&column.window.r#ref()));
+        }
+    }
+    for named in body.window.iter().flat_map(|stage| &stage.definitions) {
+        if resulting::settled_window(body, &named.specification) {
+            w.settled.insert(Subject::from(&named.symbol.binding));
+        }
+    }
     _window_clause(w, body.window.as_deref(), alias)?;
     if let Some(predicate) = &body.predicate {
         let satisfying = body.block.kind().value() == "satisfying";

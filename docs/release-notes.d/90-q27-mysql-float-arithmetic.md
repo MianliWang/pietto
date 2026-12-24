@@ -61,9 +61,7 @@ What stays refused on MySQL:
   multiply that name by `r`;
 - a `*` or `/` whose operand reads another relation by `in`, `any`, `exists` or a
   `scalar` that reads the row outside it, now PIE-B1003
-  `float_operand_relation_not_admitted`, and one with a `scalar` of a relation that
-  MySQL stores, such as a grouped or limited one, PIE-B1003
-  `relation_read_limit_exceeded`. Select the read as a column of a table first, or of
+  `float_operand_relation_not_admitted`. Select the read as a column of a table first, or of
   a relation `let`, which holds no `any` and no read of a relation with `capture` lines;
 - arithmetic and a sign over a `percent_rank` or `cume_dist` result of another
   relation, PIE-B1003 `float_operand_not_admitted`, `float_division_not_admitted` or

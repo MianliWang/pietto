@@ -1725,10 +1725,8 @@ of `*`, at any depth, are refused:
 
 A `scalar r.field` that reads no row outside it may stand as an operand, and then
 each read of the guard reads `r`. Where MySQL stores `r`, as it does a grouped,
-DISTINCT, limited or windowed relation or one with an `any(...)` in an output, that
-is more often than [a statement may](#mysql-relations-that-a-statement-reads-twice):
-PIE-B1003 `relation_read_limit_exceeded`. Select the `scalar` as a column of a
-table or a relation `let` first there too.
+DISTINCT, limited or windowed relation or one with an `any(...)` in an output, it
+computes `r` once [for all of them](#mysql-relations-that-a-statement-reads-twice).
 
 MySQL may count a row without computing an argument that it types
 non-nullable, as over a non-null field's column or a `NOT NULL` column that
@@ -2385,11 +2383,11 @@ the other conditions of the test or repeats rows, and the antijoin can apply to
 the JOIN an equality that its test holds, such as `lhs.id = r.id` from
 `e.id == r.id and e.id == lhs.id`. MySQL also merges a relation without
 grouping, DISTINCT, LIMIT or windows into its reader. MySQL SQL therefore
-writes such a test as `EXISTS (...) = 1`, or `NOT (EXISTS (...) = 1)`, in the
+writes such a test as `EXISTS (...) <> 0`, or `NOT (EXISTS (...) <> 0)`, in the
 ON of a LEFT or RIGHT JOIN and in each ON and WHERE whose rows an outer JOIN can
 NULL-extend there, but for a relation that ends with the LIMIT of
 [Relations of a file on MySQL](#relations-of-a-file-on-mysql). A `value in name` of the same places is written
-`(value IN (...)) = 1`, and a `value not in name` `(value NOT IN (...)) = 1`.
+`(value IN (...)) <> 0`, and a `value not in name` `(value NOT IN (...)) <> 0`.
 MySQL evaluates a test in these forms once for each row whose values it reads,
 so index the columns that a large subquery compares. Beside the semijoin of a
 test that reads no field of the row it tests, such as `any(o.amount > 100 for
@@ -3006,7 +3004,7 @@ WHERE EXISTS (SELECT 1 FROM "orders" AS "_pietto_any_1" WHERE "_pietto_any_1"."c
 ```
 
 MySQL `emit-sql` writes the same FROM and JOIN lines with backticks, and the
-same pending filters; it adds `= 1` to [an existence test of an outer
+same pending filters; it adds `<> 0` to [an existence test of an outer
 JOIN](#boolean-existence-with-any). MySQL compares Text under the column's collation, as all
 emitted MySQL SQL does. Its 8.4 default, `utf8mb4_0900_ai_ci`, ignores case
 and accents, so `'Toronto'`, `'toronto'` and `'tóronto'` are equal there: a
@@ -3032,9 +3030,8 @@ relation reads as a column `<derived table>_<n>`, and the later JOINs, WHERE,
 GROUP BY, windows, QUALIFY, ORDER BY and LIMIT read those columns. Both
 branches read each input in one statement, and a table or query of the file
 is one CTE, so a CTE that MySQL cannot merge, such as one with grouping or
-DISTINCT, would be read twice from one temporary table; each branch reads a
-copy of its SQL instead, but a relation with an authored `limit` that is read
-twice is refused (PIE-B1000), as its two copies could pick different tied rows
+DISTINCT, would be read twice from one temporary table; each branch reads all its
+rows by its name in a SELECT of its own instead
 (see [MySQL relations that a statement reads twice](#mysql-relations-that-a-statement-reads-twice)).
 A QUALIFY relation's CTE ends with `LIMIT 18446744073709551615` (see
 [Single files and projects](#single-files-and-projects)), and so may the
@@ -3102,9 +3099,8 @@ relation passes on unchanged and that is NULL only in a missing row: one that
 the `on` of a LEFT or RIGHT JOIN compares, or else one that is never None.
 
 A relation that selects no such column ends in `LIMIT 18446744073709551615`,
-MySQL's largest, and MySQL then stores all its rows first, so a statement that
-reads it twice reads copies of it and one that reads it more often is refused
-([below](#mysql-relations-that-a-statement-reads-twice)). Select its key as well to avoid that. Other columns keep their SQL: fields
+MySQL's largest, and MySQL then stores all its rows first. Select its key as well to
+avoid that. Other columns keep their SQL: fields
 of a source, also through other relations, and each output of a grouped,
 windowed, DISTINCT or limited relation, of a set operation or of `values`. A
 condition on a written value that drops the rows without a partner, such as
@@ -3431,8 +3427,7 @@ them from a derived table `__pietto_chain`, or the first of `__pietto_chain2`,
 of the statement takes, which ends in the same LIMIT and holds each field that
 the rest of the relation reads as a column `<derived table>_<n>`.
 
-A statement that reads such a relation twice reads two copies of it, and one that
-reads it more often is refused
+A statement can read such a relation more than once
 ([below](#mysql-relations-that-a-statement-reads-twice)). The form does not depend
 on indexes, which Pietto does not know: a primary key on the column of the inner
 JOIN prevented the wrong rows in all measurements, but another index did not.
@@ -3544,13 +3539,12 @@ rows, as the condition drops those without a partner: each of these queries then
 took 0.03 seconds or less, and so did each with an index.
 
 A statement that reads such a relation more than once reads a copy of its SQL
-for each read; MySQL computed it for each read before too. A 62nd read is refused,
-also where the reads stand in the parts of a `union all`: PIE-B1003
-`relation_read_limit_exceeded` in a project. A second read is refused where the
-SQL of the relation itself holds a parameter, which a copy would repeat, and
-where [the next section](#mysql-relations-that-a-statement-reads-twice) refuses it
-for a relation that MySQL stores anyway, such as one with a test in its `select`.
-A second declaration under another name is a relation of its own.
+for each read; MySQL computed it for each read before too. The copies stop where one
+would do harm: with more than 61 reads, also where they stand in the parts of a
+`union all`, and for a relation whose own SQL holds a parameter, which a copy would
+repeat, a `limit`, or a window that picks among tied rows, each read takes the relation
+[by its name](#mysql-relations-that-a-statement-reads-twice), as it takes one that
+MySQL stores anyway, such as one with a test in its `select`.
 
 ### MySQL equalities over the rows of an outer JOIN
 
@@ -3613,7 +3607,7 @@ A column counts through each relation that hands it on unchanged, and so does an
 outer JOIN in what the stored relation reads. A relation with a `limit` takes no
 condition of its reader, and neither does another `intersect` or `except`, nor a
 relation that a project
-[reads twice](#mysql-relations-that-a-statement-reads-twice), so equalities over it
+[reads more than once](#mysql-relations-that-a-statement-reads-twice), so equalities over it
 keep their SQL, as do `same_value`, a comparison with a literal, a parameter or
 a computed value, one that has a CAST or ` + 0e0` for its types, other comparisons,
 and every condition over inner JOINs alone.
@@ -3643,8 +3637,7 @@ memory, as it does when it outgrows `tmp_table_size` or with `big_tables` on,
 MySQL 8.4.12 loses rows of a second read of it or fails with error 1146. MySQL
 8.4.13 keeps the rows but can still fail with that error: it did with a
 `tmp_table_size` of up to 9 KiB, and at any size while other sessions held the
-server's `temptable_max_ram`. On both, `intersect` and `except` lost rows or
-failed with error 1030 even in memory, and Pietto writes the same SQL for both. A
+server's `temptable_max_ram`. Pietto writes the same SQL for both. A
 project writes a FULL JOIN as a set operation of its own
 ([MySQL project FULL JOIN](#mysql-project-full-join)) and the windows of a
 relation with a `sum` window of an `Int` in a derived table that MySQL computes
@@ -3655,49 +3648,95 @@ calculated text or width ([Expressions](#expressions)). A single file writes a
 FULL JOIN as a derived table inside the SQL of its relation, which MySQL
 merges unless it has one of the forms above; to MySQL
 no column of that derived table is a constant, also one that holds a constant
-([Relations of a file on MySQL](#relations-of-a-file-on-mysql)). On MySQL, a
-statement that reads a stored relation twice, as both arms of a FULL JOIN do or
-a JOIN of a relation with itself, therefore reads a copy of the relation's SQL
-in place of each read, as
-``(SELECT ... LIMIT 18446744073709551615) AS `m3` (`c0`, `c1`)``; MySQL
-computes and stores each copy apart, and the LIMIT, MySQL's largest, keeps it
-from pushing a reader's condition into a copy, as it pushes none into a
-relation that two reads share. The relation's own CTE stays in the `WITH` list
-and nothing reads it.
-A read through a relation that MySQL merges counts once for each read of that
-relation, and the relations that a copy reads count once for each copy. An
-operand of an `Int` `/` or `%` under a [guard](#int-division) stands in it
-twice, an operand of a guard inside another one more often, and so does what it
-reads. Each copy computes the relation again, so the statement can take up to about twice
-the time.
+([Relations of a file on MySQL](#relations-of-a-file-on-mysql)).
 
-`emit-sql` refuses a statement that reads such a relation more than twice, an
-`intersect` or `except` relation whose rows hold no Float twice, twice a relation whose SQL holds a
-parameter, which a copy would repeat, or twice a relation that picks among
-tied rows, by a `limit` or a `row_number`, `ntile`, `lag`, `lead`,
-`first_value`, `last_value` or `nth_value` window or a `rows` frame in it or
-in what it reads, whose two copies could pick different rows (an `asof` JOIN picks
-one latest row, by its `unique(...)`, and is copied): PIE-B1003
-`relation_read_limit_exceeded` in a project, at the first JOIN that reads
-the relation with the relation's declaration as a related location, or at that
-declaration when no JOIN reads it; PIE-B1000 in a single file. A relation of
-at most one row, an aggregate without `group by` or an empty `values`, is read
-by name. MySQL SQL writes some operands several times, such as those of a
-[Float `*` or `/`](#mysql-float-arithmetic-cell), and each copy of a `scalar` there
-reads its relation. Read the relation at most twice, for such an operand by
-selecting the `scalar` as a column of a table or a relation `let` first, or emit the
-statement for PostgreSQL. A relation that has only Pietto's own LIMIT (above) reports
-`outer_relation_read_limit_exceeded`: select its key as well, so that the
-JOIN tests that column instead. One whose
-[JOINs](#mysql-relations-with-an-outer-join-and-another-join) need the LIMIT
-reports `outer_join_chain_read_limit_exceeded`, whether or not it selects its key:
-read it at most twice, and declare the relation again under another name for
-further reads. A FULL JOIN of a project reads each of its inputs twice. Where a
-parameter in the ON or WHERE of an input prevents the second copy, compute the
-parameter's test in a [`let`](#relation-blocks-in-projects) before `from`, such as
-`hit = q.a == k`, read that `let` in place of the input and test its column `hit`.
-A `let` that filters by the parameter instead would drop the rows that a LEFT JOIN
-keeps, where the test reads its left input.
+On MySQL, a statement that reads a stored relation more than once, as both arms of
+a FULL JOIN do or a JOIN of a relation with itself, therefore reads it each time by
+its name in a SELECT of all its rows, as
+``(SELECT * FROM `p4` LIMIT 18446744073709551615) AS `m3` ``. MySQL computes the
+relation once, so all reads have the same rows, also of a relation that picks among
+tied rows, by a `limit` or a `row_number` window, and a parameter in its SQL stands
+there once. The LIMIT, MySQL's largest, keeps the conditions of a reader off the
+shared table: with the bare name MySQL 8.4.12 lost rows of the second read once that
+table had left memory.
+
+The LIMIT does not prevent error 1146. A statement that reads a stored relation more than
+once, by its bare name or in this form, fails with that error when the server has no memory
+left for temporary tables: while other sessions hold its `temptable_max_ram`, or with a
+`tmp_table_size` of a few KiB. It then returns no rows, never wrong ones, and
+[`execute()`](execution.md#errors) reports PIE-R3003 with the detail
+`temporary_table_memory_limit_exceeded`. Run it again, raise `temptable_max_ram`, or send
+`SET SESSION big_tables = ON` before SQL that you run yourself: with it none of 124
+generated programs failed, and they took 2.4 to 2.9 times the time.
+
+In this form 5,148 generated programs with two to nine such reads gave the rows of
+PostgreSQL 18.7 on MySQL 8.4.12 and 8.4.13, under twelve settings of the optimizer and
+of the memory for temporary tables. Not compared are the 4.5 % of these runs that took
+more than four seconds, and up to 13 % of the programs under the setting that turns
+merging off, which the test did not reach. Three programs have a `limit` after an
+`order by` of a key with NULLs, which MySQL sorts first and PostgreSQL last: they gave
+the same rows once PostgreSQL sorted them first too. MySQL copies the stored rows for each read:
+two reads that use most of the rows took as long as with the bare name, two that each keep a
+few of 50,000 rows up to 2.5 times as long (109 ms for 65 ms, 423 ms for 244 ms), and
+four reads of a window over 150,000 rows three times as long, 2.1 s for 0.7 s.
+
+A read through a relation that MySQL merges counts once for each read of that
+relation. An operand of an `Int` `/` or `%` under a [guard](#int-division) stands in
+it twice, one of a [Float `*` or `/`](#mysql-float-arithmetic-cell) three or four
+times, an operand of a guard inside another one more often, and so does what it
+reads. A relation of at most one row, an aggregate without `group by` or an empty
+`values`, is read by its bare name, and one that stands
+[apart from a LATERAL table](#mysql-joins-beside-a-lateral-table) by copies of its
+SQL.
+
+MySQL would merge three kinds of relation that pick among tied rows into each read, and
+so pick for each: a relation of a project with a `sum` window beside a `row_number`,
+`ntile`, `lag`, `lead`, `first_value`, `last_value` or `nth_value` window or a `rows`
+frame, one that joins a let with a `limit`, and one whose `where` reads a let with
+`capture` lines and a `limit`, by `in`, `not in` or `scalar`. Where a statement reads one more than
+once, its SQL ends in `LIMIT 18446744073709551615` too, so that MySQL stores it. MySQL
+then computes the relation for all its rows, whatever a reader asks for: a query for a few
+rows of 50,000 took 0.9 s in place of 0.5 ms, the time of 0.2.7, whose two reads could pick
+different rows.
+
+No rows tie where the `order by` of the let, or the `partition by` and `order by` of the window
+together, name every field of a `unique(...)` key of the source, none of which may be None. The
+let or the relation with the window reads that source with `from` and joins nothing. Each
+read then has the same rows, so the relation keeps its SQL and MySQL looks up only the
+rows that a condition keeps. End the `order by` with such a key where rows can tie:
+
+```text
+table latest:
+    let last_order:
+        capture customers
+        from orders
+        where orders.customer == customers.id
+        select id
+        order by placed desc, id desc
+        limit 1
+    from customers
+    let o = last_order
+    left join o on True
+    select customer = customers.id, order_id = o.id
+```
+
+`emit-sql` refuses a second read of an `intersect` or `except` whose rows hold no
+Float. MySQL keeps such a set in a table that every read shares, and on both releases
+a second read lost rows or failed with error 1030, even in memory: PIE-B1003
+`relation_read_limit_exceeded`, at the first JOIN that reads the relation with the
+relation's declaration as a related location, or at that declaration when no JOIN
+reads it. A FULL JOIN reads each of its inputs twice, and a guard its operands.
+Read the set in one relation that MySQL stores and read that one in its place, any
+number of times, or emit the statement for PostgreSQL. For a set `common`:
+
+```text
+table w:
+    from common
+    select distinct id, key
+```
+
+An `intersect all` or `except all` can hold equal rows, which `distinct` would merge.
+Over one, select `id`, `key` and `n = row_number() window(order by id)` instead.
 
 ### Backward asof JOIN
 
@@ -4230,7 +4269,7 @@ pre-admission code.
 
 `exists r` is a `Bool` that is never None: true when `r` has at least one row.
 Project SQL renders it as `EXISTS (SELECT 1 FROM <block> AS e<n>)`, and on MySQL
-[compares it with 1](#boolean-existence-with-any) where an outer JOIN needs it
+[compares it with 0](#boolean-existence-with-any) where an outer JOIN needs it
 and, as a test that an ON or WHERE must pass, wherever it reads no field of the
 outer row.
 
@@ -4523,10 +4562,8 @@ included, in the read's own derived table, so no subquery that `in` reads
 carries a LIMIT itself: `(SELECT e<n>.c<k> FROM (SELECT ... FROM (SELECT ...
 FROM (SELECT ... WHERE ...) AS t<n>) AS t<n> ORDER BY ... LIMIT <n>) AS e<n>)`
 and `(value [NOT] IN (SELECT e<n>.c0 FROM (SELECT ... ORDER BY ... LIMIT <n>)
-AS e<n>))`. In a WHERE, MySQL SQL compares such an `in` or `not in` with 1
-([Boolean existence](#boolean-existence-with-any)). On MySQL such a read counts as one read of the relation that the let
-reads, as any other read does: a statement reads a relation that MySQL stores
-[at most twice](#mysql-relations-that-a-statement-reads-twice).
+AS e<n>))`. In a WHERE, MySQL SQL compares such an `in` or `not in` with 0
+([Boolean existence](#boolean-existence-with-any)).
 
 In an EXPLICIT_MODULES project a table or query body, or a let body, may read
 one bounded table function: `from generate_series(start, stop, step) as n`.
@@ -5566,12 +5603,9 @@ see that divisor fail. Name the operand first, in a `let` or as a column of an
 earlier query, as for a [`Float` quotient](#float-division).
 
 The guard writes an operand twice, so an operand that reads another relation
-reads it twice too. A relation that MySQL stores then counts as
-[read twice](#mysql-relations-that-a-statement-reads-twice): each read gets a
-copy of a grouped or DISTINCT one, and one that picks among tied rows, as with
-a `limit` or a `row_number` window, is refused with PIE-B1003
-`relation_read_limit_exceeded`, though the program reads it once: with a
-`limit` in `top`, `a + scalar top.m` emits and `a % scalar top.m` does not. A
+[reads it twice](#mysql-relations-that-a-statement-reads-twice) too. Of an
+`intersect` or `except` whose rows hold no Float that second read is refused with
+PIE-B1003 `relation_read_limit_exceeded`, though the program reads the set once. A
 `let` cannot hold a `scalar` read or an `in` of a relation, so naming such a
 read there avoids neither this refusal nor the ones above. Select the read in a
 relation of its own, which takes no parameter, and divide by the output:
@@ -6534,11 +6568,10 @@ it once:
 
 Each such call adds two levels to the
 [64 SELECTs](#statements-too-large-for-the-server) that a MySQL statement
-nests, and MySQL stores a relation with one in an output: a second read of that
-relation gets a copy and a third is refused
+nests, and MySQL stores a relation with one in an output
 ([MySQL relations that a statement reads twice](#mysql-relations-that-a-statement-reads-twice)).
-Name the calculated value in a row `let` first, `let low = lower(s)`, where a
-statement needs more reads. A single file repeats the text in place. The
+Name the calculated value in a row `let` first, `let low = lower(s)`, to avoid both.
+A single file repeats the text in place. The
 surrounding WHERE, ORDER BY, JOIN, DISTINCT, window or LIMIT follows its own
 rules.
 

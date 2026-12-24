@@ -601,7 +601,7 @@ class _Joins(_State):
                 for token, text in self.lexical[begin : self.cursor]
             ):
                 self.rowless_tests.append(join_ref)
-            closing = ") = 1)" if compared else ")"
+            closing = ") <> 0)" if compared else ")"
             self.take("syntax", "membership_close", closing, join_ref)
             self.condition_cte[0] = cte
         inputs = (left, right)

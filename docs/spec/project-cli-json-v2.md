@@ -1140,14 +1140,18 @@ ends in the additive `syntax` role `kept_apart` (` HAVING TRUE`), or in
 `every_row` where it has an `order by` or holds an outer JOIN whose columns a
 later condition reads.
 
-A MySQL project that reads twice a relation that MySQL stores in one temporary
-table, or more than once one that ends in `kept_apart`, writes each read as a
-copy of the relation's SQL
-([why](../language.md#mysql-relations-that-a-statement-reads-twice)): the
-additive `syntax` roles `copy_open` (`(`) and `copy_close` (`)`) around tokens
-that repeat those of the relation's CTE, each with its own range, then
-`copy_limit` (` LIMIT 18446744073709551615`) unless the CTE ends in a LIMIT or in
-`kept_apart`, and after the read's alias `copy_columns_open` (` (`), the CTE's
+A MySQL project that reads more than once a relation that MySQL stores in one
+temporary table writes each read as a SELECT of all rows of the relation's CTE
+([why](../language.md#mysql-relations-that-a-statement-reads-twice)): the additive
+`syntax` roles `shared_open` (`(SELECT * FROM `) and `shared_close`
+(` LIMIT 18446744073709551615)`) around the name of the CTE. A relation that MySQL
+would merge and that picks among tied rows then ends in `every_row`; a `limit` or a window
+whose order holds a whole `unique` key of its source has no ties. Where only
+`kept_apart`, or an `every_row` in its place, keeps MySQL from merging a relation, up
+to 61 reads of it are copies of the relation's SQL, unless that SQL holds a parameter, a
+`limit` or a window that picks among tied rows: the additive `syntax` roles `copy_open` (`(`) and
+`copy_close` (`)`) around tokens that repeat those of the relation's CTE, each with
+its own range, and after the read's alias `copy_columns_open` (` (`), the CTE's
 `terminal_column` tokens and `copy_columns_close` (`)`). The CTE stays in the
 `WITH` list.
 

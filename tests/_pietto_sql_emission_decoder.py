@@ -367,7 +367,7 @@ class _FixedDecoder(
         self.specialized = [False]
         self.call_argument_depth = [0]
         self.any_frames: list[dict[str, Any]] = []
-        # The existence and membership tests read as compared with 1; each condition with
+        # The existence and membership tests read as compared with 0; each condition with
         # its tests, those compared, its CTE and whether an outer JOIN's ON holds it.
         self.compared_tests: list[dict[str, Any]] = []
         # The tests being read, each with the number of `any` frames open before it, the
@@ -568,7 +568,7 @@ class _FixedDecoder(
                 == self.rule_compared(
                     self.tests, self.held or self.cte in self.extended, self.place
                 ),
-                "tests compare with 1 exactly inside a MySQL outer JOIN, beside a semijoin "
+                "tests compare with 0 exactly inside a MySQL outer JOIN, beside a semijoin "
                 "or over rows that MySQL stores for each tested row",
             )
         misread = (
@@ -583,7 +583,8 @@ class _FixedDecoder(
             self.kept_relations()
         _need(
             not any(body.get("every_row") for body in self.row_bodies),
-            "a relation keeps every row by a LIMIT only for an outer JOIN or a LATERAL table",
+            "a relation keeps every row by a LIMIT only for an outer JOIN, a LATERAL table or two "
+            "reads",
         )
         _need(
             not any(body.get("kept_apart") for body in self.row_bodies),
@@ -1087,8 +1088,19 @@ class _FixedDecoder(
         )
 
     def read_cte(self, role, subject=None):
-        """A read of a CTE by its name, or on MySQL by a copy of its SQL that stands where
-        the name would: the name, and whether it was a copy."""
+        """A read of a CTE by its name, or on MySQL by a SELECT of all its rows or a copy
+        of its SQL that stands where the name would: the name, and whether it was a copy."""
+        if self.peek() == "shared_open":
+            block = self.lexical[self.cursor][0]["subject"]
+            self.take("syntax", "shared_open", "(SELECT * FROM ", block)
+            name = self.take("identifier", role)[1]
+            self.take("syntax", "shared_close", " LIMIT 18446744073709551615)", block)
+            _need(
+                self.family == "mysql"
+                and any(c[0] == block and c[1] == name for c in self.cte_copies),
+                "all rows of an emitted CTE",
+            )
+            return name, False
         if self.peek() != "copy_open":
             return self.take("identifier", role, subject=subject)[1], False
         block = self.lexical[self.cursor][0]["subject"]
@@ -1097,10 +1109,6 @@ class _FixedDecoder(
         _, name, tokens, ranges, _ = copy[0]
         self.take("syntax", "copy_open", "(", block)
         self.repeated_tokens(tokens, ranges)
-        # A copy ends in a LIMIT, so that MySQL pushes no reader's condition into it, but one
-        # that only a LATERAL table keeps apart.
-        if tokens[-1][0]["role"] not in {"every_row", "kept_apart", "limit_value"}:
-            self.take("syntax", "copy_limit", " LIMIT 18446744073709551615", block)
         self.take("syntax", "copy_close", ")", block)
         return name, True
 
@@ -1113,8 +1121,8 @@ class _FixedDecoder(
             self.take("syntax", "copy_columns_close", ")", block)
 
     def copy_of(self, producer):
-        """The CTE that a copy at the cursor repeats, by the copy's block."""
-        if self.peek() != "copy_open":
+        """The CTE that a copy or a SELECT of all its rows at the cursor reads, by its block."""
+        if self.peek() not in {"copy_open", "shared_open"}:
             return None
         block = self.lexical[self.cursor][0]["subject"]
         return next(

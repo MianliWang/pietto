@@ -252,14 +252,14 @@ impl RowBytes<'_> {
             self.outer = inside;
             return self.lateral_row(unit);
         };
-        // A semi JOIN that reads no column of the left input compares with 1 as in
+        // A semi JOIN that reads no column of the left input compares with 0 as in
         // `condition`.
         let outer = std::mem::take(&mut self.outer);
         let rowless = self.family == "mysql" && reads_no_left(unit);
         let (open, close) = match (membership, outer || membership == "exists" && rowless) {
-            ("exists", true) => (" WHERE (EXISTS (", ") = 1)"),
+            ("exists", true) => (" WHERE (EXISTS (", ") <> 0)"),
             ("exists", false) => (" WHERE EXISTS (", ")"),
-            (_, true) => (" WHERE NOT (EXISTS (", ") = 1)"),
+            (_, true) => (" WHERE NOT (EXISTS (", ") <> 0)"),
             (_, false) => (" WHERE NOT EXISTS (", ")"),
         };
         self.syn("membership_open", &reference, open)?;

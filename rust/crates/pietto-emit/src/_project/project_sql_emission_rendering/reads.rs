@@ -4,7 +4,7 @@ use super::*;
 use pietto_semantic::semantic::decimal_types::DecimalType;
 
 impl<'a> _Writer<'a> {
-    /// py: line 379: `EXISTS (SELECT 1 FROM <producer> AS <alias>)`, `(EXISTS (...) = 1)` when
+    /// py: line 379: `EXISTS (SELECT 1 FROM <producer> AS <alias>)`, `(EXISTS (...) <> 0)` when
     /// `compared`, or, for a scalar read, `(SELECT <alias>.<column> FROM <producer> AS <alias>)`.
     pub fn block_read(&mut self, value: &SQLBlockRead, alias: &str) -> Raises<()> {
         let start = self.offset;
@@ -43,7 +43,7 @@ impl<'a> _Writer<'a> {
             self.condition(predicate, alias, Place::Test)?;
             self.place = place;
         }
-        let close = if compared { ") = 1)" } else { ")" };
+        let close = if compared { ") <> 0)" } else { ")" };
         self.syntax(close, &format!("{kind}_close"), &reference)?;
         self.enclose(kind, &reference, start);
         Ok(())
@@ -126,7 +126,7 @@ impl<'a> _Writer<'a> {
             .map_err(|_| unrenderable("membership types"))
     }
 
-    /// py: line 424: `(<v> [NOT] IN (SELECT <e>.<c> FROM <producer> AS <e>))`, in `(... = 1)` when
+    /// py: line 424: `(<v> [NOT] IN (SELECT <e>.<c> FROM <producer> AS <e>))`, in `(... <> 0)` when
     /// `compared`; the producer is a top-level CTE, a qualified source or a capturing let's
     /// inline chain.
     pub(super) fn block_membership(&mut self, value: &SQLBlockRead, alias: &str) -> Raises<()> {
@@ -165,7 +165,7 @@ impl<'a> _Writer<'a> {
         self.canonical_zero(zeroed, &reference)?;
         self.syntax(" FROM ", "in_from", &reference)?;
         self.block_producer(target, "in", &use_ref)?;
-        let close = if compared { ")) = 1)" } else { "))" };
+        let close = if compared { ")) <> 0)" } else { "))" };
         self.syntax(close, "in_close", &reference)?;
         self.enclose("relation_membership", &reference, start);
         Ok(())

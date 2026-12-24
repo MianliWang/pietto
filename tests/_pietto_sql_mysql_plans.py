@@ -83,6 +83,8 @@ class _Statement:
         # The tests of the filters, and all: a filter may read a column that holds one.
         self.tests = [_Tests(), _Tests()]
         self.filtering = self.deep = False
+        # What follows the last EXISTS or IN over a query, with its parentheses.
+        self.asked = 0
         self.relations: dict[str, dict[str, _Column]] = {}
         self.scope: list[tuple[str, frozenset[int] | dict[str, _Column]]] = []
         self.query(0, len(found))
@@ -191,7 +193,12 @@ class _Statement:
         items: dict[str, _Column] = {}
         kept = start > at + 1 or bool({name for name, *_ in parts} & {"GROUP", "LIMIT"})
         for name, first, stop in parts:
-            if name in {"ITEMS", "ORDER"}:
+            if name == "ITEMS" and words[first:stop] == ["*"]:
+                # All rows of a relation that MySQL keeps: a table of its own.
+                relation = self.scope[-1][1]
+                assert isinstance(relation, dict)
+                items = {key: _Column(test=it.test) for key, it in relation.items()}
+            elif name in {"ITEMS", "ORDER"}:
                 while first < stop:
                     comma = self.cut(first, stop, ",")
                     alias = self.cut(first, comma, "AS")
@@ -356,12 +363,16 @@ class _Statement:
                 whole = _join(whole, _Column(frozenset(around)))
                 self.read |= before
                 after = self.after(at)
+                if words[at - 1] in {"EXISTS", "IN"}:
+                    self.asked = after
             elif word == "(":
                 after = self.after(at)
                 inside = self.expression(
                     at + 1, after - 1, negated, self.kinds[at - 1] != "call"
                 )
                 whole = _join(whole, inside)
+                if self.asked == after - 1:
+                    self.asked = after
             elif word == "NOT":
                 uneven |= under
                 operand = self.ends.get(after, after + 1)
@@ -373,7 +384,8 @@ class _Statement:
             elif word in {"OR", "AND"}:
                 uneven |= word == "OR" or under
                 test |= word == "OR" or under
-            elif word in {"=", "<=>"}:
+            elif word in {"=", "<=>"} or word == "<>" and at == self.asked:
+                # `EXISTS (...) <> 0` tests no column but as `= 1` does.
                 points, test, uneven = points + 2, True, uneven or under
             elif word == "<>":
                 points += 2 * under

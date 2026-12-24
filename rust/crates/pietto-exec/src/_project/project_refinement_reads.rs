@@ -11,7 +11,7 @@
 //! - where a recursive member reads a merged relation with JOINs or tests, MySQL runs them again
 //!   in each round and can lose or repeat rows, so that relation ends in a LIMIT as well;
 //! - where a test reads no field of the tested row, MySQL can drop the filter of a test beside
-//!   it, so such a test is compared with 1, which MySQL computes once;
+//!   it, so such a test is compared with 0, which MySQL computes once;
 //! - where a statement reads a stored relation twice, MySQL can lose the rows of the second read,
 //!   fail (errors 1112, 1114 and 1146) or end the server, so each read has its own.
 //!
@@ -216,7 +216,7 @@ fn settled(mut statement: Statement) -> Statement {
     }
 }
 
-/// `query` with each test of a WHERE that reads no field of the tested row compared with 1.
+/// `query` with each test of a WHERE that reads no field of the tested row compared with 0.
 fn compared(query: &SelectOrSetQuery) -> SelectOrSetQuery {
     fn condition(item: &Arc<Expr>) -> Arc<Expr> {
         match (item.kind.as_str(), item.args.as_slice()) {
@@ -228,7 +228,7 @@ fn compared(query: &SelectOrSetQuery) -> SelectOrSetQuery {
                 Expr::new("and", args.collect())
             }
             ("exists", [Arg::Query(SelectOrSetQuery::Select(test))]) if rowless(test) => {
-                Expr::new("=", vec![Arg::Expr(item.clone()), Arg::Expr(integer(1))])
+                Expr::new("<>", vec![Arg::Expr(item.clone()), Arg::Expr(integer(0))])
             }
             _ => item.clone(),
         }
@@ -765,7 +765,7 @@ mod tests {
     }
 
     #[test]
-    fn a_test_that_reads_no_tested_row_is_compared_with_1() {
+    fn a_test_that_reads_no_tested_row_is_compared_with_0() {
         let test = |alias: &str| {
             let condition = Expr::new(
                 "=",
@@ -777,7 +777,7 @@ mod tests {
             };
             Expr::new("exists", vec![Arg::Query(select(test))])
         };
-        let one = |test| Expr::new("=", vec![Arg::Expr(test), Arg::Expr(integer(1))]);
+        let once = |test| Expr::new("<>", vec![Arg::Expr(test), Arg::Expr(integer(0))]);
         // The tested row is `t`'s; a test that must not hold is no semijoin.
         let not = Expr::new("not", vec![Arg::Expr(test("r"))]);
         let tests = |first| {
@@ -790,7 +790,7 @@ mod tests {
         };
         assert!(!mysql_reads_hold(&tests(test("r"))));
         let done = mysql_reads(tests(test("r")), 1000);
-        assert_eq!(done, Ok(tests(one(test("r")))));
+        assert_eq!(done, Ok(tests(once(test("r")))));
         assert!(done.is_ok_and(|done| mysql_reads_hold(&done)));
     }
 

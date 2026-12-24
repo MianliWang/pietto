@@ -736,6 +736,7 @@ def case_names(target: str) -> tuple[tuple[str, str], ...]:
                 ("values_only", "empty"),
                 ("values_only", "nulls"),
                 ("values_only", "derived"),
+                ("values_only", "tied_twice"),
             )
         )
     return (
@@ -1408,6 +1409,7 @@ def expected(target: str, case: str, variant: str, columns: list[dict]) -> tuple
             "empty": ([], False),
             "nulls": ([(None, None, None, None)], False),
             "derived": ([(-(2**63), "左"), (2**63 - 1, "右")], True),
+            "tied_twice": ([(n, True) for n in range(24) if n % 5 % 2], False),
         }[variant]
 
     if case == "documents":
@@ -1666,9 +1668,11 @@ def expected(target: str, case: str, variant: str, columns: list[dict]) -> tuple
         )
         return rows, True
     if case == "R2_repeated":
-        if target != "postgres":
-            raise ValueError("MySQL refuses R2_repeated (PIE-B1003): no result rows")
-        rows = [(0, 1, DEFAULT), (BIG, 2, 0)]
+        rows = (
+            [(0, 1, DEFAULT), (BIG, 2, 0)]
+            if target == "postgres"
+            else [(1, 1, DEFAULT), (0, 2, 1)]
+        )
         return rows + rows, False
     if case == "R2_seven":
         precision, state = variant.split("_")
@@ -1705,6 +1709,8 @@ def expected_schema(case: str, variant: str, columns: list[dict]) -> list[list[A
     if case == "values_only":
         if variant == "derived":
             return [["id", "int64", False], ["label", "string", False]]
+        if variant == "tied_twice":
+            return [["id", "int64", False], ["same", "bool", True]]
         return [
             ["id", "int64", variant == "nulls"],
             ["label", "string", True],
@@ -1950,10 +1956,7 @@ def judge_target(target: str, facts: dict) -> dict[str, Any]:
             continue
         compiled = fact["compile"]
         want = (
-            # MySQL refuses a second read of a relation that picks among tied rows.
-            "BLOCKED"
-            if (case, variant, target) == ("R2_repeated", "tied_limit", "mysql")
-            else "VERIFIED"
+            "VERIFIED"
             if case.startswith("R2_")
             or case
             in {

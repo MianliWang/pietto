@@ -330,7 +330,7 @@ impl JoinCount<'_> {
             return NO_JOINS;
         };
         let read = (inputs.iter()).fold(NO_JOINS, |joins, input| both(joins, self.producer(input)));
-        // Inside an outer JOIN each test compares with 1, so MySQL makes no JOIN of it.
+        // Inside an outer JOIN each test compares with 0, so MySQL makes no JOIN of it.
         let bare = !self.nullable.contains(unit);
         let own = match unit {
             Unit::Join(join) if join.membership.is_none() => {
@@ -418,7 +418,7 @@ pub(super) fn where_place(body: &RowBody) -> Place {
 }
 
 /// The tests of a condition that MySQL would make semijoins or antijoins, as `semijoins` gives
-/// them: those that compare with 1, so that it makes none, and the others. Beside a semijoin of a
+/// them: those that compare with 0, so that it makes none, and the others. Beside a semijoin of a
 /// test that reads no outer row, MySQL 8.4 loses the conditions of other semijoins; and where it
 /// runs an antijoin beside a semijoin once per outer row, it `misruns` them. `stored_each_row` has
 /// its own reason.
@@ -504,7 +504,7 @@ fn rerun_relations(
         }
         let right = &join.inputs.1.producer;
         if join.membership.is_some() && !rowless(join) {
-            // Also where it compares with 1: the tests inside it are semijoins still.
+            // Also where it compares with 0: the tests inside it are semijoins still.
             rerun(right, join.predicate.as_ref(), Place::Rerun);
         } else if lateral_body(join).is_some() {
             rerun(right, None, Place::Once);
@@ -927,11 +927,6 @@ fn read_columns(value: &RowValue) -> Vec<ReadColumn> {
     found
 }
 
-/// Blocker details of `mysql_repeated_read`.
-pub const MYSQL_STORED_READ_TWICE: &str = "relation_read_limit_exceeded";
-pub const MYSQL_EVERY_ROW_READ_TWICE: &str = "outer_relation_read_limit_exceeded";
-pub const MYSQL_JOIN_CHAIN_READ_LIMIT: &str = "outer_join_chain_read_limit_exceeded";
-
 /// Whether MySQL stores a CTE unit in a temporary table instead of merging it into its readers:
 /// None when it merges it, else whether the table can hold more than one row. `limited` is a
 /// unit that ends in `every_row` or `kept_apart`.
@@ -1013,14 +1008,17 @@ pub(super) fn keeps(input: &Producer, readers: &HashSet<Unit>, limited: &HashSet
 
 /// What a MySQL statement's tokens say of its CTEs: the CTEs that each body reads, by name or
 /// by a copy of its SQL, the final body last; the CTEs that end in `every_row` or `kept_apart`;
-/// the CTEs whose SQL stands in a copy; the bodies that hold a parameter; and those that pick
-/// among tied rows.
+/// the CTEs whose SQL stands in a copy, and those whose rows a read selects by name; the bodies that
+/// hold a parameter; and those that pick among tied rows, with those whose picks a second
+/// computation could change, as not each is a `settled_limit` or a `settled_window`.
 struct Reads {
     reads: Vec<Vec<usize>>,
     limited: HashSet<usize>,
     copied: HashSet<usize>,
+    shared: HashSet<usize>,
     parameters: HashSet<usize>,
     tied: HashSet<usize>,
+    unsettled: HashSet<usize>,
 }
 
 /// The window functions whose values depend on the order of tied rows: two computations of a
@@ -1035,7 +1033,12 @@ pub const MYSQL_TIED_WINDOWS: &[&str] = &[
     "NTH_VALUE(",
 ];
 
-fn reads_of(ctes: &[Unit], sql: &[u8], events: &[Arc<RenderingEvent>]) -> Reads {
+fn reads_of(
+    ctes: &[Unit],
+    sql: &[u8],
+    events: &[Arc<RenderingEvent>],
+    settled: &HashSet<Subject>,
+) -> Reads {
     let names: HashMap<&str, usize> = (ctes.iter().enumerate())
         .filter_map(|(i, unit)| Some((unit.symbol()?.name.as_str(), i)))
         .collect();
@@ -1050,8 +1053,10 @@ fn reads_of(ctes: &[Unit], sql: &[u8], events: &[Arc<RenderingEvent>]) -> Reads 
         reads: vec![Vec::new(); last + 1],
         limited: HashSet::new(),
         copied: HashSet::new(),
+        shared: HashSet::new(),
         parameters: HashSet::new(),
         tied: HashSet::new(),
+        unsettled: HashSet::new(),
     };
     let text = |event: &RenderingEvent| sql.get(event.start as usize..event.end as usize);
     let (mut body, mut previous) = (last, "");
@@ -1071,6 +1076,9 @@ fn reads_of(ctes: &[Unit], sql: &[u8], events: &[Arc<RenderingEvent>]) -> Reads 
             }
             role if event.kind == "identifier" && role.ends_with("_reference") => {
                 found.reads[body].extend(named(event));
+                if previous == "shared_open" {
+                    found.shared.extend(named(event));
+                }
             }
             _ if event.kind == "parameter" => {
                 found.parameters.insert(body);
@@ -1078,6 +1086,9 @@ fn reads_of(ctes: &[Unit], sql: &[u8], events: &[Arc<RenderingEvent>]) -> Reads 
             // An authored LIMIT, a window over the order of tied rows or a frame that counts rows.
             "limit" => {
                 found.tied.insert(body);
+                if !settled.contains(&event.subject) {
+                    found.unsettled.insert(body);
+                }
             }
             "window_open" | "window_frame_unit"
                 if text(event).is_some_and(|t| {
@@ -1085,6 +1096,9 @@ fn reads_of(ctes: &[Unit], sql: &[u8], events: &[Arc<RenderingEvent>]) -> Reads 
                 }) =>
             {
                 found.tied.insert(body);
+                if !settled.contains(&event.subject) {
+                    found.unsettled.insert(body);
+                }
             }
             _ => {}
         }
@@ -1093,63 +1107,51 @@ fn reads_of(ctes: &[Unit], sql: &[u8], events: &[Arc<RenderingEvent>]) -> Reads 
     found
 }
 
-/// The CTEs that a body reads, at once or through the CTEs that it reads, and itself.
-fn reach(reads: &[Vec<usize>], from: usize) -> HashSet<usize> {
-    let (mut found, mut pending) = (HashSet::from([from]), vec![from]);
-    while let Some(body) = pending.pop() {
-        pending.extend(reads[body].iter().filter(|&&read| found.insert(read)));
-    }
-    found
-}
-
-/// The CTEs of a MySQL statement, written without copies, that the statement reads through
-/// copies of their SQL instead: each CTE that MySQL stores in one temporary table, which can
-/// hold more than one row, and that the statement reads twice once MySQL has merged the other
-/// CTEs into their readers (a read through a merged CTE counts once for each read of it). Once
-/// that table leaves memory MySQL 8.4.12 loses rows of the second read; two copies, which MySQL
-/// computes and stores apart, were right where it lost them. A copy's own reads count once for
-/// each copy, so the CTEs it reads may need copies too. Admitted, each measured right under
-/// every accelerant at about twice the time at most (files of the lane's evidence directory):
-/// two reads of a grouped, DISTINCT, windowed, set, VALUES, FULL JOIN or subquery-output
-/// relation, or of one with Pietto's LIMIT, as both arms of a FULL JOIN, a self JOIN, two set
-/// operands or two reads of a merged relation: r5/memmin-limit.json, r5/corpus-limit-*.jsonl;
-/// copies of copies: r5/memmin-limit.json (chain); the time: r5/cost-limit.json, r5/limit1.json.
-pub(super) fn mysql_copies(units: &[Unit], w: &_Writer<'_>) -> HashSet<Unit> {
+/// How a MySQL statement, written without these forms, reads the CTEs that it reads more than once
+/// and that MySQL stores in one temporary table, which can hold more than one row. The reads are
+/// counted once MySQL has merged the other CTEs into their readers: a read through a merged CTE
+/// counts once for each read of it. Once such a table leaves memory MySQL 8.4.12 loses rows of the
+/// later reads of its bare name.
+///
+/// First, the CTEs whose SQL stands in place of each read: those of `laterals_apart`, which MySQL
+/// would compute for each read that it merges, but for one whose copies could pick other tied rows
+/// or would repeat a parameter. A copy's own reads count once for each copy.
+///
+/// Then those that `unit_read` reads by name, so MySQL computes each once: every other one but
+/// MySQL's own INTERSECT and EXCEPT, which `mysql_repeated_read` refuses (b-tied/REPORT.md).
+///
+/// Last, the CTEs whose own SQL picks among tied rows and that MySQL would merge, so compute again
+/// for each read, with other rows (b-en7/REPORT-r2.md): each is to end in `every_row`, so that
+/// MySQL stores it. Not those whose every pick is settled: computed again they keep their rows, and
+/// stored they would take no condition of a reader.
+pub(super) fn mysql_copies(units: &[Unit], w: &_Writer<'_>) -> [HashSet<Unit>; 3] {
     let Some((_, ctes)) = units.split_last() else {
-        return HashSet::new();
+        return Default::default();
     };
-    let found = reads_of(ctes, &w.chunks, &w.events);
-    let stored = |i: usize| mysql_stored(&ctes[i], found.limited.contains(&i));
-    let copyable = |i: usize| {
-        // Two computations of a relation that picks among tied rows may pick other rows.
-        let tied = reach(&found.reads, i)
-            .iter()
-            .any(|j| found.tied.contains(j));
-        !tied
-            && match &ctes[i] {
-                // Copies of MySQL's own INTERSECT and EXCEPT lose rows too: r4-matrix-b.json.
-                Unit::Set(set) => set.kind == SetOperationKind::Union || sets::mysql_grouped(set),
-                // A placeholder binds one value once.
-                _ => !found.parameters.contains(&i),
-            }
-    };
-    let (mut times, mut copied) = (vec![0usize; ctes.len() + 1], HashSet::new());
+    let found = reads_of(ctes, &w.chunks, &w.events, &w.settled);
+    let mut times = vec![0usize; ctes.len() + 1];
+    let [mut copied, mut shared, mut kept] = <[HashSet<usize>; 3]>::default();
     times[ctes.len()] = 1;
     for reader in (0..=ctes.len()).rev() {
-        // Two copies cost about twice the shared table at most, three up to 3.3 times: r5/cost-limit.json.
-        // MySQL computes a relation of `laterals_apart` for each read that it merges anyway.
-        if reader < ctes.len()
-            && if w.apart.contains_key(&ctes[reader])
-                && mysql_stored(&ctes[reader], false).is_none()
-            {
-                (2..=COPIES).contains(&times[reader]) && !found.parameters.contains(&reader)
-            } else {
-                times[reader] == 2 && stored(reader) == Some(true) && copyable(reader)
-            }
-        {
-            copied.insert(reader);
+        let (unit, tied) = (ctes.get(reader), found.tied.contains(&reader));
+        let mut stored = unit.and_then(|unit| mysql_stored(unit, found.limited.contains(&reader)));
+        if stored.is_none() && found.unsettled.contains(&reader) && times[reader] > 1 {
+            kept.insert(reader);
+            stored = Some(true);
         }
-        let once = reader == ctes.len() || stored(reader).is_some() && !copied.contains(&reader);
+        if let Some(unit) = unit.filter(|_| stored == Some(true) && times[reader] > 1) {
+            if w.apart.contains_key(unit)
+                && mysql_stored(unit, false).is_none()
+                && times[reader] <= COPIES
+                && !tied
+                && !found.parameters.contains(&reader)
+            {
+                copied.insert(reader);
+            } else if !native_set(unit) {
+                shared.insert(reader);
+            }
+        }
+        let once = unit.is_none() || stored.is_some() && !copied.contains(&reader);
         let each = if once {
             times[reader].min(1)
         } else {
@@ -1159,57 +1161,43 @@ pub(super) fn mysql_copies(units: &[Unit], w: &_Writer<'_>) -> HashSet<Unit> {
             times[read] = (times[read] + each).min(COPIES + 1);
         }
     }
-    copied.into_iter().map(|i| ctes[i].clone()).collect()
+    [copied, shared, kept].map(|of| of.into_iter().map(|i| ctes[i].clone()).collect())
 }
 
-/// The first CTE of a MySQL statement that MySQL stores in one temporary table, which can hold
-/// more than one row, and that the statement reads more than once once MySQL has merged the
-/// other CTEs into their readers (a read through a merged CTE counts once for each read of it),
-/// with the blocker detail and the JOIN that reads it. Once that table leaves memory, MySQL
-/// 8.4.12 loses rows of such reads or fails (r4-memmin2.out, r4-corpus-*.jsonl, REPORT.md). A
-/// copy is a read where it stands, and a CTE that copies stand for is read nowhere else. A CTE
-/// that only `rerun_relations` keeps from a merge comes after the others.
+/// Whether a CTE is MySQL's own INTERSECT or EXCEPT: two copies of it lose rows as two reads of
+/// its name do (r4-matrix-b.json; EN-1, m1-matrix-P.md).
+fn native_set(unit: &Unit) -> bool {
+    matches!(unit, Unit::Set(set) if set.kind != SetOperationKind::Union && !sets::mysql_grouped(set))
+}
+
+/// Blocker detail of `mysql_repeated_read`.
+pub const MYSQL_STORED_READ_TWICE: &str = "relation_read_limit_exceeded";
+
+/// The first of MySQL's own INTERSECTs and EXCEPTs that a statement reads more than once, once
+/// MySQL has merged the other CTEs into their readers (`mysql_copies`), with the first JOIN that
+/// reads it. No form of two reads of it keeps every row. A copy is a read where it stands, and a
+/// CTE that copies stand for is read nowhere else.
 pub fn mysql_repeated_read(
-    ast: &Ast,
     units: &[Unit],
     rendered: &RenderedSQL,
-) -> Option<(Unit, &'static str, Option<Arc<JoinBody>>)> {
+) -> Option<(Unit, Option<Arc<JoinBody>>)> {
     let (_, ctes) = units.split_last()?;
-    let found = reads_of(ctes, &rendered.sql, &rendered.events);
-    let stored = |i: usize| mysql_stored(&ctes[i], found.limited.contains(&i));
+    let found = reads_of(ctes, &rendered.sql, &rendered.events, &HashSet::new());
+    let merged = |i: usize| mysql_stored(&ctes[i], found.limited.contains(&i)).is_none();
     // Readers follow what they read; two reads are enough to refuse.
     let mut times = vec![0usize; ctes.len() + 1];
     times[ctes.len()] = 1;
     for reader in (0..=ctes.len()).rev() {
         let each = if found.copied.contains(&reader) {
             0
-        } else if reader == ctes.len() || stored(reader).is_some() {
-            times[reader].min(1)
         } else {
-            times[reader]
+            times[reader].min(1 + usize::from(reader < ctes.len() && merged(reader)))
         };
         for &read in &found.reads[reader] {
             times[read] = (times[read] + each).min(2);
         }
     }
-    let repeated: Vec<usize> = (0..ctes.len())
-        .filter(|&i| times[i] > 1 && stored(i) == Some(true) && !found.copied.contains(&i))
-        .collect();
-    let first = *repeated.first()?;
-    let nullable = nullable_units(units);
-    let mut kept = kept_apart(ast, units, &nullable);
-    let rerun = rerun_relations(ast, units, &nullable, &kept);
-    // A CTE that needs the LIMIT for its JOINs needs it with a column that marks its rows too.
-    let mut only_rerun = |i: usize| {
-        let limited = kept.remove(&ctes[i]);
-        let found = rerun_relations(ast, units, &nullable, &kept).contains(&ctes[i]);
-        if limited {
-            kept.insert(ctes[i].clone());
-        }
-        found && mysql_stored(&ctes[i], false) != Some(true)
-    };
-    let other = repeated.iter().find(|&&i| !only_rerun(i));
-    let twice = *other.unwrap_or(&first);
+    let twice = (0..ctes.len()).find(|&i| times[i] > 1 && native_set(&ctes[i]))?;
     // The first JOIN that reads it, at once or through merged CTEs.
     let reaches = |reader: usize| {
         let mut pending = found.reads[reader].clone();
@@ -1217,7 +1205,7 @@ pub fn mysql_repeated_read(
             if read == twice {
                 return true;
             }
-            if stored(read).is_none() {
+            if merged(read) {
                 pending.extend(&found.reads[read]);
             }
         }
@@ -1227,14 +1215,27 @@ pub fn mysql_repeated_read(
         Unit::Join(join) if reaches(i) => Some(join.clone()),
         _ => None,
     });
-    let detail = if other.is_none() {
-        MYSQL_JOIN_CHAIN_READ_LIMIT
-    } else if kept.contains(&ctes[twice]) && !rerun.contains(&ctes[twice]) {
-        MYSQL_EVERY_ROW_READ_TWICE
-    } else {
-        MYSQL_STORED_READ_TWICE
+    Some((ctes[twice].clone(), join))
+}
+
+/// Whether a MySQL statement reads more than once by name a relation that no second computation can
+/// stand for, as it could give other rows or would repeat a parameter: one that picks among tied
+/// rows or holds a parameter, itself or in a relation of its own reads that MySQL stores.
+pub fn mysql_reads_once_computed(units: &[Unit], rendered: &RenderedSQL) -> bool {
+    let Some((_, ctes)) = units.split_last() else {
+        return false;
     };
-    Some((ctes[twice].clone(), detail, join))
+    let found = reads_of(ctes, &rendered.sql, &rendered.events, &HashSet::new());
+    let (mut seen, mut pending) = (found.shared.clone(), Vec::from_iter(&found.shared));
+    while let Some(&body) = pending.pop() {
+        let own = found.shared.contains(&body)
+            || mysql_stored(&ctes[body], found.limited.contains(&body)).is_some();
+        if found.tied.contains(&body) || own && found.parameters.contains(&body) {
+            return true;
+        }
+        pending.extend(found.reads[body].iter().filter(|&&read| seen.insert(read)));
+    }
+    false
 }
 
 /// What the NULL-extended inputs of a MySQL statement's JOINs need. MySQL computes a value of a
@@ -1243,12 +1244,14 @@ pub fn mysql_repeated_read(
 /// input that is NULL only for a missing row; the set holds the relations without such a column.
 /// Such a relation ends in a LIMIT, so MySQL stores it, and the map takes its outputs as stored,
 /// as it takes those of the other units that end in the same LIMIT (`unmerged_lets`,
-/// `rerun_relations`, `laterals_apart`), which the set holds too. The last map is `laterals_apart`.
+/// `rerun_relations`, `laterals_apart` and `kept`, the last of `mysql_copies`), which the set holds
+/// too. The last map is `laterals_apart`.
 #[allow(clippy::type_complexity)] // the three maps of a statement
 pub(super) fn null_extensions(
     ast: &Ast,
     units: &[Unit],
     merged: &HashSet<Unit>,
+    kept: &HashSet<Unit>,
 ) -> (
     HashMap<PlanRef, Arc<StageColumn>>,
     HashSet<Unit>,
@@ -1256,6 +1259,7 @@ pub(super) fn null_extensions(
 ) {
     let mut stored = kept_apart(ast, units, merged);
     stored.extend(rerun_relations(ast, units, merged, &stored));
+    stored.extend(kept.iter().cloned());
     let apart = laterals_apart(ast, units, merged, &stored);
     stored.extend(limited_units(&apart));
     let (markers, _) = extension_pass(ast, units, merged, &stored);

@@ -1030,4 +1030,24 @@ fn mysql_may_plan_a_table_again_and_intersect_its_indexes() {
         let sql = format!("WITH `c` AS ({relation}) SELECT 1 FROM `c` JOIN `r` ON {read}");
         assert_eq!(plans_again(sql.as_bytes()), again, "{sql}");
     }
+    // Each read of all its rows is a table by itself.
+    let kept = "WITH `c` AS (SELECT `k` AS `k`, COUNT(*) AS `n` FROM `t` GROUP BY `k`)";
+    let rows = "(SELECT * FROM `c` LIMIT 18446744073709551615)";
+    for (again, test) in [(true, "`x`.`n` > 2"), (false, "`y`.`n` > 2")] {
+        let on = format!("((`x`.`k` = `y`.`k`) AND (`x`.`n` = 3)) AND ({test})");
+        let sql = format!("{kept} SELECT 1 FROM {rows} AS `x` JOIN {rows} AS `y` ON {on}");
+        assert_eq!(plans_again(sql.as_bytes()), again, "{sql}");
+    }
+    // The comparison that keeps a test over a query apart from the others tests no column.
+    let exists = "EXISTS (SELECT 1 FROM `s` WHERE `t`.`id` = `s`.`k`)";
+    let within = "(`t`.`id` IN (SELECT `s`.`k` AS `k` FROM `s`))";
+    for (again, test) in [
+        (false, format!("{exists} = 1")),
+        (false, format!("{exists} <> 0")),
+        (false, format!("{within} <> 0")),
+        (true, "((`t`.`id` = 1) AND (`t`.`id` <> 0))".to_owned()),
+    ] {
+        let sql = format!("SELECT 1 FROM `r` JOIN `t` ON (`t`.`k` = `r`.`id`) AND ({test})");
+        assert_eq!(plans_again(sql.as_bytes()), again, "{sql}");
+    }
 }

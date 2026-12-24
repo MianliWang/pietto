@@ -38,16 +38,11 @@ reads a `let` with `capture` lines in a statement with a `?`; and a `/` with a
 `a / (b - n)` with a parameter `n`: name the operand first, in a `let` or, for a
 JOIN `on` or a `qualify`, in an earlier query or a `let` block.
 
-The guard writes an operand twice. An operand that reads a relation which picks
-among tied rows, such as `scalar top.m` where `top` has a `limit`, is therefore
+The guard writes an operand twice. An operand that reads an `intersect` or `except`
+whose rows hold no `Float` is therefore
 refused with PIE-B1003 `relation_read_limit_exceeded`, also for `%`, which
-took it. So is one that makes a third read of another relation that MySQL stores,
-such as a `select distinct` that a second output reads too or a `%` inside another
-one reads, or a second read of one whose SQL holds a bind-safe `?`; behind an outer
-JOIN the detail can be `outer_relation_read_limit_exceeded` or
-`outer_join_chain_read_limit_exceeded`. A `let` cannot hold a `scalar` read or an
-`in` of a relation, so for
-each of these refusals that such a read causes, select the read in a relation of
+took it: MySQL loses rows of a second read of such a set. A `let` cannot hold a
+`scalar` read or an `in` of a relation, so select the read in a relation of
 its own, without a parameter, and divide by the output.
 
 Each guard over the result of another multiplies what MySQL computes. A project
@@ -72,8 +67,7 @@ now `int_division_by_zero` on `postgres_rows`, `postgres_adbc`, `mysql_rows` and
 | `emit-sql --project`, MySQL, any other `Int` `/`, and `%` by a header parameter or `None` | BLOCKED PIE-B1003 | VERIFIED |
 | `emit-sql --project`, MySQL, `(a if a > 5 else None) % 2` with `--literal-policy bind-safe` | VERIFIED, NULL for a zero divisor | BLOCKED PIE-B1003 |
 | `emit-sql --project`, MySQL, `a % scalar r.m` of a `let` with `capture` lines, in a query with a parameter or a bind-safe `?` | VERIFIED, NULL for a zero divisor | BLOCKED PIE-B1003 `binary_operator_not_admitted` |
-| `emit-sql --project`, MySQL, `a % scalar top.m` over a relation with a `limit` | VERIFIED, NULL for a zero divisor | BLOCKED PIE-B1003 `relation_read_limit_exceeded` |
-| `emit-sql --project`, MySQL, `v = a % (n if b in tot else b)` beside `w = a in tot` over a `select distinct` | VERIFIED, NULL for a zero divisor | BLOCKED PIE-B1003 `relation_read_limit_exceeded` |
+| `emit-sql --project`, MySQL, `a % (n if b in both else b)` over an `intersect` `both` | VERIFIED, NULL for a zero divisor | BLOCKED PIE-B1003 `relation_read_limit_exceeded` |
 | `emit-sql --project`, DuckDB, `a / b` and `a % b` | BLOCKED PIE-B1003 | VERIFIED |
 | A bundle of a MySQL `100 / b` whose divisor or dividend is bound to a value that the old cell excluded | PIE-R1004 `slot_value_out_of_range` | runs |
 | `failure.detail` for an `Int` division by zero | `None` | `int_division_by_zero`, where only that failure is possible |

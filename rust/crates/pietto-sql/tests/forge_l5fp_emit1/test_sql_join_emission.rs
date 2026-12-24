@@ -476,10 +476,10 @@ fn test_pending_filters_enter_the_next_right_join_in_join_order() {
             if dialect == "mysql" {
                 // MySQL reads a semijoin or an antijoin in an outer JOIN's ON wrongly.
                 let test = format!("({HAS_ORDERS})");
-                expected = expected.replace(&test, &format!("({HAS_ORDERS} = 1)"));
+                expected = expected.replace(&test, &format!("({HAS_ORDERS} <> 0)"));
                 for anti in [HAS_NO_BIG_ORDERS.to_owned(), NO_SECOND_ORDER.to_owned()] {
                     let exists = anti.strip_prefix("NOT ").expect("an antijoin");
-                    expected = expected.replace(&anti, &format!("NOT ({exists} = 1)"));
+                    expected = expected.replace(&anti, &format!("NOT ({exists} <> 0)"));
                 }
             }
             assert_eq!(

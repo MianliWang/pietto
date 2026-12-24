@@ -90,7 +90,7 @@ SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */
     `region`.`label` AS `region_label`,
     `customers`.`id` AS `customer_id`
 FROM `shop`.`customers` AS `customers`
-RIGHT JOIN `shop`.`regions` AS `region` ON (`customers`.`region_id` = `region`.`id`) AND (EXISTS (SELECT 1 FROM `shop`.`orders` AS `_pietto_any_1` WHERE `customers`.`id` = `_pietto_any_1`.`customer_id`) = 1);
+RIGHT JOIN `shop`.`regions` AS `region` ON (`customers`.`region_id` = `region`.`id`) AND (EXISTS (SELECT 1 FROM `shop`.`orders` AS `_pietto_any_1` WHERE `customers`.`id` = `_pietto_any_1`.`customer_id`) <> 0);
 
 -- customer_peers
 SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */

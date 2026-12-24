@@ -27,7 +27,7 @@ impl RowBytes<'_> {
         };
         let use_ref = sub(&target.r#use.r#ref());
         let (open, close) = if self.compares(value) {
-            ("((", ")) = 1)")
+            ("((", ")) <> 0)")
         } else {
             ("(", "))")
         };
@@ -225,7 +225,7 @@ impl RowBytes<'_> {
             "exists" => {
                 let mut open = "EXISTS (";
                 if self.compares(value) {
-                    (open, close) = ("(EXISTS (", ") = 1)");
+                    (open, close) = ("(EXISTS (", ") <> 0)");
                 }
                 self.syn("exists_open", &reference, open)?;
                 self.syn("exists_select", &reference, "SELECT ")?;

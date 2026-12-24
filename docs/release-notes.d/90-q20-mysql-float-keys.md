@@ -48,9 +48,8 @@ and one without an index 64 ms in place of 63 ms.
 In a single file, where two different `Float` keys of window partitions are the
 same constant or computed alike behind outer JOINs, MySQL would take one key
 for the other. A relation of such a key now ends with
-`LIMIT 18446744073709551615`, as for two such GROUP BY keys, and so it can no
-longer be read three times in one query
-(PIE-B1000; [Relations of a file on MySQL](../language.md#relations-of-a-file-on-mysql)).
+`LIMIT 18446744073709551615`, as for two such GROUP BY keys
+([Relations of a file on MySQL](../language.md#relations-of-a-file-on-mysql)).
 One key that several windows share needs no such line.
 
 **This also repairs wrong rows in a single file on MySQL, for keys of every
@@ -74,8 +73,7 @@ return other rows:
   JOIN leaves out, such as a constant, where an `any` over the relation of the
   JOIN reads that column in a way that MySQL misreads.
 
-Such a relation, too, can no longer be read three times in one query
-(PIE-B1000). MySQL computes it as a whole, also in some queries of these shapes
+MySQL computes such a relation as a whole, also in some queries of these shapes
 that it answered right before.
 
 ### A project refuses an ambiguous name in a window over joined groups

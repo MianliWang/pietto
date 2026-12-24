@@ -5,8 +5,8 @@
 //! (dropped, duplicated, swapped with the next). Fixture: `tools/emit3/dump_verification_mutants.py`
 //! (oracle 191f0eed), which also holds the mutant positions this file rebuilds. The queries of
 //! `O_result_sharing/order_limit_self_join` and `S_set_boundaries/distinct_operand`, which read a
-//! relation that MySQL stores twice, are dropped from it by hand: MySQL refuses the first, and the
-//! second now reads a copy of that relation for each read, which the oracle's mutants do not hold.
+//! relation that MySQL stores twice, are dropped from it by hand: each read now selects all rows of
+//! that relation by its name, which the oracle's mutants do not hold.
 //! Last, the spaces that keep MySQL from binding one value for another, against the writer's and
 //! mutants.
 
@@ -14,7 +14,6 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use pietto_ast::ast_nodes::Ast;
 use pietto_emit::_project::project_sql_emission::{
     EmissionArtifact, EmissionArtifactBase, EmissionOutcome,
 };
@@ -435,7 +434,7 @@ fn row_verifier_refuses_a_bare_existence_test_in_a_mysql_outer_join() {
         "query result:\n    from rows\n    let o = others\n    left join o on o.id == rows.id and any(e.id == o.id for e in rows)\n    select id = rows.id, other = o.id\n",
     );
     let edits = [
-        ("exists_close", "exists_close", ") = 1)", ")"),
+        ("exists_close", "exists_close", ") <> 0)", ")"),
         ("exists_open", "exists_open", "(EXISTS (", "EXISTS ("),
     ];
     assert!(!verifies_edited(&*artifact, &edits));
@@ -484,7 +483,7 @@ fn row_verifier_refuses_a_bare_membership_test_in_rows_that_mysql_stores_for_eac
         "query result:\n    let last:\n        capture rows\n        from others\n        where others.key == rows.id\n        select id\n        order by id desc\n        limit 1\n    from rows\n    where id in last\n    select id\n",
     );
     let edits = [
-        ("in_close", "in_close", ")) = 1)", "))"),
+        ("in_close", "in_close", ")) <> 0)", "))"),
         ("in_open", "in_open", "((", "("),
     ];
     assert!(!verifies_edited(&*artifact, &edits));
@@ -612,11 +611,11 @@ fn row_verifier_refuses_a_mysql_lpad_in_another_form() {
     }
 }
 
-/// A MySQL statement whose FULL JOIN reads a grouped relation twice, which MySQL keeps in one
-/// temporary table, reads two copies of its SQL; read once it reads the CTE by name. The verifier
-/// refuses the two reads without copies and a copy that one read does not need, each where the
-/// renderer's own refusal is patched away, and a third read is refused before the verification and
-/// by the verifier on its own.
+/// A MySQL statement that reads more than once a relation which MySQL keeps in one temporary table
+/// reads it by its name, each time in a SELECT of all its rows; one that MySQL would merge and that
+/// picks among tied rows ends in a LIMIT besides. The verifier refuses the bare name, that relation
+/// without its LIMIT, and a copy, a LIMIT or a SELECT that the statement does not need. A second read
+/// of MySQL's own INTERSECT is refused before the verification, and by the verifier on its own.
 #[test]
 fn row_verifier_refuses_a_stored_relation_read_twice() {
     use pietto_emit::_project::forge_hooks::patch;
@@ -624,50 +623,73 @@ fn row_verifier_refuses_a_stored_relation_read_twice() {
     use pietto_emit::_project::project_sql_emission_joins::JoinBody;
     use pietto_emit::_project::project_sql_emission_rendering::_Writer;
     use std::collections::HashSet;
-    type Repeated =
-        fn(&Ast, &[Unit], &RenderedSQL) -> Option<(Unit, &'static str, Option<Arc<JoinBody>>)>;
-    type Copies = for<'b> fn(&[Unit], &_Writer<'b>) -> HashSet<Unit>;
-    let body = |joins: &str| {
+    type Repeated = fn(&[Unit], &RenderedSQL) -> Option<(Unit, Option<Arc<JoinBody>>)>;
+    type Copies = for<'b> fn(&[Unit], &_Writer<'b>) -> [HashSet<Unit>; 3];
+    let of = |totals: &str, joins: &str| {
         format!(
-            "table totals:\n    from others\n    group by key\n    select key, n = count()\nquery result:\n    from rows\n    let t = totals\n{joins}    select id = rows.id, n = t.n\n"
+            "table totals:\n    from others\n{totals}query result:\n    from rows\n    let t = totals\n{joins}    select id = rows.id, n = t.n\n"
         )
     };
-    let (once, twice) = (
-        "    left join t on t.key == rows.id\n",
-        "    full join t on t.key == rows.id\n",
-    );
+    let grouped = |joins: &str| of("    group by key\n    select key, n = count()\n", joins);
+    let tied = |joins: &str| of("    select key, n = id\n    limit 3\n", joins);
+    // MySQL merges a relation with a `sum` window, whose windows stand in a derived table.
+    let merged = |joins: &str| {
+        of(
+            "    select:\n        key\n        n = row_number() window(order by key)\n        s = sum(id) window(partition by key)\n",
+            joins,
+        )
+    };
+    let once = "    left join t on t.key == rows.id\n";
+    let twice = "    full join t on t.key == rows.id\n";
     let thrice = format!("{twice}    let u = totals\n    left join u on u.key == rows.key\n");
+    // Each relation: its reads by name in the text of two reads and of three. The FULL JOIN's arms
+    // read the projection of the grouped `totals`, which MySQL merges into each: the projection
+    // reads the grouped stage once, and MySQL reads that stage for each arm.
+    let reads = [once, twice, &thrice];
+    let programs = [
+        ("grouped", reads.map(grouped), [0, 1, 1]),
+        ("tied", reads.map(tied), [0, 2, 3]),
+        ("merged", reads.map(merged), [0, 1, 1]),
+    ];
+    for (name, bodies, counts) in programs {
+        for (body, count) in bodies.iter().zip(counts) {
+            let read = mysql_artifact(&format!("verification_{name}_{count}"), body);
+            assert_eq!(read.status, "VERIFIED", "{body}");
+            let base = (read.artifact.as_ref())
+                .and_then(|a| a.base())
+                .expect("VERIFIED");
+            let written = ["copy_open", "shared_open", "every_row"].map(|role| {
+                let opened = base.rendered.events.iter().filter(|e| e.role == role);
+                opened.count()
+            });
+            let whole = usize::from(name == "merged" && count > 0);
+            assert_eq!(written, [0, count, whole], "{body}");
+            let verdict =
+                |sql: &RenderedSQL| verify_row_bytes(&base.arena, &base.ast, sql).expect("verdict");
+            assert!(verdict(&reformed(&base.rendered, &[]).0));
+            let bare = [("shared_open", ""), ("shared_close", "")];
+            for (forms, tokens) in [(&bare[..], 2 * count), (&[("every_row", "")], whole)] {
+                let (bare, changed) = reformed(&base.rendered, forms);
+                assert_eq!((changed, verdict(&bare)), (tokens, tokens == 0), "{body}");
+            }
+        }
+    }
     let details = |outcome: &EmissionOutcome| {
         (outcome.blockers.iter())
             .map(|b| (b.code.clone(), b.detail.clone()))
             .collect::<Vec<_>>()
     };
-    let copies = |outcome: &EmissionOutcome| {
-        let base = outcome
-            .artifact
-            .as_ref()
-            .and_then(|a| a.base())
-            .expect("VERIFIED");
-        (base.rendered.events.iter())
-            .filter(|e| e.role == "copy_open")
-            .count()
-    };
-    let read = mysql_artifact("verification_read_once", &body(once));
-    assert_eq!((read.status.as_str(), copies(&read)), ("VERIFIED", 0));
-    // The FULL JOIN's arms read the projection of `totals`, which MySQL merges into each: the
-    // projection reads one copy of the grouped stage, and MySQL computes it for each arm.
-    let read = mysql_artifact("verification_read_twice", &body(twice));
-    assert_eq!((read.status.as_str(), copies(&read)), ("VERIFIED", 1));
+    let common = "table common:\n    intersect distinct:\n        from rows\n        from rows\nquery result:\n    from rows\n    let t = common\n    full join t on t.id == rows.id\n    select id = rows.id, n = t.key\n";
+    let read = mysql_artifact("verification_common_twice", common);
     let refusal = (
         "PIE-B1003".to_owned(),
         "relation_read_limit_exceeded".to_owned(),
     );
-    let read = mysql_artifact("verification_read_thrice", &body(&thrice));
     assert_eq!(
         (read.status.as_str(), details(&read)),
         ("BLOCKED", vec![refusal])
     );
-    let none: Repeated = |_, _, _| None;
+    let none: Repeated = |_, _| None;
     let _patch = patch("emission.mysql_repeated_read", none);
     let unverified = |directory: &str, body: &str| {
         let outcome = mysql_artifact(directory, body);
@@ -676,27 +698,34 @@ fn row_verifier_refuses_a_stored_relation_read_twice() {
                 .iter()
                 .all(|(code, _)| code == "PIE-B1008")
     };
-    assert!(unverified(
-        "verification_read_thrice_unrefused",
-        &body(&thrice)
-    ));
-    let shared: Copies = |_, _| HashSet::new();
+    assert!(unverified("verification_common_unrefused", common));
+    #[allow(clippy::mutable_key_type)] // plan objects hash by identity
+    fn stored(units: &[Unit]) -> HashSet<Unit> {
+        let stored = units.iter().filter(|unit| match unit {
+            Unit::Row(body) => body.aggregation.is_some() || body.window.is_some(),
+            Unit::Result(body) => body.limit.is_some(),
+            _ => false,
+        });
+        stored.cloned().collect()
+    }
+    let copied: Copies = |units, _| [stored(units), HashSet::new(), HashSet::new()];
+    let copied = patch("emission.mysql_copies", copied);
+    assert!(unverified("verification_grouped_copied", &grouped(twice)));
+    assert!(unverified("verification_tied_copied", &tied(twice)));
+    drop(copied);
+    let shared: Copies = |units, _| [HashSet::new(), stored(units), HashSet::new()];
     let shared = patch("emission.mysql_copies", shared);
-    assert!(unverified("verification_read_twice_shared", &body(twice)));
-    // Nor does one that MySQL computes once only for its JOINs.
-    assert!(unverified(
-        "verification_joins_read_twice_shared",
-        "table chained:\n    from rows\n    let x = rows\n    left join x on rows.id == 3\n    let o = others\n    inner join o on o.id == rows.id\n    select id = rows.id, xid = x.id\nquery result:\n    from rows\n    let c = chained\n    left join c on c.id == rows.key\n    let d = chained\n    left join d on d.id == rows.id\n    select id = rows.id, c = c.xid, d = d.xid\n"
-    ));
+    assert!(unverified("verification_grouped_shared", &grouped(once)));
     drop(shared);
-    let grouped: Copies = |units, _| {
-        (units.iter())
-            .filter(|unit| matches!(unit, Unit::Row(body) if body.aggregation.is_some()))
-            .cloned()
-            .collect()
+    // The writer asks again until the statement needs no more, so `kept` stands once.
+    let kept: Copies = |units, w| {
+        if (w.events.iter()).any(|event| event.role == "every_row") {
+            return Default::default();
+        }
+        [HashSet::new(), HashSet::new(), stored(units)]
     };
-    let _forced = patch("emission.mysql_copies", grouped);
-    assert!(unverified("verification_read_once_copied", &body(once)));
+    let _kept = patch("emission.mysql_copies", kept);
+    assert!(unverified("verification_merged_kept", &merged(once)));
 }
 
 /// A value that a MySQL outer JOIN NULL-extends verifies only as the renderer writes it: NULL by
@@ -888,7 +917,7 @@ fn refuses_rewritten_tokens(
 }
 
 const BARE: &[(&str, Option<&str>, &str)] = &[
-    ("exists_close", Some(") = 1)"), ")"),
+    ("exists_close", Some(") <> 0)"), ")"),
     ("exists_open", Some("(EXISTS ("), "EXISTS ("),
 ];
 
@@ -1804,7 +1833,7 @@ fn rewritten_site_role_admits_r1_and_refuses_every_forged_record() {
 
 /// The verifier of each statement form takes a MySQL statement only with its two switches pinned
 /// right after its own SELECT, not in one of a CTE's body: not without them, with another value,
-/// order or number of them, or with the hint twice.
+/// order or number of them, those of the other statements among them, or with the hint twice.
 #[test]
 fn verifiers_refuse_a_mysql_statement_with_another_hint() {
     const HINT: &str = "/*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ ";
@@ -1849,6 +1878,8 @@ fn verifiers_refuse_a_mysql_statement_with_another_hint() {
             "/*+ SET_VAR(optimizer_switch='derived_merge=off,firstmatch=on') */ ",
             "/*+ SET_VAR(optimizer_switch='firstmatch=on,derived_merge=on') */ ",
             "/*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on,semijoin=on') */ ",
+            "/*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on,derived_condition_pushdown=off') */ ",
+            "/*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on,duplicateweedout=off') */ ",
             "/*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */",
             "/* SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ ",
             &HINT.repeat(2),

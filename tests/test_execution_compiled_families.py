@@ -926,14 +926,20 @@ def _unopened(target, namespace):
 
 
 @pytest.mark.parametrize("policy", ("preserve", "bind-safe"))
-@pytest.mark.parametrize("form", ("intersect all a, b", "except all a, b, a"))
-def test_a_mysql_set_of_float_rows_loads_and_is_not_recovered(tmp_path, form, policy):
-    """No native qualification has run R2's own statement of such a set."""
+@pytest.mark.parametrize(
+    "form", ("intersect all a, b", "except all a, b, a", "union all top, top")
+)
+def test_a_mysql_form_that_r2_never_ran_loads_and_is_not_recovered(
+    tmp_path, form, policy
+):
+    """No native qualification has run R2's own statement of a set of Float rows, or of a
+    second read of a stored relation that picks among tied rows."""
     import _pietto_sql_emission as probe
 
     body = (
         "table a:\n    from rows\n    select r = ratio, k = id\n"
         "table b:\n    from rows\n    where id > 1\n    select r = ratio, k = id\n"
+        "table top:\n    from rows\n    select k = id\n    order by k\n    limit 2\n"
         f"query result:\n    {form}\n"
     )
     item = probe.parameterized_fixture("mysql", body)
@@ -944,6 +950,39 @@ def test_a_mysql_set_of_float_rows_loads_and_is_not_recovered(tmp_path, form, po
     _assert_order_unqualified(
         tmp_path, query, bundle, source, word="recovery_form_not_admitted"
     )
+
+
+@pytest.mark.parametrize("policy", ("preserve", "bind-safe"))
+@pytest.mark.parametrize(
+    "columns",
+    (
+        "group by id\n    select k = id, n = count()",
+        "select distinct:\n        k = id",
+        "select:\n        k = id\n        n = rank() window(order by id)",
+    ),
+    ids=("grouped", "distinct", "rank"),
+)
+def test_a_mysql_recovery_takes_a_second_read_that_picks_no_tied_rows(
+    tmp_path, columns, policy
+):
+    """The SQL reads such a relation by its name too, and any computation of it gives the
+    same rows."""
+    import _pietto_sql_emission as probe
+
+    item = probe.parameterized_fixture(
+        "mysql",
+        f"table top:\n    from rows\n    {columns}\n"
+        "query result:\n    union all top, top\n",
+    )
+    probe.write_case(tmp_path, item["source"])
+    (tmp_path / "contract.json").write_text(item["contract"], encoding="utf-8")
+    query, bundle = _assert_replays(tmp_path, "query", "result", policy)
+    assert query.emission is not None
+    assert "(SELECT * FROM " in json.loads(query.emission)["sql"]
+    source = json.loads(item["contract"])["sources"][0]
+    # Both calls go on to the workspace, which the request does not have.
+    with pytest.raises(AssertionError, match="PIE-R1009"):
+        _assert_order_unqualified(tmp_path, query, bundle, source, word="")
 
 
 @pytest.mark.parametrize("policy", ("preserve", "bind-safe"))
@@ -1408,6 +1447,40 @@ def test_a_group_over_a_join_compiles_a_let_that_reads_more_than_its_rows(
         probe.write_case(root, source)
         (root / "contract.json").write_text(item["contract"], encoding="utf-8")
         _assert_replays(root, "query", "result", policy, target)
+
+
+@pytest.mark.parametrize("policy", ("preserve", "bind-safe"))
+@pytest.mark.parametrize("order,stored", (("key, id", False), ("key", True)))
+@pytest.mark.parametrize("pick", ("limit", "window"))
+def test_a_repeated_read_that_may_pick_among_tied_rows_replays(
+    tmp_path, pick, order, stored, policy
+):
+    """The record of a source holds its `unique` keys: a loaded bundle finds as the
+    compiler did whether rows can tie at a let's `limit` or in a window."""
+    import _pietto_sql_emission as probe
+
+    relation = (
+        "    let recent:\n        capture lhs\n        from rhs\n"
+        "        where rhs.id >= lhs.id\n        select id, key\n"
+        f"        order by {order}\n        limit 1\n"
+        "    from lhs\n    let r = recent\n    cross join r\n"
+        "    select id = lhs.id, row = r.id\n"
+        if pick == "limit"
+        else f"    from lhs\n    select:\n        id\n        row = row_number() window(order by {order})\n"
+        "        total = sum(id) window(partition by key)\n"
+    )
+    item = probe.join_witness(
+        "mysql",
+        f"table latest:\n{relation}query result:\n    union all latest, latest\n",
+        policy="bind_safe_literals",
+    )
+    source = item["source"].replace("| None\n", "| None\n    row = unique(id)\n", 1)
+    probe.write_case(tmp_path, source)
+    (tmp_path / "contract.json").write_text(item["contract"], encoding="utf-8")
+    query, _ = _assert_replays(tmp_path, "query", "result", policy)
+    assert query.emission is not None
+    sql = json.loads(query.emission)["sql"]
+    assert (" LIMIT 18446744073709551615" in sql) == stored
 
 
 @pytest.mark.parametrize("test", ('d >= "2024-01-31"', "d == ts", "d in (d2, d)"))

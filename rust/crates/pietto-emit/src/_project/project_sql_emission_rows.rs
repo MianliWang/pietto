@@ -2753,8 +2753,7 @@ pub fn mysql_guarded_division(ast: &Ast, family: &str, operation: &SQLOperation)
 }
 
 /// Whether a MySQL value holds what a guard writes twice at most: an operation under a guard of
-/// its own, or a relation read, as MySQL computes each copy and a third read of a stored relation
-/// is refused (mysql_copies).
+/// its own, or a relation read, which MySQL computes for each copy.
 pub fn mysql_holds_guard(ast: &Ast, value: &RowValue) -> bool {
     value_nodes(value).iter().any(|node| match node {
         RowValue::SQLBlockRead(_) => true,

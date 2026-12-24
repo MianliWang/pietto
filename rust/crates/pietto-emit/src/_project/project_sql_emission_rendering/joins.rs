@@ -297,6 +297,6 @@ fn join_arm(w: &mut _Writer<'_>, unit: &Arc<JoinBody>, kind: AuthoredJoinKind) -
     (w.place.read, w.place.own) = (true, Some(right.symbol.clone()));
     _join_condition(w, unit)?;
     (w.place.read, w.place.own) = (false, None);
-    let close = if compared { ") = 1)" } else { ")" };
+    let close = if compared { ") <> 0)" } else { ")" };
     w.syntax(close, "membership_close", &reference)
 }

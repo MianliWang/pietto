@@ -17,12 +17,6 @@ fn test_joint_and_repeated_sources_have_complete_independent_rules() {
     for target in ["postgres", "mysql"] {
         for (case, variant) in [("R2_mixed", "joint"), ("R2_repeated", "tied_limit")] {
             let key = format!("assurance/{case}/{variant}/{target}");
-            if target == "mysql" && case == "R2_repeated" {
-                // MySQL refuses the UNION ALL that reads twice its limited relation, which picks
-                // among tied rows.
-                assert_eq!(super::common::built(&key).status, "BLOCKED");
-                continue;
-            }
             let (artifact, query) = refined_of(&key, 2);
             let native = render_of(&query.statement, &artifact);
             verify_native(&native, &query, None, None, None).expect("verify_native");

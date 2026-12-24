@@ -184,10 +184,10 @@ pub fn render_join_sql(
                 render_conjunction_sql(&conjuncts)
             );
             pending.push(match (outer, kind) {
-                (true, JoinKindIR::Semi) => format!("EXISTS {test} = 1"),
-                (true, _) => format!("NOT (EXISTS {test} = 1)"),
+                (true, JoinKindIR::Semi) => format!("EXISTS {test} <> 0"),
+                (true, _) => format!("NOT (EXISTS {test} <> 0)"),
                 (false, JoinKindIR::Semi) if !target.native_full && rowless => {
-                    format!("EXISTS {test} = 1")
+                    format!("EXISTS {test} <> 0")
                 }
                 (false, _) => format!("{keyword} {test}"),
             });
@@ -354,7 +354,7 @@ fn conjunct_tests(condition: &ExpressionIR) -> Vec<(&Arc<ExistsIR>, bool)> {
     found
 }
 
-/// Which `conjunct_tests` of a condition outside an outer JOIN compare with 1, so that MySQL joins
+/// Which `conjunct_tests` of a condition outside an outer JOIN compare with 0, so that MySQL joins
 /// them not: a semijoin that reads no outer row, but in an `any`, and an antijoin beside another
 /// semijoin where MySQL may run the two once per outer row.
 fn compares(condition: &ExpressionIR, of: ConditionOf) -> impl Fn(&ExistsIR, bool) -> bool {
@@ -372,7 +372,7 @@ pub fn joined_tests(condition: &ExpressionIR, of: ConditionOf) -> Vec<(&Arc<Exis
     found
 }
 
-/// A MySQL condition with `= 1` after each existence test that MySQL would join inside an outer
+/// A MySQL condition with `<> 0` after each existence test that MySQL would join inside an outer
 /// JOIN, and after each other one that `compares`. Inside an outer JOIN MySQL 8.4 loses the other
 /// conditions of a semijoin, repeats the rows that match more than once, or applies to the JOIN an
 /// equality that it takes from an antijoin; beside the semijoin of a test that reads no outer row it
@@ -396,11 +396,11 @@ fn compared(
                 span: test.span.clone(),
                 value_type: test.value_type.clone(),
                 left: condition.clone(),
-                operator: "==".to_owned(),
+                operator: "!=".to_owned(),
                 right: ExpressionIR::LiteralIR(Arc::new(LiteralIR {
                     span: test.span.clone(),
                     value_type: test.value_type.clone(),
-                    value: StaticValue::Int(1),
+                    value: StaticValue::Int(0),
                 })),
             }))
         }

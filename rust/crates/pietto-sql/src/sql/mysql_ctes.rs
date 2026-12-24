@@ -49,8 +49,6 @@ pub struct Ctes {
     described: HashMap<Arc<SymbolId>, Described>,
     /// The relations that MySQL would merge and must not: their CTEs end in a LIMIT.
     pub kept: HashSet<Arc<SymbolId>>,
-    /// Those of them that only `Ctes::rerun` keeps.
-    pub rerun: HashSet<Arc<SymbolId>>,
     /// What MySQL must not merge beside a LATERAL table, each with whether it ends in the LIMIT,
     /// and in `KEPT_APART` otherwise (`mysql_laterals`).
     pub apart: HashMap<Part, bool>,
@@ -232,10 +230,8 @@ impl Ctes {
             kept.extend(described.kept.iter().cloned());
         }
         guard_tested(&mut written, &|relation| self.told(relation));
-        let mut rerun = self.rerun.clone();
         if kept.len() == self.kept.len() {
-            rerun.extend(self.rerun(&written));
-            kept.extend(rerun.iter().cloned());
+            kept.extend(self.rerun(&written));
         }
         let mut apart = self.apart.clone();
         if kept.len() == self.kept.len() {
@@ -246,7 +242,6 @@ impl Ctes {
         if kept.len() > self.kept.len() || apart != self.apart {
             return Err(Box::new(Self {
                 kept,
-                rerun,
                 apart,
                 ..Self::default()
             }));
@@ -1159,7 +1154,7 @@ impl Laterals {
             } else {
                 ConditionOf::Statement
             };
-            // The condition of a test that compares with 1 has its own.
+            // The condition of a test that compares with 0 has its own.
             if test || bare && !outer {
                 self.tests(condition, of, &mut input);
             }

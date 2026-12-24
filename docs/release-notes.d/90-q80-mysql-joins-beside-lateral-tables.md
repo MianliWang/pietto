@@ -63,15 +63,7 @@ statements, and those for other targets, keep their SQL.
 The project emission JSON has one additive `ranges` role for it, the `syntax`
 role `kept_apart`.
 
-**Two kinds of MySQL statements are now refused** with PIE-B1003
-`relation_read_limit_exceeded`: with literals as parameters, one that reads such a
-relation twice where the relation's own SQL holds a parameter; and one that reads
-such a relation more than 61 times, also in the parts of a `union all`. Read the
-relation less often, or declare it again under another name. A relation of a single
-file whose `asof` JOIN stands beside another JOIN, one of them an outer JOIN, is now
-read at most twice (PIE-B1000) where an outer JOIN or a test reads it, as "Return the
-right rows on MySQL from a relation with an outer JOIN and another JOIN" says. In a
-single file each `__pietto_chain` also counts toward the 64 nested SELECTs that MySQL
+In a single file each `__pietto_chain` also counts toward the 64 nested SELECTs that MySQL
 takes, so PIE-B1000 now refuses a chain of more than about 30 such relations, each
 read through the next. Details:
 [MySQL JOINs beside a LATERAL table](../language.md#mysql-joins-beside-a-lateral-table).

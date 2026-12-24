@@ -281,12 +281,15 @@ fn render_units(w: &mut _Writer<'_>, units: &[Unit]) -> Raises<()> {
     if w.family() == "mysql" {
         w.nullable = nullable_units(units);
         w.equated = equated_types(w.ast, units);
-        (w.markers, w.stored, w.apart) = null_extensions(w.ast, units, &w.nullable);
+        (w.markers, w.stored, w.apart) = null_extensions(w.ast, units, &w.nullable, &w.whole);
         w.readers = stored_readers(units, &w.stored, &w.apart);
-        // A copy ends in a LIMIT too, and so does an INTERSECT or EXCEPT that MySQL computes.
+        // A read of a copy or of `shared` ends in a LIMIT too, and so does an INTERSECT or EXCEPT that MySQL computes.
         let counted = (units.iter())
             .filter(|unit| matches!(unit, Unit::Set(body) if sets::mysql_counted(w, body)));
-        let limited = (w.stored.iter()).chain(&w.copied).chain(counted);
+        let limited = (w.stored.iter())
+            .chain(&w.copied)
+            .chain(&w.shared)
+            .chain(counted);
         let limited = limited.cloned().collect();
         w.pushed = pushed_equalities(w.ast, units, &limited, &w.apart, &w.markers);
         let read =
@@ -318,32 +321,44 @@ fn render_units(w: &mut _Writer<'_>, units: &[Unit]) -> Raises<()> {
     _unit_select(w, final_body)
 }
 
-/// `render_units`, written again with MySQL's copies when the statement needs them, with the tests
-/// of a Float for zero that an index may answer where the statement reads one in order, and until
-/// the hint, which its SELECT takes first, tells what the whole holds.
+/// `render_units`, written again with MySQL's `mysql_copies` when the statement needs them, with the
+/// tests of a Float for zero that an index may answer where the statement reads one in order, and
+/// until the hint, which its SELECT takes first, tells what the whole holds.
 fn render_all<'a>(make: impl Fn() -> _Writer<'a>, units: &[Unit]) -> Raises<_Writer<'a>> {
     let mut w = make();
     render_units(&mut w, units)?;
     // Test seam: the verifier refuses copies other than these.
     #[cfg(feature = "forge-hooks")]
     let mysql_copies = crate::_project::forge_hooks::hook::<
-        for<'b> fn(&[Unit], &_Writer<'b>) -> HashSet<Unit>,
+        for<'b> fn(&[Unit], &_Writer<'b>) -> [HashSet<Unit>; 3],
     >("emission.mysql_copies")
     .unwrap_or(mysql_copies);
-    let copied = if w.family() == "mysql" {
-        mysql_copies(units, &w)
-    } else {
-        HashSet::new()
+    // A relation that ends in a LIMIT changes what MySQL makes of its readers.
+    let [copied, shared] = loop {
+        let [copied, shared, mut kept] = if w.family() == "mysql" {
+            mysql_copies(units, &w)
+        } else {
+            Default::default()
+        };
+        if kept.is_empty() {
+            break [copied, shared];
+        }
+        kept.extend(w.whole);
+        w = make();
+        w.whole = kept;
+        render_units(&mut w, units)?;
     };
     let in_order = w.zero_tests && reads_in_order(&w.chunks);
     w.needs.again = w.family() == "mysql" && plans_again(&w.chunks);
-    let mut plain = !copied.is_empty() || in_order;
+    let mut plain = !copied.is_empty() || !shared.is_empty() || in_order;
     while plain || w.hinted != w.needs {
-        let needs = w.needs;
+        let (needs, whole) = (w.needs, w.whole);
         w = make();
         w.needs = needs;
         w.in_order = in_order;
         w.copied.clone_from(&copied);
+        w.shared.clone_from(&shared);
+        w.whole = whole;
         render_units(&mut w, units)?;
         // A copy reads tables of its own, which a CTE read twice does not tell apart.
         w.needs.again = w.family() == "mysql" && plans_again(&w.chunks);

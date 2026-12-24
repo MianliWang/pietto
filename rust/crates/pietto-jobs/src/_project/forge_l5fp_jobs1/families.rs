@@ -311,16 +311,6 @@ fn result_emission(
     outcome
 }
 
-/// The status and the blockers' `(code, detail)` of an `emission` cell that the candidate
-/// refuses where the oracle admitted it.
-pub(super) fn refusal(cell: &Cell) -> (String, Vec<(String, String)>) {
-    let outcome = result_emission(&context(cell), cell);
-    let blockers = (outcome.blockers.iter())
-        .map(|b| (b.code.clone(), b.detail.clone()))
-        .collect();
-    (outcome.status.clone(), blockers)
-}
-
 /// `probe.fixture_reference(directory, target, cell)` of an admitted cell.
 pub(super) fn fixture_reference(cell: &Cell) -> Reference {
     let context = context(cell);

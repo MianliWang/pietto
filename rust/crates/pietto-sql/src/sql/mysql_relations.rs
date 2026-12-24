@@ -5,7 +5,7 @@
 //! PostgreSQL module's with the MySQL target (`relations::validate_grouped_relation` and
 //! siblings), as the two Python modules differ only in the target they name.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use indexmap::IndexMap;
@@ -892,18 +892,7 @@ pub fn _with_dependencies(
         return Err(mysql_error(unnamed));
     }
     let mut sql = sql.to_owned();
-    copy_reads(dependencies, &stored, &apart, &mut bodies, &mut sql)?;
-    let rerun = &emission.facts.rerun;
-    if let Some(twice) = stored_read_twice(dependencies, &stored, rerun, &bodies, &sql) {
-        let mut message = format!(
-            "Its SQL reads relation {} more than once, and MySQL keeps that relation in one temporary table for the whole statement: MySQL 8.4.12 loses rows of a second read once that table leaves memory, and 8.4.13 can still fail with error 1146, or lose rows of an INTERSECT or EXCEPT. Pietto reads a copy of the relation for each of two reads, but no third, nor a copy of a relation that picks among tied rows by a limit or a row-order window, which can differ; read the relation once, or emit the statement for PostgreSQL",
-            twice.name
-        );
-        if emission.facts.rerun.contains(&twice.symbol) {
-            message.push_str(". Pietto has MySQL keep it because it holds an outer JOIN or a not any(...) filter beside another JOIN, and an outer JOIN or an any(...) reads it: MySQL 8.4.12 and 8.4.13 can return wrong rows where they compute such a relation once per outer row; for further reads, declare the relation again under another name");
-        }
-        return Err(mysql_error(message));
-    }
+    repeat_reads(dependencies, &stored, &apart, &mut bodies, &mut sql)?;
     let definitions = (dependencies.iter().zip(&bodies))
         .map(|(item, body)| format!("`{}` AS (\n{body}\n)", item.name.replace('`', "``")))
         .collect::<Vec<_>>();
@@ -911,7 +900,7 @@ pub fn _with_dependencies(
 }
 
 /// native: where MySQL text reads a CTE: the byte range of each `FROM `name`` or `JOIN `name``
-/// name outside a string literal, and whether ` AS ` follows it.
+/// name outside a string literal, and whether ` AS ` follows it. A name before a `.` is a schema.
 fn relation_reads(text: &str, quoted: &str) -> Vec<(usize, usize, bool)> {
     let (bytes, mut found, mut at) = (text.as_bytes(), Vec::new(), 0);
     while at < bytes.len() {
@@ -929,6 +918,7 @@ fn relation_reads(text: &str, quoted: &str) -> Vec<(usize, usize, bool)> {
         let before = &text[..at];
         if quote == b'`'
             && &text[at..end] == quoted
+            && !text[end..].starts_with('.')
             && (before.ends_with("FROM ") || before.ends_with("JOIN "))
         {
             found.push((at, end, text[end..].starts_with(" AS ")));
@@ -938,17 +928,17 @@ fn relation_reads(text: &str, quoted: &str) -> Vec<(usize, usize, bool)> {
     found
 }
 
-/// native: each relation that a statement reads twice while MySQL keeps it in one temporary
-/// table with more than one row is written in place of each read (lane marker, round 5: MySQL
-/// 8.4.12 loses rows of a second read once that table leaves memory; two copies, which MySQL
-/// computes and stores apart, were right there, at most twice the time). A copy's own reads
-/// count once for each copy, so the relations that it reads may need copies too. A copy ends
-/// in a LIMIT, so that MySQL pushes a reader's condition into it no more than into the shared
-/// relation. The definitions stay, read nowhere; each body reads only earlier ones. One that is
-/// kept `apart` from a LATERAL table is copied for each of its reads, as MySQL computes it for
-/// each read that it merges, and ends as it is. Copies of copies can double at each relation, so
-/// each is counted before it is written.
-fn copy_reads(
+/// native: each relation that a statement reads more than once while MySQL keeps it in one
+/// temporary table with more than one row is read by its name in a SELECT of all its rows (lane
+/// marker, round 4: MySQL 8.4.12 loses rows of a second read of the bare name once that table
+/// leaves memory). No condition of a reader reaches the name there: with keys for two different
+/// ones on one shared table, MySQL 8.4.12 failed once that table left memory (b-en7/REPORT.md).
+///
+/// One that is kept `apart` from a LATERAL table is written in place of each read, as MySQL
+/// computes it for each read that it merges, and ends as it is. A copy's own reads count once for
+/// each copy. Copies of copies can double at each relation, so each is counted before it is
+/// written. The definitions stay; each body reads only earlier ones.
+fn repeat_reads(
     dependencies: &[Arc<RelationIR>],
     stored: &[bool],
     apart: &[bool],
@@ -958,54 +948,40 @@ fn copy_reads(
     let quoted: Vec<String> = (dependencies.iter())
         .map(|item| format!("`{}`", item.name.replace('`', "``")))
         .collect();
-    let (count, mut each, mut copied) = (dependencies.len(), Vec::new(), Vec::new());
-    each.resize(count, 0usize);
-    copied.resize(count, false);
-    // What a copy reads is computed again for each copy: none may pick among tied rows.
-    let tied = |i: usize| {
-        let (mut seen, mut pending) = (vec![i], vec![i]);
-        while let Some(body) = pending.pop() {
-            for read in (0..body).filter(|&j| !relation_reads(&bodies[body], &quoted[j]).is_empty())
-            {
-                if !seen.contains(&read) {
-                    seen.push(read);
-                    pending.push(read);
-                }
-            }
-        }
-        seen.iter().any(|&body| picks_tied_rows(&bodies[body]))
-    };
+    let count = dependencies.len();
+    let (mut each, mut read_as) = (vec![0usize; count], vec![None; count]);
     for i in (0..count).rev() {
         // Reads can double at each relation, so their number stops at the largest one.
         let times = (i + 1..count).fold(relation_reads(sql, &quoted[i]).len(), |times, j| {
             let reads = relation_reads(&bodies[j], &quoted[i]).len();
             times.saturating_add(reads.saturating_mul(each[j]))
         });
-        copied[i] = if apart[i] {
-            (2..=COPIES).contains(&times)
-        } else {
-            stored[i] && !one_row(&dependencies[i]) && times == 2 && !tied(i)
-        };
-        each[i] = if stored[i] && !copied[i] {
+        let copied = apart[i] && times <= COPIES;
+        if times > 1 && (apart[i] || stored[i] && !one_row(&dependencies[i])) {
+            read_as[i] = Some(copied);
+        }
+        each[i] = if !copied && (apart[i] || stored[i]) {
             times.min(1)
         } else {
             times
         };
     }
-    for i in (0..count).filter(|&i| copied[i]) {
-        let mut copy = bodies[i].clone();
-        if dependencies[i].limit.is_none() && !apart[i] && !copy.ends_with(_EVERY_ROW) {
-            copy.push_str(_EVERY_ROW);
-        }
+    for (i, copied) in (read_as.iter().enumerate()).filter_map(|(i, copied)| Some((i, (*copied)?)))
+    {
+        let read = if copied {
+            bodies[i].clone()
+        } else {
+            format!("SELECT *\nFROM {}{_EVERY_ROW}", quoted[i])
+        };
         let write = |text: &mut String| -> SqlResultOf<()> {
             for (start, end, aliased) in relation_reads(text, &quoted[i]).into_iter().rev() {
-                hold(copy.len())?;
+                hold(read.len())?;
                 let alias = if aliased {
                     String::new()
                 } else {
                     format!(" AS {}", quoted[i])
                 };
-                text.replace_range(start..end, &format!("(\n{copy}\n){alias}"));
+                text.replace_range(start..end, &format!("(\n{read}\n){alias}"));
             }
             Ok(())
         };
@@ -1015,73 +991,11 @@ fn copy_reads(
     Ok(())
 }
 
-/// native: whether MySQL text picks among tied rows outside its literals: an authored LIMIT, a
-/// window over the order of tied rows or a frame that counts rows, so that two computations of
-/// it can differ.
-fn picks_tied_rows(text: &str) -> bool {
-    let mut words = String::new();
-    let mut quote = None;
-    for c in text.chars() {
-        match quote {
-            Some(q) if c == q => quote = None,
-            Some(_) => {}
-            None if c == '\'' || c == '`' => quote = Some(c),
-            None => words.push(c),
-        }
-    }
-    // An authored LIMIT has a line of its own. That of an asof JOIN stands in the JOIN's line and
-    // chooses among no tied rows: the shape's `unique` leaves one latest row.
-    let limits = (words.match_indices("\nLIMIT "))
-        .any(|(at, limit)| !words[at + limit.len()..].starts_with("18446744073709551615"));
-    let windows = [
-        "ROW_NUMBER(",
-        "NTILE(",
-        "LAG(",
-        "LEAD(",
-        "FIRST_VALUE(",
-        "LAST_VALUE(",
-        "NTH_VALUE(",
-        "ROWS ",
-    ];
-    limits || windows.iter().any(|w| words.contains(w))
-}
-
 /// A global aggregate: one row (lane marker, round 4: right throughout).
 fn one_row(relation: &RelationIR) -> bool {
     relation.group_keys.is_empty()
         && (relation.projections.iter())
             .any(|item| matches!(item.expression, ExpressionIR::AggregateCallIR(_)))
-}
-
-/// native: the first relation that a statement reads more than once by name while MySQL keeps
-/// it in one temporary table with more than one row (lane marker, round 4: such reads lose rows
-/// once the table leaves memory), once `copy_reads` wrote the copies it can. A read through a
-/// CTE that MySQL merges counts once for each read of that CTE; each CTE reads only earlier
-/// ones, and one that copies stand for is read nowhere. One of `rerun` comes after the others.
-fn stored_read_twice<'a>(
-    dependencies: &'a [Arc<RelationIR>],
-    stored: &[bool],
-    rerun: &HashSet<Arc<SymbolId>>,
-    bodies: &[String],
-    sql: &str,
-) -> Option<&'a Arc<RelationIR>> {
-    let reads = |text: &str, name: &str| {
-        relation_reads(text, &format!("`{}`", name.replace('`', "``"))).len()
-    };
-    let mut times = vec![0usize; dependencies.len()];
-    let mut readers = vec![(sql, 1usize)];
-    for (i, item) in dependencies.iter().enumerate().rev() {
-        times[i] = (readers.iter())
-            .map(|(text, each)| reads(text, &item.name) * each)
-            .sum::<usize>()
-            .min(2);
-        let each = if stored[i] { times[i].min(1) } else { times[i] };
-        readers.push((&bodies[i], each));
-    }
-    (dependencies.iter().enumerate())
-        .filter(|(i, item)| times[*i] > 1 && stored[*i] && !one_row(item))
-        .map(|(_, item)| item)
-        .min_by_key(|item| rerun.contains(&item.symbol))
 }
 
 /// py: `sql/mysql_relations.py:369`: a relation as a CTE, or its refusal, once per emission.

@@ -633,7 +633,7 @@ pub fn _realize_row_query(
         build_row_requirements, plan_problem, query_units, realize_rows, row_parameter_leaves,
     };
     use crate::_project::project_sql_emission_rendering::{
-        mysql_repeated_read, render_join_sql, render_row_sql,
+        MYSQL_STORED_READ_TWICE, mysql_repeated_read, render_join_sql, render_row_sql,
     };
     use crate::_project::project_sql_emission_verification::verify_row_query;
     use crate::py::{
@@ -681,28 +681,25 @@ pub fn _realize_row_query(
         Ok(rendered) => rendered,
         Err(error) => return render_failure(diagnostics, &error),
     };
-    // A relation that MySQL stores and the statement reads more than twice, or an INTERSECT,
-    // EXCEPT or parameter that a copy would repeat read twice, is refused before the
-    // artifact's verification, which refuses it too; a fieldless stage keeps its own refusal.
+    // MySQL's own INTERSECT or EXCEPT that the statement reads more than once is refused before
+    // the artifact's verification, which refuses it too; a fieldless stage keeps its own refusal.
     let fieldless = realization.fieldless();
     // Test seam: the verifier's own refusal stands without this one.
     #[cfg(feature = "forge-hooks")]
     let mysql_repeated_read = crate::_project::forge_hooks::hook::<
         fn(
-            &Ast,
             &[Unit],
             &crate::_project::project_sql_emission_rendering::RenderedSQL,
         ) -> Option<(
             Unit,
-            &'static str,
             Option<Arc<crate::_project::project_sql_emission_joins::JoinBody>>,
         )>,
     >("emission.mysql_repeated_read")
     .unwrap_or(mysql_repeated_read);
     let repeated = (request.family == "mysql" && fieldless.is_empty())
-        .then(|| mysql_repeated_read(ast, query_units(&query), &rendered))
+        .then(|| mysql_repeated_read(query_units(&query), &rendered))
         .flatten();
-    if let Some((unit, detail, join)) = repeated {
+    if let Some((unit, join)) = repeated {
         let site = |join: &crate::_project::project_sql_emission_joins::JoinBody| match &join.join {
             OrCompiled::Project(join) => {
                 (join.site.as_ref()).map(|site| ast.get(site.occurrence).span.clone())
@@ -710,15 +707,12 @@ pub fn _realize_row_query(
             OrCompiled::Compiled(_) => None,
         };
         // The relation's declaration: at the JOIN that reads it, or alone.
-        let declared = match &unit {
-            Unit::Join(join) => site(join),
-            _ => unit_declaration(ast, &unit),
-        };
+        let declared = (request.plan().ok()).and_then(|plan| unit_declaration(ast, &plan, &unit));
         let location = join.as_deref().and_then(site);
         let related = location.as_ref().and(declared.clone());
         let mut problem = plan_problem(
             "PIE-B1003",
-            detail,
+            MYSQL_STORED_READ_TWICE,
             &unit.block_ref(),
             location.or(declared),
         );
@@ -757,15 +751,26 @@ pub fn _realize_row_query(
 }
 
 /// The source declaration of the relation that a unit computes.
-fn unit_declaration(ast: &Ast, unit: &Unit) -> Option<Span> {
+fn unit_declaration(
+    ast: &Ast,
+    plan: &pietto_plan::_project::project_sql_plan::ProjectSQLPlan,
+    unit: &Unit,
+) -> Option<Span> {
     let definition = match unit {
-        Unit::Row(body) => &body.definition,
-        Unit::Result(body) => &body.definition,
-        Unit::Set(body) => &body.definition,
-        Unit::Values(body) => &body.definition,
-        Unit::Join(_) => return None,
+        Unit::Row(body) => &body.definition.original,
+        Unit::Result(body) => &body.definition.original,
+        Unit::Set(body) => &body.definition.original,
+        Unit::Values(body) => &body.definition.original,
+        Unit::Join(body) => {
+            let OrCompiled::Project(join) = &body.join else {
+                return None;
+            };
+            let definition = (plan.bindings.definitions.iter())
+                .find(|definition| Arc::ptr_eq(&definition.r#ref, &join.definition))?;
+            &OrCompiled::Project(definition.clone())
+        }
     };
-    let OrCompiled::Project(definition) = &definition.original else {
+    let OrCompiled::Project(definition) = definition else {
         return None;
     };
     let owner = definition.entry.owner();

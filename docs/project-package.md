@@ -2311,18 +2311,14 @@ query orders_and_customers:
   without one takes a constant, such as `one = 1`, from an earlier query.
 - A side that is joined back needs a unique key that is no Date or UUID. For
   another side, an earlier query numbers the rows, with `row_number()` ordered
-  by all its columns, on MySQL by those other than Float. MySQL reads such a
-  query only once, so there such a side cannot be joined back.
+  by all its columns, on MySQL by those other than Float.
 - An aggregate reads the joined rows from one more query. So do both parts of a
   second FULL JOIN. That query selects the two keys and a constant, and no row
   needs a number.
 - A scalar call, list, chain, conditional or cast in the condition stands in the
   `on` of both LEFT JOINs.
 - A test over one side needs no `union all`: with `k = id if region == 3 else
-  None` in a query over that side, `full join` matches `k`. On MySQL, where a
-  header parameter puts `k` in a `let` block and JOINs make the rows of that
-  block, the FULL JOIN reads one more block, which only selects the columns of
-  the first.
+  None` in a query over that side, `full join` matches `k`.
 - No PostgreSQL or MySQL query of a project compares two types, but for a Date
   with a Timestamp, either of them with a Text literal that writes its value in
   full, and a Decimal with an Int or a Decimal of other digits. A number

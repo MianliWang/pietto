@@ -3300,7 +3300,7 @@ for SQLite follows in a slice of its own.
   refused, and so does a `/` with a `?` whose dividend can be NULL and whose
   divisor computes: MySQL does not read that divisor, so it would not fail.
   The guard writes an operand twice, so one that reads a stored relation which
-  picks among tied rows is refused as a second read of it.
+  picks among tied rows is refused as a second read of it (admitted since EN-7).
 - A row or a value that no result needs may fail a statement on one target
   alone, by its plan, as for the other `Int` arithmetic. On MySQL that is so at
   default settings where a relation filters the zero divisors and its reader
@@ -3732,7 +3732,7 @@ that ends in `order by`, `limit` or both.
 - The evidence is a test whose cells and pass rule were fixed before it ran.
   MySQL 8.4.12 gave the rows of PostgreSQL 18.6 for 27 refused shapes in 307,695
   cells, under 26 optimizer and temporary table settings.
-- In a WHERE the `in` and `not in` tests are compared with 1. A second
+- In a WHERE the `in` and `not in` tests are compared with 1 (with 0 since EN-7). A second
   test, over 3,000 rows and a small join buffer, had shown that MySQL otherwise
   makes a semijoin or an antijoin of them, and reads the rows that it stored for
   another outer row once a hash join has left memory. With the comparison no cell
@@ -3852,7 +3852,7 @@ were right.
   6,000 rows, with and without indexes, under 14 settings (join buffers from 128
   bytes, each semijoin strategy, batched key access), the repair left none but
   three `exists` with such a table in their own SQL, a `let` that is read and not
-  joined: such a test compares with 1 instead.
+  joined: such a test compares with 1 instead (with 0 since EN-7).
   Statements that took longer than 8 seconds, as MySQL compared each pair of rows,
   were not judged there; at 1,500 rows each of the 458 was judged with a small join
   buffer.
@@ -3870,7 +3870,7 @@ were right.
   as well over 60 instead of 9; an authored `inner join` took 0.03. The page says so.
 - An asof JOIN's `LIMIT 1` is no choice among tied rows, as the shape's `unique`
   leaves one latest row. So a single file reads two copies of a relation with one, as
-  a project does; the rule for copies had taken it for a choice and refused them.
+  a project does (its name since EN-7); the rule for copies had taken it for a choice and refused them.
 - At 100,000 rows, the better of two runs each: 0.8 to 2.6 times the earlier time
   where the earlier rows were right (25 pairs of a statement and its tables);
   1.7, 0.8 and 0.4 seconds for three that had not ended in 8 seconds; the first ten
@@ -4136,7 +4136,8 @@ replaces 8.4.12; that server calls itself 8.4.13, and so does a contract.
 - MySQL moves with it, so that one validation covers both. No statement that was
   right on 8.4.12 was wrong on 8.4.13.1. Every form of SQL that avoids a fault of
   MySQL stays: 8.4.13.1 repairs one of them in part, the lost rows of a second
-  read of a stored relation, and a copy for each of two reads is right on both.
+  read of a stored relation, and a copy for each of two reads is right on both, as is
+  the read by its name that EN-7 wrote in place of the copies.
 - A move needs what the policy's section
   [Target releases and pins](spec/compatibility-policy-v1.md#target-releases-and-pins)
   lists, run on the new release. The support matrix says for each receipt which
@@ -4283,7 +4284,7 @@ wrong rows of a server was written for the emitted SQL alone.
   values of a page and gives its hint. The emitter's count of the JOINs that MySQL
   runs wrongly once per outer row reads the syntax of a page too, a relation that
   MySQL stores has one definition for each read of a page, and a test that reads no
-  field of the tested row is compared with 1. The recursion that pairs the copies of
+  field of the tested row is compared with 0. The recursion that pairs the copies of
   a row in INTERSECT ALL and EXCEPT ALL is the pages' own: its step reads relations
   that MySQL computed before it, since a hash antijoin inside the recursion repeats
   and loses rows on MySQL 8.4.12 and 8.4.13.
@@ -4374,3 +4375,56 @@ forms of decision sheet v4, whose recommendations the owner approved in full.
   row that a filter of the kinds above removes.
 - PostgreSQL and DuckDB SQL is unchanged. Both reorder some filters at their
   default settings, and the page says which.
+
+## MySQL relations read more than once, 2026-12-23
+
+A statement reads a relation that MySQL stores in one temporary table each time as
+`(SELECT * FROM x LIMIT 18446744073709551615)`, in projects and single files, for any
+number of reads (EN-7).
+
+- It replaces a copy of the relation's SQL for each of two reads, which doubled the
+  time of such a statement, could not stand for a relation that picks among tied rows
+  or holds a parameter, and refused a third read. One rule takes the place of four.
+- Measured on 8.4.12 and 8.4.13.1 against PostgreSQL 18.7: 5,148 generated programs with
+  two to nine reads and 2,033 earlier ones, each under up to twelve settings of the
+  optimizer and of the memory for temporary tables, gave no wrong row and no error while no
+  other session used the server's memory for them up; 4.5 %
+  of the runs took more than four seconds and were not compared, nor were up to 13 % of
+  the programs without merging, which the test did not reach, and three programs
+  whose LIMIT follows a key with NULLs were compared with `NULLS FIRST`. Two statements
+  that the copies had made twice as slow take the time of 0.2.7 again; a window over
+  150,000 rows that is read four times takes three times as long as in 0.2.7, as MySQL
+  copies the stored rows for each read, but no longer loses rows.
+- The optimizer switch `derived_condition_pushdown` stays out of the hint: no row and no
+  error depended on it in this form.
+- MySQL's own INTERSECT and EXCEPT, whose rows hold no Float, stay refused for a
+  second read: no form of two reads of one kept its rows. The refusal names the way that
+  serves every such statement, a FULL JOIN too: read the set in one relation that MySQL
+  stores. A second declaration of the set does not help a FULL JOIN.
+- A relation that `HAVING TRUE` keeps apart from a LATERAL table keeps its copies for up
+  to 61 reads, as MySQL computed it for each read before that repair too, unless its SQL
+  holds a `limit`, a window that picks among tied rows or a parameter.
+- When the server has no memory left for temporary tables, because other sessions hold
+  `temptable_max_ram`, a session that gets none fails with error 1146 for every second read
+  of a stored relation, by its bare name as 0.2.7 wrote it and in this form alike: 72 of
+  108 programs each, and no wrong row. MySQL knows the fault as bug 112704. The copies did
+  not fail, but they take 1.3 to 1.4 times the time on every server, and twice for two
+  of the measured tasks, for a state that few servers reach. `SET SESSION big_tables = ON`
+  prevents the error and costs 2.4 to 2.9 times the time, so the hint does not set it. The
+  routes name the failure: `temporary_table_memory_limit_exceeded`.
+- A relation that MySQL would merge and that picks among tied rows ends in the LIMIT
+  where a statement reads it more than once, so that all reads share one choice. MySQL
+  then computes it for all its rows, 0.9 s in place of 0.5 ms for a few rows of 50,000. Where
+  the order of the let or window holds a whole `unique` key of its source, without a field
+  that may be None, nothing ties, so such a relation is merged as before.
+- `save_recoverable` and `recover` refuse a query that reads more than once a relation
+  that a second computation may not stand for, one with a `limit`, a window that picks
+  among tied rows or a parameter: they build a statement of their own, which was never qualified for such
+  reads. They take every other repeated read that they took before.
+- An existence or membership test that must not become a semijoin is compared by
+  `<> 0`, where it was `= 1`: MySQL can take the column of a semijoin's stored table
+  that holds the constant 1 for that literal, and then loses the condition. That was
+  measured on an earlier form of this repair. In the present form 102,240 results with
+  `= 1` were right too, so `<> 0` is a precaution, and it costs nothing.
+- Not taken: `derived_condition_pushdown=off` in the hint of such a statement. No row
+  and no error depended on it once the LIMIT stands around each read.

@@ -319,21 +319,11 @@ JOIN_LOUD = "    from users\n    let l = loud\n    inner join l on users.age == 
 EVERY_ROW = "\nLIMIT 18446744073709551615\n)"
 
 
-def without_copies(sql: str) -> str:
-    """The statement with each copy of a CTE's SQL, which a read of a relation that MySQL
-    keeps stands in, read by the CTE's name again (its definition stays in the WITH list)."""
-    if not sql.startswith("WITH "):
-        return sql
-    head, final = sql.removeprefix("WITH ").rsplit("\n)\n", 1)
-    parts = [part.split(" AS (\n", 1) for part in head.split("\n),\n")]
-    bodies = [body for _, body in parts]
-    for name, body in reversed(parts):
-        copy = body if body.endswith(EVERY_ROW[1:-2]) else body + EVERY_ROW[:-2]
-        for form, read in ((f"(\n{copy}\n) AS {name}", name), (f"(\n{copy}\n)", name)):
-            bodies = [item.replace(form, read) for item in bodies]
-            final = final.replace(form, read)
-    pairs = [f"{name} AS (\n{body}\n)" for (name, _), body in zip(parts, bodies)]
-    return "WITH " + ",\n".join(pairs) + "\n" + final
+def with_bare_names(sql: str) -> str:
+    """The statement with each SELECT of all rows of a CTE, by which it reads one more than
+    once that MySQL keeps, read by the CTE's bare name."""
+    read = r"\(\nSELECT \*\nFROM (`\w+`)\nLIMIT 18446744073709551615\n\)"
+    return re.sub(read, r"\1", re.sub(rf"{read} AS \1", r"\1", sql))
 
 
 @pytest.mark.parametrize(
@@ -856,7 +846,7 @@ def without_copies(sql: str) -> str:
             "    from known\n    let c = counts\n    inner join c on known.n == c.n\n"
             "    let d = counts\n    inner join d on d.n < known.age\n"
             "    select:\n        email = d.email\n",
-            None,
+            [],
             "INNER JOIN `counts` AS `d` ON COALESCE(`d`.`n`, `d`.`n`) < `known`.`age`",
             id="a range of such a relation",
         ),
@@ -865,7 +855,7 @@ def without_copies(sql: str) -> str:
             "    from known\n    let c = counts\n    inner join c on known.n == c.n\n"
             "    let d = counts\n    inner join d on d.n == known.n and d.email is not None\n"
             "    select:\n        email = d.email\n",
-            None,
+            [],
             "AND (COALESCE(`d`.`email`, `d`.`email`) IS NOT NULL)",
             id="a test for None of such a relation",
         ),
@@ -873,7 +863,7 @@ def without_copies(sql: str) -> str:
             COUNTS,
             "    from known\n    let c = counts\n    inner join c on known.n == c.n\n"
             "    select:\n        n = known.n\n        other = any(x.n != 1 for x in counts)\n",
-            None,
+            [],
             "WHERE COALESCE(`_pietto_value_1`.`n`, `_pietto_value_1`.`n`) <> 1) AS `other`",
             id="an inequality of such a relation in an any",
         ),
@@ -1102,7 +1092,6 @@ def without_copies(sql: str) -> str:
             "`gone` >= TIMESTAMP '2020-03-01 10:00:00.000000'",
             id="a Timestamp column that an any compares",
         ),
-        # A relation that ends with the LIMIT cannot be read three times.
         pytest.param(
             SCORED,
             SCORED_THRICE + "    select:\n        b = o.score\n        c = l.score\n"
@@ -1130,14 +1119,11 @@ def without_copies(sql: str) -> str:
     ],
 )
 def test_a_reader_keeps_the_meaning_of_the_relations_it_reads(
-    tmp_path: Path, before: str, body: str, limited: list[str] | None, written: str
+    tmp_path: Path, before: str, body: str, limited: list[str], written: str
 ) -> None:
     """MySQL merges a CTE into its reader, where the CTE's columns are no columns any more,
     and hashes one that it keeps. Where it would then refuse the statement or return other
-    rows than PostgreSQL, the SQL takes another form, and else the plain one. A relation
-    that MySQL keeps and the statement reads twice is read through copies of its SQL, and
-    one read three times is refused (`limited` None); the forms are those of the SQL
-    without the copies."""
+    rows than PostgreSQL, the SQL takes another form, and else the plain one."""
     run = cli_public.emit_sql(
         tmp_path,
         SOURCE + before + "query result:\n" + body,
@@ -1146,13 +1132,8 @@ def test_a_reader_keeps_the_meaning_of_the_relations_it_reads(
         "json",
     )
 
-    if limited is None:
-        assert run.code == 1, run.json
-        (message,) = [item["message"] for item in run.json["diagnostics"]]
-        assert "reads relation counts more than once" in message
-        return
     assert run.code == 0, run.json
-    sql = without_copies(run.json["artifacts"][-1]["sql"])
+    sql = with_bare_names(run.json["artifacts"][-1]["sql"])
     assert written in sql
     # The CTEs and derived tables that end with MySQL's largest LIMIT.
     parts = sql.split(EVERY_ROW)
@@ -1893,75 +1874,125 @@ def test_mysql_reads_a_grouped_extreme_from_the_rows_of_a_merged_flag(
     assert ("MAX(`b`)" in sql) != coalesced
 
 
+@pytest.mark.parametrize("reads", (2, 3, 7))
 @pytest.mark.parametrize(
-    ("kept", "column", "reads", "copies"),
+    ("kept", "column", "named"),
     [
         pytest.param(
-            "    select:\n        age\n    limit 3\n", "age", 2, None, id="tied limit"
+            "    select:\n        age\n    limit 3\n", "age", True, id="tied limit"
         ),
         pytest.param(
             "    select:\n        age\n        r = rank() window(order by age)\n",
             "age",
-            2,
-            2,
+            True,
             id="window",
         ),
         pytest.param(
             "    group by:\n        age\n    select:\n        age\n        n = count()\n",
             "age",
-            2,
-            2,
+            True,
             id="group",
         ),
-        pytest.param(
-            "    group by:\n        age\n    select:\n        age\n        n = count()\n",
-            "age",
-            3,
-            None,
-            id="three reads",
-        ),
-        pytest.param("    select:\n        n = count()\n", "n", 2, 0, id="one row"),
-        pytest.param("    select:\n        age\n", "age", 2, 0, id="merged"),
+        pytest.param("    select:\n        n = count()\n", "n", False, id="one row"),
+        pytest.param("    select:\n        age\n", "age", False, id="merged"),
     ],
 )
-def test_mysql_copies_a_relation_that_a_full_join_reads_twice(
-    tmp_path: Path, kept: str, column: str, reads: int, copies: int | None
+def test_mysql_keeps_the_rows_of_a_relation_that_it_reads_more_than_once(
+    tmp_path: Path, kept: str, column: str, named: bool, reads: int
 ) -> None:
     """Both arms of MySQL's FULL JOIN read the CTE of the other relation. MySQL keeps a
-    CTE that it cannot merge in one temporary table for the statement and loses rows
-    of the second read once that table leaves memory, so each arm reads a copy of its
-    SQL, which MySQL computes apart; a third read, or two of a CTE that picks among tied
-    rows, is refused. A CTE of one row or one that MySQL merges is read by name."""
-    third = (
-        "    let j = kept\n    left join j on j.age == users.age\n"
-        if reads == 3
-        else ""
+    CTE that it cannot merge in one temporary table for the statement, and 8.4.12 loses
+    rows of the later reads of its bare name once that table leaves memory: each read is a
+    SELECT of all its rows. A CTE of one row or one that MySQL merges is read by its bare
+    name."""
+    more = "".join(
+        f"    let j{n} = kept\n    left join j{n} on j{n}.{column} == users.age\n"
+        for n in range(reads - 2)
     )
     source = (
         f"{SOURCE}table kept:\n    from users\n{kept}query result:\n    from users\n"
-        f"    let k = kept\n    full join k on k.{column} == users.age\n{third}"
+        f"    let k = kept\n    full join k on k.{column} == users.age\n{more}"
         f"    select:\n        a = users.age\n        b = k.{column}\n"
     )
     run = cli_public.emit_sql(tmp_path, source, "mysql", "--format", "json")
 
-    messages = [item["message"] for item in run.json["diagnostics"]]
-    expected = (
-        "MySQL SQL emission is not implemented for RelationIR: result. Its SQL reads "
-        "relation kept more than once, and MySQL keeps that relation in one temporary "
-        "table for the whole statement: MySQL 8.4.12 loses rows of a second read once "
-        "that table leaves memory, and 8.4.13 can still fail with error 1146, or lose "
-        "rows of an INTERSECT or EXCEPT. "
+    assert run.code == 0, run.json
+    sql = run.json["artifacts"][-1]["sql"]
+    whole = "(\nSELECT *\nFROM `kept`\nLIMIT 18446744073709551615\n)"
+    assert sql.count(whole) == (reads if named else 0)
+    # The definition is the only copy of its SQL.
+    body = sql.split("`kept` AS (\n", 1)[1].split("\n)", 1)[0]
+    assert sql.count(f"(\n{body}\n)") == 1
+    assert sql.count("FROM `kept`") + sql.count("JOIN `kept`") == reads
+
+
+_LIMITED = "    select:\n        age\n    order by age\n    limit 3\n"
+_GROUPED = "    group by:\n        age\n    select:\n        age\n        n = count()\n"
+
+
+@pytest.mark.parametrize("kept", (_LIMITED, _GROUPED), ids=("limited", "grouped"))
+@pytest.mark.parametrize("join", ("left", "full"))
+@pytest.mark.parametrize("others", (1, 2, 3))
+def test_mysql_tells_a_relation_from_the_database_of_its_name(
+    tmp_path: Path, kept: str, join: str, others: int
+) -> None:
+    """The source is a table of the database `app`: its reads are none of a relation that
+    has the name `app` too, which gets the SQL that any other name gets."""
+    joins = "".join(
+        f"    let u{n} = users\n    left join u{n} on u{n}.age == KEPT.age\n"
+        for n in range(others)
     )
-    assert any(message.startswith(expected) for message in messages) == (copies is None)
-    assert run.code == (1 if copies is None else 0), run.json
-    if copies is not None:
-        sql = run.json["artifacts"][-1]["sql"]
-        body = sql.split("`kept` AS (\n", 1)[1].split("\n)", 1)[0]
-        # The definition stays, read nowhere; each copy is its SQL, which ends in a LIMIT.
-        limited = body if "LIMIT" in body else f"{body}\nLIMIT 18446744073709551615"
-        assert sql.count(f"(\n{limited}\n)") == copies + (limited == body)
-        assert sql.count(f"(\n{body}\n)") == 1 + (copies if limited == body else 0)
-        assert ("FROM `kept`" in sql or "JOIN `kept`" in sql) == (copies == 0)
+    source = (
+        f"{SOURCE}table KEPT:\n    from users\n{kept}query result:\n    from users\n"
+        f"    let k = KEPT\n    {join} join k on k.age == users.age\n"
+        f"    select:\n        a = users.age\n        b = k.age\n"
+        f"query other:\n    from KEPT\n{joins}    select:\n        a = KEPT.age\n"
+        + "".join(f"        b{n} = u{n}.age\n" for n in range(others))
+    )
+
+    def statements(name: str) -> list[str]:
+        run = cli_public.emit_sql(
+            tmp_path, source.replace("KEPT", name), "mysql", "--format", "json"
+        )
+        assert run.code == 0, run.json
+        texts = [item["sql"] for item in run.json["artifacts"]]
+        return [
+            text.replace("`app`.`users`", "?").replace(f"`{name}`", "`kept`")
+            for text in texts
+        ]
+
+    assert statements("app") == statements("kept")
+
+
+@pytest.mark.parametrize("read", ("relation", "any"))
+def test_mysql_reads_a_relation_by_its_name_where_it_renders_a_statement_again(
+    tmp_path: Path, read: str
+) -> None:
+    """A relation with an outer JOIN and another one that an outer JOIN reads is stored,
+    which the emitter learns from the reader and then starts again: this statement still
+    reads the relation with a limit twice by its name."""
+    source = (
+        f"{SOURCE}table marked:\n    from users\n    let u = users\n"
+        "    left join u on u.age == users.age\n    let v = users\n"
+        "    inner join v on v.age == users.age\n"
+        "    select:\n        age = users.age\n        shown = u.age\n"
+        f"table kept:\n    from users\n{_LIMITED}query result:\n    from kept\n"
+        "    let k = kept\n    left join k on k.age == kept.age\n"
+    )
+    source += (
+        "    let m = marked\n    left join m on m.age == kept.age\n"
+        "    select:\n        a = kept.age\n        b = m.shown\n"
+        if read == "relation"
+        else "    where any(m.shown == kept.age for m in marked)\n"
+        "    select:\n        a = kept.age\n        b = k.age\n"
+    )
+    run = cli_public.emit_sql(tmp_path, source, "mysql", "--format", "json")
+
+    assert run.code == 0, run.json
+    sql = run.json["artifacts"][-1]["sql"]
+    marked = sql.split("`marked` AS (\n", 1)[1].split("\n)", 1)[0]
+    assert marked.endswith(EVERY_ROW[1:-2])
+    assert sql.count("(\nSELECT *\nFROM `kept`\n") == 2
 
 
 def test_mysql_counts_reads_that_double_at_each_relation(tmp_path: Path) -> None:
@@ -1983,27 +2014,15 @@ def test_mysql_counts_reads_that_double_at_each_relation(tmp_path: Path) -> None
     assert "makes more than 30000 SELECTs of its SQL" in message
 
 
-@pytest.mark.parametrize(
-    ("join", "reads", "copies"),
-    [
-        pytest.param("full", 2, 2, id="full join"),
-        pytest.param("full", 3, None, id="full join, three reads"),
-        pytest.param("inner", 2, 0, id="inner join, merged"),
-    ],
-)
+@pytest.mark.parametrize(("join", "named"), (("full", 2), ("inner", 0)))
 def test_mysql_keeps_a_relation_whose_any_reads_a_constant_through_a_full_join(
-    tmp_path: Path, join: str, reads: int, copies: int | None
+    tmp_path: Path, join: str, named: int
 ) -> None:
     """MySQL reads a field that the derived table of a FULL JOIN holds as a column of
     that table, also a constant such as `one = 1` of the relation that it reads, so it
-    keeps a relation whose `any` reads one in a temporary table: a statement reads it
-    through a copy for each of two reads and is refused a third. Through another JOIN
-    the field stays a constant, and MySQL merges the relation, which is read by name."""
-    third = (
-        "    let j = flagged\n    left join j on j.age == users.age\n"
-        if reads == 3
-        else ""
-    )
+    keeps a relation whose `any` reads one in a temporary table: each of two reads selects
+    all its rows. Through another JOIN the field stays a constant, and MySQL merges the
+    relation, which is read by its bare name."""
     source = (
         f"{SOURCE}table ones:\n    from users\n    select:\n        age\n        one = 1\n"
         "table flagged:\n    from users\n    let o = ones\n"
@@ -2011,24 +2030,18 @@ def test_mysql_keeps_a_relation_whose_any_reads_a_constant_through_a_full_join(
         "    select:\n        age = users.age\n"
         "        seen = any(o.one == u.age for u in users)\n"
         "query result:\n    from users\n    let f = flagged\n"
-        f"    full join f on f.age == users.age\n{third}"
+        "    full join f on f.age == users.age\n"
         "    select:\n        a = users.age\n        b = f.age\n"
     )
     run = cli_public.emit_sql(tmp_path, source, "mysql", "--format", "json")
 
-    messages = [item["message"] for item in run.json["diagnostics"]]
-    expected = (
-        "MySQL SQL emission is not implemented for RelationIR: result. Its SQL reads "
-        "relation flagged more than once"
+    assert run.code == 0, run.json
+    sql = run.json["artifacts"][-1]["sql"]
+    body = sql.split("`flagged` AS (\n", 1)[1].split("\n)\nSELECT /*+", 1)[0]
+    assert ("`__pietto_full`.`__pietto_full_1` = " in body) == (join == "full")
+    assert (
+        sql.count("(\nSELECT *\nFROM `flagged`\nLIMIT 18446744073709551615\n)") == named
     )
-    assert any(message.startswith(expected) for message in messages) == (copies is None)
-    assert run.code == (1 if copies is None else 0), run.json
-    if copies is not None:
-        sql = run.json["artifacts"][-1]["sql"]
-        body = sql.split("`flagged` AS (\n", 1)[1].split("\n)\nSELECT /*+", 1)[0]
-        assert ("`__pietto_full`.`__pietto_full_1` = " in body) == (join == "full")
-        assert sql.count(f"(\n{body}\nLIMIT 18446744073709551615\n)") == copies
-        assert ("JOIN `flagged`" in sql) == (copies == 0)
 
 
 ROWS = (
@@ -2922,30 +2935,21 @@ ANY = "    from users\n    where {}any(c.age == users.age{} for c in {})\n" + RE
             LEFT.format("chained") + "    let d = chained\n"
             "    left join d on d.age == users.age\n"
             "    let e = chained\n    left join e on e.age == users.age\n" + READ,
-            None,
+            4,
             id="three reads",
         ),
     ],
 )
 def test_mysql_computes_once_a_relation_that_it_would_run_again(
-    tmp_path: Path, body: str, limits: int | None
+    tmp_path: Path, body: str, limits: int
 ) -> None:
     """MySQL 8.4.12 and 8.4.13 can return wrong rows where they run the SQL of a relation with an
     outer JOIN or a `not any` filter beside another JOIN, a required `any` among them, once
     per row of an outer JOIN or an `any` that reads it: such a relation ends in a LIMIT that keeps every
-    row, as does each copy of it for two reads, and a third read is refused."""
+    row, as does each of two or more reads of it."""
     source = f"{SOURCE}{CHAINED}query result:\n{body}"
     run = cli_public.emit_sql(tmp_path, source, "mysql", "--format", "json")
 
-    if limits is None:
-        (message,) = [item["message"] for item in run.json["diagnostics"]]
-        assert "Its SQL reads relation chained more than once" in message
-        assert (
-            "MySQL 8.4.12 and 8.4.13 can return wrong rows where they compute such a relation"
-            in message
-        )
-        assert "declare the relation again under another name" in message
-        return
     assert run.code == 0, run.json
     sql = run.json["artifacts"][-1]["sql"]
     assert sql.count("\nLIMIT 18446744073709551615\n)") == limits
@@ -3028,7 +3032,7 @@ def test_mysql_compares_a_not_any_beside_an_any_that_it_may_run_again(
 ) -> None:
     """MySQL 8.4.12 and 8.4.13 return wrong rows too where they run the antijoin of a `not any` beside
     the semijoin of an `any` once per outer row: in a test's own condition, which no
-    relation holds, the `not any` compares with 1, so MySQL makes no antijoin of it."""
+    relation holds, the `not any` compares with 0, so MySQL makes no antijoin of it."""
     body = ANY.format("", f" and {condition}", "users")
     run = cli_public.emit_sql(
         tmp_path, f"{SOURCE}query result:\n{body}", "mysql", "--format", "json"
@@ -3036,7 +3040,7 @@ def test_mysql_compares_a_not_any_beside_an_any_that_it_may_run_again(
 
     assert run.code == 0, run.json
     sql = run.json["artifacts"][-1]["sql"]
-    assert sql.count(") = 1)") == compared
+    assert sql.count(") <> 0)") == compared
 
 
 # Each asof JOIN reads a LATERAL table that MySQL fills again for each row of the relation
@@ -3258,32 +3262,26 @@ PRICED_CHAIN = (
 )
 
 
+@pytest.mark.parametrize("reads", (2, 3))
 @pytest.mark.parametrize(
-    ("kept", "reads", "copied"),
+    "kept",
     [
-        pytest.param(PRICED_CHAIN, 2, True, id="before a right join"),
-        pytest.param(PRICED_CHAIN, 3, False, id="before a right join, three reads"),
+        pytest.param(PRICED_CHAIN, id="before a right join"),
         pytest.param(
             "table kept:\n    from priced\n    group by:\n        id\n"
             "    select:\n        id\n        price = max(price)\n",
-            2,
-            True,
             id="below a group",
         ),
         pytest.param(
             "table kept:\n    from priced\n    select:\n        id\n        price\n"
             "    order by:\n        price\n    limit 1\n",
-            2,
-            False,
             id="below an authored limit",
         ),
     ],
 )
-def test_mysql_copies_a_relation_with_an_asof_join(
-    tmp_path: Path, kept: str, reads: int, copied: bool
+def test_mysql_reads_a_stored_relation_over_an_asof_join_by_its_name(
+    tmp_path: Path, kept: str, reads: int
 ) -> None:
-    """The unique of the joined shape leaves an asof JOIN one latest row, so its `LIMIT 1`
-    picks among no tied rows and each of two reads takes a copy of the relation's SQL."""
     names = ["first", "second", "third"][:reads]
     joins = "".join(
         f"    let {name} = kept\n    left join {name} on {name}.id == orders.id\n"
@@ -3293,16 +3291,10 @@ def test_mysql_copies_a_relation_with_an_asof_join(
     source += "".join(f"        {name} = {name}.price\n" for name in names)
     run = cli_public.emit_sql(tmp_path, source, "mysql", "--format", "json")
 
-    assert run.code == (0 if copied else 1), run.json
-    if not copied:
-        assert run.codes == ["PIE-B1000"]
-        message = run.json["diagnostics"][0]["message"]
-        assert "reads relation kept more than once" in message
-        return
+    assert run.code == 0, run.json
     sql = run.json["artifacts"][-1]["sql"]
-    assert "JOIN `kept`" not in sql
-    for name in names:
-        assert f"\nLIMIT 18446744073709551615\n) AS `{name}`" in sql
+    whole = "(\nSELECT *\nFROM `kept`\nLIMIT 18446744073709551615\n)"
+    assert [f"{whole} AS `{name}`" in sql for name in names] == [True] * reads
 
 
 def test_mysql_refuses_a_value_that_each_table_doubles_over_an_outer_join(

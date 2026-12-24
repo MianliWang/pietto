@@ -20,6 +20,9 @@ use crate::_project::project_execution_template::{ExecutionBinding, ExecutionTem
 use crate::_project::project_refinement::{
     _readable_first_page, LiveR2Witness, RefinedQuery, prepare_live_r2_refinement,
 };
+use crate::py::EmissionArtifactOrCompiledEmissionArtifact as Artifact;
+use pietto_emit::_project::project_sql_emission_ast::query_units;
+use pietto_emit::_project::project_sql_emission_rendering::mysql_reads_once_computed;
 
 /// py: `_project/project_public_r2_proposal.py:22`
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -81,7 +84,7 @@ fn issued(preparation: &Arc<LiveR2Preparation>) -> bool {
 /// `ValueError` `PUBLIC_R2_SOURCE_CLOSURE`/`PUBLIC_R2_SOURCE_ORDER`, or `verify_requirement`'s
 /// `SourceAdmissionError`.
 pub fn retained_requirements(
-    artifact: &crate::py::EmissionArtifactOrCompiledEmissionArtifact,
+    artifact: &Artifact,
     inputs: &[R2SourceInput],
 ) -> Result<Vec<Arc<RetainedSourceRequirement>>, Raised> {
     let fields = artifact.fields();
@@ -132,9 +135,8 @@ pub fn prepare_live_refinement(
         return Err(Raised::value_error("PUBLIC_R2_LIVE_QUERY"));
     }
     let prepared = _prepare_for_template(binding, inputs, template, false)?;
-    let family = binding.artifact.fields().family();
-    _refuse_unqualified(family, main_emits)?;
-    if family == "mysql" {
+    _refuse_unqualified(&binding.artifact, main_emits)?;
+    if binding.artifact.fields().family() == "mysql" {
         _readable_first_page(&prepared.refinement)?;
     }
     let mut issued = _LIVE_R2_PREPARATIONS
@@ -165,18 +167,21 @@ pub fn check_live_refinement(
     }
     let requirements = retained_requirements(&template.artifact, inputs)?;
     crate::_project::project_refinement::check_live_r2_refinement(template, &requirements)?;
-    _refuse_unqualified(template.artifact.fields().family(), main_emits)
+    _refuse_unqualified(&template.artifact, main_emits)
 }
 
 /// py: `_project/project_public_r2_proposal.py:100`
 /// R2's last check on MySQL: no native qualification has run the refined statement of a form
 /// that `main` refuses, one that the unreleased Phase77 opened (D77.67); compile_query recorded
-/// whether `main` emits it (D77.68, the query's `_main_emits`).
+/// whether `main` emits it (D77.68, the query's `_main_emits`). Nor does a page stand for a
+/// relation that the statement reads twice and that only one computation gives the same rows.
 ///
 /// # Errors
 /// `PUBLIC_R2_UNQUALIFIED_FORM`.
-pub fn _refuse_unqualified(family: &str, main_emits: Option<bool>) -> Result<(), Raised> {
-    if family == "mysql" && main_emits != Some(true) {
+pub fn _refuse_unqualified(artifact: &Artifact, main_emits: Option<bool>) -> Result<(), Raised> {
+    let fields = artifact.fields();
+    let once = || mysql_reads_once_computed(query_units(&fields.ast()), fields.rendered());
+    if fields.family() == "mysql" && (main_emits != Some(true) || once()) {
         return Err(Raised::value_error("PUBLIC_R2_UNQUALIFIED_FORM"));
     }
     Ok(())

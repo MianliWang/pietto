@@ -192,8 +192,9 @@ def _separated(selects, kept):
 class _Laterals(_State):
     def lexed(self):
         """The bodies of the CTEs and of the statement (None), each as names, the words and
-        signs of the syntax, and marks where MySQL keeps a SELECT whole; a copy is its CTE's
-        name. Each word has the opening token of the innermost read of a relation around it."""
+        signs of the syntax, and marks where MySQL keeps a SELECT whole; a copy, or a
+        SELECT of all its rows, is its CTE's name. Each word has the opening token of the
+        innermost read of a relation around it."""
         bodies: dict[Any, list[tuple[str, str, Any]]] = {None: []}
         openings: list[tuple[str, str, int] | None] = [None]
         name, laterals, copy = None, 0, None
@@ -208,7 +209,7 @@ class _Laterals(_State):
                 bodies.pop(name, None)
                 bodies[name] = []
             elif (
-                role.startswith(("cte_", "terminal_"))
+                role.startswith(("cte_", "terminal_", "shared_"))
                 and role != "cte_reference"
                 or role == "with"
             ):

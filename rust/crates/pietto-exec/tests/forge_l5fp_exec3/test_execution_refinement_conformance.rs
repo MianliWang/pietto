@@ -67,7 +67,7 @@ fn test_complete_admitted_family_correspondence() {
             assert!(sql.contains(" UNION ALL ") && sql.contains(" IS NULL"));
             assert_eq!(main_emits, Some(false));
             assert_py_err!(
-                _refuse_unqualified("mysql", main_emits),
+                _refuse_unqualified(&template.artifact, main_emits),
                 ["ValueError"],
                 "^PUBLIC_R2_UNQUALIFIED_FORM$"
             );
@@ -75,16 +75,7 @@ fn test_complete_admitted_family_correspondence() {
         }
         let outcome = super::common::built(&key);
         if outcome.status == "BLOCKED" {
-            // MySQL refuses `ordered_operands`, which reads a relation that picks among tied rows
-            // twice, as two copies of it could pick different ones.
-            assert!(
-                [
-                    "rows/A_window_groups/exclude/mysql",
-                    "rows/S_set_boundaries/ordered_operands/mysql",
-                ]
-                .contains(&key.as_str()),
-                "{key}"
-            );
+            assert_eq!(key, "rows/A_window_groups/exclude/mysql");
             continue;
         }
         let artifact = artifact(&outcome);

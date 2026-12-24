@@ -473,7 +473,9 @@ These checks
 read the live query alone, so `recover` makes them in this order also when
 its restated `values` or `parameters` cannot bind. Then, on MySQL, they refuse
 a query in a form that `0.1.11` refused, one that
-Phase77 opened in `0.1.12`, with `recovery_form_not_admitted` (see the R2
+Phase77 opened in `0.1.12`, or one that reads more than once a stored relation
+with a `limit`, a window that picks among tied rows or a parameter in its SQL, or
+that reads such a relation itself, with `recovery_form_not_admitted` (see the R2
 boundary below); `compile_query` records which forms those are, so
 `recover` makes this check also when its restated values or parameters
 cannot bind. Last, they render the bound query's first page. They refuse a
@@ -1037,6 +1039,13 @@ statement, on MySQL also where a later relation tests the value
 The guard of a project `lpad` whose width can leave the signed 32-bit range
 does the same: a result above 268,435,454 characters is `PIE-R3003` with the
 `detail` `lpad_result_limit_exceeded` on `postgres_rows` and `postgres_adbc`.
+
+A MySQL statement that reads a stored relation more than once fails with error 1146, which
+names a temporary table of the server (`'./tmp/#sql...'`), when the server has no memory left
+for such tables. On `mysql_rows` that is `PIE-R3003` with the `detail`
+`temporary_table_memory_limit_exceeded`: no table of yours is missing, and no row was
+wrong. Execute the query again, or raise the server's `temptable_max_ram`
+([MySQL relations that a statement reads twice](language.md#mysql-relations-that-a-statement-reads-twice)).
 
 An [`lpad`](language.md#expressions) whose text is past MySQL's
 `max_allowed_packet` fails on `mysql_rows` as `PIE-R3003` with the `detail`
@@ -2187,8 +2196,8 @@ route, cursor API or whole-result materializer.
   an account without `SESSION_VARIABLES_ADMIN` or `SYSTEM_VARIABLES_ADMIN`. On
   8.4.12 the default `TempTable` tables lose such rows too once a table leaves
   memory, as it does when it outgrows `tmp_table_size` or with `big_tables` on,
-  so Pietto writes a copy of such a relation for each of two reads, and refuses
-  more reads, when it compiles the statement
+  so a statement that Pietto compiles takes each of several reads of such a relation
+  from a SELECT of all its rows
   ([MySQL relations that a statement reads twice](language.md#mysql-relations-that-a-statement-reads-twice)).
 - **Views and tables as sources.** Each attempt reads `SHOW CREATE VIEW` for
   every source that is a view and every view that such a view reads, and
@@ -2663,7 +2672,10 @@ or a successful semantic check alone establishes none of those premises.
   `same_value` in a JOIN `on`, a `Float` key of GROUP BY, DISTINCT or a window, a
   [set of `Float` rows](language.md#mysql-float-sets) other than `union all`, the
   `Float` [`+`, `-`, `*`, `/` and signs](language.md#mysql-float-arithmetic-cell),
-  and values computed from aggregates, such as `count() + 1`, with
+  values computed from aggregates, such as `count() + 1`, and a query that
+  [reads more than once](language.md#mysql-relations-that-a-statement-reads-twice) a
+  relation that MySQL stores and that has a `limit`, a window that picks among tied rows
+  or a parameter in its SQL, or that reads such a relation itself, with
   PIE-R1004 `recovery_form_not_admitted` before any workspace access or
   connection: no native qualification has run R2's refined statement of any
   of them. Only the check that a first page keeps the rules of the query's SQL

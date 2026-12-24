@@ -233,15 +233,15 @@ _HELD_SQL = (
 @pytest.mark.parametrize(
     ("on", "mysql"),
     [
-        ("{any}", "{exists} = 1"),
-        ("t.id == 1 and {any}", "(`t`.`id` = 1) AND ({exists} = 1)"),
-        ("not (not {any})", "NOT (NOT ({exists} = 1))"),
+        ("{any}", "{exists} <> 0"),
+        ("t.id == 1 and {any}", "(`t`.`id` = 1) AND ({exists} <> 0)"),
+        ("not (not {any})", "NOT (NOT ({exists} <> 0))"),
         (
             "not (not {any} or t.active)",
-            "NOT ((NOT ({exists} = 1)) OR `t`.`active`)",
+            "NOT ((NOT ({exists} <> 0)) OR `t`.`active`)",
         ),
         # An antijoin applies to the JOIN an equality that its subquery holds.
-        ("not {any}", "NOT ({exists} = 1)"),
+        ("not {any}", "NOT ({exists} <> 0)"),
         ("{any} or t.active", "{exists} OR `t`.`active`"),
         ("not (not {any} and t.active)", "NOT ((NOT {exists}) AND `t`.`active`)"),
         ("{any} == t.active", "{exists} = `t`.`active`"),
@@ -252,11 +252,11 @@ _HELD_SQL = (
     ],
 )
 @pytest.mark.parametrize("kind", ("left", "right", "inner"))
-def test_mysql_compares_an_existence_test_of_an_outer_join_on_with_one(
+def test_mysql_compares_an_existence_test_of_an_outer_join_on_with_zero(
     tmp_path: Path, kind: str, on: str, mysql: str
 ) -> None:
     """MySQL makes a semijoin of an existence test that holds whenever the ON does, and
-    inside an outer JOIN drops its other conditions or repeats rows. `= 1` prevents it;
+    inside an outer JOIN drops its other conditions or repeats rows. `<> 0` prevents it;
     an INNER JOIN and PostgreSQL keep the bare test."""
     body = (
         f"query q:\n    from rows\n    let t = others\n"
@@ -272,7 +272,7 @@ def test_mysql_compares_an_existence_test_of_an_outer_join_on_with_one(
         ).json["artifacts"][0]["sql"]
         for dialect in ("postgres", "mysql")
     }
-    bare = mysql.replace("{exists} = 1", "{exists}").replace("({exists})", "{exists}")
+    bare = mysql.replace("{exists} <> 0", "{exists}").replace("({exists})", "{exists}")
     want = mysql if kind != "inner" else bare
     line = sql["mysql"].splitlines()[-1]
     assert line.split(" ON ")[1] == want.format(exists=_HELD_SQL)
@@ -305,7 +305,7 @@ _LATER = "    inner join others on others.id == rows.id\n    where any(o.id == r
         (f"not any(o.id > 1 for o in others)\n{_LATER}", 0),
     ],
 )
-def test_mysql_compares_an_any_that_reads_no_outer_row_with_one(
+def test_mysql_compares_an_any_that_reads_no_outer_row_with_zero(
     tmp_path: Path, where: str, compared: int
 ) -> None:
     """Beside the semijoin of a test that reads no field of the row it tests, MySQL
@@ -319,8 +319,8 @@ def test_mysql_compares_an_any_that_reads_no_outer_row_with_one(
         ).text
         for dialect in ("postgres", "mysql")
     }
-    assert sql["mysql"].count(") = 1") == compared
-    assert ") = 1" not in sql["postgres"]
+    assert sql["mysql"].count(") <> 0") == compared
+    assert ") <> 0" not in sql["postgres"]
 
 
 _INNER = "inner join b on b.id == rows.id and {any}"
@@ -352,7 +352,7 @@ def test_mysql_compares_each_existence_test_that_an_outer_join_holds(
         tmp_path, source.replace("postgres.table", "mysql.table"), "mysql"
     ).text
     assert sql.count("EXISTS (SELECT 1 ") == max(compared, 1)
-    assert sql.count(") = 1") == compared
+    assert sql.count(") <> 0") == compared
 
 
 _READS = (
@@ -388,8 +388,8 @@ def test_mysql_compares_the_tests_of_a_relation_that_an_outer_join_extends(
         "json",
     ).json["artifacts"]
     held, pair, query = (item["sql"] for item in artifacts)
-    assert ") = 1" not in held + pair
-    assert query.count(f"WHERE {_HELD_SQL} = 1") == compared
+    assert ") <> 0" not in held + pair
+    assert query.count(f"WHERE {_HELD_SQL} <> 0") == compared
     assert query.count("EXISTS (SELECT 1 ") == 1
 
 

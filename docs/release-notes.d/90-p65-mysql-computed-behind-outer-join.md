@@ -18,13 +18,7 @@ query strangers:
 ```
 
 The JOIN now writes such a column as ``IF(`m1`.`c0` IS NULL, NULL, `m1`.`c1`)``,
-or ends the relation in `LIMIT 18446744073709551615`. MySQL keeps such a
-relation, like grouped, DISTINCT, windowed and set ones, in one temporary table
-and lost rows of a second read once it left memory. Each of two
-reads now reads its own copy, at about twice the time; a third read, or a
-second of an `intersect` or `except` without a `Float`, a relation whose SQL
-holds a parameter or one that picks among tied rows, is refused (PIE-B1003
-`relation_read_limit_exceeded`, PIE-B1000 in single files). A LATERAL let
+or ends the relation in `LIMIT 18446744073709551615`. A LATERAL let
 with that LIMIT is computed again for each outer row. `mysql_rows` refuses
 `MEMORY` temporary tables and computed source view columns.
 
@@ -50,6 +44,6 @@ A handle closed after the one batch that held every row now has the `end`
 a `primary`.
 
 Other targets keep their SQL. MySQL statements without such a value behind an
-outer JOIN or a second read of such a relation keep theirs apart from the
+outer JOIN keep theirs apart from the
 [optimizer hint](../language.md#mysqls-optimizer-switches) that every MySQL
 query now has.

@@ -175,6 +175,7 @@ class _State:
     provenance: Any
     r: Any
     read_cte: Any
+    reads_hold: Any
     reads_in_order: Any
     recomputed: Any
     ref: Any
@@ -257,7 +258,6 @@ class _State:
     sql: Any
     start: Any
     statements: Any
-    stored_read_twice: Any
     stored_tests: Any
     subject: Any
     subjects: Any
@@ -267,6 +267,7 @@ class _State:
     terminal_producers: Any
     test: Any
     tests: Any
+    tied_ctes: Any
     text: Any
     total_parse: Any
     totals: Any

@@ -1471,6 +1471,16 @@ fn _raised_word(text: &str) -> Option<String> {
 /// py: `execution/_errors.py:489`
 pub fn native_word(error: &Raised) -> Option<String> {
     let root = error.module.split('.').next().unwrap_or_default();
+    // MySQL names a temporary table of its own by its file, `Table './tmp/#sql1_d_1fc3'`, and a
+    // table that a query reads by its database, `Table 'app.orders'`.
+    if root == "mysql"
+        && let Some(missing) = error.text.strip_prefix("1146 (42S02): ")
+        && ["/#sql", "\\#sql"]
+            .iter()
+            .any(|file| missing.contains(file))
+    {
+        return Some("temporary_table_memory_limit_exceeded".to_owned());
+    }
     if error.is(("builtins", "OSError")) || matches!(root, "duckdb" | "_duckdb") {
         let args = error.args.as_deref()?;
         if args.iter().any(Option::is_none) {

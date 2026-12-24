@@ -92,7 +92,8 @@ const RULES: &[(&str, &str)] = &[
     ("statement_hint", ""),
     // A relation that MySQL computes once, or once for each read (`mysql_reads`).
     ("every_row", " LIMIT 18446744073709551615"),
-    ("copy_limit", " LIMIT 18446744073709551615"),
+    ("shared_open", "(SELECT * FROM "),
+    ("shared_close", " LIMIT 18446744073709551615)"),
     // `DISTINCT` over the side that an outer JOIN fills with NULL, so that MySQL stores it.
     ("null_extension_open", "IF("),
     ("null_extension_then", " IS NULL, NULL, "),
@@ -114,8 +115,8 @@ const RULES: &[(&str, &str)] = &[
     ("membership_open", " WHERE (EXISTS ("),
     ("membership_open", " WHERE NOT (EXISTS ("),
     // A test that reads no field of the tested row (`mysql_reads`).
-    ("membership_close", ") = 1)"),
-    ("exists_close", ") = 1)"),
+    ("membership_close", ") <> 0)"),
+    ("exists_close", ") <> 0)"),
     // The function and the frame of a window, which `lower_window` reads from the plan.
     ("window_open", ""),
     ("window_result_cast_open", "CAST("),

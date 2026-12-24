@@ -128,6 +128,8 @@ pub(super) fn verify(
         extended: HashSet::new(),
         named: HashSet::new(),
         copied: HashSet::new(),
+        shared: HashSet::new(),
+        settled: HashSet::new(),
         kept: HashSet::new(),
         kept_here: false,
         kept_outside: false,
@@ -151,22 +153,36 @@ pub(super) fn verify(
         .collect();
     r.reads = vec![Vec::new(); units.len()];
     r.extended = extended_units(units);
+    let [mut parameters, mut tied, mut limits] = <[HashSet<usize>; 3]>::default();
     if family == "mysql" {
+        let ends;
+        [parameters, tied, ends] = body_facts(ctes, rendered, &r.settled);
         let (_, mut stored) = extended_values(ast, units, &r.extended, &HashSet::new());
         // The LATERAL bodies that MySQL keeps apart end in the same LIMIT, so MySQL computes
         // none of their values again either.
         stored.extend(unmerged_bodies(units));
         stored.extend(rerun_units(ast, units, &r.extended, &stored));
-        r.apart = laterals_apart(ast, units, &r.extended, &stored);
-        stored.extend(limited_units(&r.apart));
+        // The other CTEs that the statement ends so: `reads_hold` tells below which must.
+        loop {
+            r.apart = laterals_apart(ast, units, &r.extended, &stored);
+            let apart: HashSet<Unit> = limited_units(&r.apart).collect();
+            let known = |&&i: &&usize| !stored.contains(&ctes[i]) && !apart.contains(&ctes[i]);
+            let more: Vec<usize> = ends.intersection(&tied).filter(known).copied().collect();
+            stored.extend(more.iter().map(|&i| ctes[i].clone()));
+            if more.is_empty() {
+                stored.extend(apart);
+                break;
+            }
+            limits.extend(more);
+        }
         (r.markers, _) = extended_values(ast, units, &r.extended, &stored);
         r.kept = kept_rows(units, &stored, &r.apart);
-        // A relation that is read by a copy ends in a LIMIT too, and so does an INTERSECT or
-        // EXCEPT in whose table MySQL keeps the removed rows.
+        // A read by a copy, or of all rows of a name, ends in a LIMIT too, and so does an INTERSECT
+        // or EXCEPT in whose table MySQL keeps the removed rows.
         let copies = rendered
             .events
             .iter()
-            .filter(|event| event.role == "copy_open");
+            .filter(|event| matches!(event.role.as_str(), "copy_open" | "shared_open"));
         let mut limited = stored.clone();
         for unit in ctes {
             let subject = unit_subject(unit)?;
@@ -215,31 +231,36 @@ pub(super) fn verify(
     r.unhinted = family == "mysql";
     r.unit_select(last)?;
     let apart = |i: usize| r.apart.contains_key(&ctes[i]);
-    let stored = |i: usize| stored_rows(&ctes[i], r.stored.contains(&ctes[i]) || apart(i));
+    let stored = |i: usize| {
+        let ends = r.stored.contains(&ctes[i]) && !limits.contains(&i);
+        stored_rows(&ctes[i], ends || apart(i))
+    };
     if family == "mysql" {
-        let (parameters, tied) = body_facts(ctes, rendered);
-        let copyable = |i: usize, times: usize| {
+        let form = |i: usize, times: usize| {
+            // Two reads of MySQL's own INTERSECT or EXCEPT lose rows, by copies or by name.
+            if matches!(&ctes[i], Unit::Set(set)
+                if set.kind != pietto_ast::ast_nodes::SetOperationKind::Union
+                    && !sets::in_groups(set))
+            {
+                return None;
+            }
             // MySQL would compute a relation of `laterals_apart` for each read that it merges.
-            if apart(i) && stored_rows(&ctes[i], false).is_none() {
-                return times <= COPIES && !parameters.contains(&i);
-            }
-            // What a copy reads is computed again for each copy: none may pick among tied rows.
-            let mut pending = vec![i];
-            let mut seen = HashSet::from([i]);
-            while let Some(body) = pending.pop() {
-                pending.extend(r.reads[body].iter().filter(|&&read| seen.insert(read)));
-            }
-            times == 2
-                && seen.is_disjoint(&tied)
-                && match &ctes[i] {
-                    Unit::Set(set) => {
-                        set.kind == pietto_ast::ast_nodes::SetOperationKind::Union
-                            || sets::in_groups(set)
-                    }
-                    _ => !parameters.contains(&i),
-                }
+            Some(
+                apart(i)
+                    && stored_rows(&ctes[i], false).is_none()
+                    && times <= COPIES
+                    && !tied.contains(&i)
+                    && !parameters.contains(&i),
+            )
         };
-        if !r.named.is_disjoint(&r.copied) || !reads_hold(&r.reads, &r.copied, stored, copyable) {
+        // Each read of a CTE that the statement reads more than once by name stands in a SELECT of its own,
+        // and no other read does.
+        let [_, unsettled, _] = body_facts(ctes, rendered, &r.settled);
+        let found = reads_hold(&r.reads, &r.copied, &unsettled, stored, form);
+        if !r.named.is_disjoint(&r.copied)
+            || !r.named.is_disjoint(&r.shared)
+            || found.is_none_or(|(shared, kept)| shared != r.shared || kept != limits)
+        {
             return Ok(false);
         }
         r.needs.again = plans_again(&rendered.sql);
@@ -266,7 +287,7 @@ struct RowBytes<'a> {
     /// Whether the query has header parameters, whose binding gives other ranges.
     parameterized: bool,
     /// Whether MySQL reads the conditions at hand inside an outer JOIN, and the existence and
-    /// membership tests of such a condition, which must compare with 1.
+    /// membership tests of such a condition, which must compare with 0.
     outer: bool,
     compared: Vec<Arc<SQLBlockRead>>,
     /// The `same_value` conjuncts between the inputs of the PostgreSQL JOINs read so far.
@@ -276,7 +297,8 @@ struct RowBytes<'a> {
     /// `extended_values` of a MySQL statement.
     markers: HashMap<PlanRef, Arc<StageColumn>>,
     /// The units that end in a LIMIT which keeps every row: those of `extended_values`, the
-    /// LATERAL bodies of `unmerged_bodies`, the CTEs of `rerun_units` and those of `apart`.
+    /// LATERAL bodies of `unmerged_bodies`, the CTEs of `rerun_units`, those of `apart` and those
+    /// that `reads_hold` asks for.
     stored: HashSet<Unit>,
     /// `laterals_apart`: the units that end in that LIMIT or in HAVING TRUE.
     apart: HashMap<Unit, bool>,
@@ -291,6 +313,11 @@ struct RowBytes<'a> {
     extended: HashSet<Unit>,
     named: HashSet<usize>,
     copied: HashSet<usize>,
+    /// The CTEs that a SELECT of all their rows reads.
+    shared: HashSet<usize>,
+    /// The LIMITs and windows read so far that give the same rows each time: `settled_limit` and
+    /// `settled_window`.
+    settled: HashSet<RenderSubject>,
     /// `kept_rows` of a MySQL statement, whether the SELECT or the test being read stands over
     /// rows of such a unit, whether one around the test does, and which test that is, if any:
     /// Floats must compare as their canonical zeros over such rows, and in a test where they
@@ -374,11 +401,13 @@ impl RowBytes<'_> {
         Ok(())
     }
 
-    /// A read of a CTE unit by its name, or on MySQL by a copy of its SQL, which tells
-    /// whether it was a copy.
+    /// A read of a CTE unit by its name, or on MySQL by a copy of its SQL or a SELECT of all the
+    /// rows of its name, which tells whether it was a copy.
     fn unit_read(&mut self, unit: &Unit, role: &str, subject: &RenderSubject) -> Check<bool> {
         let symbol = unit.symbol().ok_or("AttributeError: symbol")?;
-        if self.family != "mysql" || self.t.peek() != Some("copy_open") {
+        let form = self.t.peek().filter(|_| self.family == "mysql");
+        let shared = form == Some("shared_open");
+        if !shared && form != Some("copy_open") {
             self.ident(role, subject, &symbol.name)?;
             return Ok(false);
         }
@@ -387,21 +416,20 @@ impl RowBytes<'_> {
             .get(&symbol.name)
             .ok_or("ValueError: copied CTE")?;
         self.reads[self.body].push(read);
-        self.copied.insert(read);
         let block = unit_subject(unit)?;
+        if shared {
+            self.shared.insert(read);
+            self.syn("shared_open", &block, "(SELECT * FROM ")?;
+            (self.t).take("identifier", role, subject, Some(&symbol.name), true)?;
+            self.syn("shared_close", &block, " LIMIT 18446744073709551615)")?;
+            return Ok(false);
+        }
+        self.copied.insert(read);
         self.syn("copy_open", &block, "(")?;
         let outer = std::mem::replace(&mut self.outer, self.extended.contains(unit));
         let compared = std::mem::take(&mut self.compared);
         self.unit_select(unit)?;
         (self.outer, self.compared) = (outer, compared);
-        // A copy ends in a LIMIT, so that MySQL pushes no reader's condition into it.
-        // One that is only kept apart takes them.
-        if !(self.stored.contains(unit)
-            || self.apart.contains_key(unit)
-            || matches!(unit, Unit::Result(u) if u.limit.is_some()))
-        {
-            self.syn("copy_limit", &block, " LIMIT 18446744073709551615")?;
-        }
         self.syn("copy_close", &block, ")")?;
         Ok(true)
     }

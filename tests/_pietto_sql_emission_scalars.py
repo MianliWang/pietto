@@ -1984,7 +1984,7 @@ class _Scalars(_State):
                 scan is None or correlated is not None,
                 "a source read by an existence value is correlated",
             )
-            closing = ") = 1)" if compared else ")"
+            closing = ") <> 0)" if compared else ")"
             closed, _ = self.take("syntax", "exists_close", closing, original)
             if compared:
                 self.compared_tests.append(original)
@@ -2102,7 +2102,7 @@ class _Scalars(_State):
             _need(alias == scope, "membership read scope")
             if inline is None:
                 self.copy_columns(name, copied)
-            closing = ")) = 1)" if compared else "))"
+            closing = ")) <> 0)" if compared else "))"
             closed, _ = self.take("syntax", "in_close", closing, original)
             if compared:
                 self.compared_tests.append(original)

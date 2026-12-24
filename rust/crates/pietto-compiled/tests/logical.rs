@@ -9,8 +9,8 @@
 //! `verify_logical_export`'s outcome on each exported child. `PIETTO_COMPILED_LOGICAL=<file>`
 //! runs another dump; `PIETTO_CORPUS_INPUTS=<dir>` names the inputs directory the dump ran in.
 //! The MySQL statements of three input projects that read a relation that MySQL stores twice,
-//! which round 4 of lane marker refused, are dropped from `logical.jsonl` by hand; some of them now
-//! read a copy of the relation for each read, which these oracle facts do not hold.
+//! which round 4 of lane marker refused, are dropped from `logical.jsonl` by hand; most of them now
+//! select all rows of the relation by its name for each read, which these oracle facts do not hold.
 
 mod common;
 

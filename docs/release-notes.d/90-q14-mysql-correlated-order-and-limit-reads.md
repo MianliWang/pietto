@@ -31,11 +31,9 @@ PostgreSQL 18.6; 2,128 cells ended in a timeout or in an error of MySQL's own.
   Under the query's own `order by` and `limit` MySQL reads it for every row and
   PostgreSQL only for the rows that it keeps, so MySQL can report the error where
   PostgreSQL returns rows.
-- In a `where`, MySQL SQL writes `(value IN (...)) = 1`. Without the
+- In a `where`, MySQL SQL writes `(value IN (...)) <> 0`. Without the
   comparison MySQL 8.4.12 lost rows and added others where the statement also joined
   or tested a table larger than the join buffer (256 KiB by default).
-- Such a read counts as one read of the relation that the `let` reads. MySQL project
-  SQL still refuses a statement that reads a stored relation three times.
 - `save_recoverable` and `recover` still refuse a query with such a read.
 
 `compile_query`, `load_bundle` and execution also take such a read now, and a JOIN of
@@ -43,7 +41,7 @@ such a `let`, when the statement reads another relation with an `order by` or `l
 of its own. On both databases they refused the SQL that `emit-sql` had verified, with
 PIE-R1004 `COMPILED_ALIASES`.
 
-MySQL project SQL now also writes `EXISTS (...) = 1` and `(value IN (...)) = 1` for a
+MySQL project SQL now also writes `EXISTS (...) <> 0` and `(value IN (...)) <> 0` for a
 test of a `let` that reads a captured field and selects a value with a relation read
 in it, such as `select known = id in ids`. The bare test had the same fault.
 

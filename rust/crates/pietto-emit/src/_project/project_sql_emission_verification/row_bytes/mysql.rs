@@ -254,17 +254,20 @@ pub(super) fn captures(producer: &Producer) -> bool {
             .any(|node| matches!(node, RowValue::SQLCapturedReference(_))))
 }
 
-/// The CTEs whose own SQL in the WITH list holds a parameter token, and those whose SQL picks
-/// among tied rows: an authored LIMIT, a window over the order of tied rows or a ROWS frame.
+/// The CTEs whose own SQL in the WITH list holds a parameter token, those whose SQL picks among
+/// tied rows (an authored LIMIT, a window over the order of tied rows or a ROWS frame, but for the
+/// `settled` ones), and those that end in the LIMIT which keeps every row.
 pub(super) fn body_facts(
     ctes: &[Unit],
     rendered: &RenderedSQL,
-) -> (HashSet<usize>, HashSet<usize>) {
+    settled: &HashSet<RenderSubject>,
+) -> [HashSet<usize>; 3] {
     use crate::_project::project_sql_emission_rendering::MYSQL_TIED_WINDOWS;
     let names: HashMap<&str, usize> = (ctes.iter().enumerate())
         .filter_map(|(i, unit)| Some((unit.symbol()?.name.as_str(), i)))
         .collect();
-    let (mut body, mut parameters, mut tied) = (None, HashSet::new(), HashSet::new());
+    let (mut body, mut previous) = (None, "");
+    let [mut parameters, mut tied, mut limited] = <[HashSet<usize>; 3]>::default();
     for event in &rendered.events {
         let text = rendered.sql.get(event.start as usize..event.end as usize);
         let text = text
@@ -274,16 +277,19 @@ pub(super) fn body_facts(
             "cte_name" => body = names.get(text.trim_matches('`')).copied(),
             "with_body" => body = None,
             _ if event.kind == "parameter" => parameters.extend(body),
+            "limit" | "window_open" | "window_frame_unit" if settled.contains(&event.subject) => {}
             "limit" => tied.extend(body),
             "window_open" | "window_frame_unit"
                 if MYSQL_TIED_WINDOWS.contains(&text) || text.starts_with("ROWS") =>
             {
                 tied.extend(body)
             }
+            "cte_body_close" if previous == "every_row" => limited.extend(body),
             _ => {}
         }
+        previous = &event.role;
     }
-    (parameters, tied)
+    [parameters, tied, limited]
 }
 
 /// Whether MySQL reads a value from a subquery: another relation's, or the derived table of a
@@ -327,27 +333,41 @@ pub(super) fn stored_rows(unit: &Unit, every_row: bool) -> Option<bool> {
     }
 }
 
-/// Whether no CTE that MySQL stores with more than one row is read more than once once the
-/// merged CTEs stand in their readers, but through copies of its SQL, each a read where it
-/// stands: then the statement reads it twice, by copies only, it is a UNION or a relation
-/// whose SQL holds no parameter, nothing it reads picks among tied rows (`copyable`, which takes
-/// the count of the reads), and a CTE that copies stand for is itself read nowhere. `reads` lists
-/// the CTEs that each body reads, the final body last. MySQL 8.4.12 loses rows of a second read of such a table once it leaves memory;
-/// two copies were right where it did, at about twice the time at most (the lane's REPORT.md,
-/// rounds 4 and 5).
+/// The CTEs that a statement which reads its CTEs so reads by name more than once and that MySQL
+/// stores with more than one row; None where MySQL 8.4.12 can lose rows. `reads` lists the CTEs
+/// that each body reads, the final body last; a read through a merged CTE counts once for each read
+/// of it, a copy of a CTE's SQL is a read where it stands, and a CTE that copies stand for is
+/// itself read nowhere. MySQL loses rows of a second read of the bare name of such a table once it
+/// leaves memory, so `form` says for a count of reads whether copies of its SQL stand for the CTE,
+/// or its name in a SELECT with a LIMIT, or, None, that no form is right.
+///
+/// Also those that MySQL stores only as a LIMIT ends them: it would merge them and so compute each
+/// again for each read, and what they pick among tied rows could differ (`unsettled`).
+#[allow(clippy::type_complexity)] // the two sets of the statement
 pub(super) fn reads_hold(
     reads: &[Vec<usize>],
     copied: &HashSet<usize>,
+    unsettled: &HashSet<usize>,
     stored: impl Fn(usize) -> Option<bool>,
-    copyable: impl Fn(usize, usize) -> bool,
-) -> bool {
+    form: impl Fn(usize, usize) -> Option<bool>,
+) -> Option<(HashSet<usize>, HashSet<usize>)> {
     let last = reads.len() - 1;
     let mut times = vec![0usize; reads.len()];
     times[last] = 1;
+    let mut stored: Vec<_> = (0..last).map(stored).collect();
+    let [mut shared, mut kept] = <[HashSet<usize>; 2]>::default();
     for reader in (0..reads.len()).rev() {
+        if reader < last
+            && times[reader] > 1
+            && stored[reader].is_none()
+            && unsettled.contains(&reader)
+        {
+            stored[reader] = Some(true);
+            kept.insert(reader);
+        }
         let each = if copied.contains(&reader) {
             0
-        } else if reader == last || stored(reader).is_some() {
+        } else if reader == last || stored[reader].is_some() {
             times[reader].min(1)
         } else {
             times[reader]
@@ -356,11 +376,21 @@ pub(super) fn reads_hold(
             times[read] = (times[read] + each).min(COPIES + 1);
         }
     }
-    (0..last).all(|i| match stored(i) {
-        Some(true) if copied.contains(&i) => times[i] > 1 && copyable(i, times[i]),
-        Some(true) => times[i] <= 1,
-        _ => !copied.contains(&i),
-    })
+    for (i, &times) in times[..last].iter().enumerate() {
+        let copy = copied.contains(&i);
+        let often = stored[i] == Some(true) && times > 1;
+        if often && !copy {
+            shared.insert(i);
+        }
+        if if often {
+            form(i, times) != Some(copy)
+        } else {
+            copy
+        } {
+            return None;
+        }
+    }
+    Some((shared, kept))
 }
 
 /// The units whose rows an outer JOIN NULL-extends once MySQL has merged each CTE that it can:
@@ -474,7 +504,7 @@ pub(super) enum Of {
     Rerun,
 }
 
-/// `conjunct_tests` outside an outer JOIN, each with whether it compares with 1 as well: a semijoin
+/// `conjunct_tests` outside an outer JOIN, each with whether it compares with 0 as well: a semijoin
 /// that reads no row does in an ON or a WHERE, as does a test of which MySQL keeps rows for each
 /// row, and an antijoin beside a semijoin does where MySQL may run the two again.
 pub(super) fn compared_tests(
@@ -587,7 +617,7 @@ impl Merging<'_> {
         if let Some(input) = scan_input(unit) {
             all.add(self.read(&Producer::Unit(input)));
         }
-        // Inside an outer JOIN every test compares with 1, and MySQL makes no JOIN of it.
+        // Inside an outer JOIN every test compares with 0, and MySQL makes no JOIN of it.
         let bare = !self.extended.contains(unit);
         match unit {
             Unit::Join(join) => {
@@ -660,7 +690,7 @@ pub(super) fn rerun_units(
         let extends = matches!(kind, AuthoredJoinKind::Left | AuthoredJoinKind::Full);
         let body = matches!(right, Producer::Unit(unit) if _inline_body(unit));
         if join.membership.is_some() {
-            // The tests of a semi JOIN's own condition, which no outer JOIN compares with 1.
+            // The tests of a semi JOIN's own condition, which no outer JOIN compares with 0.
             let on = join.predicate.as_ref();
             if !reads_no_left(join) {
                 reads.push((right.clone(), joined_tests(ast, on, Of::Rerun), false));

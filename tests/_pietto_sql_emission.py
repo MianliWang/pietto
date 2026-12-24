@@ -3608,6 +3608,25 @@ def mysql_values_only(variant):
     select id, label
     order by id
 """,
+        # MySQL 8.4 numbers the tied rows in another order for each read that it computes.
+        "tied_twice": "table base:\n    values(id: Int, tie: Int, part: Int):\n"
+        + "".join(f"        {n}, {n * n % 7 % 2}, {n % 5 % 2}\n" for n in range(24))
+        + """table tied:
+    from base
+    select:
+        id
+        part
+        n = row_number() window(partition by part order by tie)
+        total = sum(part) window(partition by part)
+query result:
+    from tied
+    let again = tied
+    left join again on again.id == tied.id
+    where tied.part == 1
+    select:
+        id = tied.id
+        same = tied.n == again.n
+""",
     }
     contract = json.loads(parameterized_fixture("mysql", bodies[variant])["contract"])
     contract["sources"] = []
@@ -5794,19 +5813,10 @@ MYSQL_TIED_WINDOWS = {
     "NTH_VALUE(",
 }
 PER_TARGET_STATUS = {
-    # MySQL keeps a relation that the statement reads twice in one temporary table and
-    # loses rows of a second read once that table leaves memory; each of two reads reads
-    # a copy of it, but no copy of a relation that picks among tied rows: refused there.
-    **{
-        key: {"postgres": "VERIFIED", "mysql": "BLOCKED"}
-        for key in (
-            ("L_let_relations", "diamond_limit"),
-            ("O_named_later", "union_dag"),
-            ("O_result_sharing", "order_limit_self_join"),
-            ("S_set_boundaries", "ordered_operands"),
-            # An EXCEPT read twice: no copy of an INTERSECT or EXCEPT either.
-            ("S_set_boundaries", "except_read_twice"),
-        )
+    # MySQL loses rows of its own EXCEPT where a statement reads it twice.
+    ("S_set_boundaries", "except_read_twice"): {
+        "postgres": "VERIFIED",
+        "mysql": "BLOCKED",
     },
     # R15 admits GROUPS and its exclusion on PostgreSQL only; MySQL keeps a
     # typed blocker and is never given an emulation.

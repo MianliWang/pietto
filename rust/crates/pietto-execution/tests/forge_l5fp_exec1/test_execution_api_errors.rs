@@ -245,6 +245,45 @@ fn test_a_mysql_key_scan_that_its_bound_ends_is_a_statement_timeout() {
     );
 }
 
+/// MySQL's error 1146 of a temporary table of its own, which the server had no memory to read
+/// again, has a word that says so; one of a table that the query reads has none.
+#[test]
+fn test_a_temporary_table_that_mysql_lost_is_not_a_missing_table() {
+    for (table, word) in [
+        (
+            "./tmp/#sql1_d_1fc3",
+            Some("temporary_table_memory_limit_exceeded"),
+        ),
+        (
+            "/var/tmp/#sql1_d_1fc3",
+            Some("temporary_table_memory_limit_exceeded"),
+        ),
+        (
+            r".\tmp\#sql1_d_1fc3",
+            Some("temporary_table_memory_limit_exceeded"),
+        ),
+        ("app.orders", None),
+        ("app.#sql1_d_1fc3", None),
+    ] {
+        let mut raised = Raised::new(
+            ("mysql.connector.errors", "ProgrammingError"),
+            &format!("1146 (42S02): Table '{table}' doesn't exist"),
+        );
+        raised.sqlstate = Some("42S02".to_owned());
+        let failure = errors::attempt_failure(&raised, Some("query"), false, true, true, false);
+        assert_eq!(
+            (
+                failure.code.as_str(),
+                failure.detail.as_deref(),
+                failure.sqlstate.as_deref(),
+                failure.cause.as_deref()
+            ),
+            ("PIE-R3003", word, Some("42S02"), Some("ProgrammingError")),
+            "{table}"
+        );
+    }
+}
+
 /// A server's numeric error gets a detail word only where one kind of failure among those that the
 /// statement records can have raised it, and none where a PostgreSQL source computes an `Int` too.
 #[test]
@@ -728,6 +767,7 @@ source_type_io_not_admitted PIE-R2007 POSTGRES_SOURCE_TYPE_IO_NOT_QUALIFIED
 source_type_not_admitted PIE-R2007 POSTGRES_SOURCE_TYPE_NOT_QUALIFIED
 source_value_out_of_range PIE-R1002 PIE-R2007 DUCKDB_ARROW_VALUES SQLITE_SOURCE_VALUES
 table_function_not_admitted PIE-R1003 MYSQL_TABLE_FUNCTION_ROUTE
+temporary_table_memory_limit_exceeded PIE-R3003
 transaction_mismatch PIE-R2006 POSTGRES_ADBC_TRANSACTION_CHANGED POSTGRES_TRANSACTION_CHANGED
 transaction_missing PIE-R2006 POSTGRES_ADBC_TRANSACTION_UNESTABLISHED POSTGRES_TRANSACTION_NOT_ESTABLISHED
 transaction_status_mismatch PIE-R2006 POSTGRES_ADBC_INITIAL_TRANSACTION POSTGRES_ADBC_TRANSACTION_STATUS POSTGRES_TRANSACTION_STATUS

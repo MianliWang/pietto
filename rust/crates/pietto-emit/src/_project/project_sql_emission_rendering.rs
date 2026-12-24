@@ -94,9 +94,9 @@ pub use collect::{_carriers, _collect_lateral, _ordinal, _unnest_rows};
 pub use joins::{_join_condition, _join_relation, _join_select};
 pub(in crate::_project) use mysql::scanned;
 pub use mysql::{
-    INNER_JOIN, Joins, MYSQL_EVERY_ROW_READ_TWICE, MYSQL_JOIN_CHAIN_READ_LIMIT,
-    MYSQL_STORED_READ_TWICE, MYSQL_TIED_WINDOWS, NO_JOINS, OUTER_JOIN, both, laterals_apart,
-    limited_units, misruns, mysql_repeated_read, test_joins,
+    INNER_JOIN, Joins, MYSQL_STORED_READ_TWICE, MYSQL_TIED_WINDOWS, NO_JOINS, OUTER_JOIN, both,
+    laterals_apart, limited_units, misruns, mysql_reads_once_computed, mysql_repeated_read,
+    test_joins,
 };
 use mysql::{
     Place, guarded, keeps, kept_keys, lateral_body, limited, mysql_copies, null_extensions,
@@ -263,7 +263,7 @@ pub struct _Writer<'a> {
     parameterized: bool,
     /// Whether MySQL reads the conditions being written inside an outer JOIN.
     outer: bool,
-    /// The existence and membership tests of such a condition that compare with 1.
+    /// The existence and membership tests of such a condition that compare with 0.
     compared: Vec<Arc<SQLBlockRead>>,
     /// The `null_safe_keys` of the JOINs that a PostgreSQL statement has written.
     keyed: Vec<Arc<SQLOperation>>,
@@ -273,8 +273,8 @@ pub struct _Writer<'a> {
     markers: HashMap<PlanRef, Arc<StageColumn>>,
     /// The units that a LIMIT keeps MySQL from merging, so that it pushes no condition into them
     /// and computes none of their values again for a missing row: those of `null_extensions`,
-    /// among them the LATERAL bodies of `unmerged_lets`, the CTEs of `rerun_relations` and those
-    /// of `apart` that end in it.
+    /// among them the LATERAL bodies of `unmerged_lets`, the CTEs of `rerun_relations`, `whole` and
+    /// those of `apart` that end in it.
     stored: HashSet<Unit>,
     /// `laterals_apart` of a MySQL statement.
     apart: HashMap<Unit, bool>,
@@ -283,6 +283,14 @@ pub struct _Writer<'a> {
     /// `nullable_units` of a MySQL statement, and its `mysql_copies`.
     nullable: HashSet<Unit>,
     copied: HashSet<Unit>,
+    /// The CTEs that a MySQL statement reads more than once by name: `mysql_copies`.
+    shared: HashSet<Unit>,
+    /// The CTEs that a MySQL statement reads more than once and MySQL would merge, although two
+    /// computations of one may pick other tied rows: `mysql_copies`.
+    whole: HashSet<Unit>,
+    /// The LIMITs and windows written so far that give the same rows each time: `settled_limit` and
+    /// `settled_window`.
+    settled: HashSet<Subject>,
     /// `stored_readers` of a MySQL statement, and where the equalities being written stand.
     readers: HashSet<Unit>,
     place: Standing,
@@ -406,6 +414,9 @@ impl<'a> _Writer<'a> {
             pushed: HashMap::new(),
             nullable: HashSet::new(),
             copied: HashSet::new(),
+            shared: HashSet::new(),
+            whole: HashSet::new(),
+            settled: HashSet::new(),
             readers: HashSet::new(),
             place: Standing::default(),
             guards: Guards::default(),
@@ -596,7 +607,10 @@ impl<'a> _Writer<'a> {
         (self.compared.iter()).any(|read| std::ptr::eq(&**read, value))
     }
 
-    /// A read of a CTE unit: its name, or the unit's own SQL where the statement reads a copy.
+    /// A read of a CTE unit: its name, the unit's own SQL where the statement reads a copy, or a
+    /// SELECT of all its rows where it reads the name more than once. No condition of a reader
+    /// reaches the name there: with keys for two different ones on one shared table, MySQL 8.4.12
+    /// failed once that table left memory (b-en7/REPORT.md).
     fn unit_read(&mut self, unit: &Unit, role: &str, subject: &Subject) -> Raises<()> {
         if self.copied.contains(unit) {
             let block = unit_subject(unit)?;
@@ -605,21 +619,18 @@ impl<'a> _Writer<'a> {
             let compared = std::mem::take(&mut self.compared);
             _unit_select(self, unit)?;
             (self.outer, self.compared) = (outer, compared);
-            // MySQL pushes a reader's condition into no relation with a LIMIT, as into none that
-            // two reads share, so the copy keeps the shared relation's plan: r5/limit1.json.
-            // The conditions of one that is only kept apart go into it as into the relation.
-            if !(self.stored.contains(unit)
-                || self.apart.contains_key(unit)
-                || matches!(unit, Unit::Result(u) if u.limit.is_some()))
-            {
-                self.syntax(" LIMIT 18446744073709551615", "copy_limit", &block)?;
-            }
             return self.syntax(")", "copy_close", &block);
         }
         let symbol = unit
             .symbol()
             .ok_or_else(|| unrenderable("named producer"))?;
-        self.identifier(&symbol.name, role, subject)
+        if !self.shared.contains(unit) {
+            return self.identifier(&symbol.name, role, subject);
+        }
+        let block = unit_subject(unit)?;
+        self.syntax("(SELECT * FROM ", "shared_open", &block)?;
+        self.identifier(&symbol.name, role, subject)?;
+        self.syntax(" LIMIT 18446744073709551615)", "shared_close", &block)
     }
 
     /// A copy's column list, after its alias.
