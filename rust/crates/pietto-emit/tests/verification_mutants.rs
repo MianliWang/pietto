@@ -961,6 +961,41 @@ fn row_verifier_refuses_a_mysql_float_total_without_its_guard() {
     }
 }
 
+/// A MySQL window whose frame leaves out the current row verifies only with its test for a row on
+/// that side of it, and a count only with the zero of an empty frame.
+#[test]
+fn row_verifier_refuses_a_mysql_frame_without_its_row_test() {
+    let body = |parameter: &str, call: &str, bounds: &str| {
+        format!(
+            "query result{parameter}:\n    from rows\n    select n = {call} window(order by id rows between {bounds})\n"
+        )
+    };
+    let before = body("", "count()", "2 preceding and 1 preceding");
+    let after = body("", "last_value(id)", "1 following and 2 following");
+    let bound = body("(k: Int)", "count(id)", "k following and 2 following");
+    for (name, body, splice) in [
+        ("open", &before, ("frame_row_open", None, "CASE WHEN NOT ")),
+        ("rank", &before, ("frame_row_call", None, "RANK()")),
+        ("any", &before, ("frame_row_then", None, " > 0 THEN ")),
+        (
+            "null",
+            &before,
+            ("frame_row_close", Some(" ELSE 0 END"), " END"),
+        ),
+        ("lag", &after, ("frame_row_call", None, "LAG(1)")),
+        ("two", &after, ("frame_row_then", None, " = 2 THEN ")),
+        (
+            "zero",
+            &after,
+            ("frame_row_close", Some(" END"), " ELSE 0 END"),
+        ),
+        ("one", &bound, ("frame_row_or", None, " = 1 OR ")),
+    ] {
+        let name = format!("verification_frame_row_{name}");
+        refuses_rewritten_tokens("mysql", &name, body, &[splice]);
+    }
+}
+
 /// PostgreSQL's `lpad` over a `bigint` width verifies only with its guard: not with another
 /// bound or failure, nor with a failure that PostgreSQL can fold while it plans.
 #[test]

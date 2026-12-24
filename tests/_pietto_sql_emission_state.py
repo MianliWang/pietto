@@ -92,6 +92,7 @@ class _State:
     float_equalities: Any
     float_equality: Any
     following: Any
+    frame_guard: Any
     full_orphans: Any
     function_evidence: Any
     function_select: Any

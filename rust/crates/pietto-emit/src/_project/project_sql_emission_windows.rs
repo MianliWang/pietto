@@ -16,7 +16,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
-use pietto_ast::ast_nodes::{Ast, Expr, Id, NamedWindowDeclaration, NodeId};
+use pietto_ast::ast_nodes::{Ast, Expr, Id, NamedWindowDeclaration, NodeId, WindowFrameBound};
 use pietto_plan::_project::project_sql_emission_parameters::{
     self as parameters, Original, OriginalRef, Parameter, PyValue, Uses,
 };
@@ -36,9 +36,9 @@ use pietto_semantic::py::{
 };
 use pietto_semantic::semantic::model::{EffectiveNullability, TypeKind, ValueTypeKind};
 use pietto_semantic::semantic::window_semantics::{
-    NavigationOffsetFact, NthValuePositionFact, ResolvedNamedWindowUse,
+    FrameSide, NavigationOffsetFact, NthValuePositionFact, ResolvedNamedWindowUse,
     ResolvedWindowFunctionModifiers, WindowFrameExclusion, WindowNthDirection, WindowNullTreatment,
-    WindowOrderFieldBinding, WindowPartitionFieldBinding, postgres_misreads_ties,
+    WindowOrderFieldBinding, WindowPartitionFieldBinding, frame_side, postgres_misreads_ties,
 };
 use pyvalue::PyInt;
 
@@ -582,7 +582,19 @@ pub struct WindowColumn {
     pub selected: bool,
     pub argument_cast: Option<String>,
     pub result_cast: Option<String>,
+    pub guard: Option<FrameGuard>,
 }
+
+/// What MySQL asks before the calls of a window whose frame leaves out the current row: whether a
+/// row lies on that side of it (`frame_side`).
+#[derive(Clone)]
+pub struct FrameGuard {
+    pub side: FrameSide,
+    /// The guard's own placeholder of a header parameter that gives the frame's offset, which
+    /// holds the current row at 0.
+    pub parameter: Option<Arc<rows::SQLParameterRead>>,
+}
+
 impl WindowColumn {
     /// py: line 415
     pub fn __repr__(&self) -> String {
@@ -889,7 +901,8 @@ pub fn column_nodes(column: &WindowColumn) -> i64 {
         + column.arguments.len()
         + specification.partitions.len()
         + specification.orders.len()
-        + usize::from(specification.frame.is_some());
+        + usize::from(specification.frame.is_some())
+        + usize::from(column.guard.is_some());
     i64::try_from(count).expect("a node count fits i64")
 }
 
@@ -1353,6 +1366,104 @@ pub fn _specification(
     })
 }
 
+/// The side of a `FrameGuard` of a planned window, and the read of the header parameter that it
+/// tests.
+pub fn planned_guard<'a>(
+    ast: &Ast,
+    family: &str,
+    function: &str,
+    policy: &'a ProjectSQLWindowPolicy,
+) -> Option<(FrameSide, Option<&'a Arc<ProjectSQLCountRead>>)> {
+    use pietto_semantic::py::ValidatedFrameOrValidatedFrameNotApplicable as V;
+    let V::ValidatedFrame(frame) = &policy.specification.frame else {
+        return None;
+    };
+    let mut reads = policy.frame_parameters.iter();
+    let mut bound = |bound: &WindowFrameBound| {
+        let (offset, read) = match bound.offset {
+            Some(Expr::ParameterRefExpr(_)) => (None, reads.next()),
+            Some(Expr::LiteralExpr(id)) => {
+                (_integer_literal(Some(&(&ast.get(id).value).into())), None)
+            }
+            _ => (None, None),
+        };
+        (distance(bound.kind.value(), offset.as_deref()), read)
+    };
+    let (start, first) = bound(ast.get(frame.resolved.start?));
+    let (end, last) = bound(ast.get(frame.resolved.end?));
+    let side = guarded_side(family, function, start, end)?;
+    Some((
+        side,
+        if side == FrameSide::Before {
+            last
+        } else {
+            first
+        },
+    ))
+}
+
+/// The side of the `FrameGuard` that a window column needs, and the offset read that it repeats.
+pub fn required_guard<'a>(
+    family: &str,
+    column: &'a WindowColumn,
+) -> Option<(FrameSide, Option<&'a Arc<rows::SQLParameterRead>>)> {
+    let frame = column.specification.frame.as_deref()?;
+    // A header parameter's bound has no number.
+    let bound = |(kind, text): &(String, String)| {
+        let number = text
+            .split(' ')
+            .next()
+            .filter(|text| text.parse::<i64>().is_ok());
+        distance(kind, number)
+    };
+    let side = guarded_side(
+        family,
+        &column.function,
+        bound(&frame.start),
+        bound(&frame.end),
+    )?;
+    Some((
+        side,
+        frame.parameters[usize::from(side == FrameSide::Before)].as_ref(),
+    ))
+}
+
+/// Whether a column has the guard that it needs; the checks of its leaf are the caller's.
+pub fn guard_agrees(family: &str, column: &WindowColumn) -> bool {
+    match (&column.guard, required_guard(family, column)) {
+        (None, None) => true,
+        (Some(guard), Some((side, offset))) => {
+            guard.side == side && guard.parameter.is_some() == offset.is_some()
+        }
+        _ => false,
+    }
+}
+
+/// A frame bound's distance from the current row, None where it is unbounded; 1 stands for the
+/// offset of a header parameter, which has no text.
+fn distance(kind: &str, offset: Option<&str>) -> Option<i128> {
+    let offset = offset.map_or(1, literal_int);
+    match kind {
+        "offset_preceding" => Some(-offset),
+        "current_row" => Some(0),
+        "offset_following" => Some(offset),
+        _ => None,
+    }
+}
+
+/// `frame_side` where MySQL would take the current row all the same.
+fn guarded_side(
+    family: &str,
+    function: &str,
+    start: Option<i128>,
+    end: Option<i128>,
+) -> Option<FrameSide> {
+    let framed = AGGREGATE.contains(&function) || FRAME_VALUE.contains(&function);
+    (family == "mysql" && framed)
+        .then(|| frame_side(start, end))
+        .flatten()
+}
+
 /// py: `_project/project_sql_emission_windows.py:845`: one realized frame and its finite
 /// offsets (exact non-negative counts or distances inside signed64), or None without a frame.
 pub fn _frame(
@@ -1526,6 +1637,17 @@ pub fn build_stage(
                 reads.order.push((binding, read_of(r#use)));
             }
         }
+        // The guard stands before the frame, and so does its placeholder.
+        let guard = planned_guard(ast, target, &function, policy)
+            .map(|(side, read)| {
+                let read = read.map(|read| count_parameter(target, read, native.as_deref_mut()));
+                Ok(FrameGuard {
+                    side,
+                    parameter: read.transpose()?,
+                })
+            })
+            .transpose()
+            .map_err(fail)?;
         let mut specification =
             _specification(ast, policy, &reads, target, native.as_deref_mut()).map_err(fail)?;
         // A placeholder is one occurrence's own, so a frame that holds one is written in place.
@@ -1658,6 +1780,7 @@ pub fn build_stage(
             selected,
             argument_cast,
             result_cast,
+            guard,
         }));
     }
     let stage = Arc::new(WindowStage {
@@ -1857,34 +1980,33 @@ fn reads_parameter(column: &WindowColumn) -> bool {
 }
 
 /// Whether the SQL writes the parameters of a window's frame in the WINDOW clause, after the
-/// SELECT list: those of a Float total (`total_windows`).
+/// SELECT list: those of a window of `shared_windows`.
 pub fn frame_last(column: &WindowColumn) -> bool {
-    totals_float(column) && reads_parameter(column)
+    (totals_float(column) || column.guard.is_some()) && reads_parameter(column)
 }
 
 /// `frame_last` of a window of the plan whose frame reads a header parameter.
 pub fn planned_frame_last(
-    ast: &Ast,
-    window: &ProjectSQLWindow,
+    function: &str,
+    guarded: bool,
     arguments: &[Arc<ProjectSQLWindowArgument>],
 ) -> bool {
-    matches!(
-        function_identity(ast, window).as_deref(),
-        Some("sum" | "avg")
-    ) && (arguments.first())
-        .and_then(|argument| argument.value_type.as_ref())
-        .is_some_and(|value| {
-            value.kind == ValueTypeKind::Known
-                && value.resolved_type.kind == TypeKind::Builtin
-                && value.resolved_type.name == "Float"
-        })
+    guarded
+        || matches!(function, "sum" | "avg")
+            && (arguments.first())
+                .and_then(|argument| argument.value_type.as_ref())
+                .is_some_and(|value| {
+                    value.kind == ValueTypeKind::Known
+                        && value.resolved_type.kind == TypeKind::Builtin
+                        && value.resolved_type.name == "Float"
+                })
 }
 
-/// MySQL's Float totals over an inline window, and PostgreSQL's whose frame reads a parameter,
-/// each with the name under which the WINDOW clause defines that window after the authored ones:
-/// a total has several calls, MySQL computes each OVER clause that repeats a window's text apart,
-/// and each writing of a parameter would bind again.
-pub fn total_windows(
+/// The inline windows of values with several calls, a Float total or a `FrameGuard`'s, each with
+/// the name under which the WINDOW clause defines that window after the authored ones: MySQL
+/// computes each OVER clause that repeats a window's text apart, and each writing of a parameter
+/// would bind again, so PostgreSQL's Float totals are among them when the frame reads one.
+pub fn shared_windows(
     family: &str,
     stage: Option<&WindowStage>,
 ) -> Vec<(Arc<WindowColumn>, String)> {
@@ -1892,8 +2014,11 @@ pub fn total_windows(
         return Vec::new();
     };
     (stage.columns.iter())
-        .filter(|column| column.specification.symbol.is_none() && totals_float(column))
-        .filter(|column| family == "mysql" || reads_parameter(column))
+        .filter(|column| column.specification.symbol.is_none())
+        .filter(|column| {
+            column.guard.is_some()
+                || totals_float(column) && (family == "mysql" || reads_parameter(column))
+        })
         .zip(stage.definitions.len()..)
         .map(|(column, index)| (column.clone(), format!("w{index}")))
         .collect()
@@ -2650,6 +2775,54 @@ impl std::hash::Hash for CompiledWindowSubject {
 /// The lowering's pre-window reads, by read record address.
 pub type CompiledReads = IndexMap<Address, Arc<rows::StageColumn>>;
 
+/// The `FrameGuard` of one compiled window, whose bounds `compiled_specification` checks.
+fn compiled_guard(
+    records: &_CompiledRecords,
+    specification: &Value,
+    family: &str,
+    function: &str,
+    leaves: &mut dyn FnMut(&Address) -> _Compiled<Arc<rows::SQLParameterRead>>,
+) -> _Compiled<Option<FrameGuard>> {
+    use pietto_project_base::_project::project_compiled_schema::ScalarValue;
+    let described = grouping::_py_at(records, specification)?.get("frame")?;
+    if *described == Value::None {
+        return Ok(None);
+    }
+    let bound = |bound: &Value| -> _Compiled<(Option<i128>, Option<Address>)> {
+        let [kind, offset] = <[Value; 2]>::try_from(grouping::_py_iter(bound)?)
+            .map_err(|_| SchemaError::Python("ValueError"))?;
+        let Value::Str(kind) = kind else {
+            return Err(SchemaError::Python("TypeError"));
+        };
+        let read = (offset.address().filter(|a| a.kind == "parameter_read")).cloned();
+        let number = match &offset {
+            Value::None => None,
+            _ if read.is_some() => None,
+            offset => match grouping::_py_at(records, offset)?.get("value")? {
+                Value::Scalar(scalar) => match &scalar.value {
+                    ScalarValue::Int(number) => Some(number.to_string()),
+                    _ => None,
+                },
+                _ => None,
+            },
+        };
+        Ok((distance(&kind, number.as_deref()), read))
+    };
+    let [_, start, end, _] = <[Value; 4]>::try_from(grouping::_py_iter(described)?)
+        .map_err(|_| SchemaError::Python("ValueError"))?;
+    let ((start, first), (end, last)) = (bound(&start)?, bound(&end)?);
+    let Some(side) = guarded_side(family, function, start, end) else {
+        return Ok(None);
+    };
+    let read = if side == FrameSide::Before {
+        last
+    } else {
+        first
+    };
+    let parameter = read.as_ref().map(leaves).transpose()?;
+    Ok(Some(FrameGuard { side, parameter }))
+}
+
 /// py: `_project/project_sql_emission_windows.py:1592`
 /// Construct one effective OVER clause from closed resolved references; `leaves` gives each
 /// header-parameter frame offset its placeholder leaf.
@@ -2993,6 +3166,14 @@ pub fn build_compiled_stage(
             }
             arguments.push(Arc::new(argument));
         }
+        // The guard stands before the frame, and so does its placeholder.
+        let guard = compiled_guard(
+            records,
+            value.get("specification")?,
+            family,
+            function,
+            leaves,
+        )?;
         let specification = compiled_specification(
             plan,
             value.get("specification")?,
@@ -3100,6 +3281,7 @@ pub fn build_compiled_stage(
                 selected,
                 argument_cast,
                 result_cast,
+                guard,
             }),
         );
     }

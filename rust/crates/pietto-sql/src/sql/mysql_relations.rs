@@ -10,10 +10,10 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 use pietto_ir::ir::model::{
-    _field_refs, AggregateCallIR, AggregateWindowCallIR, ExpressionIR, FieldId, FieldRefIR, JoinIR,
-    JoinKindIR, NamedWindowDeclarationIR, NamedWindowLocalSpecIR, RelationIR, RelationInputIR,
+    _field_refs, AggregateCallIR, ExpressionIR, FieldId, FieldRefIR, JoinIR, JoinKindIR,
+    NamedWindowDeclarationIR, NamedWindowLocalSpecIR, RelationIR, RelationInputIR,
     RelationInputRoleIR, RelationSourceIR, SourceIR, StaticValue, SymbolId, SymbolNamespace,
-    TypeKindIR, WindowOrderItemIR, WindowUseKindIR,
+    TypeKindIR, WindowOrderItemIR, WindowSpecIR, WindowUseKindIR,
 };
 use pietto_semantic::_generated_names::generated_name;
 use pietto_semantic::semantic::model::DeclaredDigits;
@@ -47,7 +47,7 @@ use crate::sql::relations::{
 use crate::sql::render::{SqlError, SqlErrorKind, SqlResultOf, dropped, from_py_error, hold};
 use crate::sql::window_strategy::{
     NamedWindowLoweringDecision, NamedWindowLoweringStrategy, WindowTargetDialect,
-    decide_named_window_lowering, named_use_of,
+    decide_named_window_lowering, guarded_side, named_use_of,
 };
 
 /// py: `sql/mysql_relations.py:81`: MySQL's largest LIMIT, which keeps every row.
@@ -562,7 +562,7 @@ fn relation_sql(
         relation = qualify_alias_captured_order_fields(&relation, &qualifier, true)?;
     }
     let positions = order_output_positions(&relation, true);
-    let mut windows = TotalWindows::new(named_decision.as_deref());
+    let mut windows = SharedWindows::new(named_decision.as_deref());
     let projections = relation.projections.iter().map(|projection| {
         Ok(format!(
             "    {}",
@@ -1775,13 +1775,13 @@ pub fn _mysql_table_name(source: &SourceIR) -> SqlResultOf<Vec<String>> {
     Ok(parts)
 }
 
-/// The windows of one SELECT that its Float totals read by name, each declared once.
-pub struct TotalWindows {
+/// The windows of one SELECT that values of several calls read by name, each declared once.
+pub struct SharedWindows {
     used: BTreeSet<String>,
     declared: Vec<(String, String)>,
 }
 
-impl TotalWindows {
+impl SharedWindows {
     fn new(decision: Option<&NamedWindowLoweringDecision>) -> Self {
         let named = decision.map_or(&[][..], |decision| &decision.emission_declarations);
         Self {
@@ -1790,25 +1790,18 @@ impl TotalWindows {
         }
     }
 
-    /// One aggregate window: `over_sql` is a native use of an authored window.
-    fn render(
-        &mut self,
-        call: &Arc<AggregateWindowCallIR>,
-        over_sql: Option<&str>,
-    ) -> SqlResultOf<String> {
-        if !totals_float(&call.function, &call.arguments)
-            || over_sql.is_some_and(|over| over.starts_with('`'))
-        {
-            return render_mysql_aggregate_window_call(call, over_sql);
-        }
+    /// The OVER clause of a value of several calls: the name of its window. `over_sql` is a native
+    /// use of an authored window, whose own name stays.
+    fn over(&mut self, spec: &WindowSpecIR, over_sql: Option<String>) -> SqlResultOf<String> {
         let over = match over_sql {
-            Some(over) => over.to_owned(),
+            Some(over) if over.starts_with('`') => return Ok(over),
+            Some(over) => over,
             None => format!(
                 "({})",
                 render_mysql_window_components(
-                    &call.spec.partition_by,
-                    &call.spec.order_by,
-                    call.spec.frame.as_ref()
+                    &spec.partition_by,
+                    &spec.order_by,
+                    spec.frame.as_ref()
                 )?
                 .join(" ")
             ),
@@ -1825,7 +1818,7 @@ impl TotalWindows {
                 name
             }
         };
-        render_mysql_aggregate_window_call(call, Some(&format!("`{name}`")))
+        Ok(format!("`{name}`"))
     }
 }
 
@@ -1834,41 +1827,44 @@ pub fn _render_projection(
     expression: &ExpressionIR,
     name: Option<&str>,
     named_decision: Option<&NamedWindowLoweringDecision>,
-    windows: &mut TotalWindows,
+    windows: &mut SharedWindows,
 ) -> SqlResultOf<String> {
     if is_window(expression) && name.is_none() {
         return Err(mysql_error(
             "MySQL window projections require an explicit alias",
         ));
     }
-    let sql = if named_use_of(expression).is_some() {
+    let mut over_sql = None;
+    if named_use_of(expression).is_some() {
         let Some(decision) = named_decision else {
             return Err(mysql_error(
                 "named window call requires one relation strategy",
             ));
         };
-        let over_sql = if matches!(
+        if matches!(
             decision.strategy,
             NamedWindowLoweringStrategy::NativePreserve
                 | NamedWindowLoweringStrategy::NativeReorder
         ) {
-            Some(_render_named_over(expression)?)
-        } else {
-            None
-        };
-        match expression {
-            ExpressionIR::WindowCallIR(call) => {
-                render_mysql_window_call(call, over_sql.as_deref())?
-            }
-            ExpressionIR::AggregateWindowCallIR(call) => {
-                windows.render(call, over_sql.as_deref())?
-            }
-            _ => unreachable!("only window calls have a named use"),
+            over_sql = Some(_render_named_over(expression)?);
         }
-    } else if let ExpressionIR::AggregateWindowCallIR(call) = expression {
-        windows.render(call, None)?
-    } else {
-        render_mysql_expression(expression)?
+    }
+    let sql = match expression {
+        ExpressionIR::WindowCallIR(call) => {
+            if guarded_side(&call.identity.name, &call.spec).is_some() {
+                over_sql = Some(windows.over(&call.spec, over_sql)?);
+            }
+            render_mysql_window_call(call, over_sql.as_deref())?
+        }
+        ExpressionIR::AggregateWindowCallIR(call) => {
+            if totals_float(&call.function, &call.arguments)
+                || guarded_side(&call.function, &call.spec).is_some()
+            {
+                over_sql = Some(windows.over(&call.spec, over_sql)?);
+            }
+            render_mysql_aggregate_window_call(call, over_sql.as_deref())?
+        }
+        _ => render_mysql_expression(expression)?,
     };
     let sql = output_sql(expression, sql);
     match name {

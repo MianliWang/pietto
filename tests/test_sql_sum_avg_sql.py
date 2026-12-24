@@ -357,6 +357,40 @@ def test_mysql_float_window_totals_read_one_named_window(tmp_path: Path) -> None
     )
 
 
+def test_mysql_guards_a_float_total_once_over_a_frame_without_this_row(
+    tmp_path: Path,
+) -> None:
+    # The calls of one total, and values over one authored window, read one window.
+    path = cli_public.source(
+        tmp_path,
+        _MYSQL_READINGS + "query beside:\n"
+        "    from readings\n"
+        "    let earlier = window(order by id rows between 3 preceding and 1 preceding)\n"
+        "    select:\n"
+        "        total = sum(level) window(order by id rows between 1 following and 2 following)\n"
+        "        mean = avg(level) window earlier\n"
+        "        last = last_value(hits) window earlier\n",
+    )
+
+    run = cli_public.run("emit-sql", path, "--dialect", "mysql")
+
+    after, before = " OVER `__pietto_window`", " OVER `earlier`"
+    total = f"{_total('`level`', before)} / COUNT(`level`){before}"
+    assert (run.code, run.err) == (0, b"")
+    assert run.text == (
+        "-- beside\n"
+        f"SELECT {WINDOW_HINT}\n"
+        f"    CASE WHEN LEAD(1){after} = 1 THEN {_total('`level`', after)} END AS `total`,\n"
+        f"    CASE WHEN ROW_NUMBER(){before} > 1 THEN {total} END AS `mean`,\n"
+        f"    CASE WHEN ROW_NUMBER(){before} > 1 THEN LAST_VALUE(`hits`){before} END"
+        " AS `last`\n"
+        "FROM `readings`\n"
+        "WINDOW\n"
+        "    `earlier` AS (ORDER BY `id` ASC ROWS BETWEEN 3 PRECEDING AND 1 PRECEDING),\n"
+        "    `__pietto_window` AS (ORDER BY `id` ASC ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING);\n"
+    )
+
+
 def test_mysql_windows_of_other_totals_keep_their_sql(tmp_path: Path) -> None:
     # An average of Int adds up DOUBLE values too, so its statement fixes the setting.
     fields = (

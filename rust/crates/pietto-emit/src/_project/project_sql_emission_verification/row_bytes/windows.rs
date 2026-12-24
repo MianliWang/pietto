@@ -1,6 +1,7 @@
 //! Re-read of window specifications, clauses and values.
 
 use super::*;
+use pietto_semantic::semantic::window_semantics::FrameSide;
 
 /// Whether MySQL checks a window in the projection around its SELECT: the `sum` of an Int.
 pub(super) fn checked_outside(column: &WindowColumn) -> bool {
@@ -16,9 +17,9 @@ fn float_window(column: &WindowColumn) -> bool {
         && matches!(column.arguments.as_slice(), [argument] if read(argument))
 }
 
-/// The names under which MySQL's Float totals, and PostgreSQL's over a frame that reads a
-/// parameter, read their inline windows, after the authored ones.
-pub(super) fn total_names(
+/// The names under which MySQL's Float totals and guarded calls, and PostgreSQL's Float totals over
+/// a frame that reads a parameter, read their inline windows, after the authored ones.
+pub(super) fn shared_names(
     family: &str,
     stage: Option<&WindowStage>,
 ) -> Vec<(Arc<WindowColumn>, String)> {
@@ -27,9 +28,8 @@ pub(super) fn total_names(
         for column in &stage.columns {
             let bound = (column.specification.frame.iter())
                 .any(|frame| frame.parameters.iter().any(Option::is_some));
-            if float_window(column)
-                && column.specification.symbol.is_none()
-                && (family == "mysql" || bound)
+            if column.specification.symbol.is_none()
+                && (column.guard.is_some() || float_window(column) && (family == "mysql" || bound))
             {
                 let index = stage.definitions.len() + names.len();
                 names.push((column.clone(), format!("w{index}")));
@@ -175,9 +175,9 @@ impl RowBytes<'_> {
 
     /// Re-derive the generated WINDOW clause, definition by definition.
     pub(super) fn window_clause(&mut self, stage: Option<&WindowStage>, alias: &str) -> Check<()> {
-        let totals = total_names(self.family, stage);
+        let shared = shared_names(self.family, stage);
         let Some(stage) =
-            stage.filter(|stage| !(stage.definitions.is_empty() && totals.is_empty()))
+            stage.filter(|stage| !(stage.definitions.is_empty() && shared.is_empty()))
         else {
             return Ok(());
         };
@@ -196,7 +196,7 @@ impl RowBytes<'_> {
             self.syn("window_spec_close", &reference, ")")?;
             self.span("window_specification", &reference, start);
         }
-        for (position, (column, name)) in totals.iter().enumerate() {
+        for (position, (column, name)) in shared.iter().enumerate() {
             if position != 0 || !stage.definitions.is_empty() {
                 self.syn("window_clause_separator", &stage_ref, ", ")?;
             }
@@ -228,10 +228,10 @@ impl RowBytes<'_> {
         column: &WindowColumn,
         reference: &RenderSubject,
         alias: &str,
-        total: Option<&str>,
+        shared: Option<&str>,
     ) -> Check<()> {
         self.syn("window_over", reference, " OVER ")?;
-        match (&column.specification.symbol, total) {
+        match (&column.specification.symbol, shared) {
             (Some(symbol), _) => self.ident("window_reference", reference, &symbol.name),
             (None, Some(name)) => self.ident("window_reference", reference, name),
             (None, None) => self.inline_window(&column.specification, reference, alias),
@@ -243,7 +243,7 @@ impl RowBytes<'_> {
         &mut self,
         column: &WindowColumn,
         alias: &str,
-        total: Option<&str>,
+        shared: Option<&str>,
         spelling: &str,
         half: bool,
     ) -> Check<()> {
@@ -260,19 +260,51 @@ impl RowBytes<'_> {
             self.syn("total_guard_half", &reference, " * 0.5e0")?;
         }
         self.syn("window_close", &reference, ")")?;
-        self.window_over(column, &reference, alias, total)
+        self.window_over(column, &reference, alias, shared)
     }
 
     /// Re-derive one window occurrence's exact bytes from its own plan.
-    /// `total` names the window of a Float total.
+    /// `shared` names the window of a value with several calls.
     pub(super) fn window_value(
         &mut self,
         column: &WindowColumn,
         alias: &str,
-        total: Option<&str>,
+        shared: Option<&str>,
     ) -> Check<()> {
         let reference = sub(&column.window.r#ref());
         let start = self.t.offset;
+        let Some(guard) = &column.guard else {
+            self.window_calls(column, alias, shared)?;
+            self.span("window", &reference, start);
+            return Ok(());
+        };
+        // The frame leaves out the current row: MySQL first asks whether a row lies there.
+        self.syn("frame_row_open", &reference, "CASE WHEN ")?;
+        if let Some(read) = &guard.parameter {
+            self.count(read)?;
+            self.syn("frame_row_or", &reference, " = 0 OR ")?;
+        }
+        let before = guard.side == FrameSide::Before;
+        let call = if before { "ROW_NUMBER()" } else { "LEAD(1)" };
+        self.syn("frame_row_call", &reference, call)?;
+        self.window_over(column, &reference, alias, shared)?;
+        let then = if before { " > 1 THEN " } else { " = 1 THEN " };
+        self.syn("frame_row_then", &reference, then)?;
+        self.window_calls(column, alias, shared)?;
+        let empty = column.function == "count";
+        let close = if empty { " ELSE 0 END" } else { " END" };
+        self.syn("frame_row_close", &reference, close)?;
+        self.span("window", &reference, start);
+        Ok(())
+    }
+
+    fn window_calls(
+        &mut self,
+        column: &WindowColumn,
+        alias: &str,
+        shared: Option<&str>,
+    ) -> Check<()> {
+        let reference = sub(&column.window.r#ref());
         self.needs.windows |= self.family == "mysql"
             && ["sum", "avg"].contains(&column.function.as_str())
             && column.column.realization().tag == "Float";
@@ -280,11 +312,9 @@ impl RowBytes<'_> {
             if column.argument_cast.is_some() || column.result_cast.is_some() {
                 return Err("ValueError: Float total");
             }
-            self.float_total(&column.function, &reference, &mut |r, spelling, half| {
-                r.total_call(column, alias, total, spelling, half)
-            })?;
-            self.span("window", &reference, start);
-            return Ok(());
+            return self.float_total(&column.function, &reference, &mut |r, spelling, half| {
+                r.total_call(column, alias, shared, spelling, half)
+            });
         }
         if column.result_cast.is_some() {
             self.syn("window_result_cast_open", &reference, "CAST(")?;
@@ -350,12 +380,11 @@ impl RowBytes<'_> {
             }
         }
         self.syn("window_close", &reference, ")")?;
-        self.window_over(column, &reference, alias, None)?;
+        self.window_over(column, &reference, alias, shared)?;
         if let Some(cast) = &column.result_cast {
             let close = format!(" AS {cast})");
             self.syn("window_result_cast_close", &reference, &close)?;
         }
-        self.span("window", &reference, start);
         Ok(())
     }
 }

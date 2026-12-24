@@ -408,6 +408,7 @@ class _Stages(_State):
                     "window_result_cast_open",
                     "total_guard_open",
                     "mean_open",
+                    "frame_row_open",
                 )
             ):
                 node = {"kind": "window", **self.window_parse(block)}
@@ -1295,6 +1296,10 @@ class _Stages(_State):
                     )
                     assert resolved is not None
                     specification = resolved
+                _need(
+                    node["guard"] == self.frame_guard(function, specification["frame"]),
+                    "MySQL asks for a row before a frame without the current row",
+                )
                 # MySQL answers MIN or MAX of its window's ORDER BY key from the edge of a
                 # ROWS frame, NULL included, unless the argument is an expression.
                 _need(

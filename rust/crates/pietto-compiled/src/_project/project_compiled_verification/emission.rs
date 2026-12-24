@@ -55,6 +55,7 @@ use pietto_project_core::moved::_project::project_query_block_ir::CompiledIRRefe
 
 use super::{RELATIONS, at, canonical, items, json_object_matches, json_of, member, need, raise};
 use crate::ports::ExecArtifactPort;
+use pietto_semantic::semantic::window_semantics::FrameSide;
 
 type R<T> = Result<T, SchemaError>;
 type Ref = Arc<CompiledIRReference>;
@@ -2101,6 +2102,20 @@ impl<'a> Emission<'a> {
                             && column.arguments.len() == arguments.len(),
                         "EMISSION_WINDOW_COLUMN",
                     )?;
+                    let frame = cx.rec(described.get("specification")?)?.get("frame")?;
+                    let guard = column.guard.as_ref();
+                    if let Some((guard, leaf)) =
+                        guard.and_then(|guard| Some((guard, guard.parameter.as_ref()?)))
+                    {
+                        let bound = if guard.side == FrameSide::Before {
+                            2
+                        } else {
+                            1
+                        };
+                        let offset = super::nth(&super::nth(frame, bound)?, 1)?;
+                        let leaf = RowValue::SQLParameterRead(leaf.clone());
+                        self.scalar(&leaf, addr(&offset)?, Some(producer), Some(r#use), None)?;
+                    }
                     // A header-parameter argument is a placeholder leaf in native order; the
                     // window stage check covers every other argument.
                     for (argument, pair) in column.arguments.iter().zip(arguments.iter()) {
@@ -2118,7 +2133,6 @@ impl<'a> Emission<'a> {
                             )?;
                         }
                     }
-                    let frame = cx.rec(described.get("specification")?)?.get("frame")?;
                     if let (Some(actual), false) = (&column.specification.frame, frame.is_none()) {
                         for (leaf, at) in actual.parameters.iter().zip([1, 2]) {
                             let offset = super::nth(&super::nth(frame, at)?, 1)?;

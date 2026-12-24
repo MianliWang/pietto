@@ -1,6 +1,8 @@
 //! Window specifications, clauses and values.
 
 use super::*;
+use pietto_semantic::semantic::window_semantics::FrameSide;
+use pietto_sql::sql::mysql_render::{MYSQL_ROW_AFTER, MYSQL_ROW_BEFORE};
 
 /// py: `_project/project_sql_emission_rendering.py:1407`: the exact OVER body, shared by an
 /// inline use and a WINDOW definition.
@@ -95,8 +97,8 @@ impl _Writer<'_> {
 /// py: `_project/project_sql_emission_rendering.py:1452`: one generated WINDOW clause listing
 /// every named definition in order.
 pub fn _window_clause(w: &mut _Writer<'_>, stage: Option<&WindowStage>, alias: &str) -> Raises<()> {
-    let totals = windowing::total_windows(w.family(), stage);
-    let Some(stage) = stage.filter(|stage| !(stage.definitions.is_empty() && totals.is_empty()))
+    let shared = windowing::shared_windows(w.family(), stage);
+    let Some(stage) = stage.filter(|stage| !(stage.definitions.is_empty() && shared.is_empty()))
     else {
         return Ok(());
     };
@@ -115,7 +117,7 @@ pub fn _window_clause(w: &mut _Writer<'_>, stage: Option<&WindowStage>, alias: &
         w.syntax(")", "window_spec_close", &reference)?;
         w.enclose("window_specification", &reference, start);
     }
-    for (position, (column, name)) in totals.iter().enumerate() {
+    for (position, (column, name)) in shared.iter().enumerate() {
         if position != 0 || !stage.definitions.is_empty() {
             w.syntax(", ", "window_clause_separator", &stage_ref)?;
         }
@@ -142,18 +144,18 @@ fn inline_window(
     Ok(())
 }
 
-/// The OVER clause of one call: the window's name, authored or of `total_windows`, or itself.
+/// The OVER clause of one call: the window's name, authored or of `shared_windows`, or itself.
 fn window_over(
     w: &mut _Writer<'_>,
     column: &WindowColumn,
     reference: &Subject,
     alias: &str,
-    total: Option<&str>,
+    shared: Option<&str>,
 ) -> Raises<()> {
     w.syntax(" OVER ", "window_over", reference)?;
     let specification = &column.specification;
     let name = (specification.symbol.as_ref()).map(|symbol| symbol.name.as_str());
-    match name.or(total) {
+    match name.or(shared) {
         Some(name) => w.identifier(name, "window_reference", reference),
         None => inline_window(w, specification, reference, alias),
     }
@@ -161,15 +163,51 @@ fn window_over(
 
 /// py: `_project/project_sql_emission_rendering.py:1471`: one window occurrence: its
 /// spelling, then its exact OVER specification.
-/// `total` names the window of a Float total (`windowing::total_windows`).
+/// `shared` names the window of a value with several calls (`windowing::shared_windows`).
 pub fn _window_value(
     w: &mut _Writer<'_>,
     column: &WindowColumn,
     alias: &str,
-    total: Option<&str>,
+    shared: Option<&str>,
 ) -> Raises<()> {
     let reference = Subject::from(&column.window.r#ref());
     let start = w.offset;
+    if let Some(guard) = &column.guard {
+        let [call, test] = match guard.side {
+            FrameSide::Before => MYSQL_ROW_BEFORE,
+            FrameSide::After => MYSQL_ROW_AFTER,
+        };
+        w.syntax("CASE WHEN ", "frame_row_open", &reference)?;
+        if let Some(read) = &guard.parameter {
+            // An offset of 0 rows holds the current row.
+            w.count(read)?;
+            w.syntax(" = 0 OR ", "frame_row_or", &reference)?;
+        }
+        w.syntax(call, "frame_row_call", &reference)?;
+        window_over(w, column, &reference, alias, shared)?;
+        w.syntax(&format!("{test} THEN "), "frame_row_then", &reference)?;
+    }
+    window_calls(w, column, &reference, alias, shared)?;
+    if column.guard.is_some() {
+        let empty = if column.function == "count" {
+            " ELSE 0 END"
+        } else {
+            " END"
+        };
+        w.syntax(empty, "frame_row_close", &reference)?;
+    }
+    w.enclose("window", &reference, start);
+    Ok(())
+}
+
+/// The calls of one window occurrence.
+fn window_calls(
+    w: &mut _Writer<'_>,
+    column: &WindowColumn,
+    reference: &Subject,
+    alias: &str,
+    shared: Option<&str>,
+) -> Raises<()> {
     w.needs.windows |= w.family() == "mysql" && windowing::adds_doubles(column);
     if windowing::totals_float(column) {
         let [argument] = column.arguments.as_slice() else {
@@ -181,32 +219,30 @@ pub fn _window_value(
         };
         let terminal = Subject::from(&read.terminal);
         let function = column.function.as_str();
-        super::aggregates::float_total(w, function, &reference, &mut |w, spelling, half| {
-            w.syntax(spelling, "window_open", &reference)?;
+        return super::aggregates::float_total(w, function, reference, &mut |w, spelling, half| {
+            w.syntax(spelling, "window_open", reference)?;
             w.identifier(alias, "window_argument_scope", &terminal)?;
-            w.syntax(".", "window_argument_qualifier", &reference)?;
+            w.syntax(".", "window_argument_qualifier", reference)?;
             w.identifier(&read.name, "window_argument_column", &terminal)?;
             if half {
-                w.syntax(" * 0.5e0", "total_guard_half", &reference)?;
+                w.syntax(" * 0.5e0", "total_guard_half", reference)?;
             }
-            w.syntax(")", "window_close", &reference)?;
-            window_over(w, column, &reference, alias, total)
-        })?;
-        w.enclose("window", &reference, start);
-        return Ok(());
+            w.syntax(")", "window_close", reference)?;
+            window_over(w, column, reference, alias, shared)
+        });
     }
     if column.result_cast.is_some() {
-        w.syntax("CAST(", "window_result_cast_open", &reference)?;
+        w.syntax("CAST(", "window_result_cast_open", reference)?;
     }
     let spelling = windowing::SPELLING
         .iter()
         .find(|(function, _)| *function == column.function)
         .map(|(_, spelling)| *spelling)
         .ok_or_else(|| unrenderable("window function"))?;
-    w.syntax(&format!("{spelling}("), "window_open", &reference)?;
+    w.syntax(&format!("{spelling}("), "window_open", reference)?;
     if column.function == "count" && column.arguments.is_empty() {
         // count() counts every row of the frame, as COUNT(*) does.
-        w.syntax("*", "window_row_count", &reference)?;
+        w.syntax("*", "window_row_count", reference)?;
     }
     // MySQL takes the MIN or MAX of a window's first ORDER BY key from the edge of a ROWS frame
     // alone and gives NULL where a NULL or no row stands there. It knows the key through a merged
@@ -218,29 +254,29 @@ pub fn _window_value(
         && (specification.frame.as_ref()).is_some_and(|frame| frame.unit == "rows");
     for argument in &column.arguments {
         if argument.position != 0 {
-            w.syntax(", ", "window_argument_separator", &reference)?;
+            w.syntax(", ", "window_argument_separator", reference)?;
         }
         if let Some(read) = &argument.read {
             if column.argument_cast.is_some() {
-                w.syntax("CAST(", "window_argument_cast_open", &reference)?;
+                w.syntax("CAST(", "window_argument_cast_open", reference)?;
             }
             if coalesced {
-                w.syntax("COALESCE(", "window_argument_coalesce_open", &reference)?;
+                w.syntax("COALESCE(", "window_argument_coalesce_open", reference)?;
             }
             let terminal = Subject::from(&read.terminal);
-            w.char_open(read.char_source(), &reference)?;
+            w.char_open(read.char_source(), reference)?;
             w.identifier(alias, "window_argument_scope", &terminal)?;
-            w.syntax(".", "window_argument_qualifier", &reference)?;
+            w.syntax(".", "window_argument_qualifier", reference)?;
             w.identifier(&read.name, "window_argument_column", &terminal)?;
-            w.char_close(read.char_source(), &reference)?;
+            w.char_close(read.char_source(), reference)?;
             if coalesced {
-                w.syntax(")", "window_argument_coalesce_close", &reference)?;
+                w.syntax(")", "window_argument_coalesce_close", reference)?;
             }
             if let Some(cast) = &column.argument_cast {
                 w.syntax(
                     &format!(" AS {cast})"),
                     "window_argument_cast_close",
-                    &reference,
+                    reference,
                 )?;
             }
         } else if let Some(parameter) = &argument.parameter {
@@ -248,9 +284,9 @@ pub fn _window_value(
                 w.parameter_read(parameter)?;
             } else if w.family() == "postgres" {
                 // PostgreSQL's structural count is int4; the int8 anchor is cast.
-                w.syntax("CAST(", "window_count_open", &reference)?;
+                w.syntax("CAST(", "window_count_open", reference)?;
                 w.parameter_read(parameter)?;
-                w.syntax(" AS pg_catalog.int4)", "window_count_close", &reference)?;
+                w.syntax(" AS pg_catalog.int4)", "window_count_close", reference)?;
             } else {
                 // MySQL refuses CAST(? AS SIGNED) as a LAG/LEAD offset or NTILE count; every
                 // MySQL count is a bare placeholder.
@@ -261,19 +297,18 @@ pub fn _window_value(
                 .literal
                 .as_ref()
                 .ok_or_else(|| unrenderable("window argument"))?;
-            w.emit(literal, "literal", "window_argument_literal", &reference)?;
+            w.emit(literal, "literal", "window_argument_literal", reference)?;
         }
     }
-    w.syntax(")", "window_close", &reference)?;
-    window_over(w, column, &reference, alias, None)?;
+    w.syntax(")", "window_close", reference)?;
+    window_over(w, column, reference, alias, shared)?;
     if let Some(cast) = &column.result_cast {
         w.syntax(
             &format!(" AS {cast})"),
             "window_result_cast_close",
-            &reference,
+            reference,
         )?;
     }
-    w.enclose("window", &reference, start);
     Ok(())
 }
 

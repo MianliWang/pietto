@@ -787,6 +787,50 @@ def test_mysql_writes_a_groups_frame_without_an_offset_as_range(call, bounds):
     assert _decodes(forged) is not None
 
 
+@pytest.mark.parametrize("call", ("first_value(id)", "max(money)", "count(text)"))
+@pytest.mark.parametrize(
+    "frame,test",
+    (
+        ("rows between 2 preceding and 1 preceding", "ROW_NUMBER() OVER `w0` > 1"),
+        (
+            "range between unbounded preceding and 1 preceding",
+            "ROW_NUMBER() OVER `w0` > 1",
+        ),
+        ("rows between 1 following and unbounded following", "LEAD(1) OVER `w0` = 1"),
+        ("range between 1 following and 1 following", "LEAD(1) OVER `w0` = 1"),
+        ("rows between 2 preceding and 0 preceding", None),
+        ("range between 0 following and 1 following", None),
+        ("rows between 1 preceding and 1 following", None),
+    ),
+)
+def test_mysql_asks_for_a_row_beside_this_one_where_the_frame_leaves_it_out(
+    call, frame, test
+):
+    """Over a relation of one constant row MySQL 8.4 takes that row for such a frame."""
+    key = {t: _int_key(t, 0, 10, width=16) for t in TARGETS}
+    written = {
+        t: _build(_item(t, _window(call, frame), key=key[t]))
+        for t in ("postgres", "mysql")
+    }
+    assert all(_decodes(outcome) is None for outcome in written.values())
+    sql = _sql(written["mysql"])
+    assert "CASE" not in _sql(written["postgres"])
+    if test is None:
+        assert "CASE" not in sql and "WINDOW" not in sql
+        return
+    none = " ELSE 0" if call.startswith("count") else ""
+    assert re.search(
+        rf"CASE WHEN {re.escape(test)} THEN \S+\(.*\) OVER `w0`{none} END AS `c\d+`",
+        sql,
+    )
+    assert sql.count("OVER `w0`") == 2 and sql.count(" WINDOW `w0` AS (") == 1
+    # The other side's test and a count without its zero are other statements.
+    other = test.replace("> 1", "= 1") if "ROW" in test else test.replace("= 1", "> 1")
+    for forged_sql in (sql.replace(test, other), sql.replace(" ELSE 0", "")):
+        if forged_sql != sql:
+            assert _decodes({**written["mysql"], "sql": forged_sql}) is not None
+
+
 def test_mysql_refuses_a_groups_frame_with_an_exclusion_by_its_exclusion():
     window = _window("first_value(id)", "groups current row exclude {}")
     assert _build(_item("mysql", window.format("no others")))["status"] == "VERIFIED"

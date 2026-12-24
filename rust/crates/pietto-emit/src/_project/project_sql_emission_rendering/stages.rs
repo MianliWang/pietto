@@ -42,7 +42,7 @@ pub fn _row_select(w: &mut _Writer<'_>, body: &RowBody) -> Raises<()> {
         && body.columns.iter().any(
             |column| matches!(column, RowColumn::Window(c) if c.function == "sum" && !windowing::totals_float(c)),
         );
-    let totals = windowing::total_windows(w.family(), body.window.as_deref());
+    let shared = windowing::shared_windows(w.family(), body.window.as_deref());
     if guarded {
         window_guard_projection(w, body, alias)?;
     }
@@ -120,8 +120,8 @@ pub fn _row_select(w: &mut _Writer<'_>, body: &RowBody) -> Raises<()> {
                 }
             }
             RowColumn::Window(c) => {
-                let total = totals.iter().find(|(column, _)| Arc::ptr_eq(column, c));
-                _window_value(w, c, alias, total.map(|(_, name)| name.as_str()))?;
+                let name = shared.iter().find(|(column, _)| Arc::ptr_eq(column, c));
+                _window_value(w, c, alias, name.map(|(_, name)| name.as_str()))?;
             }
             RowColumn::WindowProjection(c) => {
                 w.identifier(alias, "window_result_scope", &Subject::from(&c.input_port))?;

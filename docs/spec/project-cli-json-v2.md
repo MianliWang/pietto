@@ -940,6 +940,16 @@ MySQL total over a window reads one named window, which the statement's
 `WINDOW` clause defines after the relation's own as `w0`, `w1`, ... with the
 roles of an authored one.
 
+A MySQL window whose `ROWS` or `RANGE` frame leaves out the current row
+([why](../language.md#windows)) reads one such window too. Its calls stand in a
+`CASE` with the additive `syntax` roles `frame_row_open` (`CASE WHEN `),
+`frame_row_call` (`ROW_NUMBER()` for a frame before the current row, `LEAD(1)`
+for one after it), then the `OVER` clause, `frame_row_then` (` > 1 THEN ` or
+` = 1 THEN `) and, after the calls, `frame_row_close` (` END`, or ` ELSE 0 END`
+for a count). Where a header parameter gives the offset, its placeholder and
+`frame_row_or` (` = 0 OR `) follow `frame_row_open`, so that parameter is bound
+twice.
+
 A PostgreSQL project aggregate over a window (`sum`, `count`, `avg`, `min`
 or `max` with `OVER`) has `window_origin.function` `sum`, `count`, `avg`,
 `min` or `max`. Its additive `ranges` roles are the `syntax` roles

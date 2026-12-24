@@ -22,6 +22,12 @@ from _pietto_sql_emission_document import _keys, _reference
 from _pietto_sql_emission_state import _State
 
 
+FRAME_GUARDS = {
+    "ROW_NUMBER()": ("before", " > 1 THEN "),
+    "LEAD(1)": ("after", " = 1 THEN "),
+}
+
+
 class _Windows(_State):
     def window_specification_parse(self, subject):
         """One OVER body: partitions, orders and an optional exact frame."""
@@ -97,10 +103,47 @@ class _Windows(_State):
         return {"partitions": partitions, "orders": orders, "frame": frame}
 
     def window_parse(self, block):
-        """One window occurrence: its spelling, arguments and OVER specification."""
+        """One window occurrence: MySQL's guard of a frame without the current row, its spelling,
+        arguments and OVER specification."""
         start = self.lexical[self.cursor][0]["start"]
         subject = self.lexical[self.cursor][0]["subject"]
         _need(subject["kind"] == "window", "window occurrence kind")
+        guard = guarded = None
+        if self.peek() == "frame_row_open":
+            self.take("syntax", "frame_row_open", "CASE WHEN ", subject)
+            _, call = self.take("syntax", "frame_row_call", subject=subject)
+            _need(call in FRAME_GUARDS, "frame guard")
+            guard, then = FRAME_GUARDS[call]
+            guarded = self.window_reference_parse(subject)
+            self.take("syntax", "frame_row_then", then, subject)
+        node = self.window_calls_parse(subject)
+        if guard is not None:
+            _need(node["specification"] == guarded, "one window under a frame guard")
+            empty = " ELSE 0 END" if node["spelling"] == "COUNT(" else " END"
+            self.take("syntax", "frame_row_close", empty, subject)
+        end = self.lexical[self.cursor - 1][0]["end"]
+        self.expected_ranges.append(("window", subject, start, end))
+        return {"window": subject, "guard": guard, **node}
+
+    def frame_guard(self, function, frame):
+        """The guard that a frame needs: MySQL takes the only row of a constant relation for one
+        in a frame that leaves it out."""
+        if self.family != "mysql" or frame is None:
+            return None
+        if function not in WINDOW_NUMERIC_AGGREGATES | {
+            "first_value",
+            "last_value",
+            "nth_value",
+        }:
+            return None
+        if re.fullmatch(r"[1-9][0-9]* PRECEDING", frame["end"]):
+            return "before"
+        return (
+            "after" if re.fullmatch(r"[1-9][0-9]* FOLLOWING", frame["start"]) else None
+        )
+
+    def window_calls_parse(self, subject):
+        """The calls of one window occurrence."""
         if self.totals(subject):
             function, (arguments, coalesced), specification = self.total_parse(
                 subject,
@@ -108,10 +151,7 @@ class _Windows(_State):
                 lambda: self.window_arguments_parse(subject),
                 lambda: self.window_over_parse(subject),
             )
-            end = self.lexical[self.cursor - 1][0]["end"]
-            self.expected_ranges.append(("window", subject, start, end))
             return {
-                "window": subject,
                 "spelling": f"{function.upper()}(",
                 "total": True,
                 "result_cast": None,
@@ -137,10 +177,7 @@ class _Windows(_State):
         if function not in WINDOW_NUMERIC_AGGREGATES:
             signed = self.family == "mysql" and function in WINDOW_RANK_FUNCTIONS
             _need(result_cast == ("SIGNED" if signed else None), "window result cast")
-        end = self.lexical[self.cursor - 1][0]["end"]
-        self.expected_ranges.append(("window", subject, start, end))
         return {
-            "window": subject,
             "spelling": spelling,
             "result_cast": result_cast,
             "arguments": arguments,
@@ -177,6 +214,10 @@ class _Windows(_State):
     def window_over_parse(self, subject):
         """The end of one window call and its OVER specification."""
         self.take("syntax", "window_close", ")", subject)
+        return self.window_reference_parse(subject)
+
+    def window_reference_parse(self, subject):
+        """One OVER clause: a window's name or its specification."""
         self.take("syntax", "window_over", " OVER ", subject)
         if self.peek() == "window_reference":
             _, symbol = self.take("identifier", "window_reference")

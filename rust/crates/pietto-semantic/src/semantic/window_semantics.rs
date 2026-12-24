@@ -4182,6 +4182,25 @@ pub fn postgres_misreads_ties(
     }
 }
 
+/// native: the side of the current row on which a whole frame lies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameSide {
+    Before,
+    After,
+}
+
+/// native: where a frame that leaves out the current row lies. The bounds are distances from it,
+/// None where unbounded; 1 stands for one that only the execution knows. MySQL 8.4 ignores such a
+/// ROWS or RANGE frame over a relation that it reads as one constant row (a unique key equal to a
+/// constant, one stored row), and its aggregates and value functions take that row; its
+/// ROW_NUMBER and LEAD are right there, so MySQL SQL asks them first whether a row lies there.
+pub fn frame_side(start: Option<i128>, end: Option<i128>) -> Option<FrameSide> {
+    if end.is_some_and(|end| end < 0) {
+        return Some(FrameSide::Before);
+    }
+    (start.is_some_and(|start| start > 0)).then_some(FrameSide::After)
+}
+
 /// py: `semantic/window_semantics.py:3191`
 pub fn range_frame_logical_view(
     ast: &Ast,

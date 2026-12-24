@@ -43,7 +43,7 @@ use mysql::{
 };
 use results::direction;
 use stages::{column_label, export_subject};
-use windows::{checked_outside, total_names};
+use windows::{checked_outside, shared_names};
 
 type Carriers = [(String, String, rows::PlanRef)];
 

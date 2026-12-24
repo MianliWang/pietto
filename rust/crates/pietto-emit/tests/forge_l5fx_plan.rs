@@ -197,6 +197,7 @@ fn with_leaf_realization(
                     selected: c.selected,
                     argument_cast: c.argument_cast.clone(),
                     result_cast: c.result_cast.clone(),
+                    guard: c.guard.clone(),
                 })
             })
             .clone()

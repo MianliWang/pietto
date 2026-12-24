@@ -305,6 +305,8 @@ def _decode_parameterized_public(document, limits):
     uses = _records(document["parameter_uses"])
     _need(len(uses) == len(placeholders) and len(uses) <= limits["parameters"])
     first, unseen = {}, {key: list(read) for key, read in reads.items()}
+    # MySQL's test of a frame without the current row reads the offset before the frame does.
+    tested = {i["end"] for i in lexical if i["role"] == "frame_row_open"}
     for i, (use, interval) in enumerate(zip(uses, placeholders, strict=True)):
         _keys(use, ("use", "owner", "server_index", "physical_type", "range"))
         _keys(use["range"], ("start", "end"))
@@ -328,7 +330,9 @@ def _decode_parameterized_public(document, limits):
             )
             read = (subject["kind"], subject["position"])
             # A call that writes an argument again binds each read in it again.
-            again = subject["kind"] == "expression" and unseen.get(read) == []
+            again = interval["start"] in tested or (
+                subject["kind"] == "expression" and unseen.get(read) == []
+            )
             _need(owner["parameter"] in (reads if again else unseen).get(read, ()))
             if not again:
                 unseen[read].remove(owner["parameter"])

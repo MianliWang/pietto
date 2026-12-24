@@ -428,6 +428,61 @@ pub fn _window_frame_expectation(
     ))
 }
 
+/// Whether a column has the guard that its retained frame needs. Where the frame leaves out the
+/// current row, MySQL first asks whether a row lies there, and the offset of a header parameter,
+/// which may be 0, is read again for it.
+fn _window_guard(
+    family: &str,
+    column: &windowing::WindowColumn,
+    frame: &Option<FrameExpectation>,
+    reads: &[Arc<ProjectSQLCountRead>],
+) -> bool {
+    use pietto_semantic::semantic::window_semantics::FrameSide;
+    let framed = [
+        "sum",
+        "count",
+        "avg",
+        "min",
+        "max",
+        "first_value",
+        "last_value",
+        "nth_value",
+    ];
+    let expected = (frame.as_ref())
+        .filter(|_| family == "mysql" && framed.contains(&column.function.as_str()))
+        .and_then(|(_, start, end, _)| {
+            let leaves = |(kind, text): &(String, String), side: &str| {
+                kind == side && !text.starts_with("0 ")
+            };
+            let bare = |text: &str| !text.starts_with(|c: char| c.is_ascii_digit());
+            if leaves(end, "offset_preceding") {
+                Some((
+                    FrameSide::Before,
+                    bare(&end.1).then(|| reads.last()).flatten(),
+                ))
+            } else if leaves(start, "offset_following") {
+                Some((
+                    FrameSide::After,
+                    bare(&start.1).then(|| reads.first()).flatten(),
+                ))
+            } else {
+                None
+            }
+        });
+    match (&column.guard, expected) {
+        (None, None) => true,
+        (Some(guard), Some((side, read))) => {
+            guard.side == side
+                && match (&guard.parameter, read) {
+                    (None, None) => true,
+                    (Some(leaf), Some(read)) => count_leaf(family, leaf, read),
+                    _ => false,
+                }
+        }
+        _ => false,
+    }
+}
+
 /// A frame's unit, both bounds as (kind, spelling) and its exclusion.
 pub type FrameExpectation = (
     String,
@@ -903,6 +958,9 @@ pub fn _verify_window_column(
             }
             _ => return Ok(false),
         }
+    }
+    if !_window_guard(family, column, &frame_expected, &policy.frame_parameters) {
+        return Ok(false);
     }
     if column.column.window.is_none() || !column.column.terminal.is(&export.r#ref) {
         return Ok(false);

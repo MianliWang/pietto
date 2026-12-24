@@ -48,6 +48,7 @@ use crate::_project::project_compiled_build::{
     operation_token, original_key, plan_ref_key, row_original, site_ordinal,
 };
 use crate::ports::{ExecArtifactPort, NoExec};
+use pietto_semantic::semantic::window_semantics::FrameSide;
 
 type R<T> = Result<T, SchemaError>;
 
@@ -1838,7 +1839,19 @@ impl<'a> Check<'a> {
                     p,
                     r#use,
                     definitions,
-                )
+                )?;
+                let guard = c.guard.as_ref();
+                if let Some((guard, leaf)) =
+                    guard.and_then(|guard| Some((guard, guard.parameter.as_ref()?)))
+                {
+                    let frame = at(self.records, value.get("specification")?)?.get("frame")?;
+                    let (bound, read) = match guard.side {
+                        FrameSide::Before => (2, policy.frame_parameters.last()),
+                        FrameSide::After => (1, policy.frame_parameters.first()),
+                    };
+                    self.check_count(&nth(&nth(frame, bound)?, 1)?, leaf, read)?;
+                }
+                Ok(())
             }
             ColumnRef::Row(RowColumn::AggregateValue(c)) => {
                 let value = at(self.records, &source)?;

@@ -24,9 +24,11 @@ use pietto_ir::ir::model::{
     AggregateCallIR, AggregateWindowCallIR, CallIR, ExpressionIR, LiteralIR, NullabilityIR,
     OrderDirectionIR, RelationIR, StaticValue, SymbolId, SymbolNamespace, TypeKindIR, WindowCallIR,
     WindowFrameBoundIR, WindowFrameBoundKindIR, WindowFrameExclusionIR, WindowFrameIR,
-    WindowFrameUnitIR, WindowFunctionRoleIR, WindowOrderItemIR, aggregate_call_contract,
+    WindowFrameUnitIR, WindowFunctionRoleIR, WindowOrderItemIR, WindowSpecIR,
+    aggregate_call_contract,
 };
 use pietto_semantic::semantic::model::DeclaredDigits;
+use pietto_semantic::semantic::window_semantics::FrameSide;
 
 use pietto_semantic::semantic::decimal_types::DecimalType;
 
@@ -42,13 +44,16 @@ use crate::sql::failures::{
 };
 use crate::sql::joins::{ConditionOf, compared_existence};
 use crate::sql::mysql_pairs::{Operand, PairTest, again, bounded, pair_test};
-use crate::sql::mysql_render::{mysql_error, quote, quote_qualified_identifier, render_literal};
+use crate::sql::mysql_render::{
+    MYSQL_ROW_AFTER, MYSQL_ROW_BEFORE, mysql_error, quote, quote_qualified_identifier,
+    render_literal,
+};
 use crate::sql::mysql_times::{Spellings, needs_types, read_time, spellings};
 use crate::sql::relations::{Relations, is_window, source_order};
 use crate::sql::render::{self, EXPRESSION_OVER_LIMIT, SqlError, SqlResultOf, dropped};
 use crate::sql::window_strategy::{
     MYSQL_EXCLUDE_REFUSAL, MYSQL_GROUPS_OFFSET_REFUSAL, WindowTargetDialect,
-    decide_inline_window_target, range_offset_refusal,
+    decide_inline_window_target, guarded_side, range_offset_refusal,
 };
 
 /// py: `sql/mysql_expressions.py:65`
@@ -1175,7 +1180,19 @@ pub fn render_mysql_window_call(
         // project SQL casts it the same way.
         return Ok(format!("CAST({sql} AS SIGNED)"));
     }
-    Ok(sql)
+    Ok(frame_guarded(name, spec, &over_sql, sql))
+}
+
+/// `value`, the calls of `function` over the window `over`, where a row lies on the side that a
+/// frame without the current row looks at, and what an empty frame gives elsewhere.
+fn frame_guarded(function: &str, spec: &WindowSpecIR, over: &str, value: String) -> String {
+    let [call, test] = match guarded_side(function, spec) {
+        None => return value,
+        Some(FrameSide::Before) => MYSQL_ROW_BEFORE,
+        Some(FrameSide::After) => MYSQL_ROW_AFTER,
+    };
+    let empty = if function == "count" { " ELSE 0" } else { "" };
+    format!("CASE WHEN {call} OVER {over}{test} THEN {value}{empty} END")
 }
 
 /// py: `sql/mysql_expressions.py:429`: the five admitted aggregate windows.
@@ -1223,14 +1240,16 @@ pub fn render_mysql_aggregate_window_call(
             "MySQL aggregate window OVER SQL must be nonempty",
         ));
     }
-    if totals_float(&expression.function, &expression.arguments) {
-        return Ok(float_total(
+    let sql = if totals_float(&expression.function, &expression.arguments) {
+        float_total(
             &expression.function,
             &_render_mysql_expression(&expression.arguments[0], true)?,
             &format!(" OVER {over_sql}"),
-        ));
-    }
-    Ok(format!("{aggregate_sql} OVER {over_sql}"))
+        )
+    } else {
+        format!("{aggregate_sql} OVER {over_sql}")
+    };
+    Ok(frame_guarded(&expression.function, spec, &over_sql, sql))
 }
 
 /// py: `sql/mysql_expressions.py:459`

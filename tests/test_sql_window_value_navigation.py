@@ -77,9 +77,8 @@ _MISREAD = {
 }
 
 
-def test_postgres_refuses_exactly_the_exclude_ties_frames_it_misreads(
-    tmp_path: Path,
-) -> None:
+def _bounds() -> list[str]:
+    """Every pair of frame bounds with an offset up to 3."""
     before = [f"{n} preceding" for n in range(4)]
     after = [f"{n} following" for n in range(4)]
     starts = ["unbounded preceding", *before, "current row", *after]
@@ -91,6 +90,13 @@ def test_postgres_refuses_exactly_the_exclude_ties_frames_it_misreads(
         if rank[start.split()[-1]] <= rank[end.split()[-1]]
     ]
     assert len(pairs) == 76
+    return pairs
+
+
+def test_postgres_refuses_exactly_the_exclude_ties_frames_it_misreads(
+    tmp_path: Path,
+) -> None:
+    pairs = _bounds()
     frames = {
         f"q{n}": (call, f"rows between {pair} exclude ties")
         for n, (call, pair) in enumerate(product((*_MISREAD, "min(value)"), pairs))
@@ -134,3 +140,48 @@ def test_postgres_refuses_exactly_the_exclude_ties_frames_it_misreads(
         "over such a frame"
     )
     assert {item["name"] for item in run.json["artifacts"]} == set(frames) - expected
+
+
+def test_mysql_asks_for_a_row_beside_this_one_for_exactly_the_frames_without_it(
+    tmp_path: Path,
+) -> None:
+    """Over a relation of one constant row MySQL 8.4 takes that row for each of them."""
+    calls = {
+        "count()": "COUNT(*)",
+        "count(value)": "COUNT(`value`)",
+        "sum(value)": "SUM(`value`)",
+        "min(value)": "MIN(COALESCE(`value`))",
+        "first_value(value)": "FIRST_VALUE(`value`)",
+        "last_value(value)": "LAST_VALUE(`value`)",
+        "nth_value(value, 2)": "NTH_VALUE(`value`, 2)",
+    }
+    frames = {f"q{n}": pair for n, pair in enumerate(product(calls, _bounds()))}
+    source = _source("id", connector="mysql.table").split("query result:")[0] + "".join(
+        f"query {name}:\n    from rows\n    select:\n"
+        f"        result = {call} window(order by id rows between {pair})\n"
+        for name, (call, pair) in frames.items()
+    )
+    run = cli_public.emit_sql(tmp_path, source, "mysql", "--format", "json")
+    written = {item["name"]: item["sql"] for item in run.json["artifacts"]}
+    assert set(written) == set(frames)
+    away = {f"{n} {side}" for n in (1, 2, 3) for side in ("preceding", "following")}
+    guarded = 0
+    for name, (call, pair) in frames.items():
+        start, end = pair.split(" and ")
+        window = f"(ORDER BY `id` ASC ROWS BETWEEN {pair.upper()})"
+        value, test = calls[call], ""
+        if end in away and end.endswith("preceding"):
+            test = "ROW_NUMBER() OVER `__pietto_window` > 1"
+        elif start in away and start.endswith("following"):
+            test = "LEAD(1) OVER `__pietto_window` = 1"
+        lines = written[name].splitlines()
+        if test:
+            guarded += 1
+            none = " ELSE 0" if call.startswith("count") else ""
+            value = f"CASE WHEN {test} THEN {value} OVER `__pietto_window`{none} END"
+            assert lines[-1] == f"    `__pietto_window` AS {window}"
+        else:
+            value = f"{value} OVER {window}"
+            assert lines[-1] == "FROM `rows`"
+        assert lines[1] == f"    {value} AS `result`", (call, pair)
+    assert guarded == 30 * len(calls)

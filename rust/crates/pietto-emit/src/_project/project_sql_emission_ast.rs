@@ -4555,6 +4555,15 @@ impl Realizer<'_> {
                     let (mut roots, mut last) = (Vec::new(), Vec::new());
                     for window in self.window_blocks.get(&block.r#ref).into_iter().flatten() {
                         let arguments = self.window_argument.get(&window.r#ref);
+                        let policy = self.window_policy.get(&window.r#ref);
+                        let function = windowing::function_identity(self.ast, window);
+                        let function = function.as_deref().unwrap_or_default();
+                        // A guard's placeholder stands first.
+                        let guard = policy.and_then(|policy| {
+                            windowing::planned_guard(self.ast, self.family, function, policy)
+                        });
+                        let read = guard.and_then(|(_, read)| read);
+                        roots.extend(read.cloned().map(Root::Count));
                         roots.extend(
                             (arguments.into_iter().flatten())
                                 .filter(|argument| argument.parameter.is_some())
@@ -4562,8 +4571,8 @@ impl Realizer<'_> {
                                 .map(Root::Window),
                         );
                         let arguments = arguments.map_or(&[][..], |found| found.as_slice());
-                        let after = windowing::planned_frame_last(self.ast, window, arguments);
-                        let policy = self.window_policy.get(&window.r#ref);
+                        let after =
+                            windowing::planned_frame_last(function, guard.is_some(), arguments);
                         (if after { &mut last } else { &mut roots }).extend(
                             (policy.into_iter())
                                 .flat_map(|policy| &policy.frame_parameters)
@@ -7493,6 +7502,9 @@ pub fn row_value_roots(units: &[Unit]) -> Vec<ValueRoot> {
                     }
                 }
                 RowColumn::Window(c) => {
+                    // The frame's own writing is the check of a guard's placeholder too.
+                    let guard = (c.guard.iter()).filter_map(|guard| guard.parameter.clone());
+                    result.extend(guard.map(RowValue::SQLParameterRead).map(ValueRoot::Again));
                     result.extend(c.arguments.iter().cloned().map(ValueRoot::Window));
                     let after = windowing::frame_last(c);
                     (if after { &mut last } else { &mut result }).extend(

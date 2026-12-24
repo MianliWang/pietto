@@ -464,6 +464,34 @@ def test_a_float_total_over_a_frame_binds_its_offset_once_in_the_window_clause(
     assert owners == [1, 1, 0]
 
 
+@pytest.mark.parametrize("function", ["sum(a)", "avg(x)", "last_value(a)", "count(a)"])
+@pytest.mark.parametrize(
+    "bounds,test",
+    [
+        ("m preceding and k preceding", "ROW_NUMBER() OVER `w0` > 1"),
+        ("k following and m following", "LEAD(1) OVER `w0` = 1"),
+    ],
+)
+def test_the_mysql_test_of_a_frame_beside_this_row_reads_the_same_parameter(
+    tmp_path, function, bounds, test
+):
+    """At 0 the frame holds the row. The test stands before the window's own clause."""
+    clauses = (
+        f"    select:\n        id\n        n = {function} window(order by id rows between {bounds})\n"
+        "        p = lag(a, j) window(order by id)\n"
+    )
+    header = "(k: Int, m: Int, j: Int)"
+    mysql, postgres = (
+        _scalar_result(tmp_path, target, header, clauses)
+        for target in ("mysql", "postgres")
+    )
+    assert mysql["status"] == postgres["status"] == "VERIFIED", _blocked(mysql)
+    assert f"CASE WHEN ? = 0 OR {test} THEN " in mysql["sql"]
+    owners = [use["owner"]["parameter"] for use in mysql["parameter_uses"]]
+    assert owners == [0, 2, *((1, 0) if "preceding" in bounds else (0, 1))]
+    assert "= 0 OR" not in postgres["sql"]
+
+
 # A capturing let whose test reads the parameter, and the values that read it.
 _CAPTURED = {
     "near": "        where others.id == rows.id and others.a + {k} > others.b\n"

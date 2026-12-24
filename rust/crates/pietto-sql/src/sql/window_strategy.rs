@@ -18,7 +18,7 @@ use pietto_ir::ir::model::{
     ExpressionIR, NamedWindowDeclarationIR, NamedWindowLocalSpecIR, NamedWindowOccurrenceIR,
     RelationIR, WindowUseKindIR,
 };
-use pietto_semantic::semantic::window_semantics::postgres_misreads_ties;
+use pietto_semantic::semantic::window_semantics::{FrameSide, frame_side, postgres_misreads_ties};
 
 use crate::sql::expressions::int_value;
 use crate::sql::render::{SqlResultOf, value_error};
@@ -630,15 +630,34 @@ pub fn _frame_is_supported(
     )
 }
 
+/// A bound's distance from the current row, None where it is unbounded.
+fn bound_distance(bound: &pietto_ir::ir::model::WindowFrameBoundIR) -> Option<i128> {
+    use pietto_ir::ir::model::WindowFrameBoundKindIR as Kind;
+    let offset = bound.offset.as_ref().and_then(int_value);
+    match bound.kind {
+        Kind::OffsetPreceding => offset.map(|offset| -offset),
+        Kind::CurrentRow => Some(0),
+        _ => offset,
+    }
+}
+
+/// `frame_side` of the frame of an aggregate or a value function.
+pub(crate) fn guarded_side(
+    function: &str,
+    spec: &pietto_ir::ir::model::WindowSpecIR,
+) -> Option<FrameSide> {
+    let framed = ["sum", "count", "avg", "min", "max"].contains(&function)
+        || ["first_value", "last_value", "nth_value"].contains(&function);
+    let frame = spec.frame.as_ref().filter(|_| framed)?;
+    frame_side(bound_distance(&frame.start), bound_distance(&frame.end))
+}
+
 /// py: `sql/window_strategy.py:500`
 pub fn _exclusion_is_supported(
     call: &std::sync::Arc<pietto_ir::ir::model::WindowCallIR>,
     dialect: crate::sql::window_strategy::WindowTargetDialect,
 ) -> (bool, String) {
-    use pietto_ir::ir::model::{
-        WindowFrameBoundIR, WindowFrameBoundKindIR as Kind, WindowFrameExclusionIR,
-        WindowFrameUnitIR,
-    };
+    use pietto_ir::ir::model::{WindowFrameExclusionIR, WindowFrameUnitIR};
     let Some(frame) = &call.spec.frame else {
         return (
             true,
@@ -646,23 +665,14 @@ pub fn _exclusion_is_supported(
         );
     };
     if dialect == WindowTargetDialect::Postgresql {
-        // A bound's distance from the current row, None where it is unbounded.
-        let distance = |bound: &WindowFrameBoundIR| {
-            let offset = bound.offset.as_ref().and_then(int_value);
-            match bound.kind {
-                Kind::OffsetPreceding => offset.map(|offset| -offset),
-                Kind::CurrentRow => Some(0),
-                _ => offset,
-            }
-        };
         let function = &call.identity.name;
         if frame.unit == WindowFrameUnitIR::Rows
             && frame.exclusion == WindowFrameExclusionIR::Ties
             && postgres_misreads_ties(
                 function,
                 call.arguments.get(1).and_then(int_value).unwrap_or(1),
-                distance(&frame.start),
-                distance(&frame.end),
+                bound_distance(&frame.start),
+                bound_distance(&frame.end),
             )
         {
             return (

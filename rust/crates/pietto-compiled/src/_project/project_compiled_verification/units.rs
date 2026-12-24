@@ -738,6 +738,8 @@ pub fn verify_compiled_window_stage(
             }
         }
         check.check_spec(&column.specification, value.get("specification")?)?;
+        // The leaf itself is checked with the unit's native uses.
+        need(windowing::guard_agrees(family, column), "WINDOW_GUARD")?;
         need(
             column.specification.frame.is_none()
                 == windowing::FRAME_INSENSITIVE.contains(&function)

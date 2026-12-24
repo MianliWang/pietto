@@ -20,12 +20,13 @@ use pietto_emit::_project::project_sql_emission_verification::{
     _range_thresholds_exact, _window_integer_result, verify_project_sql_emission, verify_row_query,
 };
 use pietto_emit::_project::project_sql_emission_windows::{
-    WindowArgument, WindowColumn, WindowDefinition, WindowFrameSpec, WindowOrderItem,
+    FrameGuard, WindowArgument, WindowColumn, WindowDefinition, WindowFrameSpec, WindowOrderItem,
     WindowSpecification, WindowStage, integer_value_result, range_arithmetic_problem,
 };
 use pietto_emit::py::{
     BoolOrStr, SQLRowQueryOrCompiledSQLQuery, SQLSelectOrSQLRowQueryOrSQLJoinQuery as Query,
 };
+use pietto_semantic::semantic::window_semantics::FrameSide;
 use pyvalue::json::{Key, Value};
 
 use crate::forge::{
@@ -265,6 +266,7 @@ fn window_column_with(
         selected: column.selected,
         argument_cast: column.argument_cast.clone(),
         result_cast: column.result_cast.clone(),
+        guard: column.guard.clone(),
     })
 }
 
@@ -590,6 +592,43 @@ fn test_deleted_duplicated_reordered_or_misattributed_offset_claims_reject() {
             "{id}"
         );
         assert_eq!(build_case(&calls[2]).outcome.status, "VERIFIED", "{id}");
+    }
+}
+
+/// MySQL's test for a row beside the current one is part of the plan: a statement that drops it, or
+/// asks on the other side, meets the independent walk.
+#[test]
+fn a_mysql_frame_without_its_guard_meets_the_independent_walk() {
+    let test = "test_deleted_duplicated_reordered_or_misattributed_offset_claims_reject";
+    let mut record = (records(FIXTURE).into_iter())
+        .find(|r| r.test.contains(&format!("{test}[mysql]")))
+        .expect("a recorded MySQL window");
+    let main = record.files.get_mut("main.pietto").expect("the module");
+    let (head, _) = main.split_once("query result:").expect("the query");
+    *main = format!(
+        "{head}query result:\n    from rows\n    select n = count(id) window(order by id rows between 2 preceding and 1 preceding)\n"
+    );
+    let case = build_case(&record);
+    assert!(emission_issues(case.artifact()).is_empty());
+    let other = Some(FrameGuard {
+        side: FrameSide::After,
+        parameter: None,
+    });
+    for guard in [None, other] {
+        let drifted = with_stage(&case, &|body| {
+            change_window_columns(body, &|column| {
+                let mut changed = Arc::into_inner(window_column_with(
+                    column,
+                    column.specification.clone(),
+                    column.column.clone(),
+                ))
+                .expect("its only owner");
+                changed.guard = guard.clone();
+                Some(Arc::new(changed))
+            })
+        });
+        assert_ne!(drifted.rendered.sql, case.artifact().rendered.sql);
+        assert_eq!(issues(drifted), [PLAN]);
     }
 }
 

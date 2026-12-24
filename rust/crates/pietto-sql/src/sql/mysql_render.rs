@@ -21,6 +21,14 @@ macro_rules! switches {
     };
 }
 
+/// The test that a row lies before the current one in its partition (`frame_side`), around the
+/// OVER clause. One window for the test and the call it guards: MySQL sorts it once, and tied rows
+/// stand in one order for both. A ROW_NUMBER there costs a twentieth of the call's own time.
+pub const MYSQL_ROW_BEFORE: [&str; 2] = ["ROW_NUMBER()", " > 1"];
+
+/// The test that a row lies after it.
+pub const MYSQL_ROW_AFTER: [&str; 2] = ["LEAD(1)", " = 1"];
+
 /// The pins, for a statement that writes a hint comment of its own.
 pub const MYSQL_PINS: &str = concat!("SET_VAR(optimizer_switch='", switches!(), "')");
 

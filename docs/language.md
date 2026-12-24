@@ -9225,7 +9225,14 @@ of a window with an `order by`, its own or inherited, MySQL SQL of both modes
 writes `MIN(COALESCE(x))` and `MAX(COALESCE(x))`, which keep the value and type
 of `x`. MySQL 8.4 takes the extremum of the first order key, or of another
 column or expression that it reads as that key, from the edge of such a frame
-alone, and gives NULL where a NULL or no row stands there. For a direct signed `Int` field with an
+alone, and gives NULL where a NULL or no row stands there. Where a `rows` or
+`range` frame leaves out the current row, as `rows between 3 preceding and 1
+preceding` does, MySQL SQL of both modes writes an aggregate, `first_value`,
+`last_value` or `nth_value` as
+`CASE WHEN ROW_NUMBER() OVER w > 1 THEN ... END`, with `LEAD(1) OVER w = 1` for
+a frame after the current row and `ELSE 0` for a count: over a relation of one
+row that it reads as a constant, such as a row found by its primary key, MySQL
+8.4 ignores such a frame and takes that row. For a direct signed `Int` field with an
 in-range integer contract, a MySQL project can use `sum` and `avg` over
 a window. The query computes the exact frame sum once. A second projection
 checks both signed 64-bit bounds before converting it to SIGNED. Crossing
