@@ -21,9 +21,9 @@ held off Linux x86-64 to that route's refusal there, by design, and the report n
 wheel installed on the same runner: the oracle on macOS and Windows, where that release's
 own output is not Linux's (Windows' CRLF on stderr, backslash paths and code page; macOS'
 batch output). PY023 first runs every cell but the exec cells (its install has no
-execute-duckdb extra) against the ``--against`` outcomes, a comparison that only reports
-its own differences; PY's install is then compared with PY023's records, and its exec
-cells with the ``--against`` outcomes. A difference from PY023 in a cell that an
+execute-duckdb extra), with the server releases that the corpus names, against the
+``--against`` outcomes, a comparison that only reports its own differences; PY's install
+is then compared with PY023's records, and its exec cells with the ``--against`` outcomes. A difference from PY023 in a cell that an
 ``anchor~current`` row names is that row's approved change from the reference release:
 held, not failed (``anchor_registered``), unless the row masks only the bundle frames,
 which this comparison masks without a row.
@@ -160,6 +160,7 @@ def main(argv: list[str] | None = None) -> int:
             args.work / "reference",
             args.jobs,
             against,
+            moved=False,
         )
         records = reference.pop("outcomes")
         against = {part: {**against[part], **records[part]} for part in records}

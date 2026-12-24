@@ -460,7 +460,7 @@ def test_another_platform_is_held_to_the_sqlite_file_route_s_refusal(
     monkeypatch.setattr(
         run, "probe", lambda python: (("cpython", "linux-aarch64"), True)
     )
-    monkeypatch.setattr(run, "run_cell", lambda *args: (current, blobs))
+    monkeypatch.setattr(run, "run_cell", lambda *args, **moved: (current, blobs))
     against = {"cells": {sqlite: linux}, "masks": {}}
     verdict = run.compare_cells(
         cells, [sqlite], all_ids, register, "py", tmp_path, against=against
@@ -513,13 +513,33 @@ def test_another_platform_is_held_to_the_sqlite_file_route_s_refusal(
     assert failures({f"{db}-wal": new}, {}) == ([f"file {db}-wal: new vs None"], [])
 
 
+def test_a_cell_names_the_server_releases_of_the_install_that_runs_it(
+    cells, tmp_path
+) -> None:
+    """The corpus names 0.2.3's releases. This tree's install finds its own in their place;
+    with ``moved=False``, as 0.2.3 runs, it finds the corpus's and refuses them."""
+    ident = next(
+        i
+        for i in cells.ids
+        if i.startswith("project.emit.postgres::json::") and not cells.index[i]["exit"]
+    )
+    record, _ = run.run_cell(cells, sys.executable, ident, tmp_path / "moved")
+    assert record["exit"] == 0
+    record, blobs = run.run_cell(
+        cells, sys.executable, ident, tmp_path / "own", moved=False
+    )
+    refusal = blobs[record["stdout"]["sha256"]]
+    assert record["exit"] == 1 and b"target_release_mismatch" in refusal
+
+
 def test_off_linux_the_install_is_compared_with_the_reference_release_there(
     members, cells, tmp_path, monkeypatch
 ) -> None:
     """macOS and Windows (``--reference``, the lead's ruling under PL.153 (4)): the reference
     release's pure wheel on the same runner runs every cell but the exec cells against the
     Linux outcomes, which reports and never fails; then the install is compared with its
-    records, and its exec cells with the Linux outcomes. A difference in a cell that an
+    records, and its exec cells with the Linux outcomes. The reference release alone reads
+    the server releases that the corpus names. A difference in a cell that an
     ``anchor~current`` row names is held by that row, but not by a row that masks only the
     bundle frames, which the comparison masks anyway; any other difference fails."""
     plain = [i for i in cells.ids if not corpus.is_exec(i)]
@@ -535,9 +555,12 @@ def test_off_linux_the_install_is_compared_with_the_reference_release_there(
     (tmp_path / "linux.json").write_text(json.dumps(linux), encoding="utf-8")
     calls, failing = [], [named, bundle, other]
 
-    def compare_cells(cells_, ids, all_ids, register_, python, work, jobs, against):
+    def compare_cells(
+        cells_, ids, all_ids, register_, python, work, jobs, against, moved=True
+    ):
         calls.append((python, ids, against))
         own = python == "py023"
+        assert moved is not own
         return {
             "counts": {},
             "seconds": 0,

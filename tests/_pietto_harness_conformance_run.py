@@ -295,9 +295,16 @@ def _retry(func, path, exc: BaseException) -> None:
 
 
 def run_cell(
-    corpus: Corpus, python: str, ident: str, work: Path, hashseed: str = "0"
+    corpus: Corpus,
+    python: str,
+    ident: str,
+    work: Path,
+    hashseed: str = "0",
+    moved: bool = True,
 ) -> tuple[dict, dict[str, bytes]]:
-    """Run one cell under ``python``; its record and its bytes by digest."""
+    """Run one cell under ``python``; its record and its bytes by digest. ``moved``: the
+    install accepts this tree's server releases. False for the reference release, which reads
+    the contracts of the corpus as they stand."""
 
     kind, argv = corpus.argv(ident)
     input_id, env_id = split_cell(ident)[2:]
@@ -306,10 +313,10 @@ def run_cell(
     home.mkdir()
     corpus.place(input_id, cwd)
     before = snapshot(cwd)
-    for rel, (op, data) in before.items():
-        if op == "file" and (moved := read_release(data)) != data:
-            (cwd / rel).write_bytes(moved)
-            before[rel] = (op, moved)
+    for rel, (op, data) in before.items() if moved else ():
+        if op == "file" and (new := read_release(data)) != data:
+            (cwd / rel).write_bytes(new)
+            before[rel] = (op, new)
     env = {
         **corpus.envs[env_id],
         "PATH": os.pathsep.join([str(Path(python).parent), "/usr/bin", "/bin"]),
@@ -349,11 +356,12 @@ def run_cell(
             stdout = out.read()
             err.seek(0)
             stderr = err.read()
+    printed = printed_release if moved else bytes
     files = {
-        rel: (op, printed_release(data))
+        rel: (op, printed(data))
         for rel, (op, data) in changes(before, snapshot(cwd)).items()
     }
-    stdout, stderr = printed_release(stdout), printed_release(stderr)
+    stdout, stderr = printed(stdout), printed(stderr)
     home_entries = sorted(p.relative_to(home).as_posix() for p in home.rglob("*"))
     shutil.rmtree(work, onexc=_retry if os.name == "nt" else None)
     blobs = {
@@ -472,6 +480,7 @@ def compare_cells(
     work: Path,
     jobs: int = 1,
     against: dict | None = None,
+    moved: bool = True,
 ) -> dict:
     """The verdict of ``python``'s install on ``ids`` (``compare.judge``) against the reference
     release's stored outcomes (``anchor~current``), on the anchor's interpreter and platform only
@@ -483,7 +492,7 @@ def compare_cells(
     (``companions``) that only the anchor run changed, since the refusal opens no file, its
     other parts compared; the verdict names those cells (``refused_by_admission``). The
     verdict's ``outcomes`` are this run's records and masked stdout digests, an ``against``
-    for the other platforms."""
+    for the other platforms. ``moved`` is ``run_cell``'s."""
 
     runtime, extras = probe(python)
     if not extras and any(corpus.argv(i)[0] == "exec" for i in ids):
@@ -509,7 +518,7 @@ def compare_cells(
 
     def one(item: tuple[int, str]):
         n, ident = item
-        current, blobs = run_cell(corpus, python, ident, work / str(n))
+        current, blobs = run_cell(corpus, python, ident, work / str(n), moved=moved)
         records[ident] = current
         stdout = blobs.get(current["stdout"]["sha256"])
         # A bundle of the reference release has another format: its other frames are compared.
