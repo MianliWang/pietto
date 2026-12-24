@@ -661,8 +661,8 @@ impl Ctes {
     /// Write the relations of a statement so that MySQL takes no hash key for a sorted index.
     /// MySQL 8.4 hashes a CTE that the statement reads more than once by each column that a
     /// condition compares by equality. Then it may group or sort by that key, which gives the
-    /// wrong groups or top rows, or read a range of it, which fails with error 1112 or brings
-    /// the server down.
+    /// wrong groups or top rows, or read a range of it, which fails with error 1112 or loses
+    /// the connection.
     fn hashes_apart(&self, statement: &mut [Arc<RelationIR>]) {
         let mut times: HashMap<&Arc<SymbolId>, usize> = HashMap::new();
         for (later, item) in statement.iter().rev().enumerate() {

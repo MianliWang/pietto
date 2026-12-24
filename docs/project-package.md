@@ -2227,9 +2227,8 @@ query best_visits(high: Int):
     select placed
 ```
 
-- Each side of a MySQL FULL JOIN selects a column that is never `None`, such as
-  `id` here. A block that numbers its rows is no such side, since MySQL reads it
-  only once.
+- On MySQL, each side of a FULL JOIN better selects a column that is never `None`,
+  such as `id` here: without one MySQL stores all its rows first.
 - An INNER or LEFT JOIN on a parameter that stands before them can follow them.
   After a RIGHT or FULL JOIN on one they become JOINs too.
 - A `let` with `capture` lines has only `from`, `where`, `select`, `order by`

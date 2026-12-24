@@ -45,8 +45,8 @@ policy. Every result inside the range is the same as before, NULL for a NULL
 argument included. PostgreSQL and MySQL write a table's columns into each read of
 them, so the check reads its date once: a chain of tables or `let`s that each
 shift the date before grows by one check a step, in its SQL and in its time. On
-1,000,000 rows PostgreSQL takes about as long as before and MySQL about twice as
-long. Each call adds 0.6 to 1.6 microseconds a row on MySQL: 40 tables that each
+1,000,000 rows PostgreSQL takes about as long as before and MySQL two to six times as
+long. Each call adds 0.6 to 2 microseconds a row on MySQL: 40 tables that each
 shift the date before take 4 to 7 s for 100,000 rows there, where they took 0.5 s.
 
 On both a call counts as about 30 expression nodes toward the

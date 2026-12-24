@@ -38,7 +38,7 @@ this on MySQL 8.4.12:
 A page now keeps these rules. It computes a relation whose JOINs MySQL would run
 again for each row, or for each round of the recursion that pairs equal rows,
 once, behind `LIMIT 9223372036854775807`, defines a relation that MySQL stores
-once for each read, and compares with 1 a test that reads no field of the tested
+once for each read, and compares with 0 a test that reads no field of the tested
 row. The pages of every other query keep their SQL. On tables of 200,000 rows a
 page of 10,000 rows took 1.4 times as long with a second definition of a grouped
 relation. With a relation behind the LIMIT it took 4.2 to 4.6 seconds, where a

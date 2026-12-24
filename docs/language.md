@@ -636,9 +636,8 @@ under no operation but `and` and `or` (not under `not`, `==` or `in`),
 `a if c else b` where each condition is one test or comparison of columns of
 `t` and unsigned number or text literals, and an `or` with `t.v is None` as an
 operand. On MySQL: `t.v is None` that no `not` takes, `coalesce`, `nullif`,
-`same_value`, `a if c else b` and the functions and operators whose SQL is a
-CASE: `lpad`, `round` of a Float, `upper`, in a single file `lower`, a guarded `*`
-and `/` of a Float, and `/` and `%` of an Int whose divisor is tested for 0. PostgreSQL also
+`same_value`, `a if c else b` and the functions whose SQL is a CASE beside an outer
+JOIN, `lpad` and `round` of a Float. PostgreSQL also
 keeps a relation apart that the statement reads more than once. MySQL writes it
 again for each read, so its SELECTs double where each step joins the one before
 to itself, or reads it in a FULL JOIN, whose SQL holds both inputs twice.
@@ -3128,6 +3127,12 @@ for the missing row and can fail there, such as the inner sum of
 value of the captured row. A written value that is a constant, such as `7`, also
 keeps MySQL from carrying a condition `id == 7` across the JOIN.
 
+In a single file, MySQL takes a `Date` or a `Timestamp` that a `coalesce`, a `max`, a `min`
+or a conditional computes from fields that are never None for a value that is never None
+itself, as in `0.2.7`. Behind a LEFT or RIGHT JOIN, `r.last <= "2021-01-01"` then also keeps
+the rows without a partner. Write `r.last is not None and r.last <= "2021-01-01"`, or use a
+project.
+
 A FULL JOIN writes each computed value with the IF. In the SELECT that keeps a row
 of its side, MySQL takes a test such as `price * 2 is None` over a column without
 None for a constant, and can compute it before it has read a row: now and then such a
@@ -3649,7 +3654,10 @@ The form does not depend on indexes or on the values of parameters, which Pietto
 does not know, so it also stands where MySQL would have read the plain equality
 right. Grouped rows that such an equality reads without another condition took
 7.0 s in place of 5.1 s, over 500,000 rows; with a condition on a key they took
-the same time. The statements that `save_recoverable` and `recover` make of a query
+the same time. In one of several thousand generated programs, with an equality of the two
+sides of a RIGHT JOIN whose rows multiply, a statement took more than a minute in place
+of 1.3 s.
+The statements that `save_recoverable` and `recover` make of a query
 have the same form, wherever their own relations need it.
 
 Pietto cannot tell a MySQL view from a table, so it writes `x == y` over two
@@ -3711,8 +3719,8 @@ merging off, which the test did not reach. Three programs have a `limit` after a
 `order by` of a key with NULLs, which MySQL sorts first and PostgreSQL last: they gave
 the same rows once PostgreSQL sorted them first too. MySQL copies the stored rows for each read:
 two reads that use most of the rows took as long as with the bare name, two that each keep a
-few of 50,000 rows up to 2.5 times as long (109 ms for 65 ms, 423 ms for 244 ms), and
-four reads of a window over 150,000 rows three times as long, 2.1 s for 0.7 s.
+few of 50,000 rows up to about three times as long (109 ms for 65 ms, 423 ms for 244 ms),
+and four reads of a window over 150,000 rows three times as long, 2.1 s for 0.7 s.
 
 A read through a relation that MySQL merges counts once for each read of that
 relation. An operand of an `Int` `/` or `%` under a [guard](#int-division) stands in
@@ -5251,7 +5259,8 @@ inside a let with `capture` lines that such an argument reads, as in
 MySQL a `?` inside a let or table that the
 statement reads more than once, also through a relation that reads it, can
 follow extra spaces that keep the server from binding an earlier value in its
-place ([`value_space`](spec/project-cli-json-v2.md)). One statement renders at
+place ([`value_space`](spec/project-cli-json-v2.md)); do not edit such a statement, not
+even a table's name. One statement renders at
 most 65,535 placeholders, every writing of a read and every slot use counted,
 also under a
 larger declared `resource_limits` value; more is refused (`PIE-B1007`,
@@ -5364,9 +5373,9 @@ no column under the collation of the connection, which for an ordinary client
 ignores case and accents, also where it asks whether two constants or two
 expressions of one statement are the same. The SQL of a single file can
 therefore give other rows where two of its Text literals differ only in case or
-accents, even over columns in `utf8mb4_0900_bin`: MySQL reads `"A" <= a <= "a"`
-as `a = 'A'`, and takes `coalesce(b, "a")` and `coalesce(b, "A")` for one
-`group by` key. Run such a statement over a connection whose collation compares
+accents, even over columns in `utf8mb4_0900_bin`: where `a` has an index, MySQL reads
+`"A" <= a <= "a"` as `a = 'A'`, and it takes `coalesce(b, "a")` and `coalesce(b, "A")`
+for one `group by` key. Run such a statement over a connection whose collation compares
 code points, `SET NAMES utf8mb4 COLLATE utf8mb4_0900_bin`. Project SQL gives the
 right rows over every connection.
 
@@ -5804,7 +5813,11 @@ whether the statement fails for a row that they remove:
   RIGHT JOIN keeps each row of its other table, whatever its `on` tests of it;
 - one that can fail itself, after one of these;
 - one in the `where` or `having` that holds the value itself, also in a `let` that
-  it reads: `where a / b > 5 and b != 0`;
+  it reads: `where a / b > 5 and b != 0`. In the plans that were tried a test in front,
+  `where b != 0 and a / b > 5`, holds, but not where a JOIN compares `b` with a column
+  of another table, which MySQL then tests in its place: put it in an earlier relation;
+- in a project, one after a relation that also has an `lpad` of a computed text, such as
+  `lpad(lower(name), 5, "0")`: MySQL stores that relation first. Put the filter into it;
 - one of a relation with an outer JOIN of its own that another outer JOIN reads,
   where each column that this JOIN reads of it can be None or can fail itself;
 - in a single file, one before a `group by` key that can fail, in a relation that
@@ -6667,8 +6680,10 @@ call:
 | `any(...)` or `in` a relation, in the same `where` | fails | fails | fails |
 | `any(...)` or `in` a relation, in an earlier table | fails | fails | holds |
 
-These are the plans of small tables on the qualified servers, and no database
-promises one of them, but for the third row on MySQL, where
+On MySQL the first row fails where a JOIN compares the tested field with a column of
+another table, which MySQL then tests in its place. These are the plans of small tables
+on the qualified servers, and no database promises one of them, but for the third row on
+MySQL, where
 [the SQL](#filtered-values) keeps such a row from the call under every plan. A
 conditional around the comparison holds on every one:
 

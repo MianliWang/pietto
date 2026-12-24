@@ -57,7 +57,9 @@ A filter that tests a table which the value does not read, or reads another rela
 (`any`, `in`), a parameter or `now()`, that stands in the `on` of a FULL JOIN, or that
 tests a captured column in a `let` with a `capture`, is not enough: whether the
 statement fails then depends on MySQL's plan. The same holds for a value that is
-computed after a LEFT JOIN of such a `let`. An `Int` or `Float` `+` or `-`, an `Int` `*`
+computed after a LEFT JOIN of such a `let`, and for a test in the same `where` as the
+value, `where quantity != 0 and amount / quantity > 5`, if a JOIN compares `quantity` with
+a column of another table. An `Int` or `Float` `+` or `-`, an `Int` `*`
 and a result past the largest `Float` fail by MySQL's own error, as before, and no filter
 in an earlier relation is enough for them. Write the conditional there,
 `amount / quantity if quantity != 0 else None`. The language page lists [which

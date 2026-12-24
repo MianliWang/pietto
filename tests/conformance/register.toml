@@ -3412,7 +3412,7 @@ cells = [
 match = { count = 140, ids_sha256 = "622ffd11586863a88d185274b05266c1fa5e30f8f11fdaccb8db83fd4ca712ce" }
 approved = { by = "lead", record = "int-10 dispatch 2026-12-21: approved for the merged tree (lane sets rounds 1 and 3, READINESS section 5); the rows' order in the server cells: ruling F3, lead 2026-12-21" }
 release = "next"
-reason = "MySQL INTERSECT and EXCEPT in projects (lane sets, 90-p49): MySQL 8.4.12 merged a set's CTE into its reader, so a second reader, an index lookup or a read of a one-row table saw rows that the set removes, and a column that is not non-null in every operand lost its NULLs. The CTE of a MySQL INTERSECT or EXCEPT now reads the set as a derived table with LIMIT 18446744073709551615, and such a column is read as IF(TRUE, x, NULL) in every operand (17 programs, round 1; S_set_domains/big_int_except_all and decimal_intersect_all, round 3); L_relation_exists/kept's existence test is (EXISTS (...) = 1), round 3's form beside an outer JOIN. An INTERSECT ALL or EXCEPT ALL numbers equal rows with ROW_NUMBER() OVER (PARTITION BY every column) in each operand and compares them with INTERSECT or EXCEPT DISTINCT (lane sets2, 90-p49), so that MySQL keeps every copy of an all set over its memory limit. Each cell's difference from the anchor is these forms, the ranges and lengths that follow them, and the identity of the 20 bundle cells, which leave RG-0001 because their content differs too. In the server cells the rows are equal, but MySQL returns those of S_set_forms/intersect_all and S_set_multiplicity/intersect_all, which have no ORDER BY, in another order. RG-P49-2 holds the statement of save_recoverable and recover. Since EN-22 (90-q83) the hint of the 133 cells whose statement holds an INTERSECT or EXCEPT, all but those of L_relation_exists/kept, also sets hash_set_operations=off, after the two switches of RG-P95-1: with MySQL 8.4.12's default such a statement can fail by chance with error 1037 or lose its connection (48 of 6,117). Only the hint, its token and the positions and lengths after it change; the rows are equal."
+reason = "MySQL INTERSECT and EXCEPT in projects (lane sets, 90-p49): MySQL 8.4.12 merged a set's CTE into its reader, so a second reader, an index lookup or a read of a one-row table saw rows that the set removes, and a column that is not non-null in every operand lost its NULLs. The CTE of a MySQL INTERSECT or EXCEPT now reads the set as a derived table with LIMIT 18446744073709551615, and such a column is read as IF(TRUE, x, NULL) in every operand (17 programs, round 1; S_set_domains/big_int_except_all and decimal_intersect_all, round 3); L_relation_exists/kept's existence test is (EXISTS (...) <> 0), round 3's form beside an outer JOIN (with = 1 until EN-7, 90-q13). An INTERSECT ALL or EXCEPT ALL numbers equal rows with ROW_NUMBER() OVER (PARTITION BY every column) in each operand and compares them with INTERSECT or EXCEPT DISTINCT (lane sets2, 90-p49), so that MySQL keeps every copy of an all set over its memory limit. Each cell's difference from the anchor is these forms, the ranges and lengths that follow them, and the identity of the 20 bundle cells, which leave RG-0001 because their content differs too. In the server cells the rows are equal, but MySQL returns those of S_set_forms/intersect_all and S_set_multiplicity/intersect_all, which have no ORDER BY, in another order. RG-P49-2 holds the statement of save_recoverable and recover. Since EN-22 (90-q83) the hint of the 133 cells whose statement holds an INTERSECT or EXCEPT, all but those of L_relation_exists/kept, also sets hash_set_operations=off, after the two switches of RG-P95-1: with MySQL 8.4.12's default such a statement can fail by chance with error 1037 or lose its connection (48 of 6,117). Only the hint, its token and the positions and lengths after it change; the rows are equal."
 
 [[row]]
 id = "RG-P49-2"
@@ -3423,7 +3423,7 @@ match = { count = 0 }
 approved = { by = "lead", record = "rulings F3 and F5, lead 2026-12-21, and F6, lead 2026-12-21T13:09Z: server-cell ledger SC-F3-02 to SC-F3-12, SC-F5-1 and SC-F5-2" }
 release = "next"
 reproducer = "rust/crates/pietto-exec/tests/forge_l5fp_exec3/test_execution_refinement_conformance.rs::test_mysql_distinct_sets_with_a_nullable_column_beside_0_2_3"
-reason = "The statement that save_recoverable and recover send to MySQL for a DISTINCT set (lane sets rounds 1 and 3, 90-p49 and 90-p69). 0.2.3 wrote the set as UNION, INTERSECT or EXCEPT DISTINCT over bare columns and read it with a plain SELECT. An INTERSECT or EXCEPT now reads each column that is not non-null in every operand as CASE WHEN (TRUE) THEN x ELSE NULL END, a UNION with such a column is a UNION ALL, and the one reader of either is a SELECT DISTINCT; a UNION without such a column is unchanged. Right, for RG-P49-1's reasons and because in MySQL 8.4.12 a key lookup in the table of a UNION DISTINCT finds no NULL. In the server cells the rows are equal, and MySQL reports other BINARY and PART_KEY flags for some result columns of the new form. The statement also pins the optimizer switches of RG-P95-1. PostgreSQL's statement is unchanged. No pack cell. An INTERSECT or EXCEPT DISTINCT there also sets hash_set_operations=off (EN-22, 90-q83, as in RG-P49-1)."
+reason = "The statement that save_recoverable and recover send to MySQL for a DISTINCT set (lane sets rounds 1 and 3, 90-p49 and 90-p69). 0.2.3 wrote the set as UNION, INTERSECT or EXCEPT DISTINCT over bare columns and read it with a plain SELECT. An INTERSECT or EXCEPT now reads each column that is not non-null in every operand as CASE WHEN (TRUE) THEN x ELSE NULL END, a UNION with such a column is a UNION ALL, and the one reader of either is a SELECT DISTINCT; a UNION without such a column is unchanged. Right, for RG-P49-1's reasons and because in MySQL 8.4.12 a key lookup in the table of a UNION DISTINCT finds no NULL. In the server cells the rows are equal, and MySQL reports other BINARY and PART_KEY flags for some result columns of the new form. The statement also pins the optimizer switches of RG-P95-1. PostgreSQL's statement is unchanged. No pack cell. An INTERSECT or EXCEPT DISTINCT there also sets hash_set_operations=off (EN-22, 90-q83, as in RG-P49-1). Since EN-32 (90-q94) a MySQL page defines a relation that MySQL stores once for each of its reads (`..copyN`), as a second read of one such table can lose rows: in the server cells O_named_later/union_dag, S_set_boundaries/distinct_operand, S_set_nesting/mixed_union_except and S_set_producers/grouped_union and satisfying_union, with equal rows. The emitted SQL reads the same relations by name (RG-P65-2). In the page of an INTERSECT ALL or EXCEPT ALL each relation that the recursion reads ends in LIMIT 9223372036854775807, so that MySQL stores it once: S_set_domains/big_int_except_all and decimal_intersect_all, S_set_forms/except_all and intersect_all, S_set_multiplicity/empty_left, empty_right and intersect_all and S_set_positions/two_column_except_all. A query whose emitted SQL so reads more than once a relation that picks among tied rows or holds a parameter is refused with PUBLIC_R2_UNQUALIFIED_FORM before a connection opens, where 0.2.3 answered (EN-7, 90-q13): L_let_relations/diamond_limit, O_result_sharing/order_limit_self_join and S_set_boundaries/ordered_operands, which the server cells of this route leave out."
 
 [[row]]
 id = "RG-P50-1"
@@ -3437,7 +3437,7 @@ cells = [
 match = { count = 3, ids_sha256 = "666b8df56a909adfc340dc283d2a6c06ca5501e472defd6238d7d1fd3e20a1ad" }
 approved = { by = "lead", record = "int-10 dispatch 2026-12-21: approved for the merged tree (lane outer-on, READINESS section 5)" }
 release = "next"
-reason = "MySQL SQL writes an existence test that an outer JOIN holds as (EXISTS (...) = 1) (lane outer-on, 90-p50): MySQL 8.4 made a semijoin of a bare test there, which lost a condition of the test or repeated a row for each match where the outer JOIN NULL-extends the rows, without an error. The RIGHT JOIN of tests/fixtures/mysql/join_mvp.pietto (json and text) and the same harvested input are the corpus cells it changes; each differs from its anchor by that = 1 alone."
+reason = "MySQL SQL writes an existence test that an outer JOIN holds as (EXISTS (...) <> 0) (lane outer-on, 90-p50; with = 1 until EN-7, 90-q13): MySQL 8.4 made a semijoin of a bare test there, which lost a condition of the test or repeated a row for each match where the outer JOIN NULL-extends the rows, without an error. The RIGHT JOIN of tests/fixtures/mysql/join_mvp.pietto (json and text) and the same harvested input are the corpus cells it changes; each differs from its anchor by that <> 0 and the hint of RG-P95-1 alone."
 
 [[row]]
 id = "RG-P57-1"
@@ -3487,7 +3487,7 @@ cells = [
 match = { count = 14, ids_sha256 = "bdbf45ac840fb66d2c850628a6fb60b0c7d1aba8ad3795302f46bd731f9c5e67" }
 approved = { by = "lead", record = "int-10 dispatch 2026-12-21: approved for the merged tree (lane marker round 5, int-9); the reported nullability: ruling F3, lead 2026-12-21T13:09Z, server-cell ledger SC-F3-01" }
 release = "next"
-reason = "MySQL merged the enriched relation into the LEFT JOIN and computed marker = 1, computed = id + 1 and stepped for the row without a partner (lane marker, 90-p65). The JOIN now writes them IF(m1.c0 IS NULL, NULL, m1.cN); each cell with those three wraps removed equals its anchor. In the server cells the rows are equal; with the IF, MySQL reports left_marker's column m, the marker, as nullable, where it reported NOT NULL. The Rust verifier re-derives every IF and LIMIT; the Python replay re-derives them only for queries without header parameters, and live MySQL campaigns cover the others. The two bundle cells also print this build's producer identity."
+reason = "MySQL merged the enriched relation into the LEFT JOIN and computed marker = 1 for the row without a partner too (lane marker, 90-p65). The JOIN now writes it IF(m1.c0 IS NULL, NULL, m1.c1); each cell with that wrap removed equals its anchor. computed and stepped are id + 1, which MySQL finds NULL there by itself, and keep the anchor's SQL (lane strictval, 90-r22). In the server cells the rows are equal; with the IF, MySQL reports left_marker's column m, the marker, as nullable, where it reported NOT NULL. The Rust verifier re-derives every IF and LIMIT; the Python replay re-derives them only for queries without header parameters, and live MySQL campaigns cover the others. The two bundle cells also print this build's producer identity."
 
 [[row]]
 id = "RG-P65-2"
@@ -3555,7 +3555,7 @@ cells = [
 match = { count = 57, ids_sha256 = "a133f50088fe94ce4ca9609354087d1087f0261e2dbd1c2f50bd53575a26338e" }
 approved = { by = "lead", record = "int-10 dispatch 2026-12-21: approved for the merged tree (lane marker round 5, int-9); the rows probe's program: lead 2026-12-22T12:29Z" }
 release = "next"
-reason = "MySQL 8.4.12 keeps a relation that it does not merge into its reader (one with a limit, DISTINCT, grouping, a window, a set operation, VALUES, a FULL JOIN emulation or a subquery in its select list) in one internal temporary table for the whole statement, and a statement that read it twice lost rows of the second read once that table left TempTable memory, or failed with error 1146 or 1030; INTERSECT and EXCEPT lost rows even in memory (lane marker, 90-p65). A statement that reads such a relation exactly twice now reads a copy of the relation's SQL, ending in LIMIT 18446744073709551615, at each read (Q_values_rows/reads, S_set_boundaries/distinct_operand, S_set_producers/grouped_union and satisfying_union, union_dag's shared1); one that reads it three times, or twice one that picks among tied rows, an INTERSECT or EXCEPT, or a parameter, is refused with PIE-B1003 relation_read_limit_exceeded, whose suggestion names the row let that spares an lpad of a calculated text its stored relation (90-q26) (L_let_relations/diamond_limit, O_named_later/union_dag, O_result_sharing/order_limit_self_join, S_set_boundaries/ordered_operands), and the FULL JOIN relation of inline/f080ba69eff5fc41.pietto reads two copies of its window relation. Q_values_rows/reads also carries the (EXISTS (...) = 1) of 90-p50 (6 bytes). The MySQL rows probe's R2_repeated/tied_limit, a UNION ALL that reads one limited relation with tied rows twice, is refused too, where 0.2.3 emitted it; no pack cell shows it. Its suggestion names the row let that spares an lpad of a calculated text its stored relation (lane scalars Q32, release note 90-q26). The suggestion of relation_read_limit_exceeded begins with the way for a `scalar` in an operand of a Float `*` or `/`; the rest of the text, the detail and the location are unchanged."
+reason = "MySQL 8.4.12 keeps a relation that it does not merge into its reader (one with a limit, DISTINCT, grouping, a window, a set operation, VALUES, a FULL JOIN emulation or a subquery in its select list) in one internal temporary table for the whole statement, and a statement that read it twice lost rows of the second read once that table left TempTable memory, or failed with error 1146 or 1030; INTERSECT and EXCEPT lost rows even in memory (lane marker, 90-p65). A statement that reads such a relation more than once now reads it each time by its name as `(SELECT * FROM the relation LIMIT 18446744073709551615)` (EN-7, 90-q13), so MySQL computes it once and all reads have the same rows: the SQL of L_let_relations/diamond_limit, O_named_later/union_dag, O_result_sharing/order_limit_self_join, S_set_boundaries/ordered_operands and distinct_operand and S_set_producers/grouped_union and satisfying_union is that of release 0.2.7 with these reads and the hint of RG-P95-1 (b-tied/scripts/sqls.py), that of Q_values_rows/reads also with the (EXISTS (...) <> 0) of 90-p50, and the FULL JOIN of inline/f080ba69eff5fc41.pietto reads its window relation so. Only a second read of MySQL's own INTERSECT or EXCEPT, whose rows hold no Float, is refused, with PIE-B1003 relation_read_limit_exceeded; no pack cell holds one. The MySQL rows probe's R2_repeated/tied_limit, a UNION ALL that reads one limited relation with tied rows twice, is emitted in this form; no pack cell shows it."
 
 [[row]]
 id = "RG-P65-3"
@@ -4298,6 +4298,7 @@ cells = [
     "api.compiler::compile-all-sql::project/L_emission_blocked/uuid_meaning/mysql::E0",
     "api.compiler::compile-all-sql::project/L_emission_blocked/where_later/mysql::E0",
     "api.compiler::compile-all-sql::project/L_let_relations/chain/mysql::E0",
+    "api.compiler::compile-all-sql::project/L_let_relations/diamond_limit/mysql::E0",
     "api.compiler::compile-all-sql::project/L_let_relations/hidden_join/mysql::E0",
     "api.compiler::compile-all-sql::project/L_let_relations/imported/mysql::E0",
     "api.compiler::compile-all-sql::project/L_relation_exists/correlated/mysql::E0",
@@ -4558,6 +4559,7 @@ cells = [
     "api.compiler::compile-sql::project/L_emission_blocked/uuid_meaning/mysql::E0",
     "api.compiler::compile-sql::project/L_emission_blocked/where_later/mysql::E0",
     "api.compiler::compile-sql::project/L_let_relations/chain/mysql::E0",
+    "api.compiler::compile-sql::project/L_let_relations/diamond_limit/mysql::E0",
     "api.compiler::compile-sql::project/L_let_relations/hidden_join/mysql::E0",
     "api.compiler::compile-sql::project/L_let_relations/imported/mysql::E0",
     "api.compiler::compile-sql::project/L_relation_exists/correlated/mysql::E0",
@@ -4581,6 +4583,7 @@ cells = [
     "api.compiler::compile-sql::project/O_named_later/producer_filter/mysql::E0",
     "api.compiler::compile-sql::project/O_named_later/self_join/mysql::E0",
     "api.compiler::compile-sql::project/O_named_later/two_facades/mysql::E0",
+    "api.compiler::compile-sql::project/O_named_later/union_dag/mysql::E0",
     "api.compiler::compile-sql::project/O_result_distinct/hidden_group/mysql::E0",
     "api.compiler::compile-sql::project/O_result_distinct/null_duplicates/mysql::E0",
     "api.compiler::compile-sql::project/O_result_distinct/visible_int/mysql::E0",
@@ -4596,6 +4599,7 @@ cells = [
     "api.compiler::compile-sql::project/O_result_order/helper_hidden/mysql::E0",
     "api.compiler::compile-sql::project/O_result_order/nullable_key/mysql::E0",
     "api.compiler::compile-sql::project/O_result_order/ordinary_desc/mysql::E0",
+    "api.compiler::compile-sql::project/O_result_sharing/order_limit_self_join/mysql::E0",
     "api.compiler::compile-sql::project/O_result_window/qualify_distinct/mysql::E0",
     "api.compiler::compile-sql::project/O_result_window/qualify_order_limit/mysql::E0",
     "api.compiler::compile-sql::project/O_result_window/selected_order/mysql::E0",
@@ -4633,6 +4637,7 @@ cells = [
     "api.compiler::compile-sql::project/S_fixed_named/named_preserve/mysql::E0",
     "api.compiler::compile-sql::project/S_set_boundaries/distinct_operand/mysql::E0",
     "api.compiler::compile-sql::project/S_set_boundaries/limit_zero_operand/mysql::E0",
+    "api.compiler::compile-sql::project/S_set_boundaries/ordered_operands/mysql::E0",
     "api.compiler::compile-sql::project/S_set_boundaries/outer_consumer/mysql::E0",
     "api.compiler::compile-sql::project/S_set_domains/big_int_except_all/mysql::E0",
     "api.compiler::compile-sql::project/S_set_domains/bool_union_distinct/mysql::E0",
@@ -5396,6 +5401,7 @@ cells = [
     "project.emit.bundle::compile-query-export::project/L_emission_blocked/uuid_meaning/mysql::E0",
     "project.emit.bundle::compile-query-export::project/L_emission_blocked/where_later/mysql::E0",
     "project.emit.bundle::compile-query-export::project/L_let_relations/chain/mysql::E0",
+    "project.emit.bundle::compile-query-export::project/L_let_relations/diamond_limit/mysql::E0",
     "project.emit.bundle::compile-query-export::project/L_let_relations/hidden_join/mysql::E0",
     "project.emit.bundle::compile-query-export::project/L_let_relations/imported/mysql::E0",
     "project.emit.bundle::compile-query-export::project/L_relation_exists/correlated/mysql::E0",
@@ -5419,6 +5425,7 @@ cells = [
     "project.emit.bundle::compile-query-export::project/O_named_later/producer_filter/mysql::E0",
     "project.emit.bundle::compile-query-export::project/O_named_later/self_join/mysql::E0",
     "project.emit.bundle::compile-query-export::project/O_named_later/two_facades/mysql::E0",
+    "project.emit.bundle::compile-query-export::project/O_named_later/union_dag/mysql::E0",
     "project.emit.bundle::compile-query-export::project/O_result_distinct/hidden_group/mysql::E0",
     "project.emit.bundle::compile-query-export::project/O_result_distinct/null_duplicates/mysql::E0",
     "project.emit.bundle::compile-query-export::project/O_result_distinct/visible_int/mysql::E0",
@@ -5434,6 +5441,7 @@ cells = [
     "project.emit.bundle::compile-query-export::project/O_result_order/helper_hidden/mysql::E0",
     "project.emit.bundle::compile-query-export::project/O_result_order/nullable_key/mysql::E0",
     "project.emit.bundle::compile-query-export::project/O_result_order/ordinary_desc/mysql::E0",
+    "project.emit.bundle::compile-query-export::project/O_result_sharing/order_limit_self_join/mysql::E0",
     "project.emit.bundle::compile-query-export::project/O_result_window/qualify_distinct/mysql::E0",
     "project.emit.bundle::compile-query-export::project/O_result_window/qualify_order_limit/mysql::E0",
     "project.emit.bundle::compile-query-export::project/O_result_window/selected_order/mysql::E0",
@@ -5471,6 +5479,7 @@ cells = [
     "project.emit.bundle::compile-query-export::project/S_fixed_named/named_preserve/mysql::E0",
     "project.emit.bundle::compile-query-export::project/S_set_boundaries/distinct_operand/mysql::E0",
     "project.emit.bundle::compile-query-export::project/S_set_boundaries/limit_zero_operand/mysql::E0",
+    "project.emit.bundle::compile-query-export::project/S_set_boundaries/ordered_operands/mysql::E0",
     "project.emit.bundle::compile-query-export::project/S_set_boundaries/outer_consumer/mysql::E0",
     "project.emit.bundle::compile-query-export::project/S_set_domains/big_int_except_all/mysql::E0",
     "project.emit.bundle::compile-query-export::project/S_set_domains/bool_union_distinct/mysql::E0",
@@ -5661,6 +5670,7 @@ cells = [
     "project.emit.mysql::all-json::project/L_emission_blocked/uuid_meaning/mysql::E0",
     "project.emit.mysql::all-json::project/L_emission_blocked/where_later/mysql::E0",
     "project.emit.mysql::all-json::project/L_let_relations/chain/mysql::E0",
+    "project.emit.mysql::all-json::project/L_let_relations/diamond_limit/mysql::E0",
     "project.emit.mysql::all-json::project/L_let_relations/hidden_join/mysql::E0",
     "project.emit.mysql::all-json::project/L_let_relations/imported/mysql::E0",
     "project.emit.mysql::all-json::project/L_relation_exists/correlated/mysql::E0",
@@ -5932,6 +5942,7 @@ cells = [
     "project.emit.mysql::all-output::project/L_emission_blocked/uuid_meaning/mysql::E0",
     "project.emit.mysql::all-output::project/L_emission_blocked/where_later/mysql::E0",
     "project.emit.mysql::all-output::project/L_let_relations/chain/mysql::E0",
+    "project.emit.mysql::all-output::project/L_let_relations/diamond_limit/mysql::E0",
     "project.emit.mysql::all-output::project/L_let_relations/hidden_join/mysql::E0",
     "project.emit.mysql::all-output::project/L_let_relations/imported/mysql::E0",
     "project.emit.mysql::all-output::project/L_relation_exists/correlated/mysql::E0",
@@ -6231,6 +6242,7 @@ cells = [
     "project.emit.mysql::json::project/L_emission_blocked/uuid_meaning/mysql::E0",
     "project.emit.mysql::json::project/L_emission_blocked/where_later/mysql::E0",
     "project.emit.mysql::json::project/L_let_relations/chain/mysql::E0",
+    "project.emit.mysql::json::project/L_let_relations/diamond_limit/mysql::E0",
     "project.emit.mysql::json::project/L_let_relations/hidden_join/mysql::E0",
     "project.emit.mysql::json::project/L_let_relations/imported/mysql::E0",
     "project.emit.mysql::json::project/L_relation_exists/correlated/mysql::E0",
@@ -6254,6 +6266,7 @@ cells = [
     "project.emit.mysql::json::project/O_named_later/producer_filter/mysql::E0",
     "project.emit.mysql::json::project/O_named_later/self_join/mysql::E0",
     "project.emit.mysql::json::project/O_named_later/two_facades/mysql::E0",
+    "project.emit.mysql::json::project/O_named_later/union_dag/mysql::E0",
     "project.emit.mysql::json::project/O_result_distinct/hidden_group/mysql::E0",
     "project.emit.mysql::json::project/O_result_distinct/null_duplicates/mysql::E0",
     "project.emit.mysql::json::project/O_result_distinct/visible_int/mysql::E0",
@@ -6269,6 +6282,7 @@ cells = [
     "project.emit.mysql::json::project/O_result_order/helper_hidden/mysql::E0",
     "project.emit.mysql::json::project/O_result_order/nullable_key/mysql::E0",
     "project.emit.mysql::json::project/O_result_order/ordinary_desc/mysql::E0",
+    "project.emit.mysql::json::project/O_result_sharing/order_limit_self_join/mysql::E0",
     "project.emit.mysql::json::project/O_result_window/qualify_distinct/mysql::E0",
     "project.emit.mysql::json::project/O_result_window/qualify_order_limit/mysql::E0",
     "project.emit.mysql::json::project/O_result_window/selected_order/mysql::E0",
@@ -6306,6 +6320,7 @@ cells = [
     "project.emit.mysql::json::project/S_fixed_named/named_preserve/mysql::E0",
     "project.emit.mysql::json::project/S_set_boundaries/distinct_operand/mysql::E0",
     "project.emit.mysql::json::project/S_set_boundaries/limit_zero_operand/mysql::E0",
+    "project.emit.mysql::json::project/S_set_boundaries/ordered_operands/mysql::E0",
     "project.emit.mysql::json::project/S_set_boundaries/outer_consumer/mysql::E0",
     "project.emit.mysql::json::project/S_set_domains/big_int_except_all/mysql::E0",
     "project.emit.mysql::json::project/S_set_domains/bool_union_distinct/mysql::E0",
@@ -6485,6 +6500,7 @@ cells = [
     "project.emit.mysql::text::project/L_emission_blocked/uuid_meaning/mysql::E0",
     "project.emit.mysql::text::project/L_emission_blocked/where_later/mysql::E0",
     "project.emit.mysql::text::project/L_let_relations/chain/mysql::E0",
+    "project.emit.mysql::text::project/L_let_relations/diamond_limit/mysql::E0",
     "project.emit.mysql::text::project/L_let_relations/hidden_join/mysql::E0",
     "project.emit.mysql::text::project/L_let_relations/imported/mysql::E0",
     "project.emit.mysql::text::project/L_relation_exists/correlated/mysql::E0",
@@ -6508,6 +6524,7 @@ cells = [
     "project.emit.mysql::text::project/O_named_later/producer_filter/mysql::E0",
     "project.emit.mysql::text::project/O_named_later/self_join/mysql::E0",
     "project.emit.mysql::text::project/O_named_later/two_facades/mysql::E0",
+    "project.emit.mysql::text::project/O_named_later/union_dag/mysql::E0",
     "project.emit.mysql::text::project/O_result_distinct/hidden_group/mysql::E0",
     "project.emit.mysql::text::project/O_result_distinct/null_duplicates/mysql::E0",
     "project.emit.mysql::text::project/O_result_distinct/visible_int/mysql::E0",
@@ -6523,6 +6540,7 @@ cells = [
     "project.emit.mysql::text::project/O_result_order/helper_hidden/mysql::E0",
     "project.emit.mysql::text::project/O_result_order/nullable_key/mysql::E0",
     "project.emit.mysql::text::project/O_result_order/ordinary_desc/mysql::E0",
+    "project.emit.mysql::text::project/O_result_sharing/order_limit_self_join/mysql::E0",
     "project.emit.mysql::text::project/O_result_window/qualify_distinct/mysql::E0",
     "project.emit.mysql::text::project/O_result_window/qualify_order_limit/mysql::E0",
     "project.emit.mysql::text::project/O_result_window/selected_order/mysql::E0",
@@ -6560,6 +6578,7 @@ cells = [
     "project.emit.mysql::text::project/S_fixed_named/named_preserve/mysql::E0",
     "project.emit.mysql::text::project/S_set_boundaries/distinct_operand/mysql::E0",
     "project.emit.mysql::text::project/S_set_boundaries/limit_zero_operand/mysql::E0",
+    "project.emit.mysql::text::project/S_set_boundaries/ordered_operands/mysql::E0",
     "project.emit.mysql::text::project/S_set_boundaries/outer_consumer/mysql::E0",
     "project.emit.mysql::text::project/S_set_domains/big_int_except_all/mysql::E0",
     "project.emit.mysql::text::project/S_set_domains/bool_union_distinct/mysql::E0",
@@ -6667,7 +6686,7 @@ cells = [
     "project.emit.mysql::text::project/Z_aggregate_membership/semi_grouped/mysql::E0",
     "project.emit.mysql::text::project/Z_aggregate_transport/outer_null/mysql::E0",
 ]
-match = { count = 2452, ids_sha256 = "5a231e020a765fbb3370bb039ea18dac456491cdeeb801fa001ce4a4524a6f7a" }
+match = { count = 2471, ids_sha256 = "bc85e394809721174fa55f2f0b92807498225f1a5b86c2a5507346a6edcbb42a" }
 approved = { by = "lead", record = "c1 landing dispatch EN-6 2026-12-22: approved for the landed tree (lane engines EN-6 rounds 1-2, b-en6 register-rows.toml and b-en6-check2; the same 2,452 cells on the landed tree, c1/land-en6)" }
 authority = "Owner approval of 2026-12-21T00:36Z, all as recommended: Q19 of DECISIONS-v2.md, the switches that a MySQL statement pins for its correctness alone."
 reason = "Every MySQL statement that Pietto generates pins the two optimizer switches that its correctness needs, SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */, right after its own SELECT (lane engines, EN-6, 90-p95): on a server or session with either switch off, MySQL 8.4.12 returned wrong rows for some of them. Both are the server's defaults. Each cell was run with the base build and with this one: its new outcome is the base outcome with that hint, its token (role statement_hint) and the positions after it, nothing else, but for a bundle cell's build identity (b-en6/scripts/conf_pairs.py). Since Q17 (slice B2) the four bundle.* frames of a bundle cell are those of a pietto.compiled-execution.v3 bundle, as in RG-0001. A cell that another row holds too differs from its anchor by that row's difference and by the hint. The cell of harvest-file/046c9704265ed595 also holds a Float `x * y` of two values: single-file MySQL SQL writes it as CASE WHEN (x * y) = 0 AND x <> 0 AND y <> 0 THEN CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED) ELSE x * y END, so a product that rounds to zero raises error 1690 where it gave 0.0 (sheet v4 Q27; tests/test_sql_mysql_expressions.py). With that guard taken off too, the comparison holds as before. In the 133 cells of RG-P49-1 whose statement holds an INTERSECT or EXCEPT the hint has a third switch, hash_set_operations=off, for the reason given there (EN-22, 90-q83). In 108 cells, of 31 programs whose conditions on some table can make MySQL plan it again for each row, the hint also has index_merge_intersection=off: at default settings MySQL 8.4.12 and 8.4.13 returned wrong rows for such statements, 357 for 12,642, without an error (EN-27, 90-q88). In them too only the hint, its token, the positions and lengths after it and a bundle cell's build identity change."
@@ -8334,7 +8353,6 @@ cells = [
     "api.compiler::compile-all-sql::project/L_emission_blocked/bool_domain/postgres::E0",
     "api.compiler::compile-all-sql::project/L_emission_blocked/decimal_mismatch/mysql::E0",
     "api.compiler::compile-all-sql::project/L_emission_blocked/decimal_mismatch/postgres::E0",
-    "api.compiler::compile-all-sql::project/L_let_relations/diamond_limit/mysql::E0",
     "api.compiler::compile-all-sql::project/L_relation_collect/captured/mysql::E0",
     "api.compiler::compile-all-sql::project/L_relation_collect/closed/mysql::E0",
     "api.compiler::compile-all-sql::project/L_relation_collect/decimal_child/mysql::E0",
@@ -8349,11 +8367,8 @@ cells = [
     "api.compiler::compile-all-sql::project/L_relation_collect/topk/mysql::E0",
     "api.compiler::compile-all-sql::project/L_retained_collection/outer/mysql::E0",
     "api.compiler::compile-all-sql::project/L_retained_collection/unnest/mysql::E0",
-    "api.compiler::compile-all-sql::project/O_named_later/union_dag/mysql::E0",
-    "api.compiler::compile-all-sql::project/O_result_sharing/order_limit_self_join/mysql::E0",
     "api.compiler::compile-all-sql::project/Q_table_function_series/ascending/mysql::E0",
     "api.compiler::compile-all-sql::project/Q_table_function_series/joined/mysql::E0",
-    "api.compiler::compile-all-sql::project/S_set_boundaries/ordered_operands/mysql::E0",
     "api.compiler::compile-all-sql::project/V_aggregate_blocked/avg_float/mysql::E0",
     "api.compiler::compile-all-sql::project/V_aggregate_blocked/bool_domain_key/mysql::E0",
     "api.compiler::compile-all-sql::project/V_aggregate_blocked/bool_domain_key/postgres::E0",
@@ -8392,7 +8407,6 @@ cells = [
     "api.compiler::compile-sql::project/L_emission_blocked/bool_domain/postgres::E0",
     "api.compiler::compile-sql::project/L_emission_blocked/decimal_mismatch/mysql::E0",
     "api.compiler::compile-sql::project/L_emission_blocked/decimal_mismatch/postgres::E0",
-    "api.compiler::compile-sql::project/L_let_relations/diamond_limit/mysql::E0",
     "api.compiler::compile-sql::project/L_relation_collect/captured/mysql::E0",
     "api.compiler::compile-sql::project/L_relation_collect/closed/mysql::E0",
     "api.compiler::compile-sql::project/L_relation_collect/decimal_child/mysql::E0",
@@ -8407,11 +8421,8 @@ cells = [
     "api.compiler::compile-sql::project/L_relation_collect/topk/mysql::E0",
     "api.compiler::compile-sql::project/L_retained_collection/outer/mysql::E0",
     "api.compiler::compile-sql::project/L_retained_collection/unnest/mysql::E0",
-    "api.compiler::compile-sql::project/O_named_later/union_dag/mysql::E0",
-    "api.compiler::compile-sql::project/O_result_sharing/order_limit_self_join/mysql::E0",
     "api.compiler::compile-sql::project/Q_table_function_series/ascending/mysql::E0",
     "api.compiler::compile-sql::project/Q_table_function_series/joined/mysql::E0",
-    "api.compiler::compile-sql::project/S_set_boundaries/ordered_operands/mysql::E0",
     "api.compiler::compile-sql::project/V_aggregate_blocked/avg_float/mysql::E0",
     "api.compiler::compile-sql::project/V_aggregate_blocked/bool_domain_key/mysql::E0",
     "api.compiler::compile-sql::project/V_aggregate_blocked/bool_domain_key/postgres::E0",
@@ -8469,7 +8480,6 @@ cells = [
     "project.emit.bundle::compile-query-export::project/L_emission_blocked/bool_domain/postgres::E0",
     "project.emit.bundle::compile-query-export::project/L_emission_blocked/decimal_mismatch/mysql::E0",
     "project.emit.bundle::compile-query-export::project/L_emission_blocked/decimal_mismatch/postgres::E0",
-    "project.emit.bundle::compile-query-export::project/L_let_relations/diamond_limit/mysql::E0",
     "project.emit.bundle::compile-query-export::project/L_relation_collect/captured/mysql::E0",
     "project.emit.bundle::compile-query-export::project/L_relation_collect/closed/mysql::E0",
     "project.emit.bundle::compile-query-export::project/L_relation_collect/decimal_child/mysql::E0",
@@ -8484,11 +8494,8 @@ cells = [
     "project.emit.bundle::compile-query-export::project/L_relation_collect/topk/mysql::E0",
     "project.emit.bundle::compile-query-export::project/L_retained_collection/outer/mysql::E0",
     "project.emit.bundle::compile-query-export::project/L_retained_collection/unnest/mysql::E0",
-    "project.emit.bundle::compile-query-export::project/O_named_later/union_dag/mysql::E0",
-    "project.emit.bundle::compile-query-export::project/O_result_sharing/order_limit_self_join/mysql::E0",
     "project.emit.bundle::compile-query-export::project/Q_table_function_series/ascending/mysql::E0",
     "project.emit.bundle::compile-query-export::project/Q_table_function_series/joined/mysql::E0",
-    "project.emit.bundle::compile-query-export::project/S_set_boundaries/ordered_operands/mysql::E0",
     "project.emit.bundle::compile-query-export::project/V_aggregate_blocked/avg_float/mysql::E0",
     "project.emit.bundle::compile-query-export::project/V_aggregate_blocked/bool_domain_key/mysql::E0",
     "project.emit.bundle::compile-query-export::project/V_aggregate_blocked/bool_domain_key/postgres::E0",
@@ -8527,7 +8534,6 @@ cells = [
     "project.emit.mysql::all-json::project/F_float_values/fv_union/mysql::E0",
     "project.emit.mysql::all-json::project/L_emission_blocked/bool_domain/mysql::E0",
     "project.emit.mysql::all-json::project/L_emission_blocked/decimal_mismatch/mysql::E0",
-    "project.emit.mysql::all-json::project/L_let_relations/diamond_limit/mysql::E0",
     "project.emit.mysql::all-json::project/L_relation_collect/captured/mysql::E0",
     "project.emit.mysql::all-json::project/L_relation_collect/closed/mysql::E0",
     "project.emit.mysql::all-json::project/L_relation_collect/decimal_child/mysql::E0",
@@ -8542,11 +8548,8 @@ cells = [
     "project.emit.mysql::all-json::project/L_relation_collect/topk/mysql::E0",
     "project.emit.mysql::all-json::project/L_retained_collection/outer/mysql::E0",
     "project.emit.mysql::all-json::project/L_retained_collection/unnest/mysql::E0",
-    "project.emit.mysql::all-json::project/O_named_later/union_dag/mysql::E0",
-    "project.emit.mysql::all-json::project/O_result_sharing/order_limit_self_join/mysql::E0",
     "project.emit.mysql::all-json::project/Q_table_function_series/ascending/mysql::E0",
     "project.emit.mysql::all-json::project/Q_table_function_series/joined/mysql::E0",
-    "project.emit.mysql::all-json::project/S_set_boundaries/ordered_operands/mysql::E0",
     "project.emit.mysql::all-json::project/V_aggregate_blocked/avg_float/mysql::E0",
     "project.emit.mysql::all-json::project/V_aggregate_blocked/bool_domain_key/mysql::E0",
     "project.emit.mysql::all-json::project/V_aggregate_blocked/count_distinct_tuple/mysql::E0",
@@ -8576,7 +8579,6 @@ cells = [
     "project.emit.mysql::all-output::project/F_float_values/fv_union/mysql::E0",
     "project.emit.mysql::all-output::project/L_emission_blocked/bool_domain/mysql::E0",
     "project.emit.mysql::all-output::project/L_emission_blocked/decimal_mismatch/mysql::E0",
-    "project.emit.mysql::all-output::project/L_let_relations/diamond_limit/mysql::E0",
     "project.emit.mysql::all-output::project/L_relation_collect/captured/mysql::E0",
     "project.emit.mysql::all-output::project/L_relation_collect/closed/mysql::E0",
     "project.emit.mysql::all-output::project/L_relation_collect/decimal_child/mysql::E0",
@@ -8591,11 +8593,8 @@ cells = [
     "project.emit.mysql::all-output::project/L_relation_collect/topk/mysql::E0",
     "project.emit.mysql::all-output::project/L_retained_collection/outer/mysql::E0",
     "project.emit.mysql::all-output::project/L_retained_collection/unnest/mysql::E0",
-    "project.emit.mysql::all-output::project/O_named_later/union_dag/mysql::E0",
-    "project.emit.mysql::all-output::project/O_result_sharing/order_limit_self_join/mysql::E0",
     "project.emit.mysql::all-output::project/Q_table_function_series/ascending/mysql::E0",
     "project.emit.mysql::all-output::project/Q_table_function_series/joined/mysql::E0",
-    "project.emit.mysql::all-output::project/S_set_boundaries/ordered_operands/mysql::E0",
     "project.emit.mysql::all-output::project/V_aggregate_blocked/avg_float/mysql::E0",
     "project.emit.mysql::all-output::project/V_aggregate_blocked/bool_domain_key/mysql::E0",
     "project.emit.mysql::all-output::project/V_aggregate_blocked/count_distinct_tuple/mysql::E0",
@@ -8714,7 +8713,6 @@ cells = [
     "project.emit.mysql::json::project/F_float_values/fv_union/mysql::E0",
     "project.emit.mysql::json::project/L_emission_blocked/bool_domain/mysql::E0",
     "project.emit.mysql::json::project/L_emission_blocked/decimal_mismatch/mysql::E0",
-    "project.emit.mysql::json::project/L_let_relations/diamond_limit/mysql::E0",
     "project.emit.mysql::json::project/L_relation_collect/captured/mysql::E0",
     "project.emit.mysql::json::project/L_relation_collect/closed/mysql::E0",
     "project.emit.mysql::json::project/L_relation_collect/decimal_child/mysql::E0",
@@ -8729,11 +8727,8 @@ cells = [
     "project.emit.mysql::json::project/L_relation_collect/topk/mysql::E0",
     "project.emit.mysql::json::project/L_retained_collection/outer/mysql::E0",
     "project.emit.mysql::json::project/L_retained_collection/unnest/mysql::E0",
-    "project.emit.mysql::json::project/O_named_later/union_dag/mysql::E0",
-    "project.emit.mysql::json::project/O_result_sharing/order_limit_self_join/mysql::E0",
     "project.emit.mysql::json::project/Q_table_function_series/ascending/mysql::E0",
     "project.emit.mysql::json::project/Q_table_function_series/joined/mysql::E0",
-    "project.emit.mysql::json::project/S_set_boundaries/ordered_operands/mysql::E0",
     "project.emit.mysql::json::project/V_aggregate_blocked/avg_float/mysql::E0",
     "project.emit.mysql::json::project/V_aggregate_blocked/bool_domain_key/mysql::E0",
     "project.emit.mysql::json::project/V_aggregate_blocked/count_distinct_tuple/mysql::E0",
@@ -8763,7 +8758,6 @@ cells = [
     "project.emit.mysql::text::project/F_float_values/fv_union/mysql::E0",
     "project.emit.mysql::text::project/L_emission_blocked/bool_domain/mysql::E0",
     "project.emit.mysql::text::project/L_emission_blocked/decimal_mismatch/mysql::E0",
-    "project.emit.mysql::text::project/L_let_relations/diamond_limit/mysql::E0",
     "project.emit.mysql::text::project/L_relation_collect/captured/mysql::E0",
     "project.emit.mysql::text::project/L_relation_collect/closed/mysql::E0",
     "project.emit.mysql::text::project/L_relation_collect/decimal_child/mysql::E0",
@@ -8778,11 +8772,8 @@ cells = [
     "project.emit.mysql::text::project/L_relation_collect/topk/mysql::E0",
     "project.emit.mysql::text::project/L_retained_collection/outer/mysql::E0",
     "project.emit.mysql::text::project/L_retained_collection/unnest/mysql::E0",
-    "project.emit.mysql::text::project/O_named_later/union_dag/mysql::E0",
-    "project.emit.mysql::text::project/O_result_sharing/order_limit_self_join/mysql::E0",
     "project.emit.mysql::text::project/Q_table_function_series/ascending/mysql::E0",
     "project.emit.mysql::text::project/Q_table_function_series/joined/mysql::E0",
-    "project.emit.mysql::text::project/S_set_boundaries/ordered_operands/mysql::E0",
     "project.emit.mysql::text::project/V_aggregate_blocked/avg_float/mysql::E0",
     "project.emit.mysql::text::project/V_aggregate_blocked/bool_domain_key/mysql::E0",
     "project.emit.mysql::text::project/V_aggregate_blocked/count_distinct_tuple/mysql::E0",
@@ -8870,7 +8861,7 @@ cells = [
     "project.emit.postgres::text::project/V_window_blocked/offset_range_keys/postgres::E0",
     "project.emit.sqlite::json-h-b0d84114d36b::harvest/c8f717a5393b6ad7::E0",
 ]
-match = { count = 552, ids_sha256 = "637a7e7b573c6744fff8c2cf8c6e7788d142e57297bcb50fc47fe0bbd2ce2fd2" }
+match = { count = 524, ids_sha256 = "407890141c7efcd6ffe58d00ffc83d56fca8b2dfe6131726b65ea1ce68ad16bc" }
 approved = { by = "lead", record = "c1 landing dispatch N1 2026-12-22: approved for the landed tree (lane N1 rounds 1-2, b-n1 draft RG-Q12-1.toml and b-n1-check2; the same 621 cells on the landed tree, c1/land-n1)" }
 authority = "DECISIONS-v2 Q12 = C; owner 2026-12-21T00:36Z"
 reason = "Q12 names every public detail word by one scheme, <subject>_<problem> or internal_<label>. In these cells the only difference from the previous build is that word: subject.detail in the JSON of a BLOCKED project emission, the word after the reason in the text output, and the same word in the text and the emission of a compile error (compile_sql, compile_all_sql, compile_query and their bundles). Codes, reasons, order, locations, exits and every emitted SQL statement are unchanged, and so are the suggestions but for those that other rows name (RG-C2-1, RG-K2W-1). docs/spec/diagnostics.md#detail-words lists the words, and the release note One scheme for the detail words of project SQL emission maps each old one."
@@ -9203,9 +9194,9 @@ category = "KNOWN_DIFFERENCE"
 between = "anchor~current"
 cells = []
 match = { count = 0 }
-approved = { by = "lead", record = "c1 landing dispatch train6 2026-12-22, intdiv: rows the lead approves (lane numeric Q25 rounds 1-2, b-intdiv register-draft.toml; DECISIONS-v4 Q25 A)" }
-reproducer = "tests/test_sql_project_scalar_expressions.py::test_an_int_division_verifies_wherever_a_value_is_read"
-reason = "On MySQL, in both modes, a statement that tests `v = a % b` in a WHERE over a relation that filters `b != 0` fails with error 1690 at default settings where a row has b 0 and a is not NULL, as MySQL tests the reader's condition first; 0.2.3 returns the rows, as PostgreSQL does. The sheet's rule on a row that no result uses; `Int` `+` that leaves BIGINT does the same today. `a % b if b != 0 else None` does not fail. Measured by lane intdiv (b-intdiv/plans/filtered.py); docs/language.md#int-division states it. No corpus cell holds one."
+approved = { by = "lead", record = "lead/APPROVALS.md, 2026-12-23T18:09Z and 21:36Z: guards rounds 4 and 5 (b-guards/REPORT-r4.md, r5/REPORT.md); decision sheet v4, Q25" }
+reproducer = "tests/test_sql_project_scalar_expressions.py::test_mysql_asks_nothing_of_a_table_that_a_value_does_not_read"
+reason = "On MySQL, in both modes, a statement that tests `v = a % b` over a relation that removes b 0 can fail with error 1690 for a removed row, by MySQL's plan, where the filter is one that docs/language.md#filtered-values lists as not enough: one that tests a table which the value does not read; one that reads another relation (`any`, `in`, `scalar`), holds a parameter, a bind-safe `?` or, in a project, now(); a comparison of two tables in an `on` or a test in the `on` of a FULL JOIN; a test of a captured column, or one of a `let` with a `capture` under a LEFT JOIN after which the value is computed; one that can fail itself after one of these; one beside the value in one `where`, also through a let; one past the first 200 names, constants and operations. 0.2.3 returns the rows. The SQL does not repeat such a filter: where it asks another table, MySQL waits for the JOIN (up to 285 times as long). Every other filter keeps the row from the value since Q81, and `a % b if b != 0 else None` never fails. No corpus cell holds one."
 
 [[row]]
 id = "RG-Q25-2"
@@ -9286,8 +9277,8 @@ between = "anchor~current"
 cells = []
 match = { count = 0 }
 approved = { by = "lead", record = "c1 landing dispatch train6 2026-12-22, intdiv: rows the lead approves (lane numeric Q25 rounds 1-2, b-intdiv register-draft.toml; DECISIONS-v4 Q25 A)" }
-reproducer = "tests/test_sql_project_scalar_expressions.py::test_a_mysql_int_division_reads_each_operand_twice"
-reason = "BLOCKED PIE-B1003 relation_read_limit_exceeded: a MySQL project `/` or `%`, whose divisor its SQL does not hold as a literal (under bind-safe a literal is a `?`), of which an operand reads a relation that picks among tied rows, as `a % scalar top.m` with a limit in `top`, or one that the statement reads a third time so. 0.2.3 emits it and gives NULL for a zero divisor. The guard writes the operand twice, and one inside another more often, and two copies of such a relation could pick different rows. The read as an output of a relation of its own emits. The suggestion of every blocker with this detail, with outer_relation_read_limit_exceeded or with outer_join_chain_read_limit_exceeded says so in its last sentence. No corpus cell holds one."
+reproducer = "tests/test_sql_project_scalar_expressions.py::test_a_mysql_int_division_that_reads_an_intersect_names_the_output"
+reason = "BLOCKED PIE-B1003 relation_read_limit_exceeded: a MySQL project `/` or `%`, whose divisor its SQL does not hold as a literal (under bind-safe a literal is a `?`), of which an operand reads MySQL's own INTERSECT or EXCEPT, as `id % (id if id in common else 2)`. 0.2.3 emits it and gives NULL for a zero divisor. The guard writes the operand twice, and one inside another more often, and MySQL loses rows of a set that a statement reads twice. The read as an output of a relation of its own emits, and the last sentence of the suggestion says so. Any other relation in an operand is read by its name and emits since EN-7 (90-q13). No corpus cell holds one."
 
 [[row]]
 id = "RG-Q26-1"
@@ -9602,6 +9593,16 @@ match = { count = 16, ids_sha256 = "8c502161dd0d75b5b770ba749a41b26e3bbd7aa558af
 approved = { by = "lead", record = "c1 landing dispatch trains1 2026-12-22: approved for the integration tree (lane joins3, item 37 of LOWS.md, b-joins3/register-draft.toml)" }
 reproducer = "tests/test_semantic_window_navigation.py::test_a_computed_column_of_an_earlier_relation_is_a_window_value"
 reason = "0.2.3 refused lag and lead with offset 0 or a non-null default over a computed column of an earlier table (PIE-S2104 `value type must be concrete`): the column's type is known, only its nullability is not. The candidate admits them; where the program has another error, that error stays. The emitted rows equal hand-written SQL on PostgreSQL 18.6 and MySQL 8.4.12 (b-joins3/live)."
+
+[[row]]
+id = "RG-Q81-1"
+category = "KNOWN_DIFFERENCE"
+between = "anchor~current"
+cells = []
+match = { count = 0 }
+approved = { by = "lead", record = "lead/APPROVALS.md, 2026-12-23T18:09Z and 21:36Z: guards rounds 4 and 5 (b-guards/REPORT-r4.md, r5/REPORT.md); decision sheet v4, Q25" }
+reproducer = "tests/test_sql_mysql_relations.py::test_mysql_computes_a_tested_value_only_for_the_rows_of_its_relation"
+reason = "MySQL SQL of both modes computes a value for which Pietto's own SQL fails a statement (Int / and %, Float / and *, lpad, add_months, a checked Decimal) in CASE WHEN <the filter of its relation> THEN <value> END where a condition of a reader reads it, and reads the group keys of each such output behind a having by MIN; a CTE that it reads can have more columns (`kept`, `bare1`, `__pietto_kept`, `__pietto_bare`). In a statement with a LEFT, RIGHT or FULL JOIN the failure is a factor, IF(<failure>, <error>, 1) * (<value>), the guard IF(<filter>, <value>, <the same operation over zeros>), `lower` and `upper` an IF, and the second test of an Any field `(a = b) + 0`. 0.2.3 writes the value alone. Int + - * and a Float past the largest keep their SQL. No corpus cell holds one."
 
 [[row]]
 id = "RG-R-01"

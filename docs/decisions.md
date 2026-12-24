@@ -3870,7 +3870,7 @@ were right.
   as well over 60 instead of 9; an authored `inner join` took 0.03. The page says so.
 - An asof JOIN's `LIMIT 1` is no choice among tied rows, as the shape's `unique`
   leaves one latest row. So a single file reads two copies of a relation with one, as
-  a project does (its name since EN-7); the rule for copies had taken it for a choice and refused them.
+  a project does; the rule for copies had taken it for a choice and refused them.
 - At 100,000 rows, the better of two runs each: 0.8 to 2.6 times the earlier time
   where the earlier rows were right (25 pairs of a statement and its tables);
   1.7, 0.8 and 0.4 seconds for three that had not ended in 8 seconds; the first ten
@@ -4410,8 +4410,8 @@ number of reads (EN-7).
   108 programs each, and no wrong row. MySQL knows the fault as bug 112704. The copies did
   not fail, but they take 1.3 to 1.4 times the time on every server, and twice for two
   of the measured tasks, for a state that few servers reach. `SET SESSION big_tables = ON`
-  prevents the error and costs 2.4 to 2.9 times the time, so the hint does not set it. The
-  routes name the failure: `temporary_table_memory_limit_exceeded`.
+  prevents the error and costs 2.4 to 2.9 times the time, so the hint does not set it.
+  `execute()` names the failure: `temporary_table_memory_limit_exceeded`.
 - A relation that MySQL would merge and that picks among tied rows ends in the LIMIT
   where a statement reads it more than once, so that all reads share one choice. MySQL
   then computes it for all its rows, 0.9 s in place of 0.5 ms for a few rows of 50,000. Where

@@ -37,7 +37,8 @@ What changes for a program that uses `lower` or `upper` on MySQL:
   slowly: counting the distinct values of a relation's column that is
   `upper(email)` took 5.7 s where it took 1.1 s;
 - a functional index on `(LOWER(email))` no longer serves
-  `lower(email) == "a@b.c"`: create it on the expression that Pietto writes. In
+  `lower(email) == "a@b.c"`: create it on the expression that Pietto writes, which
+  is another one in a statement with a LEFT, RIGHT or FULL JOIN. In
   a single file MySQL refuses such an index for `upper`;
 - in a single file, `upper` of a text that holds such a letter and is longer
   than an eighth of `max_allowed_packet` (8,388,608 characters by default) fails
@@ -47,22 +48,16 @@ What changes for a program that uses `lower` or `upper` on MySQL:
   before is refused earlier, as the SQL holds the column several times: in a
   single file the sixth relation with `v = lower(v)` or `v = upper(v)` and the
   third with `v = lower(upper(v))` (PIE-B1000), and in a project the seventh
-  with `v = upper(v)` (PIE-B1007). Apply the function once;
-- MySQL no longer makes an outer JOIN an inner one for a condition that is
-  `None` without the row only through `upper`, or in a single file `lower`,
-  such as `where upper(c.name) == "A"` after `left join c`, or
-  `where c.key == "a"` where `c` is a relation with `key = lower(name)`. The
-  rows are the same, but MySQL then reads the tables in the order of the JOIN;
-  use `inner join` where only matches are wanted.
+  with `v = upper(v)` (PIE-B1007). Apply the function once.
 
-The last point also held before for `lpad`, `coalesce`, `nullif`, `same_value`,
-`round` of a Float and `a if c else b`, and for an `or` whose operands read two
-tables that the relation joins. It holds too for a division that now fails for a
-zero divisor. In a single file with such a condition and a
-window function, an `any` that reads a constant column of the relation behind
-the JOIN, such as `seen = 1`, could be false for every row. The SQL now ends
-that relation with `LIMIT 18446744073709551615`, also for `lower` and `upper`,
-and also where the condition reads such a function through a column of the
-relation.
+MySQL still makes an inner JOIN of an outer one for a condition such as
+`where upper(c.name) == "A"` after `left join c`. As before, it does not for one
+that is `None` without the row only through `lpad`, `coalesce`, `nullif`,
+`same_value`, `round` of a Float or `a if c else b`, or through an `or` whose
+operands read two tables that the relation joins. In a single file with such a
+condition and a window function, an `any` that reads a constant column of the
+relation behind the JOIN, such as `seen = 1`, could be false for every row. The
+SQL now ends that relation with `LIMIT 18446744073709551615`, also where the
+condition reads such a function through a column of the relation.
 
 See [Language](../language.md).

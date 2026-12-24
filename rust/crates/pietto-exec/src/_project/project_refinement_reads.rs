@@ -13,7 +13,7 @@
 //! - where a test reads no field of the tested row, MySQL can drop the filter of a test beside
 //!   it, so such a test is compared with 0, which MySQL computes once;
 //! - where a statement reads a stored relation twice, MySQL can lose the rows of the second read,
-//!   fail (errors 1112, 1114 and 1146) or end the server, so each read has its own.
+//!   fail (errors 1112, 1114 and 1146) or lose the connection, so each read has its own.
 //!
 //! A page orders its rows by their keys, tied ones as well, so the relations of a page may be
 //! computed in any order and more than once.

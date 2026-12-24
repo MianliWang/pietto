@@ -29,8 +29,8 @@ in single files, and MySQL computes the relation once for all of them:
 
 Generated programs with two to nine such reads gave the rows of PostgreSQL on MySQL
 8.4.12 and 8.4.13. MySQL copies the
-stored rows for each read: a query with two reads takes as long as with 0.2.7, up to 2.5
-times as long where each keeps a few of 50,000 rows (423 ms for 244 ms), and one that
+stored rows for each read: a query with two reads takes as long as with 0.2.7, up to
+about three times as long where each keeps a few of 50,000 rows (423 ms for 244 ms), and one that
 reads a window over 150,000 rows four times took 2.1 s, for 0.7 s with 0.2.7.
 Leave the LIMIT, MySQL's largest, in place when you run the SQL yourself: without it
 MySQL can still lose the rows.
@@ -55,7 +55,8 @@ no rows tie, and the SQL and its time stay as they were.
 **A second read of an `intersect` or `except` whose rows hold no `Float` is now
 refused** in a project, with PIE-B1003 `relation_read_limit_exceeded`: MySQL lost rows
 of it even in memory, and no form of the SQL kept them. A FULL JOIN reads each of its
-inputs twice, and an `Int` `/` or `%` each of its operands. Read the set in one relation
+inputs twice, and an `Int` `/` or `%` and a `Float` `*` or `/` each of its operands at
+least twice. Read the set in one relation
 that MySQL stores, such as `table w:` with `from common` and `select distinct id, key`,
 and read `w` in its place, or emit the statement for PostgreSQL. Over an `intersect all`
 or `except all`, select `id`, `key` and `n = row_number() window(order by id)` in `w`,

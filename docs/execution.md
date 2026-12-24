@@ -539,6 +539,13 @@ rows an input, or some 40 with three inputs or such a set inside, a page can pas
 10 second limit of a statement, and the attempt ends `FAILED`. `execute` and `save`
 run the query's own SQL, which numbers equal rows instead.
 
+A page does not have the tests that keep a value from being computed for a row that a
+`where` removes ([values behind a filter](language.md#filtered-values)). Where such a row
+holds a value past its type, such as the product of two `Decimal` fields, MySQL can fail
+the page, and the attempt ends `FAILED`, though `execute` returns the rows. On MySQL it
+also ends `FAILED`, without a reason and as in `0.2.7`, for a query with an `in` list, a
+conditional or a `nullif`. Use `save` for these.
+
 The database chooses which of several tied rows a `limit` or a numbering takes,
 so for such a query a saved result can hold other tied rows than one `execute`.
 
@@ -2182,8 +2189,8 @@ route, cursor API or whole-result materializer.
   INTERSECT or EXCEPT turns `hash_set_operations` off, because with it on the
   statement can fail with error 1037 or lose its connection. One that MySQL may
   plan again for each row turns `index_merge_intersection` off, because with it on
-  the statement can return wrong rows. So does the SQL that `emit-sql` writes for
-  you to run elsewhere, except as the body of a view
+  the statement can return wrong rows. The SQL that `emit-sql` writes for you to run
+  elsewhere sets the same switches, except as the body of a view
   ([MySQL's optimizer switches](language.md#mysqls-optimizer-switches)). With
   `subquery_to_derived=on`, which is not MySQL's default, MySQL refuses some
   statements with its error 3973, and the attempt fails with `PIE-R3003`.

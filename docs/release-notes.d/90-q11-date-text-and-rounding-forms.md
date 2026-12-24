@@ -28,7 +28,7 @@ query labels:
 `replace` whose replacement can be longer than one character to the longest
 text it can give. MySQL types the bare call too short, and a `GROUP BY`,
 `DISTINCT`, set operation or window over it cut the text without an error: of
-`replace(code, "a", "éé")` over a `VARCHAR(8)` of eight `a` it kept 8 of 16
+`replace(code, "a", "xy")` over a `VARCHAR(8)` of eight `a` it kept 8 of 16
 characters. This changes the SQL and the result of such a `replace` with
 literals, which projects emitted before. A single file has no column lengths
 and still writes the bare call.

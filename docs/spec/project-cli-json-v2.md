@@ -1123,7 +1123,9 @@ body's `(`: a value earlier in the statement at that offset, or at that offset
 in another such copy, would take its place. The spaces move the `?` just past
 each of those offsets. They are one `syntax` range of role `value_space` with
 the subject of the `parameter` range right after it, and they follow from the
-text alone, never from a value.
+text alone, never from a value. They hold for this very text: a change that moves a
+`?`, such as another schema or table name of another length, can make MySQL bind a wrong
+value without an error. Compile the program with that name instead.
 
 On a side that an outer JOIN fills with NULL, a MySQL project writes a value
 that the joined relation computes as `IF(<column> IS NULL, NULL, <value>)`,
