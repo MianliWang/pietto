@@ -19,7 +19,8 @@ PIE-B1000 in a single file, PIE-B1007
 `merged_expression_limit_exceeded` in a project.
 
 A statement below the limit can still take PostgreSQL minutes and gigabytes to compile
-with JIT, which is on by default. The [language page](../language.md#statements-too-large-for-the-server)
-says when, and how to turn JIT off.
+with JIT, which is on by default. The PostgreSQL routes turn it off for such a statement; the
+[language page](../language.md#statements-too-large-for-the-server) says when to do so
+yourself.
 
 Other SQL and the `let` limit of `check` (PIE-S2328) are unchanged.

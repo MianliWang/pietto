@@ -4159,3 +4159,56 @@ in only for correctness, with a recorded measurement of what it cures.
   took 0.37 to 1.41 s and would change what the verifiers read.
 - Q19 leaves this fault in a stored view, whose hint MySQL drops. The page says to
   put the hint into the statement that reads the view.
+
+## PostgreSQL's JIT is off for large statements, 2026-12-23
+
+Question V5-7 of decision sheet v5: the owner approved the recommendation on
+2026-12-23 (recorded 2026-12-23T04:50Z). It widens
+[PostgreSQL refinement-page JIT](#postgresql-refinement-page-jit--owner-decisions-2026-10-10)
+of 2026-10-10, which stays: a generated refinement page runs with `jit` off
+whatever its size. It replaces, for statements above the limit, that entry's
+sentence that every other statement keeps the server's default.
+
+- `postgres_rows` and `postgres_adbc` turn `jit` off for a statement of more than
+  1,350 nodes, by the same transaction-local setting, read back in the same way,
+  with the same failure. Every other statement keeps the setting of the server;
+  nothing turns `jit` on.
+- The size comes from the scan that finds statements too large for their server
+  (`pietto_sql::sql::server_limits`). Its largest expression did not tell the
+  statements apart: 1,000 short aggregates, or six grouped relations, compiled
+  for seconds with a largest expression of 10 or 1,279 nodes. The scan therefore
+  also sums all expressions, each where the server computes it. A column of a UNION ALL is
+  computed in the operands, so a read of it counts as one node.
+- The sum has what no expression shows. A query of 60 windows had 404 nodes and
+  compiled for 11 s, 100 subqueries had 705 and compiled for 4.5 s. Each subquery,
+  window function and SELECT apart from its reader took 25 to 45 ms to compile
+  where a node took about 1.1, so each counts as 40 nodes, and each JOIN as 20. A
+  window counts as one more for each column of its SELECT, also for one that
+  nobody reads. The 100 nodes of a subquery stand for the memory of its plan and
+  are not in the sum.
+- A `select distinct` of 490 Decimals had 573 nodes and compiled for 12 s, 8 `any` over
+  500 columns had 851 and compiled for 5.4 s. Each column of a DISTINCT and each key of a
+  GROUP BY took 8 to 25 ms, so it counts as 13 nodes more. With 20 for a key and 40 for a
+  JOIN, a DISTINCT of 64 columns and reports with 34 to 52 keys, which compile for 0.6 to
+  1.5 s, lost JIT and ran 12 to 29 % longer over 2,000,000 to 4,000,000 rows. Each JOIN, and
+  each EXISTS and IN of a filter, took 0.4 to 1.1 ms for each column that it hands on, so it
+  counts as half a node more for each. Only the columns that are read through it count, not
+  those that the SQL lists: 12 JOINs to a table of 300 columns, 3 of them read, compiled for
+  0.35 s. With a whole node, 10 JOINs that hand on 100 columns would lose JIT and take 6.4 s
+  instead of 4.0 s over 4,000,000 rows.
+- The rule was written before the measurement: the limit is the smallest measured
+  size above which, at each size, the most that JIT cost a statement was more than
+  the most that it saved one, lowered so that no measured statement at or below it
+  compiled for more than 2 s. The first part alone gave about 2,850 nodes. The smallest
+  statement above 2 s, but for those of the next point, counts 1,387.
+- Not bounded, and named on the page with the advice to turn `jit` off for the account:
+  partitions, for each of which PostgreSQL compiles the expressions again and which the
+  SQL does not show, a UNION DISTINCT, INTERSECT or EXCEPT of 300 Decimal columns (5 to
+  7 s), and 250 to 400 aggregates in one query (2 to 3 s).
+- Measured on PostgreSQL 18.7 with its defaults: nine shapes of Pietto's SQL of 230
+  to 246,000 nodes over 1,000 to 40,000,000 rows, then windows, JOINs, subqueries,
+  grouped relations, DISTINCT, set operations and wide tables. Accepted cost: between 1,500 and
+  2,600 nodes four of the measured statements, over 2,000,000 to 40,000,000 rows,
+  gave their rows within the 10 s limit only with JIT; the largest scans took up to
+  2.5 times as long without it.
+- Other clients of the emitted SQL set `jit` themselves; the language page says when.

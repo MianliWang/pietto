@@ -646,15 +646,17 @@ to itself, or reads it in a FULL JOIN, whose SQL holds both inputs twice.
 A statement below the limit can still be too much for PostgreSQL's JIT compiler.
 The server uses it by default for a statement whose cost it estimates as high, as it
 does for a long chain over a few thousand rows. While it compiles it obeys neither
-`statement_timeout` nor a cancel. On PostgreSQL 18.6 with a timeout of 10 s, chains of
-up to 36,000 nodes over 5,000 rows took at most 7 s and 0.9 GB of memory. Most of more
-than 57,000 timed out, some only after 3 to 8 minutes and with up to 4.6 GB, such as
-14 steps of `v = 1 if abs(v) in (1, n) else 2`. With JIT off the server obeyed the
-timeout again and used at most 0.4 GB: all but the longest ran in at most 9 s, and
-14 steps of `v = 1 if 0 <= abs(v) <= 10 else 2` took 8 to 10 s and sometimes timed out.
-For such a statement run `SET jit = off` first, or set it for the account of
-`postgres_rows` and `postgres_adbc` (`ALTER ROLE reader SET jit = off`): these routes
-run a query with the account's setting.
+`statement_timeout` nor a cancel. Its time grows with all that the statement computes,
+[counted in nodes](execution.md#jit-of-postgresql). On PostgreSQL 18.7 one statement of
+about 4,000 nodes took 7 s, one of 16,000 34 s and one of 41,000 more than 3 minutes, with
+2.1 GB of memory. `postgres_rows` and `postgres_adbc` therefore turn JIT off for a statement
+of more than 1,350 nodes. With JIT off the server obeys the timeout again: on PostgreSQL
+18.6, 14 steps of `v = 1 if 0 <= abs(v) <= 10 else 2` took 8 to 10 s, with at most 0.4 GB,
+and sometimes timed out. If you run the SQL of such a statement yourself, run
+`SET jit = off` first. Some smaller statements
+[compile for long too](execution.md#jit-of-postgresql), such as those over a table of many
+partitions. Do the same for them, and set it for the account that the two routes use
+(`ALTER ROLE reader SET jit = off`).
 
 Read a repeated value once, aggregate between the steps, or store one of them
 as a table to split the query. DuckDB does not repeat relations in this way

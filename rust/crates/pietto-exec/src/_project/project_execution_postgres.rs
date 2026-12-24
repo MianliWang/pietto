@@ -26,6 +26,7 @@ use pietto_project_base::_project::project_verification_scope::boundary;
 use pietto_results::_project::project_arrow_interop::ManagedBatch;
 use pietto_results::_project::project_arrow_result::Value;
 use pietto_results::_project::project_result_output::source_read_columns;
+use pietto_sql::sql::server_limits::outgrows_jit;
 use pyvalue::{PyInt, PyStr};
 
 use crate::_project::project_execution::{
@@ -1243,6 +1244,16 @@ impl PostgresExecution {
         Ok(())
     }
 
+    /// Turns the server's JIT off until the transaction ends; it is read back before the statement
+    /// is submitted, never assumed.
+    fn turn_jit_off(&self) -> Result<(), OwnerError> {
+        let rows = self.control_statement(JIT_OFF_SQL, None, true)?;
+        if rows != [vec![Native::Str(PyStr::from("off"))]] {
+            return Err(exec("EXECUTION_CONTEXT"));
+        }
+        Ok(())
+    }
+
     /// One prepared statement on a fresh owned cursor (`self._cursor`).
     fn submit(&mut self, sql: &[u8], arguments: &[PyValue]) -> Result<(), OwnerError> {
         let sql = utf8(sql)?;
@@ -1624,13 +1635,16 @@ impl PostgresExecution {
         }
         if !self._submitted {
             self.set_statement_timeout(remaining)?;
-            self._cursor = Some(Cursor::new());
-            self.set_source("EXECUTING");
-            self._remaining_then_cancel()?;
             let sql = match &guarded_native {
                 Some(native) => native.sql.clone(),
                 None => self.request.artifact.fields().rendered().sql.clone(),
             };
+            if self.request.route == "postgres_rows" && outgrows_jit(&sql) {
+                self.turn_jit_off()?;
+            }
+            self._cursor = Some(Cursor::new());
+            self.set_source("EXECUTING");
+            self._remaining_then_cancel()?;
             self.submit(&sql, &arguments)?;
             self._submitted = true;
             self.set_source("READING");
@@ -1746,6 +1760,9 @@ impl PostgresExecution {
             return Ok(());
         }
         let native = guards.prepare_submission(self)?;
+        if self.request.route == "postgres_rows" && outgrows_jit(&native.sql) {
+            self.turn_jit_off()?;
+        }
         self._remaining_then_cancel()?;
         self._cursor = Some(Cursor::new());
         self.guard_events
@@ -1833,12 +1850,7 @@ impl PostgresExecution {
             let remaining = self._remaining_then_cancel()?;
             self.set_statement_timeout(remaining)?;
             if self.request.route == "postgres_rows" {
-                // The setting lasts until the transaction ends; it is read back before each
-                // page is submitted, never assumed.
-                let rows = self.control_statement(JIT_OFF_SQL, None, true)?;
-                if rows != [vec![Native::Str(PyStr::from("off"))]] {
-                    return Err(exec("EXECUTION_CONTEXT"));
-                }
+                self.turn_jit_off()?;
             }
             self._cursor = Some(Cursor::new());
             self.set_source("EXECUTING");

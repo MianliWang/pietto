@@ -33,6 +33,7 @@ use pietto_project_base::_project::project_verification_scope::boundary;
 use pietto_results::_project::project_arrow_interop::ManagedBatch;
 use pietto_results::_project::project_arrow_result::Value;
 use pietto_results::_project::project_result_output::source_read_columns;
+use pietto_sql::sql::server_limits::outgrows_jit;
 use pyvalue::PyStr;
 
 pub use crate::_project::project_execution_postgres::{CancelSignal, Fact};
@@ -1003,15 +1004,15 @@ impl PostgresADBCExecution {
             1,
             false,
         )?;
-        if purpose == "page" {
-            // The setting lasts until the transaction ends; it is read back before each page
+        let (sql, arguments, tags) = self._parameters(purpose)?;
+        if purpose == "page" || outgrows_jit(&sql) {
+            // The setting lasts until the transaction ends; it is read back before the statement
             // is submitted, never assumed.
             let (_, rows, _) = read_control(self, JIT_OFF_SQL, &[], &[], 1, false)?;
             if rows != [vec![Native::Str(PyStr::from("off"))]] {
                 return Err(exec("POSTGRES_ADBC_NATIVE_CONTEXT"));
             }
         }
-        let (sql, arguments, tags) = self._parameters(purpose)?;
         let mut statement = NativeStatement::new(&sql, arguments, tags, purpose, true);
         self.set_source("EXECUTING");
         let metadata = statement.execute(self, maximum, true);

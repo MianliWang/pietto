@@ -22,6 +22,7 @@ forge-hooks = ["pietto-emit/forge-hooks"]
 indexmap = "=2.14.2"
 pietto-plan = { path = "../pietto-plan" }
 pietto-emit = { path = "../pietto-emit" }
+pietto-sql = { path = "../pietto-sql" }
 pietto-compiled = { path = "../pietto-compiled" }
 pietto-results = { path = "../pietto-results" }
 pyvalue = { path = "../pyvalue" }

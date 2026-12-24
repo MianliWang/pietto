@@ -40,6 +40,7 @@ use pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralPolicy;
 
 use crate::forge::{check_raised, raised, supported};
 use crate::forge_l5fp_exec1::forge_l5fp_exec1::common::{DIRECT, Options, guarded};
+use crate::postgres_scripted::around_the_jit_limit;
 use crate::scripted::postgres::{
     Answer, BOOL, Cell, INT4, INT8, Reply, Rows, Server, Session, TEXT, World,
 };
@@ -740,60 +741,91 @@ impl GuardContextFaceMethods for SeparateContext {
     }
 }
 
-/// tests/test_execution_refinement_jit.py::test_psycopg_query_and_separate_guard_keep_the_server_jit
+/// tests/test_execution_refinement_jit.py::test_psycopg_query_and_separate_guard_keep_the_server_jit,
+/// until V5-7 (2026-12-23) set the limit
 ///
 /// On route `postgres_rows` the plain query is submitted after its statement timeout only, and
 /// a separate guard statement (a pending subject, Python's `DYNAMIC`) with no control at all:
-/// neither turns the server's JIT off. Python stubbed `prepare_submission`; here the guard run
-/// renders the `DIRECT` program's own guard statement, which the server refuses (Python's
-/// `Submitted`).
+/// neither turns the server's JIT off, as each is at or below the JIT limit. Past it the query
+/// is submitted after the setting is read back as well, and not at all where it reads `on`.
+/// Python stubbed `prepare_submission`; here the guard run renders the `DIRECT` program's own
+/// guard statement, which the server refuses (Python's `Submitted`).
 #[test]
-fn test_psycopg_query_and_separate_guard_keep_the_server_jit() {
+fn test_psycopg_query_and_separate_guard_keep_the_server_jit_up_to_the_limit() {
     if crate::forge::rerun_clean() {
         return;
     }
-    let binding = compiled(&bag(), None);
-    let server = start(Box::new(|_, _, _| None), &binding.artifact);
-    let mut query = plain_owner(&binding, server.port);
-    assert_eq!(drain(&mut query, &server).map_err(|r| r.message), Ok(1));
-    let sql = server.sql();
-    let rendered =
-        String::from_utf8(binding.artifact.fields().rendered().sql.clone()).expect("UTF-8");
-    let at = (sql.iter().position(|s| *s == rendered)).expect("the query");
-    assert_eq!(sql[at - 1], TIMEOUT);
-    assert!(!sql.iter().any(|s| s == JIT_OFF_SQL));
+    let [held, past] = around_the_jit_limit();
+    for (artifact, controls) in [
+        (bag(), &[TIMEOUT][..]),
+        (held, &[TIMEOUT]),
+        (past.clone(), &[TIMEOUT, JIT_OFF_SQL]),
+    ] {
+        let binding = compiled(&artifact, None);
+        let server = start(Box::new(|_, _, _| None), &binding.artifact);
+        let mut query = plain_owner(&binding, server.port);
+        assert_eq!(drain(&mut query, &server).map_err(|r| r.message), Ok(1));
+        let sql = server.sql();
+        let rendered = &binding.artifact.fields().rendered().sql;
+        let at = (sql.iter().position(|s| s.as_bytes() == rendered)).expect("the query");
+        assert_eq!(sql[at - controls.len()..at], *controls);
+        let set = sql.iter().filter(|s| *s == JIT_OFF_SQL).count();
+        assert_eq!(set, controls.len() - 1);
+    }
 
-    let server = start(Box::new(|_, _, _| None), &binding.artifact);
-    let mut guard = plain_owner(&binding, server.port);
-    guard
-        .open()
-        .map_err(|e| raised(Err::<(), _>(e)))
-        .expect("open");
-    let program = prepare_program(
-        &guarded("jit", "postgres", DIRECT, &Options::default()),
-        None,
-        None,
-    )
-    .expect("a program");
-    let request = GuardRequest::Observed(Arc::new(ObservedGuardRequest {
-        program: program.clone(),
-        limits: Arc::new(ExecutionLimits::default()),
-        isolation: "repeatable read".to_owned(),
-        allow_guard_sql: true,
-    }));
-    let run = GuardRun::new(request, Arc::new(SeparateContext(program)), &guard).expect("a run");
-    assert!(run.states().iter().all(|s| *s != "STATIC"));
-    let run = Arc::new(run);
-    guard.guards = Some(run.clone());
-    let before = server.sql().len();
-    let failed = guard._fulfill_separate_guards();
-    assert!(failed.is_err());
-    let native = run.native().expect("a submitted guard");
-    let sent = server.sql()[before..].to_vec();
-    assert_eq!(
-        sent.first().map(String::as_bytes),
-        Some(&native.sql[..]),
-        "{sent:#?}"
+    let binding = compiled(&past, None);
+    let on: Script = Box::new(|_, sql, _| {
+        (sql == JIT_OFF_SQL).then(|| Reply::Rows(rows(1, vec![vec![text("on")]])))
+    });
+    let server = start(on, &binding.artifact);
+    let mut query = plain_owner(&binding, server.port);
+    let refused = drain(&mut query, &server).expect_err("refused");
+    check_raised(&refused, &["ExecutionError"], "^EXECUTION_CONTEXT$");
+    let rendered = &binding.artifact.fields().rendered().sql;
+    assert!(!server.sql().iter().any(|s| s.as_bytes() == rendered));
+
+    // The guard's own statement stores each step of the side whose rows it counts, with every
+    // column of the step before, so a long chain passes the limit and none doubles.
+    let chain: String = (1..=60)
+        .map(|step| format!("    let a{step} = a{} + id\n", step - 1))
+        .collect();
+    let long = format!(
+        "table steps:\n    from rhs\n    let a0 = id % 1000\n{chain}    select:\n        id = a60\n        key\n{}",
+        DIRECT.replace("let r = rhs", "let r = steps")
     );
-    assert!(!sent.iter().any(|s| s == JIT_OFF_SQL || s == TIMEOUT));
+    let binding = compiled(&bag(), None);
+    for (body, controls) in [(DIRECT, &[][..]), (&long, &[JIT_OFF_SQL])] {
+        let server = start(Box::new(|_, _, _| None), &binding.artifact);
+        let mut guard = plain_owner(&binding, server.port);
+        guard
+            .open()
+            .map_err(|e| raised(Err::<(), _>(e)))
+            .expect("open");
+        let program = prepare_program(
+            &guarded("jit", "postgres", body, &Options::default()),
+            None,
+            None,
+        )
+        .expect("a program");
+        let request = GuardRequest::Observed(Arc::new(ObservedGuardRequest {
+            program: program.clone(),
+            limits: Arc::new(ExecutionLimits::default()),
+            isolation: "repeatable read".to_owned(),
+            allow_guard_sql: true,
+        }));
+        let run =
+            GuardRun::new(request, Arc::new(SeparateContext(program)), &guard).expect("a run");
+        assert!(run.states().iter().all(|s| *s != "STATIC"));
+        let run = Arc::new(run);
+        guard.guards = Some(run.clone());
+        let before = server.sql().len();
+        let failed = guard._fulfill_separate_guards();
+        assert!(failed.is_err());
+        let native = run.native().expect("a submitted guard");
+        let sent = server.sql()[before..].to_vec();
+        let at = controls.len();
+        assert_eq!(sent[..at], *controls);
+        assert_eq!(sent[at].as_bytes(), &native.sql[..], "{sent:#?}");
+        assert!(!sent[at..].iter().any(|s| s == JIT_OFF_SQL || s == TIMEOUT));
+    }
 }

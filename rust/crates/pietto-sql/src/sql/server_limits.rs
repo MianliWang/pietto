@@ -11,11 +11,16 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 
 /// The nodes of one expression at most, as `check` allows the lets that one relation inlines
 /// (PIE-S2328), and those that merging adds to one SELECT, which PostgreSQL compiles as a whole.
 pub const MAX_NODES: u64 = 100_000;
+
+/// The total of a statement at most that a route lets PostgreSQL compile with its JIT, which obeys
+/// neither a timeout nor a cancel meanwhile: of the statements measured on 18.7 none so small
+/// compiled for more than 2 s, but for set operations of 100 columns and for 250 aggregates.
+pub const MAX_JIT_NODES: u64 = 1_350;
 
 /// The SELECTs inside one another at most, the outermost included: MySQL's error 1473.
 pub const MAX_NESTING: usize = 64;
@@ -36,6 +41,17 @@ const SUBQUERY_NODES: u64 = 100;
 
 /// The same for `(SELECT 'text')`, the failure of a guard, which takes PostgreSQL 14 kB.
 const TEXT_NODES: u64 = 10;
+
+/// What PostgreSQL's JIT compiles for each subquery, window function and SELECT that it computes
+/// apart, beside their expressions, takes as long as this many nodes: 25 to 45 ms.
+const STEP_NODES: u64 = 40;
+
+/// The same for each JOIN, beside the columns that it carries.
+const JOIN_NODES: u64 = 20;
+
+/// The same for each column of a SELECT DISTINCT and each key of a GROUP BY, which it hashes and
+/// compares: 8 ms for a Bool, 25 for a Decimal.
+const KEY_NODES: u64 = 13;
 
 const AGGREGATES: &[&[u8]] = &[
     b"ANY_VALUE",
@@ -70,6 +86,9 @@ pub struct Size {
     /// The nodes of its largest expression once the server has merged the CTEs that it reads, or
     /// those that this adds to one SELECT, if they are more.
     pub nodes: u64,
+    /// The nodes of all its expressions, each where the server computes it, and what PostgreSQL's
+    /// JIT compiles beside them.
+    pub total: u64,
     /// Its SELECTs inside one another, the outermost included, a CTE's inside its reader.
     pub nesting: usize,
     /// The most windows of one SELECT, named or not.
@@ -83,6 +102,7 @@ pub fn size(sql: &[u8], mysql: bool) -> Size {
     let statement = scan.query(0..scan.tokens.len());
     Size {
         nodes: scan.nodes.max(statement.added),
+        total: scan.total.saturating_add(statement.items),
         nesting: statement.nesting,
         windows: scan.windows,
         copies: statement.copies,
@@ -100,6 +120,11 @@ pub fn excess(sql: &[u8], mysql: bool) -> Option<Excess> {
     } else {
         (size.nodes > MAX_NODES).then_some(Excess::Nodes)
     }
+}
+
+/// Whether a route turns PostgreSQL's JIT off for this statement.
+pub fn outgrows_jit(sql: &[u8]) -> bool {
+    size(sql, false).total > MAX_JIT_NODES
 }
 
 /// Where the SELECT of a MySQL statement starts: its first outside parentheses, after its CTEs.
@@ -362,9 +387,13 @@ type Tables = u128;
 struct Column {
     /// In the reading expression: the column's own expression where the server merges its SELECT.
     read: u64,
+    /// The same in the total, where a subquery is what the server computes in it.
+    total: u64,
     /// In a filter, which the server also pushes down into SELECTs that it does not merge, and
     /// into each operand of a set operation.
     filter: u64,
+    /// The same in the total.
+    pushed: u64,
     /// In a filter that is not strict, which stops at the nullable side of an outer join.
     lax: u64,
     /// The copies of a filter that reads it, one in each operand of the set operations below.
@@ -375,16 +404,21 @@ struct Column {
     tables: Tables,
     /// Whether it holds a test, which is another one under a NOT.
     test: bool,
+    /// The set of the columns below that it reads, in `Scan::sources`; 0 where it is one itself.
+    sources: usize,
 }
 
 const ONE: Column = Column {
     read: 1,
+    total: 1,
     filter: 1,
+    pushed: 1,
     lax: 1,
     copies: 1,
     outer: false,
     tables: Tables::MAX,
     test: false,
+    sources: 0,
 };
 
 impl Column {
@@ -406,6 +440,11 @@ struct Relation<'a> {
     table: Option<Tables>,
     /// The nodes that each copy of a subquery over it repeats.
     nodes: u64,
+    /// Those of its items, with what its JOINs carry for them, where the server merges it: its
+    /// reader computes them.
+    items: u64,
+    /// The JOINs that merging adds to its reader, each EXISTS and IN of a filter among them.
+    joins: u64,
     /// The nodes that merging adds to its SELECT, or to the largest of its SELECTs.
     added: u64,
     nesting: usize,
@@ -433,6 +472,14 @@ struct Held<'a> {
     nesting: usize,
     copies: u64,
     windows: usize,
+    /// Its windows, each once, as PostgreSQL computes them.
+    distinct: HashSet<&'a [u8]>,
+    /// What its windows partition and sort by.
+    keys: HashSet<&'a [u8]>,
+    /// The nodes that its JOINs and window functions count for beside their expressions.
+    steps: u64,
+    /// Its JOINs, with those of the SELECTs merged into it and each EXISTS and IN of a filter.
+    joins: u64,
     /// The PARTITION BY keys that all its windows have.
     partitions: Option<HashSet<&'a [u8]>>,
     aggregate: bool,
@@ -478,7 +525,12 @@ struct Scan<'a> {
     /// The first relation in the scope whose nullable side a strict test read since the subquery
     /// at hand began: an EXISTS of that subquery makes the outer join inner.
     nonnull: usize,
+    /// The columns of tables, and of SELECTs that the server computes apart, in the order in which
+    /// expressions read them, and the sets of them that these read, each column a bit.
+    columns: IndexSet<(&'a [u8], &'a [u8])>,
+    sources: Vec<Vec<u64>>,
     nodes: u64,
+    total: u64,
     windows: usize,
     /// How many tables it has read, and which ones since the subquery at hand began.
     stored: u32,
@@ -511,7 +563,10 @@ impl<'a> Scan<'a> {
             ctes: HashMap::new(),
             scope: Vec::new(),
             nonnull: usize::MAX,
+            columns: IndexSet::new(),
+            sources: vec![Vec::new()],
             nodes: 0,
+            total: 0,
             windows: 0,
             stored: 0,
             read: 0,
@@ -698,7 +753,7 @@ impl<'a> Scan<'a> {
             at = self.definitions(at + 1..range.end);
         }
         let mut whole = Relation::default();
-        let (mut merged, mut filtered) = (true, true);
+        let (mut merged, mut filtered, mut set) = (true, true, false);
         loop {
             let part;
             (part, at) = if self.opens_query(at) {
@@ -708,6 +763,8 @@ impl<'a> Scan<'a> {
                 (self.select(at..end), end)
             };
             whole.nodes = whole.nodes.saturating_add(part.nodes);
+            whole.items = whole.items.saturating_add(part.items);
+            whole.joins = whole.joins.saturating_add(part.joins);
             whole.added = whole.added.max(part.added);
             whole.copies = whole.copies.saturating_add(part.copies);
             whole.nesting = whole.nesting.max(part.nesting);
@@ -718,6 +775,7 @@ impl<'a> Scan<'a> {
                 for (column, other) in whole.columns.values_mut().zip(part.columns.values()) {
                     column.read = column.read.max(other.read);
                     column.filter = column.filter.saturating_add(other.filter);
+                    column.pushed = column.pushed.saturating_add(other.pushed);
                     column.lax = column.lax.saturating_add(other.lax);
                     column.copies = column.copies.saturating_add(other.copies);
                     column.outer |= other.outer;
@@ -742,6 +800,15 @@ impl<'a> Scan<'a> {
             // PostgreSQL pushes no filter into an EXCEPT.
             filtered &= self.mysql || !self.is(at, b"EXCEPT");
             at += 1 + usize::from(all || self.is(at + 1, b"DISTINCT"));
+            set = true;
+        }
+        if set || !merged {
+            // The operands compute their columns, and the reader of them reads the results.
+            self.total = self.total.saturating_add(std::mem::take(&mut whole.items));
+            whole.joins = 0;
+            for column in whole.columns.values_mut() {
+                (column.total, column.sources) = (1, 0);
+            }
         }
         if !merged {
             self.nodes = self.nodes.max(whole.added);
@@ -794,6 +861,7 @@ impl<'a> Scan<'a> {
                     for column in relation.columns.values_mut() {
                         *column = Column {
                             filter: column.read,
+                            pushed: column.total,
                             lax: column.read,
                             copies: 1,
                             // Each read has its own tables.
@@ -803,8 +871,9 @@ impl<'a> Scan<'a> {
                     }
                 } else {
                     self.nodes = self.nodes.max(relation.added);
+                    self.total = self.total.saturating_add(relation.items);
                     relation.columns.clear();
-                    relation.nodes = 0;
+                    (relation.nodes, relation.joins) = (0, 0);
                 }
             }
             self.ctes.insert(name, Rc::new(relation));
@@ -848,6 +917,9 @@ impl<'a> Scan<'a> {
             self.inputs(range.clone(), &mut held);
         }
         let mut items = Vec::new();
+        let (mut listed, mut keys) = (0u64, 0u64);
+        // The columns that its JOINs carry; no JOIN computes the EXISTS or IN of an item.
+        let (mut carried, joins) = (Vec::new(), held.joins);
         let mut apart = distinct || has(Clause::Group) || !self.mysql && has(Clause::Order);
         for (clause, range) in &clauses {
             match clause {
@@ -859,6 +931,8 @@ impl<'a> Scan<'a> {
                         let name = self.text(if alias < end { alias + 1 } else { end - 1 });
                         (held.aggregate, held.subquery) = (false, false);
                         let (mut column, _) = self.expression(at..alias, &mut held);
+                        listed = listed.saturating_add(column.total);
+                        self.unite(&mut carried, column.sources);
                         if held.aggregate {
                             column = Column { tables: 0, ..ONE };
                         }
@@ -866,12 +940,15 @@ impl<'a> Scan<'a> {
                         items.push((name, self.source(at..alias), column));
                         at = end + 1;
                     }
+                    held.joins = joins;
                 }
                 Clause::Filter => {
                     // A filter stops at the nullable side of an outer join, unless a strict test
                     // of that side makes it an inner join.
                     let (filter, strict) = self.filter(range.clone(), &mut held);
                     self.nodes = self.nodes.max(filter.lax);
+                    self.total =
+                        (self.total).saturating_add(filter.pushed.saturating_sub(filter.total));
                     held.reduced |= strict;
                     if filter.lax < filter.filter {
                         held.pending = held.pending.max(filter.filter);
@@ -910,7 +987,13 @@ impl<'a> Scan<'a> {
                     }
                 }
                 Clause::Group => {
-                    self.expression(range.clone(), &mut held);
+                    let (column, _) = self.expression(range.clone(), &mut held);
+                    self.unite(&mut carried, column.sources);
+                    let mut at = range.start;
+                    while at < range.end {
+                        keys += 1;
+                        at = self.find(at..range.end, &[b","]) + 1;
+                    }
                 }
                 Clause::From | Clause::Limit => {}
             }
@@ -919,15 +1002,35 @@ impl<'a> Scan<'a> {
         self.filtering = filtering;
         self.windows = self.windows.max(held.windows);
         apart |= held.windows > 0 || has(Clause::Limit);
+        let carried: u64 = carried
+            .iter()
+            .map(|bits| u64::from(bits.count_ones()))
+            .sum();
+        // Half a node for each column of each JOIN, which take 0.4 to 1.1 ms.
+        let moved = held.joins.saturating_mul(carried).div_ceil(2);
         if apart {
             self.nodes = self.nodes.max(held.added);
+            self.total = self.total.saturating_add(moved);
+        } else {
+            self.total = self.total.saturating_sub(listed);
         }
         if held.reduced {
             self.nodes = self.nodes.max(held.pending);
         }
+        // PostgreSQL's node for a window also computes every column that it hands up.
+        for (_, source, _) in &items {
+            held.keys.remove(source);
+        }
+        let handed = held.distinct.len() * (items.len() + held.keys.len());
+        let steps = held.steps + if apart { STEP_NODES } else { 0 };
+        keys += if distinct { items.len() as u64 } else { 0 };
+        self.total = (self.total)
+            .saturating_add(handed as u64)
+            .saturating_add(steps)
+            .saturating_add(KEY_NODES.saturating_mul(keys));
         let columns = items.into_iter().map(|(name, source, mut column)| {
             if apart {
-                column.read = 1;
+                (column.read, column.total, column.sources) = (1, 1, 0);
             }
             // No filter goes below a LIMIT, nor below a window but on a key of the partitions of
             // all its windows.
@@ -935,6 +1038,8 @@ impl<'a> Scan<'a> {
             if has(Clause::Limit) || keys.is_some_and(|keys| !keys.contains(&source)) {
                 column = Column {
                     read: column.read,
+                    total: column.total,
+                    sources: column.sources,
                     ..column.kept()
                 };
             } else if held.reduced {
@@ -953,6 +1058,12 @@ impl<'a> Scan<'a> {
             columns,
             table: None,
             nodes: held.nodes,
+            items: if apart {
+                0
+            } else {
+                listed.saturating_add(moved)
+            },
+            joins: if apart { 0 } else { held.joins },
             added: held.added,
             nesting: 1 + held.nesting,
             copies: held.copies.saturating_add(1),
@@ -984,12 +1095,16 @@ impl<'a> Scan<'a> {
                 let end = self.find(at + 1..range.end, ENDS);
                 let (filter, strict) = self.filter(at + 1..end, held);
                 self.nodes = self.nodes.max(filter.filter);
+                self.total =
+                    (self.total).saturating_add(filter.pushed.saturating_sub(filter.total));
                 // The strict condition of an inner join makes an outer join before it inner.
                 held.reduced |= inner && strict;
                 at = end;
                 continue;
             } else {
                 if self.is(at, b"JOIN") {
+                    held.steps += JOIN_NODES;
+                    held.joins += 1;
                     held.copies = held.copies.saturating_add(JOIN_COPIES);
                 }
                 if matches!(self.text(at), b"LEFT" | b"RIGHT" | b"FULL") {
@@ -1004,6 +1119,7 @@ impl<'a> Scan<'a> {
                 continue;
             };
             held.nodes = held.nodes.saturating_add(relation.nodes);
+            held.joins = held.joins.saturating_add(relation.joins);
             held.copies = held.copies.saturating_add(relation.copies);
             held.nesting = held.nesting.max(relation.nesting);
             let mut name = self.text(at);
@@ -1037,6 +1153,15 @@ impl<'a> Scan<'a> {
         found
     }
 
+    /// Adds what a column reads below to a set of such columns.
+    fn unite(&self, all: &mut Vec<u64>, sources: usize) {
+        let more = &self.sources[sources];
+        all.resize(all.len().max(more.len()), 0);
+        all.iter_mut()
+            .zip(more)
+            .for_each(|(all, more)| *all |= more);
+    }
+
     /// The nodes of an expression: its column reads, operators and calls, but not its literals,
     /// as no server repeats a long list of them. As a filter, it is strict where it reads the
     /// nullable side of an outer join outside the parts that the server keeps lax, or where a
@@ -1051,12 +1176,15 @@ impl<'a> Scan<'a> {
         let mut terms = vec![(range.end, false, false, false)];
         let mut reads = Column {
             read: 0,
+            total: 0,
             filter: 0,
+            pushed: 0,
             lax: 0,
             copies: 1,
             outer: false,
             tables: 0,
             test: false,
+            sources: 0,
         };
         let group = |range: Range<usize>| Group {
             range,
@@ -1069,7 +1197,8 @@ impl<'a> Scan<'a> {
         let mut groups = vec![group(range.clone())];
         // Where the operand of the last NOT ends.
         let mut negated = range.start;
-        let mut own = 0u64;
+        let mut sources = Vec::new();
+        let (mut own, mut computed) = (0u64, 0u64);
         let mut at = range.start;
         while at < range.end {
             while parts.last().is_some_and(|(end, ..)| *end <= at) {
@@ -1144,6 +1273,7 @@ impl<'a> Scan<'a> {
                 b"(" if !self.opens_query(at) => groups.push(group(next..self.after(at))),
                 _ => {}
             }
+            let mut inside = None;
             let nodes = match self.kind(at) {
                 Some(Kind::Name) => {
                     let mut scope = self.scope.iter().enumerate().rev();
@@ -1197,6 +1327,18 @@ impl<'a> Scan<'a> {
                             group.uneven = true;
                         }
                     }
+                    if column.sources == 0 {
+                        let name = if next == at + 1 {
+                            (&b""[..], text)
+                        } else {
+                            (text, self.text(at + 2))
+                        };
+                        let (index, _) = self.columns.insert_full(name);
+                        sources.resize(sources.len().max(index / 64 + 1), 0);
+                        sources[index / 64] |= 1 << (index % 64);
+                    } else {
+                        self.unite(&mut sources, column.sources);
+                    }
                     // A filter that is not strict stops at the nullable side of an outer join.
                     let loose = if outer { column.read } else { column.lax };
                     if !lax && (outer || column.outer) {
@@ -1209,9 +1351,15 @@ impl<'a> Scan<'a> {
                     let added = column.read.saturating_sub(1).saturating_mul(times);
                     held.added = held.added.saturating_add(added);
                     reads.read = reads.read.saturating_add(column.read.saturating_mul(times));
+                    reads.total = reads
+                        .total
+                        .saturating_add(column.total.saturating_mul(times));
                     reads.filter = reads
                         .filter
                         .saturating_add(column.filter.saturating_mul(times));
+                    reads.pushed = reads
+                        .pushed
+                        .saturating_add(column.pushed.saturating_mul(times));
                     reads.lax = reads.lax.saturating_add(loose.saturating_mul(times));
                     reads.copies = reads.copies.max(column.copies);
                     0
@@ -1220,6 +1368,7 @@ impl<'a> Scan<'a> {
                     let (scope, nonnull) = (self.scope.len(), self.nonnull);
                     self.nonnull = usize::MAX;
                     let (before, stored) = (std::mem::take(&mut self.read), self.stored);
+                    let summed = self.total;
                     let query = self.query(self.inside(at));
                     // What it reads of the tables around it, and what an IN compares.
                     let around = 1u128
@@ -1248,11 +1397,21 @@ impl<'a> Scan<'a> {
                     self.nonnull = self.nonnull.min(nonnull);
                     next = self.after(at);
                     held.subquery = true;
+                    held.joins += u64::from(matches!(self.text(at - 1), b"EXISTS" | b"IN"));
                     held.nesting = held.nesting.max(query.nesting);
                     held.copies = held.copies.saturating_add(query.copies);
+                    let text = self.inside(at).len() == 2 && self.text(at + 2).starts_with(b"'");
+                    // Its expressions are in the total once for each copy of this one.
+                    let step = if text { 0 } else { STEP_NODES };
+                    let within = self
+                        .total
+                        .saturating_sub(summed)
+                        .saturating_add(query.items);
+                    inside = Some(within.saturating_add(step));
+                    self.total = summed;
                     if self.mysql {
                         1
-                    } else if self.inside(at).len() == 2 && self.text(at + 2).starts_with(b"'") {
+                    } else if text {
                         TEXT_NODES
                     } else {
                         query.nodes.saturating_add(SUBQUERY_NODES)
@@ -1272,6 +1431,7 @@ impl<'a> Scan<'a> {
                         1
                     }
                     b"OVER" => {
+                        held.steps += STEP_NODES;
                         if self.kind(next) == Some(Kind::Open) {
                             self.window(self.inside(next), held);
                         } else {
@@ -1285,6 +1445,7 @@ impl<'a> Scan<'a> {
                 _ => 0,
             };
             own = own.saturating_add(nodes.saturating_mul(times));
+            computed = computed.saturating_add(inside.unwrap_or(nodes).saturating_mul(times));
             at = next;
         }
         while terms.len() > 1 {
@@ -1299,10 +1460,17 @@ impl<'a> Scan<'a> {
         let read = own.saturating_add(reads.read);
         held.nodes = held.nodes.saturating_add(read);
         self.nodes = self.nodes.max(read);
+        let total = computed.saturating_add(reads.total);
+        self.total = self.total.saturating_add(total);
         let copied = own.saturating_mul(reads.copies);
+        let pushed = computed.saturating_mul(reads.copies);
+        self.sources.push(sources);
         let column = Column {
             read,
+            total,
             filter: copied.saturating_add(reads.filter),
+            pushed: pushed.saturating_add(reads.pushed),
+            sources: self.sources.len() - 1,
             lax: copied.saturating_add(reads.lax),
             ..reads
         };
@@ -1513,22 +1681,31 @@ impl<'a> Scan<'a> {
     /// of each.
     fn window(&self, range: Range<usize>, held: &mut Held<'a>) {
         const ENDS: &[&[u8]] = &[b",", b"ORDER", b"ROWS", b"RANGE", b"GROUPS"];
+        const DIRECTIONS: &[&[u8]] = &[b"ASC", b"DESC", b"NULLS"];
         held.windows += 1;
-        // One that starts with the name of another has that one's partitions.
-        if self.kind(range.start) == Some(Kind::Name) {
-            return;
-        }
+        held.distinct.insert(self.source(range.clone()));
+        let named = self.kind(range.start) == Some(Kind::Name);
         let mut keys = HashSet::new();
-        if self.is(range.start, b"PARTITION") {
-            let mut at = range.start + 2;
+        let mut at = range.start + usize::from(named);
+        while self.is(at + 1, b"BY") {
+            let partition = self.is(at, b"PARTITION");
+            at += 1;
             loop {
-                let end = self.find(at..range.end, ENDS);
-                keys.insert(self.source(at..end));
-                if !self.is(end, b",") {
+                let end = self.find(at + 1..range.end, ENDS);
+                let key = self.source(at + 1..self.find(at + 1..end, DIRECTIONS));
+                held.keys.insert(key);
+                if partition {
+                    keys.insert(key);
+                }
+                at = end;
+                if !self.is(at, b",") {
                     break;
                 }
-                at = end + 1;
             }
+        }
+        // One that starts with the name of another has that one's partitions.
+        if named {
+            return;
         }
         held.partitions = Some(match held.partitions.take() {
             Some(all) => all.intersection(&keys).copied().collect(),

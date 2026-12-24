@@ -72,6 +72,7 @@ use pietto_plan::_project::project_sql_emission_parameters::{PyValue, Slot};
 use pietto_plan::_project::project_sql_plan::Raised;
 use pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralPolicy;
 use pietto_project_base::_project::project_compiled_schema::{VERSIONS, Value as CompiledValue};
+use pietto_sql::sql::server_limits::outgrows_jit;
 use scripted::postgres::{
     Answer, BOOL, Cell, INT4, INT8, Reply, Rows, Server, Session, TEXT, World,
 };
@@ -142,6 +143,36 @@ fn now_bag() -> Artifact {
         dir
     });
     artifact_in(dir)
+}
+
+/// [`bag`]'s project with the chain of steps, each reading the one before twice, that is the
+/// largest at or below `MAX_JIT_NODES`, and the one a step longer, which passes it.
+pub(crate) fn around_the_jit_limit() -> [Artifact; 2] {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "postgres_scripted_jit_{:?}",
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+    let from = corpus("G_scan_row_domains/view_rows");
+    for file in ["contract.json", "pietto.toml"] {
+        std::fs::copy(from.join(file), dir.join(file)).expect("copy");
+    }
+    let main = std::fs::read_to_string(from.join("main.pietto")).expect("main");
+    let (head, select) = main.split_at(main.find("    select:").expect("select"));
+    let mut steps = "    let a0 = id % 1000\n".to_owned();
+    let mut held = None;
+    for step in 1.. {
+        steps += &format!("    let a{step} = (a{0} * 3 + a{0}) % 1000\n", step - 1);
+        let select = select.replace("        id", &format!("        id = a{step}"));
+        std::fs::write(dir.join("main.pietto"), format!("{head}{steps}{select}")).expect("main");
+        let next = artifact_in(&dir);
+        if outgrows_jit(&next.fields().rendered().sql) {
+            return [held.expect("a chain below the limit"), next];
+        }
+        held = Some(next);
+    }
+    unreachable!()
 }
 
 /// `test_execution_postgres_adbc.access()` on the scripted server's port.
@@ -1229,11 +1260,12 @@ fn is_page(sql: &str) -> bool {
     sql.starts_with("WITH \"__pietto_r2_source0\"")
 }
 
-/// `test_adbc_only_pages_turn_jit_off`: each page is submitted after its statement timeout and
-/// the JIT-off setting read back; the plain query gets only its timeout.
+/// `test_adbc_only_pages_turn_jit_off`, until V5-7 (2026-12-23) set the limit: each page, and a
+/// query past the JIT limit, is submitted after its statement timeout and the JIT-off setting
+/// read back; a query at or below the limit gets only its timeout.
 #[test]
 #[ignore = "needs PIETTO_ADBC_LIBRARY (adbc-driver-postgresql 1.13.0)"]
-fn adbc_only_pages_turn_jit_off() {
+fn adbc_pages_and_queries_past_the_limit_turn_jit_off() {
     let artifact = bag();
     let server = Server::start(|port| world(&artifact, port), pages(vec![1, 2], healthy()));
     let mut owner = refined_owner(&artifact, server.port);
@@ -1247,16 +1279,40 @@ fn adbc_only_pages_turn_jit_off() {
             [TIMEOUT.to_owned(), JIT_OFF_SQL.to_owned()]
         );
     }
-    let server = Server::start(|port| world(&artifact, port), healthy());
-    let mut owner = self::owner(&artifact, server.port, ExecutionLimits::default());
-    assert_eq!(drain(&mut owner, &server), Ok(2));
-    let sql = server.sql();
-    let query = sql
-        .iter()
-        .position(|s| s.starts_with("SELECT \"s0\""))
-        .expect("the query");
-    assert_eq!(sql[query - 1], TIMEOUT);
-    assert!(!sql.iter().any(|s| s == JIT_OFF_SQL));
+    let [held, past] = around_the_jit_limit();
+    for (artifact, controls) in [
+        (artifact, &[TIMEOUT][..]),
+        (held, &[TIMEOUT]),
+        (past, &[TIMEOUT, JIT_OFF_SQL]),
+    ] {
+        let server = Server::start(|port| world(&artifact, port), healthy());
+        let mut owner = self::owner(&artifact, server.port, ExecutionLimits::default());
+        assert_eq!(drain(&mut owner, &server), Ok(2));
+        let sql = server.sql();
+        let query = (sql.iter())
+            .position(|s| s.as_bytes() == artifact.fields().rendered().sql)
+            .expect("the query");
+        assert_eq!(sql[query - controls.len()..query], *controls);
+        let set = sql.iter().filter(|s| *s == JIT_OFF_SQL).count();
+        assert_eq!(set, controls.len() - 1);
+    }
+}
+
+/// A query past the JIT limit is not sent either when the setting reads back as `on`.
+#[test]
+#[ignore = "needs PIETTO_ADBC_LIBRARY (adbc-driver-postgresql 1.13.0)"]
+fn adbc_query_past_the_limit_is_never_submitted_without_jit_off() {
+    let [_, past] = around_the_jit_limit();
+    let server = start(&past, |_: &mut Session, sql: &str, _: &[Option<String>]| {
+        (sql == JIT_OFF_SQL).then(|| Reply::Rows(rows(1, vec![vec![text("on")]])))
+    });
+    let mut owner = self::owner(&past, server.port, ExecutionLimits::default());
+    assert_eq!(
+        drain(&mut owner, &server),
+        Err(exec("POSTGRES_ADBC_NATIVE_CONTEXT"))
+    );
+    let query = &past.fields().rendered().sql;
+    assert!(!server.sql().iter().any(|s| s.as_bytes() == query));
 }
 
 /// `test_adbc_page_is_never_submitted_without_jit_off`: a JIT setting read back as `on` ends

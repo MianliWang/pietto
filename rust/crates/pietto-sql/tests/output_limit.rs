@@ -10,7 +10,8 @@ use pietto_sql::sql::mysql::{emit_mysql_sql, emit_mysql_sql_within};
 use pietto_sql::sql::postgres::{OUTPUT_LIMIT_BYTES, emit_postgres_file_within, emit_postgres_sql};
 use pietto_sql::sql::render::{SqlErrorKind, SqlResultOf, expression, statement, value_error};
 use pietto_sql::sql::server_limits::{
-    Excess, MAX_NESTING, MAX_NODES, MAX_WINDOWS, Size, excess, plans_again, size, value_spaces,
+    Excess, MAX_NESTING, MAX_NODES, MAX_WINDOWS, Size, excess, outgrows_jit, plans_again, size,
+    value_spaces,
 };
 use pietto_sql::sql::sqlite::{emit_sqlite_sql, emit_sqlite_sql_within};
 use pietto_sql::sql::sqlite_parser::parser_depth;
@@ -413,6 +414,190 @@ fn each_rule_counts_what_the_server_makes_of_the_statement() {
         assert_eq!(found, expected, "{row}");
         let rest = |size: Size| (size.nesting, size.windows, size.copies);
         assert_eq!(rest(postgres), rest(mysql), "{row}");
+    }
+}
+
+/// PostgreSQL compiles every expression of a statement, each once where it computes it.
+#[test]
+fn the_total_is_of_all_expressions() {
+    for (nodes, total, sql) in [
+        // 40 more for each SELECT that PostgreSQL computes apart from its reader.
+        (
+            3,
+            46,
+            r#"SELECT sum("a" + 1) AS "x", sum("a" * 2) AS "y" FROM "items""#,
+        ),
+        // A step that the reader takes in, but for the item that it does not read.
+        (
+            2,
+            4,
+            r#"WITH "s" AS (SELECT "a" + 1 AS "v", "a" * 2 AS "w" FROM "items" WHERE "a" > 0) SELECT "v" FROM "s""#,
+        ),
+        // One that it stores, and 20 more for the JOIN, which carries one column.
+        (
+            3,
+            27,
+            r#"WITH "s" AS (SELECT "a" + 1 AS "v" FROM "items") SELECT "x"."v" FROM "s" AS "x" JOIN "s" AS "y" ON "x"."v" = "y"."v""#,
+        ),
+        (
+            3,
+            46,
+            r#"WITH "s" AS (SELECT max("a" + 1) AS "v" FROM "items") SELECT "v" + 1 AS "w", "v" FROM "s""#,
+        ),
+        (
+            2,
+            4,
+            r#"(SELECT "a" + 1 AS "v" FROM "items") UNION ALL (SELECT "a" + 2 AS "v" FROM "items")"#,
+        ),
+        // Its operands compute the column, and each read of it reads the result, but a filter goes
+        // into each operand.
+        (
+            5,
+            7,
+            r#"WITH "s" AS ((SELECT "a" + 1 AS "v" FROM "items") UNION ALL (SELECT "a" + 2 AS "v" FROM "items")) SELECT "v" + "v" AS "w" FROM "s""#,
+        ),
+        (
+            6,
+            11,
+            r#"WITH "s" AS ((SELECT "a" + 1 AS "v" FROM "items") UNION ALL (SELECT "a" + 2 AS "v" FROM "items")) SELECT "v" FROM "s" WHERE "v" > 3"#,
+        ),
+        // 13 more for each column of a DISTINCT and each key.
+        (2, 69, r#"SELECT DISTINCT "a", "b" + 1 AS "v" FROM "items""#),
+        (
+            2,
+            72,
+            r#"SELECT "a", "b", count(*) AS "n" FROM "items" GROUP BY "a", "b""#,
+        ),
+        // A JOIN and an EXISTS of a filter carry each column of a table that the reader reads, once,
+        // as half a node, and not the one that it leaves out. An EXISTS among the items carries none.
+        (
+            3,
+            30,
+            r#"WITH "s" AS (SELECT "x"."a" AS "a", "x"."b" AS "b", "y"."c" AS "c" FROM "items" AS "x" JOIN "other" AS "y" ON "x"."a" = "y"."a") SELECT "a" + "b" AS "v", "a" * 2 + 1 AS "w" FROM "s""#,
+        ),
+        (
+            103,
+            48,
+            r#"SELECT "x"."a", "x"."b", "x"."c" FROM "items" AS "x" WHERE EXISTS (SELECT 1 FROM "other" AS "y" WHERE "y"."a" = "x"."a")"#,
+        ),
+        (
+            103,
+            45,
+            r#"SELECT "x"."a", "x"."b", EXISTS (SELECT 1 FROM "other" AS "y" WHERE "y"."a" = "x"."a") AS "c" FROM "items" AS "x""#,
+        ),
+        // A column of a relation computed apart is one for the JOINs above it, however many it reads.
+        (
+            7,
+            99,
+            r#"WITH "s" AS (SELECT DISTINCT "a", "b" + "c" + "d" + "e" AS "v" FROM "items") SELECT "x"."v" FROM "s" AS "x" JOIN "other" AS "y" ON "x"."a" = "y"."a""#,
+        ),
+        // What is in a subquery counts once for each copy of it, with 40 more, and not the nodes
+        // that stand for its plan.
+        (
+            102,
+            42,
+            r#"SELECT (SELECT "a" + 1 AS "v" FROM "items") AS "x" FROM "items""#,
+        ),
+        (
+            205,
+            85,
+            r#"WITH "s" AS (SELECT (SELECT "a" + 1 AS "v" FROM "items") AS "x" FROM "items") SELECT "x" + "x" AS "y" FROM "s""#,
+        ),
+        (
+            12,
+            2,
+            r#"SELECT "a" + CAST((SELECT 'text') AS pg_catalog.int8) AS "x" FROM "items""#,
+        ),
+        // A filter with one in each operand.
+        (
+            208,
+            170,
+            r#"WITH "s" AS ((SELECT "a" FROM "items") UNION ALL (SELECT "b" FROM "items")) SELECT 1 AS "x" FROM "s" WHERE "a" > (SELECT max("c") AS "m" FROM "other")"#,
+        ),
+        // A window: 40 for its function, 40 for the SELECT and one for each column that it hands
+        // on, a key that is no item among them.
+        (
+            3,
+            87,
+            r#"SELECT "a", row_number() OVER (PARTITION BY "a" ORDER BY "b" DESC NULLS LAST) AS "w" FROM "items""#,
+        ),
+        // Two functions of one window, then of two: it hands its columns on once.
+        (
+            3,
+            130,
+            r#"SELECT "a", min("b") OVER (PARTITION BY "a") AS "v", max("b") OVER (PARTITION BY "a") AS "w" FROM "items""#,
+        ),
+        (
+            3,
+            135,
+            r#"SELECT "a", min("b") OVER (PARTITION BY "a") AS "v", max("b") OVER (ORDER BY "b") AS "w" FROM "items""#,
+        ),
+        (
+            2,
+            129,
+            r#"SELECT min("b") OVER "p" AS "v", max("b") OVER "p" AS "w" FROM "items" WINDOW "p" AS (PARTITION BY "a")"#,
+        ),
+    ] {
+        let size = size(sql.as_bytes(), false);
+        assert_eq!((size.nodes, size.total), (nodes, total), "{sql}");
+    }
+}
+
+/// The routes' limit for JIT, 1,350 of the total, holds for what no expression shows as well: larger
+/// statements of each of these forms compiled for 2 to 16 s on PostgreSQL 18.7.
+#[test]
+fn a_statement_outgrows_jit_by_all_that_postgres_compiles() {
+    let list = |item: &dyn Fn(usize) -> String, count: usize| {
+        (0..count).map(item).collect::<Vec<_>>().join(", ")
+    };
+    let columns = |count| list(&|at| format!(r#""c{at}""#), count);
+    // Three nodes each.
+    let sums = |count| {
+        let sums = list(&|_| r#"sum("a" + 1)"#.to_owned(), count);
+        format!(r#"SELECT {sums} FROM "items""#)
+    };
+    // Each window hands on ten columns and the windows themselves.
+    let windows = |count| {
+        let windows = list(
+            &|at| {
+                let (key, order) = (at % 10, at / 10);
+                format!(r#"row_number() OVER (PARTITION BY "c{key}" ORDER BY "c{order}")"#)
+            },
+            count,
+        );
+        format!(r#"SELECT {}, {windows} FROM "items""#, columns(10))
+    };
+    let joins = |items: &str, count| {
+        let joins: String = (0..count)
+            .map(|at| format!(r#" JOIN "d" AS "d{at}" ON "t"."a" = "d{at}"."a""#))
+            .collect();
+        format!(r#"SELECT {items} FROM "items" AS "t"{joins}"#)
+    };
+    let subqueries = |items: &str, count| {
+        let exists = vec![r#"EXISTS (SELECT 1 FROM "d" WHERE "d"."a" = "t"."a")"#; count];
+        format!(
+            r#"SELECT {items} FROM "items" AS "t" WHERE {}"#,
+            exists.join(" OR ")
+        )
+    };
+    let distinct = |count| format!(r#"SELECT DISTINCT {} FROM "items""#, columns(count));
+    let groups = |count| {
+        let keys = columns(count);
+        format!(r#"SELECT {keys}, count(*) FROM "items" GROUP BY {keys}"#)
+    };
+    let wide = columns(300);
+    for (held, past) in [
+        (sums(436), sums(437)),
+        (windows(18), windows(19)),
+        (joins("count(*)", 56), joins("count(*)", 57)),
+        (subqueries("1", 30), subqueries("1", 31)),
+        (distinct(93), distinct(94)),
+        (groups(87), groups(88)),
+        (joins(&wide, 6), joins(&wide, 7)),
+        (subqueries(&wide, 5), subqueries(&wide, 6)),
+    ] {
+        assert!(!outgrows_jit(held.as_bytes()), "{held}");
+        assert!(outgrows_jit(past.as_bytes()), "{past}");
     }
 }
 

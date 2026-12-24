@@ -1191,6 +1191,7 @@ dependencies = [
  "pietto-qbir",
  "pietto-results",
  "pietto-semantic",
+ "pietto-sql",
  "pietto-syntax",
  "pyvalue",
  "regex",

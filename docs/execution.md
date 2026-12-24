@@ -829,9 +829,10 @@ and fresh trust, source, value and deployment inputs.
   reads, and on the PostgreSQL routes each statement runs with a server-side
   timeout of at most 10 seconds that Pietto sets itself; `mysql_rows` sets no
   server-side timeout and waits at most 10 seconds for each read from the
-  server. While a PostgreSQL server compiles a very large expression with JIT it
-  holds to neither the timeout nor the deadline, and the call waits for it
-  ([when, and how to turn JIT off](language.md#statements-too-large-for-the-server)).
+  server. While a PostgreSQL server compiles a statement with JIT it holds to
+  neither the timeout nor the deadline, and the call waits for it. Pietto
+  [turns JIT off for large statements](#jit-of-postgresql), but some smaller ones
+  compile for longer than 2 s too.
   `ExecutionLimits` is the read-limit contract: Pietto has no other read limit that
   you set, and [Results](#results) states what each limit bounds and what it
   does not.
@@ -2319,6 +2320,56 @@ file or certificate supplies a connection setting.
   there whose `RECORD` also lists the extension makes the identity that of
   the installed files instead of the build's, and `load_bundle` refuses the
   bundles exported before with `PIE-R1005`.
+
+### JIT of PostgreSQL
+
+PostgreSQL compiles the expressions of a statement whose cost it estimates as high
+(its setting `jit`, on by default), and obeys neither a timeout nor a cancel while it
+does. `postgres_rows` and `postgres_adbc` turn `jit` off for
+
+- a statement of more than 1,350 nodes: the query, in `execute` as in `save`, and a
+  separate statement that proves a JOIN's or a key's premise first;
+- each page of `save_recoverable` and `recover`, whatever its size.
+
+The nodes are those of [the limit of a statement](language.md#statements-too-large-for-the-server),
+but of all its expressions and not of the largest. PostgreSQL also compiles what no
+expression shows, so these count as nodes too:
+
+- each subquery and window function, and each relation that stays apart from its reader,
+  as 40;
+- each JOIN as 20;
+- each column of a `select distinct` and each key of a `group by`, as 13;
+- each window, as one for each column of its relation, which it hands on;
+- each JOIN, and each `any` and `in` of a filter, as half a node for each column of a table
+  that the query reads through it.
+
+For these they send `SELECT pg_catalog.set_config('jit','off',true)` in the attempt's
+read-only transaction right before the statement and read the value back. If it is not
+`off`, the statement is not sent and the attempt fails with `session_context_mismatch`
+(`PIE-R2006` on `postgres_rows`, `PIE-R3999` on `postgres_adbc`). The setting ends with
+the transaction, so it also holds for what the attempt runs after that statement. Any
+other statement, a [check of a declared key](#declared-key-verification) among them, runs
+with the setting of the server, the database and the account. Pietto never turns `jit`
+on, so it stays off where an administrator turned it off.
+
+A scan of many rows above the limit loses what JIT saved it. On PostgreSQL 18.7, over
+40,000,000 rows, eight sums of conditionals with 1,544 nodes took 12.2 s without JIT and
+5.0 s with it, so such a query can now reach the 10 second limit of a statement. Split
+it into queries of fewer nodes.
+
+The count does not bound how long PostgreSQL compiles a statement of up to 1,350 nodes. These
+kept JIT and compiled for more than 2 s:
+
+- A filter of 20 terms, 188 nodes in all, over a table of 120 partitions. PostgreSQL compiles
+  the expressions again for each partition, which the SQL does not show. On PostgreSQL 18.6 it
+  held a call with `seconds=2.0` for 11 s, and with the default limits it failed after 11 s.
+  Without JIT the query took at most 1.6 s.
+- `union distinct`, `intersect` and `except` over many columns: on PostgreSQL 18.7 a union of
+  100 Decimal columns took 2.4 s and one of 300 took 7 s.
+- Many aggregates in one query: 250 to 400 sums or minimums took 2 to 3 s.
+
+If you send such queries, turn JIT off for the account of the route:
+`ALTER ROLE reader SET jit = off`.
 
 ### Setting up the server
 
