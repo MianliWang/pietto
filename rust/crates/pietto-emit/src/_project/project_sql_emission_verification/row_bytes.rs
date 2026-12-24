@@ -9,7 +9,7 @@ use crate::_project::project_sql_emission_joins::{NATIVE_KINDS, SENTINEL, null_r
 use crate::_project::project_sql_emission_nested::{CollectLateral, CollectOrdinal};
 use crate::_project::project_sql_emission_pushed::pushed_equalities;
 use crate::_project::project_sql_emission_rendering::{
-    MysqlNeeds, OPERATORS, laterals_apart, limited_units, operator_token,
+    MysqlNeeds, OPERATORS, laterals_apart, limited_units, operator_token, plans_again,
 };
 use crate::_project::project_sql_emission_results::RowResultBody;
 use crate::_project::project_sql_emission_rows::{
@@ -228,6 +228,7 @@ pub(super) fn verify(
         if !r.named.is_disjoint(&r.copied) || !reads_hold(&r.reads, &r.copied, stored, copyable) {
             return Ok(false);
         }
+        r.needs.again = plans_again(&rendered.sql);
     }
     Ok(!r.unhinted && r.hinted == r.needs && r.t.finished() && r.t.ranges_match(rendered))
 }

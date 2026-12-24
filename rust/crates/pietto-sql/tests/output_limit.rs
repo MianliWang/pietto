@@ -10,7 +10,7 @@ use pietto_sql::sql::mysql::{emit_mysql_sql, emit_mysql_sql_within};
 use pietto_sql::sql::postgres::{OUTPUT_LIMIT_BYTES, emit_postgres_file_within, emit_postgres_sql};
 use pietto_sql::sql::render::{SqlErrorKind, SqlResultOf, expression, statement, value_error};
 use pietto_sql::sql::server_limits::{
-    Excess, MAX_NESTING, MAX_NODES, MAX_WINDOWS, Size, excess, size, value_spaces,
+    Excess, MAX_NESTING, MAX_NODES, MAX_WINDOWS, Size, excess, plans_again, size, value_spaces,
 };
 use pietto_sql::sql::sqlite::{emit_sqlite_sql, emit_sqlite_sql_within};
 use pietto_sql::sql::sqlite_parser::parser_depth;
@@ -613,4 +613,231 @@ fn the_parser_depth_of_a_statement_is_what_sqlite_counts() {
         parser_depth(flat(9).as_bytes()),
         parser_depth(flat(9999).as_bytes())
     );
+}
+
+/// The statements whose hint turns `index_merge_intersection` off: some table has two tests that
+/// can hold for one value alone, a test against another table and a test that is no equality.
+#[test]
+fn mysql_may_plan_a_table_again_and_intersect_its_indexes() {
+    for (again, on) in [
+        (true, "(`r`.`k` = `t`.`k`) OR (`r`.`p` = `t`.`p`)"),
+        (true, "(`r`.`k` = `t`.`k`) OR (`r`.`p` = 1)"),
+        (true, "(`r`.`k` IN (`t`.`k`, `t`.`w`)) AND (`r`.`p` = 1)"),
+        (true, "(`r`.`k` NOT IN (`t`.`k`, 1)) AND (`r`.`p` <=> 1)"),
+        (
+            true,
+            "(`r`.`k` BETWEEN `t`.`k` AND `t`.`w`) AND (`r`.`p` IS NULL)",
+        ),
+        (true, "(`r`.`k` LIKE `t`.`k`) AND (`r`.`p` = 1)"),
+        (true, "(`r`.`k` <= `t`.`k`) AND (`r`.`k` >= `t`.`w`)"),
+        (
+            true,
+            "((`r`.`k` = 1) AND (`r`.`p` = 2)) AND (`r`.`id` > `t`.`id`)",
+        ),
+        (
+            true,
+            "((`r`.`k` = 1) AND (`r`.`p` = 2)) AND (`r`.`w` <> `t`.`w`)",
+        ),
+        (
+            true,
+            "((`r`.`k` = `t`.`k`) AND (`r`.`p` = 2)) AND (`r`.`id` >= 0)",
+        ),
+        (
+            true,
+            "((`r`.`k` <= `t`.`k`) AND (`r`.`k` >= `t`.`w`)) AND (`r`.`p` = 1)",
+        ),
+        (true, "NOT ((`r`.`k` = `t`.`k`) AND (`r`.`p` = `t`.`p`))"),
+        (
+            true,
+            "((`r`.`k` = 1) AND (`r`.`p` = 2)) AND EXISTS (SELECT 1 FROM `s` WHERE `s`.`k` > `r`.`k`)",
+        ),
+        (
+            true,
+            "(`r`.`k` IN (SELECT `s`.`k` AS `k` FROM `s` AS `s` WHERE (`s`.`p` = 1) AND (`s`.`id` > 2)))",
+        ),
+        // A Bool by itself is `<> 0`, and `= 0` under a NOT.
+        (true, "((`r`.`k` = `t`.`k`) AND (`r`.`p` = 1)) AND `r`.`f`"),
+        (
+            true,
+            "((`r`.`k` = `t`.`k`) AND (NOT `r`.`f`)) AND (`r`.`p` > 1)",
+        ),
+        (
+            false,
+            "((`r`.`k` = `t`.`k`) AND (`r`.`p` = 1)) AND (NOT `r`.`f`)",
+        ),
+        // MySQL turns a NOT inwards: IS NOT NULL is IS NULL there, and a Bool `= 0`.
+        (
+            true,
+            "((NOT (`r`.`k` IS NOT NULL)) AND (`r`.`p` = 1)) AND (`r`.`id` > `t`.`id`)",
+        ),
+        (
+            true,
+            "NOT (((`r`.`k` IS NOT NULL) OR (`r`.`p` <> 1)) OR (`r`.`id` <= `t`.`id`))",
+        ),
+        (true, "(NOT (`r`.`f` OR `r`.`g`)) AND (`r`.`id` > `t`.`id`)"),
+        (
+            true,
+            "(NOT ((`r`.`p` <> 1) OR (`r`.`f`))) AND (`r`.`id` > `t`.`id`)",
+        ),
+        (
+            false,
+            "((`r`.`k` IS NOT NULL) AND (`r`.`p` = 1)) AND (`r`.`id` > `t`.`id`)",
+        ),
+        (false, "(`r`.`f` OR `r`.`g`) AND (`r`.`id` > `t`.`id`)"),
+        (
+            false,
+            "((NOT `r`.`f`) AND (`r`.`k` IS NOT NULL)) AND (`r`.`id` > `t`.`id`)",
+        ),
+        // A name of no table here counts for each.
+        (true, "(`r`.`k` = 1) OR (`v`.`k` = 2)"),
+        (false, "`r`.`k` = `t`.`k`"),
+        (
+            false,
+            "(`r`.`k` = `t`.`k`) AND ((`r`.`p` <=> `t`.`p`) AND (`r`.`w` = 1))",
+        ),
+        (false, "(`r`.`k` = `t`.`k`) AND (NOT (`r`.`p` <> `t`.`p`))"),
+        (false, "(`r`.`k` = `t`.`k`) AND (`r`.`p` > 1)"),
+        (false, "(`r`.`k` = `t`.`k`) AND (`r`.`p` <> 1)"),
+        (false, "(`r`.`k` = `t`.`k`) AND (`r`.`k` IS NOT NULL)"),
+        (false, "`r`.`k` IN (`t`.`k`, `t`.`w`)"),
+        (false, "`r`.`k` IN (SELECT `s`.`k` AS `k` FROM `s` AS `s`)"),
+        (false, "((`r`.`k` = 1) AND (`r`.`p` = 2)) AND (`r`.`w` > 5)"),
+        (
+            false,
+            "((`r`.`k` = `t`.`k`) AND (`r`.`p` = 2)) AND (`t`.`p` > 1)",
+        ),
+    ] {
+        let sql = format!("SELECT `t`.`k` AS `k` FROM `t` AS `t` JOIN `r` AS `r` ON {on}");
+        // No hint, place in a derived table or parenthesis changes the answer.
+        let hinted = sql.replacen("SELECT", "SELECT /*+ INDEX_MERGE(`r`) OR = > */", 1);
+        let inside = format!("SELECT 1 AS `n` FROM ({sql}) AS `d` LIMIT 1");
+        let joined =
+            format!("SELECT `t`.`k` AS `k` FROM (`t` AS `t` LEFT JOIN `r` AS `r` ON ({on}))");
+        for sql in [sql, hinted, inside, joined] {
+            assert_eq!(plans_again(sql.as_bytes()), again, "{sql}");
+        }
+    }
+    // MySQL merges a relation, so that its columns are those of the tables that it reads.
+    let joined = "WITH `a` AS (SELECT `r`.`k` AS `k`, `r`.`p` AS `p`, `t`.`w` AS `w` FROM `t` JOIN `r` ON `t`.`id` = `r`.`id`)";
+    let flag = "WITH `a` AS (SELECT `r`.`k` AS `k`, (`t`.`k` = `r`.`k`) AND (`t`.`p` = `r`.`p`) AS `f` FROM `t` CROSS JOIN `r`)";
+    let twice = "WITH `a` AS (SELECT `t`.`k` AS `k`, `t`.`p` AS `p` FROM `t`)";
+    // A test in a select list is none of a filter, unless one reads its column.
+    let listed = "WITH `a` AS (SELECT `r`.`k` AS `k`, CASE WHEN (`r`.`p` = `t`.`p`) OR (`r`.`k` > 1) THEN 1 ELSE 0 END AS `v` FROM `t` JOIN `r` ON `t`.`k` = `r`.`k`)";
+    for (again, sql) in [
+        (
+            true,
+            format!("{joined} SELECT 1 FROM `a` WHERE (`a`.`k` = 1) AND (`a`.`p` > 2)"),
+        ),
+        (
+            false,
+            format!("{joined} SELECT 1 FROM `a` WHERE (`a`.`k` = 1) AND (`a`.`w` > 2)"),
+        ),
+        (
+            false,
+            format!("{listed} SELECT `a`.`v` >= 1 FROM `a` WHERE `a`.`k` = 1 ORDER BY `a`.`v`"),
+        ),
+        (
+            true,
+            format!("{listed} SELECT 1 FROM `a` WHERE `a`.`v` = 1"),
+        ),
+        (true, format!("{flag} SELECT 1 FROM `a` WHERE NOT `a`.`f`")),
+        (false, format!("{flag} SELECT 1 FROM `a` WHERE `a`.`f`")),
+        (
+            false,
+            format!("{twice} SELECT 1 FROM `a` WHERE ((`k` = 1) AND (`p` = 2)) OR (`k` = 3)"),
+        ),
+        // Each read has its own tables, which the text does not tell apart.
+        (
+            true,
+            format!(
+                "{twice} SELECT 1 FROM `a` JOIN `a` AS `b` ON ((`a`.`k` = `b`.`k`) AND (`b`.`p` = 1)) AND (`a`.`p` > 2)"
+            ),
+        ),
+        (
+            false,
+            format!(
+                "{twice} SELECT 1 FROM `a` JOIN `a` AS `b` ON (`a`.`k` = `b`.`k`) AND (`b`.`p` = 1)"
+            ),
+        ),
+        // It puts constants in the place of columns, that of a relation below or of an equality, and
+        // then folds the bound as in the next table.
+        (
+            true,
+            "WITH `a` AS (SELECT `r`.`k` AS `k`, `r`.`p` AS `p`, 0 AS `zero` FROM `r`) SELECT 1 FROM `t` JOIN `a` ON (`a`.`k` <> `t`.`k`) OR ((`a`.`k` = `t`.`w`) AND (`a`.`p` <= `a`.`zero`))".to_owned(),
+        ),
+        (
+            true,
+            "SELECT 1 FROM `t` CROSS JOIN `v` JOIN `r` ON (`r`.`k` <> `t`.`k`) OR ((`r`.`k` = `t`.`w`) AND (`r`.`p` <= `v`.`p`)) WHERE `v`.`p` = 0".to_owned(),
+        ),
+    ] {
+        assert_eq!(plans_again(sql.as_bytes()), again, "{sql}");
+    }
+    // MySQL folds a bound at the last value of an integer type to an `=`. Only a literal of another
+    // value tells that a bound is none there.
+    for (again, bound) in [
+        (true, "`r`.`p` <= 0"),
+        (true, "0 >= `r`.`p`"),
+        (true, "NOT (`r`.`p` > 0)"),
+        (true, "`r`.`p` >= 127"),
+        (true, "`r`.`p` >= 2155"),
+        (true, "`r`.`p` <= (-CAST(32768 AS SIGNED))"),
+        (true, "`r`.`p` <= CAST(0.0e0 AS DOUBLE)"),
+        (true, "`r`.`p` >= CAST(4294967295.0 AS DECIMAL(12, 2))"),
+        (true, "`r`.`p` <= (-9223372036854775807 - 1)"),
+        (true, "`r`.`p` >= 9223372036854775807"),
+        (true, "`r`.`p` >= ?"),
+        (true, "`r`.`p` <= CHAR_LENGTH('')"),
+        (true, "`r`.`p` >= ABS((-127))"),
+        (true, "`r`.`p` <= COALESCE(NULL, 0)"),
+        (true, "`r`.`p` <= (5 - 5)"),
+        (true, "`r`.`p` <= `t`.`p`"),
+        (true, "NOT (`t`.`p` < `r`.`p`)"),
+        (true, "`r`.`p` <= (1 + 2 + `r`.`w`)"),
+        (false, "`r`.`p` < `t`.`p`"),
+        (false, "`r`.`p` < CHAR_LENGTH('')"),
+        (false, "`r`.`p` < ?"),
+        (false, "`r`.`p` >= 0"),
+        (false, "0 <= `r`.`p`"),
+        (false, "`r`.`p` > 0"),
+        (false, "NOT (`r`.`p` >= 0)"),
+        (false, "`r`.`p` <= 1"),
+        (false, "`r`.`p` <= 128"),
+        (false, "`r`.`p` >= (-127)"),
+        (false, "`r`.`p` <= CAST(1.5 AS DECIMAL(12, 0))"),
+        (false, "`r`.`p` <= '0'"),
+        (false, "`r`.`p` <= DATE '9999-12-31'"),
+    ] {
+        let on = format!("(`r`.`k` <> `t`.`k`) OR ((`r`.`k` = `t`.`w`) AND ({bound}))");
+        let sql = format!("SELECT `t`.`k` AS `k` FROM `t` AS `t` JOIN `r` AS `r` ON {on}");
+        assert_eq!(plans_again(sql.as_bytes()), again, "{sql}");
+    }
+    // A constant of the nullable side of an outer join is one in the rows of that side alone.
+    let one = "WITH `d` AS (SELECT `s`.`id` AS `id`, 1 AS `one` FROM `s`)";
+    let on = "((`r`.`k` <=> `d`.`one`) AND (`r`.`p` = 1)) AND (`r`.`id` > 2)";
+    for (again, joins) in [
+        (true, "`t` LEFT JOIN `d` ON `d`.`id` = `t`.`id`"),
+        (true, "`d` RIGHT JOIN `t` ON `d`.`id` = `t`.`id`"),
+        (false, "`t` JOIN `d` ON `d`.`id` = `t`.`id`"),
+        (false, "`d` LEFT JOIN `t` ON `d`.`id` = `t`.`id`"),
+    ] {
+        let sql = format!("{one} SELECT 1 FROM {joins} LEFT JOIN `r` ON {on}");
+        assert_eq!(plans_again(sql.as_bytes()), again, "{sql}");
+    }
+    // An IN over a query is a test of that query in a select list too, unlike an `=`.
+    let read = "(SELECT `r`.`n` AS `n` FROM `r` WHERE (`r`.`k` = 1) AND (`r`.`id` > `t`.`id`))";
+    for (again, test) in [(true, "IN"), (true, "NOT IN"), (false, "=")] {
+        let sql = format!("SELECT `t`.`n` {test} {read} AS `f` FROM `t` AS `t`");
+        assert_eq!(plans_again(sql.as_bytes()), again, "{sql}");
+    }
+    // A relation that MySQL keeps is a table, also where its column reads none.
+    let read = "((`r`.`k` = `c`.`n`) AND (`r`.`p` = 1)) AND (`r`.`id` > 2)";
+    for (again, relation) in [
+        (true, "SELECT COUNT(*) AS `n` FROM `t`"),
+        (true, "SELECT 1 AS `n` UNION ALL SELECT 2 AS `n`"),
+        (true, "SELECT 1 AS `n` FROM `t` LIMIT 1"),
+        (false, "SELECT 1 AS `n`"),
+    ] {
+        let sql = format!("WITH `c` AS ({relation}) SELECT 1 FROM `c` JOIN `r` ON {read}");
+        assert_eq!(plans_again(sql.as_bytes()), again, "{sql}");
+    }
 }

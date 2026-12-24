@@ -15,6 +15,7 @@ use std::sync::{Arc, OnceLock};
 use pietto_drivers::Value as Native;
 use pietto_drivers::mysql::conn::{ConnectParams, Connection};
 use pietto_emit::_project::project_sql_emission_cli::{_emit_owner, _prepare_emission_context};
+use pietto_emit::_project::project_sql_emission_rendering::{MysqlNeeds, mysql_hint, plans_again};
 use pietto_emit::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome;
 use pietto_exec::_project::project_execution::{
     CompiledExecution, ExecutionFailure, ExecutionLimits, ExecutionRequest, MySQLAccess,
@@ -1504,8 +1505,13 @@ fn pinned_reads(commands: &[Cmd]) -> usize {
         .filter(|sql| sql.starts_with("SELECT ") || sql.starts_with("WITH "))
         .filter(|sql| sql.contains(&source) && !sql.ends_with(" LIMIT 0"))
         .collect();
-    let pins = "SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ ";
     for sql in &reads {
+        let again = plans_again(sql.as_bytes());
+        let hint = mysql_hint(MysqlNeeds {
+            again,
+            ..MysqlNeeds::default()
+        });
+        let pins = hint.strip_prefix("/*+ ").expect("a hint");
         assert_eq!(sql.matches("SET_VAR(").count(), 1, "{sql}");
         assert!(sql.contains(pins), "{sql}");
     }

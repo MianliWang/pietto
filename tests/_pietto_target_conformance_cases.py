@@ -115,7 +115,8 @@ def legacy_sql(target: str) -> str:
         )
     most = "(CASE WHEN (`digits`.`fine` < 5) THEN 5 ELSE `digits`.`fine` END)"
     return (
-        "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
+        "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on,"
+        "index_merge_intersection=off') */\n"
         "    `source_rows`.`id` AS `id`\nFROM `phase66_rows` AS `source_rows`\n"
         "INNER JOIN `phase66_pairs` AS `pairs` ON `pairs`.`id` = `source_rows`.`id`\n"
         "INNER JOIN `phase66_digits` AS `digits` ON `digits`.`id` = `source_rows`.`id`\n"

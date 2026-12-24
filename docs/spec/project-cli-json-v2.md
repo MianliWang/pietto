@@ -1055,8 +1055,10 @@ Every MySQL statement sets two optimizer switches right after its own `SELECT`
 `statement_hint` (`/*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */`
 and a space), once per statement, with the subject and the origins of the
 `SELECT` token right before it. In a statement with an INTERSECT or EXCEPT the
-hint also turns `hash_set_operations` off, as the third switch, and in one with a
-window that adds DOUBLE values it also sets `windowing_use_high_precision`.
+hint also turns `hash_set_operations` off, after those two. In one that MySQL may
+[plan again for each row](../language.md#mysql-index-intersections) it turns
+`index_merge_intersection` off, as the last switch. In one with a window that adds
+DOUBLE values it also sets `windowing_use_high_precision`.
 
 On MySQL a `?` in the body of a CTE that the statement reads more than once,
 also through a CTE that reads it, can follow extra spaces, as in

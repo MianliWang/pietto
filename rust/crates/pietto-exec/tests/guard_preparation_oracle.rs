@@ -20,7 +20,7 @@ use pietto_emit::_project::project_sql_emission::EmissionArtifactMethods;
 use pietto_emit::_project::project_sql_emission_ast::Unit;
 use pietto_emit::_project::project_sql_emission_cli::_prepare_emission_context;
 use pietto_emit::_project::project_sql_emission_inspection::InspectionArtifact;
-use pietto_emit::_project::project_sql_emission_rendering::{MysqlNeeds, mysql_hint};
+use pietto_emit::_project::project_sql_emission_rendering::{MysqlNeeds, mysql_hint, plans_again};
 use pietto_exec::_project::project_execution_binding_verification::UseOwner;
 use pietto_exec::_project::project_execution_template::{ExecutionSlot, bind_values};
 use pietto_exec::_project::project_guard_lowering::{original_fragments, terminal_order};
@@ -991,15 +991,22 @@ fn repr(value: &PyValue) -> String {
 }
 
 /// The statement without its hint, with it changed or written twice, and with that of a statement
-/// that differs in whether it holds an INTERSECT or EXCEPT.
-fn unpinned(sql: &[u8]) -> Vec<Vec<u8>> {
+/// that differs in whether it holds an INTERSECT or EXCEPT, or conditions for which MySQL may plan
+/// a table again. A page has its own text for these, and a guard the hint of the `original`.
+fn unpinned(sql: &[u8], original: &[u8]) -> Vec<Vec<u8>> {
     let sql = std::str::from_utf8(sql).expect("UTF-8");
     let sets = [" INTERSECT ", " EXCEPT "].iter().any(|s| sql.contains(s));
-    let hint_of = |sets| {
-        let windows = false;
-        format!("{} ", mysql_hint(MysqlNeeds { windows, sets }))
+    let page = sql.contains("`__pietto_r2_");
+    let again = plans_again(if page { sql.as_bytes() } else { original });
+    let hint_of = |sets, again| {
+        let needs = MysqlNeeds {
+            windows: false,
+            sets,
+            again,
+        };
+        format!("{} ", mysql_hint(needs))
     };
-    let (hint, other) = (&hint_of(sets), &hint_of(!sets));
+    let hint = &hint_of(sets, again);
     assert_eq!(sql.matches(hint).count(), 1, "{sql}");
     [
         "",
@@ -1007,7 +1014,8 @@ fn unpinned(sql: &[u8]) -> Vec<Vec<u8>> {
         &hint.replace("firstmatch=on", "firstmatch=off"),
         &hint.replace("derived_merge=on,", ""),
         &hint.repeat(2),
-        other,
+        &hint_of(!sets, again),
+        &hint_of(sets, !again),
     ]
     .iter()
     .map(|other| sql.replace(hint, other).into_bytes())
@@ -1154,7 +1162,8 @@ fn native_facts(prepared: &Arc<GuardedPreparation>, program: &Arc<GuardProgram>)
                 // `_SQL`, or `_IDENTIFIER` where a second hint stands in a name's place.
                 false => "REFINEMENT_NATIVE_",
             };
-            for sql in unpinned(sql) {
+            let original = &program.preparation.artifact.fields().rendered().sql;
+            for sql in unpinned(sql, original) {
                 let shown = String::from_utf8_lossy(&sql).into_owned();
                 let mutant = NativeGuardStatement {
                     statement: st.clone(),

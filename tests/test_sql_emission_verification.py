@@ -475,6 +475,175 @@ def test_a_mysql_statement_with_an_intersect_or_except_hashes_no_set(
             emission_public.decode_public(probe.encoded(changed))
 
 
+_PAIR = """query result:
+    from rows
+    let r = rows
+    {}
+    select k = rows.id
+"""
+_JOINED = """table j:
+    from rows
+    let r = rows
+    inner join r on r.id == rows.id
+    select:
+        k = rows.id
+        w = rows.text
+        o = r.id
+query result:
+    from j
+    where {}
+    select k
+"""
+
+
+@pytest.mark.parametrize(
+    ("body", "again"),
+    [
+        (_PAIR.format("inner join r on r.id == rows.id or r.text == rows.text"), True),
+        (_PAIR.format('left join r on r.id in (rows.id, 7) and r.text == "a"'), True),
+        (
+            _PAIR.format(
+                "inner join r on not (r.id == rows.id and r.text == rows.text)"
+            ),
+            True,
+        ),
+        (
+            _PAIR.format(
+                'left join r on r.text == "a" and r.flag == rows.flag and r.id > rows.id'
+            ),
+            True,
+        ),
+        (
+            _PAIR.format(
+                "inner join r on r.text == rows.text and r.id >= rows.id and r.id <= 7"
+            ),
+            True,
+        ),
+        (
+            _PAIR.format('left join r on r.text == "a" and r.id == rows.id and r.flag'),
+            True,
+        ),
+        # MySQL turns a `not` inwards, to `is None` and `==`.
+        (
+            _PAIR.format(
+                "left join r on not (r.flag is not None) and r.id == 7 and r.id > rows.id"
+            ),
+            True,
+        ),
+        (
+            _PAIR.format(
+                'inner join r on not (r.flag or r.text != "a") and r.id > rows.id'
+            ),
+            True,
+        ),
+        (
+            "table held:\n    from rows\n    select:\n        key = id\n        text\n"
+            "query result:\n    let c:\n        capture rows\n        from held\n"
+            '        where held.text == "a" and held.key > rows.id\n        select key\n'
+            "    from rows\n    select:\n        k = id\n        f = id in c\n",
+            True,
+        ),
+        # And it folds a bound at the last value of a type to `==`, which only a literal
+        # of another value tells not to be one.
+        (
+            _PAIR.format(
+                'inner join r on r.text != rows.text or (r.text == "a" and r.id <= 0)'
+            ),
+            True,
+        ),
+        (
+            _PAIR.format(
+                "inner join r on r.text != rows.text"
+                ' or (r.text == "a" and r.id <= len(""))'
+            ),
+            True,
+        ),
+        (
+            "table low:\n    from rows\n    select:\n        id\n        text\n"
+            "        zero = 0\n"
+            + _PAIR.replace("let r = rows", "let r = low").format(
+                "inner join r on r.text != rows.text"
+                ' or (r.text == "a" and r.id <= r.zero)'
+            ),
+            True,
+        ),
+        (
+            _PAIR.format(
+                "let v = rows\n    cross join v\n    inner join r on r.text != rows.text"
+                ' or (r.text == "a" and r.id <= v.id)\n    where v.id == 0'
+            ),
+            True,
+        ),
+        (_JOINED.format('w == "a" and k > 2'), True),
+        (
+            "query result:\n    from rows\n"
+            "    where any(r.id == rows.id or r.text == rows.text for r in rows)\n"
+            "    select k = id\n",
+            True,
+        ),
+        (_PAIR.format('inner join r on r.id == rows.id and r.text == "a"'), False),
+        (_PAIR.format("inner join r on r.id == rows.id and r.id > 3"), False),
+        (
+            _PAIR.format(
+                'left join r on r.flag is not None and r.text == "a" and r.id > rows.id'
+            ),
+            False,
+        ),
+        (
+            _PAIR.format(
+                'inner join r on r.text != rows.text or (r.text == "a" and r.id <= 1)'
+            ),
+            False,
+        ),
+        (_PAIR.format("inner join r on r.id >= rows.id"), False),
+        (_JOINED.format('w == "a" and o > 2'), False),
+        (
+            "query result:\n    from rows\n"
+            '    where (id == 1 or text == "a") and id > 3\n    select k = id\n',
+            False,
+        ),
+    ],
+    ids=[
+        "or",
+        "list",
+        "not and",
+        "bound",
+        "two bounds",
+        "bool",
+        "not is not None",
+        "not or",
+        "in, selected",
+        "last value",
+        "last value of a function",
+        "last value below",
+        "last value by an equality",
+        "relation",
+        "any",
+        "equalities",
+        "one equality",
+        "is not None",
+        "next to the last value",
+        "one bound",
+        "relation, two tables",
+        "one table",
+    ],
+)
+def test_a_mysql_statement_that_may_plan_a_table_again_intersects_no_indexes(
+    body, again
+):
+    """MySQL loses rows where it plans a table again for each row and intersects two of
+    its indexes, so a statement for which it may do that turns the switch off; no other
+    does."""
+    document = _build(_item("mysql", body))
+    assert document["status"] == "VERIFIED"
+    sql, own = document["sql"], mysql_hint(again=again)
+    assert sql.count("/*+") == sql.count(f"SELECT {own} ") == 1
+    emission_public.decode_public(probe.encoded(document))
+    changed = _hinted(document, f"{mysql_hint(again=not again)} ".encode())
+    with pytest.raises(ValueError):
+        emission_public.decode_public(probe.encoded(changed))
+
+
 I64_MAX = (1 << 63) - 1
 BOUNDARY_WIDE = ("PIE-B1002", "window_range_boundary_out_of_range")
 # A frame offset that is not a nonnegative Int literal up to signed64 fails the

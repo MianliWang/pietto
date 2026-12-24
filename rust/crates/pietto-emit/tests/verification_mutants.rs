@@ -1147,7 +1147,12 @@ fn row_verifier_refuses_a_mysql_intersect_all_without_row_numbers() {
 /// The hint token of a MySQL statement with such a window or an INTERSECT or EXCEPT.
 fn hint_of(windows: bool, sets: bool) -> String {
     use pietto_sql::sql::mysql_render::{MysqlNeeds, mysql_hint};
-    format!("{} ", mysql_hint(MysqlNeeds { windows, sets }))
+    let needs = MysqlNeeds {
+        windows,
+        sets,
+        again: false,
+    };
+    format!("{} ", mysql_hint(needs))
 }
 
 /// A MySQL statement verifies with `hash_set_operations=off` where an INTERSECT or EXCEPT stands
@@ -1216,6 +1221,75 @@ fn row_verifier_refuses_a_mysql_set_without_its_switch() {
             &format!("verification_hint_{name}"),
             &body,
             &splice,
+        );
+    }
+}
+
+/// A MySQL statement verifies with `index_merge_intersection=off` where MySQL may plan a table
+/// again and intersect its indexes, and without it elsewhere: neither with the hint of the other.
+#[test]
+fn row_verifier_refuses_a_mysql_table_planned_again_without_its_switch() {
+    use pietto_sql::sql::mysql_render::{MysqlNeeds, mysql_hint};
+    let hint = |again| {
+        let needs = MysqlNeeds {
+            again,
+            ..MysqlNeeds::default()
+        };
+        format!("{} ", mysql_hint(needs))
+    };
+    let join = |on: &str| {
+        format!(
+            "query result:\n    from rows\n    inner join others on {on}\n    select id = rows.id\n"
+        )
+    };
+    for (name, body, again) in [
+        (
+            "or",
+            join("others.key == rows.key or others.id == rows.id"),
+            true,
+        ),
+        (
+            "list",
+            join("others.key in (rows.key, rows.id) and others.id in (rows.id, 7)"),
+            true,
+        ),
+        (
+            "test",
+            "query result:\n    from rows\n    where any(o.key == rows.key or o.id == rows.id for o in others)\n    select id\n".to_owned(),
+            true,
+        ),
+        (
+            "relation",
+            "table j:\n    from rows\n    inner join others on others.id == rows.id\n    select:\n        k = rows.key\n        o = others.key\nquery result:\n    from j\n    where k == 1 or o == 2\n    select k\n".to_owned(),
+            true,
+        ),
+        (
+            "bound",
+            join("others.key == 1 and others.id == 2 and others.id > rows.id"),
+            true,
+        ),
+        (
+            "equalities",
+            join("others.key == rows.key and others.id == rows.id"),
+            false,
+        ),
+        (
+            "one_table",
+            join("others.key == rows.key and rows.id > 1"),
+            false,
+        ),
+        (
+            "no_join",
+            "query result:\n    from rows\n    where id == 1 or key == 2\n    select id\n".to_owned(),
+            false,
+        ),
+    ] {
+        let (own, other) = (hint(again), hint(!again));
+        refuses_rewritten_tokens(
+            "mysql",
+            &format!("verification_again_{name}"),
+            &body,
+            &[("statement_hint", Some(own.as_str()), other.as_str())],
         );
     }
 }

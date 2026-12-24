@@ -309,9 +309,9 @@ fn render_units(w: &mut _Writer<'_>, units: &[Unit]) -> Raises<()> {
     _unit_select(w, final_body)
 }
 
-/// `render_units`, written again with MySQL's copies when the statement needs them, with the
-/// hint of a window or set that its SELECT, which takes the hint first, writes, and with the tests
-/// of a Float for zero that an index may answer where the statement reads one in order.
+/// `render_units`, written again with MySQL's copies when the statement needs them, with the tests
+/// of a Float for zero that an index may answer where the statement reads one in order, and until
+/// the hint, which its SELECT takes first, tells what the whole holds.
 fn render_all<'a>(make: impl Fn() -> _Writer<'a>, units: &[Unit]) -> Raises<_Writer<'a>> {
     let mut w = make();
     render_units(&mut w, units)?;
@@ -327,15 +327,19 @@ fn render_all<'a>(make: impl Fn() -> _Writer<'a>, units: &[Unit]) -> Raises<_Wri
         HashSet::new()
     };
     let in_order = w.zero_tests && reads_in_order(&w.chunks);
-    if copied.is_empty() && w.hinted == w.needs && !in_order {
-        return Ok(w);
+    w.needs.again = w.family() == "mysql" && plans_again(&w.chunks);
+    let mut plain = !copied.is_empty() || in_order;
+    while plain || w.hinted != w.needs {
+        let needs = w.needs;
+        w = make();
+        w.needs = needs;
+        w.in_order = in_order;
+        w.copied.clone_from(&copied);
+        render_units(&mut w, units)?;
+        // A copy reads tables of its own, which a CTE read twice does not tell apart.
+        w.needs.again = w.family() == "mysql" && plans_again(&w.chunks);
+        plain = false;
     }
-    let needs = w.needs;
-    let mut w = make();
-    w.needs = needs;
-    w.in_order = in_order;
-    w.copied = copied;
-    render_units(&mut w, units)?;
     Ok(w)
 }
 

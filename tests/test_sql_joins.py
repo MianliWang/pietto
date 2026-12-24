@@ -373,7 +373,11 @@ _STAGE = ("membership_open", b" WHERE EXISTS ("), ("membership_close", b")")
             ("exists_close", b") = 1)"),
         ),
         (_ROWLESS_BODY.format(f"{_ROWLESS} and lhs.id in keys"), *_EXISTS),
-        (_CAPTURE_BODY.format("", "exists u"), *_EXISTS),
+        # An `=`, as the hint of a statement with a bound tells the forms apart too.
+        (
+            _CAPTURE_BODY.format("", "exists u").replace("id > 1", "id == 2"),
+            *_EXISTS,
+        ),
         (
             _ROWLESS_BODY.format(f"{_ROWLESS}\n{LATER_JOIN}    where lhs.id > 1"),
             *_STAGE,

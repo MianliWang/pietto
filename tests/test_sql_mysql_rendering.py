@@ -89,3 +89,32 @@ def test_a_mysql_statement_pins_its_switches_after_its_own_select(
     postgres = source.replace("mysql.table", "postgres.table")
     run = cli_public.emit_sql(tmp_path, postgres, "postgres", "--format", "json")
     assert run.code == 0 and "SET_VAR(" not in run.json["artifacts"][-1]["sql"]
+
+
+@pytest.mark.parametrize(
+    ("bound", "switch"),
+    [("v.age", ",index_merge_intersection=off"), ("1", "")],
+    ids=["field", "literal"],
+)
+def test_a_mysql_file_intersects_no_indexes_beside_a_bound_that_can_be_an_equality(
+    tmp_path: Path, bound: str, switch: str
+) -> None:
+    """MySQL puts the 0 of `v.age == 0` in the place of `v.age` elsewhere, reads
+    `u.age <= 0` as `==` where 0 is the type's least value, and loses rows where it
+    intersects the indexes of two such tests."""
+
+    source = f"""{SOURCE}query result:
+    from users
+    let v = users
+    cross join v
+    where v.age == 0 and any(
+        u.name != users.name or (u.name == "a" and u.age <= {bound}) for u in users)
+    select:
+        id = users.id
+"""
+    run = cli_public.emit_sql(tmp_path, source, "mysql", "--format", "json")
+
+    assert run.code == 0, run.json
+    (statement,) = run.json["artifacts"]
+    assert statement["sql"].count("SET_VAR(") == 1
+    assert HINT.replace("firstmatch=on", f"firstmatch=on{switch}") in statement["sql"]

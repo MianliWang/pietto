@@ -26,7 +26,7 @@ use pietto_emit::_project::project_sql_emission_inspection::{
 use pietto_emit::_project::project_sql_emission_joins::{JoinBody, JoinOutput};
 use pietto_emit::_project::project_sql_emission_pushed::page_equalities;
 use pietto_emit::_project::project_sql_emission_rendering::{
-    Kept, MysqlNeeds, ZeroTest, mysql_hint, mysql_needs, reads_in_order,
+    Kept, MysqlNeeds, ZeroTest, mysql_hint, mysql_needs, plans_again, reads_in_order,
 };
 use pietto_emit::_project::project_sql_emission_results::RowResultUse;
 use pietto_emit::_project::project_sql_emission_rows::{
@@ -2135,7 +2135,14 @@ impl<'a> _Bytes<'a> {
 
     /// Whether the hint that `statement_select` took tells what the statement holds.
     pub(crate) fn well_hinted(&self) -> bool {
-        self.hinted.is_none_or(|hinted| hinted == self.needs)
+        self.hinted.is_none_or(|hinted| {
+            let again = plans_again(self.text.as_bytes());
+            hinted
+                == MysqlNeeds {
+                    again,
+                    ..self.needs
+                }
+        })
     }
 
     /// py: line 1155

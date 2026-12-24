@@ -2795,6 +2795,8 @@ query reads `base.id`, not `rows.id`. A JOIN may not take the FROM input's name
 (`JOIN binding cannot have the FROM input's name: <name>`) or join one name a
 second time (`Duplicate JOIN binding name: <name>`), both PIE-S2335 at the
 name; a second `let` of one name is PIE-S2604 (`Duplicate query local name`).
+A JOIN on more than equalities can lose rows on MySQL 8.4.12 and 8.4.13 unless its
+SQL turns off [a switch of MySQL's](#mysql-index-intersections), which Pietto does.
 
 An EXPLICIT_MODULES project names the FROM input the same way: after
 `let c = customers` and `from c` it reads `c.id`, and refuses `customers.id`
@@ -3183,14 +3185,67 @@ connection ([what turning it off costs](#mysql-set-memory)). A set of rows with 
 Float is [written without either operator](#mysql-float-sets) and needs no such
 switch.
 
+<a id="mysql-index-intersections"></a>A statement that MySQL may plan again for
+each row, most often a JOIN or an `any` whose condition is more than equalities,
+turns another switch off:
+
+```sql
+SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on,index_merge_intersection=off') */ ...
+```
+
+MySQL's default is on. When MySQL 8.4.12 or 8.4.13 looks a table up for each row
+of the relations before it, it can choose the table's indexes anew for each of
+those rows. If it then takes the rows that two indexes have in common, and the two hold
+every column that the statement reads there, it reads wrong rows from the second
+such choice on, most often none. It reports no error. The statement then returns
+too few or too many rows. At default settings, with an index on each of `b2`, `b5`
+and the primary key `id`, this statement gave 357 rows instead of 12,642:
+
+```sql
+SELECT t.id, r.id FROM r RIGHT JOIN t ON r.b2 = 1 AND r.b5 = 2 AND r.id > t.id
+```
+
+Pietto turns the switch off where the conditions on some relation, in every `on`,
+`where` and `having` of the statement together, include all of these:
+
+- two that can each hold for one value: `==`, `same_value`, `is None`, `in`,
+  `like`, or a lower and an upper bound. MySQL rewrites some tests to such ones,
+  and they count too: `!=`, `is not None` and a Bool field under a `not`, as in
+  `not (r.p or r.a is not None)`, and a bound at the last value of an integer
+  type, as in `r.a <= 0` over an `UNSIGNED` column. Every `<=` and `>=` counts, as
+  in `r.a <= t.a`, unless a literal of another value stands there, because the
+  other side can have such a value. So do `<` and `>` under a `not`;
+- one that compares it with another relation, an `in` over a query included,
+  wherever that `in` stands;
+- one that is no equality: an `or`, an `in` list, a bound, `!=`, `like`,
+  `is not None`, a Bool field by itself, or a comparison under a `not`.
+
+A test of a calculated value counts as one of a field does, and so do the
+tests in a column that a condition reads. An equality that Pietto writes with
+bounds counts as these: one [of two types](#mysql-comparisons-of-two-types), and
+one of a Float in a statement with an `order by`, a `min` or a `max`
+([why](#a-float-equality-that-mysql-answers-from-an-index)). So `r.a == t.a or r.b == t.b`,
+`r.a == 1 and r.b == 2 and r.id > t.id` and `not (r.p or r.q) and r.id > t.id`
+turn it off, and `r.a == t.a and r.b == t.b` or `r.a == t.a and r.id > 5` do not.
+Pietto cannot see your indexes or the types of your columns, so the switch is also
+off where MySQL would not have used two indexes, or would have used them rightly.
+With it off MySQL reads one index, or the union of two, for each row. Over 200,000
+rows most statements that we measured took 1.0 to 1.55 times as long. The cost is
+higher where few rows meet both tests and many meet each: a LEFT JOIN of 200 rows
+with 30,000 on `r.a == 1 and r.k == "k1" and r.id > t.id` took 2 s in place of
+0.06 s, and a statement with two such relations 30 to 90 s in place of 2 s. An
+index on both columns together, here `(a, k)`, gives the time back: they took 0.09 s
+and 1.9 s with it.
+
 MySQL discards the hint, without a warning, from the body of a view that it
 stores. A statement that reads a view made from Pietto's SQL runs under its
 session's switches: with one of the first two off it can give the wrong rows
 above, and at MySQL's defaults it can fail where the view holds an INTERSECT or
-EXCEPT. Put the same hint right after the `SELECT` of the statement that reads
-the view; it holds for the view's body too. The hint does not help where that
-statement compares two columns of the view by equality and the view holds an outer
-JOIN: write the comparison as
+EXCEPT, and give wrong rows where the view's SQL has
+`index_merge_intersection=off`. Put the same hint right after the `SELECT` of the
+statement that reads the view; it holds for the view's body too. The hint does not
+help where that statement compares two columns of the view by equality and the view
+holds an outer JOIN: write the comparison as
 [the section on such equalities](#mysql-equalities-over-the-rows-of-an-outer-join)
 says.
 

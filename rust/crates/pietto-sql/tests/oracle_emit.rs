@@ -88,7 +88,7 @@ fn oracle_text(result: &pyvalue::json::Value) -> String {
 
 /// The dumps' relations with a window that adds up DOUBLE values: the statement fixes MySQL's
 /// setting for it, and a Float `sum` or `avg` has more than one call, each over the window that
-/// the WINDOW clause defines.
+/// the WINDOW clause defines. And the one with an asof JOIN, whose hint has another switch.
 fn float_windows(id: &str, old: String) -> String {
     let around = "ORDER BY `id` ASC ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING";
     let by_id = "ORDER BY `id` ASC";
@@ -120,6 +120,14 @@ fn float_windows(id: &str, old: String) -> String {
                 &[("SUM", "(`qty` + 1.5)")],
             ),
         ],
+        // MySQL plans the inner side of an asof JOIN again for each row.
+        "edges/my_asof.pietto" => {
+            let exact = mysql_hint(MysqlNeeds {
+                again: true,
+                ..MysqlNeeds::default()
+            });
+            return old.replace(MYSQL_HINT, &exact);
+        }
         _ => return old,
     };
     let mut text = old;

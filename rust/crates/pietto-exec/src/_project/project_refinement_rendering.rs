@@ -18,8 +18,8 @@ use std::sync::Arc;
 use pietto_ast::ast_nodes::Ast;
 use pietto_emit::_project::project_sql_emission_aggregation::AggregateValueColumn;
 use pietto_emit::_project::project_sql_emission_rendering::{
-    _Writer, _aggregate_value, Kept, MysqlNeeds, SQLSizeLimit, Subject, mysql_hint, reads_in_order,
-    spaced,
+    _Writer, _aggregate_value, Kept, MysqlNeeds, SQLSizeLimit, Subject, mysql_hint, plans_again,
+    reads_in_order, spaced,
 };
 use pietto_emit::_project::project_sql_emission_rows::{RowValue, SQLOperation, SQLParameterRead};
 use pietto_emit::_project::project_sql_emission_windows::{SPELLING, WindowColumn};
@@ -1205,6 +1205,7 @@ fn render_in(
     r.select(&statement.query)?;
     if family == "mysql" {
         // The hint tells what the whole statement holds.
+        r.needs.again = plans_again(&r.w.chunks);
         let hint = format!("{} ", mysql_hint(r.needs));
         r.w.chunks.splice(hint_at..hint_at, hint.into_bytes());
     }

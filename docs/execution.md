@@ -2137,8 +2137,10 @@ route, cursor API or whole-result materializer.
   `optimizer_switch`. Each statement that reads your rows, a guard or key check
   too, pins the two switches that a right answer depends on, and one with an
   INTERSECT or EXCEPT turns `hash_set_operations` off, because with it on the
-  statement can fail with error 1037 or lose its connection; so does the SQL
-  that `emit-sql` writes for you to run elsewhere, except as the body of a view
+  statement can fail with error 1037 or lose its connection. One that MySQL may
+  plan again for each row turns `index_merge_intersection` off, because with it on
+  the statement can return wrong rows. So does the SQL that `emit-sql` writes for
+  you to run elsewhere, except as the body of a view
   ([MySQL's optimizer switches](language.md#mysqls-optimizer-switches)). With
   `subquery_to_derived=on`, which is not MySQL's default, MySQL refuses some
   statements with its error 3973, and the attempt fails with `PIE-R3003`.

@@ -4087,3 +4087,75 @@ replaces 8.4.12; that server calls itself 8.4.13, and so does a contract.
 This replaces PL.101 (2), "only add, never replace", and the rule of that
 section which followed from it. V5-11 also overtakes the last line of V5-8, by
 which MySQL stayed at 8.4.12. Their text stays as it was written.
+
+## MySQL statements that an index intersection can answer wrongly, 2026-12-22
+
+A defect repair under PL.150: released versions write such statements too, and
+get wrong rows at MySQL's default settings. It adds one switch under the rule of
+[Q19](#optimizer-switches-that-a-mysql-statement-pins-2026-12-21), which lets one
+in only for correctness, with a recorded measurement of what it cures.
+
+- MySQL 8.4.12 can plan the read of a table again for each row of the tables
+  before it (`EXPLAIN` says "Range checked for each record"). If the new plan
+  intersects two indexes that cover the columns read there, it reads wrong rows,
+  most often none, once an earlier row's plan has used an index. The statement then
+  returns too few or too many rows: an inner JOIN gave 725 for 75. Intersections
+  that read the table's rows, unions, ranges and intersections planned once are
+  right. The smallest case, with one index on each column, gave 357 rows for 12,642:
+
+  ```sql
+  SELECT t.id, r.id FROM r RIGHT JOIN t ON r.b2 = 1 AND r.b5 = 2 AND r.id > t.id
+  ```
+
+- A MySQL statement of the class turns `index_merge_intersection` off in its hint,
+  after the other switches. One function decides the class from the statement's
+  text, `plans_again` in `pietto-sql`, for the renderers and verifiers of projects,
+  single files and refinements: some table has two tests that can each hold for
+  one value, a test against another table and a test that is no equality
+  ([the list](language.md#mysql-index-intersections)). Where the text does not say
+  which table a column is of, it counts for each. Every other statement keeps its
+  text and its plan. `change` statements test one column or insert one row, so none
+  is of the class.
+- The class counts a test as MySQL rewrites it. Under a NOT, `IS NOT NULL` becomes
+  `IS NULL`, `<>` becomes `=` and a BOOLEAN column `= 0`. A bound at the last value
+  of an integer type or of YEAR, such as `<= 0` for an UNSIGNED column, becomes `=`.
+  The text does not tell the column's type, so a literal that ends any of these
+  types counts. MySQL first evaluates functions of constants and puts constants in
+  the place of columns: that of a relation below, and the one that an equality
+  anywhere in the statement gives a column. So a `<=` or `>=`, or a `<` or `>` under a
+  NOT, counts beside everything but a literal of another value. The last two never
+  became an `=` outside a NOT, over twelve types of columns. A constant column of the
+  nullable side of an outer JOIN is NULL in some rows, so it counts as a field of that
+  side. An IN over a query counts in a select list too.
+- The measurement: two plans of programs, fixed by their digests before they ran,
+  hold 1,359 statements over five sets of indexes and nine sessions, beside
+  PostgreSQL 18.6. As the tree before this repair writes them, 298 gave wrong rows,
+  265 of them at default settings, and none did with the switch off. Release 0.2.7
+  writes 1,229 of the 1,359 with the same text but for the hint, and refuses the
+  others. As Pietto writes them now, none gave wrong rows in 186,314 runs. Of 8,206
+  statements of random programs, 66 gave wrong rows before. Two more plans, 703
+  programs with conditions under a `not`, bounds at a last value and an `in` in the
+  select list, gave wrong rows in 137 statements before and in none of 120,723 runs
+  now. A last pair, 740 programs whose bound takes a type's last value from a column,
+  a function or an equality, gave wrong rows in 98 statements before and in none of
+  38,480 runs now. MySQL 8.4.13 has the fault too.
+- The cost, over 200,000 rows: for most statements 1.0 to 1.55 times as long, and
+  0.40 s for the statement whose wrong answer took 0.23 s. The intersection that
+  MySQL plans once for two constants takes 1.6 ms and 5.3 ms without it, so
+  statements outside the class keep it. A statement of the class that MySQL would
+  have answered rightly by such an intersection can cost far more: 30 to 40 times
+  as long for a LEFT JOIN of 200 rows with 30,000 (2 s for 0.06 s). The text does not
+  tell the two apart, since the same conditions are planned once or for each row by
+  the tables' sizes. An index on both columns gives the time back, and none of five
+  other settings did for every such statement.
+- The rule for bounds takes in more than MySQL folds, as `r.a = t.a AND r.id <= t.id`,
+  which keeps its plan and its time. A narrower rule, which looked for the constants,
+  spared 7 of 13,798 random statements the switch. Of 38 comparison tasks both give
+  it to the same 20, and on MySQL 8.4.13 each of these keeps its plan and takes 0.98
+  to 1.06 times as long. So the simple rule stands.
+- Not taken: `NO_INDEX_MERGE` and `index_merge=off`, which also take away the unions
+  that an `or` needs (3.55 s for that statement); and a condition that MySQL cannot
+  look up in an index, such as `COALESCE(r.a = t.a, FALSE)` or `(...) = 1`, which
+  took 0.37 to 1.41 s and would change what the verifiers read.
+- Q19 leaves this fault in a stored view, whose hint MySQL drops. The page says to
+  put the hint into the statement that reads the view.

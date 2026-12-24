@@ -8,6 +8,7 @@ import re
 from typing import Any, cast
 
 from _pietto_sql_emission import _need, encoded
+from _pietto_sql_mysql_plans import plans_again
 
 
 def _keys(value, keys):
@@ -506,18 +507,20 @@ def _without_value_spaces(document):
     return _cut(document, spaces)
 
 
-def mysql_hint(*, windows=False, sets=False):
+def mysql_hint(*, windows=False, sets=False, again=False):
     """The text that every MySQL statement holds once.
 
     It pins two optimizer switches that Pietto needs on for its rows to be correct,
     whatever the session set. A statement with an INTERSECT or EXCEPT (`sets`) also
-    turns the hashed set operations off, with which it can fail by chance, and one with a
-    window that adds DOUBLE values (`windows`) sets the variable under which their sum
-    or average is not kept by subtraction.
+    turns the hashed set operations off, with which it can fail by chance, one for which
+    MySQL may plan a table again for each row (`again`) the intersections of indexes, with
+    which it then loses rows, and one with a window that adds DOUBLE values (`windows`)
+    sets the variable under which their sum or average is not kept by subtraction.
     """
     hashed = ",hash_set_operations=off" if sets else ""
+    alone = ",index_merge_intersection=off" if again else ""
     exact = " SET_VAR(windowing_use_high_precision=ON)" if windows else ""
-    switches = f"derived_merge=on,firstmatch=on{hashed}"
+    switches = f"derived_merge=on,firstmatch=on{hashed}{alone}"
     return f"/*+ SET_VAR(optimizer_switch='{switches}'){exact} */"
 
 
@@ -553,7 +556,8 @@ def _without_hint(document):
         item["role"] == "set_operator" and word.split()[0] in {"INTERSECT", "EXCEPT"}
         for item, word in zip(tokens, words, strict=True)
     )
-    expected = mysql_hint(windows=totals, sets=sets)
+    again = plans_again(document["sql"])
+    expected = mysql_hint(windows=totals, sets=sets, again=again)
     _need(hints == [at] and words[at] == expected + " ", "wrong MySQL statement hint")
     before, hint = tokens[at - 1 : at + 1]
     place = {"role": "select", "start": 0, "end": 0}

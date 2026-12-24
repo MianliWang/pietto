@@ -4,7 +4,7 @@
 use pietto_ir::ir::model::StaticValue;
 
 use crate::sql::render::{SqlError, SqlErrorKind, SqlResultOf};
-use crate::sql::server_limits::statement_select;
+use crate::sql::server_limits::{plans_again, statement_select};
 
 /// The optimizer switches that every MySQL statement Pietto generates pins, for its correctness
 /// alone. A switch enters only with a recorded measurement on MySQL 8.4.12 of the wrong rows that
@@ -48,6 +48,12 @@ pub struct MysqlNeeds {
     /// a lost connection: 48 of 6,117 statements, and none of 1,020 with its older temporary
     /// table (EN-22, `b-setmem/REPORT.md`).
     pub sets: bool,
+    /// Conditions that `plans_again` finds, for which MySQL 8.4.12 and 8.4.13 may plan the read of
+    /// a table again for each row of the tables before it. Once such a plan has read an index, one
+    /// that intersects two indexes which hold every column read gives wrong rows: 357 for 12,642
+    /// (EN-27, `b-intersect/REPORT.md`). It plans an intersection for constants once, and that is
+    /// right, so only a statement that needs it goes without.
+    pub again: bool,
 }
 
 /// The comment of a statement: its switches in this order, then its other variables.
@@ -57,13 +63,18 @@ pub fn mysql_hint(needs: MysqlNeeds) -> String {
     } else {
         ""
     };
+    let again = if needs.again {
+        ",index_merge_intersection=off"
+    } else {
+        ""
+    };
     let windows = if needs.windows {
         " SET_VAR(windowing_use_high_precision=ON)"
     } else {
         ""
     };
     let switches = switches!();
-    format!("/*+ SET_VAR(optimizer_switch='{switches}{sets}'){windows} */")
+    format!("/*+ SET_VAR(optimizer_switch='{switches}{sets}{again}'){windows} */")
 }
 
 /// What a comment says that its statement holds, if `mysql_hint` writes it byte for byte.
@@ -71,12 +82,13 @@ pub fn mysql_needs(hint: &str) -> Option<MysqlNeeds> {
     let needs = MysqlNeeds {
         windows: hint.contains("windowing_use_high_precision"),
         sets: hint.contains("hash_set_operations"),
+        again: hint.contains("index_merge_intersection"),
     };
     (hint == mysql_hint(needs)).then_some(needs)
 }
 
 /// A single-file statement with `mysql_hint` after its own SELECT. No single file has a set
-/// operation, so a window is all that its hint can need more for.
+/// operation.
 pub fn hinted(sql: String, windows: bool) -> SqlResultOf<String> {
     let select = statement_select(sql.as_bytes())
         .and_then(|select| sql.split_at_checked(select))
@@ -85,6 +97,7 @@ pub fn hinted(sql: String, windows: bool) -> SqlResultOf<String> {
     let hint = mysql_hint(MysqlNeeds {
         windows,
         sets: false,
+        again: plans_again(sql.as_bytes()),
     });
     Ok(format!("{ctes}SELECT {hint}{body}"))
 }

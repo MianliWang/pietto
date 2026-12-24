@@ -21,7 +21,7 @@ use pietto_emit::_project::project_sql_emission_cli::{_emit_owner, _prepare_emis
 use pietto_emit::_project::project_sql_emission_inspection::{
     InspectionArtifact, InspectionColumn, InspectionRequest, inspect_project_sql_emission,
 };
-use pietto_emit::_project::project_sql_emission_rendering::{MysqlNeeds, mysql_hint};
+use pietto_emit::_project::project_sql_emission_rendering::{MysqlNeeds, mysql_hint, plans_again};
 use pietto_emit::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome;
 use pietto_emit::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery as Ast;
 use pietto_exec::_project::project_execution_binding_verification::UseOwner;
@@ -443,8 +443,12 @@ fn unpinned(sql: &[u8]) -> Vec<Vec<u8>> {
     let sql = std::str::from_utf8(sql).expect("UTF-8");
     let sets = [" INTERSECT ", " EXCEPT "].iter().any(|s| sql.contains(s));
     let hint_of = |sets| {
-        let windows = false;
-        format!("{} ", mysql_hint(MysqlNeeds { windows, sets }))
+        let needs = MysqlNeeds {
+            windows: false,
+            sets,
+            again: plans_again(sql.as_bytes()),
+        };
+        format!("{} ", mysql_hint(needs))
     };
     let (hint, other) = (&hint_of(sets), &hint_of(!sets));
     assert_eq!(sql.matches(hint).count(), 1, "{sql}");

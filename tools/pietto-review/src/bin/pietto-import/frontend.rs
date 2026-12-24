@@ -1341,17 +1341,21 @@ mod tests {
             assert_eq!(inspect(q, "mysql"), Err("sql_conditional_comment"));
         }
         // Pietto's own hints, byte for byte and on MySQL alone.
-        let own = |windows, sets| {
-            let hint = mysql_hint(MysqlNeeds { windows, sets });
+        let own = |windows, sets, again| {
+            let hint = mysql_hint(MysqlNeeds {
+                windows,
+                sets,
+                again,
+            });
             format!("SELECT {hint} 1")
         };
-        for (windows, sets) in [(false, true), (true, false), (true, true)] {
-            let q = own(windows, sets);
+        for needs in 1..8 {
+            let q = own(needs & 1 != 0, needs & 2 != 0, needs & 4 != 0);
             assert_eq!(inspect(&q, "mysql"), Ok(1), "{q}");
             let q = q.replace("=off", "=on").replace("=ON", "=OFF");
             assert_eq!(inspect(&q, "mysql"), Err("sql_conditional_comment"), "{q}");
         }
-        let own = own(false, false);
+        let own = own(false, false, false);
         assert_eq!(inspect(&own, "mysql"), Ok(1));
         for q in [
             own.replace("firstmatch=on", "firstmatch=off"),

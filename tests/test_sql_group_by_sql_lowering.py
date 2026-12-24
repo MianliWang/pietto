@@ -8,7 +8,7 @@ import pytest
 
 from _pietto_sql_mysql_case import mysql_lower
 import _pietto_cli_public as cli_public
-from _pietto_sql_emission_document import MYSQL_HINT
+from _pietto_sql_emission_document import MYSQL_HINT, mysql_hint
 
 import pietto.cli as cli
 
@@ -829,7 +829,9 @@ def test_mysql_reads_no_column_of_the_grouped_row_by_an_in_list_within_an_any_ke
     tmp_path: Path, test: str, expected: str
 ) -> None:
     """MySQL 8.4.12 and 8.4.13.1 can lose the connection where they plan the ranges of the
-    relation of the `any` again for each row and find an IN of the grouped row there."""
+    relation of the `any` again for each row and find an IN of the grouped row there. The hint
+    counts the tests of the grouped row, each of which stands in three EXISTS."""
+    hint = mysql_hint(again=not test.startswith("o."))
     any_ = f"any({test} and o.id > orders.tax for o in orders)"
     exists = (
         "EXISTS (SELECT 1 FROM `orders` AS `_pietto_value_1` WHERE "
@@ -839,7 +841,7 @@ def test_mysql_reads_no_column_of_the_grouped_row_by_an_in_list_within_an_any_ke
         tmp_path,
         f"    let k = {any_}\n    group by k\n    select k, n = count()\n    order by k\n",
     ) == (
-        f"SELECT {MYSQL_HINT} MIN({exists}) AS `k`, COUNT(*) AS `n` "
+        f"SELECT {hint} MIN({exists}) AS `k`, COUNT(*) AS `n` "
         f"FROM `orders` AS `orders` GROUP BY {exists} ORDER BY MIN({exists}) ASC"
     )
 

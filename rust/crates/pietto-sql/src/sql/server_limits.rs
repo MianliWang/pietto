@@ -174,6 +174,26 @@ pub fn value_spaces(sql: &[u8]) -> Vec<(usize, usize)> {
     spaces
 }
 
+/// Whether MySQL may plan the read of a table again for each row of the tables before it, and
+/// intersect two of its indexes there (`MysqlNeeds::again`). Some table then has all of these:
+///
+/// - two tests that can hold for one value alone, as an intersection reads an index for each: `=`,
+///   `<=>`, IS NULL, IN, BETWEEN, LIKE, a `<=` beside a `>=` or at what can be the end of a type
+///   (`Scan::folds`), or under a NOT `<>`, IS NOT NULL or a Bool;
+/// - a test against another table, as a plan for constants is made once;
+/// - a test that is no equality, or an OR, as MySQL looks equalities under AND up by one index.
+///
+/// Every comparison in a filter of the statement counts as such a test, and those outside the
+/// filters too once a filter reads a column that holds one. A column of which the text does not
+/// tell the table counts for each. Comments do not count, so the answer is the same with the hint
+/// and without it.
+pub fn plans_again(sql: &[u8]) -> bool {
+    let mut scan = Scan::new(sql, true);
+    scan.query(0..scan.tokens.len());
+    let tests = &scan.tests[usize::from(scan.deep)];
+    tests.points[3] & tests.uneven & tests.crossed != 0
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     /// A quoted identifier.
@@ -333,6 +353,10 @@ fn close(sql: &[u8], found: &mut [Token], open: usize) {
     }
 }
 
+/// A set of the tables that a statement reads, one bit for each read of one. A read past the 126th
+/// has two, as what reads it may read another beside it.
+type Tables = u128;
+
 /// What a read of a column leaves in the statement, in nodes.
 #[derive(Clone, Copy)]
 struct Column {
@@ -347,6 +371,10 @@ struct Column {
     copies: u64,
     /// Whether it reads the nullable side of an outer join.
     outer: bool,
+    /// The tables that it reads, or all where the text does not tell.
+    tables: Tables,
+    /// Whether it holds a test, which is another one under a NOT.
+    test: bool,
 }
 
 const ONE: Column = Column {
@@ -355,18 +383,46 @@ const ONE: Column = Column {
     lax: 1,
     copies: 1,
     outer: false,
+    tables: Tables::MAX,
+    test: false,
 };
+
+impl Column {
+    /// The column of a relation that the server keeps apart.
+    fn kept(self) -> Self {
+        Self {
+            tables: self.tables,
+            test: self.test,
+            ..ONE
+        }
+    }
+}
 
 /// A query to the one that reads it.
 #[derive(Default)]
 struct Relation<'a> {
     columns: IndexMap<&'a [u8], Column>,
+    /// The table that it is, if it is one.
+    table: Option<Tables>,
     /// The nodes that each copy of a subquery over it repeats.
     nodes: u64,
     /// The nodes that merging adds to its SELECT, or to the largest of its SELECTs.
     added: u64,
     nesting: usize,
     copies: u64,
+}
+
+impl Relation<'_> {
+    /// What a read of its column leaves. A constant of the nullable side of an outer join is NULL
+    /// in a row that the other side has alone, so there it is a column of that side's tables.
+    fn column(&self, name: &[u8], outer: bool) -> Option<Column> {
+        let mut column = *self.columns.get(name)?;
+        if outer && column.tables == 0 {
+            let tables = (self.columns.values()).fold(0, |all, column| all | column.tables);
+            column.tables = if tables == 0 { Tables::MAX } else { tables };
+        }
+        Some(column)
+    }
 }
 
 /// What the parts of one SELECT hold between them.
@@ -388,6 +444,29 @@ struct Held<'a> {
     pending: u64,
 }
 
+/// An expression or a parenthesis in it, to `plans_again`.
+struct Group {
+    range: Range<usize>,
+    tables: Tables,
+    /// Two for each test that can hold for one value alone, one for each other bound.
+    points: usize,
+    /// Whether it holds a test, and one that is no equality.
+    test: bool,
+    uneven: bool,
+    /// Whether it holds an IN over a query, which filters that query wherever it stands.
+    filter: bool,
+}
+
+/// The tests of a statement, to `plans_again`: the tables with one, two, three and four
+/// `Group::points`, those with a test that is no equality, and those with one against another
+/// table.
+#[derive(Default)]
+struct Tests {
+    points: [Tables; 4],
+    uneven: Tables,
+    crossed: Tables,
+}
+
 struct Scan<'a> {
     sql: &'a [u8],
     tokens: Vec<Token>,
@@ -401,6 +480,15 @@ struct Scan<'a> {
     nonnull: usize,
     nodes: u64,
     windows: usize,
+    /// How many tables it has read, and which ones since the subquery at hand began.
+    stored: u32,
+    read: Tables,
+    /// Whether the expression at hand is a filter, and whether one read a column that holds a
+    /// test.
+    filtering: bool,
+    deep: bool,
+    /// The tests of the filters, and all.
+    tests: [Tests; 2],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -425,6 +513,55 @@ impl<'a> Scan<'a> {
             nonnull: usize::MAX,
             nodes: 0,
             windows: 0,
+            stored: 0,
+            read: 0,
+            filtering: false,
+            deep: false,
+            tests: Default::default(),
+        }
+    }
+
+    /// The next table that the statement reads.
+    fn table(&mut self) -> Tables {
+        let before = self.stored;
+        self.stored = before.saturating_add(1);
+        if before < 126 { 1 << before } else { 3 << 126 }
+    }
+
+    /// Gives the columns of a relation that MySQL keeps, and that read no table, one of their own.
+    fn keep(&mut self, columns: &mut IndexMap<&'a [u8], Column>) {
+        let table = self.table();
+        (columns.values_mut().filter(|column| column.tables == 0))
+            .for_each(|column| column.tables = table);
+    }
+
+    /// Ends the innermost of `groups`, all of which `reads` sums up.
+    fn leave(&mut self, groups: &mut Vec<Group>, reads: &mut Column) {
+        if let Some(group) = groups.pop() {
+            let more = group.tables;
+            let filter = self.filtering || group.filter;
+            for tests in &mut self.tests[usize::from(!filter)..] {
+                for _ in 0..group.points.min(4) {
+                    let [one, two, three, four] = tests.points;
+                    tests.points = [
+                        one | more,
+                        two | one & more,
+                        three | two & more,
+                        four | three & more,
+                    ];
+                }
+                if group.uneven {
+                    tests.uneven |= more;
+                }
+                if group.test && more.count_ones() > 1 {
+                    tests.crossed |= more;
+                }
+            }
+            reads.tables |= group.tables;
+            reads.test |= group.test;
+            if let Some(around) = groups.last_mut() {
+                around.tables |= group.tables;
+            }
         }
     }
 
@@ -469,6 +606,68 @@ impl<'a> Scan<'a> {
             at = self.after(at);
         }
         at.min(range.end)
+    }
+
+    /// Whether MySQL may fold the bound at `at` in this range to an `=`, as it does at the last
+    /// value of an integer type: `x <= 0` for an UNSIGNED column, or `x >= 127` for a TINYINT. It
+    /// first puts constants in the place of columns, from relations below and from equalities, so
+    /// only a literal of another value tells that it does not.
+    fn folds(&self, at: usize, range: Range<usize>, under: bool) -> bool {
+        // The first and the last value of a type stand on either side of `<=`, and of the `>`
+        // that a NOT makes a `<=`.
+        let least = matches!(self.text(at), b"<=" | b">");
+        (under || matches!(self.text(at), b"<=" | b">="))
+            && self.last_value(range.start..at, !least)
+            && self.last_value(at + 1..range.end, least)
+    }
+
+    /// Whether these tokens can be the least value of an integer type, or the greatest: all can
+    /// but a literal of another value, also in a CAST.
+    fn last_value(&self, range: Range<usize>, least: bool) -> bool {
+        let (mut literal, mut minus) = (None, false);
+        let mut at = range.start;
+        while at < range.end {
+            let text = self.text(at);
+            match self.kind(at) {
+                Some(Kind::Value) if literal.is_none() => literal = Some(text),
+                Some(Kind::Operator) if text == b"-" => minus = true,
+                Some(Kind::Call) if text == b"CAST" => {}
+                Some(Kind::Word | Kind::Open | Kind::Close) => {}
+                _ => return true,
+            }
+            // Not the numbers in the type of a CAST.
+            at = if text == b"AS" {
+                self.find(at..range.end, &[b")"])
+            } else {
+                at + 1
+            };
+        }
+        let Some(literal) = literal else {
+            return true;
+        };
+        if literal.starts_with(b"'") {
+            return false;
+        }
+        let whole = std::str::from_utf8(literal)
+            .ok()
+            .and_then(|number| {
+                number
+                    .strip_suffix("e0")
+                    .unwrap_or(number)
+                    .split('.')
+                    .next()
+            })
+            .and_then(|whole| whole.parse::<u64>().ok());
+        whole.is_none_or(|whole| {
+            if least {
+                whole == 0 || minus && [7, 15, 23, 31, 63].iter().any(|bits| whole == 1 << bits)
+            } else {
+                // 2155 is that of YEAR.
+                let bits = [7, 8, 15, 16, 23, 24, 31, 32, 63, 64];
+                !minus
+                    && (whole == 2155 || bits.iter().any(|bits| whole == u64::MAX >> (64 - bits)))
+            }
+        })
     }
 
     fn opens_query(&self, at: usize) -> bool {
@@ -522,6 +721,8 @@ impl<'a> Scan<'a> {
                     column.lax = column.lax.saturating_add(other.lax);
                     column.copies = column.copies.saturating_add(other.copies);
                     column.outer |= other.outer;
+                    column.tables |= other.tables;
+                    column.test |= other.test;
                 }
             }
             if at >= range.end {
@@ -544,10 +745,11 @@ impl<'a> Scan<'a> {
         }
         if !merged {
             self.nodes = self.nodes.max(whole.added);
+            self.keep(&mut whole.columns);
             for column in whole.columns.values_mut() {
                 column.read = 1;
                 if !filtered {
-                    *column = ONE;
+                    *column = column.kept();
                 }
             }
         }
@@ -594,6 +796,8 @@ impl<'a> Scan<'a> {
                             filter: column.read,
                             lax: column.read,
                             copies: 1,
+                            // Each read has its own tables.
+                            tables: if column.tables == 0 { 0 } else { Tables::MAX },
                             ..*column
                         };
                     }
@@ -612,6 +816,7 @@ impl<'a> Scan<'a> {
     }
 
     fn select(&mut self, range: Range<usize>) -> Relation<'a> {
+        let filtering = std::mem::replace(&mut self.filtering, false);
         let distinct = self.is(range.start + 1, b"DISTINCT");
         let mut at = range.start + 1 + usize::from(distinct);
         let mut clauses = vec![(Clause::Items, at..range.end)];
@@ -655,7 +860,7 @@ impl<'a> Scan<'a> {
                         (held.aggregate, held.subquery) = (false, false);
                         let (mut column, _) = self.expression(at..alias, &mut held);
                         if held.aggregate {
-                            column = ONE;
+                            column = Column { tables: 0, ..ONE };
                         }
                         apart |= held.aggregate || self.mysql && held.subquery;
                         items.push((name, self.source(at..alias), column));
@@ -665,7 +870,7 @@ impl<'a> Scan<'a> {
                 Clause::Filter => {
                     // A filter stops at the nullable side of an outer join, unless a strict test
                     // of that side makes it an inner join.
-                    let (filter, strict) = self.expression(range.clone(), &mut held);
+                    let (filter, strict) = self.filter(range.clone(), &mut held);
                     self.nodes = self.nodes.max(filter.lax);
                     held.reduced |= strict;
                     if filter.lax < filter.filter {
@@ -711,6 +916,7 @@ impl<'a> Scan<'a> {
             }
         }
         self.scope.truncate(outer);
+        self.filtering = filtering;
         self.windows = self.windows.max(held.windows);
         apart |= held.windows > 0 || has(Clause::Limit);
         if apart {
@@ -729,7 +935,7 @@ impl<'a> Scan<'a> {
             if has(Clause::Limit) || keys.is_some_and(|keys| !keys.contains(&source)) {
                 column = Column {
                     read: column.read,
-                    ..ONE
+                    ..column.kept()
                 };
             } else if held.reduced {
                 (column.lax, column.outer) = (column.filter, false);
@@ -739,8 +945,13 @@ impl<'a> Scan<'a> {
             }
             (name, column)
         });
+        let mut columns = columns.collect();
+        if apart {
+            self.keep(&mut columns);
+        }
         Relation {
-            columns: columns.collect(),
+            columns,
+            table: None,
             nodes: held.nodes,
             added: held.added,
             nesting: 1 + held.nesting,
@@ -750,23 +961,28 @@ impl<'a> Scan<'a> {
 
     /// The relations of a FROM clause, each under its alias, and the conditions of its JOINs.
     fn inputs(&mut self, range: Range<usize>, held: &mut Held<'a>) {
-        const JOINS: &[&[u8]] = &[b"JOIN", b"INNER", b"LEFT", b"RIGHT", b"FULL", b"CROSS"];
+        const ENDS: &[&[u8]] = &[
+            b"JOIN", b"INNER", b"LEFT", b"RIGHT", b"FULL", b"CROSS", b")",
+        ];
         let first = self.scope.len();
         let (mut side, mut inner) = (&b""[..], false);
         let mut at = range.start;
         while at < range.end {
             let relation = if self.kind(at) == Some(Kind::Name) {
-                if self.kind(at + 1) == Some(Kind::Dot) {
-                    at += 2;
-                    Rc::default()
-                } else {
-                    self.ctes.get(self.text(at)).cloned().unwrap_or_default()
+                let schema = self.kind(at + 1) == Some(Kind::Dot);
+                at += 2 * usize::from(schema);
+                match self.ctes.get(self.text(at)).filter(|_| !schema) {
+                    Some(relation) => relation.clone(),
+                    None => Rc::new(Relation {
+                        table: Some(self.table()),
+                        ..Relation::default()
+                    }),
                 }
             } else if self.opens_query(at) {
                 Rc::new(self.query(self.inside(at)))
             } else if self.is(at, b"ON") {
-                let end = self.find(at + 1..range.end, JOINS);
-                let (filter, strict) = self.expression(at + 1..end, held);
+                let end = self.find(at + 1..range.end, ENDS);
+                let (filter, strict) = self.filter(at + 1..end, held);
                 self.nodes = self.nodes.max(filter.filter);
                 // The strict condition of an inner join makes an outer join before it inner.
                 held.reduced |= inner && strict;
@@ -779,7 +995,12 @@ impl<'a> Scan<'a> {
                 if matches!(self.text(at), b"LEFT" | b"RIGHT" | b"FULL") {
                     side = self.text(at);
                 }
-                at = self.after(at);
+                // A refinement writes a JOIN in parentheses.
+                let list = matches!(
+                    self.kind(at.saturating_sub(1)),
+                    Some(Kind::Name | Kind::Call)
+                );
+                at = if list { self.after(at) } else { at + 1 };
                 continue;
             };
             held.nodes = held.nodes.saturating_add(relation.nodes);
@@ -801,6 +1022,21 @@ impl<'a> Scan<'a> {
         }
     }
 
+    /// The `expression` of a WHERE, a HAVING or an ON.
+    fn filter(&mut self, range: Range<usize>, held: &mut Held<'a>) -> (Column, bool) {
+        let filtering = std::mem::replace(&mut self.filtering, true);
+        let found = self.expression(range.clone(), held);
+        self.filtering = filtering;
+        // A Bool by itself, which is `<> 0`.
+        if self.kind(range.start) == Some(Kind::Name)
+            && self.operand(range.start) == range.end
+            && !found.0.test
+        {
+            (self.tests.iter_mut()).for_each(|tests| tests.uneven |= found.0.tables);
+        }
+        found
+    }
+
     /// The nodes of an expression: its column reads, operators and calls, but not its literals,
     /// as no server repeats a long list of them. As a filter, it is strict where it reads the
     /// nullable side of an outer join outside the parts that the server keeps lax, or where a
@@ -819,7 +1055,20 @@ impl<'a> Scan<'a> {
             lax: 0,
             copies: 1,
             outer: false,
+            tables: 0,
+            test: false,
         };
+        let group = |range: Range<usize>| Group {
+            range,
+            tables: 0,
+            points: 0,
+            test: false,
+            uneven: false,
+            filter: false,
+        };
+        let mut groups = vec![group(range.clone())];
+        // Where the operand of the last NOT ends.
+        let mut negated = range.start;
         let mut own = 0u64;
         let mut at = range.start;
         while at < range.end {
@@ -828,6 +1077,9 @@ impl<'a> Scan<'a> {
             }
             while terms.len() > 1 && terms.last().is_some_and(|(end, ..)| *end <= at) {
                 fold(&mut terms);
+            }
+            while groups.len() > 1 && groups.last().is_some_and(|group| group.range.end <= at) {
+                self.leave(&mut groups, &mut reads);
             }
             let whole = (range.end, 1, false, false);
             let (_, _, _, taken) = parts.last().copied().unwrap_or(whole);
@@ -854,24 +1106,97 @@ impl<'a> Scan<'a> {
             }
             let text = self.text(at);
             let mut next = at + 1;
+            let under = at < negated;
+            // The points of a test here, and whether it is no equality.
+            let test = match text {
+                b"=" | b"<=>" => Some((2, under)),
+                b"<>" => Some((2 * usize::from(under), !under)),
+                b"<" | b"<=" | b">" | b">=" => {
+                    let folds = (groups.last())
+                        .is_some_and(|group| self.folds(at, group.range.clone(), under));
+                    Some((1 + usize::from(folds), true))
+                }
+                b"IS" => {
+                    // IS NOT NULL is IS NULL under a NOT.
+                    let null = self.is(next, b"NULL");
+                    Some((2 * usize::from(null || under), under || !null))
+                }
+                b"IN" => Some((2, !self.opens_query(next))),
+                b"LIKE" => Some((2, true)),
+                // Not that of a window's frame.
+                b"BETWEEN" if !matches!(self.text(at.saturating_sub(1)), b"ROWS" | b"RANGE") => {
+                    Some((2, true))
+                }
+                b"OR" => Some((0, true)),
+                b"AND" if under => Some((0, true)),
+                _ => None,
+            };
+            if let Some(group) = groups.last_mut() {
+                if let Some((points, uneven)) = test {
+                    group.points += points;
+                    group.test = true;
+                    group.uneven |= uneven;
+                }
+                group.uneven |= under && text == b"NOT";
+            }
+            match text {
+                b"NOT" => negated = negated.max(self.operand(next)),
+                b"(" if !self.opens_query(at) => groups.push(group(next..self.after(at))),
+                _ => {}
+            }
             let nodes = match self.kind(at) {
                 Some(Kind::Name) => {
-                    let found = if self.kind(next) == Some(Kind::Dot) {
+                    let mut scope = self.scope.iter().enumerate().rev();
+                    let (found, stored) = if self.kind(next) == Some(Kind::Dot) {
                         next = at + 3;
                         let column = self.text(at + 2);
-                        (self.scope.iter().enumerate().rev())
-                            .find(|(_, (name, ..))| *name == text)
-                            .and_then(|(index, (_, relation, outer))| {
-                                Some((index, *relation.columns.get(column)?, *outer))
-                            })
+                        let read = scope.find(|(_, (name, ..))| *name == text);
+                        (
+                            read.and_then(|(index, (_, relation, outer))| {
+                                Some((index, relation.column(column, *outer)?, *outer))
+                            }),
+                            read.and_then(|(_, (_, relation, _))| relation.table),
+                        )
                     } else {
-                        (self.scope.iter().enumerate().rev()).find_map(
-                            |(index, (_, relation, outer))| {
-                                Some((index, *relation.columns.get(text)?, *outer))
+                        (
+                            scope.find_map(|(index, (_, relation, outer))| {
+                                Some((index, relation.column(text, *outer)?, *outer))
+                            }),
+                            match &self.scope[..] {
+                                [(_, relation, _)] => relation.table,
+                                _ => None,
                             },
                         )
                     };
-                    let (index, column, outer) = found.unwrap_or((usize::MAX, ONE, false));
+                    let one = Column {
+                        tables: stored.unwrap_or(Tables::MAX),
+                        ..ONE
+                    };
+                    let (index, column, outer) = found.unwrap_or((usize::MAX, one, false));
+                    self.read |= column.tables;
+                    reads.test |= column.test;
+                    self.deep |= self.filtering && column.test;
+                    let logic = |at: usize| matches!(self.text(at), b"AND" | b"OR");
+                    let ends = |at: usize| at == range.end || logic(at) || self.is(at, b")");
+                    let first = at == range.start || self.is(at - 1, b"(");
+                    let call = at > range.start + 1 && self.kind(at - 2) == Some(Kind::Call);
+                    let joined = !first && logic(at - 1) || logic(next);
+                    let inside = at > range.start && first && !call && self.is(next, b")");
+                    if let Some(group) = groups.last_mut() {
+                        group.tables |= column.tables;
+                        group.uneven |= column.test && under;
+                        if column.test || !ends(next) {
+                        } else if !first && self.is(at - 1, b"NOT") {
+                            // A Bool under a NOT is `= 0`.
+                            group.points += 2;
+                            group.test = true;
+                        } else if (first || logic(at - 1)) && (joined || inside) {
+                            // A Bool by itself is `<> 0`, and `= 0` in the operand of a NOT.
+                            group.points += 2 * usize::from(under);
+                            group.test = true;
+                            group.uneven = true;
+                        }
+                    }
                     // A filter that is not strict stops at the nullable side of an outer join.
                     let loose = if outer { column.read } else { column.lax };
                     if !lax && (outer || column.outer) {
@@ -894,7 +1219,24 @@ impl<'a> Scan<'a> {
                 Some(Kind::Open) if self.opens_query(at) => {
                     let (scope, nonnull) = (self.scope.len(), self.nonnull);
                     self.nonnull = usize::MAX;
+                    let (before, stored) = (std::mem::take(&mut self.read), self.stored);
                     let query = self.query(self.inside(at));
+                    // What it reads of the tables around it, and what an IN compares.
+                    let around = 1u128
+                        .checked_shl(stored)
+                        .map_or(Tables::MAX, |next| next - 1);
+                    if let Some(group) = groups.last_mut() {
+                        group.tables |= self.read & around;
+                        if self.is(at.saturating_sub(1), b"IN")
+                            && let Some(first) = query.columns.values().next()
+                        {
+                            group.tables |= first.tables;
+                            group.filter = true;
+                            reads.test |= first.test;
+                            self.deep |= first.test;
+                        }
+                    }
+                    self.read |= before;
                     // The server joins it in, so that its strict test of a nullable side here
                     // makes that join inner, but NOT EXISTS and NOT IN keep the rows without one.
                     let anti = at > 1
@@ -947,6 +1289,9 @@ impl<'a> Scan<'a> {
         }
         while terms.len() > 1 {
             fold(&mut terms);
+        }
+        while !groups.is_empty() {
+            self.leave(&mut groups, &mut reads);
         }
         let strict = terms
             .first()
