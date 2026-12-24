@@ -26,11 +26,13 @@ use crate::sql::joins::{
 };
 use crate::sql::mysql_ctes::{Ctes, map_fields};
 use crate::sql::mysql_expressions::{
-    _is_integer_division, canonical_key, has_inexact_float_arithmetic, hold_numbers, hold_times,
-    is_double_key, is_mysql_double, mysql_float_fields, mysql_rounded_float_fields, output_sql,
-    render_mysql_aggregate_window_call, render_mysql_expression, render_mysql_window_call,
-    render_mysql_window_components, types_times, with_reader,
+    _is_integer_division, canonical_key, has_inexact_float_arithmetic, hold_numbers,
+    hold_outer_join, hold_times, holds_outer_join, is_double_key, is_mysql_double,
+    mysql_float_fields, mysql_rounded_float_fields, output_sql, render_mysql_aggregate_window_call,
+    render_mysql_expression, render_mysql_window_call, render_mysql_window_components, types_times,
+    with_reader,
 };
+use crate::sql::mysql_guards::{has_outer_join, keep_groups};
 use crate::sql::mysql_laterals::COPIES;
 use crate::sql::mysql_render::{
     MYSQL_ALIAS_MAX_CHARACTERS, MYSQL_IDENTIFIER_MAX_CHARACTERS, mysql_error, quote,
@@ -64,8 +66,9 @@ pub const _MAX_FULL_JOINS: usize = 8;
 /// A relation output: its relation and name.
 pub type OutputKey = (Arc<SymbolId>, String);
 
-/// The identity of a relation that a CTE writes, `nullable` and `types_times`.
-type CteKey = (usize, bool, bool);
+/// The identity of a relation that a CTE writes, `nullable`, `types_times` and whether its statement
+/// has an outer JOIN.
+type CteKey = (usize, bool, bool, bool);
 
 /// py: `sql/mysql_relations.py:87`: what one MySQL emission decides once, for each statement
 /// it renders.
@@ -451,6 +454,7 @@ fn relation_sql(
         let found = _relation_dependencies(relation, relations).map_err(as_mysql)?;
         let statement: Vec<_> = found.iter().chain([relation]).collect();
         hold_times(&statement);
+        hold_outer_join(false);
         match emission.facts.statement(&statement, sources, relations) {
             Ok(relations) => dependencies = relations,
             Err(facts) => {
@@ -461,6 +465,7 @@ fn relation_sql(
                 );
             }
         }
+        hold_outer_join(has_outer_join(&dependencies));
         written = dependencies.pop().unwrap_or(written);
     }
     let relation = &written;
@@ -566,7 +571,7 @@ fn relation_sql(
     if grouped && relation.distinct.is_none() {
         validate_grouped_relation(relation, &MYSQL)?;
     }
-    let mut relation = read_group_keys(relation, emission);
+    let mut relation = read_group_keys(&keep_groups(relation), emission);
     let named_decision = decide_named_window_lowering(&relation, WindowTargetDialect::Mysql)?;
     if let Some(decision) = &named_decision
         && decision.strategy == NamedWindowLoweringStrategy::NotLowerable
@@ -784,7 +789,7 @@ fn read_group_keys(relation: &Arc<RelationIR>, emission: &MySqlEmission) -> Arc<
 
 /// An expression over groups with each of `keys` in it read by MIN, or a Float outside a HAVING
 /// by ANY_VALUE.
-fn read_keys(expression: &ExpressionIR, keys: &[&ExpressionIR], having: bool) -> ExpressionIR {
+pub fn read_keys(expression: &ExpressionIR, keys: &[&ExpressionIR], having: bool) -> ExpressionIR {
     let is_key = keys.iter().any(|key| match (key, expression) {
         (ExpressionIR::FieldRefIR(key), ExpressionIR::FieldRefIR(field)) => {
             key.field == field.field
@@ -1090,6 +1095,7 @@ pub fn _cte_sql(
         Arc::as_ptr(relation).addr(),
         emission.nullable,
         types_times(),
+        holds_outer_join(),
     );
     let (sql, refused) = match emission.ctes.get(&key) {
         Some((_, sql, refused)) => {

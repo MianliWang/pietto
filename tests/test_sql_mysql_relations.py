@@ -1279,19 +1279,21 @@ def test_a_group_key_that_mysql_reads_by_min_counts_as_a_min(
         ("trim(m.email) is not None", False),
         ('m.email == "a" or m.age > 1', False),
         ('upper("a") == m.email', False),
-        ('lower(m.email) != "z"', True),
-        ("upper(m.email) is not None", True),
-        ('trim(upper(m.email)) != "z"', True),
+        ('lower(m.email) != "z"', False),
+        ("upper(m.email) is not None", False),
+        ('trim(upper(m.email)) != "z"', False),
         ('lpad(m.email, 1, "x") != "z"', True),
         ('coalesce(m.email, m.label) != "z"', True),
         ('nullif(m.email, "a") != "z"', True),
         ('(m.email if users.age > 1 else m.label) != "z"', True),
         ("round(m.score) < 9.0", True),
         ("m.age / 2 < 9", False),
-        ("m.age / users.age < 9", True),
-        ("m.age % users.age < 9", True),
-        ("m.score / 2.0 < 9.0", True),
-        ('m.email == "a" or upper(m.label) == "b"', True),
+        # What Pietto makes fail in them stands outside every CASE.
+        ("m.age / users.age < 9", False),
+        ("m.age % users.age < 9", False),
+        ("m.score / 2.0 < 9.0", False),
+        ("m.score * 2.0 < 9.0", False),
+        ('m.email == "a" or upper(m.label) == "b"', False),
     ],
 )
 def test_mysql_joins_as_inner_only_by_a_condition_without_a_choice(
@@ -1317,20 +1319,31 @@ def test_mysql_joins_as_inner_only_by_a_condition_without_a_choice(
 
 @pytest.mark.parametrize("place", ("where", "inner join t on t.age == users.age and"))
 @pytest.mark.parametrize(
-    ("condition", "limited"),
+    ("condition", "sql"),
     [
-        ("m.code == users.age", False),
-        ("m.code < users.age", False),
-        ("m.code != 3", False),
-        ("m.code != users.age", True),
-        ("not (m.code == users.age)", True),
+        (
+            "m.code == users.age",
+            "{m}.`code` = {u}.`age` AND (({m}.`code` = {u}.`age`) + 0)",
+        ),
+        ("m.code < users.age", "{m}.`code` < {u}.`age`"),
+        ("m.code != 3", "{m}.`code` <> 3"),
+        ("m.code != users.age", "(({m}.`code` <> {u}.`age`) + 0)"),
+        ("not (m.code == 1.5)", "NOT ({m}.`code` = 1.5 AND (({m}.`code` = 1.5) + 0))"),
+        (
+            "m.code == 1.5 or m.age > 1",
+            "({m}.`code` = 1.5 AND (({m}.`code` = 1.5) + 0)) OR ({m}.`age` > 1)",
+        ),
+        (
+            "1.5 <= m.code <= 1.5",
+            "{m}.`code` BETWEEN 1.5 AND 1.5 AND (({m}.`code` BETWEEN 1.5 AND 1.5) + 0)",
+        ),
     ],
 )
-def test_mysql_joins_as_inner_by_a_test_of_an_any_field_outside_a_coalesce(
-    tmp_path: Path, place: str, condition: str, limited: bool
+def test_mysql_joins_as_inner_by_a_test_of_an_any_field(
+    tmp_path: Path, place: str, condition: str, sql: str
 ) -> None:
-    """The second test of an `Any` field stands in a COALESCE, which hides from MySQL that
-    it is NULL without the row: only the first test of a `==` shows that."""
+    """The second test of an `Any` field is a sum beside an outer JOIN: a COALESCE hides from
+    MySQL that it is NULL without the row."""
     third = "" if place == "where" else "    let t = users\n"
     source = (
         SOURCE.replace("    age: Int\n", "    age: Int\n    code: Any | None\n")
@@ -1340,7 +1353,9 @@ def test_mysql_joins_as_inner_by_a_test_of_an_any_field_outside_a_coalesce(
     run = cli_public.emit_sql(tmp_path, source, "mysql", "--format", "json")
 
     assert run.code == 0, run.json
-    assert (EVERY_ROW in run.json["artifacts"][-1]["sql"]) == limited
+    text = run.json["artifacts"][-1]["sql"]
+    assert sql.format(m="`m`", u="`users`") in text
+    assert EVERY_ROW not in text
 
 
 @pytest.mark.parametrize("place", ("where", "inner join t on t.age == users.age and"))
@@ -1387,14 +1402,14 @@ def test_mysql_joins_as_inner_by_a_checked_decimal(
             for column, limited in (
                 ("marked.email", False),
                 ("trim(marked.email)", False),
-                ("marked.low", True),
-                ("trim(upper(marked.email))", True),
+                ("marked.low", False),
+                ("trim(upper(marked.email))", False),
                 ("coalesce(marked.email, marked.email)", True),
                 ('nullif(marked.email, "a")', True),
                 ('lpad(marked.email, 3, "x")', True),
                 ("concat(marked.low, marked.label)", False),
                 ("concat(marked.low, users.email)", False),
-                ("concat(marked.low, upper(users.email))", True),
+                ("concat(marked.low, upper(users.email))", False),
             )
         ),
         ("marked.email", 'm.x != "z" or m.x == "a"', False),
@@ -1433,10 +1448,11 @@ def test_mysql_joins_as_inner_only_by_a_column_that_one_table_makes_none(
     ("column", "limited"),
     [
         ("m.email", False),
-        ("m.low", True),
-        ("lower(m.email)", True),
+        ("m.low", False),
+        ("lower(m.email)", False),
         ("concat(m.low, m.label)", False),
-        ("concat(m.low, users.email)", True),
+        ("concat(m.low, users.email)", False),
+        ('coalesce(m.low, "a")', True),
     ],
 )
 def test_mysql_joins_as_inner_below_only_by_the_row_left_out(
@@ -2013,6 +2029,731 @@ def test_mysql_keeps_a_relation_whose_any_reads_a_constant_through_a_full_join(
         assert ("`__pietto_full`.`__pietto_full_1` = " in body) == (join == "full")
         assert sql.count(f"(\n{body}\nLIMIT 18446744073709551615\n)") == copies
         assert ("JOIN `flagged`" in sql) == (copies == 0)
+
+
+ROWS = (
+    "shape Row:\n    id: Int\n    a: Int | None\n    b: Int | None\n    x: Float\n"
+    "    k: Text\n    d: Date\n    p: Bool\n    c: Decimal(12, 2)\n"
+    'source rows: Row = mysql.table("app.rows")\n'
+)
+READER = "table q:\n    from g\n    where v > 5\n    select id\n"
+
+
+def _read(directory: Path, relations: str) -> str:
+    run = cli_public.emit_sql(directory, ROWS + relations, "mysql", "--format", "json")
+    assert run.code == 0, run.json
+    (sql,) = (item["sql"] for item in run.json["artifacts"] if item["name"] == "q")
+    return sql
+
+
+def _guard(sql: str) -> str:
+    """The guard around the output `v` of `g`: its tests and its values."""
+    form = r"^    (?:CASE WHEN (.*) ELSE NULL END|IF\((.*)\)) AS `v`"
+    ((case, choice),) = re.findall(form, sql, re.MULTILINE)
+    return case or choice
+
+
+@pytest.mark.parametrize(
+    ("value", "fails"),
+    [("a / b", True), ("a % b", True), ("x / x", True), ("x * x", True)]
+    + [("coalesce(a / b, 0)", True), ("a / b + a", True)]
+    + [('len(lpad(k, b, "0"))', True), ("year(add_months(d, b))", True)]
+    + [("a / 3", False), ("a % 3", False), ("coalesce(a, b)", False)]
+    + [('len(lpad(k, 9, "0"))', False), ("len(upper(k))", False)]
+    # MySQL alone fails these.
+    + [("a + b", False), ("a - b", False), ("a * b", False), ("x + x", False)]
+    + [("-a", False), ("abs(a)", False), ("a / -1", False)],
+)
+def test_mysql_computes_a_tested_value_only_for_the_rows_of_its_relation(
+    tmp_path: Path, value: str, fails: bool
+) -> None:
+    """MySQL merges `g` and tests `v > 5` before the WHERE of `g`."""
+    relation = f"table g:\n    from rows\n    where p\n    select id, v = {value}\n"
+    sql = _read(tmp_path, relation + READER)
+    plain = _read(tmp_path, relation + READER.replace("where v > 5", "where id > 5"))
+    assert "CASE WHEN `p` THEN" not in plain
+    if fails:
+        assert _guard(sql).startswith("`p` THEN ")
+        assert sql.count("CASE WHEN `p` THEN") == 1
+    else:
+        assert sql == plain.replace("WHERE `id` > 5", "WHERE `v` > 5")
+
+
+CHECKED = (
+    "CASE WHEN `b` = 0 AND `a` IS NOT NULL THEN CAST(9223372036854775807 AS SIGNED)"
+    " + CAST(5 AS SIGNED) ELSE `a` DIV CAST(`b` AS DECIMAL(65, 0)) END"
+)
+NO_ZERO = "table f:\n    from rows\n    where b != 0\n    select id, b\n"
+ON_FILTER = (
+    "table g:\n    from rows\n    let o = rows\n"
+    "    inner join o on o.id == rows.id and o.b != 0\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("relations", "tests"),
+    [
+        # The filter stands in the relation of the value, in one below it, or in one above.
+        (
+            "table g:\n    from rows\n    where b != 0\n    select id, v = a / b\n",
+            "(`b` <> 0)",
+        ),
+        (
+            "table f:\n    from rows\n    where b != 0\n    select id, a, c = b\n"
+            "table g:\n    from f\n    where a != 1\n    select id, v = a / c\n",
+            "(`__pietto_kept` AND (`a` <> 1))",
+        ),
+        (
+            "table f:\n    from rows\n    select id, b, w = a / b\n"
+            "table g:\n    from f\n    where b != 0\n    select id, v = w\n",
+            "(`b` <> 0)",
+        ),
+        # An output that tells nothing new keeps its text: the filter tests the value itself.
+        (
+            "table f:\n    from rows\n    where b != 0\n    select id, b, w = a / b\n"
+            "table g:\n    from f\n    where w is not None and b != 3\n    select id, v = w\n",
+            "(`b` <> 3)",
+        ),
+        # Nor does a test that can fail follow without the one before it.
+        (
+            "table f:\n    from rows\n    select id, a, b, w = a / b\n"
+            "table f2:\n    from f\n    select id, a, b, w = w + 1\n"
+            "table g:\n    from f2\n    where w > 0 and a % b > 1 and b != 3\n"
+            "    select id, v = w\n",
+            "(`b` <> 3)",
+        ),
+        # What an ON tests of one input counts, a key does not.
+        (
+            "table g:\n    from rows\n    let o = rows\n"
+            "    inner join o on o.id == rows.id and o.b != 0\n    select rows.id, v = rows.a / o.b\n",
+            "(`o`.`b` <> 0)",
+        ),
+        # An outer JOIN after it leaves such a row there, or leaves the row of `o` out.
+        (
+            f"{ON_FILTER}    let r = rows\n    left join r on r.id == o.a\n"
+            "    select rows.id, v = rows.a / o.b\n",
+            "(`o`.`b` <> 0)",
+        ),
+        (
+            f"{ON_FILTER}    let r = rows\n    right join r on r.id == o.a\n"
+            "    select r.id, v = r.a / o.b\n",
+            "((`o`.`id` IS NULL) OR (`o`.`b` <> 0))",
+        ),
+        # The ON of an outer JOIN tests the input that it leaves out, and no other.
+        (
+            "table g:\n    from rows\n    let o = rows\n"
+            "    left join o on o.id == rows.id and o.b != 0 and rows.a != 1\n"
+            "    select rows.id, v = rows.a / o.b\n",
+            "((`o`.`id` IS NULL) OR (`o`.`b` <> 0))",
+        ),
+        (
+            "table g:\n    from rows\n    let o = rows\n"
+            "    right join o on o.id == rows.id and rows.b != 0 and o.a != 1\n"
+            "    select o.id, v = o.a / rows.b\n",
+            "((`rows`.`id` IS NULL) OR (`rows`.`b` <> 0))",
+        ),
+        # The second JOIN tests a row that the third leaves out, as the first could.
+        (
+            "table g:\n    from rows\n    let r = rows\n    let o = rows\n    let s = rows\n"
+            "    left join r on r.id == rows.id\n"
+            "    inner join o on o.id == rows.id and r.b != 0\n"
+            "    right join s on s.id == o.a\n"
+            "    select s.id, v = s.a / coalesce(r.b, 1)\n",
+            "((`__pietto_chain`.`__pietto_chain_1` IS NULL)"
+            " OR (`__pietto_chain`.`__pietto_chain_0` <> 0))",
+        ),
+        # Only the ON of the FULL JOIN itself is left as it is.
+        (
+            "table g:\n    from rows\n    let o = rows\n    let s = rows\n"
+            "    full join s on s.id == rows.id\n"
+            "    inner join o on o.id == rows.id and o.b != 0\n"
+            "    select rows.id, v = o.a / o.b\n",
+            "(`o`.`b` <> 0)",
+        ),
+        (
+            f"{ON_FILTER}    let s = rows\n    full join s on s.id == o.id\n"
+            "    select s.id, v = s.a / coalesce(o.b, 1)\n",
+            "((`__pietto_full`.`__pietto_full_3` IS NULL)"
+            " OR (`__pietto_full`.`__pietto_full_2` <> 0))",
+        ),
+        # The JOIN can leave out a row of `f`: MySQL has NULL in `id` there, and else no NULL.
+        (
+            f"{NO_ZERO}table g:\n    from rows\n    let r = f\n"
+            "    left join r on r.id == rows.id\n    where r.b is not None\n"
+            "    select rows.id, v = rows.a / r.b\n",
+            "(((`r`.`id` IS NULL) OR `r`.`__pietto_kept`) AND (`r`.`b` IS NOT NULL))",
+        ),
+        (
+            f"{NO_ZERO}table f2:\n    from rows\n    let r = f\n"
+            "    left join r on r.id == rows.id\n    select rows.id, rows.a, r.b\n"
+            "table g:\n    from f2\n    select id, v = a / b\n",
+            "`__pietto_kept`",
+        ),
+        # Where each column can be NULL, a row reads as one left out if all of them are.
+        (
+            "table f:\n    from rows\n    where b != 0\n    select a, b\n"
+            "table g:\n    from rows\n    let r = f\n    left join r on r.a == rows.a\n"
+            "    select rows.id, v = rows.a / coalesce(r.b, 0)\n",
+            "(((`r`.`a` IS NULL) AND (`r`.`b` IS NULL)) OR `r`.`__pietto_kept`)",
+        ),
+        # MySQL goes on after a NULL and an AND, but not after a NULL test of a CASE.
+        (
+            "table g:\n    from rows\n    where a < 5 and a / b < 9\n    select id, v = a % b\n",
+            f"(CASE WHEN (`a` < 5) THEN (({CHECKED}) < 9) ELSE NULL END)",
+        ),
+        # For its zero the WHERE itself fails, which NULL would hide.
+        (
+            "table g:\n    from rows\n    where a / b > 2\n    select id, v = a % b\n",
+            f"(({CHECKED}) > 2)",
+        ),
+        # It fails only for a row that the filters before it keep, also in the guard of a column
+        # that the relation passes on.
+        (
+            "table f:\n    from rows\n    where b != 0\n    select id, a, b, w = a % b\n"
+            "table g:\n    from f\n    where a / b > 2\n    select id, v = w\n",
+            f"(CASE WHEN `__pietto_kept` THEN (({CHECKED}) > 2) ELSE NULL END)",
+        ),
+        # A relation read is not written again.
+        (
+            "table g:\n    from rows\n    where any(o.id == rows.a for o in rows) and b != 0\n"
+            "    select id, v = a / b\n",
+            "(`b` <> 0)",
+        ),
+    ],
+)
+def test_mysql_tests_what_a_relation_keeps_before_its_values(
+    tmp_path: Path, relations: str, tests: str
+) -> None:
+    """Where a JOIN can leave out a row, the guard is no CASE, which would hide that."""
+    first = f"{tests} THEN (CASE WHEN "
+    if re.search("(left|right|full) join", relations):
+        first = f"{tests[1:-1] if tests.startswith('(') else tests}, IF("
+    elif "v = w" in relations:
+        first = f"{tests} THEN `w`"
+    assert _guard(_read(tmp_path, relations + READER)).startswith(first)
+
+
+@pytest.mark.parametrize(
+    ("join", "test", "value", "guarded"),
+    [
+        ("left", "o.b != 0", "rows.a / o.b", True),
+        ("left", "o.b != 0", "rows.a / rows.b", False),
+        ("left", "rows.b != 0", "rows.a / rows.b", False),
+        ("right", "rows.b != 0", "o.a / rows.b", True),
+        ("right", "rows.b != 0", "o.a / o.b", False),
+        ("right", "o.b != 0", "o.a / o.b", False),
+    ],
+)
+def test_mysql_tests_what_an_outer_join_leaves_out_for_its_values(
+    tmp_path: Path, join: str, test: str, value: str, guarded: bool
+) -> None:
+    """The JOIN shows each row of its other input, whatever its ON tests, and a value of one
+    table asks nothing of the other."""
+    relation = (
+        f"table g:\n    from rows\n    let o = rows\n    {join} join o on o.id == rows.id"
+        f" and {test}\n    select rows.id, v = {value}\n"
+    )
+    sql = _read(tmp_path, relation + READER)
+    assert ("    IF((`" in sql and " IS NULL) OR (`" in sql) is guarded
+    assert "CASE" not in sql
+
+
+@pytest.mark.parametrize(
+    "reader",
+    [
+        "    from g\n    where v * 2 > 5\n    select id\n",
+        "    from rows\n    let r = g\n    inner join r on r.v == rows.a\n    select rows.id\n",
+        "    from rows\n    where any(r.v == rows.a for r in g)\n    select id\n",
+        "    from rows\n    select id, seen = any(r.v == rows.a for r in g)\n",
+    ],
+)
+def test_mysql_guards_a_value_for_each_condition_that_reads_it(
+    tmp_path: Path, reader: str
+) -> None:
+    relation = "table g:\n    from rows\n    where b != 0\n    select id, v = a / b\n"
+    sql = _read(tmp_path, f"{relation}table q:\n{reader}")
+    assert _guard(sql).startswith("(`b` <> 0) THEN (")
+
+
+@pytest.mark.parametrize("join", ["inner", "left", "right"])
+def test_mysql_guards_a_value_in_the_on_of_a_join_before_a_full_join(
+    tmp_path: Path, join: str
+) -> None:
+    """Both halves of the FULL JOIN have the ON of the JOIN before it."""
+    relations = (
+        "table g:\n    from rows\n    where b != 0\n    select id, a, b\n"
+        "table q:\n    from rows\n    let r = g\n    let s = rows\n"
+        f"    {join} join r on r.id == rows.id and r.a / r.b > 5\n"
+        "    full join s on s.id == rows.id\n    select rows.id, i = r.id, o = s.id\n"
+    )
+    sql = _read(tmp_path, relations)
+    guard = "IF(`r`.`__pietto_kept`, IF(`r`.`b` = 0 AND `r`.`a` IS NOT NULL, "
+    assert sql.count(f"AND ({guard}") == 2
+    assert sql.count(", `r`.`a` * 0 + `r`.`b` * 0) > 5)") == 2
+
+
+@pytest.mark.parametrize("later", ["inner", "left", "right", "full", "cross"])
+@pytest.mark.parametrize("filtered", [False, True])
+def test_mysql_asks_in_an_on_only_what_is_joined_before_it(
+    tmp_path: Path, later: str, filtered: bool
+) -> None:
+    """The ON computes a value of `r`; `s`, whose rows a filter removes too, comes after it."""
+    on = "" if later == "cross" else " on s.id == r.id"
+    relations = (
+        "table g:\n    from rows\n    where b != 0\n    select id, a, b\n"
+        f"table q:\n    from rows\n    let r = {'g' if filtered else 'rows'}\n    let s = g\n"
+        "    inner join r on r.id == rows.id and r.a / r.b == 2\n"
+        f"    {later} join s{on}\n    select rows.id, i = r.id, o = s.id\n"
+    )
+    sql = _read(tmp_path, relations)
+    assert "`s`.`__pietto_kept`" not in sql
+    assert ("`r`.`__pietto_kept`" in sql) is filtered
+    assert ("CASE" in sql) is (later in {"inner", "cross"})
+
+
+@pytest.mark.parametrize("join", ["inner", "left", "right", "full", "cross"])
+@pytest.mark.parametrize("above", [False, True])
+def test_mysql_asks_nothing_of_a_table_that_a_value_does_not_read(
+    tmp_path: Path, join: str, above: bool
+) -> None:
+    """MySQL tests the value of `rows` before it joins the filtered relation, not after."""
+    on = "" if join == "cross" else " on r.id == rows.id"
+    where = "    where a / b == 5\n" if above else "    where rows.a / rows.b == 5\n"
+    joined = (
+        "    from rows\n    let r = g\n"
+        f"    {join} join r{on}\n    let s = rows\n    inner join s on s.id == rows.id and s.a != 3\n"
+    )
+    shown = "    select id = rows.id, a = rows.a, b = rows.b, i = r.id\n"
+    relations = "table g:\n    from rows\n    where b != 0\n    select id, a, b\n" + (
+        f"table j:\n{joined}{shown}table q:\n    from j\n{where}    select id, i\n"
+        if above
+        else f"table q:\n{joined}{where}{shown}"
+    )
+    sql = _read(tmp_path, relations)
+    assert "__pietto_kept" not in sql
+    assert sql.count(" DIV ") == 1
+
+
+def test_mysql_tells_of_no_more_sets_of_tables_than_a_join_can_have(
+    tmp_path: Path,
+) -> None:
+    """Relations that each join the last one to itself doubled them: sixteen took hours."""
+    relations = (
+        "table r0:\n    from rows\n    where b != 0\n    select id, a, v = a / b\n"
+    )
+    for i in range(16):
+        relations += (
+            f"table r{i + 1}:\n    from r{i}\n    let o = r{i}\n"
+            f"    inner join o on o.id == r{i}.id\n    where r{i}.a > {i}\n"
+            f"    select r{i}.id, r{i}.a, v = o.v\n"
+        )
+    run = cli_public.emit_sql(tmp_path, ROWS + relations, "mysql", "--format", "json")
+    assert {item["code"] for item in run.json["diagnostics"]} >= {"PIE-B1000"}
+
+
+def test_mysql_has_a_column_without_failures_for_a_guard_above_it(
+    tmp_path: Path,
+) -> None:
+    """The second value of a guard fails for no row, so it reads no column that can fail."""
+    source = (
+        "table g:\n    from rows\n    where b != 0\n    select id, a, b\n"
+        "table h:\n    from g\n    select id, a, w = a / b, __pietto_bare = k2\n"
+        "table q:\n    from rows\n    let r = h\n    {} join r on r.id == rows.id\n"
+        "    where r.w / r.a > 5\n    select rows.id\n"
+    ).replace(", b\ntable h", ", b, k2 = k\ntable h")
+    sql = _read(tmp_path, source.format("left"))
+    assert "    `a` * 0 + `b` * 0 AS `__pietto_bare2`\n" in sql
+    assert ", `r`.`__pietto_bare2` * 0 + `r`.`a` * 0) > 5" in sql
+    assert "__pietto_bare2" not in _read(tmp_path, source.format("inner"))
+
+
+BEHIND_A_LEFT_JOIN = (
+    "table g:\n    from rows\n    where p\n    select id, x, v = {}\n"
+    "table q:\n    from rows\n    let r = g\n    left join r on r.id == rows.id\n"
+    "    where {}\n    select rows.id\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("value", "test", "other"),
+    [
+        ("add_months(d, b)", "> r.d", "DATE_ADD(`d`, INTERVAL `b` * 0 MONTH)"),
+        (
+            "year(add_months(d, a - b))",
+            "> 5",
+            "CAST(YEAR(DATE_ADD(`d`, INTERVAL (`a` * 0 + `b` * 0) * 0 MONTH)) AS SIGNED)",
+        ),
+        ('lpad(k, a - b, "0")', '!= "a"', "LEFT(`k`, (`a` * 0 + `b` * 0) * 0)"),
+        # The least Int has no opposite, no absolute value and no quotient by -1.
+        ("a / b", "> 5", "`a` * 0 + `b` * 0"),
+        ("-a % b", "> 5", "(`a` * 0) * 0 + `b` * 0"),
+        ("abs(a) / b", "> 5", "ABS(`a` * 0) * 0 + `b` * 0"),
+        ("x / x / x", "> 1.0", "(`x` * 0 + `x` * 0) * 0 + `x` * 0"),
+        (
+            "c * c * c * c",
+            "> 1.0",
+            "CAST((((`c` * `c`) * `c`) * `c`) * 0 AS DECIMAL(38, 8))",
+        ),
+    ],
+)
+def test_mysql_has_no_warning_for_a_row_that_a_filter_removes(
+    tmp_path: Path, value: str, test: str, other: str
+) -> None:
+    """`mysql_rows` refuses a result with a warning, which MySQL gives of a value past its
+    type. The second value of a guard computes with zeros, so that nothing in it can fail."""
+    sql = _read(tmp_path, BEHIND_A_LEFT_JOIN.format(f"{value}, d", f"r.v {test}"))
+    assert re.search(rf", {re.escape(other)}\)( AS DECIMAL\(38, 8\)\))? AS `v`", sql)
+
+
+@pytest.mark.parametrize("join", ["", "    left join r on r.id == {}.id\n"])
+@pytest.mark.parametrize("middle", [False, True])
+def test_mysql_hides_no_failure_of_a_filter(
+    tmp_path: Path, join: str, middle: bool
+) -> None:
+    """MySQL tests the last condition first: were the quotient of the first filter NULL in the
+    guard, it would drop the row for which that filter fails."""
+    let = "    let r = rows\n" if join else ""
+    first = f"    from rows\n{let}{join.format('rows')}    where rows.a / rows.b > 1\n"
+    relations = "table g:\n" + first + "    select rows.id, a = rows.a, b = rows.b\n"
+    if middle:
+        relations += "table h:\n    from g\n    where a != 9\n    select id, a, b\n"
+    relations += "table q:\n    from {0}\n    where a % b < 100\n    select id\n"
+    sql = _read(tmp_path, relations.format("h" if middle else "g"))
+    # The filter, what the relation keeps by it, and the value that it guards.
+    assert sql.count("CAST(9223372036854775807 AS SIGNED) + CAST(5 AS SIGNED)") == 3
+
+
+def test_mysql_reads_no_relation_in_the_second_value_of_a_guard(tmp_path: Path) -> None:
+    """An `any` has a value for a row left out as well, and MySQL would run it again."""
+    value = "a / (b if any(o.id == rows.a for o in rows) else 1), d"
+    sql = _read(tmp_path, BEHIND_A_LEFT_JOIN.format(value, "r.v > 5"))
+    assert "`a` * 0 + (CASE WHEN NULL THEN `b` ELSE 1 END) * 0) AS `v`" in sql
+
+
+def test_mysql_guards_nothing_in_the_test_of_a_guard(tmp_path: Path) -> None:
+    """The tests before it have held where it is computed."""
+    relations = (
+        "table f:\n    from rows\n    where b != 0\n    select id, a, b, k\n"
+        "table g:\n    from f\n    where a / b > 2\n    select id, v = a % b\n"
+    )
+    guard = _guard(_read(tmp_path, relations + READER))
+    assert guard.startswith(f"(CASE WHEN `__pietto_kept` THEN (({CHECKED}) > 2) ELSE")
+    assert guard.count("`__pietto_kept`") == 1
+
+
+@pytest.mark.parametrize(
+    "value", ["r.v / r.x", "r.x * r.v", "coalesce(r.v, 1.0) / r.x"]
+)
+def test_mysql_rounds_a_value_behind_a_filter(tmp_path: Path, value: str) -> None:
+    """A guard reads `__pietto_bare` for `v`, which has the type of `v`."""
+    sql = _read(tmp_path, BEHIND_A_LEFT_JOIN.format("x / x", f"round({value}) > 1.0"))
+    assert "__pietto_bare" in sql
+
+
+def test_mysql_writes_a_relation_for_each_statement_that_reads_it(
+    tmp_path: Path,
+) -> None:
+    """A statement without an outer JOIN before one with it leaves no CASE in its SQL."""
+    relations = "table g:\n    from rows\n    select id, v = a / b\n"
+    joined = (
+        "table q:\n    from g\n    let r = rows\n    left join r on r.id == g.id\n"
+        "    where g.v > 5\n    select g.id\n"
+    )
+    before = "table q0:\n    from g\n    where v > 5\n    select id\n"
+    alone = _read(tmp_path, relations + joined)
+    assert "CASE" not in alone
+    assert _read(tmp_path, relations + before + joined) == alone
+
+
+@pytest.mark.parametrize(
+    "where", ["a != 9", "a % id != 9"], ids=["test", "test that can fail"]
+)
+def test_mysql_keeps_the_row_around_out_of_the_values_in_an_any(
+    tmp_path: Path, where: str
+) -> None:
+    """There `a` would be a column of `g`, and the `any` would run for each row."""
+    relations = (
+        "table g:\n    from rows\n    where b != 0\n    select id, a, b\n"
+        f"table q:\n    from rows\n    where {where}\n"
+        "    select id, seen = any(r.a / r.b > 5 for r in g)\n"
+    )
+    sql = _read(tmp_path, relations)
+    assert "(CASE WHEN `_pietto_value_1`.`__pietto_kept` THEN (CASE WHEN" in sql
+    assert sql.count("<> 9") == 1
+
+
+@pytest.mark.parametrize(
+    ("value", "computed"),
+    [
+        # A part without an aggregate that can fail.
+        ("a / b", "MIN(`a`) DIV CAST(MIN(`b`) AS DECIMAL(65, 0))"),
+        ("min(id) + a % b", "MIN(`a`) % MIN(`b`)"),
+        # MySQL computes what holds an aggregate after the HAVING.
+        ("count() / b", "COUNT(*) DIV CAST(`b` AS DECIMAL(65, 0))"),
+        ("b % 3", "`b` % 3"),
+        ("a + b", "`a` + `b`"),
+    ],
+)
+def test_mysql_computes_an_output_of_groups_only_where_having_keeps_them(
+    tmp_path: Path, value: str, computed: str
+) -> None:
+    """MySQL computes a part without an aggregate for each group before its HAVING."""
+    groups = (
+        "table q:\n    from rows\n    group by a, b\n"
+        f"    select a, b, n = count(), v = {value}\n"
+    )
+    sql = _read(tmp_path, f"{groups}    having b != 0\n    order by v\n")
+    assert sql.count(computed) == 2, "in the select list and in ORDER BY"
+    assert ("MIN(`b`)" in sql) is ("MIN(`b`)" in computed)
+    assert "\nHAVING\n    `b` <> 0\n" in sql
+    assert "MIN(`b`)" not in _read(tmp_path, groups)
+
+
+OF_JOIN = "    from rows\n    let o = rows\n    inner join o on o.id == rows.id\n"
+OF_TWO = "    where o.b > rows.b\n"
+
+
+def test_mysql_sorts_by_a_value_without_a_guard(tmp_path: Path) -> None:
+    """MySQL can sort `rows` by the key before it joins `o`, but tests `rows` first."""
+    sql = _read(
+        tmp_path,
+        f"table q:\n{OF_JOIN}    where o.b > rows.b and rows.b != 0\n"
+        "    select rows.id\n    order by rows.a / rows.b\n",
+    )
+    assert sql.count("CASE WHEN") == 1
+    assert "ORDER BY\n    CASE WHEN `rows`.`b` = 0 AND " in sql
+
+
+@pytest.mark.parametrize(
+    ("stored", "guarded"),
+    [
+        ("group by v\n    select v, n = count()", True),
+        ("group by v\n    select v, n = count()\n    having n > 1", True),
+        (
+            "select:\n        id\n        v\n"
+            "        n = rank() window(partition by v order by id)",
+            True,
+        ),
+        # MySQL computes these before it reads the condition.
+        ("group by id\n    select id, v = max(v)", False),
+        ("group by v\n    select v = v * 2, n = count()", False),
+        ("select id, v\n    order by id\n    limit 5", False),
+        (
+            "select:\n        id\n        v\n"
+            "        n = rank() window(partition by v order by id)\n"
+            "        o = rank() window(partition by id order by v)",
+            False,
+        ),
+    ],
+)
+def test_mysql_guards_a_value_below_a_relation_that_it_stores(
+    tmp_path: Path, stored: str, guarded: bool
+) -> None:
+    """MySQL pushes `v > 5` into the WHERE of `h`, after the tests there. It can read an index of
+    `a` and `b` first, where only the first test needs another column."""
+    for where, tested in (("id > 1", guarded), ("b != 0", False)):
+        sql = _read(
+            tmp_path,
+            f"table g:\n    from rows\n    where {where}\n    select id, v = a / b\n"
+            f"table h:\n    from g\n    {stored}\n"
+            "table q:\n    from h\n    where v > 5\n    select v\n",
+        )
+        assert sql.count("CASE WHEN (`id` > 1) THEN (") == tested
+        assert sql.count("CASE") == 1 + tested
+        assert "__pietto_kept" not in sql
+
+
+def test_mysql_guards_a_key_in_the_groups_that_compute_it(tmp_path: Path) -> None:
+    sql = _read(
+        tmp_path,
+        "table h:\n    from rows\n    let v = a / b\n    where id > 1\n    group by v\n"
+        "    select v, n = count()\n"
+        "table q:\n    from h\n    where v > 5\n    select n\n",
+    )
+    select, group = re.findall(r"CASE WHEN \(`id` > 1\) THEN .* ELSE NULL END", sql)
+    assert select == group
+
+
+@pytest.mark.parametrize(
+    ("relations", "computed"),
+    [
+        (
+            "table f:\n    from rows\n    select id, w = a / b\n"
+            "table g:\n    from f\n    where id > 1\n    group by w\n"
+            "    select id = min(id), v = w, n = sum(w)\n",
+            ["SUM(`w`) AS `n`", "    CASE WHEN (`id` > 1) THEN `w` ELSE NULL END\n)"],
+        ),
+        (
+            "table f:\n    from rows\n    select id, w = a / b\n"
+            "table g:\n    from f\n    where id > 1\n    select:\n"
+            "        id\n        v = w\n        n = sum(w) window(partition by w)\n",
+            ["SUM(`w`) OVER (PARTITION BY `w`) AS `n`"],
+        ),
+    ],
+)
+def test_mysql_computes_what_groups_and_windows_read_without_a_case(
+    tmp_path: Path, relations: str, computed: list[str]
+) -> None:
+    """MySQL has the rows of the WHERE when it computes the argument of an aggregate or window."""
+    sql = _read(tmp_path, relations + READER)
+    for text in ["CASE WHEN (`id` > 1) THEN `w` ELSE NULL END", *computed]:
+        assert text in sql
+
+
+def test_mysql_reads_a_key_as_the_groups_have_it_beside_windows_over_them(
+    tmp_path: Path,
+) -> None:
+    """Such a window names the key itself, which a CASE in GROUP BY would leave without a group."""
+    groups = "    where id > 1\n    group by v\n    select:\n        v\n        n = count()\n"
+    relation = (
+        "table f:\n    from rows\n    select id, v = a / b\ntable g:\n    from f\n"
+    )
+    reader = "table q:\n    from g\n    where v > 5\n    select n\n"
+    sql = _read(tmp_path, relation + groups + reader)
+    assert sql.count("CASE WHEN (`id` > 1) THEN `v` ELSE NULL END") == 2
+    window = "        o = sum(n) window(partition by v)\n"
+    sql = _read(tmp_path, relation + groups + window + reader)
+    assert "CASE WHEN (`id` > 1)" not in sql
+    assert "GROUP BY\n    `v`\n" in sql
+
+
+@pytest.mark.parametrize(
+    ("where", "kept"),
+    [
+        # A `tinyint` can hold 2: it is as true as 1, and makes another group.
+        ("p", "CASE WHEN `p` THEN TRUE ELSE FALSE END"),
+        ("p and id > 1", "`p` AND (`id` > 1)"),
+        ("id > 1", "`id` > 1"),
+    ],
+)
+def test_mysql_has_one_value_for_the_rows_that_a_relation_keeps(
+    tmp_path: Path, where: str, kept: str
+) -> None:
+    sql = _read(
+        tmp_path,
+        f"table h:\n    from rows\n    where {where}\n    group by a, b\n"
+        "    select a, b, n = count()\n"
+        "table q:\n    from h\n    where a / b > 5\n    select n\n",
+    )
+    assert f"\n    {kept} AS `__pietto_kept`\n" in sql
+    (key,) = re.findall(r"GROUP BY\n    `a`,\n    `b`,\n    (.*)\n", sql)
+    assert key in {kept, f"({kept})"}
+
+
+@pytest.mark.parametrize(
+    ("stored", "value", "keys"),
+    [
+        ("group by a, b\n    select a, b, n = count()", "a / b", ["GROUP BY"]),
+        (
+            "select:\n        a\n        b\n"
+            "        n = rank() window(partition by a, b order by id)",
+            "a / b",
+            ["PARTITION BY"],
+        ),
+        (
+            "select:\n        a\n        b\n"
+            "        n = rank() window w\n        m = row_number() window w",
+            "a / b",
+            ["PARTITION BY"],
+        ),
+        ("select distinct a, b", "a / b", []),
+        # MySQL has a count only once it has the groups.
+        ("group by a, b\n    select a, b, n = count()", "a / b + n", None),
+        ("group by k\n    select k, a = max(a), b = max(b)", "a / b", None),
+    ],
+)
+def test_mysql_asks_a_relation_that_it_stores_for_what_it_keeps(
+    tmp_path: Path, stored: str, value: str, keys: list[str] | None
+) -> None:
+    """The answer is a key too, since MySQL pushes no condition on another column to the rows."""
+    # A condition on `a` and `b` comes after a test of `b`.
+    window = "    let w = window(partition by a, b order by id)\n" * (
+        "window w" in stored
+    )
+    for where, asked in (("id > 1", keys is not None), ("b != 0 and a > 1", False)):
+        sql = _read(
+            tmp_path,
+            f"table h:\n    from rows\n{window}    where {where}\n    {stored}\n"
+            f"table q:\n    from h\n    where {value} > 5\n    select a\n",
+        )
+        assert ("\n    `id` > 1 AS `__pietto_kept`\n" in sql) is asked
+        assert sql.count("CASE WHEN `__pietto_kept` THEN") == asked
+        assert ("__pietto_kept" in sql) is asked
+        found = re.findall(r"(GROUP|PARTITION) BY\s+`a`,\s+`b`,\s+\(?`id` > 1\b", sql)
+        assert [f"{key} BY" for key in found] == (keys if asked and keys else [])
+
+
+def test_mysql_asks_nothing_of_a_group_without_a_key(tmp_path: Path) -> None:
+    """It is there without a row as well, where no test would hold."""
+    sql = _read(
+        tmp_path,
+        "table h:\n    from rows\n    where b != 0\n    select n = count(), m = count(a)\n"
+        "table g:\n    from h\n    where n > 1\n    select id = n, v = n / m\n"
+        + READER,
+    )
+    assert "__pietto_kept" not in sql
+    assert _guard(sql).startswith("(`n` > 1) THEN (")
+
+
+def test_mysql_asks_through_relations_that_it_stores(tmp_path: Path) -> None:
+    """MySQL pushes the condition on `h` to `rows`, and `o` is a table that it does not read."""
+    for where, asked in (
+        ("rows.id > 1", True),
+        ("o.b != 0", False),
+        ("rows.b != 0", False),
+    ):
+        sql = _read(
+            tmp_path,
+            f"table g:\n{OF_JOIN}    where {where}\n    group by rows.a, rows.b\n"
+            "    select rows.a, rows.b, n = count()\n"
+            "table h:\n    from g\n    select:\n        a\n        b\n"
+            "        n = rank() window(partition by a, b order by n)\n"
+            "table q:\n    from h\n    where a / b > 5\n    select n\n",
+        )
+        assert ("\n    `rows`.`id` > 1 AS `__pietto_kept`\n" in sql) is asked
+        assert ("__pietto_kept" in sql) is asked
+        assert sql.count("CASE WHEN `__pietto_kept` THEN") == asked
+        assert ("PARTITION BY `a`, `b`, `__pietto_kept` ORDER" in sql) is asked
+
+
+def test_mysql_asks_for_what_a_relation_keeps_by_a_name_of_its_own(
+    tmp_path: Path,
+) -> None:
+    sql = _read(
+        tmp_path,
+        "table g:\n    from rows\n    where b != 0\n"
+        "    select id, a, b, __pietto_kept = k\n"
+        "table q:\n    from g\n    where a / b > 5\n    select id\n",
+    )
+    assert "\n    `b` <> 0 AS `__pietto_kept2`\n" in sql
+    assert "WHERE (CASE WHEN `__pietto_kept2` THEN (CASE WHEN `b` = 0" in sql
+
+
+def test_mysql_keeps_the_text_of_a_value_that_no_condition_meets(
+    tmp_path: Path,
+) -> None:
+    """MySQL stores a relation with a LIMIT."""
+    relation = (
+        "table g:\n    from rows\n    where b != 0\n    select id, v = a / b\n"
+        "    order by id\n    limit 5\n"
+    )
+    sql = _read(tmp_path, relation + READER)
+    assert "__pietto_kept" not in sql
+    assert sql.count("CASE WHEN") == 1
+
+
+def test_mysql_bounds_the_tests_of_a_chain_of_relations(tmp_path: Path) -> None:
+    source = "table t0:\n    from rows\n    select id, a, b, v = a\n"
+    sizes = []
+    for n in range(1, 9):
+        source += (
+            f"table t{n}:\n    from t{n - 1}\n    where v > {n} and b != {n}\n"
+            "    select id, a, b, v = v / b\n"
+        )
+        sql = _read(tmp_path, f"{source}{READER.replace('from g', f'from t{n}')}")
+        sizes.append(len(sql))
+    steps = [after - before for before, after in pairwise(sizes)]
+    assert max(steps) <= 2 * min(steps)
 
 
 @pytest.mark.parametrize(

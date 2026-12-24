@@ -38,8 +38,11 @@ use crate::_project::project_sql_emission_contract::{
     CompiledPreparedEmission, PreparedEmission, emission_origin_subjects,
 };
 use crate::_project::project_sql_emission_extremes::{misread_distinct, misread_extremes};
+use crate::_project::project_sql_emission_guards::{
+    Guards, IS_TRUE, KeptTests, Reading, Test, Told, guards, has_outer_join, kept_name,
+};
 use crate::_project::project_sql_emission_joins::{
-    JoinBody, JoinColumn, JoinInput, JoinOutput, SENTINEL, null_rejected_ports,
+    JoinBody, JoinColumn, JoinInput, JoinOutput, SENTINEL, null_rejected_ports, value_id,
 };
 use crate::_project::project_sql_emission_nested::{
     self as collecting, CollectLateral, CollectOrdinal,
@@ -89,14 +92,16 @@ pub use aggregates::{_aggregate_value, _ranked_value};
 pub use calls::now;
 pub use collect::{_carriers, _collect_lateral, _ordinal, _unnest_rows};
 pub use joins::{_join_condition, _join_relation, _join_select};
+pub(in crate::_project) use mysql::scanned;
 pub use mysql::{
     INNER_JOIN, Joins, MYSQL_EVERY_ROW_READ_TWICE, MYSQL_JOIN_CHAIN_READ_LIMIT,
     MYSQL_STORED_READ_TWICE, MYSQL_TIED_WINDOWS, NO_JOINS, OUTER_JOIN, both, laterals_apart,
     limited_units, misruns, mysql_repeated_read, test_joins,
 };
 use mysql::{
-    Place, keeps, lateral_body, limited, mysql_copies, null_extensions, nullable_units,
-    reads_stored, rowless, split_tests, stored_readers, where_place,
+    Place, guarded, keeps, kept_keys, lateral_body, limited, mysql_copies, null_extensions,
+    nullable_units, reads_stored, rowless, split_tests, stored_readers, told_items, told_of_set,
+    told_of_table, where_place,
 };
 pub use results::_result_select;
 use results::direction;
@@ -281,6 +286,13 @@ pub struct _Writer<'a> {
     /// `stored_readers` of a MySQL statement, and where the equalities being written stand.
     readers: HashSet<Unit>,
     place: Standing,
+    /// What stands under a guard in a MySQL statement, whether what stands for a value of a row
+    /// that no reader shows is being written, whether the test of a guard is, and the unit whose
+    /// windows have its `kept` columns as keys.
+    guards: Guards,
+    bare: bool,
+    asking: bool,
+    kept_keyed: Option<Unit>,
     /// Whether the next SELECT is a MySQL statement's own, which takes `mysql_hint(hinted)`.
     unhinted: bool,
     hinted: MysqlNeeds,
@@ -396,6 +408,10 @@ impl<'a> _Writer<'a> {
             copied: HashSet::new(),
             readers: HashSet::new(),
             place: Standing::default(),
+            guards: Guards::default(),
+            bare: false,
+            asking: false,
+            kept_keyed: None,
             unhinted: false,
             hinted: MysqlNeeds::default(),
             needs: MysqlNeeds::default(),
@@ -529,6 +545,11 @@ impl<'a> _Writer<'a> {
         if self.family() == "mysql" {
             self.pushed = page_equalities(self.ast, units);
         }
+    }
+
+    /// Writes the values as the statement of `units` does, but for the guards around them.
+    pub fn read_as_emitted(&mut self, units: &[Unit]) {
+        self.guards.outer = self.family() == "mysql" && has_outer_join(units);
     }
 
     /// Opens and closes the cast of `rows::char_field`, when `char` says the read needs one.

@@ -21,11 +21,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use pietto_ir::ir::model::{
-    AggregateCallIR, AggregateWindowCallIR, BetweenIR, CallIR, ExpressionIR, LiteralIR,
-    NullabilityIR, OrderDirectionIR, RelationIR, StaticValue, SymbolId, SymbolNamespace,
-    TypeKindIR, WindowCallIR, WindowFrameBoundIR, WindowFrameBoundKindIR, WindowFrameExclusionIR,
-    WindowFrameIR, WindowFrameUnitIR, WindowFunctionRoleIR, WindowOrderItemIR, WindowSpecIR,
-    aggregate_call_contract,
+    AggregateCallIR, AggregateWindowCallIR, BetweenIR, CallIR, ConditionalIR, ExpressionIR,
+    LiteralIR, NullabilityIR, OrderDirectionIR, RelationIR, StaticValue, SymbolId, SymbolNamespace,
+    TypeKindIR, UnaryIR, WindowCallIR, WindowFrameBoundIR, WindowFrameBoundKindIR,
+    WindowFrameExclusionIR, WindowFrameIR, WindowFrameUnitIR, WindowFunctionRoleIR,
+    WindowOrderItemIR, WindowSpecIR, aggregate_call_contract,
 };
 use pietto_semantic::semantic::model::DeclaredDigits;
 use pietto_semantic::semantic::window_semantics::FrameSide;
@@ -233,6 +233,10 @@ pub struct Facts {
     /// written need their types.
     times: HashMap<Arc<SymbolId>, Spellings>,
     types_times: bool,
+    has_outer_join: bool,
+    /// The columns of the statement being written that have a value without Pietto's failures, by
+    /// the relation that owns them, with the name of that one.
+    unshown: Unshown,
     /// The relation being written, whose outputs its own clauses read by name alone.
     reader: String,
 }
@@ -411,7 +415,13 @@ pub fn _render_mysql_expression(expression: &ExpressionIR, nested: bool) -> SqlR
     let sql = render::expression(over_limit, || match decimals::checked(expression) {
         // A window call is an output column alone, so `output_sql` guards it.
         Some(digits) if !is_window(expression) => {
-            Ok(guarded_decimal(&expression_sql(expression, false)?, digits))
+            let sql = expression_sql(expression, false)?;
+            Ok(if UNSHOWN.get() {
+                // CAST warns of a value outside the type.
+                decimal_cast(&format!("({sql}) * 0"), digits)
+            } else {
+                guarded_decimal(&sql, digits)
+            })
         }
         _ => expression_sql(expression, nested),
     });
@@ -470,8 +480,11 @@ fn decimal_cast(value: &str, DecimalType { precision, scale }: DecimalType) -> S
 fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String> {
     let sql = match expression {
         ExpressionIR::AnyFieldIR(field) => {
-            return quote_qualified_identifier(&[field.binding.clone(), field.name.clone()]);
+            let name = read_name(expression, &field.name);
+            return quote_qualified_identifier(&[field.binding.clone(), name]);
         }
+        // It is not NULL for a missing row either.
+        ExpressionIR::ExistsIR(_) if UNSHOWN.get() => return Ok("NULL".to_owned()),
         ExpressionIR::ExistsIR(exists) => {
             let parts = match &exists.connector {
                 None => vec![exists.target.name.clone()],
@@ -503,11 +516,12 @@ fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String
         }
         ExpressionIR::LiteralIR(literal) => return render_literal(&literal.value),
         ExpressionIR::FieldRefIR(field) => {
+            let name = read_name(expression, &field.name);
             if field.qualifier.is_empty() {
-                return quote(&field.name, "column identifier");
+                return quote(&name, "column identifier");
             }
             let mut parts = field.qualifier.clone();
-            parts.push(field.name.clone());
+            parts.push(name);
             return quote_qualified_identifier(&parts);
         }
         ExpressionIR::AggregateCallIR(call) => {
@@ -543,6 +557,11 @@ fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String
                     sql
                 },
             );
+        }
+        ExpressionIR::ConditionalIR(guard) if is_guard(guard) => {
+            let part = |part| _render_mysql_expression(part, false);
+            let (value, bare) = (part(&guard.when_true)?, part(&guard.when_false)?);
+            return Ok(format!("IF({}, {value}, {bare})", part(&guard.condition)?));
         }
         ExpressionIR::ConditionalIR(conditional) => {
             let condition = _render_mysql_expression(&conditional.condition, true)?;
@@ -646,6 +665,12 @@ fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String
                 })?
             }
         }
+        ExpressionIR::UnaryIR(unary) if unary.operator == NOT_SHOWN => {
+            let outer = UNSHOWN.replace(true);
+            let sql = repeated(|| _render_mysql_expression(&unary.operand, nested));
+            UNSHOWN.set(outer);
+            return sql;
+        }
         ExpressionIR::UnaryIR(unary) => {
             let mut operator = _supported_operator(_UNARY_OPERATORS, &unary.operator, "unary")?;
             if operator == "-" && negates_constant(&unary.operand) {
@@ -656,7 +681,11 @@ fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String
             if operand.starts_with(['-', '+']) {
                 operand = format!("({operand})");
             }
-            format!("{operator}{operand}")
+            if UNSHOWN.get() && operator != "NOT " && is_builtin(expression, "Int") {
+                format!("{operand} * 0")
+            } else {
+                format!("{operator}{operand}")
+            }
         }
         ExpressionIR::BinaryIR(binary) => {
             if binary.operator == "%" && is_builtin(expression, "Float") {
@@ -675,6 +704,10 @@ fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String
             };
             let bare = |part: &ExpressionIR| repeated(|| operand(part));
             let (left, right) = (operand(&binary.left)?, operand(&binary.right)?);
+            if UNSHOWN.get() && is_builtin(expression, "Int") | is_builtin(expression, "Float") {
+                let sql = format!("{left} * 0 + {right} * 0");
+                return Ok(if nested { format!("({sql})") } else { sql });
+            }
             let guarded = divides_guarded(expression);
             let divided = |divisor: &str| {
                 if guarded && operator == "DIV" {
@@ -689,11 +722,10 @@ fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String
             } else if guarded {
                 // MySQL does not read the divisor of a NULL dividend as a DECIMAL: the test holds
                 // the guards of the divisor.
-                format!(
-                    "CASE WHEN {right} = 0 AND {} IS NOT NULL THEN {} ELSE {} END",
-                    bare(&binary.left)?,
-                    mysql_raise(MYSQL_INT_DIVISION_BY_ZERO),
-                    divided(&bare(&binary.right)?)
+                let failure = format!("{right} = 0 AND {} IS NOT NULL", bare(&binary.left)?);
+                checked(
+                    &[(failure, MYSQL_INT_DIVISION_BY_ZERO)],
+                    &divided(&bare(&binary.right)?),
                 )
             } else if operator == "/" && is_builtin(expression, "Float") {
                 let (x, y) = (bare(&binary.left)?, bare(&binary.right)?);
@@ -704,11 +736,8 @@ fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String
                 let (x, y) = (bare(&binary.left)?, bare(&binary.right)?);
                 let copies = left.len() + right.len() + 2 * (x.len() + y.len());
                 render::fits(copies, over_limit)?;
-                format!(
-                    "CASE WHEN ({}) = 0 AND {x} <> 0 AND {y} <> 0 THEN {} ELSE {x} * {y} END",
-                    divided(&right),
-                    mysql_raise(MYSQL_FLOAT_UNDERFLOW)
-                )
+                let failure = format!("({}) = 0 AND {x} <> 0 AND {y} <> 0", divided(&right));
+                checked(&[(failure, MYSQL_FLOAT_UNDERFLOW)], &format!("{x} * {y}"))
             } else {
                 divided(&right)
             }
@@ -818,7 +847,7 @@ pub(crate) fn tested(
         Some(form) if !reads_keys && form != PairTest::Double => write(&sql),
         None | Some(PairTest::Plain) => write(&sql),
         Some(PairTest::Bounds) => bounded(test, &write(&sql), &sql[0], &sql[1]),
-        Some(PairTest::Again) => again(test, &write(&sql)),
+        Some(PairTest::Again) => again(test, &write(&sql), holds_outer_join()),
         Some(PairTest::Stamps) => {
             let day = |operand: &ExpressionIR| is_builtin(operand, "Date");
             let days = operands.iter().any(|operand| day(operand));
@@ -1005,9 +1034,37 @@ fn divides_guarded(expression: &ExpressionIR) -> bool {
         && !_signed_int_literal(&binary.right).is_some_and(|value| value < 0 || value >= least)
 }
 
+/// The operator of a value for a row that no reader shows (`unshown`).
+const NOT_SHOWN: &str = "not_shown";
+
+/// Columns by the relation that owns them, each with the name of the one that takes its place.
+pub type Unshown = HashMap<(Arc<SymbolId>, String), String>;
+
 thread_local! {
     /// Whether SQL repeats an operand, whose own operations then stand without their guards.
     static REPEATING: Cell<bool> = const { Cell::new(false) };
+    /// Whether an expression under `NOT_SHOWN` is being written.
+    static UNSHOWN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Holds `Facts::unshown` for the statement being written.
+pub fn hold_unshown(columns: Unshown) {
+    FACTS.with_borrow_mut(|facts| facts.unshown = columns);
+}
+
+/// The name by which the value being written reads a column. The expression keeps the column's own,
+/// by which everything else finds its type and its digits.
+fn read_name(expression: &ExpressionIR, name: &str) -> String {
+    let owner = match expression {
+        ExpressionIR::FieldRefIR(read) => read.field.as_ref().and_then(|field| field.owner.clone()),
+        ExpressionIR::AnyFieldIR(read) => Some(read.relation.clone()),
+        _ => None,
+    };
+    let owner = owner.filter(|_| UNSHOWN.get());
+    let found = owner.and_then(|owner| {
+        FACTS.with_borrow(|facts| facts.unshown.get(&(owner, name.to_owned())).cloned())
+    });
+    found.unwrap_or_else(|| name.to_owned())
 }
 
 /// `render` for the later copies of an operand that the SQL computes with its guards first.
@@ -1053,17 +1110,113 @@ fn multiplies_guarded(expression: &ExpressionIR) -> bool {
         && !scales(&binary.right)
 }
 
+/// Whether MySQL can fail to compute the expression from its operands: by a failure of Pietto's
+/// (`raises_itself`), or by a number outside its type.
+pub fn fails_itself(expression: &ExpressionIR) -> bool {
+    let number = |name| is_builtin(expression, name);
+    raises_itself(expression)
+        || match expression {
+            ExpressionIR::BinaryIR(binary) => match binary.operator.as_str() {
+                // The least Int has no quotient by -1.
+                "/" if number("Int") => _signed_int_literal(&binary.right) == Some(-1),
+                "+" | "-" | "*" => number("Int") || number("Float"),
+                _ => false,
+            },
+            ExpressionIR::UnaryIR(unary) => unary.operator == "-" && number("Int"),
+            ExpressionIR::CallIR(call) => call.callee == "abs" && number("Int"),
+            _ => false,
+        }
+}
+
+/// Whether the SQL of the expression holds a failure of Pietto's, where MySQL alone gives another
+/// value. One of `lower` and `upper` fails only past max_allowed_packet.
+pub fn raises_itself(expression: &ExpressionIR) -> bool {
+    let is = |name| is_builtin(expression, name);
+    decimals::checked(expression).is_some()
+        || match expression {
+            ExpressionIR::BinaryIR(binary) => match binary.operator.as_str() {
+                "/" | "%" if is("Int") => {
+                    _signed_int_literal(&binary.right).is_none_or(|divisor| divisor == 0)
+                }
+                "/" => is("Float"),
+                _ => multiplies_guarded(expression),
+            },
+            ExpressionIR::CallIR(call) => match call.callee.as_str() {
+                "lpad" => may_pass_packet(&call.arguments),
+                "add_months" => true,
+                _ => false,
+            },
+            _ => false,
+        }
+}
+
+/// Whether an `lpad` may be longer than the 256 characters that each max_allowed_packet holds.
+fn may_pass_packet(arguments: &[ExpressionIR]) -> bool {
+    let width = arguments.get(1).and_then(_signed_int_literal);
+    width.is_none_or(|width| width > 256)
+}
+
+/// Whether a conditional is a guard of `mysql_guards` in a statement with an outer JOIN.
+pub fn is_guard(node: &ConditionalIR) -> bool {
+    matches!(&node.when_false, ExpressionIR::UnaryIR(other) if other.operator == NOT_SHOWN)
+}
+
+/// Holds whether the statement being written has an outer JOIN.
+pub fn hold_outer_join(has_outer_join: bool) {
+    FACTS.with_borrow_mut(|facts| facts.has_outer_join = has_outer_join);
+}
+
+/// Whether the statement being written has one.
+pub fn holds_outer_join() -> bool {
+    FACTS.with_borrow(|facts| facts.has_outer_join)
+}
+
+/// `value` where none of the `failures` is true, each with its number. MySQL joins a LEFT JOIN as an
+/// inner one where a condition is NULL without its row, and a CASE hides that from it: in a
+/// statement with an outer JOIN the failures stand in a factor of 1. It comes first, as MySQL
+/// computes no factor after a NULL that is a DECIMAL.
+fn checked(failures: &[(String, u8)], value: &str) -> String {
+    if holds_outer_join() {
+        let factor = failures
+            .iter()
+            .rfold("1".to_owned(), |other, (test, number)| {
+                format!("IF({test}, {}, {other})", mysql_raise(*number))
+            });
+        return format!("{factor} * ({value})");
+    }
+    let failures = failures
+        .iter()
+        .map(|(test, number)| format!("WHEN {test} THEN {} ", mysql_raise(*number)));
+    format!("CASE {}ELSE {value} END", failures.collect::<String>())
+}
+
 /// A Float `/` that fails where PostgreSQL's does: MySQL's own gives NULL for a zero divisor and
 /// 0 for a DOUBLE quotient of a non-zero value that rounds to zero. `* 1e0` tests the quotient in
 /// DOUBLE: a column's type may be DECIMAL, whose quotient keeps the digits that MySQL computes.
 /// That test comes first and alone holds the operands' own guards; `x` and `y` are the operands
 /// without them, so a chain of operations does not multiply its SQL.
 fn guarded_quotient([left, right]: [&str; 2], [x, y]: [&str; 2]) -> String {
-    format!(
-        "CASE WHEN ({left} * 1e0 / {right}) = 0 AND {x} <> 0 THEN {} WHEN {x} IS NOT NULL AND {y} = 0 THEN {} ELSE {x} / {y} END",
-        mysql_raise(MYSQL_FLOAT_UNDERFLOW),
-        mysql_raise(MYSQL_FLOAT_DIVISION_BY_ZERO)
+    let underflow = format!("({left} * 1e0 / {right}) = 0 AND {x} <> 0");
+    let by_zero = format!("{x} IS NOT NULL AND {y} = 0");
+    checked(
+        &[
+            (underflow, MYSQL_FLOAT_UNDERFLOW),
+            (by_zero, MYSQL_FLOAT_DIVISION_BY_ZERO),
+        ],
+        &format!("{x} / {y}"),
     )
+}
+
+/// What stands for a value where the tests of its guard remove the row: of the same type and NULL
+/// where the value is NULL for a missing row, by which MySQL joins a LEFT JOIN as an inner one. It
+/// neither fails nor warns, since the MySQL route refuses a warning: what could computes with zeros.
+pub fn unshown(value: &ExpressionIR) -> ExpressionIR {
+    ExpressionIR::UnaryIR(Arc::new(UnaryIR {
+        span: value.span().clone(),
+        value_type: value.value_type().clone(),
+        operator: NOT_SHOWN.to_owned(),
+        operand: value.clone(),
+    }))
 }
 
 /// py: `sql/mysql_expressions.py:306`: `rendered` with an always-null number typed as Pietto
@@ -2079,6 +2232,9 @@ pub fn _render_call(expression: &Arc<CallIR>) -> SqlResultOf<String> {
         }
         ("ends_with", [text, suffix]) => format!("RIGHT({text}, CHAR_LENGTH({suffix})) = {suffix}"),
         ("date_of", [value]) => format!("DATE({value})"),
+        ("lpad", [text, width, _]) if UNSHOWN.get() && may_pass_packet(&expression.arguments) => {
+            format!("LEFT({text}, {width} * 0)")
+        }
         ("lpad", [text, width, fill]) => {
             if !expression
                 .arguments
@@ -2092,7 +2248,7 @@ pub fn _render_call(expression: &Arc<CallIR>) -> SqlResultOf<String> {
             // MySQL LPAD truncates a longer text and is NULL for a negative width; Pietto's
             // lpad keeps the text. It is NULL past max_allowed_packet as well, which holds 256
             // characters at least.
-            let checked = _signed_int_literal(&expression.arguments[1]).is_none_or(|n| n > 256);
+            let checked = may_pass_packet(&expression.arguments);
             let copies = if checked { (4, 3) } else { (3, 2) };
             render::fits(copies.0 * text.len() + copies.1 * width.len(), over_limit)?;
             let mut padded = format!("LPAD({text}, {width}, {fill})");
@@ -2113,6 +2269,9 @@ pub fn _render_call(expression: &Arc<CallIR>) -> SqlResultOf<String> {
             return Err(mysql_error(
                 "MySQL function add_months has an invalid typed shape",
             ));
+        }
+        ("add_months", [date, months]) if UNSHOWN.get() => {
+            format!("DATE_ADD({date}, INTERVAL {months} * 0 MONTH)")
         }
         // MySQL clamps the day to the end of a shorter month. Its own result after 9999-12-31 is
         // NULL, and one before 1000-01-01 is a date. The guard reads the date once, as MySQL merges
@@ -2139,6 +2298,9 @@ pub fn _render_call(expression: &Arc<CallIR>) -> SqlResultOf<String> {
         ("lower" | "upper", [text]) if may_be_cut(callee, &expression.arguments[0], true) => {
             render::fits(7 * text.len(), over_limit)?;
             whole_case_sql(callee, text)
+        }
+        ("abs", [value]) if UNSHOWN.get() && is_builtin(&whole, "Int") => {
+            format!("ABS({value} * 0)")
         }
         (_, [value]) => format!(
             "{}({value})",
@@ -2221,37 +2383,28 @@ fn whole_case_sql(function: &str, text: &str) -> String {
         // Seventeen letters: an `ı`, whose pair is one byte, before the text for each character.
         format!("RIGHT(UPPER(LPAD({text}, CHAR_LENGTH({text}) * 2, X'c4b1')), CHAR_LENGTH({text}))")
     };
-    // The other branch is NULL only past max_allowed_packet. ELT keeps the type and the collation,
+    // The first branch is NULL only past max_allowed_packet. ELT keeps the type and the collation,
     // and UUID_TO_BIN fails with its argument in the message, where MySQL reaches it.
-    format!(
-        "CASE WHEN CHAR_LENGTH({name}({text})) < CHAR_LENGTH({text}) THEN COALESCE({whole}, ELT(UUID_TO_BIN(_utf8mb4 'Pietto: {function}() of a text too long for max_allowed_packet'), {text})) ELSE {name}(REVERSE(REVERSE({text}))) END"
-    )
+    let test = format!("CHAR_LENGTH({name}({text})) < CHAR_LENGTH({text})");
+    let whole = format!(
+        "COALESCE({whole}, ELT(UUID_TO_BIN(_utf8mb4 'Pietto: {function}() of a text too long for max_allowed_packet'), {text}))"
+    );
+    let copy = format!("{name}(REVERSE(REVERSE({text})))");
+    if holds_outer_join() {
+        // An IF is NULL to MySQL where both of its values are (`checked`).
+        return format!("IF({test}, CONCAT({whole}, LEFT({text}, 0)), {copy})");
+    }
+    format!("CASE WHEN {test} THEN {whole} ELSE {copy} END")
 }
 
-/// Whether MySQL's SQL of `expression` chooses among values: it is a CASE, COALESCE or NULLIF.
+/// Whether MySQL's SQL of `expression` chooses among values, a CASE, COALESCE or NULLIF, in a
+/// statement with an outer JOIN: another one leaves out no row.
 pub fn is_choice(expression: &ExpressionIR) -> bool {
     match expression {
-        ExpressionIR::ConditionalIR(_) => true,
-        // `again` puts the test in a COALESCE, for all but a `==` that a condition holds by itself.
-        ExpressionIR::ComparisonIR(node) => {
-            pair(&node.operator, &node.left, &node.right) == PairTest::Again
-        }
-        ExpressionIR::MembershipIR(node) => {
-            matches!(&*node.options, [option] if pair("==", &node.value, option) == PairTest::Again)
-        }
-        ExpressionIR::BetweenIR(node) => pair("==", &node.value, &node.lower) == PairTest::Again,
-        // A quotient, remainder or product that a CASE guards.
-        ExpressionIR::BinaryIR(node) => {
-            divides_guarded(expression)
-                || node.operator == "/" && is_builtin(expression, "Float")
-                || multiplies_guarded(expression)
-        }
+        ExpressionIR::ConditionalIR(node) => !is_guard(node),
         ExpressionIR::CallIR(call) => match call.callee.as_str() {
             "coalesce" | "nullif" | "lpad" => true,
             "round" => is_builtin(expression, "Float"),
-            callee @ ("lower" | "upper") => {
-                (call.arguments.first()).is_some_and(|text| may_be_cut(callee, text, true))
-            }
             _ => false,
         },
         _ => false,

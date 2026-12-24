@@ -10,11 +10,11 @@ on `postgres_rows`, `postgres_adbc`, `mysql_rows` and `duckdb_arrow` as
 ([errors](../execution.md#errors)).
 
 Keep such rows from the call. Where `add_months` stands in `select`, a `where` of
-the same relation or an earlier one does that. Where it stands in a `where`, or a
-later `where` or `on` reads the shifted column, put the test around the comparison,
-since a second condition is not always tested first: an `any` or `in` in the same
-`where` comes last on every target, and MySQL can test a later table's condition
-before an earlier one's. A row beyond a `limit` can reach the call too, and does on
+the same relation or an earlier one does that, also where a later `where` or `on`
+reads the shifted column. Where the call stands in a `where` itself, put the test
+around the comparison, since a second condition is not always tested first: an
+`any` or `in` in the same `where` comes last on every target. A row beyond a
+`limit` can reach the call too, and does on
 DuckDB where the query sorts: put `order by` and `limit` in an earlier table than
 the shift. Over a DuckDB source, read `invoices` below through a table: both queries
 are refused where they read such a source themselves and have no `let`

@@ -188,6 +188,130 @@ def test_mysql_sets_number_their_copies_and_keep_none(
             )
 
 
+_KEPT = (
+    "query f:\n    from rows\n    where flag and 7 / id != 2 and id != 0\n"
+    "    select id, w = 9 / id\n"
+    "query g:\n    from f\n    let r = w\n    where id != 0\n    select id, v = r\n"
+    "query result:\n    from g\n    where v > 5\n    select id\n"
+)
+_LEFT_OUT = (
+    "query f:\n    from rows\n    where flag\n    select id, w = id * id\n"
+    "query g:\n    from rows\n    left join f on f.id == rows.id\n"
+    "    select rows.id, v = 7 / coalesce(f.id, 1), f.w\n"
+    "query result:\n    from g\n    where v > 5\n    select id, w\n"
+)
+_OUTER_ON = (
+    "query f:\n    from rows\n    select id, w = id\n"
+    "query g:\n    from rows\n    left join f on f.id == rows.id and f.id != 0\n"
+    "    select rows.id, v = 7 / f.id, f.w\n"
+    "query result:\n    from g\n    where v > 5\n    select id, w\n"
+)
+_OWN_ON = (
+    "query f:\n    from rows\n    where flag\n    select id\n"
+    "query result:\n    from rows\n"
+    "    left join f on f.id == rows.id and 7 / f.id > 0\n    select rows.id, i = f.id\n"
+)
+_OUTER_BARE = "(CAST(7 AS SIGNED) * 0 + `t0`.`c5` * 0)) AS `c1`"
+_MINUS = _OUTER_ON.replace("v = 7 / f.id", "v = -(7 / f.id)")
+_TWIN = (
+    "query f:\n    from rows\n    select id, w = 7 / id\n"
+    "query g:\n    from rows\n    left join f on f.id == rows.id and f.id != 0\n"
+    "    select rows.id, v = f.w\n"
+    "query result:\n    from g\n    where v > 5\n    select id\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("body", "before", "after", "why"),
+    [
+        # A test that the relation does not have, in `kept` and in a CASE.
+        (
+            _KEPT,
+            "<> CAST(0 AS SIGNED)) AS `kept`",
+            ">= CAST(0 AS SIGNED)) AS `kept`",
+            "a test",
+        ),
+        (_KEPT, "CASE WHEN (`t3`.`c0` <> ", "CASE WHEN (`t3`.`c0` >= ", "a test"),
+        (_KEPT, " IS TRUE AND ", " IS NULL AND ", "the AND of two tests"),
+        # In the list of the CTE, which the reader of the hint does not look at.
+        (_KEPT, "`kept`) AS (", "`keep`) AS (", "each column for guards"),
+        # A row left out has NULL in `c0`, but in `c1` what MySQL computes for it.
+        (
+            _LEFT_OUT,
+            "(`m1`.`c0` IS NULL OR ",
+            "(`m1`.`c0` IS NULL AND",
+            "a row left out",
+        ),
+        (
+            _LEFT_OUT,
+            "(`m1`.`c0` IS NULL OR ",
+            "(`m1`.`c1` IS NULL OR ",
+            "a column of a row",
+        ),
+        (
+            _LEFT_OUT,
+            "(`m1`.`c0` IS NULL OR ",
+            "(`m1`.`c9` IS NULL OR ",
+            "a column of a row",
+        ),
+        (_LEFT_OUT, " IS TRUE AS `kept`", " IS NULL AS `kept`", "of one value"),
+        # The ON of a LEFT JOIN reads a row before the JOIN can leave it out.
+        (_OWN_ON, "AND (IF(`m1`.`kept`, ", "AND (IF(`m1`.`keep`, ", "is declared"),
+        # What the ON of the JOIN does not test of the row, and a row of its other input.
+        (_OUTER_ON, " OR (`m1`.`c0` <> ", " OR (`m1`.`c0` >= ", "a joined row passes"),
+        (
+            _OUTER_ON,
+            "(`m1`.`c0` IS NULL OR ",
+            "(`m0`.`c0` IS NULL OR ",
+            "a row left out",
+        ),
+        # The second value of a guard is the first without the failures of Pietto.
+        (
+            _OUTER_ON,
+            _OUTER_BARE,
+            _OUTER_BARE.replace("7", "8"),
+            "the value of a row that is not kept",
+        ),
+        (_OUTER_ON, ", 1) * (CAST(7", ", 0) * (CAST(7", "."),
+        (_MINUS, " * 0) * 0)) AS", " * 0)    )) AS", "a row that is not kept"),
+        # A `bare` column is the output that it stands for, without its failures.
+        (
+            _TWIN,
+            "`m1`.`bare2`)",
+            "`m1`.`bare1`)",
+            "the value of a row that is not kept",
+        ),
+        (
+            _TWIN,
+            " * 0 + `s0`.`order.id` * 0) AS `bare2`",
+            "  DIV  `s0`.`order.id` * 0) AS `bare2`",
+            "a column without failures",
+        ),
+        (
+            _TWIN,
+            " * 0 + `s0`.`order.id` * 0) AS `bare2`",
+            " * 0 + `s0`.`order.id` * 1) AS `bare2`",
+            "a column without failures",
+        ),
+    ],
+)
+def test_mysql_kept_rows_are_those_of_the_relation(tmp_path, body, before, after, why):
+    """A CASE computes a value only for the rows that its relation keeps, which each
+    CTE tells by its column `kept`. The replay takes only a test that every row of the
+    body passes: any other would turn a row's value into NULL."""
+    item = probe.parameterized_fixture("mysql", body, protocol=False)
+    _, data = probe.compile_case(
+        tmp_path, item["source"], item["contract"], item["policy"]
+    )
+    document = emission_public.decode_public(data)
+    assert document["status"] == "VERIFIED"
+    sql = document["sql"]
+    assert before in sql, sql
+    changed = {**document, "sql": sql.replace(before, after, 1)}
+    with pytest.raises(ValueError, match=why):
+        emission_public.decode_public(probe.encoded(changed))
+
+
 _FINAL = """table a:
     from lhs
     select:

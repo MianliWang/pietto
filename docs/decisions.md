@@ -4301,3 +4301,76 @@ wrong rows of a server was written for the emitted SQL alone.
   that runs one gives its relations the same treatment first.
 - PL.106 (3) stands: a MySQL first page that R2 cannot read still ends its attempt
   `FAILED`, with no public reason, and is not refused before.
+
+## A filter before a value that can fail on MySQL, 2026-12-22
+
+The lead decided this on 2026-12-22 under Q25 and the general rule on MySQL
+forms of decision sheet v4, whose recommendations the owner approved in full.
+
+- On MySQL, in a project and in a single file, a value in a relation with a
+  filter raises Pietto's error only for a row that the filter keeps, where the
+  value reads every table that the filter tests. `where b != 0` before `a / b` is
+  what every user of SQL writes, and `0.2.7` returned the rows of a reader that
+  tests the quotient.
+- The SQL computes such a value in `CASE WHEN <filter> THEN <value> END` where a
+  condition of a reader reads it, for the values for which Pietto's own SQL fails
+  the statement: an `Int` `/` or `%`, a `Float` `/` or `*`, `add_months`, `lpad` and
+  a `Decimal` whose result is checked. A `+`, `-` or `*` of an `Int`, a minus, an
+  `abs` and a `Float` past the largest one fail by MySQL's own error, as they did, and
+  keep their SQL: a guard around each would slow common statements for a failure that
+  the page names. The guard also stands for a condition of a reader of groups, a
+  window, a `distinct` or a union, which MySQL pushes to the rows below them, where a
+  filter there reads a column that the value does not: any other filter comes first.
+  Each output of groups with such an error behind a `having` reads its keys by `MIN`
+  instead, because MySQL computes what holds an aggregate after the `having`. Any
+  other statement keeps its bytes.
+- A filter that can fail itself, such as `where a / b > 1`, keeps its error in the guard.
+  With MySQL's NULL there, the reader's condition would drop the row at fault before
+  MySQL comes to the filter, and the statement would hide the error.
+- A filter on a table that the value does not read is not asked. MySQL would wait
+  for the JOIN with that table before it tests the value, and such statements took up
+  to 285 times as long.
+- In a statement with a LEFT, RIGHT or FULL JOIN the guard is no CASE, nor is the check
+  of an `Int` `/` or `%` and of a `Float` `/` or `*`, since MySQL makes an inner JOIN of
+  an outer one only where a condition is NULL for a row without a match, and sees that
+  through no CASE. The error of such an operation is a factor that is 1 or fails, before
+  the bare operation, and the guard is `IF(<filter>,
+  <value>, <the value computed with zeros>)`, both of whose values are NULL then. No
+  reader shows the second one. It computes nothing that can fail, as the least Int
+  divided by -1 does, or of which MySQL can warn, as of a date outside the calendar,
+  because `mysql_rows` refuses a result with a warning.
+  `lower` and `upper`, which `0.2.7` wrote bare as well, take an `IF` there, and the
+  second test of an `Any` field is `(a = b) + 0` in place of `COALESCE(a = b)`. A
+  statement without an outer JOIN keeps the CASE and its bytes: a bare operation in a
+  second branch would be computed for nothing.
+- A relation tells its readers by a column for each set of tables which rows it
+  keeps. An outer JOIN can leave out such a row, and its columns are NULL then as they
+  are in no row that the filter keeps, so the SQL tests `missing OR kept`. That holds
+  for every row of the JOIN, so the guard changes no result there. A test in the `on`
+  of a LEFT or RIGHT JOIN of the table that it can leave out is a filter of that table,
+  in the same form. A value in an `on` asks only the relations joined up to there.
+- A filter that reads another relation, a parameter, a bind-safe `?` or `now()`
+  stands once in the SQL and is not repeated. For it, for a comparison of two
+  tables in an `on` and for a test in the `on` of a FULL JOIN, the plan decides
+  as before; the language page lists these cases and gives the conditional form. The
+  same holds for a test of a captured column in a `let` with a `capture`, which would
+  make the `let` depend on the row around it, and for such a `let` under a LEFT JOIN
+  where the value is computed after it. The tests of one guard hold at most 200
+  expressions, so that a chain of relations does not multiply its text.
+- This replaces, for these filters, Q25's sentence that it depends on the plan
+  whether a statement fails for a row that its result does not use, and what
+  the entry "MySQL integer division under a guard, 2026-12-21" says of a relation
+  that filters the zero divisors. The rest of that entry stands: the statement
+  still does not store such a relation to order the two.
+- Measured on MySQL 8.4.13.1, tables of 2,000 and 20,000 rows, a unique key and keys of
+  2,000 and 20 values, with and without indexes: the median of 1,650 statements takes as
+  long as `0.2.7`'s, or, where `0.2.7` refused the program, as the text before this entry,
+  and none takes by these forms more than about twice as long, but for a value that MySQL
+  computes for each joined row and a later relation tests, such as `t.a / g.b` of both
+  tables of an INNER or outer JOIN: over two million joined rows it takes 2.3 to 6.3 times
+  `0.2.7`'s time, and 1.2 to 3.0 times before this entry. A Float `/` or `*`, an Int
+  `/` and a `lower` in the `where` over a LEFT JOIN take 1.0 to 1.3 times the time of
+  `0.2.7`. In 29 settings none of 1,467 random and 711 written statements failed for a
+  row that a filter of the kinds above removes.
+- PostgreSQL and DuckDB SQL is unchanged. Both reorder some filters at their
+  default settings, and the page says which.

@@ -327,6 +327,10 @@ SWAPPED = "    from {p}\n    select id, v = lower(upper(v))\n"
 # MySQL SQL writes each operand of a Float `*` or `/` three or four times. `round`,
 # `min` and `max` copy their values; the later copies stand without that guard.
 GUARDED = "    from {{p}}\n    select id, w, v = {}\n"
+BESIDE_A_JOIN = (
+    "    from {p}\n    let s = rows\n    left join s on s.id == {p}.id\n"
+    "    select {p}.id, w = {p}.w, v = {p}.v * {p}.w\n"
+)
 
 
 def chained(head, steps, step, value="text"):
@@ -366,6 +370,7 @@ def chained(head, steps, step, value="text"):
                 ("max(w, v * w)", 4),
             )
         ),
+        ("mysql", BESIDE_A_JOIN, 8, "grows least as one expression"),
     ),
 )
 def test_file_relation_past_a_limit_of_its_server_is_refused_alone(
@@ -626,7 +631,8 @@ source rows: Row = {target}.table("rows")
         ("coalesce({last}.v, None) > 1", {"mysql"}),
         # A CASE on MySQL.
         ('lpad(Text({last}.v), 8, "x") != "a"', {"mysql"}),
-        ('upper(concat(Text({last}.v), "ɐ")) != "a"', {"mysql"}),
+        # An IF whose two values are None there.
+        ('upper(concat(Text({last}.v), "ɐ")) != "a"', set()),
         ('upper(Text({last}.v)) != "a"', set()),
         ("{last}.v is None", {"postgres", "mysql"}),
         ("({last}.v if {last}.id > 0 else {last}.v) > 1", {"postgres", "mysql"}),

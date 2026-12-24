@@ -23,14 +23,9 @@ query rates:
 A divisor that is a literal other than 0 and, for `/`, 1 keeps the SQL it had:
 `amount / 2` stays `` `amount` DIV 2 ``.
 
-A `where` is not such a test. MySQL merges relations and tests the conditions of
-the last one first, so where one relation filters `quantity != 0` and gives
-`rest = amount % quantity`, a statement that then tests `rest` in a `where`
-fails for a quantity 0 at MySQL's default settings, and one that reads it in a
-JOIN's `on`, `in`, `not in` or `any` under some plans. `%` returned the right
-rows there before, and PostgreSQL still does. An `Int` `+`, `-` or `*` that
-leaves the 64-bit range has always behaved so. Write
-`amount % quantity if quantity != 0 else None`.
+To leave such rows out, filter them: a `where quantity != 0` in the relation that
+divides is enough, also where a later relation tests the quotient
+([which filters are](../language.md#filtered-values)).
 
 MySQL projects now emit an `Int` `/` wherever a value may stand, but for the
 operands below. They were
@@ -79,7 +74,6 @@ now `int_division_by_zero` on `postgres_rows`, `postgres_adbc`, `mysql_rows` and
 | `emit-sql --project`, MySQL, `a % scalar r.m` of a `let` with `capture` lines, in a query with a parameter or a bind-safe `?` | VERIFIED, NULL for a zero divisor | BLOCKED PIE-B1003 `binary_operator_not_admitted` |
 | `emit-sql --project`, MySQL, `a % scalar top.m` over a relation with a `limit` | VERIFIED, NULL for a zero divisor | BLOCKED PIE-B1003 `relation_read_limit_exceeded` |
 | `emit-sql --project`, MySQL, `v = a % (n if b in tot else b)` beside `w = a in tot` over a `select distinct` | VERIFIED, NULL for a zero divisor | BLOCKED PIE-B1003 `relation_read_limit_exceeded` |
-| MySQL, `where v > 0` over a relation with `where b != 0` and `v = a % b` | the rows, as on PostgreSQL | error 1690 where a row has `b` 0 |
 | `emit-sql --project`, DuckDB, `a / b` and `a % b` | BLOCKED PIE-B1003 | VERIFIED |
 | A bundle of a MySQL `100 / b` whose divisor or dividend is bound to a value that the old cell excluded | PIE-R1004 `slot_value_out_of_range` | runs |
 | `failure.detail` for an `Int` division by zero | `None` | `int_division_by_zero`, where only that failure is possible |

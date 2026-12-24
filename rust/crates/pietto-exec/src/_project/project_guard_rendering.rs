@@ -362,11 +362,12 @@ pub fn render_guard(statement: &Arc<GuardStatement>) -> Result<NativeGuardStatem
             }
             comma = true;
             let r#final = fragment.position == units - 1;
-            let (name, columns) = if r#final {
+            let (name, mut columns) = if r#final {
                 (data_name.clone(), all_data.clone())
             } else {
                 unit_cte(&fields.ast(), fragment.position as usize, &fragment.unit)?
             };
+            columns.extend(fragment.told.iter().cloned());
             let mut named = columns.clone();
             if !postgres {
                 named.push(marker.clone());

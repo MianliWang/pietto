@@ -744,7 +744,7 @@ pub fn null_rejected_ports(
 }
 
 /// Python `id(value)` of a row value node.
-fn value_id(value: &RowValue) -> usize {
+pub fn value_id(value: &RowValue) -> usize {
     match value {
         RowValue::SQLNull(v) => Arc::as_ptr(v) as usize,
         RowValue::SQLAnchor(v) => Arc::as_ptr(v) as usize,

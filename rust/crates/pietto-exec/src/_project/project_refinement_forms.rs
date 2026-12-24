@@ -126,6 +126,18 @@ const RULES: &[(&str, &str)] = &[
     ("window_frame_exclusion", ""),
 ];
 
+/// The parts of a guard of MySQL's emitted SQL, each with what ends it: the tests before the value,
+/// the value again as MySQL alone computes it, a column that a relation has for the guards of its
+/// readers, and a key for that column. A guard gives the value for each row that a relation keeps, so
+/// a page without it holds the same rows; it fails where MySQL computes the value for another row.
+const GUARDS: &[(&str, &str)] = &[
+    ("kept_open", "kept_then"),
+    ("kept_else", "kept_close"),
+    ("kept_close", "kept_close"),
+    ("kept_item", "kept_column"),
+    ("kept_key", "kept_column"),
+];
+
 /// The names of the relations that a value reads: a page has its own.
 const SCOPES: &[&str] = &["value_scope", "capture_scope"];
 
@@ -157,6 +169,33 @@ fn outermost<'a>(values: impl Iterator<Item = &'a RenderingEvent>) -> Vec<&'a Re
 }
 
 impl<'a> Written<'a> {
+    /// The tokens and the values without the guards.
+    fn unguarded(&self) -> [Vec<Arc<RenderingEvent>>; 2] {
+        let mut events = Vec::with_capacity(self.events.len());
+        let mut guards: Vec<(i64, i64)> = Vec::new();
+        let mut tokens = self.events.iter();
+        while let Some(event) = tokens.next() {
+            let Some((role, close)) = GUARDS.iter().find(|(open, _)| *open == event.role) else {
+                events.push(event.clone());
+                continue;
+            };
+            // The column that a relation tells is its own, or an expression with its name after it.
+            let (mut end, mut named) = (event, true);
+            while end.role != *close || !named {
+                let Some(next) = tokens.next() else { break };
+                named = *role != "kept_item" || matches!(&*end.role, "kept_item" | "kept_alias");
+                end = next;
+            }
+            guards.push((event.start, end.end));
+        }
+        let within = |start| {
+            let after = guards.partition_point(|guard| guard.0 <= start);
+            after > 0 && start < guards[after - 1].1
+        };
+        let values = (self.values.iter()).filter(|value| !within(value.start));
+        [events, values.cloned().collect()]
+    }
+
     /// The values, each with its range.
     fn ranges(&self) -> impl Iterator<Item = &'a RenderingEvent> + use<'a> {
         self.values.iter().map(|range| &**range)
@@ -244,6 +283,12 @@ pub fn same_forms(
         events: &emitted.events,
         values: &emitted.expression_ranges,
     };
+    let [events, values] = emitted.unguarded();
+    let emitted = Written {
+        events: &events,
+        values: &values,
+        ..emitted
+    };
     // MySQL stores some rows whose test of a Float for zero then has no form for an index.
     as_emitted(page, artifact, page_values, clock, true, |ordered| {
         as_emitted(page, artifact, page_values, clock, false, |plain| {
@@ -330,5 +375,46 @@ mod tests {
             let sql = String::from_utf8_lossy(emitted.sql);
             assert_eq!(Written::keeps([&page, &page], &emitted), kept, "{sql}");
         }
+    }
+    #[test]
+    fn a_guard_changes_no_form() {
+        let tokens: &[(&str, &str)] = &[
+            ("select", "SELECT "),
+            ("kept_open", "IF("),
+            ("kept_scope", "`p`"),
+            ("kept_qualifier", "."),
+            ("kept_column", "`kept`"),
+            ("kept_then", ", "),
+            ("value", "`a` / `b`"),
+            ("kept_else", ", "),
+            ("value", "`a` / `b`"),
+            ("kept_else", "NULL"),
+            ("kept_close", ")"),
+            ("kept_item", ", "),
+            ("kept_scope", "`p`"),
+            ("kept_qualifier", "."),
+            ("kept_column", "`kept`"),
+            ("kept_alias", " AS "),
+            ("kept_column", "`kept2`"),
+            ("group", " GROUP BY "),
+            ("kept_key", ", "),
+            ("kept_scope", "`p`"),
+            ("kept_qualifier", "."),
+            ("kept_column", "`kept`"),
+            ("limit", " LIMIT "),
+        ];
+        let (sql, events, _) = written(&[("", tokens)]);
+        let values: Events = (events.iter().filter(|event| event.role == "value"))
+            .cloned()
+            .collect();
+        let written = Written {
+            sql: sql.as_bytes(),
+            events: &events,
+            values: &values,
+        };
+        let [left, values] = written.unguarded();
+        let roles: Vec<_> = left.iter().map(|event| &*event.role).collect();
+        assert_eq!(roles, ["select", "value", "group", "limit"]);
+        assert_eq!(values.len(), 1);
     }
 }

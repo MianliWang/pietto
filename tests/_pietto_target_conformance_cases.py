@@ -141,7 +141,7 @@ def legacy_sql(target: str) -> str:
         " WHERE CAST(`_pietto_value_4`.`whole` AS DOUBLE) = (`pairs`.`ratio` + 0.0)))"
         " AND (NOT EXISTS (SELECT 1 FROM `phase66_pairs` AS `_pietto_value_5`"
         " WHERE `_pietto_value_5`.`code` = `pairs`.`tenth`"
-        " AND COALESCE(`_pietto_value_5`.`code` = `pairs`.`tenth`))))"
+        " AND ((`_pietto_value_5`.`code` = `pairs`.`tenth`) + 0))))"
         " AND (`wholes`.`id` IS NULL))"
         " AND (NOT EXISTS (SELECT 1 FROM `phase66_digits` AS `_pietto_value_6`"
         f" WHERE `_pietto_value_6`.`whole` = {most}"

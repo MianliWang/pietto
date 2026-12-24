@@ -3,6 +3,29 @@
 use super::*;
 
 impl RowBytes<'_> {
+    fn join_output(&mut self, unit: &Unit, c: &JoinColumn, position: usize) -> Check<()> {
+        let port = sub(&c.port.r#ref());
+        let scope = c.scope.as_ref().ok_or("AttributeError: scope")?;
+        let marker = self.markers.get(&c.r#match.r#ref()).cloned();
+        if let Some(marker) = &marker {
+            let read = sub(&marker.terminal);
+            self.syn("null_extension_open", &port, "IF(")?;
+            self.ident("null_extension_scope", &port, &scope.name)?;
+            self.syn("null_extension_qualifier", &port, ".")?;
+            self.ident("null_extension_column", &read, &marker.name)?;
+            self.syn("null_extension_then", &port, " IS NULL, NULL, ")?;
+        }
+        self.char_open(c.read.char_source(), &port)?;
+        self.ident("join_column_scope", &sub(&c.r#match.r#ref()), &scope.name)?;
+        self.syn("join_column_qualifier", &port, ".")?;
+        self.passed("join_column", unit, position, &c.read)?;
+        self.char_close(c.read.char_source(), &port)?;
+        if marker.is_some() {
+            self.syn("null_extension_close", &port, ")")?;
+        }
+        Ok(())
+    }
+
     fn join_relation(&mut self, item: &JoinInput) -> Check<()> {
         let reference = sub(&item.original.r#ref());
         let mut copied = false;
@@ -91,7 +114,7 @@ impl RowBytes<'_> {
         Ok(())
     }
 
-    pub(super) fn join_select(&mut self, unit: &JoinBody) -> Check<()> {
+    pub(super) fn join_select(&mut self, unit: &Arc<JoinBody>) -> Check<()> {
         if self.family != "mysql" || unit.kind() != AuthoredJoinKind::Full {
             return self.join_arm(unit, unit.kind());
         }
@@ -146,7 +169,7 @@ impl RowBytes<'_> {
         self.syn("lateral_row_close", &reference, ") IS NULL")
     }
 
-    fn join_arm(&mut self, unit: &JoinBody, kind: AuthoredJoinKind) -> Check<()> {
+    fn join_arm(&mut self, unit: &Arc<JoinBody>, kind: AuthoredJoinKind) -> Check<()> {
         let reference = sub(&unit.join.r#ref());
         let (left, right) = &unit.inputs;
         // An Unnest is only the right input of a CROSS, INNER or LEFT JOIN.
@@ -158,6 +181,7 @@ impl RowBytes<'_> {
             return Err("ValueError: Unnest JOIN shape");
         }
         self.syn("select", &reference, "SELECT ")?;
+        let joined = Unit::Join(unit.clone());
         let mut written = 0;
         for column in &unit.columns {
             match column {
@@ -179,29 +203,24 @@ impl RowBytes<'_> {
                         self.syn("separator", &port, ", ")?;
                     }
                     written += 1;
-                    let scope = c.scope.as_ref().ok_or("AttributeError: scope")?;
-                    let marker = self.markers.get(&c.r#match.r#ref()).cloned();
-                    if let Some(marker) = &marker {
-                        let read = sub(&marker.terminal);
-                        self.syn("null_extension_open", &port, "IF(")?;
-                        self.ident("null_extension_scope", &port, &scope.name)?;
-                        self.syn("null_extension_qualifier", &port, ".")?;
-                        self.ident("null_extension_column", &read, &marker.name)?;
-                        self.syn("null_extension_then", &port, " IS NULL, NULL, ")?;
-                    }
-                    self.char_open(c.read.char_source(), &port)?;
-                    self.ident("join_column_scope", &sub(&c.r#match.r#ref()), &scope.name)?;
-                    self.syn("join_column_qualifier", &port, ".")?;
-                    self.ident("join_column", &sub(&c.read.terminal), &c.read.name)?;
-                    self.char_close(c.read.char_source(), &port)?;
-                    if marker.is_some() {
-                        self.syn("null_extension_close", &port, ")")?;
-                    }
+                    let tests = self.guards.outputs.get(&(joined.clone(), written - 1));
+                    let tests = tests.cloned();
+                    self.kept_case(tests.as_ref(), "", &port, |r| {
+                        r.join_output(&joined, c, written - 1)
+                    })?;
                     self.syn("alias", &port, " AS ")?;
                     self.ident("label", &port, &c.label)?;
                 }
             }
         }
+        self.told_items(&joined, "", |r, position| {
+            let columns = unit.columns.iter();
+            let mut columns = columns.filter(|c| !matches!(c, JoinOutput::Withheld(_)));
+            match columns.nth(position) {
+                Some(JoinOutput::Column(c)) => r.join_output(&joined, c, position),
+                _ => Err("ValueError: bare JOIN output"),
+            }
+        })?;
         self.syn("from", &reference, " FROM ")?;
         self.join_relation(left)?;
         let Some(membership) = unit.membership else {

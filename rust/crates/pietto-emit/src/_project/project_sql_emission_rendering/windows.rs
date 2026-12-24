@@ -26,6 +26,9 @@ pub fn _window_specification(
             w.char_close(read.char_source(), reference)?;
             w.key_zero(read, reference)?;
         }
+        if let Some(unit) = w.kept_keyed.clone() {
+            kept_keys(w, &unit, alias, reference)?;
+        }
     }
     if !specification.orders.is_empty() {
         if !specification.partitions.is_empty() {
@@ -316,7 +319,7 @@ fn window_calls(
 /// overflow guard could pick a different ordering among tied rows.
 pub(super) fn window_guard_projection(
     w: &mut _Writer<'_>,
-    body: &RowBody,
+    body: &Arc<RowBody>,
     alias: &str,
 ) -> Raises<()> {
     let block = Subject::from(&body.block.r#ref());
@@ -350,5 +353,6 @@ pub(super) fn window_guard_projection(
         w.syntax(" AS ", "alias", &export)?;
         w.identifier(label, "label", &export)?;
     }
+    told_of_table(w, &Unit::Row(body.clone()), alias)?;
     w.syntax(" FROM (", "checked_from", &block)
 }

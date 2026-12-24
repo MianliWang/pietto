@@ -2,6 +2,195 @@
 
 use super::*;
 
+fn told_column(w: &mut _Writer<'_>, alias: &str, name: &str, subject: &Subject) -> Raises<()> {
+    w.identifier(alias, "kept_scope", subject)?;
+    w.syntax(".", "kept_qualifier", subject)?;
+    w.identifier(name, "kept_column", subject)
+}
+
+/// The tests of a guard or of a `kept` column, with their failures: a row at fault passes the tests
+/// before, so the condition itself fails for it, which NULL would hide.
+fn kept_tests(
+    w: &mut _Writer<'_>,
+    tests: &KeptTests,
+    alias: &str,
+    subject: &Subject,
+) -> Raises<()> {
+    for (test, after) in tests {
+        let (Test::Kept(.., missing) | Test::Condition(_, missing)) = test;
+        for (position, (symbol, column)) in missing.iter().enumerate() {
+            let open = if position == 0 { "(" } else { " IS NULL AND " };
+            let terminal = Subject::from(&column.terminal);
+            w.syntax(open, "kept_missing", subject)?;
+            w.identifier(&symbol.name, "kept_scope", &terminal)?;
+            w.syntax(".", "kept_qualifier", subject)?;
+            w.identifier(&column.name, "kept_missing_column", &terminal)?;
+        }
+        if !missing.is_empty() {
+            w.syntax(" IS NULL OR ", "kept_missing", subject)?;
+        }
+        match test {
+            Test::Kept(symbol, _, place, _) => {
+                told_column(w, &symbol.name, &kept_name(*place), subject)?;
+            }
+            Test::Condition(value, _) => {
+                let around = (w.asking, w.testing, w.repeating);
+                (w.asking, w.testing, w.repeating) = (true, false, false);
+                let written = w.scalar(value, alias);
+                (w.asking, w.testing, w.repeating) = around;
+                written?;
+            }
+        }
+        if !missing.is_empty() {
+            w.syntax(")", "kept_missing", subject)?;
+        }
+        if !after.is_empty() {
+            let role = if *after == IS_TRUE {
+                "kept_true"
+            } else {
+                "kept_and"
+            };
+            w.syntax(after, role, subject)?;
+        }
+    }
+    Ok(())
+}
+
+/// What stands for the value that `write` writes where the tests of its guard remove the row: of the
+/// same type, and NULL where the value is NULL for a missing row, by which MySQL joins a LEFT JOIN
+/// as an inner one. It neither fails nor warns, since the MySQL route refuses a warning: what could
+/// computes with zeros.
+fn bare(w: &mut _Writer<'_>, write: impl FnOnce(&mut _Writer<'_>) -> Raises<()>) -> Raises<()> {
+    let around = (w.bare, w.testing, w.repeating);
+    (w.bare, w.testing, w.repeating) = (true, true, true);
+    let written = write(w);
+    (w.bare, w.testing, w.repeating) = around;
+    written
+}
+
+/// A value, under a guard where it has `tests`.
+pub(super) fn guarded(
+    w: &mut _Writer<'_>,
+    tests: Option<&KeptTests>,
+    alias: &str,
+    subject: &Subject,
+    value: impl Fn(&mut _Writer<'_>) -> Raises<()>,
+) -> Raises<()> {
+    let Some(tests) = tests.filter(|_| !w.bare && !w.asking) else {
+        return value(w);
+    };
+    let outer = w.guards.outer;
+    w.syntax(
+        if outer { "IF(" } else { "CASE WHEN " },
+        "kept_open",
+        subject,
+    )?;
+    kept_tests(w, tests, alias, subject)?;
+    w.syntax(if outer { ", " } else { " THEN " }, "kept_then", subject)?;
+    value(w)?;
+    if outer {
+        w.syntax(", ", "kept_else", subject)?;
+        bare(w, value)?;
+    }
+    w.syntax(if outer { ")" } else { " END" }, "kept_close", subject)
+}
+
+/// The columns for the guards of its readers that a unit reads itself from a derived table.
+pub(super) fn told_of_table(w: &mut _Writer<'_>, unit: &Unit, alias: &str) -> Raises<()> {
+    for told in w.guards.told.get(unit).cloned().unwrap_or_default() {
+        let subject = unit_subject(unit)?;
+        w.syntax(", ", "kept_item", &subject)?;
+        told_column(w, alias, &told.name(), &subject)?;
+        w.syntax(" AS ", "kept_alias", &subject)?;
+        w.identifier(&told.name(), "kept_column", &subject)?;
+    }
+    Ok(())
+}
+
+/// The `kept` columns of a set, as an operand gives them or, with None, as the table does that
+/// holds the rows of all.
+pub(super) fn told_of_set(
+    w: &mut _Writer<'_>,
+    unit: &Arc<SetBody>,
+    alias: &str,
+    operand: Option<&SetOperandBody>,
+    grouped: bool,
+) -> Raises<()> {
+    let set = Unit::Set(unit.clone());
+    let subject = unit_subject(&set)?;
+    for told in w.guards.told.get(&set).cloned().unwrap_or_default() {
+        let Told::Kept(_, tests) = &told else {
+            continue;
+        };
+        let read = match operand {
+            None => Some(told.name()),
+            Some(operand) => tests.iter().find_map(|(test, _)| match test {
+                Test::Kept(symbol, _, place, _) if *symbol == operand.symbol => {
+                    Some(kept_name(*place))
+                }
+                _ => None,
+            }),
+        };
+        w.syntax(
+            if grouped { ", ANY_VALUE(" } else { ", " },
+            "kept_item",
+            &subject,
+        )?;
+        match read {
+            Some(name) => told_column(w, alias, &name, &subject)?,
+            None => w.syntax("TRUE", "kept_all", &subject)?,
+        }
+        w.syntax(
+            if grouped { ") AS " } else { " AS " },
+            "kept_alias",
+            &subject,
+        )?;
+        w.identifier(&told.name(), "kept_column", &subject)?;
+    }
+    Ok(())
+}
+
+/// What the CTE that the groups or the windows of a unit read tells for each `kept` of the unit, as
+/// their last keys: the unit has no condition of its own.
+pub(super) fn kept_keys(
+    w: &mut _Writer<'_>,
+    unit: &Unit,
+    alias: &str,
+    subject: &Subject,
+) -> Raises<()> {
+    for told in w.guards.told.get(unit).cloned().unwrap_or_default() {
+        let Told::Kept(_, tests) = told else { continue };
+        for (test, _) in tests {
+            if let Test::Kept(_, _, place, _) = test {
+                w.syntax(", ", "kept_key", subject)?;
+                told_column(w, alias, &kept_name(place), subject)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The columns of a unit for the guards of its readers, after its others. `output` writes the one at
+/// a position.
+pub(super) fn told_items(
+    w: &mut _Writer<'_>,
+    unit: &Unit,
+    alias: &str,
+    output: impl Fn(&mut _Writer<'_>, usize) -> Raises<()>,
+) -> Raises<()> {
+    for told in w.guards.told.get(unit).cloned().unwrap_or_default() {
+        let subject = unit_subject(unit)?;
+        w.syntax(", ", "kept_item", &subject)?;
+        match &told {
+            Told::Kept(_, tests) => kept_tests(w, tests, alias, &subject)?,
+            Told::Bare(position) => bare(w, |w| output(w, *position))?,
+        }
+        w.syntax(" AS ", "kept_alias", &subject)?;
+        w.identifier(&told.name(), "kept_column", &subject)?;
+    }
+    Ok(())
+}
+
 /// Each input of a JOIN, whether the JOIN NULL-extends it, and the columns that it publishes.
 #[allow(clippy::type_complexity)] // the three facts of each side
 fn join_sides(join: &JoinBody) -> [(&Arc<JoinInput>, bool, Vec<&Arc<JoinColumn>>); 2] {
@@ -75,7 +264,7 @@ fn merged_inputs(unit: &Unit) -> Option<Vec<Producer>> {
 }
 
 /// The unit that a row body reads, None for a table.
-fn scanned(body: &RowBody) -> Option<Unit> {
+pub(in crate::_project) fn scanned(body: &RowBody) -> Option<Unit> {
     match &body.scan {
         Scan::Named(scan) => Some(scan.body.clone()),
         Scan::Stage(scan) => Some(Unit::Row(scan.body.clone())),
@@ -1243,4 +1432,22 @@ pub(super) fn captures(producer: &Producer) -> bool {
     matches!(producer, Producer::Unit(unit) if inline_body(unit)
         && (spliced_value_nodes(&inline_values(unit)).iter())
             .any(|node| matches!(node, RowValue::SQLCapturedReference(_))))
+}
+
+impl _Writer<'_> {
+    /// The name of a column that an output of `unit` passes on, or of the column that takes its
+    /// place where a guard has the output as MySQL alone computes it.
+    pub(super) fn passed(
+        &mut self,
+        unit: &Unit,
+        position: usize,
+        read: &StageColumn,
+        role: &'static str,
+    ) -> Raises<()> {
+        let bare = (self.guards.bare_outputs.get(&(unit.clone(), position)))
+            .filter(|_| self.bare)
+            .cloned();
+        let name = bare.as_ref().unwrap_or(&read.name);
+        self.identifier(name, role, &Subject::from(&read.terminal))
+    }
 }

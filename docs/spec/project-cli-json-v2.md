@@ -757,6 +757,55 @@ END)`) and `division_guard_fail` (`), CAST(9223372036854775807 AS SIGNED) +
 CAST(5 AS SIGNED))`). These open and close its `binary` range in place of
 `binary_open` and `binary_close`.
 
+In a statement with a LEFT, RIGHT or FULL JOIN these three have other spellings of
+the same roles, since MySQL makes no inner JOIN of an outer one through a CASE.
+The failure is an `IF` that is else 1, and multiplies the bare operation: a `*` is
+`(IF((x * y) = 0 AND x <> 0 AND y <> 0, CAST(9223372036854775807 AS SIGNED) +
+CAST(1 AS SIGNED), 1) * (x * y))`, a `Float` `/` has the test for a zero divisor in
+a second `IF` in place of that 1, and an `Int` `/` or `%` is `(IF(y = 0 AND x IS NOT
+NULL, CAST(9223372036854775807 AS SIGNED) + CAST(5 AS SIGNED), 1) * (x DIV
+CAST(y AS DECIMAL(19, 0))))`, without the test for 1. Where an operand reads a `?`,
+the `COALESCE` stands in parentheses and `(a <> a)`, which is 0 or NULL, is
+subtracted for each part `a`, in the roles `division_guard_minus` (` - (`) and
+`division_guard_differs` (` <> ` and `)`), before `division_guard_close` (`)`). A
+`lower` or `upper` that tests its text has `IF(t, e, f)` for `CASE WHEN t THEN e
+ELSE f END`.
+
+Where a condition of a MySQL statement reads a value for which Pietto's SQL can fail
+and a filter of its relation removes rows, the value stands in `CASE WHEN t THEN e
+END`, as the [language page](../language.md#filtered-values) states: `t` holds the
+tests of the filter that read no table but those of `e`, and the reads `alias.kept` of
+the CTEs that `e` reads, between ` AND `, or ` IS TRUE AND ` before a test that can
+fail. In a statement with a LEFT, RIGHT or FULL JOIN the form is `IF(t, e, b)`, where
+`b` is `e` computed with zeros, so that it neither fails nor makes MySQL warn, and has
+NULL for a `?` and for the read of another relation. In `b`, an operation on two Int or
+Float values is `(x * 0 + y * 0)`, the minus and the `abs` of an Int have ` * 0)` for
+their closing parenthesis, `add_months(d, n)` is `DATE_ADD(d, INTERVAL n * 0 MONTH)`,
+`lpad(s, n, c)` is `LEFT(s, n * 0)` and a Decimal `x` is `CAST(x * 0 AS DECIMAL(p,s))`. Such a CTE has more columns, the last ones of its column list and of its
+SELECT: `kept`, `kept2`, ..., one for each set of tables that its tests read, whose
+value is `t`, or `t IS TRUE` where `t` is one Bool that is no comparison (an operand
+of a union that removes no row has `TRUE` there), and `bare1`, `bare2`, ..., which
+has the column of that number as `b` has it. A CTE whose JOIN can
+leave out the row that a test reads has ``(`m1`.`c0` IS NULL OR u)`` in `t`, where `u`
+is `` `m1`.`kept` `` or a test in the `ON` of that JOIN, with one column that is NULL
+only there, or more between ` IS NULL AND `. The derived table of a `let` with a
+`capture` has the guard and the columns as a CTE has, but no test of a captured
+column in either. Where a LEFT JOIN reads it, a value in the `ON` of that JOIN can ask
+its `kept`, and what is computed after that JOIN asks none of it.
+In a CTE with groups or windows, a `kept` of the CTE that it reads is also a
+last key of the `GROUP BY` and of each `PARTITION BY`. The additive `ranges`
+roles are the `syntax` roles `kept_open` (`CASE WHEN ` or `IF(`), `kept_and`,
+`kept_then` (` THEN ` or `, `), `kept_else` (`, `, before `b`, and each `NULL` in `b`) and `kept_close`
+(` END` or `)`) around a value, `kept_item` (`, `, or
+`, ANY_VALUE(` in a union that groups its rows), `kept_alias` (` AS ` or
+`) AS `), `kept_all` (`TRUE`) of the column, `kept_true` (` IS TRUE`),
+`kept_missing` (`(`, ` IS NULL AND `, ` IS NULL OR ` and `)`) around the
+columns of a row left out, `kept_key` (`, `) before that key, and `kept_qualifier`
+(`.`), and the `identifier` roles `kept_scope`, `kept_column` and
+`kept_missing_column` of a read. The tests have the roles that they have in the
+filter, their quotients without guards. A statement without a value that Pietto's SQL
+can fail for behind a filter has none of these roles.
+
 A MySQL `lpad` whose width has no proven bound of at most 256 ends the
 `evidence` of its `scalar_call` requirement with
 `{"limit_exceeded": "target_checked_text_packet"}`: its

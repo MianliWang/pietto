@@ -13,7 +13,31 @@ pub(super) fn direction(direction: &str) -> Check<&'static str> {
 }
 
 impl RowBytes<'_> {
-    pub(super) fn result_select(&mut self, body: &RowResultBody) -> Check<()> {
+    fn result_output(
+        &mut self,
+        body: &Arc<RowResultBody>,
+        position: usize,
+        alias: &str,
+    ) -> Check<()> {
+        use crate::py::ResultColumnOrResultGroupColumn as R;
+        let Some(R::ResultColumn(c)) = body.columns.get(position) else {
+            return Err("ValueError: result output");
+        };
+        self.ident(
+            "result_carry_scope",
+            &sub(&c.projection_port.plan_ref()),
+            alias,
+        )?;
+        self.syn("result_carry_qualifier", &sub(&c.export.plan_ref()), ".")?;
+        self.passed(
+            "result_carry_column",
+            &Unit::Result(body.clone()),
+            position,
+            &c.read,
+        )
+    }
+
+    pub(super) fn result_select(&mut self, body: &Arc<RowResultBody>) -> Check<()> {
         use crate::py::ResultColumnOrResultGroupColumn as R;
         let scan = &body.scan;
         let alias = scan.symbol.name.as_str();
@@ -59,14 +83,11 @@ impl RowBytes<'_> {
                     if position > 0 {
                         self.syn("separator", &export, ", ")?;
                     }
-                    let projection_port = sub(&c.projection_port.plan_ref());
                     let float = grouped && self.float_key(&c.read);
                     if float {
                         self.syn("float_key_open", &export, "ANY_VALUE(")?;
                     }
-                    self.ident("result_carry_scope", &projection_port, alias)?;
-                    self.syn("result_carry_qualifier", &export, ".")?;
-                    self.ident("result_carry_column", &sub(&c.read.terminal), &c.read.name)?;
+                    self.result_output(body, position, alias)?;
                     if float {
                         self.syn("float_key_close", &export, ")")?;
                     }
@@ -89,6 +110,9 @@ impl RowBytes<'_> {
             self.syn("separator", &sub(&ordinal.order.order.r#ref()), ", ")?;
             self.ordinal(ordinal)?;
         }
+        self.told_items(&Unit::Result(body.clone()), alias, |r, position| {
+            r.result_output(body, position, alias)
+        })?;
         let stage = sub(&scan.body.block.r#ref());
         let unit = Unit::Row(scan.body.clone());
         self.syn("from", &stage, " FROM ")?;
@@ -121,6 +145,7 @@ impl RowBytes<'_> {
                     self.syn("float_key_zero", &export, " + 0e0")?;
                 }
             }
+            self.kept_keys(&Unit::Result(body.clone()), alias, distinct)?;
             if !has_float {
                 self.syn("distinct_having", distinct, " HAVING COUNT(*) > 0")?;
             }

@@ -838,9 +838,14 @@ def _held(fields: tuple, data: plans.Data, target: str, index: int | str) -> lis
             keys += f", INDEX ({name}{'(99)' if wide else ''})"
     space = f"{'SCHEMA' if target == 'postgres' else 'DATABASE'} d{index}"
     tables = {"t": list(data.t), "u": list(data.u)}
-    return [f"CREATE {space}", *_tables(fields, tables, target, f"d{index}", keys)] + (
-        [f"ANALYZE TABLE d{index}.t, d{index}.u"] if target == "mysql" else []
-    )
+    # Else PostgreSQL's autovacuum gives a statement another plan between two passes.
+    analyze = "ANALYZE" if target == "postgres" else "ANALYZE TABLE"
+    return [
+        f"CREATE {space}",
+        *_tables(fields, tables, target, f"d{index}", keys),
+        f"{analyze} d{index}.t",
+        f"{analyze} d{index}.u",
+    ]
 
 
 def _run(connection: Any, statements: list[str]) -> None:

@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use pietto_emit::_project::project_sql_emission_ast::{Producer, Unit};
 use pietto_emit::_project::project_sql_emission_joins::JoinInput;
-use pietto_emit::_project::project_sql_emission_rendering::RenderingEvent;
+use pietto_emit::_project::project_sql_emission_rendering::{RenderedSQL, RenderingEvent};
 use pietto_emit::_project::project_sql_emission_results::ResultOrderItem;
 use pietto_emit::py::ResultColumnOrResultGroupColumn as R;
 use pietto_plan::_project::project_sql_plan::Raised;
@@ -29,6 +29,8 @@ pub struct OriginalFragment {
     pub unit: OutputUnit,
     pub events: Vec<Arc<RenderingEvent>>,
     pub position: i64,
+    /// The columns that its CTE has after those of its unit, for the guards of MySQL.
+    pub told: Vec<String>,
 }
 impl std::fmt::Debug for OriginalFragment {
     /// The dataclass repr (`unit` and `events` are `repr=False`).
@@ -93,8 +95,23 @@ pub fn original_fragments(program: &GuardProgram) -> Result<Vec<OriginalFragment
                 .cloned()
                 .collect(),
             position: i as i64,
+            told: (openings.get(i)).map_or_else(Vec::new, |open| told(rendered, open)),
         })
         .collect())
+}
+
+/// The names of these columns, which stand last before the opening of a CTE's body.
+fn told(rendered: &RenderedSQL, open: &Arc<RenderingEvent>) -> Vec<String> {
+    let mut events = rendered.events.iter().rev();
+    events.by_ref().find(|event| Arc::ptr_eq(event, open));
+    let columns = events.take_while(|event| event.role.starts_with("kept_"));
+    let columns = columns.filter(|event| event.role == "kept_column");
+    let mut names: Vec<_> = columns
+        .filter_map(|event| rendered.sql.get(event.start as usize..event.end as usize))
+        .map(|name| String::from_utf8_lossy(name).replace('`', ""))
+        .collect();
+    names.reverse();
+    names
 }
 
 /// py: `_project/project_guard_lowering.py:42`

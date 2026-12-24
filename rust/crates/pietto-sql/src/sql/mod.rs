@@ -9,6 +9,7 @@ pub mod mysql;
 pub mod mysql_ctes;
 pub mod mysql_expressions;
 pub mod mysql_extremes;
+pub mod mysql_guards;
 pub mod mysql_laterals;
 pub mod mysql_paired;
 pub mod mysql_pairs;

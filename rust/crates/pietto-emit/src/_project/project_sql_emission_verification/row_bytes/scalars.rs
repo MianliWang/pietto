@@ -41,6 +41,39 @@ const QUOTIENT_GUARD: &Guard = &[
     (1, "quotient_guard_close", ") END"),
 ];
 
+/// The two where the statement has an outer JOIN: the failures stand in a factor of 1, so that the
+/// operation is NULL for a missing row outside every CASE.
+const OUTER_PRODUCT_GUARD: &Guard = &[
+    (0, "arithmetic_operator", " * "),
+    (1, "product_guard_zero", ") = 0 AND "),
+    (0, "product_guard_and", " <> 0 AND "),
+    (
+        1,
+        "product_guard_then",
+        " <> 0, CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED), 1) * (",
+    ),
+    (0, "arithmetic_operator", " * "),
+    (1, "product_guard_close", "))"),
+];
+
+const OUTER_QUOTIENT_GUARD: &Guard = &[
+    (0, "arithmetic_operator", " / "),
+    (1, "quotient_guard_and", ") = 0 AND "),
+    (
+        0,
+        "quotient_guard_underflow",
+        " <> 0, CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED), IF(",
+    ),
+    (0, "quotient_guard_present", " IS NOT NULL AND "),
+    (
+        1,
+        "quotient_guard_zero",
+        " = 0, CAST(9223372036854775807 AS SIGNED) + CAST(4 AS SIGNED), 1)) * (",
+    ),
+    (0, "arithmetic_operator", " / "),
+    (1, "quotient_guard_close", "))"),
+];
+
 impl RowBytes<'_> {
     /// py: `operation_operand`: a narrow PostgreSQL Int operation computed in bigint
     /// CASTs its first operand; a typed NULL Int arithmetic operand CASTs to the Int
@@ -293,7 +326,17 @@ impl RowBytes<'_> {
 
     fn tested_scalar(&mut self, value: &RowValue, alias: &str, test: ZeroTest) -> Check<()> {
         let start = self.t.offset;
+        let name = |r: &Self, read: &rows::StageColumn| {
+            let bare = r.guards.bare_reads.get(&value_id(value));
+            bare.filter(|_| r.bare).unwrap_or(&read.name).clone()
+        };
         match value {
+            RowValue::SQLListOperation(v) if self.bare => {
+                self.syn("kept_else", &sub(v.original.original_ref()), "NULL")
+            }
+            RowValue::SQLBlockRead(v) if self.bare => {
+                self.syn("kept_else", &sub(v.original.original_ref()), "NULL")
+            }
             RowValue::SQLListOperation(v) => self.list_operation(v, alias, start),
             RowValue::SQLBlockRead(v) if matches!(v.kind.as_str(), "in" | "not_in") => {
                 self.block_membership(v, alias, start)
@@ -305,7 +348,8 @@ impl RowBytes<'_> {
                 self.char_open(char, &reference)?;
                 self.ident("capture_scope", &sub(&v.capture.r#ref()), &v.scope.name)?;
                 self.syn("capture_qualifier", &reference, ".")?;
-                self.ident("capture_column", &sub(&v.column.terminal), &v.column.name)?;
+                let name = name(self, &v.column);
+                self.ident("capture_column", &sub(&v.column.terminal), &name)?;
                 self.char_close(char, &reference)?;
                 self.span("capture", &reference, start);
                 Ok(())
@@ -317,19 +361,41 @@ impl RowBytes<'_> {
                 self.char_open(char, &reference)?;
                 self.ident("value_scope", &sub(&v.port), scope)?;
                 self.syn("value_qualifier", &reference, ".")?;
-                self.ident("value_column", &sub(&v.column.terminal), &v.column.name)?;
+                let name = name(self, &v.column);
+                self.ident("value_column", &sub(&v.column.terminal), &name)?;
                 self.char_close(char, &reference)?;
                 self.span("reference", &reference, start);
                 Ok(())
             }
             RowValue::SQLParameterRead(v) => self.parameter_read(v),
-            RowValue::SQLOperation(v) => match decimals::conversion(self.ast, self.family, v) {
-                Some(digits) => self.decimal(v, digits, alias, start),
-                None => self.operation(v, alias, start, test),
-            },
+            RowValue::SQLOperation(v) => {
+                let tests = self.guards.values.get(v).filter(|_| !self.testing);
+                let Some(tests) = tests.cloned() else {
+                    return self.converted(v, alias, start, test);
+                };
+                let reference = sub(v.original.original_ref());
+                self.kept_case(Some(&tests), alias, &reference, |r| {
+                    let start = r.t.offset;
+                    r.converted(v, alias, start, test)
+                })
+            }
             RowValue::SQLNull(v) => self.constant(&Chain::SQLNull(v.clone())),
             RowValue::SQLAnchor(v) => self.constant(&Chain::SQLAnchor(v.clone())),
             RowValue::SQLUnary(v) => self.constant(&Chain::SQLUnary(v.clone())),
+        }
+    }
+
+    /// One operation, a Decimal one in its own type.
+    fn converted(
+        &mut self,
+        value: &Arc<SQLOperation>,
+        alias: &str,
+        start: i64,
+        test: ZeroTest,
+    ) -> Check<()> {
+        match decimals::conversion(self.ast, self.family, value) {
+            Some(digits) => self.decimal(value, digits, alias, start),
+            None => self.operation(value, alias, start, test),
         }
     }
 
@@ -389,7 +455,7 @@ impl RowBytes<'_> {
         start: i64,
     ) -> Check<()> {
         let reference = sub(value.original.original_ref());
-        let guarded = passes && !self.pg();
+        let guarded = passes && !self.pg() && !self.bare;
         if guarded {
             self.syn("decimal_guard_open", &reference, "JSON_VALUE(CAST(")?;
         } else {
@@ -404,7 +470,8 @@ impl RowBytes<'_> {
             let target = if self.pg() {
                 format!(" AS pg_catalog.numeric({precision}, {scale}))")
             } else {
-                format!(" AS DECIMAL({precision},{scale}))")
+                let zero = if self.bare { " * 0" } else { "" };
+                format!("{zero} AS DECIMAL({precision},{scale}))")
             };
             self.syn("decimal_cast_close", &reference, &target)?;
         }
@@ -519,13 +586,7 @@ impl RowBytes<'_> {
             "CAST("
         };
         self.syn("anchor_open", &reference, opening)?;
-        let placeholder = if self.pg() {
-            format!("${}", value.r#use.server_index)
-        } else {
-            "?".to_owned()
-        };
-        self.t
-            .take("parameter", &tag, &reference, Some(&placeholder), false)?;
+        self.slot(value.r#use.server_index, &tag, &reference)?;
         let storage = &value.realization.storage;
         let decimal = storage
             .get("precision")
@@ -536,6 +597,19 @@ impl RowBytes<'_> {
         self.syn("anchor_close", &reference, &suffix)?;
         self.span("anchor", &reference, start);
         Ok(())
+    }
+
+    /// A placeholder, or the NULL that stands for it in a guard's second value.
+    fn slot(&mut self, server_index: i64, tag: &str, subject: &RenderSubject) -> Check<()> {
+        if self.bare {
+            return self.syn("kept_else", subject, "NULL");
+        }
+        let text = if self.pg() {
+            format!("${server_index}")
+        } else {
+            "?".to_owned()
+        };
+        (self.t.take("parameter", tag, subject, Some(&text), false)).map(|_| ())
     }
 
     fn constant(&mut self, value: &Chain) -> Check<()> {
@@ -562,18 +636,7 @@ impl RowBytes<'_> {
         }
         match leaf {
             ValueNode::SQLParameter(parameter) => {
-                let placeholder = if self.pg() {
-                    format!("${}", parameter.r#use.server_index)
-                } else {
-                    "?".to_owned()
-                };
-                self.t.take(
-                    "parameter",
-                    tag,
-                    &sub(&parameter.site),
-                    Some(&placeholder),
-                    false,
-                )?;
+                self.slot(parameter.r#use.server_index, tag, &sub(&parameter.site))?;
             }
             ValueNode::SQLNull(null) => {
                 let token = parameters::literal_token(ast, leaf, self.family);
@@ -628,7 +691,8 @@ impl RowBytes<'_> {
                 let open = parameters::sign_open(self.family, tag, operator, false);
                 self.syn("unary_open", &reference, open)?;
                 self.operand(value, 0, alias)?;
-                self.syn("unary_close", &reference, ")")?;
+                let close = self.of_zero(tag == "Int");
+                self.syn("unary_close", &reference, close)?;
                 self.span("unary", &reference, start);
                 return Ok(());
             }
@@ -802,16 +866,34 @@ impl RowBytes<'_> {
             self.span("binary", &reference, start);
             return Ok(());
         }
+        // A guard's second value fails for no operands.
+        if self.bare && value.kind == "arithmetic" && ["Int", "Float"].contains(&tag) {
+            self.syn("binary_open", &reference, "(")?;
+            self.operand(value, 0, alias)?;
+            self.syn("arithmetic_operator", &reference, " * 0 + ")?;
+            self.operand(value, 1, alias)?;
+            self.syn("binary_close", &reference, " * 0)")?;
+            self.span("binary", &reference, start);
+            return Ok(());
+        }
         let folded = || (operands.iter()).all(|o| _float_literal_value(ast, o).is_some());
         let guard = match operator {
             _ if self.family != "mysql" || self.repeating => None,
             _ if value.kind != "arithmetic" || tag != "Float" => None,
-            "*" if !folded() => Some(("product_guard_open", PRODUCT_GUARD)),
+            "*" if folded() => None,
+            "*" if self.guards.outer => Some(("product_guard_open", OUTER_PRODUCT_GUARD)),
+            "*" => Some(("product_guard_open", PRODUCT_GUARD)),
+            "/" if self.guards.outer => Some(("quotient_guard_open", OUTER_QUOTIENT_GUARD)),
             "/" => Some(("quotient_guard_open", QUOTIENT_GUARD)),
             _ => None,
         };
         if let Some((role, rest)) = guard {
-            self.syn(role, &reference, "CASE WHEN (")?;
+            let open = if self.guards.outer {
+                "(IF(("
+            } else {
+                "CASE WHEN ("
+            };
+            self.syn(role, &reference, open)?;
             for (index, (position, role, text)) in rest.iter().enumerate() {
                 // Only the operands that the guard computes first hold guards of their own.
                 self.repeating = index > 1;
@@ -876,6 +958,11 @@ impl RowBytes<'_> {
         Ok(())
     }
 
+    /// The end of an operation that would fail for the least Int, in a guard's second value.
+    pub(super) fn of_zero(&self, is_int: bool) -> &'static str {
+        if self.bare && is_int { " * 0)" } else { ")" }
+    }
+
     /// A guarded MySQL Int `/` or `%`: its zero divisor fails unless the dividend is NULL, and a
     /// quotient by 1 is the dividend or a DECIMAL quotient, never `DIV 1`. The test for zero, which
     /// reads the divisor for every dividend, holds the guards of the divisor.
@@ -885,16 +972,22 @@ impl RowBytes<'_> {
         let reference = sub(value.original.original_ref());
         let bound = value.operands.iter().any(_reads_slot);
         let mut decimal = operator == "/";
+        let outer = self.guards.outer;
         if self.testing {
             self.syn("binary_open", &reference, "(")?;
         } else if bound {
-            self.syn("division_guard_coalesce", &reference, "COALESCE((")?;
+            let open = if outer { "(COALESCE((" } else { "COALESCE((" };
+            self.syn("division_guard_coalesce", &reference, open)?;
         } else {
-            self.syn("division_guard_open", &reference, "CASE WHEN ")?;
+            let open = if outer { "(IF(" } else { "CASE WHEN " };
+            self.syn("division_guard_open", &reference, open)?;
             self.operand(value, 1, alias)?;
             self.syn("division_guard_zero", &reference, " = 0 AND ")?;
             self.tested(value, 0, alias)?;
-            if decimal
+            if outer {
+                let text = format!(" IS NOT NULL, {RAISE}, 1) * (");
+                self.syn("division_guard_then", &reference, &text)?;
+            } else if decimal
                 && !value
                     .operands
                     .iter()
@@ -931,25 +1024,45 @@ impl RowBytes<'_> {
         if self.testing {
             self.syn("binary_close", &reference, ")")
         } else if !bound {
-            self.syn("division_guard_close", &reference, ") END")
+            let close = if outer { "))" } else { ") END" };
+            self.syn("division_guard_close", &reference, close)
         } else {
+            let mut parts = Vec::new();
             let mut before = ("division_guard_present", "), CASE WHEN ");
             for operand in &value.operands {
                 for test in _null_tests(ast, operand).ok_or("ValueError: division operand")? {
                     self.syn(before.0, &reference, before.1)?;
                     before = ("division_guard_and", " IS NOT NULL AND ");
-                    self.testing = true;
-                    self.scalar(test, alias)?;
-                    self.testing = false;
+                    self.tested_part(test, alias)?;
+                    parts.push(test);
                 }
             }
             if before.0 == "division_guard_present" {
-                let text = format!("), {RAISE})");
+                let text = format!("), {RAISE}){}", if outer { ")" } else { "" });
                 return self.syn("division_guard_fail", &reference, &text);
             }
             let text = format!(" IS NOT NULL THEN {RAISE} END)");
-            self.syn("division_guard_raise", &reference, &text)
+            self.syn("division_guard_raise", &reference, &text)?;
+            if !outer {
+                return Ok(());
+            }
+            // Each part again, so that MySQL finds the whole NULL where one is.
+            for part in parts {
+                self.syn("division_guard_minus", &reference, " - (")?;
+                self.tested_part(part, alias)?;
+                self.syn("division_guard_differs", &reference, " <> ")?;
+                self.tested_part(part, alias)?;
+                self.syn("division_guard_differs", &reference, ")")?;
+            }
+            self.syn("division_guard_close", &reference, ")")
         }
+    }
+
+    fn tested_part(&mut self, part: &RowValue, alias: &str) -> Check<()> {
+        self.testing = true;
+        self.scalar(part, alias)?;
+        self.testing = false;
+        Ok(())
     }
 
     /// An operand without the guards of its own Int divisions.

@@ -113,7 +113,7 @@ pub fn _join_condition(w: &mut _Writer<'_>, unit: &JoinBody) -> Raises<()> {
 
 /// py: `_project/project_sql_emission_rendering.py:2151`: one JOIN occurrence's own SELECT:
 /// explicit ordered published ports; a withheld nested port has no SELECT item.
-pub fn _join_select(w: &mut _Writer<'_>, unit: &JoinBody) -> Raises<()> {
+pub fn _join_select(w: &mut _Writer<'_>, unit: &Arc<JoinBody>) -> Raises<()> {
     if w.family() != "mysql" || unit.kind() != AuthoredJoinKind::Full {
         return join_arm(w, unit, unit.kind());
     }
@@ -162,9 +162,45 @@ fn lateral_row(w: &mut _Writer<'_>, unit: &JoinBody) -> Raises<()> {
     Ok(())
 }
 
-fn join_arm(w: &mut _Writer<'_>, unit: &JoinBody, kind: AuthoredJoinKind) -> Raises<()> {
+fn join_output(
+    w: &mut _Writer<'_>,
+    unit: &Unit,
+    column: &JoinColumn,
+    position: usize,
+) -> Raises<()> {
+    let port = Subject::from(&column.port.r#ref());
+    let scope = (column.scope.as_ref()).ok_or_else(|| unrenderable("JOIN column scope"))?;
+    let marker = w.markers.get(&column.r#match.r#ref()).cloned();
+    if let Some(marker) = &marker {
+        w.syntax("IF(", "null_extension_open", &port)?;
+        w.identifier(&scope.name, "null_extension_scope", &port)?;
+        w.syntax(".", "null_extension_qualifier", &port)?;
+        w.identifier(
+            &marker.name,
+            "null_extension_column",
+            &Subject::from(&marker.terminal),
+        )?;
+        w.syntax(" IS NULL, NULL, ", "null_extension_then", &port)?;
+    }
+    w.char_open(column.read.char_source(), &port)?;
+    w.identifier(
+        &scope.name,
+        "join_column_scope",
+        &Subject::from(&column.r#match.r#ref()),
+    )?;
+    w.syntax(".", "join_column_qualifier", &port)?;
+    w.passed(unit, position, &column.read, "join_column")?;
+    w.char_close(column.read.char_source(), &port)?;
+    if marker.is_some() {
+        w.syntax(")", "null_extension_close", &port)?;
+    }
+    Ok(())
+}
+
+fn join_arm(w: &mut _Writer<'_>, unit: &Arc<JoinBody>, kind: AuthoredJoinKind) -> Raises<()> {
     let reference = Subject::from(&unit.join.r#ref());
     let (left, right) = &unit.inputs;
+    let joined = Unit::Join(unit.clone());
     w.syntax("SELECT ", "select", &reference)?;
     let mut written = 0;
     for column in &unit.columns {
@@ -190,41 +226,25 @@ fn join_arm(w: &mut _Writer<'_>, unit: &JoinBody, kind: AuthoredJoinKind) -> Rai
             w.syntax(", ", "separator", &port)?;
         }
         written += 1;
-        let scope = column
-            .scope
-            .as_ref()
-            .ok_or_else(|| unrenderable("JOIN column scope"))?;
-        let marker = w.markers.get(&column.r#match.r#ref()).cloned();
-        if let Some(marker) = &marker {
-            w.syntax("IF(", "null_extension_open", &port)?;
-            w.identifier(&scope.name, "null_extension_scope", &port)?;
-            w.syntax(".", "null_extension_qualifier", &port)?;
-            w.identifier(
-                &marker.name,
-                "null_extension_column",
-                &Subject::from(&marker.terminal),
-            )?;
-            w.syntax(" IS NULL, NULL, ", "null_extension_then", &port)?;
-        }
-        w.char_open(column.read.char_source(), &port)?;
-        w.identifier(
-            &scope.name,
-            "join_column_scope",
-            &Subject::from(&column.r#match.r#ref()),
-        )?;
-        w.syntax(".", "join_column_qualifier", &port)?;
-        w.identifier(
-            &column.read.name,
-            "join_column",
-            &Subject::from(&column.read.terminal),
-        )?;
-        w.char_close(column.read.char_source(), &port)?;
-        if marker.is_some() {
-            w.syntax(")", "null_extension_close", &port)?;
-        }
+        let tests = w
+            .guards
+            .outputs
+            .get(&(joined.clone(), written - 1))
+            .cloned();
+        guarded(w, tests.as_ref(), "", &port, |w| {
+            join_output(w, &joined, column, written - 1)
+        })?;
         w.syntax(" AS ", "alias", &port)?;
         w.identifier(&column.label, "label", &port)?;
     }
+    told_items(w, &joined, "", |w, position| {
+        let shown = unit.columns.iter();
+        let mut shown = shown.filter(|column| !matches!(column, JoinOutput::Withheld(_)));
+        match shown.nth(position) {
+            Some(JoinOutput::Column(column)) => join_output(w, &joined, column, position),
+            _ => Err(unrenderable("bare JOIN output")),
+        }
+    })?;
     w.syntax(" FROM ", "from", &reference)?;
     _join_relation(w, left)?;
     let Some(membership) = unit.membership else {

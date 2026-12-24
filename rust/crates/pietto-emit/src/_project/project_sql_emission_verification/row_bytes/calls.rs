@@ -77,6 +77,14 @@ impl RowBytes<'_> {
         let reference = sub(value.original.original_ref());
         let operands: &[RowValue; 3] =
             (value.operands.as_slice().try_into()).map_err(|_| "ValueError: scalar call family")?;
+        if self.bare {
+            let [text, width, _] = operands;
+            self.syn("scalar_call_open", &reference, "LEFT(")?;
+            self.scalar(text, alias)?;
+            self.syn("scalar_call_separator", &reference, ", ")?;
+            self.scalar(width, alias)?;
+            return self.syn("scalar_call_close", &reference, " * 0)");
+        }
         let columns = ["`text`", "`width`"].into_iter().zip(operands);
         let columns: Vec<_> = columns.filter(|(_, operand)| pad_column(operand)).collect();
         let width = rows::realization_of(self.ast, &operands[1], self.family);
@@ -294,6 +302,9 @@ impl RowBytes<'_> {
                             (1, &shifted),
                         ],
                     ),
+                    ("add_months", "mysql") if self.bare => {
+                        ("DATE_ADD(", &[(0, ", INTERVAL "), (1, " * 0 MONTH)")])
+                    }
                     ("add_months", "mysql") => (
                         &days[0],
                         &[
@@ -579,27 +590,33 @@ impl RowBytes<'_> {
                     && rows::repeatable_scalar_operands(self.ast, operands)
                     && !operands.iter().any(rows::reads_placeholder)
                 {
-                    self.syn(
-                        "scalar_call_open",
-                        &reference,
-                        "CASE WHEN CHAR_LENGTH(UPPER(",
-                    )?;
+                    let [open, then, other, close] = if self.guards.outer {
+                        ["IF(", ", ", ", ", ")"]
+                    } else {
+                        ["CASE WHEN ", " THEN ", " ELSE ", " END"]
+                    };
+                    let open = format!("{open}CHAR_LENGTH(UPPER(");
+                    self.syn("scalar_call_open", &reference, &open)?;
                     self.scalar(at(0)?, alias)?;
                     self.syn("scalar_call_separator", &reference, ")) < CHAR_LENGTH(")?;
                     self.scalar(at(0)?, alias)?;
                     self.syn(
                         "scalar_call_separator",
                         &reference,
-                        &format!(") THEN {replace}"),
+                        &format!("){then}{replace}"),
                     )?;
                     self.scalar(at(0)?, alias)?;
                     self.syn(
                         "scalar_call_separator",
                         &reference,
-                        &format!("{pairs}) ELSE UPPER(CAST("),
+                        &format!("{pairs}){other}UPPER(CAST("),
                     )?;
                     self.scalar(at(0)?, alias)?;
-                    self.syn("scalar_call_close", &reference, &format!("{copy_end} END"))?;
+                    self.syn(
+                        "scalar_call_close",
+                        &reference,
+                        &format!("{copy_end}{close}"),
+                    )?;
                 } else {
                     self.syn("scalar_call_open", &reference, &replace)?;
                     self.scalar(at(0)?, alias)?;
@@ -643,7 +660,8 @@ impl RowBytes<'_> {
                         ") AS CHAR) AS DATETIME(6))".to_owned(),
                     )
                 } else {
-                    (format!("{spelling}("), ")".to_owned())
+                    let close = self.of_zero(name == "abs" && tag == "Int");
+                    (format!("{spelling}("), close.to_owned())
                 };
                 self.syn("scalar_call_open", &reference, &opening)?;
                 let separator = if spelling.is_empty() { " || " } else { ", " };

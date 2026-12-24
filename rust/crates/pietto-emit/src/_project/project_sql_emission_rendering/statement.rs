@@ -219,6 +219,11 @@ pub fn _cte_columns(w: &mut _Writer<'_>, unit: &Unit) -> Raises<()> {
         w.syntax(", ", "terminal_separator", &reference)?;
         w.identifier(&ordinal.symbol.name, "ordinal_column", &reference)?;
     }
+    for told in w.guards.told.get(unit).cloned().unwrap_or_default() {
+        let block = unit_subject(unit)?;
+        w.syntax(", ", "kept_item", &block)?;
+        w.identifier(&told.name(), "kept_column", &block)?;
+    }
     Ok(())
 }
 
@@ -284,6 +289,10 @@ fn render_units(w: &mut _Writer<'_>, units: &[Unit]) -> Raises<()> {
         let limited = (w.stored.iter()).chain(&w.copied).chain(counted);
         let limited = limited.cloned().collect();
         w.pushed = pushed_equalities(w.ast, units, &limited, &w.apart, &w.markers);
+        let read =
+            |unit: &Unit| Reading::of(unit, w.apart.contains_key(unit), w.stored.contains(unit));
+        let filled = |column: &JoinColumn| w.markers.contains_key(&column.r#match.r#ref());
+        w.guards = guards(w.ast, units, &filled, &read);
     }
     if !cte_units.is_empty() {
         let scope = w.scope()?;

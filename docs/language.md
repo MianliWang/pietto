@@ -742,10 +742,9 @@ other statements keep the plain SQL:
   `p.city == "c34"` or `p.city is not None` for a stored column `city`, makes
   MySQL join it as an inner JOIN. One that is `None` only through a function or
   form whose SQL is a CASE, COALESCE or NULLIF does not, and the line stays:
-  `lower`, `upper`, `lpad`, `round` of a `Float`, `coalesce`, `nullif`,
-  `a if c else b`, `/` of a `Float`, and `/` and `%` of an `Int` whose divisor is
-  tested for 0, in the conjunct itself or in a relation's column that it
-  reads, such as `p.name == "a"` for `name = lower(title)`. The line also stays
+  `lpad`, `round` of a `Float`, `coalesce`, `nullif` and `a if c else b`, in the
+  conjunct itself or in a relation's column that it reads, such as `p.name == "a"`
+  for `name = coalesce(title, "a")`. The line also stays
   where the conjunct is `None` only as the rows of two tables are missing
   together, such as `p.city != "x" or p.code != "y"` where the relation joins
   the table of `code` to that of `city`. A reader's conjunct does so only for the
@@ -1681,8 +1680,9 @@ CASE WHEN (x * y) = 0 AND x <> 0 AND y <> 0
      ELSE (x * y) END
 ```
 
-`+`, `-` and a sign need none: a sum or difference is `0.0` only when it is
-exactly zero. A [quotient](#float-division) has a guard of the same shape. Where
+In a statement with a LEFT, RIGHT or FULL JOIN the guard has
+[another form](#filtered-values), a factor that is 1 or fails. `+`, `-` and a sign
+need none: a sum or difference is `0.0` only when it is exactly zero. A [quotient](#float-division) has a guard of the same shape. Where
 an operand is itself a product or a quotient, its guard stands once, in the
 operation that the outer guard computes first, and the outer guard's later reads
 of the operand are the bare operation. So n products and quotients nested in one
@@ -5448,7 +5448,9 @@ CASE WHEN (a / b) = 0 AND a <> 0
 ```
 
 Each sum leaves `BIGINT`, which raises error 1690 (SQLSTATE 22003), as MySQL's
-own `/` does for a quotient outside binary64. A single file has no contract
+own `/` does for a quotient outside binary64. In a statement with a LEFT, RIGHT or
+FULL JOIN the two sums stand in [a factor of the quotient](#filtered-values). A
+single file has no contract
 that says how a column is stored, so its first test reads `(a * 1e0 / b) = 0`:
 where MySQL computes the quotient as a DECIMAL, as in `amount * 1.0 /
 quantity`, the test still computes in DOUBLE and the quotient keeps the digits
@@ -5457,7 +5459,8 @@ the same three checks ([arithmetic](spec/duckdb-arrow-route-v1.md#arithmetic)),
 and so does SQLite SQL, of a project or a single file ([checked `Float`
 results](spec/sqlite-project-v1.md#checked-float-results)).
 Which rows a target computes stays its choice, as for a
-[Float product](#float-values).
+[Float product](#float-values), but for those that
+[a filter removes](#filtered-values) on MySQL.
 
 A MySQL project emits such a `/` of two finite `DOUBLE` values wherever the value
 may stand, and nested as [a product](#mysql-float-arithmetic-cell) is. An operand
@@ -5534,7 +5537,9 @@ CASE WHEN b = 0 AND a IS NOT NULL
      ELSE (a % b) END
 ```
 
-A divisor that is a literal in the SQL, other than 0 and, for `/`, 1, needs no
+In a statement with a LEFT, RIGHT or FULL JOIN the test for 0 stands in
+[a factor of the value](#filtered-values), and an `a / b` has the DECIMAL divisor
+below. A divisor that is a literal in the SQL, other than 0 and, for `/`, 1, needs no
 guard: `a / 2` stays `(a DIV CAST(2 AS SIGNED))`. Where an operand holds a
 guard of its own or reads another relation, and for every guarded `/` of a
 single file, the test for 1 gives way to a DECIMAL divisor, `(a DIV CAST(b AS DECIMAL(19, 0)))` (in a single
@@ -5590,11 +5595,8 @@ refuses more than eight `/`, or thirteen `%`, that each divide the last one's
 result, with PIE-B1007 `merged_expression_limit_exceeded`, and a
 single file more than twelve or thirteen relations that do so, with PIE-B1000.
 To get `None` for a zero divisor on every target, test it in the value itself,
-as in `a / b if b != 0 else None`. A `where` that drops the zero divisors is
-not enough. As for other `Int` arithmetic, whether a statement fails for a row
-or a value that no result needs depends on the target and its plan, and MySQL
-merges a relation into its reader and tests the reader's conditions first, at
-its default settings:
+as in `a / b if b != 0 else None`. To leave such a row out, a `where` in the same
+relation is enough:
 
 ```text
 query rates:
@@ -5608,14 +5610,162 @@ query high:
     select id, rate
 ```
 
-On MySQL, `high` fails for an order of quantity 0, where PostgreSQL returns the
-other rows: MySQL computes `rate > 5` before `quantity != 0`. The same holds for
-a `where` over a JOIN that tests `rate` and for an aggregate or a `group by`
-after such a `where`; `in`, `not in`, `any` and a JOIN's `on` that read `rate`
-fail so under some of MySQL's plans. With
-`rate = amount / quantity if quantity != 0 else None` no such statement fails.
-In the other direction, PostgreSQL computes `b / c` in `a > b / c` where `a` is
-`None`, and MySQL does not.
+An order of quantity 0 does not fail `high`, on MySQL as on PostgreSQL.
+[A filter before a value that can fail](#filtered-values) says which filters are
+enough, and what to write where one is not. In the other direction, PostgreSQL
+computes `b / c` in `a > b / c` where `a` is `None`, and MySQL does not.
+
+<a id="filtered-values"></a>**A filter before a value that can fail.** For an
+`Int` `/` or `%`, a `Float` `/` or `*`, an `add_months` and a `Decimal` operation
+[whose result is checked](#decimal-results), and on MySQL for an `lpad`, Pietto's
+SQL fails the statement where the database alone would give a wrong value. MySQL
+merges a relation into the one that reads it and tests the reader's conditions
+first: `rate > 5` before `quantity != 0`. Where a condition reads such a value,
+MySQL SQL, in a project and in a single file, therefore computes it only for a row
+that the filter of its relation keeps:
+
+```sql
+CASE WHEN `quantity` <> 0 THEN <amount / quantity, with its check> END
+```
+
+A filter keeps a row from failing the statement where the value reads every table
+that the filter tests. But for the cases listed further below, these filters do:
+
+- the `where` of the relation that computes the value, of an earlier one whose
+  columns the value reads, and of a later one that passes the value on;
+- a test of one table in the `on` of an INNER JOIN, such as
+  `on r.id == o.id and r.quantity != 0`, also where another JOIN follows;
+- a test of the table whose row the JOIN can leave out in the `on` of a LEFT or
+  RIGHT JOIN: of `r` in `left join r on r.id == o.id and r.quantity != 0`;
+- in a single file, the `having` of a relation of groups that computes the
+  value.
+
+The filter of a relation also counts where an outer JOIN, a `let` with a `capture`
+or another relation reads it. A value in an `on` has the filters of the relations
+that are joined up to there.
+
+A filter that fails itself for a row, such as `where a / b > 1` for a zero `b`, can fail
+the statement, also where a later relation has a condition that this row does not meet.
+
+An `Int` or `Float` `+` or `-`, an `Int` `*`, the minus or `abs` of an `Int` and a
+result past the largest `Float` fail by MySQL's own error, for a row that a filter
+removes as well: MySQL's plan decides. To keep such a row out, write the test into
+the value, as in `amount + tax if amount < 1000000 else None`.
+
+MySQL makes an inner JOIN of a LEFT or RIGHT one where a reader's condition, such
+as `rate > 5`, holds for no row without a match, and can then start from the
+smaller table. It does not see this through a CASE. In a statement with a LEFT,
+RIGHT or FULL JOIN the SQL therefore multiplies an `Int` `/` or `%` and a `Float` `/`
+or `*` by a factor that is 1 or fails, writes `lower`, `upper` and the test of an `Any`
+without a CASE or COALESCE around them, and gives a row that the filter removes, which
+no reader sees, a value that is computed with zeros:
+
+```sql
+IF(<the filter>,
+   IF(`quantity` = 0 AND `amount` IS NOT NULL, <error>, 1) * (`amount` DIV `quantity`),
+   `amount` * 0 + `quantity` * 0)
+```
+
+MySQL can then also compute a value for a row of the joined table that has no match, and
+a failure for such a row fails the statement; filter that table before the JOIN.
+
+The value for a removed row is None where the first one is, as for a row that the JOIN
+leaves out, and it neither fails nor makes MySQL warn: `mysql_rows` takes no result with
+a warning. For an
+`add_months` it is `DATE_ADD(day, INTERVAL months * 0 MONTH)`, for a checked `Decimal`
+`CAST((price * rate) * 0 AS DECIMAL(24, 4))` and for an `lpad` `LEFT(name, width * 0)`.
+
+A value that MySQL computes for each joined row, such as `o.amount / r.quantity` of both
+tables of a JOIN, an INNER one too, is checked and guarded there where a later relation
+tests it: over two million of them such a statement took 2.3 to 6.3 times as long as with
+the plain operator.
+
+In a single file the factor gives some columns a type with more digits, which shows
+where such a statement fills a table: `sum(amount / quantity)` is a `DECIMAL(62,0)`
+there, not a `DECIMAL(43,0)`, `amount * 1.0 / quantity`, which MySQL computes as a
+DECIMAL, a `decimal(46,5)`, not a `decimal(26,5)`, and `Text(amount / quantity)` a
+`varchar(41)`, not a `varchar(22)`. The values are the same.
+
+Such a JOIN can leave out the row of a filtered relation, and then the value is
+computed as for any other row of the JOIN: the SQL tests
+``(`r`.`id` IS NULL OR `r`.`kept`)`` or ``(`r`.`id` IS NULL OR `r`.`quantity` <>
+0)``, with a column that is never None in the relation, or else with each column
+that the JOIN reads of it.
+
+MySQL computes what holds no aggregate for each group before the `having`, and
+the rest after it. The SQL of a relation with a `having` therefore has no CASE in
+an output, but each output with a check reads its group keys by `MIN`, as in
+`MIN(amount) DIV MIN(quantity)`, which gives the key itself.
+
+An earlier relation tells its readers which rows it keeps by one more column for
+each set of tables that its filters test. Its name is `kept`, or `kept2`, `kept3`,
+..., in a project and, in a single file, `__pietto_kept` or the first of
+`__pietto_kept2`, `__pietto_kept3`, ... that is free. In a statement with an outer
+JOIN a relation can also have a column with a value computed with zeros, `bare1`,
+`bare2`, ... or `__pietto_bare`, `__pietto_bare2`, .... An aggregate or a window
+reads such a value without the CASE, since MySQL has only the rows of the `where`
+there.
+
+MySQL stores the rows of a relation with groups, a window, a `distinct` or a union.
+It still tests a reader's condition on a key of the groups or of the window, or on
+any column of a `distinct` or a union, on the rows below that relation, after the
+filters there. In such a condition the value has the CASE only where one of these
+filters reads a column that the value does not. The column that tells which rows
+are kept is then one more key of the groups and of the window; its value is the
+same in every row, so it changes neither. Any other statement keeps its SQL.
+
+Some filters are not enough. The SQL has no CASE for them, so MySQL's plan decides
+whether the statement fails for a row that they remove:
+
+- one that tests a table which the value does not read, such as
+  `where o.day > r.start` for `r.amount / r.quantity`. Nor does the filter of
+  `rates` count for `100 / o.quantity` over
+  `inner join rates on rates.quantity == o.quantity`. Filter the table of the value,
+  in the same relation or before it;
+- one that reads another relation (`any`, `in`, `scalar`), holds a header
+  parameter or a bind-safe `?` or, in a project, calls `now()`: the SQL cannot
+  test it twice;
+- a comparison of two tables in an `on`; write it in a `where`;
+- a test of a captured column in a `let` with a `capture`, such as
+  `where r.id == o.id and o.quantity != 0`; filter the captured relation before it;
+- a filter in or before a `let` with a `capture` that a LEFT JOIN reads, for a value
+  that is computed after this JOIN; compute the value in the `let`;
+- for a value inside an `any`, the filter of the relation that has the `any`; filter
+  its rows in a relation before it;
+- a test in the `on` of a FULL JOIN; filter the relation before it. A LEFT or
+  RIGHT JOIN keeps each row of its other table, whatever its `on` tests of it;
+- one that can fail itself, after one of these;
+- one in the `where` or `having` that holds the value itself, also in a `let` that
+  it reads: `where a / b > 5 and b != 0`;
+- one of a relation that an outer JOIN reads, where each column that the JOIN
+  reads of it can fail itself;
+- in a single file, one before a `group by` key that can fail, in a relation that
+  has windows over its groups;
+- one past the first 200 or so names, constants and operations that MySQL makes
+  of the filters once it has merged the relations.
+
+The filters make the SQL longer, and count for the
+[size limits](#statements-too-large-for-the-server). In a chain of relations that
+each filter their rows and divide the last one's column, both a single file
+and a project are refused up to three relations sooner than without filters, and up to
+six where each filter divides that column too. Each
+value that a condition reads holds a copy of the filter where a project has no
+`kept` for it, and a single file always. A constant counts as one of the 200 at
+any length, so a `where` with a list of 190 long texts and sixty tested values make
+a statement of megabytes, and many values through many filters pass the limit of
+the SQL's length (PIE-B1000, or PIE-B1007 in a project). MySQL also tests the filter
+again for each such value of a row that it reads: next to a costly one, such as
+`matches(...)`, a statement took 1.5 to 2.6 times as long.
+
+PostgreSQL and DuckDB SQL has no such test around a value, and these databases choose the order
+themselves. In the plans that were tried, both keep a row out by a comparison of
+its own fields with constants, such as `quantity != 0`. At its default settings,
+PostgreSQL fails behind a filter that costs more than the reader's test, such as
+`quantity < 0 or quantity > 0`, that compares two tables of a JOIN, or that reads
+another relation. DuckDB fails behind `in` a relation, and where a `let` or an
+earlier relation computes the value and the later filter can fail itself, such as
+`abs(quantity) + abs(quantity) > 0`. On each target, in each of these cases, a
+conditional in the value holds: `amount / quantity if quantity != 0 else None`.
 
 Because Python's `/` keeps the fraction, every `/` whose two operands are
 `Int` (an alias of `Int` included) reports the warning PIE-S2106 in every check
@@ -5914,6 +6064,9 @@ that are one `DOUBLE` in more than one way.
 | two `Timestamp` values, whose columns may keep different digits of a second | `a = b AND CAST(a AS DATETIME(6)) = CAST(b AS DATETIME(6))` | the second test with `<>` |
 | `Int`, `Decimal` or `Any` and `Float` | `CAST(a AS DOUBLE) = b`, and so every other test of the two | `CAST(a AS DOUBLE) <> b` |
 | `Any` and `Any`, `Int`, `Decimal`, `Date`, `Timestamp` or a `Text` literal that starts as a number or a time and is not one of digits and `-` alone, such as `"2024-01-31 10:00:00"` | `a = b AND COALESCE(a = b)` | `COALESCE(a <> b)` |
+
+In a statement with a LEFT, RIGHT or FULL JOIN the last row has `(a = b) + 0` in place
+of `COALESCE(a = b)`, for which MySQL would [keep the outer JOIN](#filtered-values).
 
 A `Float` counts here as what MySQL computes. A `Float` field is a DOUBLE, and so
 is a value computed from one, a `Float(...)` cast, an `avg` of an `Int`, a `sum`,
@@ -6402,7 +6555,9 @@ statement then fails with error 1690 in place of the lost text, which
 [`lpad_result_limit_exceeded`](execution.md#errors). PostgreSQL gives the text,
 up to a limit of its own near 268 million characters. Which rows a database
 computes depends on its plan, so a width in a row that a later condition drops
-can fail the statement on one database and not on the other. As the key of an
+can fail the statement on one database and not on the other. On MySQL
+[a filter](#filtered-values) before the condition that reads the text keeps such a
+row out. As the key of an
 ORDER BY or a window, a text of 130,000 bytes
 also overflows MySQL's default `sort_buffer_size` with error 1038 until that is
 raised.
@@ -6441,12 +6596,14 @@ call:
 | --- | --- | --- | --- |
 | A comparison of the row's own fields, before the `add_months` in the same `where` | holds | holds | holds |
 | The same after the `add_months` | holds | fails | holds |
-| A comparison in an earlier table, also in the one that selects the shifted column | holds | fails | holds |
+| A comparison in an earlier table, also in the one that selects the shifted column | holds | holds | holds |
 | `any(...)` or `in` a relation, in the same `where` | fails | fails | fails |
 | `any(...)` or `in` a relation, in an earlier table | fails | fails | holds |
 
 These are the plans of small tables on the qualified servers, and no database
-promises one of them. A conditional around the comparison holds on every one:
+promises one of them, but for the third row on MySQL, where
+[the SQL](#filtered-values) keeps such a row from the call under every plan. A
+conditional around the comparison holds on every one:
 
 ```pietto
 shape Invoice:
@@ -6461,9 +6618,6 @@ query late:
     where (add_months(due, 1) < limit_on) if year(due) < 9999 else False
     select id
 ```
-
-So on MySQL a later test of a shifted column needs it too, in a `where` and not in
-an `on`: `where (moved < limit_on) if year(due) < 9999 else False`.
 
 Over a DuckDB source, a query that reads the source itself and has no `let`, as
 this one, refuses the conditional and `year(due) < 9999` (PIE-B1003
@@ -6851,6 +7005,9 @@ Elsewhere:
   itself for the pairs, so it follows the column's collation, and its last one
   is `UPPER(REVERSE(REVERSE(value)))`.
 
+In a statement with a LEFT, RIGHT or FULL JOIN an `IF` with the same values stands
+in place of that `CASE` ([why](#filtered-values)).
+
 That `CAST` and that double `REVERSE` change no letter: they make a copy. Once
 MySQL has merged a relation into its reader, every read of a computed column
 shares one text, and `UPPER(y)` writes over it, so that over
@@ -6859,7 +7016,8 @@ also writes the copy where it needs no other branch, for a column that is a
 constant text.
 
 A functional index on `(LOWER(email))` therefore no longer serves
-`lower(email) == "a@b.c"`; an index on the expression that Pietto writes does.
+`lower(email) == "a@b.c"`; an index on the expression that Pietto writes does, in
+the statements that write that expression.
 MySQL has no such index for `upper` in a single file, where the expression is a
 `LONGTEXT` (error 3757).
 

@@ -33,14 +33,65 @@ pub(super) fn column_label(column: &RowColumn) -> Check<&str> {
     }
 }
 
+/// The roles, the port and the read of an output that passes a column on.
+type Carried<'c> = ([&'static str; 3], RenderSubject, &'c rows::StageColumn);
+
+fn carried(column: &RowColumn) -> Option<Carried<'_>> {
+    Some(match column {
+        RowColumn::Carry(c) => (
+            ["carry_scope", "carry_qualifier", "carry_column"],
+            sub(&c.input_port),
+            &c.read,
+        ),
+        RowColumn::AggregateKey(c) => (
+            ["group_key_scope", "group_key_qualifier", "group_key_column"],
+            sub(&c.input_port),
+            &c.read,
+        ),
+        RowColumn::AggregateProjection(c) => (
+            ["result_scope", "result_qualifier", "result_column"],
+            sub(&c.input_port),
+            &c.read,
+        ),
+        RowColumn::WindowProjection(c) => (
+            [
+                "window_result_scope",
+                "window_result_qualifier",
+                "window_result_column",
+            ],
+            sub(&c.input_port),
+            &c.read,
+        ),
+        _ => return None,
+    })
+}
+
 impl RowBytes<'_> {
+    fn carried(
+        &mut self,
+        (roles, port, read): ([&'static str; 3], &RenderSubject, &rows::StageColumn),
+        unit: &Unit,
+        position: usize,
+        alias: &str,
+        export: &RenderSubject,
+    ) -> Check<()> {
+        self.char_open(read.char_source(), export)?;
+        self.ident(roles[0], port, alias)?;
+        self.syn(roles[1], export, ".")?;
+        self.passed(roles[2], unit, position, read)?;
+        self.char_close(read.char_source(), export)
+    }
+
     /// Whether MySQL compares this key as a Float: with ` + 0e0`, and shown by ANY_VALUE.
     pub(super) fn float_key(&self, read: &rows::StageColumn) -> bool {
         self.family == "mysql" && (read.realization.as_ref()).is_some_and(|r| r.tag == "Float")
     }
 
-    pub(super) fn select(&mut self, body: &RowBody) -> Check<()> {
+    pub(super) fn select(&mut self, body: &Arc<RowBody>) -> Check<()> {
         let _frame = crate::frames::enter("select");
+        let unit = Unit::Row(body.clone());
+        let keyed = body.window.is_some().then(|| unit.clone());
+        let around = std::mem::replace(&mut self.kept_keyed, keyed);
         let scan = &body.scan;
         let alias = scan.symbol().name.as_str();
         let guarded = self.family == "mysql"
@@ -70,7 +121,7 @@ impl RowBytes<'_> {
             if position > 0 {
                 self.syn("separator", &export, ", ")?;
             }
-            let carried = match column {
+            match column {
                 RowColumn::Collect(c) => {
                     let subject = sub(&c.collect.r#ref());
                     let scope = c.lateral.symbol.name.as_str();
@@ -84,32 +135,11 @@ impl RowBytes<'_> {
                     self.carriers(&c.carriers, alias, role, &subject, expression.as_ref())?;
                     continue;
                 }
-                RowColumn::Carry(c) => Some((
-                    ["carry_scope", "carry_qualifier", "carry_column"],
-                    sub(&c.input_port),
-                    &c.read,
-                )),
-                RowColumn::AggregateKey(c) => Some((
-                    ["group_key_scope", "group_key_qualifier", "group_key_column"],
-                    sub(&c.input_port),
-                    &c.read,
-                )),
-                RowColumn::AggregateProjection(c) => Some((
-                    ["result_scope", "result_qualifier", "result_column"],
-                    sub(&c.input_port),
-                    &c.read,
-                )),
-                RowColumn::WindowProjection(c) => Some((
-                    [
-                        "window_result_scope",
-                        "window_result_qualifier",
-                        "window_result_column",
-                    ],
-                    sub(&c.input_port),
-                    &c.read,
-                )),
-                _ => None,
-            };
+                _ => {}
+            }
+            let carried = carried(column);
+            let tests = self.guards.outputs.get(&(unit.clone(), position)).cloned();
+            let tests = tests.as_ref();
             match (carried, column) {
                 (Some((roles, input_port, read)), _) => {
                     let float =
@@ -117,11 +147,9 @@ impl RowBytes<'_> {
                     if float {
                         self.syn("float_key_open", &export, "ANY_VALUE(")?;
                     }
-                    self.char_open(read.char_source(), &export)?;
-                    self.ident(roles[0], &input_port, alias)?;
-                    self.syn(roles[1], &export, ".")?;
-                    self.ident(roles[2], &sub(&read.terminal), &read.name)?;
-                    self.char_close(read.char_source(), &export)?;
+                    self.kept_case(tests, alias, &export, |r| {
+                        r.carried((roles, &input_port, read), &unit, position, alias, &export)
+                    })?;
                     if float {
                         self.syn("float_key_close", &export, ")")?;
                     }
@@ -146,12 +174,25 @@ impl RowBytes<'_> {
                     let name = shared.iter().find(|(column, _)| Arc::ptr_eq(column, c));
                     self.window_value(c, alias, name.map(|(_, name)| name.as_str()))?;
                 }
-                (None, RowColumn::Value(c)) => self.scalar(&c.value, alias)?,
+                (None, RowColumn::Value(c)) => {
+                    self.kept_case(tests, alias, &export, |r| r.scalar(&c.value, alias))?;
+                }
                 (None, _) => return Err("AttributeError: value"),
             }
             self.syn("alias", &export, " AS ")?;
             self.ident("label", &export, column_label(column)?)?;
         }
+        self.told_items(&unit, alias, |r, position| {
+            let column = body.columns.get(position).ok_or("IndexError")?;
+            match (carried(column), column) {
+                (Some((roles, port, read)), _) => {
+                    let export = export_subject(column);
+                    r.carried((roles, &port, read), &unit, position, alias, &export)
+                }
+                (None, RowColumn::Value(c)) => r.scalar(&c.value, alias),
+                _ => Err("ValueError: bare output"),
+            }
+        })?;
         if let Some((stage, layout)) = ranked {
             self.syn("from", &sub(&stage.aggregation.r#ref()), " FROM ")?;
             self.ranked_rows(body, alias, stage, &layout)?;
@@ -164,6 +205,7 @@ impl RowBytes<'_> {
             self.syn("checked_alias", &block, ") AS ")?;
             self.ident("checked_input", &block, alias)?;
         }
+        self.kept_keyed = around;
         Ok(())
     }
 
@@ -221,7 +263,7 @@ impl RowBytes<'_> {
 
     /// One lateral per nested column, in column order, right after FROM; then GROUP BY,
     /// the WINDOW clause and the filter.
-    fn select_tail(&mut self, body: &RowBody, alias: &str) -> Check<()> {
+    fn select_tail(&mut self, body: &Arc<RowBody>, alias: &str) -> Check<()> {
         let laterals: Vec<&Arc<CollectLateral>> = body
             .columns
             .iter()
@@ -288,6 +330,8 @@ impl RowBytes<'_> {
                         }
                     }
                 }
+                let reference = sub(&stage.aggregation.r#ref());
+                self.kept_keys(&Unit::Row(body.clone()), alias, &reference)?;
             }
             Some(_) if body.block.kind().value() != "aggregate" => {
                 return Err("ValueError: grouping outside its aggregation stage");

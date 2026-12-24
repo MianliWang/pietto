@@ -108,6 +108,7 @@ MYSQL_CASE_OPENINGS = {
     "LOWER(REPLACE(REPLACE(": "lower",
     "UPPER(" + "REPLACE(" * 17: "upper",
     "CASE WHEN CHAR_LENGTH(UPPER(": "upper",
+    "IF(CHAR_LENGTH(UPPER(": "upper",
     "LOWER(CAST(": "lower",
     "UPPER(CAST(": "upper",
 }
@@ -827,6 +828,8 @@ class _Scalars(_State):
         a CASE that tests both operands, or, as a `?` stands once, a COALESCE of the
         value and the failure, which tests what makes an operand NULL."""
         _need(self.family == "mysql" and not self.in_guard_test, "guarded Int division")
+        # Beside an outer JOIN the failure stands in a factor of 1, or the parts stand again.
+        outer = self.leaves_out
         fails = f" IS NOT NULL THEN {MYSQL_ZERO_DIVISOR}"
         reread = self.rereader()
 
@@ -849,13 +852,18 @@ class _Scalars(_State):
         tests, arms = [], []
         bound = self.peek() == "division_guard_coalesce"
         if bound:
-            self.take("syntax", "division_guard_coalesce", "COALESCE((", original)
+            opening = "(COALESCE((" if outer else "COALESCE(("
+            self.take("syntax", "division_guard_coalesce", opening, original)
         else:
-            self.take("syntax", "division_guard_open", "CASE WHEN ", original)
+            opening = "(IF(" if outer else "CASE WHEN "
+            self.take("syntax", "division_guard_open", opening, original)
             tests.append((1, again(lambda: read(1), False)))
             self.take("syntax", "division_guard_zero", " = 0 AND ", original)
             tests.append((0, again(lambda: read(0))))
-            if self.peek() == "division_guard_when":
+            if outer:
+                factor = f" IS NOT NULL, {MYSQL_ZERO_DIVISOR}, 1) * ("
+                self.take("syntax", "division_guard_then", factor, original)
+            elif self.peek() == "division_guard_when":
                 self.take("syntax", "division_guard_when", f"{fails} WHEN ", original)
                 arms.append((1, again(lambda: read(1), False)))
                 self.take("syntax", "division_guard_one", " = 1 THEN ", original)
@@ -873,22 +881,37 @@ class _Scalars(_State):
         operands = [left, right if bound else tests[0][1][0]]
         if bound:
             parts = [part for operand in operands for part in _null_tests(operand)]
-            role, text = "division_guard_present", "), CASE WHEN "
-            for part in parts:
-                self.take("syntax", role, text, original)
+
+            def reads_part(part):
                 _need(
                     encoded(_unguarded(again(lambda: self.row_parse(block, port_kind))))
                     == encoded(_unguarded(part)),
                     "guarded Int operands",
                 )
+
+            role, text = "division_guard_present", "), CASE WHEN "
+            for part in parts:
+                self.take("syntax", role, text, original)
+                reads_part(part)
                 role, text = "division_guard_and", " IS NOT NULL AND "
             role, text = (
                 ("division_guard_raise", f"{fails} END)")
                 if parts
                 else ("division_guard_fail", f"), {MYSQL_ZERO_DIVISOR})")
             )
+            if outer and parts:
+                self.take("syntax", role, text, original)
+                for part in parts:
+                    self.take("syntax", "division_guard_minus", " - (", original)
+                    reads_part(part)
+                    self.take("syntax", "division_guard_differs", " <> ", original)
+                    reads_part(part)
+                    self.take("syntax", "division_guard_differs", ")", original)
+                role, text = "division_guard_close", ")"
+            elif outer:
+                text += ")"
         else:
-            role, text = "division_guard_close", ") END"
+            role, text = "division_guard_close", "))" if outer else ") END"
         closed, _ = self.take("syntax", role, text, original)
         _need(bound == any(_holds(item, _reads_slot) for item in operands))
         # A third copy of a guard, or of a relation that MySQL stores, costs too much.
@@ -904,7 +927,7 @@ class _Scalars(_State):
         divides = token == " DIV "
         _need(
             not _unchecked_divisor(right, token)
-            and bool(arms) == (divides and not bound and not guarded)
+            and bool(arms) == (divides and not bound and not guarded and not outer)
             and decimal == (divides and not arms),
             "guarded Int form",
         )
@@ -1223,7 +1246,8 @@ class _Scalars(_State):
             # and y again and again, x first; their expressions and literal
             # sites are seen again at each round. Only the first round, which
             # the guard computes first, holds the operands' own guards.
-            guard, sides, guarded_operator = MYSQL_FLOAT_GUARDS[role]
+            forms, sides, guarded_operator = MYSQL_FLOAT_GUARDS[role]
+            guard = forms[self.leaves_out]
             _need(self.family == "mysql", "guarded Float operation family")
             _need(not self.guard_repeats, "guarded Float operation read again")
             unseen, unsited = set(self.seen_expressions), set(self.seen_sites)
@@ -1539,11 +1563,17 @@ class _Scalars(_State):
                 close = replaced + ")"
                 if opening.endswith("(CAST("):
                     close = MYSQL_CASE_COPIED
-                elif opening.startswith("CASE"):
+                elif "CHAR_LENGTH" in opening:
+                    _need(opening.startswith("IF(") == self.leaves_out, "letter case")
+                    then, other, end = (
+                        (", ", ", ", ")")
+                        if self.leaves_out
+                        else (" THEN ", " ELSE ", " END")
+                    )
                     for separator in (
                         ")) < CHAR_LENGTH(",
-                        f") THEN {function}(" + "REPLACE(" * (len(pairs) // 2),
-                        f"{replaced}) ELSE {function}(CAST(",
+                        f"){then}{function}(" + "REPLACE(" * (len(pairs) // 2),
+                        f"{replaced}){other}{function}(CAST(",
                     ):
                         self.take(
                             "syntax", "scalar_call_separator", separator, original
@@ -1555,7 +1585,7 @@ class _Scalars(_State):
                             == self.node_expression(operands[0]),
                             "letter case repeated operand",
                         )
-                    close = MYSQL_CASE_COPIED + " END"
+                    close = MYSQL_CASE_COPIED + end
             elif (
                 opening in {"CAST(date_trunc(", "date_trunc("}
                 and self.family == "postgres"

@@ -2539,6 +2539,22 @@ pub const MYSQL_PRODUCT_GUARD: [GuardToken; 7] = [
     (Some(1), "product_guard_close", ") END"),
 ];
 
+/// The same in a statement with an outer JOIN, which a CASE around a column of an input whose row
+/// is missing would keep from joining as an inner one: MySQL's `*` is NULL where a factor is.
+pub const MYSQL_OUTER_PRODUCT: [GuardToken; 7] = [
+    (None, "product_guard_open", "(IF(("),
+    (Some(0), "arithmetic_operator", " * "),
+    (Some(1), "product_guard_zero", ") = 0 AND "),
+    (Some(0), "product_guard_and", " <> 0 AND "),
+    (
+        Some(1),
+        "product_guard_then",
+        " <> 0, CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED), 1) * (",
+    ),
+    (Some(0), "arithmetic_operator", " * "),
+    (Some(1), "product_guard_close", "))"),
+];
+
 /// py: `_project/project_sql_emission_rows.py:2069`
 /// Whether one realized operation renders MYSQL_PRODUCT_GUARD: a MySQL Float `*` that no
 /// literal fold proves.
@@ -2573,6 +2589,26 @@ pub const MYSQL_QUOTIENT_GUARD: [GuardToken; 8] = [
     ),
     (Some(0), "arithmetic_operator", " / "),
     (Some(1), "quotient_guard_close", ") END"),
+];
+
+/// The same in a statement with an outer JOIN, as `MYSQL_OUTER_PRODUCT` is.
+pub const MYSQL_OUTER_QUOTIENT: [GuardToken; 8] = [
+    (None, "quotient_guard_open", "(IF(("),
+    (Some(0), "arithmetic_operator", " / "),
+    (Some(1), "quotient_guard_and", ") = 0 AND "),
+    (
+        Some(0),
+        "quotient_guard_underflow",
+        " <> 0, CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED), IF(",
+    ),
+    (Some(0), "quotient_guard_present", " IS NOT NULL AND "),
+    (
+        Some(1),
+        "quotient_guard_zero",
+        " = 0, CAST(9223372036854775807 AS SIGNED) + CAST(4 AS SIGNED), 1)) * (",
+    ),
+    (Some(0), "arithmetic_operator", " / "),
+    (Some(1), "quotient_guard_close", "))"),
 ];
 
 /// Whether one realized operation renders MYSQL_QUOTIENT_GUARD: every MySQL Float `/`.

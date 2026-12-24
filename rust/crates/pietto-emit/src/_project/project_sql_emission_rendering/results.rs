@@ -5,7 +5,7 @@ use crate::_project::project_sql_emission_results::LimitValue;
 
 /// py: `_project/project_sql_emission_rendering.py:1679`: one result body: DISTINCT, the
 /// carried visible tuple, ORDER BY and LIMIT, over the definition's closed projection stage.
-pub fn _result_select(w: &mut _Writer<'_>, body: &RowResultBody) -> Raises<()> {
+pub fn _result_select(w: &mut _Writer<'_>, body: &Arc<RowResultBody>) -> Raises<()> {
     use crate::py::ResultColumnOrResultGroupColumn as R;
     let scan = &body.scan;
     let alias = scan.symbol.name.as_str();
@@ -38,6 +38,14 @@ pub fn _result_select(w: &mut _Writer<'_>, body: &RowResultBody) -> Raises<()> {
     {
         w.syntax("DISTINCT ", "distinct", distinct)?;
     }
+    let unit_of = Unit::Result(body.clone());
+    let read = |w: &mut _Writer<'_>, position: usize, c: &resulting::ResultColumn| {
+        let export = Subject::from(&c.export.plan_ref());
+        let scope = Subject::from(&c.projection_port.plan_ref());
+        w.identifier(alias, "result_carry_scope", &scope)?;
+        w.syntax(".", "result_carry_qualifier", &export)?;
+        w.passed(&unit_of, position, &c.read, "result_carry_column")
+    };
     for (position, column) in body.columns.iter().enumerate() {
         let (export, projection_port) = match column {
             R::ResultColumn(c) => (&c.export, &c.projection_port),
@@ -62,18 +70,9 @@ pub fn _result_select(w: &mut _Writer<'_>, body: &RowResultBody) -> Raises<()> {
             }
             R::ResultColumn(c) => c,
         };
-        let read = |w: &mut _Writer<'_>| {
-            w.identifier(alias, "result_carry_scope", &projection_port)?;
-            w.syntax(".", "result_carry_qualifier", &export)?;
-            w.identifier(
-                &c.read.name,
-                "result_carry_column",
-                &Subject::from(&c.read.terminal),
-            )
-        };
         match grouped {
-            Some(_) => w.shown_key(&c.read, &export, read)?,
-            None => read(w)?,
+            Some(_) => w.shown_key(&c.read, &export, |w| read(w, position, c))?,
+            None => read(w, position, c)?,
         }
         w.syntax(" AS ", "alias", &export)?;
         w.identifier(&c.label, "label", &export)?;
@@ -86,6 +85,12 @@ pub fn _result_select(w: &mut _Writer<'_>, body: &RowResultBody) -> Raises<()> {
         )?;
         _ordinal(w, ordinal)?;
     }
+    told_items(w, &unit_of, alias, |w, position| {
+        match body.columns.get(position) {
+            Some(R::ResultColumn(c)) => read(w, position, c),
+            _ => Err(unrenderable("bare result")),
+        }
+    })?;
     let reference = Subject::from(&scan.body.block.r#ref());
     w.syntax(" FROM ", "from", &reference)?;
     let unit = Unit::Row(scan.body.clone());
@@ -121,6 +126,7 @@ pub fn _result_select(w: &mut _Writer<'_>, body: &RowResultBody) -> Raises<()> {
             )?;
             w.key_zero(&c.read, &export)?;
         }
+        kept_keys(w, &unit_of, alias, distinct)?;
         if !float {
             // To count the rows MySQL must read them.
             w.syntax(" HAVING COUNT(*) > 0", "distinct_having", distinct)?;

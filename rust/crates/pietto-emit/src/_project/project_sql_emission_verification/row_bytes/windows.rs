@@ -41,7 +41,11 @@ pub(super) fn shared_names(
 
 impl RowBytes<'_> {
     /// One stage body: its columns, its scan (or MySQL's ranked rows), then its tail.
-    pub(super) fn window_guard_projection(&mut self, body: &RowBody, alias: &str) -> Check<()> {
+    pub(super) fn window_guard_projection(
+        &mut self,
+        body: &Arc<RowBody>,
+        alias: &str,
+    ) -> Check<()> {
         let block = sub(&body.block.r#ref());
         self.syn("checked_select", &block, "SELECT ")?;
         for (position, column) in body.columns.iter().enumerate() {
@@ -72,6 +76,7 @@ impl RowBytes<'_> {
             self.syn("alias", &export, " AS ")?;
             self.ident("label", &export, label)?;
         }
+        self.told_of_table(&Unit::Row(body.clone()), alias)?;
         self.syn("checked_from", &block, " FROM (")
     }
 
@@ -97,6 +102,9 @@ impl RowBytes<'_> {
                 if self.float_key(read) {
                     self.syn("float_key_zero", reference, " + 0e0")?;
                 }
+            }
+            if let Some(unit) = self.kept_keyed.clone() {
+                self.kept_keys(&unit, alias, reference)?;
             }
         }
         if !specification.orders.is_empty() {

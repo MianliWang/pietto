@@ -1158,6 +1158,26 @@ def test_a_mysql_int_division_fails_as_postgresqls_does(tmp_path, value, policy,
     assert loaded.slots == ("Int",) * text.count("?")
 
 
+@pytest.mark.parametrize(
+    "value", ("7 / 2", "rows.id % 2", "7 % (1 if rows.flag else 2)")
+)
+def test_a_mysql_int_division_of_bound_values_verifies_beside_an_outer_join(
+    tmp_path, value
+):
+    """There the guard stands in one more bracket, also where no operand can be NULL."""
+    body = (
+        "query result:\n    from rows\n    let o = rows\n"
+        f"    left join o on o.id == rows.id\n    select rows.id, r = {value}\n"
+    )
+    _, data = emit(tmp_path, "mysql", body, "bind_safe_literals")
+    # The reader takes no conditional between two `?`.
+    read = json.loads if " if " in value else emission_public.decode_public
+    result = read(data)
+    assert result["status"] == "VERIFIED"
+    assert MYSQL_INT_ZERO in result["sql"]
+    _verify_execution_replay(tmp_path, "mysql", "query", "bind_safe_literals")
+
+
 @pytest.mark.parametrize("target", TARGETS)
 @pytest.mark.parametrize("operator", ("/", "%"))
 @pytest.mark.parametrize(
@@ -1186,6 +1206,756 @@ def test_an_int_division_verifies_wherever_a_value_is_read(
     assert result["status"] == "VERIFIED"
     assert (MYSQL_INT_ZERO in result["sql"]) is (target == "mysql")
     _verify_execution_replay(tmp_path, target, "query")
+
+
+KEPT = " AS `kept` FROM "
+
+
+@pytest.mark.parametrize(
+    ("value", "policy", "fails"),
+    [
+        ("100 / id", policy, True)
+        for policy in ("preserve_literals", "bind_safe_literals")
+    ]
+    + [("100 % id", "preserve_literals", True)]
+    + [("coalesce(1.5 / ratio, 0.5)", "preserve_literals", True)]
+    + [('len(lpad(text, 300, "0"))', "preserve_literals", True)]
+    + [("coalesce(id, 1)", "preserve_literals", False)]
+    # MySQL alone fails these: the least Int has no quotient by -1.
+    + [("id * id", "preserve_literals", False), ("id / -1", "preserve_literals", False)]
+    # A divisor in a `?` has a guard, which cannot tell that it is no zero.
+    + [("id / 3", "preserve_literals", False), ("id / 3", "bind_safe_literals", True)],
+)
+def test_mysql_computes_a_tested_value_only_for_the_rows_of_its_relation(
+    tmp_path, value, policy, fails
+):
+    """MySQL merges `g` and tests `v > 5` before the WHERE of `g`."""
+    body = (
+        f"query g:\n    from rows\n    where flag\n    select id, v = {value}\n"
+        "query result:\n    from g\n    where {} > {}\n    select id\n"
+    )
+    counts = []
+    for tested, bound in (("v", "0.5" if "ratio" in value else "5"), ("id", "5")):
+        text = body.format(tested, bound)
+        _, data = emit(tmp_path / tested, "mysql", text, policy)
+        document = json.loads(data)
+        assert document["status"] == "VERIFIED"
+        counts.append(document["sql"].count(f"`s0`.`flag value` IS TRUE{KEPT}"))
+        _verify_execution_replay(tmp_path / tested, "mysql", "query", policy)
+    assert counts == [fails, False]
+
+
+NO_ZERO = (
+    "query g:\n    from rows\n    where id != 0\n    select id, v = 100 / id\n"
+    "query result:\n    from rows\n"
+)
+OUTER_ON = (
+    "query f:\n    from rows\n    select id, v = 100 / id\n"
+    "query g:\n    from rows\n    {} join f on f.id == rows.id and {}\n"
+    "    select n = rows.id, f.v\n"
+)
+ABOVE_FIVE = "query result:\n    from g\n    where v > 5\n    select n\n"
+
+
+@pytest.mark.parametrize(
+    ("body", "guarded", "asked"),
+    [
+        # The filter stands one relation below the value and in its own, then one above.
+        (
+            "query f:\n    from rows\n    where id != 0\n    select id, flag, c = id\n"
+            "query g:\n    from f\n    where flag\n    select id, v = 100 / c\n"
+            "query result:\n    from g\n    where v > 5\n    select id\n",
+            1,
+            True,
+        ),
+        (
+            "query f:\n    from rows\n    select id, w = 100 / id\n"
+            "query g:\n    from f\n    where id != 0\n    select id, v = w\n"
+            "query result:\n    from g\n    where v > 5\n    select id\n",
+            1,
+            False,
+        ),
+        # A value that stands in the condition itself, in a JOIN, `any` and `in`.
+        (
+            "query g:\n    from rows\n    where id != 0\n    select id\n"
+            "query result:\n    from g\n    where 100 / id > 5\n    select id\n",
+            1,
+            True,
+        ),
+        (
+            "query g:\n    from rows\n    where id != 0\n    select id, v = 100 / id\n"
+            "query result:\n    from rows\n    inner join g on g.v == rows.id\n"
+            "    select rows.id\n",
+            1,
+            True,
+        ),
+        (
+            "query g:\n    from rows\n    where id != 0\n    select id, v = 100 / id\n"
+            "query result:\n    from rows\n    where any(o.v == rows.id for o in g)\n"
+            "    select id\n",
+            1,
+            True,
+        ),
+        (
+            "query g:\n    from rows\n    where id != 0\n    select v = 100 / id\n"
+            "query result:\n    from rows\n    where id in g\n    select id\n",
+            1,
+            True,
+        ),
+        (
+            "query g:\n    from rows\n    let o = rows\n"
+            "    inner join o on o.id == rows.id and o.id != 0\n"
+            "    select rows.id, v = 100 / o.id\n"
+            "query result:\n    from g\n    where v > 5\n    select id\n",
+            1,
+            True,
+        ),
+        # MySQL merges a relation with an `any` among its columns.
+        (
+            "query g:\n    from rows\n    where id != 0\n    select id\n"
+            "query h:\n    from g\n    select id, seen = not any(o.id == 3 for o in rows)\n"
+            "query result:\n    from h\n    where 100 / id > 5\n    select id, seen\n",
+            1,
+            True,
+        ),
+        # An outer JOIN after it, one that compares the value, and one of a filtered relation.
+        (
+            "query f:\n    from rows\n    select id, w = id\n"
+            "query g:\n    from rows\n    let o = rows\n"
+            "    inner join o on o.id == rows.id and o.id != 0\n"
+            "    left join f on f.id == rows.id\n"
+            "    select rows.id, v = 100 / o.id, f.w\n"
+            "query result:\n    from g\n    where v > 5\n    select id, w\n",
+            1,
+            True,
+        ),
+        (
+            f"{NO_ZERO}    full join g on g.v == rows.id\n    select rows.id, o = g.id\n",
+            1,
+            True,
+        ),
+        (
+            f"{NO_ZERO}    full join g on g.id == rows.id and g.v == rows.id\n"
+            "    select rows.id, o = g.id\n",
+            1,
+            True,
+        ),
+        (
+            "query f:\n    from rows\n    where flag\n    select id, c = id\n"
+            "query g:\n    from rows\n    left join f on f.id == rows.id\n"
+            "    select rows.id, v = 100 / f.c\n"
+            "query result:\n    from g\n    where v > 5\n    select id\n",
+            1,
+            True,
+        ),
+        # The ON of a LEFT or RIGHT JOIN tests the input that it leaves out, for its values.
+        # The guard's second value reads a column of `f` without failures.
+        (f"{OUTER_ON.format('left', 'f.id != 0')}{ABOVE_FIVE}", 1, True),
+        (
+            "query g:\n    from rows\n    let o = rows\n"
+            "    left join o on o.id == rows.id and o.id != 0\n"
+            f"    select n = rows.id, v = 100 / o.id\n{ABOVE_FIVE}",
+            1,
+            True,
+        ),
+        (f"{OUTER_ON.format('left', 'rows.id != 0')}{ABOVE_FIVE}", 0, False),
+        (f"{OUTER_ON.format('right', 'f.id != 0')}{ABOVE_FIVE}", 0, False),
+        (f"{OUTER_ON.format('right', 'rows.id != 0')}{ABOVE_FIVE}", 0, False),
+        # MySQL stores this first, or no filter tells of the value.
+        (
+            "query g:\n    from rows\n    where id != 0\n    select id, v = 100 / id\n"
+            "    order by id\n    limit 5\n"
+            "query result:\n    from g\n    where v > 5\n    select id\n",
+            0,
+            False,
+        ),
+        (
+            "query g:\n    from rows\n    where any(o.id == rows.id for o in rows)\n"
+            "    select id, v = 100 / id\n"
+            "query result:\n    from g\n    where v > 5\n    select id\n",
+            0,
+            False,
+        ),
+    ],
+)
+def test_mysql_tests_what_a_relation_keeps_before_its_values(
+    tmp_path, body, guarded, asked
+):
+    _, data = emit(tmp_path, "mysql", body)
+    document = emission_public.decode_public(data)
+    assert document["status"] == "VERIFIED"
+    roles = [item["role"] for item in document["ranges"]]
+    assert roles.count("kept_open") == roles.count("kept_close") == guarded
+    # A CASE that is NULL without a row could keep MySQL from an inner JOIN.
+    outer = re.search("(left|right|full) join", body)
+    assert roles.count("kept_else") == (guarded if outer else 0)
+    assert not outer or "CASE" not in document["sql"]
+    assert ("kept_item" in roles) is asked
+    _verify_execution_replay(tmp_path, "mysql", "query")
+
+
+@pytest.mark.parametrize("later", ["inner", "left", "right", "full", "cross"])
+@pytest.mark.parametrize("filtered", [False, True])
+def test_mysql_asks_in_an_on_only_what_is_joined_before_it(tmp_path, later, filtered):
+    """The ON computes a value of `o`; `t`, whose rows a filter removes too, comes after it."""
+    on = "" if later == "cross" else " on t.id == o.id"
+    body = (
+        "query f:\n    from rows\n    select id, c = id\n"
+        "query g:\n    from rows\n    where flag\n    select id, c = id\n"
+        f"query result:\n    from rows\n    let o = {'g' if filtered else 'f'}\n    let t = g\n"
+        "    inner join o on o.id == rows.id and 100 / o.c == 2\n"
+        f"    {later} join t{on}\n    select rows.id, i = o.id, k = t.id\n"
+    )
+    _, data = emit(tmp_path, "mysql", body)
+    document = emission_public.decode_public(data)
+    assert document["status"] == "VERIFIED"
+    asked = re.findall(r"(`m\d`)\.`kept`(?! AS)", document["sql"])
+    assert asked == ["`m1`"] * filtered
+    _verify_execution_replay(tmp_path, "mysql", "query")
+
+
+@pytest.mark.parametrize("join", ["inner", "left", "right", "full", "cross", "let"])
+@pytest.mark.parametrize("above", [False, True])
+def test_mysql_asks_nothing_of_a_table_that_a_value_does_not_read(
+    tmp_path, join, above
+):
+    """MySQL tests the value of `rows` before it joins the filtered relation, not after."""
+    on = "" if join == "cross" else " on o.id == rows.id"
+    joined = f"    let o = g\n    from rows\n    {join} join o{on}\n"
+    if join == "let":
+        joined = (
+            "    let sub:\n        capture rows\n        from g\n"
+            "        where g.id == rows.id\n        select id\n"
+            "    from rows\n    let o = sub\n    left join o on True\n"
+        )
+    where = "    where 100 / {}id == 5\n"
+    shown = "    select id = rows.id, i = o.id\n"
+    body = "query g:\n    from rows\n    where flag\n    select id\n" + (
+        f"query j:\n{joined}{shown}query result:\n    from j\n{where.format('')}    select id, i\n"
+        if above
+        else f"query result:\n{joined}{where.format('rows.')}{shown}"
+    )
+    _, data = emit(tmp_path, "mysql", body)
+    document = emission_public.decode_public(data)
+    assert document["status"] == "VERIFIED"
+    assert "`kept`" not in document["sql"]
+    assert document["sql"].count(" DIV ") == 1
+    _verify_execution_replay(tmp_path, "mysql", "query")
+
+
+def test_mysql_writes_no_second_question_mark_in_a_guard(tmp_path):
+    """The second value of a guard is one of a row that a filter removes."""
+    body = (
+        "query f:\n    from rows\n    where flag\n    select id, c = id\n"
+        "query g:\n    from rows\n    left join f on f.id == rows.id\n"
+        "    select rows.id, v = 100 / f.c + 3\n"
+        "query result:\n    from g\n    where v > 5\n    select id\n"
+    )
+    _, data = emit(tmp_path, "mysql", body, "bind_safe_literals")
+    document = emission_public.decode_public(data)
+    assert document["status"] == "VERIFIED"
+    assert document["sql"].count("?") == 3
+    assert (
+        ", ((CAST(NULL AS SIGNED) * 0 + `t0`.`c6` * 0) * 0"
+        " + CAST(NULL AS SIGNED) * 0)) AS `c1`"
+    ) in document["sql"]
+    _verify_execution_replay(tmp_path, "mysql", "query", "bind_safe_literals")
+
+
+def test_mysql_sorts_by_a_value_without_a_guard(tmp_path):
+    """MySQL can sort `rows` by the key before it joins `o`, but tests `rows` first."""
+    body = (
+        "query g:\n    from rows\n    let o = rows\n    inner join o on o.id == rows.id\n"
+        "    where o.id > rows.id and rows.id != 0\n    select rows.id, v = 100 / rows.id\n"
+        "query result:\n    from g\n    select id, v\n    order by v\n"
+    )
+    _, data = emit(tmp_path, "mysql", body)
+    document = emission_public.decode_public(data)
+    assert document["status"] == "VERIFIED"
+    assert "kept_open" not in [item["role"] for item in document["ranges"]]
+
+
+ARMS = (
+    "query other:\n    from rows\n    select id, c = id, v = id\n"
+    "query kept:\n    from g\n    select id, c, v\n"
+)
+FLOAT_ARMS = ARMS.replace("v = id", "v = id, ratio").replace("c, v\n", "c, v, ratio\n")
+WINDOW = (
+    "query h:\n    from g\n    select:\n        id\n        c\n        v\n        n = "
+)
+
+
+@pytest.mark.parametrize(
+    ("stored", "value", "of_columns"),
+    [
+        # Whether MySQL computes `v`, or a value over `id` and `c`, for a condition on `h`.
+        ("query h:\n    from g\n    select distinct id, c, v\n", 1, 1),
+        # One with a Float is groups.
+        ("query h:\n    from g\n    select distinct id, c, v, ratio\n", 1, 1),
+        (f"{ARMS}query h:\n    union all kept, other\n", 1, 1),
+        (f"{ARMS}query h:\n    union distinct kept, other\n", 1, 1),
+        (f"{ARMS}query h:\n    except distinct kept, other\n", 0, 0),
+        # Those of a Float are groups over UNION ALL.
+        (f"{FLOAT_ARMS}query h:\n    except distinct kept, other\n", 1, 1),
+        (f"{FLOAT_ARMS}query h:\n    intersect all kept, other\n", 1, 1),
+        (
+            "query h:\n    from g\n    group by id, c, v\n"
+            "    select id, c, v, n = count()\n",
+            1,
+            1,
+        ),
+        (
+            "query h:\n    from g\n    group by id\n"
+            "    select id, c = max(c), v = max(v)\n",
+            0,
+            0,
+        ),
+        (f"{WINDOW}rank() window(partition by v, c, id order by id)\n", 1, 1),
+        (f"{WINDOW}rank() window(partition by c order by id)\n", 0, 0),
+        (
+            "query h:\n    from g\n    select id, c, v\n    order by id\n    limit 5\n",
+            0,
+            0,
+        ),
+    ],
+)
+def test_mysql_guards_a_value_below_a_relation_that_it_stores(
+    tmp_path, stored, value, of_columns
+):
+    """MySQL pushes a condition on `h` to its rows, after the WHERE of `g`. It can read an index
+    of `id` first, where only the first test needs another column."""
+    values = "id, c = id, v = 100 / id" + ", ratio" * ("ratio" in stored)
+    for where, tested, guarded in (
+        ("flag", "v", value),
+        ("flag", "c / id", of_columns),
+        ("id != 0", "v", 0),
+        ("id != 0", "c / id", 0),
+    ):
+        body = (
+            f"query g:\n    from rows\n    where {where}\n    select {values}\n"
+            f"{stored}query result:\n    from h\n    where {tested} > 5\n    select id\n"
+        )
+        _, data = emit(tmp_path, "mysql", body)
+        document = emission_public.decode_public(data)
+        assert document["status"] == "VERIFIED"
+        roles = [item["role"] for item in document["ranges"]]
+        assert roles.count("kept_open") == roles.count("kept_close") == guarded
+        assert ("kept_item" in roles) is bool(guarded)
+        # `kept` is a key of the groups and windows, or no condition on it reaches the rows.
+        grouped = any(s in stored for s in ("group", "window", "distinct id, c, v, r"))
+        is_keyed = guarded and tested != "v" and grouped
+        assert roles.count("kept_key") == bool(is_keyed)
+        _verify_execution_replay(tmp_path, "mysql", "query")
+
+
+CAPTURE = (
+    "query g:\n    from rows\n    where flag\n    select id, c = id, v = 100 / id\n"
+    "query result:\n    let sub:\n        capture rows\n        from g\n"
+    "        where {}\n        select {}\n{}    from rows\n    {}\n"
+)
+TOP = "        order by id\n        limit 2\n"
+JOIN_SUB = "let o = sub\n    {} join o{}\n    select rows.id, o.i"
+
+
+@pytest.mark.parametrize(
+    ("let", "reader", "own"),
+    [
+        # A test in the let that reads the value, or computes it.
+        (("g.v > 5 and g.id == rows.id", "id"), "where exists sub\n    select id", 0),
+        (
+            ("g.c / g.id > 5 and g.id == rows.id", "id"),
+            "where exists sub\n    select id",
+            0,
+        ),
+        (("g.v == rows.id", "id"), "where not exists sub\n    select id", 0),
+        (("g.v > 5 and g.id == rows.id", "m = id"), "select id, m = scalar sub.m", 0),
+        (("g.v > 5 and g.id == rows.id", "i = id"), JOIN_SUB.format("cross", ""), 0),
+        (
+            ("g.v > 5 and g.id == rows.id", "i = id", TOP),
+            JOIN_SUB.format("cross", ""),
+            0,
+        ),
+        (
+            ("g.v > 5 and g.id == rows.id", "i = id"),
+            JOIN_SUB.format("inner", " on True"),
+            0,
+        ),
+        (
+            ("g.v > 5 and g.id == rows.id", "i = id"),
+            JOIN_SUB.format("left", " on True"),
+            0,
+        ),
+        # One outside the let: a CASE there too has the let's tests of `g`, but none of the row
+        # around, with which the value would be no key of `g`.
+        (("g.id == rows.id", "v"), "where id in sub\n    select id", 0),
+        (("g.id == rows.id", "v"), "where id not in sub\n    select id", 0),
+        (("g.id == rows.id", "i = v"), JOIN_SUB.format("inner", " on o.i > 5"), 0),
+        (("g.c != 9 and g.id == rows.id", "v"), "where id in sub\n    select id", 1),
+        (
+            ("g.id == rows.id and g.c != 9", "i = v"),
+            JOIN_SUB.format("inner", " on o.i > 5"),
+            1,
+        ),
+        (
+            ("g.id == rows.id and 100 / rows.id > 5", "v"),
+            "where id not in sub\n    select id",
+            0,
+        ),
+        (
+            ("g.id == rows.id", "i = 100 / g.c"),
+            JOIN_SUB.format("inner", " on o.i > 5"),
+            0,
+        ),
+    ],
+)
+def test_mysql_guards_a_value_that_a_let_with_a_capture_reads(
+    tmp_path, let, reader, own
+):
+    """MySQL merges the let into the relation around it, and `g` into the let."""
+    where, columns, *top = let
+    body = CAPTURE.format(where, columns, "".join(top), reader)
+    _, data = emit(tmp_path, "mysql", body)
+    document = emission_public.decode_public(data)
+    assert document["status"] == "VERIFIED"
+    roles = [item["role"] for item in document["ranges"]]
+    assert roles.count("kept_open") == roles.count("kept_close") == 1 + own
+    assert document["sql"].count("CASE WHEN (`s1`.`c1` <> CAST(9 AS SIGNED))") == own
+    assert f"`s0`.`flag value` IS TRUE{KEPT}" in document["sql"]
+    _verify_execution_replay(tmp_path, "mysql", "query")
+
+
+def test_mysql_asks_a_let_with_a_capture_for_what_it_keeps(tmp_path):
+    """The value is computed above the LATERAL, and with a LEFT JOIN there it has no CASE, which
+    would keep MySQL from an inner JOIN."""
+    let = ("query result:", "query h:")
+    above = "let o = sub\n    cross join o\n    select rows.id, v = o.i / o.c"
+    reader = "query result:\n    from h\n    where v > 5\n    select id\n"
+    where = "g.id == rows.id and g.c != 9"
+    body = CAPTURE.format(where, "i = id, c", "", above).replace(*let)
+    _, data = emit(tmp_path, "mysql", body + reader)
+    document = emission_public.decode_public(data)
+    assert document["status"] == "VERIFIED"
+    sql = document["sql"]
+    assert re.search(
+        r"`m1`.`kept` AS `kept` FROM \S+ source é` AS `m0` CROSS JOIN LATERAL", sql
+    )
+    assert "`s1`.`kept` AND (`s1`.`c1` <> CAST(9 AS SIGNED)) AS `kept` FROM `p1`" in sql
+    assert sql.count("CASE WHEN `t0`.`kept` THEN CASE WHEN") == 1
+    _verify_execution_replay(tmp_path, "mysql", "query")
+    body = body.replace("cross join o", "left join o on True")
+    _, data = emit(tmp_path / "left", "mysql", body + reader)
+    assert "`kept`" not in emission_public.decode_public(data)["sql"]
+
+
+def test_mysql_tells_a_row_left_out_from_one_that_a_filter_removes(tmp_path):
+    """MySQL merges `f` into the LEFT JOIN, and computes 100 / 0 for a row whose `flag` is
+    false. A row left out has no `kept`, but the value of its reader."""
+    body = (
+        "query f:\n    from rows\n    where flag\n    select id, c = id, w = 200 / id\n"
+        "query g:\n    from rows\n    left join f on f.id == rows.id\n"
+        "    select rows.id, v = 100 / coalesce(f.c, 1), f.w\n"
+        "query result:\n    from g\n    where v > 5\n    select id, w\n"
+    )
+    _, data = emit(tmp_path, "mysql", body)
+    document = emission_public.decode_public(data)
+    assert document["status"] == "VERIFIED"
+    sql = document["sql"]
+    assert "(`m1`.`c0` IS NULL OR `m1`.`kept`) AS `kept` FROM" in sql
+    assert "IF(`t0`.`kept`, (IF(COALESCE(`t0`.`c6`, CAST(1 AS SIGNED)) = 0 AND " in sql
+    assert "CASE" not in sql
+    _verify_execution_replay(tmp_path, "mysql", "query")
+
+
+@pytest.mark.parametrize(
+    ("value", "test", "other"),
+    [
+        (
+            "add_months(d, n)",
+            "> d",
+            "DATE_ADD(`t1`.`c1`, INTERVAL `t1`.`c2` * 0 MONTH)",
+        ),
+        ('lpad(t, n, "0")', '!= "a"', "LEFT(`t1`.`c3`, `t1`.`c2` * 0)"),
+        ("m * m * m * m * m", "> 1", " * `t1`.`c4`) * 0 AS DECIMAL(38,10))"),
+    ],
+)
+def test_mysql_has_no_warning_for_a_row_that_a_filter_removes(
+    tmp_path, value, test, other
+):
+    """`mysql_rows` refuses a result with a warning, which MySQL gives of a value past its
+    type. A guard has that value in its test, and in its second value computes with zeros."""
+    fields = (
+        *(("id", "Int", False), ("d", "Date", False), ("n", "Int", False)),
+        *(("t", "Text", False), ("m", "Decimal(9, 2)", False)),
+    )
+    relations = (
+        f"table g:\n    from rows\n    where id < 5\n    select id, d, n, v = {value}\n"
+        "table h:\n    from rows\n    left join g on g.id == rows.id\n"
+        f"    where g.v {test.replace('d', 'g.d')}\n"
+        "    select rows.id, w = (100 / g.n if g.v is not None else 100 / g.id)\n"
+        "table result:"
+    )
+    body = "    from h\n    where w > 5\n    select id\n"
+    _, data = probe.temporal_case(
+        tmp_path, "mysql", body, fields=fields, entry=relations
+    )
+    # The reader takes no `add_months` and no guarded `lpad`.
+    read = emission_public.decode_public if value.startswith("m") else json.loads
+    document = read(data)
+    assert document["status"] == "VERIFIED"
+    sql = document["sql"]
+    assert sql.count(other) == 2 and f"{other} AS `bare4`" in sql
+    # The test of a guard reads `v`, not `bare4`, which has another value.
+    assert "`t0`.`kept` IS TRUE AND (`t0`.`c8` " in sql
+    zeros = (
+        "THEN (CAST(100 AS SIGNED) * 0 + `t3`.`c7` * 0) ELSE (CAST(100 AS SIGNED) * 0"
+    )
+    assert f"CASE WHEN (`t3`.`bare9` IS NOT NULL) {zeros}" in sql
+    _verify_execution_replay(tmp_path, "mysql", "table")
+    if read is not json.loads:
+        for changed in (other.replace(" * 0", zero) for zero in ("    ", " * 1")):
+            text = sql.replace(other, changed, 1)
+            with pytest.raises(ValueError, match="a row that is not kept"):
+                emission_public.decode_public(probe.encoded({**document, "sql": text}))
+
+
+def test_mysql_guards_nothing_in_the_test_of_a_guard(tmp_path):
+    """The tests before it have held where it is computed."""
+    body = (
+        "query f:\n    from rows\n    where id != 0\n    select id\n"
+        "query g:\n    from f\n    where 100 / id < 9\n    select id, w = 7 % id\n"
+        "query result:\n    from g\n    where w > 5\n    select id\n"
+    )
+    _, data = emit(tmp_path, "mysql", body)
+    sql = emission_public.decode_public(data)["sql"]
+    # The guard of the filter, and its test again in the `kept` of `g`.
+    assert sql.count("CASE WHEN `s1`.`kept`") == 1
+    assert "`s1`.`kept` IS TRUE AND (CASE WHEN `s1`.`c0` = 0 AND " in sql
+
+
+@pytest.mark.parametrize("later", ["", "    inner join f on f.id == rows.id\n"])
+@pytest.mark.parametrize(
+    ("where", "guarded"),
+    [("g.flag", False), ("rows.flag", True), ("g.flag and rows.flag", True)],
+)
+def test_mysql_asks_of_a_full_join_only_the_input_of_a_value(
+    tmp_path, later, where, guarded
+):
+    """MySQL pushes a condition on a FULL JOIN into its halves: one that reads both inputs waits
+    there for the JOIN."""
+    body = (
+        "query g:\n    from rows\n    select id, flag\n"
+        "query f:\n    from rows\n    select id, text\n"
+        f"query h:\n    from rows\n    full join g on g.id == rows.id\n{later}"
+        f"    where {where}\n    select id = rows.id, other = g.id, v = 100 / rows.id\n"
+        "query result:\n    from h\n    where v == 5\n    select id, other\n"
+    )
+    _, data = emit(tmp_path, "mysql", body)
+    document = emission_public.decode_public(data)
+    assert document["status"] == "VERIFIED"
+    roles = [item["role"] for item in document["ranges"]]
+    assert roles.count("kept_open") == guarded
+    assert "kept_and" not in roles
+    _verify_execution_replay(tmp_path, "mysql", "query")
+
+
+@pytest.mark.parametrize("between", ("", "query j:\n    from h\n    select id, b\n"))
+def test_mysql_guards_a_value_above_a_full_join(tmp_path, between):
+    """The `kept` of the FULL JOIN's CTE holds the tests of one input, for a value that a
+    later relation computes of it."""
+    body = (
+        "query g:\n    from rows\n    select id\n"
+        "query h:\n    from rows\n    full join g on g.id == rows.id\n"
+        "    where rows.flag\n    select rows.id, b = rows.id\n"
+        f"{between}query k:\n    from {'j' if between else 'h'}\n"
+        "    select id, v = 100 / b\n"
+        "query result:\n    from k\n    where v == 5\n    select id\n"
+    )
+    _, data = emit(tmp_path, "mysql", body)
+    document = emission_public.decode_public(data)
+    assert document["status"] == "VERIFIED"
+    assert [item["role"] for item in document["ranges"]].count("kept_open") == 1
+    _verify_execution_replay(tmp_path, "mysql", "query")
+
+
+@pytest.mark.parametrize(
+    ("value", "test", "other"),
+    [
+        ("-(f.id / rows.id)", "7", "(CAST(0 AS SIGNED) - {} * 0)"),
+        ("abs(f.id / rows.id)", "7 / f.id + 1", "ABS({} * 0)"),
+    ],
+)
+def test_mysql_computes_the_sign_of_a_removed_row_with_zeros(
+    tmp_path, value, test, other
+):
+    """The least Int has no minus and no `abs`. The guard in the ON of the JOIN has two
+    values as well, of which the ON tests the first."""
+    body = (
+        "query f:\n    from rows\n    where flag\n    select id\n"
+        "query g:\n    from rows\n"
+        f"    left join f on f.id == rows.id and {test} > 0\n"
+        f"    select rows.id, v = {value}\n"
+        "query result:\n    from g\n    where v != 5\n    select id\n"
+    )
+    _, data = emit(tmp_path, "mysql", body)
+    document = emission_public.decode_public(data)
+    assert document["status"] == "VERIFIED"
+    zeros = other.format("(`t0`.`c5` * 0 + `t0`.`c0` * 0)")
+    assert document["sql"].count(f", {zeros}) AS ") == 1, document["sql"]
+    _verify_execution_replay(tmp_path, "mysql", "query")
+
+
+@pytest.mark.parametrize(
+    ("where", "is_column"),
+    [("flag", True), ("flag and text != text", False), ("text != text", False)],
+)
+def test_mysql_has_one_value_for_the_rows_that_a_relation_keeps(
+    tmp_path, where, is_column
+):
+    """A `tinyint` can hold 2: it is as true as 1, and makes another group."""
+    for stored in (
+        "group by c, b\n    select c, b, n = count()",
+        "select:\n        c\n        b\n        n = rank() window(partition by c, b order by id)",
+    ):
+        body = (
+            f"query g:\n    from rows\n    where {where}\n    select id, c = id, b = id * 1\n"
+            f"query h:\n    from g\n    {stored}\n"
+            "query result:\n    from h\n    where c / b > 5\n    select n\n"
+        )
+        _, data = emit(tmp_path, "mysql", body)
+        document = emission_public.decode_public(data)
+        assert document["status"] == "VERIFIED"
+        assert (f"`flag value` IS TRUE{KEPT}" in document["sql"]) is is_column
+        assert document["sql"].count("IS TRUE") == is_column
+        assert [item["role"] for item in document["ranges"]].count("kept_key") == 1
+        _verify_execution_replay(tmp_path, "mysql", "query")
+
+
+def test_mysql_keys_the_windows_of_each_relation_by_what_that_one_keeps(tmp_path):
+    """The rows of a JOIN and those of a relation can have one name in two CTEs."""
+    window = "        n = rank() window(partition by {} order by rows.id)\n"
+    joined = (
+        "    from rows\n    let o = rows\n    inner join o on o.id == rows.id\n{}"
+        "    select:\n        rows.id\n        c = rows.id\n        b = o.id\n"
+    )
+    body = (
+        f"query g:\n{joined.format('    where o.text > rows.text' + chr(10))}{window.format('rows.id, o.id')}"
+        f"query h:\n{joined.format('')}{window.format('rows.id')}"
+        "query result:\n    from g\n    inner join h on g.id == h.id\n"
+        "    where g.c / g.b > 5\n    select g.id, h.n\n"
+    )
+    _, data = emit(tmp_path, "mysql", body)
+    document = emission_public.decode_public(data)
+    assert document["status"] == "VERIFIED"
+    assert [item["role"] for item in document["ranges"]].count("kept_key") == 1
+    assert len(re.findall(r"PARTITION BY [^()]*`kept`", document["sql"])) == 1
+    _verify_execution_replay(tmp_path, "mysql", "query")
+
+
+def test_mysql_tells_of_no_more_sets_of_tables_than_a_join_can_have(tmp_path):
+    """Relations that each join the last one to itself doubled them: eleven took minutes."""
+    body = "query r0:\n    from rows\n    where flag\n    select id, v = 100 / id\n"
+    for i in range(10):
+        body += (
+            f"query r{i + 1}:\n    from r{i}\n    let o = r{i}\n"
+            f"    inner join o on o.id == r{i}.id\n    where r{i}.id > {i}\n"
+            f"    select r{i}.id, v = o.v\n"
+        )
+    body += "query result:\n    from r10\n    where v > 5\n    select id\n"
+    _, data = emit(tmp_path, "mysql", body)
+    document = json.loads(data)
+    assert document["status"] == "VERIFIED"
+    kept = {name for name in re.findall(r"`(kept\d*)`", document["sql"])}
+    assert len(kept) < 40
+
+
+def test_mysql_tests_an_upper_over_a_left_join_without_a_case(tmp_path):
+    """Through a CASE, MySQL would not join `f` as an inner one."""
+    body = (
+        "query f:\n    from rows\n    select id, text\n"
+        "query result:\n    from rows\n    left join f on f.id == rows.id\n"
+        '    where upper(f.text) == "A"\n    select rows.id\n'
+    )
+    _, data = emit(tmp_path, "mysql", body)
+    document = emission_public.decode_public(data)
+    assert document["status"] == "VERIFIED"
+    assert "IF(CHAR_LENGTH(UPPER(" in document["sql"] and "CASE" not in document["sql"]
+    _verify_execution_replay(tmp_path, "mysql", "query")
+
+
+def test_mysql_asks_nothing_of_a_group_without_a_key(tmp_path):
+    """It is there without a row as well, where no test would hold."""
+    body = (
+        "query h:\n    from rows\n    where flag\n    select n = count(), m = count(ratio)\n"
+        "query g:\n    from h\n    where n > 1\n    select n, v = n / m\n"
+        "query result:\n    from g\n    where v >= 0\n    select n\n"
+    )
+    _, data = emit(tmp_path, "mysql", body)
+    document = emission_public.decode_public(data)
+    assert document["status"] == "VERIFIED"
+    assert document["sql"].count(" AS `kept` FROM ") == 1
+    assert "(`s1`.`c0` > CAST(1 AS SIGNED)) AS `kept` FROM " in document["sql"]
+    _verify_execution_replay(tmp_path, "mysql", "query")
+
+
+def test_mysql_asks_a_sum_window_for_what_its_derived_table_keeps(tmp_path):
+    body = (
+        "query g:\n    from rows\n    where flag\n    select id, c = id, v = id\n"
+        f"{WINDOW}sum(id) window(partition by c, id)\n"
+        "query result:\n    from h\n    where c / id > 5\n    select id\n"
+    )
+    _, data = emit(tmp_path, "mysql", body)
+    document = json.loads(data)
+    assert document["status"] == "VERIFIED"
+    (table,) = re.findall(
+        r", `kept`\) AS \((SELECT .* OVER .*?`p1` AS `s1`\) AS `s1`)\)", document["sql"]
+    )
+    assert table.count("`s1`.`kept` AS `kept`") == 2
+
+
+def test_mysql_tests_nothing_that_can_fail_without_the_test_before_it(tmp_path):
+    """The CASE around a value has no test of the value itself, nor what that guards."""
+    body = (
+        "query f:\n    from rows\n    select id, flag, w = 100 / id\n"
+        "query g:\n    from f\n    where w > 0 and id % id > 1 and flag\n    select id, v = w\n"
+        "query result:\n    from g\n    where v > 5\n    select id\n"
+    )
+    _, data = emit(tmp_path, "mysql", body)
+    sql = emission_public.decode_public(data)["sql"]
+    assert "CASE WHEN `s1`.`c1` THEN `s1`.`c2` END AS `c2`" in sql
+    _verify_execution_replay(tmp_path, "mysql", "query")
+
+
+def test_mysql_tests_no_quotient_of_a_row_that_a_filter_below_removes(tmp_path):
+    """The guard of a column that a relation passes on has the relation's own filter, which can
+    fail for such a row."""
+    body = (
+        "query f:\n    from rows\n    where id != 0\n    select id, w = 7 % id\n"
+        "query g:\n    from f\n    where 100 / id < 9\n    select id, w\n"
+        "query result:\n    from g\n    where w > 5\n    select id\n"
+    )
+    _, data = emit(tmp_path, "mysql", body)
+    document = emission_public.decode_public(data)
+    assert document["status"] == "VERIFIED"
+    guard = "CASE WHEN `s1`.`kept` IS TRUE AND (CASE WHEN `s1`.`c0` = 0 AND "
+    assert guard in document["sql"]
+    _verify_execution_replay(tmp_path, "mysql", "query")
+
+
+def test_mysql_stops_at_a_null_before_a_test_that_can_fail(tmp_path):
+    """In a CASE, MySQL computes what stands after a NULL and an AND; in a WHERE it
+    does not. The quotient fails there as in the WHERE: NULL would hide that."""
+    body = (
+        "query g:\n    from rows\n    where flag and 100 / id < 9 and id != 3\n"
+        "    select id, v = 100 / id\n"
+        "query result:\n    from g\n    where v > 5\n    select id\n"
+    )
+    _, data = emit(tmp_path, "mysql", body)
+    sql = emission_public.decode_public(data)["sql"].replace("`s0`.`order.id`", "`i`")
+    test = sql.split(" WHERE ((`s0`.`flag value` AND ")[1].split(") AND (`i` <> ")[0]
+    assert "CAST(9223372036854775807 AS SIGNED) + CAST(5 AS SIGNED)" in test
+    assert (
+        f"`s0`.`flag value` IS TRUE AND {test} AND (`i` <> CAST(3 AS SIGNED)){KEPT}"
+    ) in sql
 
 
 @pytest.mark.parametrize(

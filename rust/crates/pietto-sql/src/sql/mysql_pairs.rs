@@ -134,11 +134,17 @@ pub fn bounded(operator: &str, test: &str, left: &str, right: &str) -> String {
 }
 
 /// The test `test` in the form of `PairTest::Again`: MySQL answers a test from a key only where it
-/// stands alone or under AND, OR and NOT, and computes an argument as it is written.
-pub fn again(operator: &str, test: &str) -> String {
+/// stands alone or under AND, OR and NOT, and computes an argument as it is written. COALESCE hides
+/// from it that the test is NULL without the row of an outer JOIN, which a sum does not.
+pub fn again(operator: &str, test: &str, has_outer_join: bool) -> String {
+    let argument = if has_outer_join {
+        format!("(({test}) + 0)")
+    } else {
+        format!("COALESCE({test})")
+    };
     match operator {
-        "!=" => format!("COALESCE({test})"),
-        _ => format!("{test} AND COALESCE({test})"),
+        "!=" => argument,
+        _ => format!("{test} AND {argument}"),
     }
 }
 

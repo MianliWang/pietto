@@ -1190,7 +1190,11 @@ fn write<'a>(
     }
     w.read_text_sources();
     w.in_order = in_order;
-    w.read_page(statement_units(artifact));
+    let units = statement_units(artifact);
+    w.read_page(units);
+    if as_emitted {
+        w.read_as_emitted(units);
+    }
     let mut r = Renderer {
         w,
         subject,

@@ -620,11 +620,30 @@ impl<'a> _Read<'a> {
         for (position, (unit, (start, end))) in units.iter().zip(ranges).enumerate() {
             self.take(", ")?;
             let last = position == units.len() - 1;
-            let (name, fields) = if last {
+            let (name, mut fields) = if last {
                 (format!("{prefix}data"), data_fields.clone())
             } else {
                 unit_cte(&fields.ast(), position, unit)?
             };
+            // The columns for guards stand right before the text that opens the CTE's body, each
+            // after its separator.
+            let open = original.events.iter().position(|event| event.end == start);
+            let before = open
+                .filter(|_| !last)
+                .map_or(&[][..], |open| &original.events[..open]);
+            let columns = before.rchunks(2).map_while(|pair| match pair {
+                [comma, column] if comma.role == "kept_item" => Some(column),
+                _ => None,
+            });
+            let columns = columns.map(|column| {
+                let name = original
+                    .sql
+                    .get(column.start as usize + 1..column.end as usize - 1);
+                String::from_utf8_lossy(name.unwrap_or_default()).into_owned()
+            });
+            let from = fields.len();
+            fields.extend(columns);
+            fields[from..].reverse();
             let mut columns = fields.clone();
             if mysql {
                 columns.push(marker.clone());

@@ -129,6 +129,7 @@ class _State:
     kind: Any
     lateral_row: Any
     laterals_apart: Any
+    leaves_out: Any
     lexed: Any
     lexical: Any
     limits: Any

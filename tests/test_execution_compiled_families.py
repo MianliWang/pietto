@@ -1009,13 +1009,23 @@ def test_an_ordered_correlated_read_is_not_recovered(tmp_path, target):
     )
 
 
-@pytest.mark.parametrize("value", ("id / 2", "id % 2", "id / id", "id % id"))
-def test_r2_refuses_a_mysql_int_division(tmp_path, value):
-    """A bundle holds the guarded quotient; no native run has qualified R2's
-    refined statement of it."""
+VALUES = ("id / 2", "id % 2", "id / id", "id % id", "id + 1", "id - 1", "id * 2", "-id")
+
+
+@pytest.mark.parametrize("read", ("", "table low", "table low, group"))
+@pytest.mark.parametrize("value", VALUES)
+def test_r2_refuses_a_mysql_int_that_can_fail(tmp_path, value, read):
+    """A bundle holds the guarded value; no native run has qualified R2's
+    refined statement of it, which has no guard of a value behind a `where`."""
     import _pietto_sql_emission as probe
 
     body = f"query result:\n    from rows\n    select id, q = {value}\n"
+    if read:
+        body = f"table low:\n    from rows\n    where id != 0\n    select id, q = {value}\n"
+        keys = (
+            "group by q\n    select q, n = count()" if "group" in read else "select id"
+        )
+        body += f"query result:\n    from low\n    where q > 5\n    {keys}\n"
     item = probe.parameterized_fixture("mysql", body)
     probe.write_case(tmp_path, item["source"])
     (tmp_path / "contract.json").write_text(item["contract"], encoding="utf-8")

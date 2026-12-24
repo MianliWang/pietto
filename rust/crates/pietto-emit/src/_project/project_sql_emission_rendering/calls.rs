@@ -93,6 +93,13 @@ impl<'a> _Writer<'a> {
         let [text, width, fill] = value.operands.as_slice() else {
             return Err(unrenderable("scalar call"));
         };
+        if self.bare {
+            self.syntax("LEFT(", "scalar_call_open", &reference)?;
+            self.scalar(text, alias)?;
+            self.syntax(", ", "scalar_call_separator", &reference)?;
+            self.scalar(width, alias)?;
+            return self.syntax(" * 0)", "scalar_call_close", &reference);
+        }
         let (t, w) = (Some((text, "`text`")), Some((width, "`width`")));
         let f = Some((fill, ""));
         let mut parts = vec![("CASE WHEN CHAR_LENGTH(", t), (") >= ", w), (" THEN ", t)];
@@ -346,6 +353,9 @@ impl<'a> _Writer<'a> {
                         ],
                         &[0, 1, 1],
                     ),
+                    ("add_months", "mysql") if self.bare => {
+                        (&["DATE_ADD(", ", INTERVAL ", " * 0 MONTH)"], &[0, 1])
+                    }
                     ("add_months", "mysql") => (
                         &[
                             "DATE_ADD(DATE_SUB(DATE_SUB(DATE '0999-12-31', INTERVAL GREATEST(LEAST(",
@@ -646,14 +656,19 @@ impl<'a> _Writer<'a> {
                         && rows::repeatable_scalar_operands(self.ast, operands)
                         && !operands.iter().any(rows::reads_placeholder)
                     {
+                        // MySQL finds a missing row by an IF whose two values are NULL for it.
+                        let [open, then, other, close] = match self.guards.outer {
+                            true => ["IF(", ", ", ", ", ")"],
+                            false => ["CASE WHEN ", " THEN ", " ELSE ", " END"],
+                        };
                         (
                             vec![
-                                format!("CASE WHEN CHAR_LENGTH({function}("),
+                                format!("{open}CHAR_LENGTH({function}("),
                                 ")) < CHAR_LENGTH(".to_owned(),
-                                format!(") THEN {replaced}"),
-                                format!("{replaced_close} ELSE {copied}"),
+                                format!("){then}{replaced}"),
+                                format!("{replaced_close}{other}{copied}"),
                             ],
-                            format!("{copy_close} END"),
+                            format!("{copy_close}{close}"),
                         )
                     } else {
                         (vec![replaced], replaced_close)
@@ -705,7 +720,10 @@ impl<'a> _Writer<'a> {
                         ") AS CHAR) AS DATE)".to_owned(),
                     )
                 } else {
-                    (format!("{spelling}("), ")".to_owned())
+                    // The least Int has no absolute value.
+                    let zero = self.bare && name == "abs" && tag == "Int";
+                    let close = if zero { " * 0)" } else { ")" };
+                    (format!("{spelling}("), close.to_owned())
                 };
                 self.syntax(&opening, "scalar_call_open", &reference)?;
                 let separator = if spelling.is_empty() { " || " } else { ", " };

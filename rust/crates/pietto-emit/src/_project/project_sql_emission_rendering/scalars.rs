@@ -38,6 +38,9 @@ const ZERO_WHEN: &str =
 const ZERO_END: &str =
     " IS NOT NULL THEN CAST(9223372036854775807 AS SIGNED) + CAST(5 AS SIGNED) END)";
 const ZERO_FAIL: &str = "), CAST(9223372036854775807 AS SIGNED) + CAST(5 AS SIGNED))";
+// The same in a statement with an outer JOIN, as `rows::MYSQL_OUTER_PRODUCT` is.
+const ZERO_FACTOR: &str =
+    " IS NOT NULL, CAST(9223372036854775807 AS SIGNED) + CAST(5 AS SIGNED), 1) * (";
 
 /// The operator spelling for an already resolved binary expression.
 pub(in crate::_project) fn operator_token(node: &SQLOperation, operator: &str) -> Option<String> {
@@ -164,8 +167,11 @@ impl<'a> _Writer<'a> {
         }
         match leaf {
             ValueNode::SQLParameter(parameter) => {
-                let text = self.placeholder(parameter.r#use.server_index);
-                self.emit(&text, "parameter", tag, &Subject::from(&parameter.site))?;
+                self.slot(
+                    parameter.r#use.server_index,
+                    tag,
+                    &Subject::from(&parameter.site),
+                )?;
             }
             ValueNode::SQLNull(null) => {
                 let token = parameters::literal_token(ast, leaf, self.family());
@@ -195,6 +201,15 @@ impl<'a> _Writer<'a> {
         Ok(())
     }
 
+    /// A placeholder, which stands once: a guard has NULL in its place where it repeats a value.
+    fn slot(&mut self, server_index: i64, tag: &str, subject: &Subject) -> Raises<()> {
+        if self.bare {
+            return self.syntax("NULL", "kept_else", subject);
+        }
+        let text = self.placeholder(server_index);
+        self.emit(&text, "parameter", tag, subject)
+    }
+
     /// py: line 358: CAST(<placeholder> AS <carrier>), the anchor a bound literal uses.
     pub fn parameter_read(&mut self, value: &SQLParameterRead) -> Raises<()> {
         let start = self.offset;
@@ -205,7 +220,6 @@ impl<'a> _Writer<'a> {
             "CAST("
         };
         self.syntax(opening, "anchor_open", &reference)?;
-        let text = self.placeholder(value.r#use.server_index);
         // `value.original.parameter.tag`: a plan parameter read or a window argument.
         let tag = match &value.original {
             Original::Expression(E::ProjectSQLParameterRead(read)) => read.parameter.tag.clone(),
@@ -217,7 +231,7 @@ impl<'a> _Writer<'a> {
             Original::Count(read) => read.parameter.tag.clone(),
             _ => return Err(unrenderable("parameter read")),
         };
-        self.emit(&text, "parameter", &tag, &reference)?;
+        self.slot(value.r#use.server_index, &tag, &reference)?;
         let storage = &value.realization.storage;
         // Python indexes `storage["precision"]`/`["scale"]` only for a Decimal carrier.
         let decimal = storage
@@ -428,7 +442,20 @@ impl<'a> _Writer<'a> {
             return self.clock_read(operation, index);
         }
         let start = self.offset;
+        let name = |w: &Self, read: &StageColumn| {
+            let bare = w.guards.bare_reads.get(&value_id(value));
+            bare.filter(|_| w.bare).unwrap_or(&read.name).clone()
+        };
         let value = match value {
+            // Neither is NULL for a missing row, and MySQL may refuse a second read of a relation.
+            RowValue::SQLBlockRead(read) if self.bare => {
+                let reference = Subject::from(read.original.original_ref());
+                return self.syntax("NULL", "kept_else", &reference);
+            }
+            RowValue::SQLListOperation(read) if self.bare => {
+                let reference = Subject::from(read.original.original_ref());
+                return self.syntax("NULL", "kept_else", &reference);
+            }
             RowValue::SQLBlockRead(read) if matches!(read.kind.as_str(), "in" | "not_in") => {
                 return self.block_membership(read, alias);
             }
@@ -445,7 +472,7 @@ impl<'a> _Writer<'a> {
                 )?;
                 self.syntax(".", "capture_qualifier", &reference)?;
                 self.identifier(
-                    &captured.column.name,
+                    &name(self, &captured.column),
                     "capture_column",
                     &Subject::from(&captured.column.terminal),
                 )?;
@@ -464,7 +491,7 @@ impl<'a> _Writer<'a> {
                 self.identifier(scope, "value_scope", &Subject::from(&stage.port))?;
                 self.syntax(".", "value_qualifier", &reference)?;
                 self.identifier(
-                    &stage.column.name,
+                    &name(self, &stage.column),
                     "value_column",
                     &Subject::from(&stage.column.terminal),
                 )?;
@@ -480,6 +507,26 @@ impl<'a> _Writer<'a> {
             RowValue::SQLUnary(unary) => return self.constant(&Constant::SQLUnary(unary.clone())),
             RowValue::SQLOperation(operation) => operation,
         };
+        // What a guard tests again follows the conditions that a CASE in it would test.
+        let tests = self.guards.values.get(value).filter(|_| !self.testing);
+        let Some(tests) = tests.cloned() else {
+            return self.converted(value, kept, alias, start);
+        };
+        let reference = Subject::from(value.original.original_ref());
+        guarded(self, Some(&tests), alias, &reference, |w| {
+            let start = w.offset;
+            w.converted(value, kept, alias, start)
+        })
+    }
+
+    /// One operation, a Decimal one in its own type.
+    fn converted(
+        &mut self,
+        value: &Arc<SQLOperation>,
+        kept: Kept,
+        alias: &str,
+        start: i64,
+    ) -> Raises<()> {
         match rows::decimal_conversion(self.ast, self.family(), value) {
             Some(computed) => self.decimal(value, computed, alias, start),
             None => {
@@ -525,12 +572,14 @@ impl<'a> _Writer<'a> {
     ) -> Raises<()> {
         let family = self.family();
         let reference = Subject::from(value.original.original_ref());
-        let ([open, close], roles) = if family == "mysql" && computed.checked {
+        let ([open, close], roles) = if family == "mysql" && computed.checked && !self.bare {
             let roles = ["decimal_guard_open", "decimal_guard_close"];
             (rows::decimal_guard(computed.digits), roles)
         } else {
             let roles = ["decimal_cast_open", "decimal_cast_close"];
-            let close = rows::decimal_cast(family, computed.digits);
+            // CAST warns of a value outside the type.
+            let zero = if self.bare { " * 0" } else { "" };
+            let close = zero.to_owned() + &rows::decimal_cast(family, computed.digits);
             (["CAST(".to_owned(), close], roles)
         };
         self.syntax(&open, roles[0], &reference)?;
@@ -668,7 +717,10 @@ impl<'a> _Writer<'a> {
                 let open = parameters::sign_open(family, tag, operator, false);
                 self.syntax(open, "unary_open", &reference)?;
                 self.operand(value, 0, alias)?;
-                self.syntax(")", "unary_close", &reference)?;
+                // The least Int has no opposite.
+                let zero = self.bare && tag == "Int";
+                let close = if zero { " * 0)" } else { ")" };
+                self.syntax(close, "unary_close", &reference)?;
                 self.enclose("unary", &reference, start);
                 return Ok(());
             }
@@ -827,11 +879,28 @@ impl<'a> _Writer<'a> {
             self.enclose("binary", &reference, start);
             return Ok(());
         }
+        if self.bare && value.kind == "arithmetic" && matches!(tag, "Int" | "Float") {
+            self.syntax("(", "binary_open", &reference)?;
+            self.operand(value, 0, alias)?;
+            self.syntax(" * 0 + ", "arithmetic_operator", &reference)?;
+            self.operand(value, 1, alias)?;
+            self.syntax(" * 0)", "binary_close", &reference)?;
+            self.enclose("binary", &reference, start);
+            return Ok(());
+        }
         if !self.repeating && rows::mysql_guarded_product(ast, family, value) {
-            return self.guard(value, alias, start, &rows::MYSQL_PRODUCT_GUARD);
+            let tokens = match self.guards.outer {
+                true => &rows::MYSQL_OUTER_PRODUCT,
+                false => &rows::MYSQL_PRODUCT_GUARD,
+            };
+            return self.guard(value, alias, start, tokens);
         }
         if !self.repeating && rows::mysql_guarded_quotient(ast, family, value) {
-            return self.guard(value, alias, start, &rows::MYSQL_QUOTIENT_GUARD);
+            let tokens = match self.guards.outer {
+                true => &rows::MYSQL_OUTER_QUOTIENT,
+                false => &rows::MYSQL_QUOTIENT_GUARD,
+            };
+            return self.guard(value, alias, start, tokens);
         }
         if rows::mysql_guarded_division(ast, family, value) {
             return self.division(value, alias, start);
@@ -876,21 +945,25 @@ impl<'a> _Writer<'a> {
     /// A MySQL Int `/` or `%` whose divisor can be zero (rows::mysql_guarded_division). With a
     /// `?`, which stands once, a NULL result of operands that are not NULL is a zero divisor. A
     /// quotient that does not test its divisor for 1 divides as DECIMAL, as `DIV` fails MIN / 1;
-    /// such a `DIV` does not read the divisor of a NULL, so the test for zero holds its guards.
+    /// such a `DIV` does not read the divisor of a NULL, so the test for zero holds its guards. In a
+    /// statement with an outer JOIN it is NULL outside every CASE where an operand is.
     fn division(&mut self, value: &SQLOperation, alias: &str, start: i64) -> Raises<()> {
         let ast = self.ast;
         let reference = Subject::from(value.original.original_ref());
         let operator = value.original.operator(ast).unwrap_or_default();
         let slots = value.operands.iter().any(rows::mysql_reads_slot);
+        let outer = self.guards.outer && !self.testing;
         let one = operator == "/"
-            && !(self.testing || slots)
+            && !(self.testing || slots || outer)
             && !(value.operands.iter()).any(|operand| rows::mysql_holds_guard(ast, operand));
         if self.testing {
             self.syntax("(", "binary_open", &reference)?;
         } else if slots {
-            self.syntax("COALESCE((", "division_guard_coalesce", &reference)?;
+            let open = if outer { "(COALESCE((" } else { "COALESCE((" };
+            self.syntax(open, "division_guard_coalesce", &reference)?;
         } else {
-            self.syntax("CASE WHEN ", "division_guard_open", &reference)?;
+            let open = if outer { "(IF(" } else { "CASE WHEN " };
+            self.syntax(open, "division_guard_open", &reference)?;
             self.operand(value, 1, alias)?;
             self.syntax(" = 0 AND ", "division_guard_zero", &reference)?;
             self.test(value, 0, alias)?;
@@ -901,7 +974,8 @@ impl<'a> _Writer<'a> {
                 self.operand(value, 0, alias)?;
                 self.syntax(" ELSE (", "division_guard_else", &reference)?;
             } else {
-                self.syntax(ZERO_ELSE, "division_guard_then", &reference)?;
+                let then = if outer { ZERO_FACTOR } else { ZERO_ELSE };
+                self.syntax(then, "division_guard_then", &reference)?;
             }
         }
         self.operand(value, 0, alias)?;
@@ -923,7 +997,8 @@ impl<'a> _Writer<'a> {
         if self.testing {
             self.syntax(")", "binary_close", &reference)?;
         } else if !slots {
-            self.syntax(") END", "division_guard_close", &reference)?;
+            let close = if outer { "))" } else { ") END" };
+            self.syntax(close, "division_guard_close", &reference)?;
         } else {
             let mut parts = Vec::new();
             for operand in &value.operands {
@@ -938,17 +1013,34 @@ impl<'a> _Writer<'a> {
                 } else {
                     self.syntax(" IS NOT NULL AND ", "division_guard_and", &reference)?;
                 }
-                self.testing = true;
-                self.scalar(part, alias)?;
-                self.testing = false;
+                self.tested(part, alias)?;
             }
             if parts.is_empty() {
-                self.syntax(ZERO_FAIL, "division_guard_fail", &reference)?;
+                let close = if outer { ")" } else { "" };
+                let text = format!("{ZERO_FAIL}{close}");
+                self.syntax(&text, "division_guard_fail", &reference)?;
             } else {
                 self.syntax(ZERO_END, "division_guard_raise", &reference)?;
             }
+            if outer && !parts.is_empty() {
+                for part in &parts {
+                    self.syntax(" - (", "division_guard_minus", &reference)?;
+                    self.tested(part, alias)?;
+                    self.syntax(" <> ", "division_guard_differs", &reference)?;
+                    self.tested(part, alias)?;
+                    self.syntax(")", "division_guard_differs", &reference)?;
+                }
+                self.syntax(")", "division_guard_close", &reference)?;
+            }
         }
         self.enclose("binary", &reference, start);
+        Ok(())
+    }
+
+    fn tested(&mut self, part: &RowValue, alias: &str) -> Raises<()> {
+        self.testing = true;
+        self.scalar(part, alias)?;
+        self.testing = false;
         Ok(())
     }
 

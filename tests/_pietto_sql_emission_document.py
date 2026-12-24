@@ -1117,12 +1117,46 @@ MYSQL_QUOTIENT_GUARD = (
     ("arithmetic_operator", " / "),
     ("quotient_guard_close", ") END"),
 )
+# The two in a statement with an outer JOIN, where the failures stand in a factor of 1.
+MYSQL_OUTER_PRODUCT = (
+    ("product_guard_open", "(IF(("),
+    *MYSQL_PRODUCT_GUARD[1:4],
+    (
+        "product_guard_then",
+        " <> 0, CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED), 1) * (",
+    ),
+    ("arithmetic_operator", " * "),
+    ("product_guard_close", "))"),
+)
+MYSQL_OUTER_QUOTIENT = (
+    ("quotient_guard_open", "(IF(("),
+    *MYSQL_QUOTIENT_GUARD[1:3],
+    (
+        "quotient_guard_underflow",
+        " <> 0, CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED), IF(",
+    ),
+    ("quotient_guard_present", " IS NOT NULL AND "),
+    (
+        "quotient_guard_zero",
+        " = 0, CAST(9223372036854775807 AS SIGNED) + CAST(4 AS SIGNED), 1)) * (",
+    ),
+    ("arithmetic_operator", " / "),
+    ("quotient_guard_close", "))"),
+)
 # MySQL's guarded Int `/` and `%`: a zero divisor raises with the addend 5, which no
 # other guard writes; restated here, never imported from the emitter.
 MYSQL_ZERO_DIVISOR = "CAST(9223372036854775807 AS SIGNED) + CAST(5 AS SIGNED)"
-# Each guard's opening role: its tokens, the operand (0 or 1) before each token
+# Each guard's opening role: its tokens, also beside an outer JOIN, the operand (0 or 1) before each token
 # but the first, and the operator it guards.
 MYSQL_FLOAT_GUARDS = {
-    "product_guard_open": (MYSQL_PRODUCT_GUARD, (0, 1, 0, 1, 0, 1), " * "),
-    "quotient_guard_open": (MYSQL_QUOTIENT_GUARD, (0, 1, 0, 0, 1, 0, 1), " / "),
+    "product_guard_open": (
+        (MYSQL_PRODUCT_GUARD, MYSQL_OUTER_PRODUCT),
+        (0, 1, 0, 1, 0, 1),
+        " * ",
+    ),
+    "quotient_guard_open": (
+        (MYSQL_QUOTIENT_GUARD, MYSQL_OUTER_QUOTIENT),
+        (0, 1, 0, 0, 1, 0, 1),
+        " / ",
+    ),
 }

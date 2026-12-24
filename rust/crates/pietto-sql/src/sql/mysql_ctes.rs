@@ -28,10 +28,11 @@ use pietto_ir::ir::model::{
 use crate::sql::expressions::_builtin_type_name;
 use crate::sql::joins::{_exists_keyword, ConditionOf, full_join_key, joined_tests, rowless};
 use crate::sql::mysql_expressions::{
-    _FUNCTION_ARITIES, holds, is_choice, is_computed_once, is_double_key, is_literal, is_split,
-    render_mysql_expression, with_reader,
+    _FUNCTION_ARITIES, holds, is_choice, is_computed_once, is_double_key, is_guard, is_literal,
+    is_split, render_mysql_expression, with_reader,
 };
 use crate::sql::mysql_extremes::{Comparison, Computed, Held, Test, misread};
+use crate::sql::mysql_guards::{Reading, Told, guard_tested, keep};
 use crate::sql::mysql_laterals::{Select, kept_apart};
 use crate::sql::mysql_relations::{_join_aliases, _relation_input_sql};
 use crate::sql::mysql_zeros::{Kept, Operand, ZeroTest, range_test, zero_test};
@@ -68,6 +69,8 @@ struct Described {
     columns: HashMap<String, Column>,
     /// The types of its outputs that `Ctes::type_of` finds.
     types: HashMap<String, Stated>,
+    /// What it tells a reader that MySQL merges it into.
+    told: Told,
     /// The CTEs that MySQL must not merge into it.
     kept: HashSet<Arc<SymbolId>>,
     /// The CTEs that MySQL must not push its conditions into.
@@ -228,6 +231,7 @@ impl Ctes {
             written.push(described.relation.clone());
             kept.extend(described.kept.iter().cloned());
         }
+        guard_tested(&mut written, &|relation| self.told(relation));
         let mut rerun = self.rerun.clone();
         if kept.len() == self.kept.len() {
             rerun.extend(self.rerun(&written));
@@ -309,18 +313,34 @@ impl Ctes {
         let (kept, limited) = reader.apart();
         let (reads, compared) = (reader.reads(), reader.compared());
         let fixed = reader.fixed();
-        let (_, joins) = self.chains(&written, false, &|input| self.joins(input));
+        let (_, chained) = self.chains(&written, false, &|input| self.joins(input));
+        let apart = self.apart.get(&(relation.symbol.clone(), None));
+        // The CTE of a QUALIFY ends in a LIMIT too.
+        let read = if merges {
+            Reading::Merged
+        } else if written.limit.is_some()
+            || written.qualify.is_some()
+            || self.kept.contains(&relation.symbol)
+            || apart.is_some_and(|limit| *limit || !written.order_by.is_empty())
+        {
+            Reading::Stored
+        } else {
+            Reading::Pushed
+        };
+        let filled = |field: &FieldRefIR| reader.column(field, joins).filled;
+        let (relation, told) = keep(&written, read, &|relation| self.told(relation), &filled);
         Described {
-            relation: written,
+            relation,
             merges,
             columns,
             types,
+            told,
             kept,
             limited,
             reads,
             compared,
             fixed,
-            joins,
+            joins: chained,
         }
     }
 
@@ -352,6 +372,10 @@ impl Ctes {
             limited: column.limited,
             ..Column::stored(alias)
         }
+    }
+
+    fn told(&self, relation: &SymbolId) -> Option<&Told> {
+        self.described.get(relation).map(|cte| &cte.told)
     }
 
     /// Whether MySQL merges the CTE of `relation` into its readers, as described; a relation not
@@ -1315,15 +1339,7 @@ impl Reader<'_> {
                 for (table, (field, below)) in tables {
                     let input = input_ordinal(field);
                     let chained = input.is_some_and(|input| self.in_chain(input, joins));
-                    let rejects = |part| self.rejects(part, table, 0);
-                    let rejected_here = match tested {
-                        // The first test of a pair stands by itself (`mysql_pairs::again`).
-                        ExpressionIR::ComparisonIR(node) if node.operator == "==" => {
-                            rejects(&node.left) || rejects(&node.right)
-                        }
-                        _ => rejects(tested),
-                    };
-                    if chained || !rejected_here {
+                    if chained || !self.rejects(tested, table, 0) {
                         continue;
                     }
                     found.extend(input.map(|input| (input, position)));
@@ -2289,6 +2305,7 @@ fn is_null(expression: &ExpressionIR, choices: bool, null: &dyn Fn(&FieldRefIR) 
         ExpressionIR::BinaryIR(node) => is(&node.left) || is(&node.right),
         ExpressionIR::MembershipIR(node) => !node.options.is_empty() && is(&node.value),
         ExpressionIR::BetweenIR(node) => is(&node.value) || is(&node.lower) && is(&node.upper),
+        ExpressionIR::ConditionalIR(node) if is_guard(node) => is(&node.when_true),
         // CASE takes the ELSE where the condition is NULL.
         ExpressionIR::ConditionalIR(node) => {
             (is(&node.condition) || is(&node.when_true)) && is(&node.when_false)
@@ -2382,7 +2399,7 @@ fn is_equality(node: &ComparisonIR) -> bool {
 }
 
 /// The input of its relation that a field reads, or None without JOINs.
-pub(super) fn input_ordinal(field: &FieldRefIR) -> Option<usize> {
+pub fn input_ordinal(field: &FieldRefIR) -> Option<usize> {
     let input = field.field.as_ref()?.input?;
     usize::try_from(input).ok()
 }
@@ -2397,7 +2414,7 @@ fn is_extended(reader: &RelationIR, position: usize, kind: Option<JoinKindIR>) -
 
 /// The relation or source that a field of `reader` reads: its owner, or for a field of a row of
 /// unknown type the FROM input.
-fn input_of<'a>(field: &'a FieldRefIR, reader: &'a RelationIR) -> &'a Arc<SymbolId> {
+pub fn input_of<'a>(field: &'a FieldRefIR, reader: &'a RelationIR) -> &'a Arc<SymbolId> {
     (field.field.as_ref())
         .and_then(|field| field.owner.as_ref())
         .unwrap_or(&reader.source.target)

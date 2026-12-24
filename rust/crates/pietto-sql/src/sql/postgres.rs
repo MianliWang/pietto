@@ -80,10 +80,9 @@ pub fn over_server_limit(
         Excess::Nodes => format!(
             "Its SQL has more than {MAX_NODES} expression nodes in one SELECT once {backend} merges the relations that it reads, as a value read twice at each step doubles; read the repeated value once, aggregate between the steps, or split the query{}",
             // What only the guard of a Float operation writes.
-            if sql.contains(&format!(
-                " <> 0 THEN {}",
-                mysql_raise(MYSQL_FLOAT_UNDERFLOW)
-            )) {
+            if [" <> 0 THEN ", " <> 0, "].iter().any(|test| {
+                sql.contains(&format!("{test}{}", mysql_raise(MYSQL_FLOAT_UNDERFLOW)))
+            }) {
                 ". MySQL SQL also writes each operand of a Float `*` or `/` three or four times: a chain of them grows least as one expression"
             } else {
                 ""

@@ -35,15 +35,18 @@ pub(super) fn column_label(column: &RowColumn) -> Raises<&str> {
 
 /// py: `_project/project_sql_emission_rendering.py:1537`: one stage body: its columns, its
 /// scan, its grouping and its filter.
-pub fn _row_select(w: &mut _Writer<'_>, body: &RowBody) -> Raises<()> {
+pub fn _row_select(w: &mut _Writer<'_>, body: &Arc<RowBody>) -> Raises<()> {
+    let unit = Unit::Row(body.clone());
+    let keyed = body.window.is_some().then(|| unit.clone());
+    let around = std::mem::replace(&mut w.kept_keyed, keyed);
     let scan = &body.scan;
     let alias = scan.symbol().name.as_str();
-    let guarded = w.family() == "mysql"
+    let checked = w.family() == "mysql"
         && body.columns.iter().any(
             |column| matches!(column, RowColumn::Window(c) if c.function == "sum" && !windowing::totals_float(c)),
         );
     let shared = windowing::shared_windows(w.family(), body.window.as_deref());
-    if guarded {
+    if checked {
         window_guard_projection(w, body, alias)?;
     }
     let ranked = match body.aggregation.as_deref() {
@@ -61,6 +64,8 @@ pub fn _row_select(w: &mut _Writer<'_>, body: &RowBody) -> Raises<()> {
         if position > 0 {
             w.syntax(", ", "separator", &export)?;
         }
+        let tests = w.guards.outputs.get(&(unit.clone(), position)).cloned();
+        let tests = tests.as_ref();
         match column {
             RowColumn::Collect(c) => {
                 let scope = c.lateral.symbol.name.as_str();
@@ -75,17 +80,12 @@ pub fn _row_select(w: &mut _Writer<'_>, body: &RowBody) -> Raises<()> {
                 _carriers(w, &c.carriers, alias, role, &subject, expression.as_ref())?;
                 continue;
             }
-            RowColumn::Carry(c) => {
-                w.char_open(c.read.char_source(), &export)?;
-                w.identifier(alias, "carry_scope", &Subject::from(&c.input_port))?;
-                w.syntax(".", "carry_qualifier", &export)?;
-                w.identifier(
-                    &c.read.name,
-                    "carry_column",
-                    &Subject::from(&c.read.terminal),
-                )?;
-                w.char_close(c.read.char_source(), &export)?;
-            }
+            RowColumn::Carry(_)
+            | RowColumn::Value(_)
+            | RowColumn::AggregateProjection(_)
+            | RowColumn::WindowProjection(_) => guarded(w, tests, alias, &export, |w| {
+                row_output(w, &unit, body, position)
+            })?,
             RowColumn::AggregateKey(c) => w.shown_key(&c.read, &export, |w| {
                 w.char_open(c.read.char_source(), &export)?;
                 w.identifier(alias, "group_key_scope", &Subject::from(&c.input_port))?;
@@ -97,15 +97,6 @@ pub fn _row_select(w: &mut _Writer<'_>, body: &RowBody) -> Raises<()> {
                 )?;
                 w.char_close(c.read.char_source(), &export)
             })?,
-            RowColumn::AggregateProjection(c) => {
-                w.identifier(alias, "result_scope", &Subject::from(&c.input_port))?;
-                w.syntax(".", "result_qualifier", &export)?;
-                w.identifier(
-                    &c.read.name,
-                    "result_column",
-                    &Subject::from(&c.read.terminal),
-                )?;
-            }
             RowColumn::AggregateValue(c) => {
                 match ranked.as_ref().and_then(|(_, layout)| {
                     layout
@@ -126,20 +117,13 @@ pub fn _row_select(w: &mut _Writer<'_>, body: &RowBody) -> Raises<()> {
                 let name = shared.iter().find(|(column, _)| Arc::ptr_eq(column, c));
                 _window_value(w, c, alias, name.map(|(_, name)| name.as_str()))?;
             }
-            RowColumn::WindowProjection(c) => {
-                w.identifier(alias, "window_result_scope", &Subject::from(&c.input_port))?;
-                w.syntax(".", "window_result_qualifier", &export)?;
-                w.identifier(
-                    &c.read.name,
-                    "window_result_column",
-                    &Subject::from(&c.read.terminal),
-                )?;
-            }
-            RowColumn::Value(c) => w.scalar(&c.value, alias)?,
         }
         w.syntax(" AS ", "alias", &export)?;
         w.identifier(column_label(column)?, "label", &export)?;
     }
+    told_items(w, &unit, alias, |w, position| {
+        row_output(w, &unit, body, position)
+    })?;
     if let Some((stage, layout)) = ranked {
         ranked_rows(w, body, alias, stage, &layout)?;
     } else {
@@ -149,12 +133,42 @@ pub fn _row_select(w: &mut _Writer<'_>, body: &RowBody) -> Raises<()> {
         _collect_lateral(w, lateral)?;
     }
     _grouping_tail(w, body, alias)?;
-    if guarded {
+    if checked {
         let block = Subject::from(&body.block.r#ref());
         w.syntax(") AS ", "checked_alias", &block)?;
         w.identifier(alias, "checked_input", &block)?;
     }
+    w.kept_keyed = around;
     Ok(())
+}
+
+/// An output of one body that passes a column on or computes a value.
+fn row_output(w: &mut _Writer<'_>, unit: &Unit, body: &RowBody, position: usize) -> Raises<()> {
+    let alias = body.scan.symbol().name.as_str();
+    let column = body.columns.get(position);
+    let column = column.ok_or_else(|| unrenderable("row output"))?;
+    let export = export_subject(column);
+    match column {
+        RowColumn::Carry(c) => {
+            w.char_open(c.read.char_source(), &export)?;
+            w.identifier(alias, "carry_scope", &Subject::from(&c.input_port))?;
+            w.syntax(".", "carry_qualifier", &export)?;
+            w.passed(unit, position, &c.read, "carry_column")?;
+            w.char_close(c.read.char_source(), &export)
+        }
+        RowColumn::AggregateProjection(c) => {
+            w.identifier(alias, "result_scope", &Subject::from(&c.input_port))?;
+            w.syntax(".", "result_qualifier", &export)?;
+            w.passed(unit, position, &c.read, "result_column")
+        }
+        RowColumn::WindowProjection(c) => {
+            w.identifier(alias, "window_result_scope", &Subject::from(&c.input_port))?;
+            w.syntax(".", "window_result_qualifier", &export)?;
+            w.passed(unit, position, &c.read, "window_result_column")
+        }
+        RowColumn::Value(c) => w.scalar(&c.value, alias),
+        _ => Err(unrenderable("row output")),
+    }
 }
 
 /// py: `_project/project_sql_emission_rendering.py:1598`: FROM one body's own scan, AS its
@@ -212,11 +226,13 @@ pub fn _scan_from(w: &mut _Writer<'_>, scan: &Scan, alias: &str) -> Raises<()> {
 
 /// py: `_project/project_sql_emission_rendering.py:1633`: one body's GROUP BY, window clause
 /// and filter, after its FROM.
-pub fn _grouping_tail(w: &mut _Writer<'_>, body: &RowBody, alias: &str) -> Raises<()> {
+pub fn _grouping_tail(w: &mut _Writer<'_>, body: &Arc<RowBody>, alias: &str) -> Raises<()> {
     if let Some(stage) = body.aggregation.as_deref()
         && !stage.keys.is_empty()
     {
         group_by(w, stage, alias)?;
+        let reference = Subject::from(&stage.aggregation.r#ref());
+        kept_keys(w, &Unit::Row(body.clone()), alias, &reference)?;
     }
     _window_clause(w, body.window.as_deref(), alias)?;
     if let Some(predicate) = &body.predicate {

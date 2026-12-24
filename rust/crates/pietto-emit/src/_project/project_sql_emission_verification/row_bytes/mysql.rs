@@ -2,6 +2,201 @@
 
 use super::*;
 
+impl RowBytes<'_> {
+    fn told_column(&mut self, alias: &str, name: &str, subject: &RenderSubject) -> Check<()> {
+        self.ident("kept_scope", subject, alias)?;
+        self.syn("kept_qualifier", subject, ".")?;
+        self.ident("kept_column", subject, name)
+    }
+
+    fn told(&self, unit: &Unit) -> Vec<Told> {
+        self.guards.told.get(unit).cloned().unwrap_or_default()
+    }
+
+    /// The name of a column that an output of `unit` passes on, in a guard's second value too.
+    pub(super) fn passed(
+        &mut self,
+        role: &str,
+        unit: &Unit,
+        position: usize,
+        read: &rows::StageColumn,
+    ) -> Check<()> {
+        let bare = self.guards.bare_outputs.get(&(unit.clone(), position));
+        let name = bare.filter(|_| self.bare).unwrap_or(&read.name).clone();
+        self.ident(role, &sub(&read.terminal), &name)
+    }
+
+    fn kept_tests(&mut self, tests: &KeptTests, alias: &str, subject: &RenderSubject) -> Check<()> {
+        for (test, after) in tests {
+            let (Test::Kept(.., missing) | Test::Condition(_, missing)) = test;
+            let mut before = "(";
+            for (symbol, column) in missing {
+                let terminal = sub(&column.terminal);
+                self.syn("kept_missing", subject, before)?;
+                self.ident("kept_scope", &terminal, &symbol.name)?;
+                self.syn("kept_qualifier", subject, ".")?;
+                self.ident("kept_missing_column", &terminal, &column.name)?;
+                before = " IS NULL AND ";
+            }
+            if !missing.is_empty() {
+                self.syn("kept_missing", subject, " IS NULL OR ")?;
+            }
+            match test {
+                Test::Kept(symbol, _, place, _) => {
+                    self.told_column(&symbol.name, &kept_name(*place), subject)?;
+                }
+                Test::Condition(value, _) => {
+                    let around = (self.asking, self.testing, self.repeating);
+                    (self.asking, self.testing, self.repeating) = (true, false, false);
+                    let checked = self.scalar(value, alias);
+                    (self.asking, self.testing, self.repeating) = around;
+                    checked?;
+                }
+            }
+            if !missing.is_empty() {
+                self.syn("kept_missing", subject, ")")?;
+            }
+            match *after {
+                "" => {}
+                IS_TRUE => self.syn("kept_true", subject, after)?,
+                _ => self.syn("kept_and", subject, after)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// A guard's second value: with no failure of Pietto's, and no warning of MySQL's.
+    fn without(&mut self, read: impl FnOnce(&mut Self) -> Check<()>) -> Check<()> {
+        let around = (self.bare, self.testing, self.repeating);
+        (self.bare, self.testing, self.repeating) = (true, true, true);
+        let checked = read(self);
+        (self.bare, self.testing, self.repeating) = around;
+        checked
+    }
+
+    /// A value that Pietto computes only for a row that passes `tests`, where it has some. Where a
+    /// row can be missing from a JOIN, MySQL's own value stands for the other rows.
+    pub(super) fn kept_case(
+        &mut self,
+        tests: Option<&KeptTests>,
+        alias: &str,
+        subject: &RenderSubject,
+        value: impl Fn(&mut Self) -> Check<()>,
+    ) -> Check<()> {
+        // A test asks only what the tests before it have shown.
+        let Some(tests) = tests.filter(|_| !self.bare && !self.asking) else {
+            return value(self);
+        };
+        if !self.guards.outer {
+            self.syn("kept_open", subject, "CASE WHEN ")?;
+            self.kept_tests(tests, alias, subject)?;
+            self.syn("kept_then", subject, " THEN ")?;
+            value(self)?;
+            return self.syn("kept_close", subject, " END");
+        }
+        self.syn("kept_open", subject, "IF(")?;
+        self.kept_tests(tests, alias, subject)?;
+        self.syn("kept_then", subject, ", ")?;
+        value(self)?;
+        self.syn("kept_else", subject, ", ")?;
+        self.without(value)?;
+        self.syn("kept_close", subject, ")")
+    }
+
+    /// Those columns again, where the unit selects from a derived table that has them.
+    pub(super) fn told_of_table(&mut self, unit: &Unit, alias: &str) -> Check<()> {
+        for told in self.told(unit) {
+            let subject = unit_subject(unit)?;
+            self.syn("kept_item", &subject, ", ")?;
+            self.told_column(alias, &told.name(), &subject)?;
+            self.syn("kept_alias", &subject, " AS ")?;
+            self.ident("kept_column", &subject, &told.name())?;
+        }
+        Ok(())
+    }
+
+    /// Those columns of a set: `alias` is an operand's, or that of the table of all their rows.
+    pub(super) fn told_of_set(
+        &mut self,
+        unit: &Arc<SetBody>,
+        alias: &str,
+        operand: Option<&SetOperandBody>,
+        grouped: bool,
+    ) -> Check<()> {
+        let set = Unit::Set(unit.clone());
+        let subject = unit_subject(&set)?;
+        let (open, close) = if grouped {
+            (", ANY_VALUE(", ") AS ")
+        } else {
+            (", ", " AS ")
+        };
+        for told in self.told(&set) {
+            let Told::Kept(place, tests) = &told else {
+                return Err("ValueError: bare column of a set");
+            };
+            self.syn("kept_item", &subject, open)?;
+            // An operand whose rows no such condition removes has no such column.
+            let asked = match operand {
+                None => Some(*place),
+                Some(of) => (tests.iter()).find_map(|(test, _)| match test {
+                    Test::Kept(symbol, _, place, _) => {
+                        (symbol.name == of.symbol.name).then_some(*place)
+                    }
+                    Test::Condition(..) => None,
+                }),
+            };
+            match asked {
+                Some(place) => self.told_column(alias, &kept_name(place), &subject)?,
+                None => self.syn("kept_all", &subject, "TRUE")?,
+            }
+            self.syn("kept_alias", &subject, close)?;
+            self.ident("kept_column", &subject, &told.name())?;
+        }
+        Ok(())
+    }
+
+    /// The last keys of the groups, or of a partition, of a CTE with those columns: each `kept` of
+    /// what it reads that one of them asks.
+    pub(super) fn kept_keys(
+        &mut self,
+        unit: &Unit,
+        alias: &str,
+        subject: &RenderSubject,
+    ) -> Check<()> {
+        for told in self.told(unit) {
+            let Told::Kept(_, tests) = told else { continue };
+            for (test, _) in &tests {
+                let Test::Kept(_, _, place, _) = test else {
+                    continue;
+                };
+                self.syn("kept_key", subject, ", ")?;
+                self.told_column(alias, &kept_name(*place), subject)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The last columns of a CTE, for the guards of its readers. `output` reads one of its others.
+    pub(super) fn told_items(
+        &mut self,
+        unit: &Unit,
+        alias: &str,
+        output: impl Fn(&mut Self, usize) -> Check<()>,
+    ) -> Check<()> {
+        for told in self.told(unit) {
+            let subject = unit_subject(unit)?;
+            self.syn("kept_item", &subject, ", ")?;
+            match &told {
+                Told::Kept(_, tests) => self.kept_tests(tests, alias, &subject)?,
+                Told::Bare(position) => self.without(|r| output(r, *position))?,
+            }
+            self.syn("kept_alias", &subject, " AS ")?;
+            self.ident("kept_column", &subject, &told.name())?;
+        }
+        Ok(())
+    }
+}
+
 /// Whether a test reads only its own relation and those of the tests inside it, and no
 /// capturing let that reads its row.
 pub(super) fn reads_no_row(read: &SQLBlockRead) -> bool {

@@ -241,6 +241,7 @@ class _FixedDecoder(
             self.lexical.append((self.interval, self.text))
             self.offset = self.interval["end"]
         _need(self.offset == len(self.sql))
+        self.lexical, self.enclosures = self.without_guards()
         self.fixed = self.document["fixed_values"]
         for self.i, self.value in enumerate(self.fixed):
             _keys(self.value, ("slot", "reference", "site", "tag", "value"))

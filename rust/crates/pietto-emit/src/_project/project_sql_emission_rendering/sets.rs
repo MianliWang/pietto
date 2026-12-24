@@ -6,7 +6,7 @@ use super::*;
 /// its producer's complete terminal, labelled with the SET-owned output labels.
 pub fn _set_operand_select(
     w: &mut _Writer<'_>,
-    unit: &SetBody,
+    unit: &Arc<SetBody>,
     operand: &SetOperandBody,
     numbered: bool,
     tag: Option<usize>,
@@ -57,6 +57,7 @@ pub fn _set_operand_select(
         };
         w.identifier(&label, "label", &Subject::from(&output.export.r#ref()))?;
     }
+    told_of_set(w, unit, alias, Some(operand), false)?;
     if numbered {
         let reads = operand.columns.iter().zip(&operand.inputs);
         let reads = reads.map(|(column, input)| {
@@ -239,7 +240,7 @@ fn set_group(w: &mut _Writer<'_>, unit: &SetBody, alias: &str) -> Raises<()> {
 /// table, labelled as the set's own (`outer`) or as inside it.
 fn set_derived_columns(
     w: &mut _Writer<'_>,
-    unit: &SetBody,
+    unit: &Arc<SetBody>,
     alias: &str,
     distinct: bool,
     outer: bool,
@@ -269,12 +270,13 @@ fn set_derived_columns(
         let export = Subject::from(&column.export.r#ref());
         w.identifier(if outer { &column.label } else { &inner }, "label", &export)?;
     }
-    Ok(())
+    let grouped = outer && grouped_set(w, unit);
+    told_of_set(w, unit, alias, None, grouped)
 }
 
 /// py: `_project/project_sql_emission_rendering.py:1904`: one SET unit, an explicit left fold
 /// of operand SELECTs: `((o0) OP (o1)) OP (o2)`.
-pub fn _set_select(w: &mut _Writer<'_>, unit: &SetBody) -> Raises<()> {
+pub fn _set_select(w: &mut _Writer<'_>, unit: &Arc<SetBody>) -> Raises<()> {
     let reference = Subject::from(&unit.body.r#ref());
     let counted = mysql_counted(w, unit);
     w.needs.sets |= counted;

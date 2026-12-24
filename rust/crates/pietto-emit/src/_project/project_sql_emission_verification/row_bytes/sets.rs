@@ -30,7 +30,7 @@ pub(super) fn in_groups(unit: &SetBody) -> bool {
 impl RowBytes<'_> {
     fn set_operand_select(
         &mut self,
-        unit: &SetBody,
+        unit: &Arc<SetBody>,
         operand: &SetOperandBody,
         numbered: bool,
         tag: Option<usize>,
@@ -68,6 +68,7 @@ impl RowBytes<'_> {
             };
             self.ident("label", &sub(&output.export.r#ref()), &label)?;
         }
+        self.told_of_set(unit, alias, Some(operand), false)?;
         if numbered {
             self.syn("set_number_open", &reference, NUMBERED)?;
             for (position, column) in operand.columns.iter().enumerate() {
@@ -199,7 +200,7 @@ impl RowBytes<'_> {
     /// names inside it, which are positions in a final set.
     fn set_derived_columns(
         &mut self,
-        unit: &SetBody,
+        unit: &Arc<SetBody>,
         alias: &str,
         distinct: bool,
         outer: bool,
@@ -232,10 +233,10 @@ impl RowBytes<'_> {
             let label = if outer { &column.label } else { &inner };
             self.ident("label", &sub(&column.export.r#ref()), label)?;
         }
-        Ok(())
+        self.told_of_set(unit, alias, None, outer && self.grouped(unit))
     }
 
-    pub(super) fn set_select(&mut self, unit: &SetBody) -> Check<()> {
+    pub(super) fn set_select(&mut self, unit: &Arc<SetBody>) -> Check<()> {
         let reference = sub(&unit.body.r#ref());
         let all = unit.quantifier == SetOperationQuantifier::All;
         // MySQL loses duplicates of an ALL that outgrows its buffer, but no numbered row.

@@ -6,7 +6,12 @@ use crate::_project::project_sql_emission_ast::{
     RowBody, RowColumn, Scan, beside_equality, equated_types,
 };
 use crate::_project::project_sql_emission_extremes::{misread_distinct, misread_extremes};
-use crate::_project::project_sql_emission_joins::{NATIVE_KINDS, SENTINEL, null_rejected_ports};
+use crate::_project::project_sql_emission_guards::{
+    Guards, IS_TRUE, KeptTests, Reading, Test, Told, guards, kept_name,
+};
+use crate::_project::project_sql_emission_joins::{
+    JoinColumn, NATIVE_KINDS, SENTINEL, null_rejected_ports, value_id,
+};
 use crate::_project::project_sql_emission_nested::{CollectLateral, CollectOrdinal};
 use crate::_project::project_sql_emission_pushed::pushed_equalities;
 use crate::_project::project_sql_emission_rendering::{
@@ -127,6 +132,10 @@ pub(super) fn verify(
         kept_here: false,
         kept_outside: false,
         tested: None,
+        guards: Guards::default(),
+        bare: false,
+        asking: false,
+        kept_keyed: None,
         unhinted: false,
         hinted: MysqlNeeds::default(),
         needs: MysqlNeeds::default(),
@@ -167,6 +176,10 @@ pub(super) fn verify(
             }
         }
         r.pushed = pushed_equalities(ast, units, &limited, &r.apart, &r.markers);
+        let filled = |column: &JoinColumn| r.markers.contains_key(&column.r#match.r#ref());
+        r.guards = guards(ast, units, &filled, &|unit| {
+            Reading::of(unit, r.apart.contains_key(unit), stored.contains(unit))
+        });
         r.stored = stored;
         r.equated = equated_types(ast, units);
     }
@@ -286,6 +299,13 @@ struct RowBytes<'a> {
     kept_here: bool,
     kept_outside: bool,
     tested: Option<Tested>,
+    /// What stands under a guard in a MySQL statement, whether what is read is a guard's second
+    /// value or one of its tests, and the unit whose windows have a key for each `kept` that it
+    /// asks.
+    guards: Guards,
+    bare: bool,
+    asking: bool,
+    kept_keyed: Option<Unit>,
     /// Whether the next SELECT is a MySQL statement's own, which pins its settings; what those
     /// say that the statement holds, and what it holds.
     unhinted: bool,
@@ -473,6 +493,11 @@ impl RowBytes<'_> {
             let reference = sub(&value.order.order.r#ref());
             self.syn("terminal_separator", &reference, ", ")?;
             self.ident("ordinal_column", &reference, &value.symbol.name)?;
+        }
+        for told in self.guards.told.get(unit).cloned().unwrap_or_default() {
+            let block = unit_subject(unit)?;
+            self.syn("kept_item", &block, ", ")?;
+            self.ident("kept_column", &block, &told.name())?;
         }
         Ok(())
     }

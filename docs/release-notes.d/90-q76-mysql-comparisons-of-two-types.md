@@ -29,7 +29,8 @@ opens some of them there, in forms that lose no test.
 The new SQL carries a second test that MySQL cannot drop, such as
 ``a = b AND a <= b AND a >= b`` for two numbers,
 ``a = b AND CAST(a AS DATETIME(6)) = b`` for a `Date` beside a `Timestamp` and
-``a = b AND COALESCE(a = b)`` for an `Any`. It still uses the index. A number
+``a = b AND COALESCE(a = b)`` for an `Any`, with ``(a = b) + 0`` in place of the
+COALESCE beside a LEFT, RIGHT or FULL JOIN. It still uses the index. A number
 beside a `Float` is now written `CAST(a AS DOUBLE)`, so MySQL no longer uses an
 index of `a` there; one of the `Float` column still helps. Any other comparison
 of two types keeps its SQL, but for the literals below, and so does one that MySQL never

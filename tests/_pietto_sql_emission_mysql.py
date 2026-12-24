@@ -6,11 +6,477 @@ from bisect import bisect_right
 from operator import itemgetter
 from typing import Any
 
-from _pietto_sql_emission import _need, MYSQL_TIED_WINDOWS
+from _pietto_sql_emission import _need, encoded, MYSQL_TIED_WINDOWS
 from _pietto_sql_emission_state import _State
 
 
+# The parentheses around the operands of a set: each SELECT gives rows of the one body.
+_OPERANDS = {"set_operand_open", "set_union_open", "set_fold_open"}
+# A column that a JOIN shows without a value where it leaves out the row.
+_MISSING = "kept_missing_column"
+# The columns that a value or an output reads.
+_READS = {
+    "value_column",
+    "capture_column",
+    "carry_column",
+    "join_column",
+    "result_column",
+    "result_carry_column",
+    "window_result_column",
+}
+# The failures that Pietto writes: a BIGINT sum outside its type, and a JSON value outside one.
+_FAILURES = (
+    "CAST(9223372036854775807 AS SIGNED) +",
+    "922337203685477580",
+    "ERROR ON ERROR",
+)
+
+
+def _conjuncts(tokens):
+    """The parts of a condition that AND joins, by its tokens."""
+    if tokens and tokens[0][0]["role"] == "binary_open":
+        depth = 0
+        for at, (interval, text) in enumerate(tokens):
+            if interval["kind"] == "syntax":
+                depth += text.count("(") - text.count(")")
+            if (depth, interval["role"], text) == (1, "logical_operator", " AND "):
+                return _conjuncts(tokens[1:at]) + _conjuncts(tokens[at + 1 : -1])
+    return [tokens]
+
+
+def _meaning(tokens):
+    """What a condition reads and does: a copy has no guard in its quotients, which only repeats
+    their operands, and no CASE around them."""
+    return frozenset(
+        (interval["role"], text, encoded(interval["subject"]))
+        for interval, text in tokens
+        if not interval["role"].startswith("kept_")
+        and (interval["kind"] != "syntax" or interval["role"].endswith("_operator"))
+    )
+
+
 class _Mysql(_State):
+    def selects_read(self):
+        """Each SELECT of the statement: its place in the text, its body (a CTE by its name, or a
+        derived table), what each of its aliases reads (a body, or None for a table), and the
+        aliases whose row its JOIN can leave out. With them, for each token, the innermost one,
+        by the position of its SELECT, and the parentheses around."""
+        tokens = self.lexical
+        found, within, names, full = {}, [], {}, set()
+        parens: list[Any] = [None]
+        stack: list[Any] = []
+        closed = None
+        for at, (interval, text) in enumerate(tokens):
+            role = interval["role"]
+            if role == "cte_name":
+                names[encoded(interval["subject"])] = text
+            if interval["kind"] == "syntax":
+                for char in text:
+                    if char == "(":
+                        if role in {"cte_body_open", "copy_open"}:
+                            parens.append(names[encoded(interval["subject"])])
+                        elif role in _OPERANDS:
+                            parens.append(parens[-1])
+                        else:
+                            parens.append(at)
+                    elif char == ")":
+                        closed = parens.pop()
+                while stack and stack[-1]["level"] > len(parens):
+                    stack.pop()["end"] = at
+                if "SELECT" in text:
+                    if stack and stack[-1]["level"] == len(parens):
+                        stack.pop()["end"] = at
+                    stack.append(
+                        {
+                            "start": at,
+                            "end": len(tokens),
+                            "level": len(parens),
+                            "body": parens[-1],
+                            "around": stack[-1]["start"] if stack else None,
+                            "reads": {},
+                            "extended": set(),
+                            "kind": None,
+                        }
+                    )
+                    found[at] = stack[-1]
+            within.append((stack[-1]["start"] if stack else None, len(parens)))
+            if not stack:
+                continue
+            top = stack[-1]
+            if role == "join_kind":
+                top["kind"] = text.split()[0]
+                if top["kind"] == "RIGHT":
+                    top["extended"] |= set(top["reads"])
+            elif role == "full_union":
+                full.add(top["body"])
+            elif (
+                interval["kind"] == "identifier"
+                and tokens[at - 1][1].endswith(" AS ")
+                and (role.endswith("_scope") or role == "set_derived_alias")
+            ):
+                before, last = tokens[at - 2]
+                top["reads"][text] = (
+                    closed
+                    if tokens[at - 1][1].startswith(")") or last.endswith(")")
+                    else last
+                    if before["role"].endswith("_reference")
+                    else None
+                )
+                if top["kind"] == "LEFT":
+                    top["extended"].add(text)
+        for select in found.values():
+            if select["body"] in full:
+                select["kind"], select["extended"] = "FULL", set(select["reads"])
+        return found, within
+
+    def outputs_of(self, selects, within):
+        """The SELECT items of each SELECT, each as its tokens and its label."""
+        tokens, found = self.lexical, {}
+        for start, select in selects.items():
+            items, item = [], []
+            for at in range(start + 1, select["end"]):
+                (interval, text), role = tokens[at], tokens[at][0]["role"]
+                if within[at] == (start, select["level"]):
+                    if role in {"kept_item", "ordinal_separator"} or (
+                        interval["kind"] == "syntax" and text.startswith(" FROM ")
+                    ):
+                        break
+                    if role in {"separator", "alias"}:
+                        if role == "separator" and item:
+                            items.append((item, item[-1]))
+                            item = []
+                        continue
+                item.append(at)
+            found[start] = [*items, *([(item, item[-1])] if item else [])]
+        return found
+
+    def without_guards(self):
+        """The tokens and ranges of the statement without what makes MySQL compute a value only
+        for the rows that its relation keeps: a guard around the value, and the last columns of
+        a CTE or a derived table for the guards of its readers. Each test of these holds for every
+        row of its body, as a conjunct of the body's own condition or a `kept` of what the body
+        reads, or as the columns that a JOIN shows without a row there. As a key of groups or
+        partitions, a `kept` is one more that is the same in each row. The second value of a guard
+        beside an outer JOIN, and a `bare` column, read and do what the first or the output does,
+        but without the failures of Pietto and without a value of which MySQL would warn."""
+        tokens = self.lexical
+        roles = [interval["role"] for interval, _ in tokens]
+        selects, within = self.selects_read()
+        self.leaves_out = any(
+            role == "full_union"
+            or role == "join_kind"
+            and any(kind in tokens[at][1] for kind in ("LEFT JOIN", "RIGHT JOIN"))
+            for at, role in enumerate(roles)
+        )
+
+        for at, (interval, text) in enumerate(tokens):
+            select = selects.get(within[at][0])
+            if (
+                select is not None
+                and interval["kind"] == "syntax"
+                and text in {" ON ", " WHERE "}
+                and within[at][1] == select["level"]
+            ):
+                select.setdefault(text, at)
+
+        def read(at, alias):
+            """What an alias reads, and whether the row there can be one left out: the ON of the
+            JOIN reads the row before that."""
+            place = within[at][0]
+            while place is not None and alias not in selects[place]["reads"]:
+                place = selects[place]["around"]
+            _need(place is not None, "an alias of a kept column")
+            select = selects[place]
+            in_on = select.get(" ON ", at) < at < select.get(" WHERE ", len(tokens))
+            return select["reads"][alias], not in_on and alias in select["extended"]
+
+        used, headed, declared = set(), set(), {}
+        bodies: dict[Any, list[Any]] = {}
+        outputs = self.outputs_of(selects, within) if "kept_item" in roles else {}
+        for start, select in selects.items():
+            bodies.setdefault(select["body"], []).append(start)
+
+        def output(body, name):
+            """The output of a body, by its SELECT, that one of its `bare` columns repeats."""
+            position = int(name.removeprefix("bare")) - 1
+            return [outputs[start][position] for start in bodies[body]]
+
+        # A `bare` column under the name of the output that it repeats.
+        plain = list(tokens)
+        for at, (interval, text) in enumerate(tokens):
+            if (
+                text.startswith("bare")
+                and interval["kind"] == "identifier"
+                and roles[at] in _READS
+            ):
+                below, _ = read(at, tokens[at - 2][1])
+                used.add((below, text))
+                shown = output(below, text)[0][1]
+                plain[at] = (interval, tokens[shown][1])
+
+        def computes(places):
+            """What some tokens read and do, but for a relation read in them or a placeholder,
+            which a guard's second value has as NULL. An operation of that value adds its operands,
+            each times zero."""
+            return frozenset(
+                (role, "" if role == "arithmetic_operator" else text, subject)
+                for at in places
+                if within[at][0] == within[places[0]][0]
+                for role, text, subject in _meaning([plain[at]])
+                if plain[at][0]["kind"] != "parameter"
+            )
+
+        def fails(places):
+            """Whether the tokens hold a failure of Pietto's or of MySQL's, or a value past its
+            type, of which MySQL would warn: an operation that is not computed with zeros."""
+            text = "".join(tokens[at][1] for at in places)
+
+            def count(*token):
+                return sum((roles[at], tokens[at][1]) == token for at in places)
+
+            return (
+                any(mark in text for mark in _FAILURES)
+                or " LPAD(" in text
+                or any(mark in text for mark in (" DIV ", " / ", " % "))
+                or count("arithmetic_operator", " * 0 + ")
+                != count("binary_close", " * 0)")
+                or count("unary_open", "(CAST(0 AS SIGNED) - ")
+                != count("unary_close", " * 0)")
+                or text.count(" MONTH)") != text.count(" * 0 MONTH)")
+                or any(
+                    roles[at] == "decimal_cast_close"
+                    and not tokens[at][1].startswith(" * 0 AS ")
+                    for at in places
+                )
+            )
+
+        def conditions(select, kinds):
+            """What the conjuncts of the WHERE or of the ONs of a SELECT mean."""
+            own: list[Any] = []
+            kind = None
+            for at in range(select["start"], select["end"]):
+                interval, text = plain[at]
+                if interval["kind"] == "syntax" and within[at] == (
+                    select["start"],
+                    select["level"],
+                ):
+                    if text in {" WHERE ", " ON "}:
+                        kind = text
+                    if (
+                        text in {" WHERE ", " ON "}
+                        or roles[at] == "condition_separator"
+                    ):
+                        own.append((kind, []))
+                        continue
+                    if text.startswith((" LIMIT ", " GROUP BY ", " WHERE NULLIF(")):
+                        break
+                    if roles[at] == "join_kind":
+                        kind = None
+                # The operators of a guard's second value repeat those of the first.
+                if kind is not None and text != " * 0 + ":
+                    own[-1][1].append((interval, text))
+            return {
+                _meaning(part)
+                for kind, item in own
+                if kind in kinds
+                for part in _conjuncts(item)
+            }
+
+        gone: set[int] = set()
+        guards: list[Any] = []
+        keyed: dict[Any, set[str]] = {}
+        asked: dict[Any, set[str]] = {}
+        bare, cte = [], None
+        for at, role in enumerate(roles):
+            if role == "cte_name":
+                cte = tokens[at][1]
+            if role == "kept_else" and tokens[at][1] == ", ":
+                guards[-1].append(at)
+            if role == "kept_close":
+                start, then, *other = guards.pop()
+                form = "".join(tokens[place][1] for place in (start, then, *other, at))
+                _need(
+                    form == ("IF(, , )" if self.leaves_out else "CASE WHEN  THEN  END"),
+                    "the form of a guard",
+                )
+                value = range(then + 1, other[0] if other else at)
+                tested, read_by_value = (
+                    {tokens[p][1] for p in places if roles[p].endswith("_scope")}
+                    for places in (range(start, then), value)
+                )
+                _need(tested <= read_by_value, "a guard tests what its value reads")
+                if other:
+                    second = range(other[0] + 1, at)
+                    _need(
+                        computes([p for p in value if p not in gone])
+                        == computes(second)
+                        and not fails(second),
+                        "the value of a row that is not kept",
+                    )
+                    gone |= set(range(other[0], at))
+                gone.add(at)
+            if role == "kept_key":
+                scope, dot, name = tokens[at + 1 : at + 4]
+                _need(
+                    roles[at + 1 : at + 4]
+                    == ["kept_scope", "kept_qualifier", "kept_column"]
+                    and (tokens[at][1], dot[1]) == (", ", "."),
+                    "a kept key",
+                )
+                below, extended = read(at, scope[1])
+                _need(not extended, "a kept key of each row")
+                used.add((below, name[1]))
+                keyed.setdefault(within[at][0], set()).add(name[1])
+                gone |= set(range(at, at + 4))
+            if role not in {"kept_open", "kept_item"}:
+                continue
+            if roles[at + 1] == "kept_column":
+                headed.add((cte, tokens[at + 1][1]))
+                gone |= {at, at + 1}
+                continue
+            end = at + roles[at:].index(
+                "kept_then" if role == "kept_open" else "kept_alias"
+            )
+            select = selects[within[at][0]]
+            if role == "kept_item":
+                _need(roles[end + 1] == "kept_column", "a column for guards")
+                name = tokens[end + 1][1]
+                declared.setdefault(select["start"], []).append(name)
+                if name.startswith("bare"):
+                    bare.append((select["start"], name, range(at + 1, end)))
+                    gone |= set(range(at, end + 2))
+                    continue
+            else:
+                guards.append([at, end])
+            is_true = (roles[end - 1], tokens[end - 1][1]) == ("kept_true", " IS TRUE")
+            tests: list[Any] = [[]]
+            for token in plain[at + 1 : end - is_true]:
+                if token[0]["role"] == "kept_and":
+                    _need(
+                        token[1] in {" AND ", " IS TRUE AND "}, "the AND of two tests"
+                    )
+                    tests.append([])
+                else:
+                    tests[-1].append(token)
+            # A row of an outer JOIN can fail its ON, but for an input that is left out then.
+            every = (
+                {" WHERE ", " ON "}
+                if select["kind"] in {"INNER", "CROSS"}
+                else {" WHERE "}
+            )
+            meanings = conditions(select, every)
+            for test in tests:
+                parts = [token[0]["role"] for token in test]
+                if parts[0] == "kept_missing":
+                    # `(m.c IS NULL AND m.d IS NULL OR m.kept)`, or a conjunct of the ON of `m`
+                    alias = test[1][1]
+                    columns = [text for item, text in test if item["role"] == _MISSING]
+                    texts = [text for _, text in test]
+                    missing = [f"{alias}.{name}" for name in columns]
+                    count = 4 * len(columns) + 1
+                    _need(
+                        "".join(texts[:count])
+                        == f"({' IS NULL AND '.join(missing)} IS NULL OR "
+                        and parts.count("kept_missing") == len(columns) + 2
+                        and texts[-1] == ")",
+                        "a row left out",
+                    )
+                    # Those that the JOIN shows, but for one with a value for such a row.
+                    shown: dict[bool, set[Any]] = {False: set(), True: set()}
+                    for place in range(select["start"], select["end"]):
+                        if roles[place] == "join_column":
+                            filled = roles[place - 3] == "null_extension_then"
+                            name = (tokens[place - 2][1], tokens[place][1])
+                            shown[filled].add(name)
+                    below, extended = read(at, alias)
+                    _need(
+                        extended
+                        and {(alias, name) for name in columns}
+                        <= shown[False] - shown[True],
+                        "a column of a row left out",
+                    )
+                    if parts[count] == "kept_scope":
+                        _need(texts[count : count + 2] == [alias, "."], "a kept column")
+                        used.add((below, texts[count + 2]))
+                        continue
+                    own = test[count:-1]
+                    scopes = {
+                        text for item, text in own if item["role"].endswith("_scope")
+                    }
+                    _need(
+                        select["kind"] in {"LEFT", "RIGHT"}
+                        and scopes == {alias}
+                        and _meaning(own) in conditions(select, {" ON "}),
+                        "a test that a joined row passes",
+                    )
+                elif parts[0] == "kept_scope":
+                    _need(len(test) == 3, "a kept column")
+                    below, extended = read(at, test[0][1])
+                    _need(not extended, "a kept column of each row")
+                    used.add((below, test[2][1]))
+                    if role == "kept_item":
+                        asked.setdefault(select["start"], set()).add(test[2][1])
+                elif parts[0] == "kept_all":
+                    _need(
+                        role == "kept_item" and test[0][1] == "TRUE",
+                        "a test that is true",
+                    )
+                else:
+                    _need(_meaning(test) in meanings, "a test that a body's rows pass")
+                    # Any number but 0 passes as a Bool.
+                    _need(
+                        role == "kept_open"
+                        or len(tests) > 1
+                        or is_true != test[0][1].startswith("("),
+                        "a kept column of one value",
+                    )
+            gone |= set(range(at, end + 1 + (role == "kept_item")))
+        for start, name, places in bare:
+            (repeated, label), *_ = output(selects[start]["body"], name)
+            for item, end in output(selects[start]["body"], name):
+                if within[end][0] == start:
+                    repeated, label = item, end
+            _need(
+                self.leaves_out
+                and not fails(places)
+                and computes(places)
+                == computes([p for p in repeated if p != label and p not in gone]),
+                "a column without failures",
+            )
+        _need(
+            not guards
+            and all(
+                at in gone
+                for at, role in enumerate(roles)
+                if role.startswith("kept_") and role != "kept_apart"
+            ),
+            "the guards of kept rows",
+        )
+        told = {
+            start: {name for body, name in used if body == select["body"]}
+            for start, select in selects.items()
+        }
+        _need(
+            {start: set(names) for start, names in declared.items()}
+            == {start: names for start, names in told.items() if names}
+            and all(len(names) == len(set(names)) for names in declared.values())
+            and used
+            <= {(selects[at]["body"], name) for at in told for name in told[at]}
+            and headed == {item for item in used if isinstance(item[0], str)},
+            "each column for guards is declared and read",
+        )
+        groups = {within[at][0] for at, role in enumerate(roles) if role == "group_by"}
+        _need(
+            all(keyed.get(start) == asked.get(start) for start in groups)
+            and all(names == asked.get(start) for start, names in keyed.items()),
+            "a kept column of groups is a key",
+        )
+        starts = {tokens[at][0]["start"] for at in gone}
+        return (
+            [token for at, token in enumerate(tokens) if at not in gone],
+            [item for item in self.enclosures if item["start"] not in starts],
+        )
+
     def extended_ctes(self):
         """The CTEs whose rows an outer JOIN NULL-extends once MySQL has merged each
         CTE that it can: one without UNION ALL, grouping, window, DISTINCT or LIMIT."""

@@ -475,6 +475,48 @@ fn guarded_run_verifies_its_own_context_and_delivers_rows() {
     delivers_two_rows(&mut owner, &server);
 }
 
+/// A CTE whose last column tells its readers which rows it keeps has it in a guard statement
+/// too, which names the columns of each CTE again. `render_guard` verifies what it writes.
+#[test]
+fn a_guard_statement_names_the_kept_column_of_a_cte() {
+    let preparation = guard_fixture::edited(27, "right_limit_1", "mysql", "kept", |line| {
+        let value = line.replace(
+            r"    from rhs\n    select:\n        id\n        key\n    limit 1\n",
+            r"    from rhs\n    where key != 0\n    select:\n        id\n        key = 100 / key\n",
+        );
+        let on = r"inner join r on lhs.id == r.id\n";
+        let read = value.replace(on, &format!(r"{on}    where r.key > 5\n"));
+        assert!(line.len() < value.len() && value.len() < read.len());
+        read
+    });
+    let access = access(3306);
+    let request = prepare_guarded_execution(
+        &preparation,
+        PostgresAccessOrMySQLAccess::MySQLAccess(access.clone()),
+        Arc::new(ExecutionLimits::default()),
+        "stable",
+        None,
+        None,
+        false,
+        Some(premise(&access, &preparation.artifact)),
+        "",
+        None,
+    )
+    .expect("a guarded request");
+    let written = preparation.artifact.fields().rendered().sql.clone();
+    let written = String::from_utf8(written).expect("UTF-8");
+    assert_eq!(written.matches("`kept`) AS (").count(), 1, "{written}");
+    for kind in ["data", "guard", "combined"] {
+        let guard = statement_for(&request.program, kind, None).and_then(|s| render_guard(&s));
+        let sql = String::from_utf8(guard.expect(kind).sql).expect("UTF-8");
+        let marker = "`__pietto_guard_materialization`";
+        let header = format!("`kept`, {marker}) AS (SELECT ");
+        assert_eq!(sql.matches(&header).count(), 1, "{sql}");
+        let read = format!("`b`.`kept`, MAX(1) OVER () AS {marker} FROM (");
+        assert_eq!(sql.matches(&read).count(), 1, "{sql}");
+    }
+}
+
 /// `test_ordinary_and_unguarded_refinement_keep_mysql_authority`.
 #[test]
 fn ordinary_and_unguarded_refinement_keep_mysql_authority() {
