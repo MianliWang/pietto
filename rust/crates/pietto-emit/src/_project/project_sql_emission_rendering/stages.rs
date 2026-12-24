@@ -54,6 +54,7 @@ pub fn _row_select(w: &mut _Writer<'_>, body: &RowBody) -> Raises<()> {
         }
         _ => None,
     };
+    let misread = misread_extremes(w.ast, w.family(), body);
     w.syntax("SELECT ", "select", &Subject::from(&body.block.r#ref()))?;
     for (position, column) in body.columns.iter().enumerate() {
         let export = export_subject(column);
@@ -114,8 +115,10 @@ pub fn _row_select(w: &mut _Writer<'_>, body: &RowBody) -> Raises<()> {
                 }) {
                     Some((_, rank)) => _ranked_value(w, c, alias, rank)?,
                     None => {
-                        let looked_up = rows::char_extreme(w.char_sources, body);
-                        _aggregate_value(w, c, alias, looked_up)?;
+                        let coalesced = misread.contains(c)
+                            || matches!(&*c.function, "min" | "max")
+                                && rows::char_extreme(w.char_sources, body);
+                        _aggregate_value(w, c, alias, coalesced)?;
                     }
                 }
             }

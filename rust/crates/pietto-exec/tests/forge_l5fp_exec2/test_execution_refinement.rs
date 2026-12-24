@@ -12,11 +12,13 @@ use pietto_exec::_project::project_refinement::{
 use pietto_exec::_project::project_refinement_enumeration::{
     RefinedExecutionRequest, prepare_refined_execution, verify_refined_execution,
 };
+use pietto_exec::_project::project_refinement_rendering::{NativeStatement, render};
+use pietto_exec::_project::project_refinement_verification::{page_syntax, verify_native};
 use pietto_exec::py::EmissionArtifactOrCompiledEmissionArtifact as Artifact;
 use pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralPolicy;
 
 use crate::forge::{
-    artifact, capabilities, copy_request, emission, fixture_outcome, pg, supported,
+    artifact, capabilities, copy_request, emission, fixture, fixture_outcome, pg, supported,
 };
 use crate::forge_l5fp_exec2::common::{document, get, literals, s};
 
@@ -208,5 +210,100 @@ fn test_a_compiled_refinement_policy_gets_the_same_now_check() {
                 assert_py_err!(prepared, ["ValueError"], pattern);
             }
         }
+    }
+}
+
+/// native: a page groups the rows again, so it reads what MySQL may take from the wrong keys of an
+/// index as the statement does: a MIN, MAX or COUNT(DISTINCT) through the same COALESCE, and a
+/// DISTINCT through a CASE. Nothing else verifies.
+#[test]
+fn a_page_reads_a_mysql_group_from_the_rows_where_its_statement_does() {
+    let (source, contract, policy) = fixture("bag/mysql");
+    let prefix = source.split("table result:").next().expect("prefix");
+    let case =
+        r#"{"key":"identifier_case","scope":"statement","value":"lower_case_table_names=0"},"#;
+    let contract = contract.replacen(
+        r#""environment":["#,
+        &format!(r#""environment":[{case}"#),
+        1,
+    );
+    let rows = |condition: &str| format!("from rows\n    where {condition}\n");
+    let grouped = |condition: &str| {
+        let rows = rows(condition);
+        format!(
+            "table result:\n    {rows}    group by text\n    select text, low = min(id), high = max(id)\n"
+        )
+    };
+    let distinct = |condition: &str| {
+        let rows = rows(condition);
+        format!("table result:\n    {rows}    select distinct text, id\n")
+    };
+    let listed = "(id == 1 or id == 5) and (id == 1 or text == \"a\")";
+    let counted = format!(
+        "table result:\n    {}    select n = count_distinct(text)\n",
+        rows(listed)
+    );
+    let set = format!(
+        "table some:\n    {}    select text\ntable others:\n    from rows\n    select text\n\
+         table result:\n    intersect all:\n        from some\n        from others\n",
+        rows(listed)
+    );
+    let peers = format!(
+        "table result:\n    {}    select:\n        id\n        first = first_value(id) window(\n            \
+         partition by text\n            order by id\n            \
+         groups between unbounded preceding and current row\n        )\n",
+        rows(listed)
+    );
+    let coalesce = ("(COALESCE(`", "`))", "(`", "`)");
+    let distinct_coalesce = (" COALESCE(`", "`))", " `", "`)");
+    let choice = (
+        "DISTINCT CASE WHEN (TRUE) THEN ",
+        " ELSE NULL END",
+        "DISTINCT ",
+        "",
+    );
+    for (query, (open, close, bare_open, bare_close), apart) in [
+        (grouped("(id <= 5) == (text == \"a\")"), coalesce, 2),
+        (grouped("text == \"a\" or id <= 5"), coalesce, 2),
+        (grouped(listed), coalesce, 2),
+        (grouped("id <= 5"), coalesce, 0),
+        (counted, distinct_coalesce, 1),
+        (distinct(listed), choice, 1),
+        (distinct("id == 1 or id == 5"), choice, 0),
+        (set, choice, 1),
+        (peers, choice, 1),
+    ] {
+        let outcome = emission(&format!("{prefix}{query}"), &contract, policy);
+        assert_eq!(
+            outcome.status, "VERIFIED",
+            "{query}: {:?}",
+            outcome.blockers
+        );
+        let artifact = artifact(&outcome);
+        let refined = prepare_refinement(
+            &artifact,
+            &capabilities(&artifact, 1),
+            &self::policy(),
+            None,
+            None,
+        )
+        .expect("prepare_refinement");
+        let (statement, controls) = page_syntax(&refined, None, 7).expect("page");
+        let page = render(&Arc::new(statement), &artifact, &controls, None, None).expect("render");
+        let sql = String::from_utf8(page.sql.clone()).expect("UTF-8");
+        let honest = verify_native(&page, &refined, None, Some(7), None);
+        assert!(honest.is_ok(), "{:?}: {sql}", honest.err());
+        assert_eq!(sql.matches(open).count(), apart, "{sql}");
+        let bare = sql
+            .replace(open, bare_open)
+            .replacen(close, bare_close, apart);
+        let damaged = NativeStatement {
+            statement: page.statement.clone(),
+            sql: bare.into_bytes(),
+            uses: page.uses.clone(),
+            arguments: page.arguments.clone(),
+        };
+        let verdict = verify_native(&damaged, &refined, None, Some(7), None);
+        assert_eq!(verdict.is_ok(), apart == 0, "{query}");
     }
 }

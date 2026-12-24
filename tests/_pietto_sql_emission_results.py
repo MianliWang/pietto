@@ -145,8 +145,10 @@ class _Results(_State):
             "the result tuple is exactly the visible projection, in order",
         )
         grouped = self.peek() == "distinct_group_by"
+        counted = False
         if grouped:
-            # MySQL groups a DISTINCT with a Float by all of its columns.
+            # MySQL groups a DISTINCT with a Float by all of its columns, and counts
+            # the rows of one that it must not take from the keys of an index.
             _need(distinct is None, "one DISTINCT")
             token, _ = self.take("syntax", "distinct_group_by", " GROUP BY ")
             distinct = token["subject"]
@@ -160,12 +162,16 @@ class _Results(_State):
                 self.take("identifier", "distinct_column", item["name"], item["port"])
                 if _mysql_float_key(visible[position]["realization"]):
                     self.take("syntax", "float_key_zero", " + 0e0", export)
+            counted = self.peek() == "distinct_having"
+            if counted:
+                self.take("syntax", "distinct_having", " HAVING COUNT(*) > 0", distinct)
         floats = [
             column.get("group") is None and _mysql_float_key(column["realization"])
             for column in visible
         ]
         _need(
-            grouped == (distinct is not None and any(floats))
+            grouped == (distinct is not None and (any(floats) or counted))
+            and not (counted and any(floats))
             and all(
                 item.get("shown", False) == (grouped and is_float)
                 for item, is_float in zip(parsed, floats, strict=True)

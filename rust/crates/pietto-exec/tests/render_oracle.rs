@@ -150,9 +150,10 @@ fn originals(
             InspectionColumn::Row(RowColumn::Value(c)) => {
                 e("original_scalar", vec![Arg::Value(c.value.clone()), t()])
             }
-            InspectionColumn::Row(RowColumn::AggregateValue(c)) => {
-                e("original_aggregate", vec![Arg::Aggregate(c.clone()), t()])
-            }
+            InspectionColumn::Row(RowColumn::AggregateValue(c)) => e(
+                "original_aggregate",
+                vec![Arg::Aggregate(c.clone()), t(), Arg::Bool(false)],
+            ),
             InspectionColumn::Row(RowColumn::Window(c)) => e(
                 "window",
                 vec![

@@ -982,6 +982,11 @@ not a literal whose characters all sort after the space (U+0020), and
 `aggregate_argument_coalesce_close` (`)`) around the argument of a filtered
 `min` or `max` without GROUP BY.
 
+MySQL writes the same two roles, over any source, around the argument of a
+`min` or `max` with GROUP BY and around the first one of a `count_distinct`, where
+the conditions of the SELECT are such that
+[an index can answer it wrong](../language.md#mysqls-groups-over-an-index).
+
 The MySQL project [FULL JOIN](../language.md#mysql-project-full-join)
 has two arms with the same projections, input bindings and equalities.
 `full_union` separates them. `full_orphan` introduces the second arm's
@@ -1739,7 +1744,10 @@ that of the column between or before them. A MySQL DISTINCT with a Float has no
 (` GROUP BY `, with the subject that the `DISTINCT` token has) and one column
 for each output, with the `syntax` roles `distinct_separator` (`, `) and
 `distinct_qualifier` (`.`) and the `identifier` roles `distinct_scope` and
-`distinct_column`.
+`distinct_column`. A MySQL DISTINCT that
+[an index can answer wrong](../language.md#mysqls-groups-over-an-index) has the same
+roles, and after them the `syntax` role `distinct_having`
+(` HAVING COUNT(*) > 0`, with the same subject).
 
 Elsewhere, where a MySQL statement holds an ORDER BY, a `MIN` or a `MAX`, a test
 that a Float equals a value which can be zero

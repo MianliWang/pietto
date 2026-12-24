@@ -862,7 +862,7 @@ fn pair(test: &str, left: &ExpressionIR, right: &ExpressionIR) -> PairTest {
 }
 
 /// Whether the type of `operand` has the value of a literal, or MySQL compares both exactly.
-fn holds(operand: &ExpressionIR, literal: &ExpressionIR) -> bool {
+pub(super) fn holds(operand: &ExpressionIR, literal: &ExpressionIR) -> bool {
     let any = is_builtin(operand, "Any");
     if let Some(value) = number_literal(literal) {
         return exact_digits(value).is_some()
@@ -1411,10 +1411,24 @@ pub fn _render_mysql_window_order_item(item: &WindowOrderItemIR) -> SqlResultOf<
     ))
 }
 
+/// The value whose COALESCE alone `mysql_ctes` writes, for an index that MySQL may read wrong.
+fn uncoalesced(argument: &ExpressionIR) -> &ExpressionIR {
+    match argument {
+        ExpressionIR::CallIR(call) if call.callee == "coalesce" && call.arguments.len() == 1 => {
+            &call.arguments[0]
+        }
+        _ => argument,
+    }
+}
+
+fn uncoalesced_arguments(call: &AggregateCallIR) -> Vec<ExpressionIR> {
+    call.arguments.iter().map(uncoalesced).cloned().collect()
+}
+
 fn contract(expression: &AggregateCallIR) -> bool {
     aggregate_call_contract(
         &expression.function,
-        &expression.arguments,
+        &uncoalesced_arguments(expression),
         &expression.value_type,
         &[],
         false,
@@ -1516,7 +1530,7 @@ pub fn _render_aggregate_call(
     };
     if !aggregate_call_contract(
         function,
-        &expression.arguments,
+        &uncoalesced_arguments(expression),
         &expression.value_type,
         &expression.order_by,
         allow_grouped_aggregate,
@@ -1578,7 +1592,7 @@ pub fn _render_count_distinct_aggregate(expression: &AggregateCallIR) -> SqlResu
         ));
     }
     let argument = &expression.arguments[0];
-    if let ExpressionIR::FieldRefIR(field) = argument {
+    if let ExpressionIR::FieldRefIR(field) = uncoalesced(argument) {
         if field.field.is_none() {
             return Err(mysql_error(
                 "MySQL aggregate count_distinct expects a resolved field argument",

@@ -395,7 +395,25 @@ class _Aggregates(_State):
                     self.take(
                         "syntax", "aggregate_argument_cast_open", "CAST(", subject
                     )
+                # MySQL reads the rows for this aggregate, not an index.
+                coalesced = self.peek() == "aggregate_argument_coalesce_open"
+                if coalesced:
+                    _need(
+                        self.family == "mysql"
+                        and (distinct or spelling in {"MIN(", "MAX("}),
+                        "aggregate argument coalesce",
+                    )
+                    self.take(
+                        "syntax",
+                        "aggregate_argument_coalesce_open",
+                        "COALESCE(",
+                        subject,
+                    )
                 argument = self.row_parse(block)
+                if coalesced:
+                    self.take(
+                        "syntax", "aggregate_argument_coalesce_close", ")", subject
+                    )
                 if (
                     self.family == "mysql"
                     and distinct

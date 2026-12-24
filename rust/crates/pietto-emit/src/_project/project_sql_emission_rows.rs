@@ -11220,7 +11220,7 @@ pub fn civil_operands(ast: &Ast, family: &str, mut values: Vec<RowValue>) -> Vec
 }
 
 /// The text of a direct `Text` literal, or of the value bound to its slot.
-fn literal_text(ast: &Ast, value: &RowValue) -> Option<String> {
+pub(super) fn literal_text(ast: &Ast, value: &RowValue) -> Option<String> {
     use pietto_plan::_project::project_sql_emission_parameters::{PyValue, result_value};
     let RowValue::SQLAnchor(_) = value else {
         return None;

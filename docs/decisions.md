@@ -3547,6 +3547,64 @@ it and is then refused with the PIE-B1000 of that limit.
   wrong in the same hash JOIN. A refusal would take away valid queries, and a
   warning would leave the wrong rows.
 
+## MySQL reads no wrong key of an index for a group, 2026-12-23
+
+A defect repair under PL.150: released versions write such statements too.
+MySQL 8.4.12 and 8.4.13.1 lose groups of
+`SELECT a, MAX(b) FROM t WHERE COALESCE(b <= 5, FALSE) GROUP BY a`, of
+`SELECT DISTINCT a FROM t WHERE c IN (1, 2) AND (c = 1 OR a = 1)` and of
+COUNT(DISTINCT a) there, at default settings and without an error, once an index
+on `(a, b)` or on `(a, c)` serves them.
+
+- MySQL's plan reads one key of each group, or one for each value that a list gives
+  a column between, and tests the conditions on the last one alone. So the rule is
+  about all conditions of a query and of the relations that MySQL merges into it,
+  and not about the column of the `min` or `max`: each must be a range of one
+  column by itself, a list or an `or` the one condition of its column, and beside one
+  the column of a `min` or `max` has none. With any other condition a `min`, `max` or
+  `count_distinct` reads `COALESCE(x)`, and a `select distinct` is a GROUP BY with
+  `HAVING COUNT(*) > 0`
+  ([the rule](language.md#mysqls-groups-over-an-index)). One module,
+  `mysql_extremes`, states it for both modes, and the pages of a saved result use it.
+  Every other statement keeps its text and the fast read of the index.
+- The rule names what is safe, and nothing that measured right beside it: a second
+  range of a column with a list, one constant and a function of the same column, or
+  a condition of the group's columns alone. Over a text whose collation ignores
+  case, which a single file can read, the last two lose groups too.
+- A list beside a condition on the column of a `max` lost groups, or gave one the
+  columns of the next, in 4 of 100 such statements over the plan. A `min` never did,
+  in 30,000, and is taken with it: one rule for both, and its price is a scan. A list
+  on a column of the group, which MySQL reads as a range of groups, never did.
+- A list with a text that the column does not hold loses groups. A project knows the
+  length of the column. In a single file every list of longer texts reads the rows
+  now, though only one with a text too long for its column was wrong: nothing there
+  tells the two apart.
+- The rule comes from measurements of about 5,000,000 statements on both releases,
+  each beside the same statement over a table without an index. Every wrong answer
+  that it repairs was a plan `Using index for group-by`. A skip scan, a MIN or MAX
+  without GROUP BY, and a statement with another aggregate, such as COUNT(*), have
+  no such plan and gave none.
+- Not taken: `SELECT DISTINCT COALESCE(a)`. It is right, but it loses the order of
+  the index: with 100,000 groups in a million rows it took 0.71 s where the GROUP BY
+  took 0.41 s and the plan itself 0.47 s, and 0.29 s for the first 10 groups in place
+  of 1 ms. It also makes an `INT` a `BIGINT`, and MySQL refuses it beside ORDER BY of
+  the column itself (error 3065).
+- Not taken: the hint `NO_GROUP_INDEX`. MySQL 8.4 keeps the scan with it and the
+  wrong rows. No optimizer switch turns this scan off.
+- Not taken: `x + 0` in the condition in place of the argument. It costs the same
+  time, but it needs a form for each type, and it takes the range of an index away
+  from comparisons that have one.
+- Not taken: writing `coalesce(x <= 5, False)` as `x <= 5` at the top of a
+  condition. It is right there and fast, but it repairs only that one shape. It can
+  follow as a rule for speed.
+- A chain is too long where its comparisons but the first of each column, times the
+  product over the columns of their constants plus one, plus the constants, pass
+  1,024. That counts the pieces of ranges that MySQL makes for one index. Its 8 MiB
+  hold about 1,300 for each of the 63 indexes that a table can have at most.
+- Not repaired: a session that sets that variable lower than 8 MiB can lose groups of
+  `where x <= 5` too. The page tells users to keep the default. A hint that lifts the
+  limit would change every grouped statement.
+
 ## MySQL statements with an INTERSECT or EXCEPT hash no set, 2026-12-22
 
 A defect repair under PL.150: released versions write such statements too. Q19 of

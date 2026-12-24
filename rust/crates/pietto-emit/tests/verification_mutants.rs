@@ -1574,6 +1574,65 @@ fn row_verifier_refuses_a_mysql_extreme_that_a_char_index_answers() {
     }
 }
 
+/// For a grouped MIN or MAX, for DISTINCT and for COUNT(DISTINCT), MySQL reads one key of an index for
+/// each group and tests the condition on that key alone. Where the ranges of the index can leave a
+/// key that fails it, the argument is not the column as it is, and the DISTINCT counts the rows: a
+/// group would be lost.
+#[test]
+fn row_verifier_refuses_a_mysql_group_from_a_key_that_fails_its_test() {
+    let grouped = "    group by kind\n    select kind, low = min(id), high = max(id)\n";
+    let listed =
+        "table result:\n    from rows\n    where id in (1, 2) and (id == 1 or kind == \"a\")\n";
+    let filtered = |condition: &str| format!("{ROWS}    where {condition}\n{grouped}");
+    for (name, query, tokens) in [
+        ("function", filtered("coalesce(id <= 3, False)"), 4),
+        ("columns", filtered("kind == \"a\" or id <= 3"), 4),
+        ("null_safe", filtered("not same_value(id, 3)"), 4),
+        ("computed", filtered("coalesce(id + 0 <= 3, False)"), 4),
+        ("range", filtered("id <= 3"), 0),
+        ("ranges", filtered("id <= 1 or id >= 3"), 0),
+        ("other", filtered("coalesce(kind <= \"a\", False)"), 4),
+        ("list", filtered("id in (1, 2) and id <= 3"), 4),
+        (
+            "distinct",
+            format!("{listed}    select distinct kind, id\n"),
+            1,
+        ),
+        (
+            "counts",
+            format!("{listed}    select n = count_distinct(kind), m = count_distinct(kind, id)\n"),
+            4,
+        ),
+        (
+            "below",
+            format!(
+                "table s:\n    from rows\n    select id, kind, few = id <= 3\ntable result:\n    from s\n    where few\n{grouped}"
+            ),
+            4,
+        ),
+    ] {
+        let artifact = text_result(
+            &format!("verification_loose_{name}"),
+            r#"{"kind":"my_varchar","length":4}"#,
+            &query,
+        );
+        let base = artifact.base().expect("base");
+        let verdict =
+            |sql: &RenderedSQL| verify_row_bytes(&base.arena, &base.ast, sql).expect("verdict");
+        assert!(verdict(&base.rendered), "{name}");
+        let (bare, changed) = reformed(
+            &base.rendered,
+            &[
+                ("aggregate_argument_coalesce_open", ""),
+                ("aggregate_argument_coalesce_close", ""),
+                ("distinct_having", ""),
+            ],
+        );
+        assert_eq!(changed, tokens, "{name}");
+        assert!(tokens == 0 || !verdict(&bare), "{name}");
+    }
+}
+
 /// Beside a wide key or in its MEMORY engine MySQL keeps -0.0 and 0.0 as two keys: a Float key
 /// without the sum that is 0.0 for both does not verify, in any clause that compares keys.
 #[test]

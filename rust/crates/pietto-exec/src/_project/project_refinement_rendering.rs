@@ -191,6 +191,16 @@ impl Select {
             distinct: false,
         }
     }
+
+    /// Make this the DISTINCT of its columns, of `rows` where MySQL may miss some of them among the
+    /// keys of an index (`misread_rows`): the first column is then a CASE that always gives it.
+    pub fn make_distinct(&mut self, rows: bool) {
+        self.distinct = true;
+        if let Some((_, read)) = self.columns.first_mut().filter(|_| rows) {
+            let parts = [conjunction([]), read.clone(), Expr::new("null", Vec::new())];
+            *read = Expr::new("case", parts.map(Arg::Expr).to_vec());
+        }
+    }
 }
 
 /// py: `_project/project_refinement_rendering.py:57`
@@ -454,6 +464,20 @@ pub fn r#ref(alias: &str, name: &str) -> Arc<Expr> {
     Expr::new(
         "ref",
         vec![Arg::Str(alias.to_owned()), Arg::Str(name.to_owned())],
+    )
+}
+
+/// An aggregate of the emitted SQL. MySQL reads the argument of a `coalesced` one, of
+/// `misread_extremes`, through a COALESCE.
+pub fn original_aggregate(
+    column: Arc<AggregateValueColumn>,
+    alias: &str,
+    coalesced: bool,
+) -> Arc<Expr> {
+    let alias = Arg::Str(alias.to_owned());
+    Expr::new(
+        "original_aggregate",
+        vec![Arg::Aggregate(column), alias, Arg::Bool(coalesced)],
     )
 }
 
@@ -814,11 +838,15 @@ impl Renderer<'_, '_> {
                 self.original_uses(original)?;
             }
             "original_aggregate" => {
-                let (Some(Arg::Aggregate(column)), Some(Arg::Str(alias))) = (a.first(), a.get(1))
+                let [
+                    Arg::Aggregate(column),
+                    Arg::Str(alias),
+                    Arg::Bool(coalesced),
+                ] = a
                 else {
                     return Err(shape(k));
                 };
-                _aggregate_value(&mut self.w, column, alias, false)?;
+                _aggregate_value(&mut self.w, column, alias, *coalesced)?;
                 if let Some(argument) = &column.argument {
                     self.original_uses(argument)?;
                 }

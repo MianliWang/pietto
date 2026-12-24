@@ -479,7 +479,8 @@ def _float_conditions(directory: Path, condition: str, single: bool) -> list[str
             )
             assert run.code == 0, run.out
             sql = " ".join(run.json["artifacts"][0]["sql"].split())
-            sql = sql.split(" WHERE ", 1)[1].split(" ORDER BY ")[0]
+            sql = sql.split(" WHERE ", 1)[1]
+            sql = sql.split(" ORDER BY ")[0].split(" GROUP BY ")[0]
         else:
             _, data = probe.temporal_case(
                 directory / str(index),

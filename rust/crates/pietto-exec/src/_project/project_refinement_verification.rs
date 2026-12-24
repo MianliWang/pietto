@@ -20,6 +20,9 @@ use pietto_emit::_project::project_sql_emission_aggregation::StageKey;
 use pietto_emit::_project::project_sql_emission_ast::{
     Producer, ResourceLimits, RowColumn, SQLSymbol, Scan, Unit,
 };
+use pietto_emit::_project::project_sql_emission_extremes::{
+    misread_distinct, misread_extremes, misread_operand, misread_rows,
+};
 use pietto_emit::_project::project_sql_emission_inspection::{
     InspectionColumn, last_columns, unit_columns,
 };
@@ -70,7 +73,7 @@ use crate::_project::project_refinement_order::{
 use crate::_project::project_refinement_rendering::{
     _now, _parameters, Arg, CTE, Expr, Join, NativeStatement, Order, ParameterLeaf, ParameterUse,
     Relation, Select, SetQuery, Source, Statement, Syntax, UseOwnerValue, conjunction, disjunction,
-    integer, py_str, r#ref, syntax_resources,
+    integer, original_aggregate, py_str, r#ref, syntax_resources,
 };
 use crate::_project::project_refinement_windows::{CHOICE, PEERS};
 use crate::ports::is_artifact;
@@ -612,7 +615,7 @@ impl<'a> _Rules<'a> {
                     names.iter().map(|n| (n.clone(), r#ref(alias, n))).collect(),
                     Some(relation(&source.relation, alias)),
                 );
-                select.distinct = true;
+                select.make_distinct(misread_distinct(&self.arena, self.family, body));
                 self.select(&relation_name, select)?;
                 keys = std::iter::once(cast_integer(integer(0)))
                     .chain(Self::reads(alias, &names))
@@ -677,12 +680,12 @@ impl<'a> _Rules<'a> {
                 }
             }
             OutputUnit::Unit(Unit::Row(body)) => {
+                let misread = misread_extremes(&self.arena, self.family, body);
                 for (i, original) in body.columns.iter().enumerate() {
                     let value = match original {
-                        RowColumn::AggregateValue(c) => Expr::new(
-                            "original_aggregate",
-                            vec![Arg::Aggregate(c.clone()), Arg::Str(alias.to_owned())],
-                        ),
+                        RowColumn::AggregateValue(c) => {
+                            original_aggregate(c.clone(), alias, misread.contains(c))
+                        }
                         RowColumn::Window(c) => {
                             let value = self.window(
                                 c,
@@ -690,6 +693,12 @@ impl<'a> _Rules<'a> {
                                 alias,
                                 &source.keys,
                                 &format!("{terminal}w{i}"),
+                                misread_rows(
+                                    &self.arena,
+                                    self.family,
+                                    &body.scan,
+                                    body.predicate.as_deref(),
+                                ),
                             )?;
                             (rule, capacity) = (
                                 "window",
@@ -949,6 +958,7 @@ impl<'a> _Rules<'a> {
         outer: &str,
         keys: &[String],
         stem: &str,
+        misread: bool,
     ) -> Result<Arc<Expr>, Raised> {
         let specification = &original.specification;
         let partitions: Vec<String> = specification
@@ -1016,7 +1026,7 @@ impl<'a> _Rules<'a> {
                     .collect(),
                 Some(relation(relation_name, &candidate)),
             );
-            select.distinct = true;
+            select.make_distinct(misread);
             self.select(&endpoint_relation, select)?;
         }
         let rows = unit == "rows";
@@ -1199,6 +1209,7 @@ impl<'a> _Rules<'a> {
         public: &[String],
         operation: &str,
         stem: &str,
+        misread: bool,
     ) -> Result<_Input, Raised> {
         let (a, b, between, p) = (
             format!("{stem}a"),
@@ -1322,7 +1333,7 @@ impl<'a> _Rules<'a> {
             zipped(public, &Self::reads(&a, public))?,
             Some(relation(&left.relation, &a)),
         );
-        select.distinct = true;
+        select.make_distinct(misread);
         self.select(&quotient, select)?;
         let matched = self.exists(
             &name,
@@ -1507,6 +1518,8 @@ impl<'a> _Rules<'a> {
                     public,
                     &operation,
                     &format!("{terminal}fold{i}"),
+                    // The steps before make every later left side a JOIN.
+                    i == 0 && misread_operand(&self.arena, self.family, &unit.operands[0].producer),
                 )?;
             }
             coordinates = accumulated.coordinates.clone();
@@ -2654,8 +2667,11 @@ impl<'a> _Bytes<'a> {
                 self.scalar(ScalarNode::Row(original), alias)?;
             }
             "original_aggregate" => {
-                let (Some(Arg::Aggregate(original)), Some(Arg::Str(alias))) =
-                    (args.first(), args.get(1))
+                let [
+                    Arg::Aggregate(original),
+                    Arg::Str(alias),
+                    Arg::Bool(coalesced),
+                ] = args
                 else {
                     return Err(shape());
                 };
@@ -2684,7 +2700,13 @@ impl<'a> _Bytes<'a> {
                         if original.distinct {
                             self.take("DISTINCT ")?;
                         }
+                        if *coalesced {
+                            self.take("COALESCE(")?;
+                        }
                         self.scalar(ScalarNode::Row(argument), alias)?;
+                        if *coalesced {
+                            self.take(")")?;
+                        }
                     }
                 }
                 self.take(")")?;

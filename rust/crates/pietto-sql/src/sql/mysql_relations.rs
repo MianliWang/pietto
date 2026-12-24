@@ -562,7 +562,7 @@ fn relation_sql(
     }
     validate_window_clause_boundaries(relation, &MYSQL)?;
     let grouped = !relation.group_keys.is_empty();
-    // The keys of a DISTINCT are `mysql_ctes::grouped_distinct`'s.
+    // The keys of a DISTINCT are `mysql_ctes`'s own.
     if grouped && relation.distinct.is_none() {
         validate_grouped_relation(relation, &MYSQL)?;
     }
@@ -635,6 +635,11 @@ fn relation_sql(
             })
             .collect::<SqlResultOf<Vec<_>>>()?;
         lines.extend(["GROUP BY".to_owned(), keys.join(",\n")]);
+        // A DISTINCT that MySQL must not take from keys of an index (`Ctes::extremes_apart`): it
+        // reads the rows to count them. A Float key is no column, which does the same.
+        if relation.distinct.is_some() && !relation.group_keys.iter().any(is_mysql_double) {
+            lines.extend(["HAVING".to_owned(), "    COUNT(*) > 0".to_owned()]);
+        }
     }
     if let Some(predicate) = &relation.result_predicate {
         lines.extend([

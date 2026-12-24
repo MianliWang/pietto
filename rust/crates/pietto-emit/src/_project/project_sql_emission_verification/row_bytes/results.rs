@@ -33,10 +33,12 @@ impl RowBytes<'_> {
                 })
             })
             .map(|distinct| sub(&distinct.distinct.r#ref()));
-        // MySQL groups a DISTINCT with a Float by all of its columns.
-        let grouped = distinct.is_some()
-            && (body.columns.iter())
-                .any(|column| matches!(column, R::ResultColumn(c) if self.float_key(&c.read)));
+        // MySQL groups a DISTINCT with a Float by all of its columns, and one that must not come
+        // from the keys of an index.
+        let has_float = (body.columns.iter())
+            .any(|column| matches!(column, R::ResultColumn(c) if self.float_key(&c.read)));
+        let grouped =
+            distinct.is_some() && (has_float || misread_distinct(self.ast, self.family, body));
         if let Some(distinct) = distinct.as_ref().filter(|_| !grouped) {
             self.syn("distinct", distinct, "DISTINCT ")?;
         }
@@ -118,6 +120,9 @@ impl RowBytes<'_> {
                 if self.float_key(&c.read) {
                     self.syn("float_key_zero", &export, " + 0e0")?;
                 }
+            }
+            if !has_float {
+                self.syn("distinct_having", distinct, " HAVING COUNT(*) > 0")?;
             }
         }
         if let Some(order) = &body.order {

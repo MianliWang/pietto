@@ -63,6 +63,7 @@ impl RowBytes<'_> {
             }
             _ => None,
         };
+        let misread = misread_extremes(self.ast, self.family, body);
         self.syn("select", &sub(&body.block.r#ref()), "SELECT ")?;
         for (position, column) in body.columns.iter().enumerate() {
             let export = export_subject(column);
@@ -135,8 +136,10 @@ impl RowBytes<'_> {
                             .ok_or("KeyError: rank")?;
                         self.ranked_value(c, alias, rank)?;
                     } else {
-                        let looked_up = rows::char_extreme(self.char_sources, body);
-                        self.aggregate_value(c, alias, looked_up)?;
+                        let coalesced = misread.contains(c)
+                            || ["min", "max"].contains(&&*c.function)
+                                && rows::char_extreme(self.char_sources, body);
+                        self.aggregate_value(c, alias, coalesced)?;
                     }
                 }
                 (None, RowColumn::Window(c)) => {

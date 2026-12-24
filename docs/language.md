@@ -3260,6 +3260,110 @@ relation that MySQL stores. Only an account with `SESSION_VARIABLES_ADMIN` or
 ([MySQL rows](execution.md#mysql-rows)); SQL that you run yourself has no such
 check.
 
+### MySQL's groups over an index
+
+For a `min` or `max` with `group by`, for `select distinct` and for
+`count_distinct`, MySQL 8.4 can read one key of each group from an index whose
+first columns are the group's, which takes milliseconds on a table of a million
+rows. It then tests the conditions on the last key that it read alone. Where they
+fail, it leaves the group out, or gives a `min` or `max` of a row that fails them.
+At default settings, MySQL 8.4.12 and 8.4.13.1 lose groups of each of these
+statements, without an error, once `app.t` has the index beside it:
+
+```sql
+SELECT a, MAX(b) FROM app.t WHERE COALESCE(b <= 5, FALSE) GROUP BY a;             -- (a, b)
+SELECT a, MAX(b) FROM app.t WHERE c IN (1, 2) AND (c = 1 OR a = 1) GROUP BY a;    -- (a, c, b)
+SELECT DISTINCT a FROM app.t WHERE c IN (1, 2) AND (c = 1 OR a = 1);              -- (a, c)
+SELECT a, MAX(b) FROM app.t WHERE c IN (1, 2) AND b >= 39 GROUP BY a;             -- (a, c, b)
+```
+
+In the last one the key can even be the first of the next group, so that a row shows
+a group which has none.
+
+Pietto therefore leaves that plan to MySQL only where each condition of the query,
+and of each relation that MySQL merges into it, is one of these:
+
+- a comparison of one column with constants or header parameters, by itself or
+  beside others under `and`;
+- an `or` whose sides are such comparisons of the same column, or constants. An
+  `or` with `is None`, `same_value` or a constant that the type of the column does
+  not hold exactly, such as `5.5` for an `Int`, does not count, and neither does a
+  list with such a constant;
+- a list or an `or` only as the one condition of its column: `c in (1, 2)`, but
+  not `c in (1, 2) and c != 2`;
+- a list or an `or` on one column only where the column of a `min` or `max` has no
+  condition, unless the list is on that column or on a column of the `group by`:
+  `c in (1, 2)` for `max(b)`, but not `c in (1, 2) and b >= 39`.
+
+With any other condition, whichever column it reads, the query's `min`, `max` and
+`count_distinct` read `COALESCE(b)`, which is `b` but no column of an index, and
+its `select distinct a` is written as
+`SELECT a ... GROUP BY a HAVING COUNT(*) > 0`, which holds for each group and
+makes MySQL read its rows.
+
+A range `low <= b <= high` counts only where the type of `b` holds `low`. A
+project knows the storage of the column, also the length of a `Text`: one of
+`VARCHAR(4)` does not hold `"cancelled"`. A single file does not know it, so there a
+negative number counts as one that it may not hold, as the column can be
+`UNSIGNED`; so do a time before 1971 for a `Timestamp`, for a `Float` a number such
+as `25.1`, which a `FLOAT` column rounds, and in a list or an `or` each text of more
+than one character. `not` of a condition counts as what it becomes:
+`not (b > 5 or a == 1)` as `b <= 5 and a != 1`.
+
+A long chain of comparisons counts too. MySQL makes the ranges of each further
+comparison under `and` within those that it has, and gives all of them up where
+they need more than 8 MiB. It then loses the same groups: 500 times
+`b != 1 and b != 2` did so with one index on `(a, b)`, and 64 times with 60 of
+them. So 32 such comparisons of one column are too many, and fewer where the
+conditions also compare another column with many constants. A list is one
+comparison: `b not in (1, 2, 3)` lost no group with 40,000 values.
+
+The rows cost a scan where there are few groups. With 1,000,000 rows in 10 groups,
+on both releases, such a `max`, `min`, `select distinct` or `count_distinct` took 0.2
+to 0.3 s, where one that keeps the plan took less than 1 ms. With 100,000 groups it
+took no longer than the plan did, but for a `count_distinct` under a function of the
+group's own column: 0.3 s in place of 0.2 s.
+
+To have the plan back, group by the listed column too, and take the `max` of the
+parts:
+
+```pietto
+shape Bid:
+    item: Int
+    kind: Int
+    price: Int
+
+source bids: Bid = mysql.table("app.bids")
+
+table parts:
+    from bids
+    group by:
+        item
+        kind
+    select:
+        item
+        kind
+        best = max(price)
+
+query best_bids:
+    from parts
+    where kind in (1, 2) and (kind == 1 or item == 7)
+    group by:
+        item
+    select:
+        item
+        best = max(best)
+```
+
+This gives the same rows and took less than 1 ms with 10 items, but up to twice the
+time with 100,000. A condition on `price` belongs in `parts`, beside the list of
+`kind`. In the same way a `select distinct item` or a `count_distinct(item)` can read
+a `select distinct` of `item` and `kind`. A relation that only filters first saves
+nothing.
+
+Pietto's SQL counts on that default of 8 MiB. A session that sets
+`range_optimizer_max_mem_size` lower can still lose groups: keep 8 MiB or more.
+
 ### MySQL relations with an outer JOIN and another JOIN
 
 MySQL 8.4.12 and 8.4.13 can return wrong rows, without an error, where they run

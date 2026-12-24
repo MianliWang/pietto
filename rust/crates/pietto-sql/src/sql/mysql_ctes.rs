@@ -28,9 +28,10 @@ use pietto_ir::ir::model::{
 use crate::sql::expressions::_builtin_type_name;
 use crate::sql::joins::{_exists_keyword, ConditionOf, full_join_key, joined_tests, rowless};
 use crate::sql::mysql_expressions::{
-    _FUNCTION_ARITIES, is_choice, is_computed_once, is_double_key, is_literal, is_split,
+    _FUNCTION_ARITIES, holds, is_choice, is_computed_once, is_double_key, is_literal, is_split,
     render_mysql_expression, with_reader,
 };
+use crate::sql::mysql_extremes::{Comparison, Computed, Held, Test, misread};
 use crate::sql::mysql_laterals::{Select, kept_apart};
 use crate::sql::mysql_relations::{_join_aliases, _relation_input_sql};
 use crate::sql::mysql_zeros::{Kept, Operand, ZeroTest, range_test, zero_test};
@@ -252,8 +253,10 @@ impl Ctes {
         // After them: a sum with zero gives MySQL no column to look up by.
         equalities_apart(&mut written);
         memberships_apart(&mut written);
-        // Last: `equalities_apart` looks for equalities of two columns.
+        // After `equalities_apart`, which looks for equalities of two columns.
         self.pushes_apart(&mut written);
+        // Last: it reads the conditions as the passes before it write them.
+        self.extremes_apart(&mut written);
         Ok(written)
     }
 
@@ -723,6 +726,33 @@ impl Ctes {
         }
     }
 
+    /// Write what MySQL may take from the wrong keys of an index (`mysql_extremes`) so that it reads
+    /// the rows. The conditions that count are those of the relation and of the relations below it
+    /// that MySQL merges, down to the table.
+    fn extremes_apart(&self, statement: &mut [Arc<RelationIR>]) {
+        let mut merged: HashMap<Arc<SymbolId>, Rows> = HashMap::new();
+        for item in statement {
+            let source = &item.source.target;
+            let below = merged.get(source);
+            if !item.joins.is_empty() || below.is_none() && self.described.contains_key(source) {
+                continue;
+            }
+            let mut rows = below.cloned().unwrap_or_default();
+            if let Some(filter) = &item.filter {
+                rows.tests.push(Arc::new(rows.test(&filter.expression)));
+            }
+            if self.merges(&item.symbol) {
+                let columns = (item.projections.iter())
+                    .filter_map(|item| Some((item.name.clone()?, rows.read(&item.expression))))
+                    .collect();
+                rows.columns = Some(columns);
+                merged.insert(item.symbol.clone(), rows);
+            } else if let Some(apart) = rows.apart(item) {
+                *item = Arc::new(apart);
+            }
+        }
+    }
+
     /// Write the equalities of a Float with a value that can be zero so that MySQL answers none from an
     /// index that it reads in order (`mysql_zeros`): the SQL of the relations holds an ORDER BY, a MIN
     /// or a MAX. `mysql_relations::read_group_keys` can write a MIN for a computed key and for a key
@@ -816,6 +846,188 @@ enum Stated {
     /// A text literal that reads as zero. MySQL takes it for the number beside a Float.
     ZeroText,
     Other,
+}
+
+/// The rows of a table that a relation reads, through relations that MySQL merges.
+#[derive(Clone, Default)]
+struct Rows {
+    /// The columns of the relation, None for those of the table.
+    columns: Option<HashMap<String, Computed<String>>>,
+    /// The conditions so far, on the columns of the table.
+    tests: Vec<Arc<Test<String>>>,
+}
+
+impl Rows {
+    fn read(&self, value: &ExpressionIR) -> Computed<String> {
+        match value {
+            ExpressionIR::UnaryIR(node) if node.operator == "+" => self.read(&node.operand),
+            ExpressionIR::FieldRefIR(field) => match &self.columns {
+                None => Computed::Column(field.name.clone()),
+                Some(columns) => (columns.get(&field.name).cloned()).unwrap_or(Computed::Value),
+            },
+            ExpressionIR::ExistsIR(_) => Computed::Value,
+            _ => Computed::of(self.reads(value.nested_expressions())),
+        }
+    }
+
+    fn reads<'a>(
+        &self,
+        values: impl IntoIterator<Item = &'a ExpressionIR>,
+    ) -> Vec<Computed<String>> {
+        values.into_iter().map(|item| self.read(item)).collect()
+    }
+
+    fn test(&self, condition: &ExpressionIR) -> Test<String> {
+        let compare = |comparison, operands: Vec<&ExpressionIR>| {
+            Test::comparison(
+                comparison,
+                self.reads(operands.iter().copied()),
+                |column, at| held(comparison, operands[column], operands[at]),
+            )
+        };
+        match condition {
+            ExpressionIR::UnaryIR(node) if node.operator == "not" => !self.test(&node.operand),
+            ExpressionIR::BinaryIR(node) if node.operator == "and" => {
+                Test::All(vec![self.test(&node.left), self.test(&node.right)])
+            }
+            ExpressionIR::BinaryIR(node) if node.operator == "or" => {
+                Test::Any(vec![self.test(&node.left), self.test(&node.right)])
+            }
+            ExpressionIR::ComparisonIR(node) => {
+                compare(Comparison::Pair, vec![&node.left, &node.right])
+            }
+            ExpressionIR::CallIR(call) if call.callee == "same_value" => {
+                compare(Comparison::Same, call.arguments.iter().collect())
+            }
+            ExpressionIR::MembershipIR(node) => {
+                let operands = std::iter::once(&node.value).chain(&node.options);
+                let list = compare(Comparison::Among, operands.collect());
+                if node.negated { !list } else { list }
+            }
+            ExpressionIR::BetweenIR(node) => compare(
+                Comparison::Between,
+                vec![&node.value, &node.lower, &node.upper],
+            ),
+            ExpressionIR::IsNullIR(node) => {
+                let null = Test::null(self.read(&node.value));
+                if node.negated { !null } else { null }
+            }
+            _ => Test::value(self.read(condition)),
+        }
+    }
+
+    /// `relation` where MySQL may take from the wrong keys of an index what it reads: a MIN, MAX or
+    /// COUNT(DISTINCT) reads the COALESCE of its column, and a DISTINCT is the GROUP BY of its
+    /// columns (`mysql_relations` counts the rows of each group in its HAVING).
+    fn apart(&self, relation: &RelationIR) -> Option<RelationIR> {
+        let column = |value: &ExpressionIR| match self.read(value) {
+            Computed::Column(column) => Some(column),
+            _ => None,
+        };
+        let (mut aggregates, mut counted, mut extremes) = (false, false, Vec::new());
+        for item in source_order(relation_expressions(relation)) {
+            let ExpressionIR::AggregateCallIR(call) = item else {
+                continue;
+            };
+            match call.function.as_str() {
+                "min" | "max" => extremes.extend(call.arguments.first().and_then(column)),
+                "count_distinct" | "count_distinct_tuple" => counted = true,
+                // MySQL reads the rows for any other aggregate.
+                _ => return None,
+            }
+            aggregates = true;
+        }
+        let grouped = !relation.group_keys.is_empty();
+        let mut apart = relation.clone();
+        if !aggregates {
+            if relation.distinct.is_none() || relation.qualify.is_some() || grouped {
+                return None;
+            }
+            let outputs = relation.projections.iter().map(|item| &item.expression);
+            apart.group_keys = outputs.cloned().collect();
+        } else if !grouped && !counted {
+            return None;
+        }
+        // A key that is no column gives MySQL no key of an index.
+        let keys: Option<Vec<_>> = apart.group_keys.iter().map(column).collect();
+        let tests = self.tests.iter().map(|test| &**test);
+        if !misread(tests, &keys?, &extremes) {
+            return None;
+        }
+        let mut read = |item: &ExpressionIR| match item {
+            ExpressionIR::AggregateCallIR(call) => {
+                let mut call = (**call).clone();
+                if let Some(first) = call.arguments.first_mut()
+                    && column(first).is_some()
+                {
+                    *first = coalesce(vec![first.clone()]);
+                }
+                Some(ExpressionIR::AggregateCallIR(Arc::new(call)))
+            }
+            _ => None,
+        };
+        for place in places(&mut apart) {
+            match place {
+                Place::Expression(part) => *part = part.rewrite(&mut read),
+                Place::Window(part) => *part = rewrite_local_spec(part, &mut read),
+                Place::Condition(..) | Place::Field(_) => {}
+            }
+        }
+        Some(apart)
+    }
+}
+
+/// How each MySQL type that a source may give `column` holds the constant beside it: an Int can
+/// be UNSIGNED, a Float a FLOAT, a Text a CHAR(1), and a Timestamp a TIMESTAMP, which begins in 1970
+/// and ends in 2038.
+fn held(comparison: Comparison, column: &ExpressionIR, constant: &ExpressionIR) -> Held {
+    let of = |types: &[&str]| is_type(column.value_type(), types);
+    let time = |year: Option<i32>| {
+        !of(&["Timestamp", "Any"]) || year.is_some_and(|year| (1971..2038).contains(&year))
+    };
+    let every_type = match constant {
+        ExpressionIR::LiteralIR(literal) => match &literal.value {
+            StaticValue::Int(value) => *value >= 0,
+            StaticValue::Float(value) => *value >= 0.0,
+            StaticValue::Decimal(value) => value.to_f64() >= 0.0,
+            StaticValue::Date(year, _, _) => time(Some(*year)),
+            StaticValue::DateTime(at) => time(Some(at.date.year.into())),
+            StaticValue::Str(text) => time(text.get(..4).and_then(|year| year.parse().ok())),
+            StaticValue::None | StaticValue::Bool(_) => false,
+        },
+        _ => false,
+    };
+    let cut = of(&["Float", "Any"]) && rounds_single(constant)
+        || of(&["Text", "Any"]) && is_longer_text(constant);
+    match (every_type, holds(column, constant) && !cut) {
+        (false, _) if comparison == Comparison::Between => Held::Not,
+        (_, true) => Held::Exactly,
+        _ => Held::Rounded,
+    }
+}
+
+/// Whether a CHAR(1) of any character set may not hold a text. A CHAR drops the spaces at its end.
+fn is_longer_text(constant: &ExpressionIR) -> bool {
+    let ExpressionIR::LiteralIR(literal) = constant else {
+        return false;
+    };
+    matches!(&literal.value, StaticValue::Str(text)
+        if text.len() > 1 || text.ends_with(' '))
+}
+
+/// Whether a FLOAT has another value for a number.
+fn rounds_single(number: &ExpressionIR) -> bool {
+    let value = match number {
+        ExpressionIR::UnaryIR(node) if node.operator == "-" => return rounds_single(&node.operand),
+        ExpressionIR::LiteralIR(literal) => match &literal.value {
+            StaticValue::Int(value) => *value as f64,
+            StaticValue::Float(value) => *value,
+            StaticValue::Decimal(value) => value.to_f64(),
+            _ => return false,
+        },
+        _ => return false,
+    };
+    f64::from(value as f32) != value
 }
 
 /// Reads the relations of a statement as the SELECTs of `mysql_laterals`: the inputs through each

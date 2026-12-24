@@ -1131,6 +1131,84 @@ def test_mysql_reads_the_argument_of_an_ordered_extremum_through_coalesce(tmp_pa
         public(probe.encoded(result))
 
 
+@pytest.mark.parametrize(
+    ("condition", "misread"),
+    [
+        ("value <= 5 and key > 1", False),
+        ("2 <= value <= 5 or value == 7", False),
+        ("amount < 2 or amount == 7", False),
+        ("amount in (1, 2) and key > 1", False),
+        ("amount in (1, 2) and value > 1", "extremes"),
+        ('label in ("a", "bcd")', False),
+        (f'label in ("a", "{65 * "b"}")', True),
+        ("coalesce(value <= 5, False) and amount > 1", True),
+        ("(ratio < 0.5) == (amount > 1)", True),
+        ("value <= 5 or key == 1", True),
+        ("value is None or value <= 5", True),
+        ("not (value is not None and value > 5)", True),
+        ("not same_value(value, 5)", True),
+        ("-10000000 <= amount <= 2", True),
+        ("(value <= 5 if flag else ratio is None)", True),
+        ("coalesce(value + 1 <= 5, False)", True),
+        ("amount in (1, 2) and (amount == 1 or key == 1)", True),
+        ("(amount == 1 or amount == 2) and amount < 2", True),
+        ("amount in (7, 10000000)", True),
+        ("amount not in (1, 2) and amount != 3", False),
+        ("not (amount == 5) and amount is not None", False),
+        ("not (amount not in (1, 2)) and amount < 2", True),
+        pytest.param(
+            " and ".join(f"value != {k}" for k in range(32)), True, id="a long chain"
+        ),
+    ],
+)
+def test_mysql_reads_a_group_from_the_rows_where_an_index_can_lose_it(
+    tmp_path, condition, misread
+):
+    """MySQL reads one key of each group from an index for MIN and MAX, for DISTINCT and for
+    COUNT(DISTINCT), and tests the conditions on that key alone. Where one is no range of a
+    column by itself, through each relation that MySQL merges, it reads the rows for a
+    COALESCE or for a GROUP BY that counts them. For MIN and MAX it does so too where one
+    column has a list and that of the MIN or MAX a condition."""
+    kept = (
+        "table kept:\n    from agg\n    let same = +value\n    where {0}\n    select:\n"
+        "        key\n        value = same\n        amount\n        ratio\n"
+        "query result:\n    from kept\n"
+    ).format(condition)
+    group = "    group by key\n    select:\n        key\n"
+    group += "        value = max(value)\n        amount = min(amount)\n        ratio = max(ratio)\n"
+    counts = "        n = count_distinct(key)\n        m = count_distinct(key, value)\n"
+    distinct = "    select distinct value, key\n    order by key\n    limit 5\n"
+    coalesce = "aggregate_argument_coalesce_open"
+    for name, body, role, form, count in (
+        ("extremes", group, coalesce, r"M(?:AX|IN)\(COALESCE\(`\w+`\)\)", 3),
+        (
+            "counts",
+            f"    select:\n{counts}",
+            coalesce,
+            r"COUNT\(DISTINCT COALESCE\(`\w+`\)",
+            2,
+        ),
+        (
+            "distinct",
+            distinct,
+            "distinct_having",
+            r"GROUP BY `\w+`, `\w+` HAVING COUNT\(\*\) > 0 ORDER BY `\w+` ASC LIMIT 5",
+            1,
+        ),
+    ):
+        result = public(emit_source(tmp_path / f"mysql-{name}", "mysql", kept + body))
+        assert result["status"] == "VERIFIED", result
+        roles = [item["role"] for item in result["ranges"]]
+        rows = misread in (True, name)
+        assert roles.count(role) == count * rows
+        assert roles.count("distinct") == (name == "distinct" and not rows)
+        sql = re.sub(r"`\w+`\.", "", result["sql"])
+        assert len(re.findall(form, sql)) == count * rows
+        postgres = emit_source(tmp_path / f"postgres-{name}", "postgres", kept + body)
+        roles = [item["role"] for item in public(postgres)["ranges"]]
+        assert not {role, "distinct_group_by"} & set(roles)
+
+
 @pytest.mark.parametrize("target", TARGETS)
 def test_an_aggregate_window_reads_a_key_by_either_name(tmp_path, target):
     """`agg.key` is the key `key` of the groups, for a selected and a hidden window."""

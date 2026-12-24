@@ -16,6 +16,7 @@ pub mod project_sql_emission_aggregation;
 pub mod project_sql_emission_ast;
 pub mod project_sql_emission_cli;
 pub mod project_sql_emission_contract;
+pub mod project_sql_emission_extremes;
 pub mod project_sql_emission_inspection;
 pub mod project_sql_emission_joins;
 pub mod project_sql_emission_levels;

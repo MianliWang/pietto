@@ -27,12 +27,12 @@ pub fn _result_select(w: &mut _Writer<'_>, body: &RowResultBody) -> Raises<()> {
             )
         })
         .map(|distinct| Subject::from(&distinct.distinct.r#ref()));
-    // A MySQL DISTINCT with a Float groups by its columns, as GROUP BY does.
+    // A MySQL DISTINCT with a Float groups by its columns, as GROUP BY does, and so does one that
+    // must not come from the keys of an index.
     let family = w.family();
-    let grouped = (distinct.as_ref()).filter(|_| {
-        (body.columns.iter())
-            .any(|c| matches!(c, R::ResultColumn(c) if rows::mysql_float_key(family, &c.read)))
-    });
+    let float = (body.columns.iter())
+        .any(|c| matches!(c, R::ResultColumn(c) if rows::mysql_float_key(family, &c.read)));
+    let grouped = (distinct.as_ref()).filter(|_| float || misread_distinct(w.ast, family, body));
     if let Some(distinct) = &distinct
         && grouped.is_none()
     {
@@ -120,6 +120,10 @@ pub fn _result_select(w: &mut _Writer<'_>, body: &RowResultBody) -> Raises<()> {
                 &Subject::from(&c.read.terminal),
             )?;
             w.key_zero(&c.read, &export)?;
+        }
+        if !float {
+            // To count the rows MySQL must read them.
+            w.syntax(" HAVING COUNT(*) > 0", "distinct_having", distinct)?;
         }
     }
     if let Some(order) = &body.order {

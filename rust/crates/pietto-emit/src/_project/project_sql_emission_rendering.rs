@@ -37,6 +37,7 @@ use crate::_project::project_sql_emission_ast::{
 use crate::_project::project_sql_emission_contract::{
     CompiledPreparedEmission, PreparedEmission, emission_origin_subjects,
 };
+use crate::_project::project_sql_emission_extremes::{misread_distinct, misread_extremes};
 use crate::_project::project_sql_emission_joins::{
     JoinBody, JoinColumn, JoinInput, JoinOutput, SENTINEL, null_rejected_ports,
 };

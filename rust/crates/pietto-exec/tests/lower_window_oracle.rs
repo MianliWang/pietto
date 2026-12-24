@@ -110,6 +110,7 @@ fn lower_window_matches_the_oracle() {
                             "a",
                             keys,
                             "p_",
+                            false,
                         ) {
                             Err(error) => format!("[\"lower\",\"ValueError\",{:?}]", error.0),
                             Ok((ctes, value)) => {

@@ -1663,6 +1663,220 @@ def test_two_floats_compare_as_sums_with_zero_where_mysql_may_store_one(
     assert sql.count(" + 0.0") == compared.count(" + 0.0")
 
 
+EVENTS = (
+    "shape Event:\n    id: Int\n    a: Int\n    b: Int | None\n    c: Int | None\n"
+    "    d: Decimal(12, 2)\n    x: Float\n    day: Date\n    at: Timestamp\n    name: Text\n"
+    'source events: Event = mysql.table("app.events")\n'
+    'source others: Event = mysql.table("app.others")\n'
+)
+
+
+@pytest.mark.parametrize(
+    ("condition", "column", "coalesced"),
+    [
+        # A comparison by itself, which MySQL makes a range of.
+        ("b <= 5 and a > 1", "b", False),
+        ("not (b == 5) and b is not None", "b", False),
+        ("b is None", "b", False),
+        ("b in (3, 5) or b > 7 or b < -7", "b", False),
+        ("not (b > 5 or a == 1)", "b", False),
+        ("same_value(b, 5)", "b", False),
+        ("2 <= +b <= 5", "b", False),
+        ("d == -1.25 or d > 2.5", "d", False),
+        ('"1950-01-31" <= day <= "2050-01-31"', "day", False),
+        ('"2026-01-31 10:00:00" <= at <= "9999-12-31 00:00:00"', "at", False),
+        # One that another operation reads.
+        ("coalesce(b <= 5, False)", "b", True),
+        ("(b <= 5) == True", "b", True),
+        ("(b is None) == (a == 1)", "b", True),
+        ("nullif(b in (3, 5), False)", "b", True),
+        ("(2 <= b <= 5 if a == 1 else False)", "b", True),
+        ("b <= 5 and coalesce(b != 3, True)", "b", True),
+        ("coalesce(same_value(b, c), False)", "b", True),
+        ("b == c", "b", True),
+        # In an OR beside another column, or beside NULL.
+        ("b <= 5 or a == 1", "b", True),
+        ("a > 0 and (b <= 5 or c == 1)", "b", True),
+        ("not (b <= 5 and a == 1)", "b", True),
+        ("b is None or b <= 5", "b", True),
+        ("not (b is not None and b > 5)", "b", True),
+        ("not same_value(b, 5)", "b", True),
+        # Of a constant that the type may not hold.
+        ("-1 <= b <= 5", "b", True),
+        ("b == 5.5 or b > 7", "b", True),
+        ('"1950-01-31 00:00:00" <= at <= "2026-01-31 00:00:00"', "at", True),
+        ('at == "2026-01-31 10:00:00.5" or at < "2026-01-01 00:00:00"', "at", True),
+        # In a chain so long that MySQL can give its ranges up, but not in a list.
+        pytest.param(
+            " and ".join(f"b != {k}" for k in range(31)), "b", False, id="a chain"
+        ),
+        pytest.param(
+            " and ".join(f"b != {k}" for k in range(32)), "b", True, id="a long chain"
+        ),
+        pytest.param(
+            f"b not in ({', '.join(map(str, range(5000)))})",
+            "b",
+            False,
+            id="a long list",
+        ),
+        # Of another column, or under an operation that hides the column.
+        ("coalesce(c <= 5, False)", "b", True),
+        ("coalesce(b + 1 <= 5, False)", "b", True),
+        ("abs(b) <= 5 or a == 1", "b", True),
+        ("coalesce(b, 0) <= 5", "b", True),
+        ("any(o.b == events.b for o in others) or a == 1", "b", True),
+        # A list or an OR gives a column more than one value, each with a key of its own.
+        ("c in (1, 2) and a > 1", "b", False),
+        ("(c == 1 or c == 2) and d == 7", "b", False),
+        ("c not in (1, 2) and c != 3", "b", False),
+        ("c in (1, 2) and (c == 1 or a == 1)", "b", True),
+        ("(c == 1 or c == 2) and c != 2", "b", True),
+        ("c in (1, 2) and c in (2, 3)", "b", True),
+        ("a in (1, 2) and a > 1", "b", True),
+        ("c in (1, 2) and c >= a", "b", True),
+        ("c in (1, 2) and c % 2 == 1", "b", True),
+        ("not (c not in (1, 2)) and c >= 2", "b", True),
+        # Of a text that a CHAR(1) column holds, or does not.
+        ('name in ("y", "n")', "b", False),
+        ('name == "yes"', "b", False),
+        ('"abc" <= name <= "abd"', "b", False),
+        ('name in ("yes", "n")', "b", True),
+        ('name == "y" or name == " "', "b", True),
+        # Of a number that a FLOAT column holds, or does not.
+        ("x == 25.1", "x", False),
+        ("x == -25.5 or x < -30", "x", False),
+        ("x == 25.1 or x < 10.0", "x", True),
+        ("x in (-0.1, 7.0)", "b", True),
+        ("x in (16777216.0, 7.0)", "b", False),
+        ("x in (16777217.0, 7.0)", "b", True),
+    ],
+)
+def test_mysql_reads_a_group_from_the_rows_where_an_index_can_lose_it(
+    tmp_path: Path, condition: str, column: str, coalesced: bool
+) -> None:
+    """MySQL 8.4 reads one key of each group from an index for MIN and MAX, for DISTINCT
+    and for COUNT(DISTINCT), and loses the group where a test that is no range of its own
+    fails on that key. It reads the rows for the aggregate of COALESCE(column), and for a
+    GROUP BY that counts them."""
+    query = (
+        f"query result:\n    from events\n    where {condition}\n    group by a\n"
+        f"    select:\n        a\n        low = min({column})\n        high = max({column})\n"
+        f"        last = max(id)\n    having high >= low\n"
+    )
+    relation = (
+        f"table kept:\n    from events\n    where {condition}\n    select:\n        id\n"
+        f"        a\n        w = {column}\ntable named:\n    from kept\n    select:\n"
+        f"        a\n        v = {'+' * (column in 'bd')}w\nquery result:\n    from named\n    group by a\n"
+        "    select:\n        a\n        low = min(v)\n"
+    )
+    for text, extremes, name in ((query, 4, column), (relation, 1, "v")):
+        run = cli_public.emit_sql(tmp_path, EVENTS + text, "mysql", "--format", "json")
+        assert run.code == 0, run.json
+        sql = run.json["artifacts"][-1]["sql"]
+        assert sql.count(f"(COALESCE(`{name}`))") == extremes * coalesced
+        assert len(re.findall(rf"M(?:IN|AX)\(`{name}`\)", sql)) == (
+            extremes * (not coalesced)
+        )
+        assert ("MAX(COALESCE(`id`))" in sql) == (coalesced and text == query)
+
+    text = (
+        f"table kept:\n    from events\n    where {condition}\n    select distinct a, day\n"
+        f"query result:\n    from events\n    where {condition}\n"
+        "    select:\n        n = count_distinct(a)\n        m = count_distinct(a, day)\n"
+    )
+    run = cli_public.emit_sql(tmp_path, EVENTS + text, "mysql", "--format", "json")
+    assert run.code == 0, run.json
+    distinct, counted = (
+        " ".join(item["sql"].split()) for item in run.json["artifacts"]
+    )
+    grouped = "GROUP BY `a`, `day` HAVING COUNT(*) > 0"
+    assert (grouped in distinct, "DISTINCT" in distinct) == (coalesced, not coalesced)
+    assert ("COUNT(DISTINCT COALESCE(`a`))" in counted) == coalesced
+    assert ("COUNT(DISTINCT COALESCE(`a`), `day`)" in counted) == coalesced
+
+
+@pytest.mark.parametrize(
+    ("condition", "coalesced"),
+    [
+        ("c in (1, 2) and b <= 5", ["b"]),
+        ("(c == 1 or c == 2) and b is not None and id > 3", ["b", "id"]),
+        ("a in (1, 2) and id > 3", []),
+        ("c in (1, 2) and a > 3", []),
+        ("b in (1, 2) and a > 3", []),
+        ("c == 1 and b <= 5 and id > 3", []),
+    ],
+)
+def test_mysql_reads_an_extreme_from_the_rows_beside_a_list_and_a_condition_on_it(
+    tmp_path: Path, condition: str, coalesced: list[str]
+) -> None:
+    """MySQL takes the group's columns from the last key that it reads. Where a list gives a column
+    between the group's and that of a MIN or MAX several values, and no row of the last one is in the
+    range of the latter, that is a key of the next group. DISTINCT and COUNT(DISTINCT) read no
+    range."""
+    text = "".join(
+        f"query top_{column}:\n    from events\n    where {condition}\n    group by a\n"
+        f"    select:\n        a\n        top = max({column})\n"
+        for column in ("b", "id")
+    )
+    text += (
+        f"table kept:\n    from events\n    where {condition}\n    select distinct a\n"
+        f"query counted:\n    from events\n    where {condition}\n"
+        "    select:\n        n = count_distinct(a)\n"
+    )
+    run = cli_public.emit_sql(tmp_path, EVENTS + text, "mysql", "--format", "json")
+    assert run.code == 0, run.json
+    *tops, distinct, counted = (item["sql"] for item in run.json["artifacts"])
+    for column, sql in zip(("b", "id"), tops, strict=True):
+        assert (f"MAX(COALESCE(`{column}`))" in sql) == (column in coalesced)
+        assert (f"MAX(`{column}`)" in sql) == (column not in coalesced)
+    assert " DISTINCT\n" in distinct
+    assert "COUNT(DISTINCT `a`)" in counted
+
+
+@pytest.mark.parametrize(
+    ("relation", "coalesced"),
+    [
+        pytest.param(
+            "    select:\n        a\n        b\n        f = b <= 5\n", True, id="a flag"
+        ),
+        pytest.param(
+            "    select:\n        a\n        b\n        f = b <= 5\n    limit 9\n",
+            False,
+            id="a stored flag",
+        ),
+        pytest.param(
+            "    group by a, b\n    select:\n        a\n        b\n        c = max(c)\n"
+            "table flags:\n    from grouped\n    select:\n        a\n        b\n"
+            "        f = c <= 5\n",
+            False,
+            id="a grouped flag",
+        ),
+        pytest.param(
+            "    left join others on others.id == events.a\n    select:\n"
+            "        a = events.a\n        b = events.b\n        f = events.b <= 5\n",
+            False,
+            id="a joined flag",
+        ),
+    ],
+)
+def test_mysql_reads_a_grouped_extreme_from_the_rows_of_a_merged_flag(
+    tmp_path: Path, relation: str, coalesced: bool
+) -> None:
+    """A comparison that a relation computes counts as one inside another operation where
+    MySQL merges the relation. MySQL reads no key of a group of stored or joined rows."""
+    first = "grouped" if "table flags" in relation else "flags"
+    source = (
+        f"{EVENTS}table {first}:\n    from events\n{relation}query result:\n    from flags\n"
+        "    where f\n    group by a\n    select:\n        a\n        high = max(b)\n"
+    )
+    run = cli_public.emit_sql(tmp_path, source, "mysql", "--format", "json")
+
+    assert run.code == 0, run.json
+    sql = run.json["artifacts"][-1]["sql"]
+    assert ("MAX(COALESCE(`b`))" in sql) == coalesced
+    assert ("MAX(`b`)" in sql) != coalesced
+
+
 @pytest.mark.parametrize(
     ("kept", "column", "reads", "copies"),
     [

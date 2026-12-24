@@ -11,6 +11,9 @@ use pietto_emit::_project::project_sql_emission_ast::{
     Producer, ResourceLimits, RowColumn, SQLSymbol, Scan, Unit, resource_limits_of,
 };
 use pietto_emit::_project::project_sql_emission_contract::BoundSource;
+use pietto_emit::_project::project_sql_emission_extremes::{
+    misread_distinct, misread_extremes, misread_operand, misread_rows,
+};
 use pietto_emit::_project::project_sql_emission_inspection::{
     InspectionArtifact, InspectionColumn, last_columns, unit_columns,
 };
@@ -42,7 +45,7 @@ use crate::_project::project_refinement_order::{
 };
 use crate::_project::project_refinement_rendering::{
     Arg, CTE, Expr, Join, Order, Relation, Select, SetQuery, Source, Statement, Syntax,
-    conjunction, integer, r#ref, syntax_work,
+    conjunction, integer, original_aggregate, r#ref, syntax_work,
 };
 use crate::_project::project_refinement_windows::{WindowRequest, lower_window};
 use crate::py::{IntOrExpr, SelectOrSetQuery, ValueError};
@@ -427,7 +430,8 @@ impl Lowering<'_> {
     ///
     /// The recursive native operation is resource bounded by the attempt, and normal
     /// completion is required. A recursion/deadline refusal is never EOF. Keys only label
-    /// copies; public values come from the exact quotient.
+    /// copies; public values come from the exact quotient. `misread` is `misread_operand` of the
+    /// left rows.
     fn set_all_step(
         &mut self,
         left: &Input,
@@ -435,6 +439,7 @@ impl Lowering<'_> {
         labels: &[String],
         kind: &str,
         name: &str,
+        misread: bool,
     ) -> Result<Input, Raised> {
         let family = self.family;
         let [a, b, middle, p] = ["a", "b", "m", "p"].map(|suffix| format!("{name}{suffix}"));
@@ -557,7 +562,7 @@ impl Lowering<'_> {
             pairs(labels, values(&a, labels))?,
             Some(relation(&left.name, &a)),
         );
-        classes.distinct = true;
+        classes.make_distinct(misread);
         self.publish(&quotient, classes)?;
         let paired = self.exists(
             &pair_name,
@@ -740,7 +745,11 @@ impl Lowering<'_> {
             let mut current = operands.first().ok_or_else(index_error)?.clone();
             for (j, operand) in operands.iter().skip(1).enumerate() {
                 let name = format!("{terminal}fold{j}");
-                current = self.set_all_step(&current, operand, public_names, &kind, &name)?;
+                // The steps before make every later left side a JOIN.
+                let misread =
+                    j == 0 && misread_operand(self.ast, self.family, &unit.operands[0].producer);
+                current =
+                    self.set_all_step(&current, operand, public_names, &kind, &name, misread)?;
             }
             coordinates = current.coordinates.clone();
             key_names = current.key_names.clone();
@@ -993,7 +1002,7 @@ impl Lowering<'_> {
                     .collect();
                 let mut select =
                     Select::new(reads(alias, &names), Some(relation(&inp.name, alias)));
-                select.distinct = true;
+                select.make_distinct(misread_distinct(self.ast, self.family, body));
                 self.publish(&quotient, select)?;
                 relation_name = quotient;
                 key_exprs = std::iter::once(cast_integer(integer(0)))
@@ -1037,12 +1046,12 @@ impl Lowering<'_> {
                 }
             }
             OutputUnit::Unit(Unit::Row(body)) => {
+                let misread = misread_extremes(self.ast, self.family, body);
                 for (position, column) in body.columns.iter().enumerate() {
                     let value = match column {
-                        RowColumn::AggregateValue(c) => Expr::new(
-                            "original_aggregate",
-                            vec![Arg::Aggregate(c.clone()), Arg::Str(alias.to_owned())],
-                        ),
+                        RowColumn::AggregateValue(c) => {
+                            original_aggregate(c.clone(), alias, misread.contains(c))
+                        }
                         RowColumn::Window(c) => {
                             let width = inp.key_names.len() + c.specification.orders.len();
                             if (width * (width + 1) / 2) as i64 > self.limits.nodes {
@@ -1058,6 +1067,12 @@ impl Lowering<'_> {
                                 alias,
                                 &inp.key_names,
                                 &format!("{terminal}w{position}"),
+                                misread_rows(
+                                    self.ast,
+                                    self.family,
+                                    &body.scan,
+                                    body.predicate.as_deref(),
+                                ),
                             )
                             .map_err(value_error)?;
                             self.ctes.extend(extra);

@@ -45,6 +45,23 @@ fn argument(column: &AggregateValueColumn) -> Raises<&RowValue> {
         .ok_or_else(|| unrenderable("aggregate argument"))
 }
 
+fn first_argument(
+    w: &mut _Writer<'_>,
+    column: &AggregateValueColumn,
+    alias: &str,
+    coalesced: bool,
+) -> Raises<()> {
+    let reference = Subject::from(&column.aggregate.r#ref());
+    if coalesced {
+        w.syntax("COALESCE(", "aggregate_argument_coalesce_open", &reference)?;
+    }
+    w.scalar(argument(column)?, alias)?;
+    if coalesced {
+        w.syntax(")", "aggregate_argument_coalesce_close", &reference)?;
+    }
+    Ok(())
+}
+
 /// py: `_project/project_sql_emission_rendering.py:1176`: MySQL's ranked derived table
 /// (Phase77 S13): the columns the aggregation reads, then one ROW_NUMBER per `first` or
 /// `last` over its group's rows in its own order, over the body's own scan.
@@ -146,13 +163,13 @@ pub(super) fn float_total(
 }
 
 /// py: `_project/project_sql_emission_rendering.py:1217`: one aggregate occurrence, its own
-/// spelling over its own exact argument, inside a COALESCE when MySQL must read the rows for a MIN or
-/// MAX and not an index (`rows::char_extreme`).
+/// spelling over its own exact argument, `coalesced` when MySQL must read the rows for it and not an
+/// index (`rows::char_extreme`, `misread_extremes`).
 pub fn _aggregate_value(
     w: &mut _Writer<'_>,
     column: &AggregateValueColumn,
     alias: &str,
-    looked_up: bool,
+    coalesced: bool,
 ) -> Raises<()> {
     let family = w.family();
     let function = column.function.as_str();
@@ -324,8 +341,10 @@ pub fn _aggregate_value(
         for (position, member) in members.iter().enumerate() {
             if position > 0 {
                 w.syntax(", ", "aggregate_separator", &reference)?;
+                w.scalar(member, alias)?;
+            } else {
+                first_argument(w, column, alias, coalesced)?;
             }
-            w.scalar(member, alias)?;
         }
         if !native {
             w.syntax(") END", "aggregate_tuple_close", &reference)?;
@@ -366,14 +385,7 @@ pub fn _aggregate_value(
         if column.argument_cast.is_some() {
             w.syntax("CAST(", "aggregate_argument_cast_open", &reference)?;
         }
-        let coalesced = looked_up && matches!(function, "min" | "max");
-        if coalesced {
-            w.syntax("COALESCE(", "aggregate_argument_coalesce_open", &reference)?;
-        }
-        w.scalar(argument(column)?, alias)?;
-        if coalesced {
-            w.syntax(")", "aggregate_argument_coalesce_close", &reference)?;
-        }
+        first_argument(w, column, alias, coalesced)?;
         if let Some(cast) = &column.argument_cast {
             w.syntax(
                 &format!(" AS {cast})"),

@@ -44,7 +44,8 @@ pub enum WindowRequest<'a> {
 
 /// py: `_project/project_refinement_windows.py:26`
 /// Native frame values over original members and coherent structural choices. `ast` is the
-/// artifact's arena (Python reads the frame bounds' nodes directly).
+/// artifact's arena (Python reads the frame bounds' nodes directly). `misread` is `misread_rows` of
+/// the rows that the window reads.
 ///
 /// # Errors
 /// The `REFINEMENT_*` categories (Python's ValueError), or `before`'s/`equality`'s.
@@ -56,6 +57,7 @@ pub fn lower_window(
     alias: &str,
     key_names: &[String],
     prefix: &str,
+    misread: bool,
 ) -> Result<(Vec<Arc<CTE>>, Arc<Expr>), ValueError> {
     let specification = &column.specification;
     let partition_names: Vec<String> = specification
@@ -211,7 +213,7 @@ pub fn lower_window(
             names.iter().map(|n| (n.clone(), r#ref(&b, n))).collect(),
             Some(relation_source(relation, &b)),
         );
-        select.distinct = true;
+        select.make_distinct(misread);
         ctes.push(Arc::new(CTE {
             name: endpoint_relation.clone(),
             columns: names,
