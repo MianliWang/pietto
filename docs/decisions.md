@@ -3828,9 +3828,12 @@ recommended on 2026-12-21 at about 00:36Z. This entry covers its last part.
   removed with its guide. This replaces "Extend contract drafts from DDL
   first" of 2026-12-18: that draft read one table of a file, no key and no
   collation, and the compiler could not use it.
-- Two of its inputs have no successor of the same form: an Arrow schema
-  written as a JSON object, for which an Arrow IPC file stands in, and a
-  dbt manifest without its `catalog.json`.
+- Three of its inputs have no successor of the same form: an Arrow schema
+  written as a JSON object, for which an Arrow IPC file stands in; a dbt
+  manifest without its `catalog.json`; and a SQLite table that is not
+  `STRICT`, which gets no entry because `sqlite_file` does not read it.
+- The review of a new draft does not list a `CHECK`, a `DEFAULT` or a storage
+  option of a table, which the old one listed as text that it had not read.
 - The other review tools stay as they are.
 
 ## SQL parser in the compiler, 2026-12-22

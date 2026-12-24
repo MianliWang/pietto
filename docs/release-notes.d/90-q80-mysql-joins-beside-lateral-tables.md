@@ -46,8 +46,8 @@ an `ORDER BY` in `LIMIT 18446744073709551615`, before another query JOINs it or
 reads it in `any`, `exists` or `in`: MySQL merges it into that query, and Pietto
 cannot tell a view from a table. An `asof` JOIN is such a table, and so is a `let`
 that Pietto itself ends in `LIMIT 18446744073709551615`, as it now does where a
-`left join` reads one that selects a captured field or a computed value and no field
-that is never `None`.
+`left join` reads one that selects a captured field or a computed value and neither a
+field of its own table that is never `None` nor one that the `on` compares.
 
 In projects and single files MySQL SQL now keeps the two apart: the relation with
 the other JOIN ends in `HAVING TRUE`, or in `LIMIT 18446744073709551615` where it
@@ -68,10 +68,10 @@ role `kept_apart`.
 relation twice where the relation's own SQL holds a parameter; and one that reads
 such a relation more than 61 times, also in the parts of a `union all`. Read the
 relation less often, or declare it again under another name. A relation of a single
-file with an `asof` JOIN and another JOIN before a `right join` is now read at most
-twice (PIE-B1000) where an outer JOIN or a test reads it, as "Return the right rows
-on MySQL from a relation with an outer JOIN and another JOIN" says. In a single file each
-`__pietto_chain` also counts toward the 64 nested SELECTs that MySQL takes, so
-PIE-B1000 now refuses a chain of more than about 30 such relations, each read
-through the next. Details:
+file whose `asof` JOIN stands beside another JOIN, one of them an outer JOIN, is now
+read at most twice (PIE-B1000) where an outer JOIN or a test reads it, as "Return the
+right rows on MySQL from a relation with an outer JOIN and another JOIN" says. In a
+single file each `__pietto_chain` also counts toward the 64 nested SELECTs that MySQL
+takes, so PIE-B1000 now refuses a chain of more than about 30 such relations, each
+read through the next. Details:
 [MySQL JOINs beside a LATERAL table](../language.md#mysql-joins-beside-a-lateral-table).

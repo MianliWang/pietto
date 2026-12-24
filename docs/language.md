@@ -1524,7 +1524,8 @@ the sums with zero, which are `0.0` for both zeros. A project writes
   equality, or a list of `in` or `not in`, that compares two operands that each
   read a row, or that reads the row outside, also beside a constant, such as
   `a.x` in `any(o.id == a.id and a.x == 0.0 for o in b)`; and for a range of
-  that row's value between two constants;
+  that row's value between two constants. A single file keeps the column where
+  each constant is a literal, as in this example;
 - beside an operand that reads another relation, such as `scalar r.x`, where
   the other operand reads a row.
 
@@ -1535,9 +1536,9 @@ Float with an Int or a Decimal column, which it
 alone: in an `any(...)` also to a constant such as `-Float(0)` beside such a column
 of the row outside. A DECIMAL has no `-0.0`, so a Float literal, which a single
 file writes as one, takes no zero, nor does a Float that MySQL computes as one.
-MySQL makes no semijoin table with a literal as the key of a Float, so in an
-`any(...)` the row outside keeps its column beside a literal, unless MySQL stores
-that row's relation.
+MySQL makes no semijoin table with such a literal as the key of a Float, so in an
+`any(...)` of a single file the row outside keeps its column where it is compared
+with literals alone, unless MySQL stores that row's relation.
 
 In a project `x in r` and `x not in r` always compare the sums, also for a
 literal `x`. Any other equality over the rows of source tables, joined or not,
@@ -3263,8 +3264,8 @@ ends in a `LIMIT`:
   another relation, such as `known = customer_id in known_ids`, or is an `lpad`
   with a calculated text or width ([in full](#relation-blocks-in-projects)), and
   one that a `left join` reads where it selects a captured field or a computed
-  value and no field of its own table that is never `None`
-  ([why](#mysql-project-values-behind-an-outer-join));
+  value and neither a field of its own table that is never `None` nor one that
+  the `on` compares ([why](#mysql-project-values-behind-an-outer-join));
 - an `asof` JOIN of a single file.
 
 MySQL computes such a table for one row and keeps its rows until it reads the

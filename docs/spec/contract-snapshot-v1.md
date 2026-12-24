@@ -151,7 +151,9 @@ materialized view or an inheritance child, which a dump states only as a
 query or in another table, a MySQL text column whose character set neither it
 nor its table states, and, on PostgreSQL, the database's default collation
 and the partitions and inheritance children that a dump of some tables
-(`pg_dump -t`) leaves out. A table that an `ALTER TABLE` changes in a way
+(`pg_dump -t`) leaves out. A `CHECK`, a `DEFAULT` and a storage option, such
+as `WITH (fillfactor = 70)`, are not in the review, since a contract states
+none of them. A table that an `ALTER TABLE` changes in a way
 that is not read, such as `DROP COLUMN` or `RENAME COLUMN`, is listed without
 its columns, as are its partitions and inheritance children, and a
 `CREATE TABLE` that cannot be read refuses the dump.
