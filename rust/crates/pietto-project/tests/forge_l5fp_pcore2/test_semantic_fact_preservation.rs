@@ -28,15 +28,11 @@ fn test_a_window_result_that_no_project_column_carries_fails_closed() {
             ("main.pietto", source),
         ],
     );
-    *forge_hooks::WINDOW_FACT_MATCHES_SOURCE
-        .lock()
-        .expect("the hook") = Some(false);
+    forge_hooks::WINDOW_FACT_MATCHES_SOURCE.set(Some(false));
     let (mut stages, semantic) = project.semantic();
     let completed = build_project_completed_semantic_result(&mut stages.ast, &semantic)
         .expect("complete project");
-    *forge_hooks::WINDOW_FACT_MATCHES_SOURCE
-        .lock()
-        .expect("the hook") = None;
+    forge_hooks::WINDOW_FACT_MATCHES_SOURCE.set(None);
     // Python reads `.diagnostics` of whichever completed result comes back.
     let diagnostics = match &completed {
         ProjectCompletedSemanticResult::ProjectConcreteCompletedSemanticResult(result) => {

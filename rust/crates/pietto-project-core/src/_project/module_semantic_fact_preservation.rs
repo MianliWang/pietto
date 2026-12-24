@@ -904,9 +904,7 @@ pub const _UNMATCHED_WINDOW_RESULT_REASON: &str = "window result has no project 
 /// The `forge-hooks` stand-in for `_window_fact_matches_source`, if a test set one.
 #[cfg(feature = "forge-hooks")]
 fn _forced_window_fact_match() -> Option<bool> {
-    *forge_hooks::WINDOW_FACT_MATCHES_SOURCE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    forge_hooks::WINDOW_FACT_MATCHES_SOURCE.get()
 }
 
 /// No stand-in outside `forge-hooks` builds.
@@ -915,12 +913,14 @@ fn _forced_window_fact_match() -> Option<bool> {
     None
 }
 
-/// Process-wide, as a monkeypatch is (the builder may run on a helper thread).
+/// Of the thread that sets it: the builder runs there, and a test binary runs other tests beside it.
 #[cfg(feature = "forge-hooks")]
 pub mod forge_hooks {
-    /// `Some(value)`: `_window_fact_matches_source` answers `value`.
-    pub static WINDOW_FACT_MATCHES_SOURCE: std::sync::Mutex<Option<bool>> =
-        std::sync::Mutex::new(None);
+    thread_local! {
+        /// `Some(value)`: `_window_fact_matches_source` answers `value`.
+        pub static WINDOW_FACT_MATCHES_SOURCE: std::cell::Cell<Option<bool>> =
+            const { std::cell::Cell::new(None) };
+    }
 }
 
 /// py: `_project/module_semantic_fact_preservation.py:1006`
