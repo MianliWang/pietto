@@ -46,6 +46,8 @@ arrow-buffer = { version = "=60.2.0", default-features = false }
 arrow-select = { version = "=60.2.0", default-features = false }
 
 [dev-dependencies]
+# Test builds name the server releases of 0.2.3 (`pietto_observe::release`).
+pietto-observe = { path = "../pietto-observe", features = ["forge-release"] }
 pietto-jobs = { path = ".", features = ["forge-seam"] }
 # The recorded compiled descriptions of the fixtures (`recorded_payload`).
 pietto-project-base = { path = "../pietto-project-base", features = ["forge-records"] }

@@ -291,7 +291,10 @@ const SUGGESTION_TEXTS: &[(&str, &str)] = &[
     ),
     (
         "rewrite_rules_not_admitted",
-        "DuckDB emission takes --rewrite-rules off only; rewrite rules are reviewed for PostgreSQL 18.6",
+        concat!(
+            "DuckDB emission takes --rewrite-rules off only; rewrite rules are reviewed for PostgreSQL ",
+            crate::postgres_release!()
+        ),
     ),
     (
         "premise_not_admitted",

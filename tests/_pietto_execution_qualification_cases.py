@@ -535,7 +535,7 @@ def verify_qualification(report):
             "provider enforcement and cleanup",
         )
         require(
-            ("18.6" if target == "postgres" else "8.4.12")
+            ("18.7" if target == "postgres" else "8.4.13")
             in record["server_version"][0][0],
             "pinned actual target",
         )

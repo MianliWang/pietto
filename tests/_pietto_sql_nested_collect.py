@@ -84,7 +84,7 @@ def oracle_contract(leaves=oracle.DEFAULT_LEAVES) -> str:
     return json.dumps(
         {
             "format": "pietto.emission-contract.v1",
-            "target": {"family": "postgres", "release": "18.6"},
+            "target": {"family": "postgres", "release": "18.7"},
             "sources": [
                 {
                     "scan": "relation_rows",

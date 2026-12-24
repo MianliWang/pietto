@@ -175,12 +175,20 @@ fn sources(
     if errors.is_empty()
         && !target.is_some_and(|target| {
             contract::is_str(contract::member(target, "family"), "postgres")
-                && contract::is_str(contract::member(target, "release"), "18.6")
+                && contract::is_str(
+                    contract::member(target, "release"),
+                    crate::postgres_release!(),
+                )
         })
     {
         report.refuse(
             INPUT,
-            &"Use an emission contract for PostgreSQL 18.6.".into(),
+            &concat!(
+                "Use an emission contract for PostgreSQL ",
+                crate::postgres_release!(),
+                "."
+            )
+            .into(),
         );
         return Vec::new();
     }

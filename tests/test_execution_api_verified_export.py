@@ -13,7 +13,7 @@ import pietto.execution as execution
 @pytest.fixture
 def saved_on_postgres(tmp_path):
     """One ordinary save of the documented example on the pinned PostgreSQL
-    18.6 through the public API only (the S18 public journey's server, project
+    18.7 through the public API only (the S18 public journey's server, project
     and inputs): the journey's inputs and the saved generation; the container
     is removed after the test. Only where engine-slot postgres holds a slot."""
     import json

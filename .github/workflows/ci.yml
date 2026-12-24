@@ -912,7 +912,7 @@ jobs:
       # A test still running after five minutes dumps every thread's stack.
       - name: Run storage positives and SQLite native files
         env:
-          # The verified-export reproducer then runs on a PostgreSQL 18.6 container, never skips.
+          # The verified-export reproducer then runs on a PostgreSQL 18.7 container, never skips.
           PIETTO_ENGINE_SLOT_POSTGRES_SUFFIX: "-ci"
         run: |
           uv run pytest -n 4 --dist=loadfile -rfEs --durations=20 --basetemp "$RUNNER_TEMP/ext4/pytest" \
@@ -929,8 +929,8 @@ jobs:
         run: |
           uv run python scripts/ci_validation.py check-qualified --python 3.13 \
             --junit "$RUNNER_TEMP/qualified.xml"
-      # The other jobs skip this test: only here is a PostgreSQL 18.6 container's slot named.
-      - name: Read a PostgreSQL 18.6 catalog with the contract query
+      # The other jobs skip this test: only here is a PostgreSQL 18.7 container's slot named.
+      - name: Read a PostgreSQL 18.7 catalog with the contract query
         env:
           PIETTO_ENGINE_SLOT_POSTGRES_SUFFIX: "-ci"
         run: |
@@ -938,7 +938,7 @@ jobs:
             tests/test_project_contract_snapshot.py::test_the_postgresql_query_reads_the_recorded_catalog
       - name: Smoke the candidate wheel
         run: uv run python scripts/package_smoke.py --native-wheel "$RUNNER_TEMP"/wheel/*.whl --dist-dir "$RUNNER_TEMP/dist"
-      - name: Run one R2 shape on PostgreSQL 18.6
+      - name: Run one R2 shape on PostgreSQL 18.7
         id: joint
         run: |
           set -- "$RUNNER_TEMP"/dist/pietto-*.whl

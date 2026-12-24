@@ -35,6 +35,8 @@ from _pietto_harness_conformance_compare import (
     judge,
     masked_digest,
     outcome,
+    printed_release,
+    read_release,
 )
 from _pietto_harness_conformance_corpus import (
     Corpus,
@@ -304,6 +306,10 @@ def run_cell(
     home.mkdir()
     corpus.place(input_id, cwd)
     before = snapshot(cwd)
+    for rel, (op, data) in before.items():
+        if op == "file" and (moved := read_release(data)) != data:
+            (cwd / rel).write_bytes(moved)
+            before[rel] = (op, moved)
     env = {
         **corpus.envs[env_id],
         "PATH": os.pathsep.join([str(Path(python).parent), "/usr/bin", "/bin"]),
@@ -343,7 +349,11 @@ def run_cell(
             stdout = out.read()
             err.seek(0)
             stderr = err.read()
-    files = changes(before, snapshot(cwd))
+    files = {
+        rel: (op, printed_release(data))
+        for rel, (op, data) in changes(before, snapshot(cwd)).items()
+    }
+    stdout, stderr = printed_release(stdout), printed_release(stderr)
     home_entries = sorted(p.relative_to(home).as_posix() for p in home.rglob("*"))
     shutil.rmtree(work, onexc=_retry if os.name == "nt" else None)
     blobs = {

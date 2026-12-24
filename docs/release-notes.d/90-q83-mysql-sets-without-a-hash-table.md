@@ -1,6 +1,6 @@
 ### Keep MySQL's INTERSECT and EXCEPT from failing by chance
 
-At its default settings, a MySQL 8.4.12 statement with an INTERSECT or EXCEPT
+At its default settings, a MySQL 8.4 statement with an INTERSECT or EXCEPT
 can fail with error 1037 or lose its connection, by chance, once the set is
 larger than 256 KiB and its texts have very different lengths: 48 of 6,117
 statements did. Earlier releases of Pietto write such statements for `intersect`

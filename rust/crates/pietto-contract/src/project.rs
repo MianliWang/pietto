@@ -85,8 +85,8 @@ pub struct Project {
 #[must_use]
 pub fn release(dialect: &str) -> &'static str {
     match dialect {
-        "postgres" => "18.6",
-        "mysql" => "8.4.12",
+        "postgres" => pietto_emit::postgres_release!(),
+        "mysql" => pietto_emit::mysql_release!(),
         "duckdb" => project_duckdb_contract::RELEASE,
         _ => project_sqlite_contract::RELEASE,
     }

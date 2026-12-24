@@ -31,11 +31,11 @@ dialect value, the `sqlite.table` source, the contract target, the admitted
 forms, those that open on native cells alone included, the compile
 refusals with their details and order, and the SQL. The `sqlite_file`
 route stays alpha, with `SQLiteFileInput`: a `0.2.x` release may change its
-route limits, its `detail` words and session settings, add a qualified
-build to SQLite's set of accepted releases, and add optional request
-inputs; its route name, its existing request fields and their types, the
-error classes and `PIE-R` codes of its refusals, `ResultBatch` and the
-result contract stay ([execution](../execution.md)).
+route limits, its `detail` words and session settings, accept a newer
+qualified build in place of today's, and add optional request inputs;
+its route name, its existing request fields and their types, the error
+classes and `PIE-R` codes of its refusals, `ResultBatch` and the result
+contract stay ([execution](../execution.md)).
 
 ### Background
 
@@ -764,7 +764,7 @@ table in it.
 | 1 | `PIE-B1005` | `declared_scope_conflict` | Two declarations of one premise key in one scope have different values | The later declaration | Existing |
 | 2 | `PIE-B1003` | `target_release_mismatch` | `target.release` is not `"3.53.1"` | None, as today | `the reviewed sqlite release is "3.53.1"` |
 | 3 | `PIE-B1003` | `literal_policy_not_admitted` | The literal policy is not `preserve` | The statement | `SQLite emission takes --literal-policy preserve only` |
-| 3a | `PIE-B1003` | `rewrite_rules_not_admitted` | `--rewrite-rules` ([rewrite rules](../language.md#rewrite-rules)) is not `off` | The statement | `SQLite emission takes --rewrite-rules off only; rewrite rules are reviewed for PostgreSQL 18.6` |
+| 3a | `PIE-B1003` | `rewrite_rules_not_admitted` | `--rewrite-rules` ([rewrite rules](../language.md#rewrite-rules)) is not `off` | The statement | `SQLite emission takes --rewrite-rules off only; rewrite rules are reviewed for PostgreSQL 18.7` |
 | 4 | `PIE-B1003` | `premise_not_admitted` | An `identifier_case`, `session_sql_mode` or `session_time_zone` premise is declared | The declaration | `remove this premise; SQLite project SQL does not use it` |
 | 5 | `PIE-B1003` | `query_shape_not_admitted` | The plan is unavailable or uses a relation shape outside [admission](#admission) | The first such stage other than a JOIN of source reads | `read sqlite.table sources or VALUES relations, directly or through tables and queries that only rename and filter one of them or their JOIN; test any(...) over a sqlite.table source in the selected relation's where or select, not in a let or a where before a JOIN. Use direct Int, Text, Bool or Float fields for DISTINCT and ungrouped input for windows. In qualify, compare a selected Int window with an Int literal or parameter` |
 | 5a | `PIE-B1003` | `join_condition_not_admitted` | A JOIN is outside the source and match forms of [admission](#admission); an `on` that calls a relationship is checked as the body the plan expands | The JOIN clause, or the statement for a JOIN without one or of a staged query | `use cross join without on, or compare fields of the same type (Int, Text, Bool, Float, Date or Timestamp) from the new source and an earlier input, directly or through a relationship. Test any(...) in the selected relation's where or select, not in a let or a where before a JOIN` |

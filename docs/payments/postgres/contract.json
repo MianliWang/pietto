@@ -84,6 +84,6 @@
   ],
   "target": {
     "family": "postgres",
-    "release": "18.6"
+    "release": "18.7"
   }
 }

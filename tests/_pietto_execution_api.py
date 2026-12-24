@@ -618,7 +618,7 @@ class PostgresStub:
                 connection.sendall(b"R" + struct.pack("!ii", 8, self.auth))
             if self.auth == AUTH["trust"]:
                 connection.sendall(
-                    b"S" + struct.pack("!i", 21) + b"server_version\x0018.6\x00"
+                    b"S" + struct.pack("!i", 21) + b"server_version\x0018.7\x00"
                 )
                 connection.sendall(b"Z" + struct.pack("!i", 5) + b"I")
             self.events.append(("reply", self._exact(connection, 1).decode()))
@@ -636,7 +636,7 @@ class PostgresStub:
 # A MySQL 8.4 HandshakeV10 that offers TLS (capabilities 0xdfffffff, utf8mb4)
 # and caching_sha2_password with a fixed 20-byte nonce.
 MYSQL_GREETING = (
-    b"\x0a8.4.12\0"
+    b"\x0a8.4.13\0"
     + struct.pack("<I", 7)
     + b"pietto-n\0"
     + struct.pack("<HBHHB", 0xFFFF, 255, 2, 0xDFFF, 21)

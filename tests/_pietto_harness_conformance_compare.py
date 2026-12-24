@@ -47,6 +47,18 @@ SERVER_INFO = re.compile(
     rb'"serverInfo":\{"name":"pietto","version":"[0-9][0-9A-Za-z.+!-]*"\}'
 )
 HEX64 = re.compile(rb"[0-9a-f]{64}")
+# The accepted releases that replaced 0.2.3's, both ways and of one length each, so that no frame
+# or Content-Length changes. No input of the pack names a new one.
+_MOVED = ((b"18.6", b"18.7"), (b"8.4.12", b"8.4.13"))
+RELEASES = {a: b for pair in _MOVED for a, b in (pair, pair[::-1])}
+_RELEASE = b"|".join(re.escape(text) for text in RELEASES)
+CONTRACT_RELEASE = re.compile(rb'("release"\s*:\s*"\s*)(%b)(?=")' % _RELEASE)
+# Where Pietto prints a release: a contract's member, a hint, a repr and a text header, each
+# perhaps inside a JSON string, a server's name, and the frame of a query's ``release`` alone.
+PRINTED_RELEASE = re.compile(
+    rb'(\brelease\\*"\s*:\s*\\*"\s*|\brelease is \\*"|\brelease=\'|\btarget: [a-z]+ '
+    rb"|\.repr [0-9]+\n'|\b(?:PostgreSQL|MySQL) )(%b)(?![0-9.])" % _RELEASE
+)
 GLOB = re.compile(r"[*?\[]")
 BETWEEN = (
     "anchor~current",
@@ -179,6 +191,33 @@ def bundle_digest(data: bytes | None) -> str | None:
             frame(name.decode(), b"" if name.decode() in BUNDLE_FRAMES else body)
             for name, body in frames
         )
+    )
+
+
+def _move(places: re.Pattern[bytes], data: bytes) -> bytes:
+    return places.sub(lambda m: m[1] + RELEASES[m[2]], data)
+
+
+def read_release(data: bytes) -> bytes:
+    """An input file whose contract names this tree's release where 0.2.3 read its own, and the
+    other way round: the two change places, so no two inputs become one."""
+
+    return _move(CONTRACT_RELEASE, data)
+
+
+def printed_release(data: bytes) -> bytes:
+    """What a cell printed or wrote, with ``read_release``'s change taken back wherever a release
+    is named. A bundle's own frames keep theirs: they are held to digests over their own bytes."""
+
+    frames = api_frames(data)
+    if frames is None or b"bundle.payload" not in dict(frames):
+        return _move(PRINTED_RELEASE, data)
+    return b"".join(
+        frame(
+            name.decode(),
+            body if name.decode() in BUNDLE_FRAMES else _move(PRINTED_RELEASE, body),
+        )
+        for name, body in frames
     )
 
 

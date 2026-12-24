@@ -861,11 +861,11 @@ pub fn _with_dependencies(
     let rerun = &emission.facts.rerun;
     if let Some(twice) = stored_read_twice(dependencies, &stored, rerun, &bodies, &sql) {
         let mut message = format!(
-            "Its SQL reads relation {} more than once, and MySQL keeps that relation in one temporary table for the whole statement: MySQL 8.4.12 loses rows of a second read once that table leaves memory. Pietto reads a copy of the relation for each of two reads, but no third, nor a copy of a relation that picks among tied rows by a limit or a row-order window, which can differ; read the relation once, or emit the statement for PostgreSQL",
+            "Its SQL reads relation {} more than once, and MySQL keeps that relation in one temporary table for the whole statement: MySQL 8.4.12 loses rows of a second read once that table leaves memory, and 8.4.13 can still fail with error 1146. Pietto reads a copy of the relation for each of two reads, but no third, nor a copy of a relation that picks among tied rows by a limit or a row-order window, which can differ; read the relation once, or emit the statement for PostgreSQL",
             twice.name
         );
         if emission.facts.rerun.contains(&twice.symbol) {
-            message.push_str(". Pietto has MySQL keep it because it holds an outer JOIN or a not any(...) filter beside another JOIN, and an outer JOIN or an any(...) reads it: MySQL 8.4.12 can return wrong rows where it computes such a relation once per outer row; for further reads, declare the relation again under another name");
+            message.push_str(". Pietto has MySQL keep it because it holds an outer JOIN or a not any(...) filter beside another JOIN, and an outer JOIN or an any(...) reads it: MySQL 8.4.12 and 8.4.13 can return wrong rows where they compute such a relation once per outer row; for further reads, declare the relation again under another name");
         }
         return Err(mysql_error(message));
     }

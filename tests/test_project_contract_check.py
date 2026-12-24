@@ -127,6 +127,40 @@ def test_a_snapshot_of_another_target_is_an_input_error(tmp_path: Path):
     )
 
 
+@pytest.mark.parametrize(
+    ("dialect", "old", "now"),
+    [("postgres", "18.6", "18.7"), ("mysql", "8.4.12", "8.4.13")],
+)
+def test_a_contract_of_a_replaced_release_is_an_input_error(
+    tmp_path: Path, dialect: str, old: str, now: str
+):
+    """Neither command reads it, whatever it would write; with the new word both do."""
+    root, snapshot = drafted(tmp_path, dialect)
+    path = root / "contract.json"
+    current = path.read_bytes()
+    word = f'"release": "{now}"'.encode()
+    assert current.count(word) == 1
+    path.write_bytes(current.replace(word, f'"release": "{old}"'.encode()))
+    draft = ("--from", snapshot, "--replace", "region", "--write")
+    runs = (
+        contract.draft(root, dialect, *draft),
+        contract.check(root, snapshot, "--format", "json"),
+    )
+    for run in runs:
+        assert run.code == 2
+        assert [(e["kind"], e["message"]) for e in run.json["errors"]] == [
+            (
+                "emission_contract_schema",
+                "The emission contract must be pietto.emission-contract.v1 for "
+                f"{dialect} {now}.",
+            )
+        ]
+    assert word not in path.read_bytes()
+    path.write_bytes(current)
+    assert contract.draft(root, dialect, *draft).code == 0
+    assert contract.check(root, snapshot).code == 0
+
+
 def test_unmapped_columns_are_listed_once_per_relation(tmp_path: Path):
     names = 'shape Names:\n    r_name: Text\n\nsource names: Names = postgres.table("region")\n'
     root = contract.project(tmp_path, "postgres", {"names.pietto": names})

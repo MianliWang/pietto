@@ -39,7 +39,7 @@ SOURCELESS_CONTRACT = {
     ],
     "format": "pietto.emission-contract.v1",
     "sources": [],
-    "target": {"family": "postgres", "release": "18.6"},
+    "target": {"family": "postgres", "release": "18.7"},
 }
 
 

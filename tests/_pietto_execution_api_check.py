@@ -84,7 +84,7 @@ HBA = [
 TLS = ("TLSv1.2", "TLSv1.3")
 EXAMPLE_REPR = (
     "CompiledQuery(module='main.pietto', kind='table', name='active_items',"
-    " dialect='postgres', release='18.6', literal_policy='preserve',"
+    " dialect='postgres', release='18.7', literal_policy='preserve',"
     " origin='live')"
 )
 # The documented bundle script: the loaded query's origin and slots, then the
@@ -103,7 +103,7 @@ BUNDLE_LOADED = {
     "kind": "table",
     "name": "active_items",
     "dialect": "postgres",
-    "release": "18.6",
+    "release": "18.7",
     "literal_policy": "bind-safe",
     "slots": ["Int"],
     "emission": None,
@@ -493,7 +493,7 @@ def outcome_of(value: Any, reason: Any) -> Any:
 
 
 def check_server(server: Any) -> None:
-    need(server.get("version") == "180006", "SERVER_VERSION")
+    need(server.get("version") == "180007", "SERVER_VERSION")
     need(server.get("ssl") == "on", "SERVER_TLS")
     need(server.get("password_encryption") == "scram-sha-256", "SCRAM_DEFAULT")
     need(

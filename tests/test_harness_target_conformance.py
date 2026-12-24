@@ -918,9 +918,9 @@ def valid_receipts(
             case_rows.append(case)
         values = (
             [
-                "18.6 (Debian 18.6-1.pgdg12+2)",
-                "180006",
-                "PostgreSQL 18.6 (Debian 18.6-1.pgdg12+2)",
+                "18.7 (Debian 18.7-1.pgdg12+5)",
+                "180007",
+                "PostgreSQL 18.7 (Debian 18.7-1.pgdg12+5)",
                 "UTF8",
                 "UTF8",
                 "UTC",
@@ -930,7 +930,7 @@ def valid_receipts(
             ]
             if target == "postgres"
             else [
-                "8.4.12",
+                "8.4.13",
                 "MySQL Community Server - GPL",
                 "x86_64",
                 "Linux",
@@ -1502,7 +1502,7 @@ def test_receipt_corruption_is_rejected_without_any_resource(
     elif mutation == "pins":
         receipt["pin"]["platform_digest"] = "sha256:" + "0" * 64
     elif mutation in ("libpq_version", "libpq_build_version"):
-        # A PostgreSQL server version is not evidence of the client's identity.
+        # Another client release than the reviewed one, 18.7 like the server's.
         receipt["drivers"][mutation] = 180006
     elif mutation == "build":
         receipt["environment"]["values"][0] = "unreviewed"
@@ -2043,7 +2043,7 @@ def test_emission_case_needs_exactly_one_generation_record(
 
 
 def server_error_observation(*, privilege: bool, native: bool = True) -> dict[str, Any]:
-    """Data-only: the exact layers observed against the pinned MySQL 8.4.12."""
+    """Data-only: the exact layers observed against the pinned MySQL 8.4.13."""
     from _pietto_mysql_native_prepared import API
 
     at_prepare = native and not privilege
@@ -2099,7 +2099,7 @@ def test_native_server_errors_keep_their_own_reported_layer() -> None:
     cases.check_server_error(postgres, "postgres")
 
 
-# The exact result column this pinned MySQL 8.4.12 reported for empty_text in
+# The exact result column that MySQL 8.4.12 and 8.4.13 report for empty_text in
 # every R_fixed_direct variant, PRESERVE and BIND alike, recorded in
 # claude-mysql-focused-6. Written out here so the observed side of these
 # regressions never comes from the oracle under test.

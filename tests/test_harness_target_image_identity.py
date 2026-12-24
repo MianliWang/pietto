@@ -161,7 +161,7 @@ def test_every_ambiguous_image_observation_fails_closed(
     elif shape == "classic_config_mismatch":
         observed = classic_observation(target, id=FOREIGN)
     elif shape == "non_digest_id":
-        observed = descriptor_observation(target, id="postgres:18.6-bookworm")
+        observed = descriptor_observation(target, id="postgres:18.7-bookworm")
     else:
         observed = descriptor_observation(target)
         if shape == "missing_field":

@@ -1,4 +1,4 @@
-"""PostgreSQL 18.6 on/off differential of rewrite rule set v1.
+"""PostgreSQL 18.7 on/off differential of rewrite rule set v1.
 
 For a seed, ``generate`` draws one case of the R1 profile: the rows of the
 sources ``t`` and ``u`` of the shape ``Row`` (``id: Int``, ``v: Int | None``)
@@ -14,7 +14,7 @@ GROUP BY, in a table or in ``q``'s own block, a DISTINCT, LIMIT 1 or LIMIT
 0), now and then behind a WHERE that is a comparison or an R1 site. Each
 such DISTINCT is a site that R3 proves. The campaign compiles ``q`` with the
 public ``compile_sql`` under ``rewrite_rules="off"`` and ``"v1"``, runs both
-statements on one owned PostgreSQL 18.6 container and compares their rows as
+statements on one owned PostgreSQL 18.7 container and compares their rows as
 multisets: the metamorphic relation is that ``v1`` keeps exactly the rows that
 ``off`` keeps. A ``v1`` statement without its rule's form, or an ``off``
 statement with R1's, is a failure of the profile, never a pass.
@@ -157,7 +157,7 @@ def corpus_digest(seeds: range) -> str:
 
 
 def contract(*statements: dict[str, Any]) -> str:
-    """The PostgreSQL 18.6 contract of sources ``t`` and ``u``; ``statements`` join its
+    """The PostgreSQL 18.7 contract of sources ``t`` and ``u``; ``statements`` join its
     environment."""
 
     def field(name: str, ordinal: int, nullable: bool) -> dict[str, Any]:
@@ -197,7 +197,7 @@ def contract(*statements: dict[str, Any]) -> str:
             "environment": environment,
             "format": "pietto.emission-contract.v1",
             "sources": [source("t"), source("u")],
-            "target": {"family": "postgres", "release": "18.6"},
+            "target": {"family": "postgres", "release": "18.7"},
         }
     )
 
@@ -285,7 +285,7 @@ def compare(
     return problems
 
 
-# ---- the campaign: one PostgreSQL 18.6 container ----
+# ---- the campaign: one PostgreSQL 18.7 container ----
 
 
 def campaign(directory: Path, seeds: range) -> dict:

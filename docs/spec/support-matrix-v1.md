@@ -112,15 +112,28 @@ environment. The 0.2.7 release uses the individual extras.
 
 ## Targets and accepted releases
 
-Pietto 0.2.7 accepts one release per target family. A contract naming a
-different release of the selected family is BLOCKED with `PIE-B1003`
-`target_release_mismatch`. The [compatibility policy](compatibility-policy-v1.md)
-sets the rules for adding a target release and comparing its SQL.
+Pietto accepts one release per target family. Pietto 0.2.7 and earlier
+accept PostgreSQL 18.6 and MySQL 8.4.12 where the table names 18.7 and
+8.4.13. The MySQL image is tagged `8.4.13.1`; its server calls itself
+`8.4.13`, and so does a contract. The server of the older image tagged
+`8.4.13` calls itself the same, so Pietto cannot tell the two apart and
+accepts both; every receipt for 8.4.13 ran on `8.4.13.1`, so use that one.
+A contract naming a different release of
+the selected family is BLOCKED with `PIE-B1003` `target_release_mismatch`.
+The [compatibility
+policy](compatibility-policy-v1.md#target-releases-and-pins) says what has
+run on a release before Pietto accepts it.
+
+Update a PostgreSQL 18.6 server also when it only runs SQL that Pietto 0.2.7
+or earlier emitted: 18.6 can return wrong rows for three outer JOINs with a
+constant test and for a JOIN of a table with itself on a unique key, and 18.7
+does not. The same holds for MySQL 8.4.12, which can lose rows where such SQL
+reads a grouped, DISTINCT, limited or windowed relation twice; 8.4.13 does not.
 
 | Family | Accepted releases | Identity | Contract target | Receipt |
 | --- | --- | --- | --- | --- |
-| PostgreSQL | 18.6 | server 18.6, image `postgres:18.6-bookworm` by the digests in `tests/phase66_target_pins.json` | `{"family": "postgres", "release": "18.6"}` | Targets, DEP, Gate 2 |
-| MySQL | 8.4.12 | server 8.4.12, image `container-registry.oracle.com/mysql/community-server:8.4.12` by the digests in `tests/phase66_target_pins.json` | `{"family": "mysql", "release": "8.4.12"}` | Targets, MC families, MySQL witness |
+| PostgreSQL | 18.7 | server 18.7, image `postgres:18.7-bookworm` by the digests in `tests/phase66_target_pins.json` | `{"family": "postgres", "release": "18.7"}` | PostgreSQL 18.7; on 18.6 before it Targets, DEP, Gate 2 |
+| MySQL | 8.4.13 | server 8.4.13, image `container-registry.oracle.com/mysql/community-server:8.4.13.1` by the digests in `tests/phase66_target_pins.json` | `{"family": "mysql", "release": "8.4.13"}` | MySQL 8.4.13; on 8.4.12 before it Targets, MC families, MySQL witness |
 | DuckDB | 2.0.1 | the engine built into the wheel, with `pyarrow==26.0.1`; it reports `v2.0.1` with source id `8d78114e90` ([pin facts](duckdb-arrow-route-v1.md#duckdb-201-pin-facts-d7932)) | `{"family": "duckdb", "release": "2.0.1"}` | DuckDB v10 |
 | SQLite | 3.53.1 with exact build checks | Source ID `2026-05-05 10:34:17 c88b22011a54b4f6fbd149e9f8e4de77658ce58143a1af0e3785e4e6475127e9` and 46 compile options. See below. | `{"family": "sqlite", "release": "3.53.1"}` | SQLite native |
 
@@ -143,7 +156,7 @@ When an existing extra's pin may move is the compatibility policy's.
 
 ## Features by target
 
-| Surface | PostgreSQL 18.6 | MySQL 8.4.12 | DuckDB 2.0.1 | SQLite 3.53.1 |
+| Surface | PostgreSQL 18.7 | MySQL 8.4.13 | DuckDB 2.0.1 | SQLite 3.53.1 |
 | --- | --- | --- | --- | --- |
 | `check` | qualified, dialect-independent (CI, Gate 2) | as PostgreSQL | as PostgreSQL | as PostgreSQL |
 | Single-file `emit-sql FILE --dialect` | Qualified within [single-file limits](../capabilities.md) (CI, Gate 2) | Qualified within single-file limits (CI, Gate 2) | Unsupported. The command rejects this dialect with exit 2. A single-file `duckdb.arrow` source gives `PIE-S2306`. | Qualified for [SQLite single files](../language.md#sqlite-single-files) on the measured build (SQLite native) |
@@ -177,9 +190,9 @@ not bound the number of returned rows.
 
 | Route | Target and pins | Status | Receipt |
 | --- | --- | --- | --- |
-| `postgres_rows` | PostgreSQL 18.6; `pyarrow==26.0.1`; the client is built into the wheel | qualified on Linux x86-64, CPython 3.13.13 | DEP with `3.3.9`: TLS 18/18, bounded delivery, early close, cancellation and a typed `Timestamp`; nested results and the other column types last ran with the `0.1.10` pins ([support matrix](../execution.md#support-matrix)); Qualified 3.13 beside it |
-| `postgres_adbc` | PostgreSQL 18.6; `adbc-driver-postgresql==1.13.0`; `pyarrow==26.0.1`; the ADBC driver manager is built into the wheel | qualified on Linux x86-64, CPython 3.13.13 | DEP: its TLS cells and the lifetime of an exported Arrow batch; Qualified 3.13 beside it |
-| `mysql_rows` | MySQL 8.4.12; `pyarrow==26.0.1`; the client is built into the wheel | qualified on Linux x86-64, CPython 3.13.13 | MySQL witness |
+| `postgres_rows` | PostgreSQL 18.7; `pyarrow==26.0.1`; the client is built into the wheel | qualified on Linux x86-64, CPython 3.13.13 | PostgreSQL 18.7; on 18.6 DEP with `3.3.9`: TLS 18/18, bounded delivery, early close, cancellation and a typed `Timestamp`; nested results and the other column types last ran with the `0.1.10` pins ([support matrix](../execution.md#support-matrix)); Qualified 3.13 beside it |
+| `postgres_adbc` | PostgreSQL 18.7; `adbc-driver-postgresql==1.13.0`; `pyarrow==26.0.1`; the ADBC driver manager is built into the wheel | qualified on Linux x86-64, CPython 3.13.13 | PostgreSQL 18.7; on 18.6 DEP: its TLS cells and the lifetime of an exported Arrow batch; Qualified 3.13 beside it |
+| `mysql_rows` | MySQL 8.4.13; `pyarrow==26.0.1`; the client is built into the wheel | qualified on Linux x86-64, CPython 3.13.13 | MySQL 8.4.13; on 8.4.12 MySQL witness |
 | `duckdb_arrow` | DuckDB 2.0.1 in process, built into the wheel; `pyarrow==26.0.1` | alpha on Linux x86-64, CPython 3.13.13, glibc 2.28 or later | DuckDB v10; CI's Arrow readiness cell runs seven real queries on CPython 3.13 and 3.14 |
 | `sqlite_file` | SQLite 3.53.1, the measured build, in process through the wheel's own SQLite; `pyarrow==26.0.1` | alpha on Linux x86-64, CPython 3.13.13 | SQLite native; Qualified 3.13 beside it |
 
@@ -206,7 +219,10 @@ a CA, `postgres_rows`' own TLS client ran only RG-SW-23's reproducer,
 refusing such a certificate in the handshake, against a test server, not
 PostgreSQL, with a CA that the test makes; before
 it, DEP's 18 TLS cells of both routes, 4 of them without a CA,
-passed with `psycopg[binary]==3.3.9` on PostgreSQL 18.6.
+passed with `psycopg[binary]==3.3.9` on PostgreSQL 18.6. On PostgreSQL
+18.7 the same TLS cells passed in the receipt
+[PostgreSQL 18.7](#feature-and-historical-receipts), RG-SW-23's difference
+among them.
 `sslmode="disable"`, with no TLS, is accepted only for `127.0.0.1` and
 `::1`. Any other `sslmode`, such as `verify-ca` or `verify-full`, and
 `ca_file="system"`, a system CA store, are unsupported: `PIE-R1002`
@@ -231,7 +247,8 @@ Like every `pietto` command, it does not start while `OPENSSL_ia32cap` or
 loopback included ([MySQL rows](../execution.md#mysql-rows)); the
 system's CA store is never trusted beside it. From 0.2.4 the host name is
 read only from the certificate's subject alternative names, never from its
-common name. The MySQL witness's six cases ran through it.
+common name. The MySQL witness's six cases ran through it, on 8.4.12 and again
+in the receipt [MySQL 8.4.13](#feature-and-historical-receipts).
 
 The TLS clients of `postgres_rows`, `mysql_rows` and `pietto fetch` are
 rustls with the AWS-LC crypto provider (`aws-lc-rs`), compiled into the
@@ -276,7 +293,7 @@ page for a feature governs when a historical example differs.
 | `Decimal` division | all projects | a SELECT item that reads the quotient: check `PIE-S2333` at the relation; a quotient elsewhere, as in a `where`, passes check and is BLOCKED `PIE-B1003`: `expression_evidence_missing` on PostgreSQL and MySQL, `query_shape_not_admitted` on DuckDB and SQLite | [Emission rules](../project-package.md#emission-rules) |
 | `avg` of a `Decimal` | PostgreSQL and MySQL projects | grouped, whole-relation or in a window: BLOCKED `PIE-B1004` `decimal_aggregate_range_proof_missing` | [Aggregates and grouping](../language.md#aggregates-and-grouping), [Emission rules](../project-package.md#emission-rules) |
 | A `sum` of a `Decimal` whose argument has more than 46 digits, or such a grouped `avg`, another `avg` of one with more than 61, or a sum or average of a value whose digits Pietto does not count | MySQL single files | `PIE-B1000`: MySQL clamps a stored DECIMAL total or average past 65 digits without an error | [Aggregates and grouping](../language.md#aggregates-and-grouping) |
-| `first_value`, `last_value` or `nth_value` with EXCLUDE TIES over a ROWS frame that leaves out the current row, where PostgreSQL 18.6 can misread it | PostgreSQL | BLOCKED `PIE-B1003` `window_first_value_exclude_ties_not_admitted`, or with the name of the other function, in projects; refused `PIE-B1000` in single files | [Windows](../language.md#windows) |
+| `first_value`, `last_value` or `nth_value` with EXCLUDE TIES over a ROWS frame that leaves out the current row, where PostgreSQL can misread it | PostgreSQL | BLOCKED `PIE-B1003` `window_first_value_exclude_ties_not_admitted`, or with the name of the other function, in projects; refused `PIE-B1000` in single files | [Windows](../language.md#windows) |
 | `round` of a `Float` with digits | all | check `PIE-S2104` | [Expressions](../language.md#expressions) |
 | Unsupported JOIN conditions or Decimal keys of different precision or scale | DuckDB | BLOCKED `PIE-B1003` `query_shape_not_admitted`. Supported [multi-stage queries](duckdb-arrow-route-v1.md#multiple-stages) include windows, set operations and derived tables. | [Compile refusals](duckdb-arrow-route-v1.md#compile-refusals) |
 | Decimal arithmetic with more than 38 decimal places | DuckDB | BLOCKED `PIE-B1002` `decimal_scale_limit_exceeded` for the Decimal arithmetic. For the others `PIE-B1003` `select_expression_not_admitted` for a direct projection, and in a staged block the detail of the clause that holds the operation, at the operation. Admitted integer and Decimal operations check overflow and a zero divisor at execution, and admitted `Float` operations, `/` included, a result outside binary64, a zero divisor and a non-zero result rounded to 0. | [Arithmetic](duckdb-arrow-route-v1.md#arithmetic) |
@@ -362,6 +379,14 @@ cite from the repository, and `not bound` where there is none. Natural
 CI's `Qualified 3.13` job is CI evidence of the cells it runs, beside the
 integration host's receipts; alone it qualifies no cell.
 
+A receipt holds for the server release that it names. PostgreSQL 18.7 and
+MySQL 8.4.13 replaced 18.6 and 8.4.12 on 2026-12-23, and what ran on them
+before that is in the receipts `PostgreSQL 18.7` and `MySQL 8.4.13`. Each
+other receipt here that has a part on one of these servers, CI's,
+`Qualified 3.13`, Targets, Gate 2, DEP and MySQL witness among them, ran on
+18.6 and 8.4.12. The two-database matrices of `MC families` and `PFX E4B
+count` have not run on the new releases.
+
 From 0.2.4 a receipt that ran the pure build before the switch stays the
 receipt of a cell whose SQL text, plan or records the native build gives
 byte for byte, which the conformance corpus checks against `0.2.3`; the
@@ -392,6 +417,8 @@ still the pure build's runs on `5233358b`).
 
 | Receipt | Build, interpreter and platform | Corpus | SQL or plan digest | Cells |
 | --- | --- | --- | --- | --- |
+| PostgreSQL 18.7 | Linux x86-64, CPython 3.13.13, on 2026-12-23: the server image `postgres:18.7-bookworm` by the digests in `tests/phase66_target_pins.json`, and native wheels of the integration tree that moved the release, one built by the release recipe and one development build | [Explicit target conformance](../development.md#explicit-target-conformance), 75 cases; the [execution probes](../../tests/_pietto_execution_api_probe.py) of `postgres_rows` and `postgres_adbc` with their TLS cells; 72 [live row cases](../../tests/_pietto_execution_rows_public.py) on both routes; the 24 shapes of the [joint acceptance](../../tests/_pietto_execution_joint_acceptance.py) on both routes, saved results and R2 among them, judged MATCHED; the catalog query of [offline contracts](contract-snapshot-v1.md) and the exported query; the 255 PostgreSQL replays of the SQLite cells, each with the stored rows, names and types; two sets of 100 seeds of the rewrite differential and 300 seeds of the two-database differential, no difference; the live test of declared keys; the golden dbt package, built as views and as tables | not bound | project `emit-sql` on PostgreSQL, `postgres_rows`, `postgres_adbc`, TLS, saved results, R2 |
+| MySQL 8.4.13 | the same platform, day and two wheels, and the server image `container-registry.oracle.com/mysql/community-server:8.4.13.1` by the digests in `tests/phase66_target_pins.json` | [Explicit target conformance](../development.md#explicit-target-conformance), 75 cases; the [execution probes](../../tests/_pietto_execution_api_probe.py) of `mysql_rows`; the six cases of the MySQL witness below ([its program](../../tests/_pietto_execution_api_mysql_native.py)), with TLS; 112 [live row cases](../../tests/_pietto_execution_rows_public.py); the 24 shapes of the [joint acceptance](../../tests/_pietto_execution_joint_acceptance.py), judged MATCHED; the catalog query of [offline contracts](contract-snapshot-v1.md), a draft and its check; the 300 seeds of the two-database differential, with PostgreSQL 18.7; the live test of declared keys | not bound | project `emit-sql` on MySQL, `mysql_rows`, TLS |
 | Dialect checks | CPython 3.13.13 on Linux x86-64, PostgreSQL 18.6, MySQL 8.4.12, DuckDB 2.0.1 with PyArrow 26.0.1, SQLite 3.53.1 | [PostgreSQL and MySQL rows](../../tests/_pietto_execution_rows_public.py), [DuckDB Arrow](../../tests/test_execution_api_duckdb_arrow.py) and [SQLite SQL](../../tests/test_sql_sqlite_native.py) | not bound | Focused checks on development builds. The rows campaign passed 56 PostgreSQL cases on both routes with each of the hex and escape bytea formats, and 77 MySQL cases. The Arrow and SQLite SQL tests exercise binary fields, predicates, joins and aggregate results. These checks do not qualify a release wheel. |
 | Numeric checks | CPython 3.13.13 on Linux x86-64, PostgreSQL 18.6, MySQL 8.4.12, DuckDB 2.0.1 with PyArrow 26.0.1, SQLite 3.53.1 | [PostgreSQL expressions](../../tests/test_sql_postgres_expressions.py), [MySQL public rows](../../tests/_pietto_execution_rows_public.py), [DuckDB Arrow execution](../../tests/test_execution_api_duckdb_arrow.py), [SQLite SQL](../../tests/test_sql_sqlite_native.py) and [SQLite file execution](../../tests/test_execution_api_sqlite_file.py) | not bound | PostgreSQL `Int` operands, MySQL whole-source Decimal sums, DuckDB single-read Decimal sums and Decimal join keys, and the checked `Float` operations, sums and averages of SQLite projects, also compared with PostgreSQL 18.6. The one type of a computed `Decimal`: 2,000 generated Decimal statements gave the same rows on all three ([generated forms](../../tests/_pietto_harness_generated_forms_differential.py)). The failures of a `Float` `/` and of a `Decimal` past its type, and their `detail`: the rows campaign passed 69 PostgreSQL cases on both routes and 112 MySQL cases, and the Arrow tests cover DuckDB |
 | CI | [natural exact-head CI `46996419168`](https://github.com/MianliWang/pietto/actions/runs/46996419168) on `5233358b`, green: `Compiler / Package 3.12`, the six `Runtime 3.12` partitions and `Python 3.12` on CPython 3.12.14, the same jobs on 3.13.15 and on 3.14.10, all on `ubuntu-latest`; `Windows 3.12`, `Windows 3.13` and `Windows 3.14` on `windows-latest` with 3.12.10, 3.13.15 and 3.14.10 | the test areas of each job in `.github/workflows/ci.yml` at that head; on Windows the parser, semantic, IR, plan, SQL, project, CLI and results tests, the `sqlite_file` route's tests, which there assert its refusal, and the package smoke without an extra | not bound | compiler and CLI, `check`, `emit-sql`, `lsp` and interop on Linux; compile-only on Windows |

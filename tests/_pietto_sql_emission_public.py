@@ -258,7 +258,7 @@ def _validated_public(data: bytes) -> dict[str, Any]:
         _keys(target, ("family", "release", "environment"))
         _need(
             (target["family"], target["release"])
-            in {("postgres", "18.6"), ("mysql", "8.4.12")}
+            in {("postgres", "18.7"), ("mysql", "8.4.13")}
         )
         _keys(request, ("owner", "sources", "contract", "literal_policy"))
         _keys(request["owner"], ("module", "kind", "name"))

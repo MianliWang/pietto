@@ -14,7 +14,8 @@ workspace = true
 # Test seam (L5 rulings 09:18Z/10:37Z): `_project::forge_hooks`, the builder functions the forge
 # ports replace as Python's tests do. Dev-dependencies only; no release build sets it.
 # Also the pairing readers' caller frames (`pietto_project_core::_project::forge_hooks::frame`).
-forge-hooks = ["pietto-project-core/forge-hooks"]
+# With 0.2.3's server releases (`pietto_observe::release`).
+forge-hooks = ["pietto-project-core/forge-hooks", "pietto-observe/forge-release"]
 
 [dependencies]
 indexmap = "=2.14.2"

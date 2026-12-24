@@ -563,6 +563,101 @@ query result:
     return source, contract
 
 
+# Statements for which PostgreSQL 18.6 gives other rows and 18.7 these: it loses a test after
+# three outer JOINs, or a condition of a table joined with itself on its key. Each table holds
+# (id, b, c); PRODUCTS has an index on b.
+_OWN_KEY = """    from r
+    let other = products
+    let kept = products
+    inner join other on other.b == r.b
+    inner join kept on kept.c == {} and kept.id == other.id
+    select first = r.id, second = other.id, third = kept.id
+"""
+_KEPT = [(i, 499 * i, 499 * i) for i in range(2, 21, 2)]
+_REQUESTS = "SELECT i, 499 * i, 0 FROM generate_series(1, 20) i"
+_PRODUCTS = (
+    "SELECT i, i, CASE WHEN i % 998 = 0 THEN i ELSE i + 1 END"
+    " FROM generate_series(1, 10000) i"
+)
+LOST_TESTS: dict[str, tuple[str, dict[str, str], list[tuple]]] = {
+    "first_join": (
+        """    from r
+    let y = p
+    let x = q
+    let z = s
+    left join y on y.id == r.b and y.b == 5
+    left join x on x.id == y.b
+    left join z on z.b == x.id
+    select first = r.id, second = x.id, third = z.id
+""",
+        {
+            "r": "VALUES (1,1,0), (2,2,0)",
+            "p": "VALUES (1,5,0), (2,3,0)",
+            "q": "VALUES (3,0,0)",
+            "s": "VALUES (50,5,0), (30,3,0)",
+        },
+        [(1, None, None), (2, None, None)],
+    ),
+    "second_join": (
+        """    from r
+    let y = p
+    let x = q
+    let z = q
+    left join y on y.id == r.b
+    left join x on x.b == y.b and x.b == 5
+    left join z on z.id == x.b
+    select first = r.id, second = x.b, third = z.id
+""",
+        {
+            "r": "VALUES (1,3,0), (2,1,0), (3,3,0)",
+            "p": "VALUES (1,1,0)",
+            "q": "VALUES (1,1,0), (2,2,0), (3,5,0), (4,5,0), (5,3,0)",
+        },
+        [(1, None, None), (2, None, None), (3, None, None)],
+    ),
+    "other_read": (
+        _OWN_KEY.format("other.b"),
+        {"r": _REQUESTS, "products": _PRODUCTS},
+        _KEPT,
+    ),
+    "third_table": (
+        _OWN_KEY.format("r.b"),
+        {"r": _REQUESTS, "products": _PRODUCTS},
+        _KEPT,
+    ),
+}
+
+
+def lost_tests(variant: str) -> tuple[str, dict]:
+    import _pietto_sql_emission as emission
+
+    body, tables, _ = LOST_TESTS[variant]
+    wide = dict(low=-(1 << 63), high=(1 << 63) - 1)
+    contract = json.loads(emission.fixture("postgres")["contract"])
+    contract["environment"].append(
+        dict(key="identifier_case", scope="statement", value="quoted_exact")
+    )
+    contract["sources"] = [
+        emission._declared_source(
+            "postgres",
+            name,
+            f"{variant}_{name}",
+            [
+                emission._int_field("postgres", field, field, nullable=False, **wide)
+                for field in ("id", "b", "c")
+            ],
+        )
+        for name in tables
+    ]
+    sources = "".join(
+        f'source {name}: Row = postgres.table("{variant}_{name}")\n' for name in tables
+    )
+    return (
+        f"shape Row:\n    id: Int\n    b: Int\n    c: Int\n{sources}query result:\n{body}",
+        contract,
+    )
+
+
 def case_names(target: str) -> tuple[tuple[str, str], ...]:
     from _pietto_execution_source_assurance_cases import CASES
 
@@ -655,6 +750,7 @@ def case_names(target: str) -> tuple[tuple[str, str], ...]:
             ("fractions", "wide"),
             ("limited_shift", "top"),
         )
+        + tuple(("lost_tests", variant) for variant in LOST_TESTS)
     )
 
 
@@ -679,6 +775,10 @@ def write_cases(
             contract, policy = json.dumps(declaration), "preserve_literals"
         elif case == "fractions":
             source, declaration = emission.fractional_decimal(target, 65, 65)
+            files = {"main.pietto": source}
+            contract, policy = json.dumps(declaration), "preserve_literals"
+        elif case == "lost_tests":
+            source, declaration = lost_tests(variant)
             files = {"main.pietto": source}
             contract, policy = json.dumps(declaration), "preserve_literals"
         elif case == "documents":
@@ -752,6 +852,10 @@ query minimum:
             contract, policy = json.dumps(declaration), variant
         elif case == "analytics":
             source, declaration = emission.mysql_analytics(variant)
+            if variant == "narrow_remainder":  # a zero divisor fails: test it
+                source = source.replace(
+                    "% (qty - qty)\n", "% (qty - qty) if qty - qty != 0 else None\n"
+                )
             files = {"main.pietto": source}
             contract = json.dumps(declaration)
             policy = (
@@ -1065,6 +1169,21 @@ def run(directory: Path, *, python: Path, targets=("postgres", "mysql")) -> dict
                     manager(
                         resource, "INSERT INTO public.fractions VALUES (-1e-65), (NULL)"
                     )
+                    for variant, (_, tables, _) in LOST_TESTS.items():
+                        for name, rows in tables.items():
+                            table = f"public.{variant}_{name}"
+                            manager(
+                                resource,
+                                f"CREATE TABLE {table} (id BIGINT PRIMARY KEY,"
+                                " b BIGINT NOT NULL, c BIGINT NOT NULL)",
+                            )
+                            manager(resource, f"INSERT INTO {table} {rows}")
+                            if name == "products":
+                                manager(resource, f"CREATE INDEX ON {table} (b)")
+                            manager(resource, f"ANALYZE {table}")
+                            manager(
+                                resource, f"GRANT SELECT ON {table} TO pietto_query"
+                            )
                 for variant in (
                     ("json", "jsonb") if pg else ("blob", "varbinary", "wide")
                 ):
@@ -1389,6 +1508,8 @@ def expected(target: str, case: str, variant: str, columns: list[dict]) -> tuple
         lowest = {kind: price for kind, price in reversed(LATERAL_PRICES)}
         found = Counter(lowest.get(kind) for kind, part in LATERAL_ROWS if part < 3000)
         return list(found.items()), False
+    if case == "lost_tests":
+        return LOST_TESTS[variant][2], False
     if case == "calendar":
         return [
             (
@@ -1639,6 +1760,11 @@ def expected_schema(case: str, variant: str, columns: list[dict]) -> list[list[A
         return [["d", "date32[day]", False], ["moved", "date32[day]", False]]
     if case == "lateral_beside_join":
         return [["price", "int64", True], ["n", "int64", False]]
+    if case == "lost_tests":
+        outer = variant.endswith("_join")
+        return [["first", "int64", False]] + [
+            [name, "int64", outer] for name in ("second", "third")
+        ]
     if case == "calendar":
         return [
             ["first_day", "date32[day]", True],
@@ -1841,6 +1967,7 @@ def judge_target(target: str, facts: dict) -> dict[str, Any]:
                 "calendar",
                 "limited_shift",
                 "lateral_beside_join",
+                "lost_tests",
                 "arithmetic",
                 "rounding",
                 "documents",

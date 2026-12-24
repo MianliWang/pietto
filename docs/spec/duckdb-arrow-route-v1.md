@@ -25,11 +25,11 @@ dialect value, the `duckdb.arrow` source, the contract target, the admitted
 forms, the compile refusals with their details and order, and the SQL. The
 `duckdb_arrow` route stays alpha, with `DuckDBArrowInput`: a `0.2.x`
 release may change its route limits, such as the capture limits and
-`memory_limit`, its `detail` words and session settings, add a qualified
-release to DuckDB's set of accepted releases, and add optional request
-inputs; its route name, its existing request fields and their types, the
-error classes and `PIE-R` codes of its refusals, `ResultBatch` and the
-result contract stay ([execution](../execution.md)).
+`memory_limit`, its `detail` words and session settings, accept a newer
+qualified release in place of today's, and add optional request inputs;
+its route name, its existing request fields and their types, the error
+classes and `PIE-R` codes of its refusals, `ResultBatch` and the result
+contract stay ([execution](../execution.md)).
 
 ### Qualification
 
@@ -1281,7 +1281,7 @@ that premise detail with the DuckDB value of the premise table in it.
 | 1 | `PIE-B1005` | `declared_scope_conflict` | Two declarations of one premise key in one scope have different values | The later declaration | Existing |
 | 2 | `PIE-B1003` | `target_release_mismatch` | `target.release` is not `"2.0.1"` | None, as today | `the reviewed duckdb release is "2.0.1"` |
 | 3 | `PIE-B1003` | `literal_policy_not_admitted` | The literal policy is not `preserve` | The statement | `DuckDB emission takes --literal-policy preserve only` |
-| 3a | `PIE-B1003` | `rewrite_rules_not_admitted` | `--rewrite-rules` ([rewrite rules](../language.md#rewrite-rules)) is not `off` | The statement | `DuckDB emission takes --rewrite-rules off only; rewrite rules are reviewed for PostgreSQL 18.6` |
+| 3a | `PIE-B1003` | `rewrite_rules_not_admitted` | `--rewrite-rules` ([rewrite rules](../language.md#rewrite-rules)) is not `off` | The statement | `DuckDB emission takes --rewrite-rules off only; rewrite rules are reviewed for PostgreSQL 18.7` |
 | 4 | `PIE-B1003` | `premise_not_admitted` | An `identifier_case`, `session_sql_mode` or `session_time_zone` premise is declared | The declaration | `remove this premise; the DuckDB route does not use it` |
 | 5 | `PIE-B1003` | `query_shape_not_admitted` | The plan is unavailable, or the statement has a stage beyond those of the relational shape above, a JOIN that the JOINs row does not admit included | The first such stage, an admitted JOIN excepted: a `where` of `any(...)` before or between the JOINs at its test, any other `any(...)` at the `any(...)` itself | `DuckDB emission admits duckdb.arrow source reads joined by cross joins or by inner, left, right or full joins on equalities of fields of one type, such as inner join customers on orders.customer_id == customers.id, then where, group by, having, select, order by and limit; asof joins take a backward time test and optional equality keys, of matching Decimal precision and scale. Try simple projections in each block of a window, set operation or derived relation` |
 | 6 | `PIE-B1003` | `source_count_not_admitted` | The statement reads no physical source and has no admitted VALUES plan | The statement | `read one or more duckdb.arrow sources; the DuckDB route runs one query over the Arrow tables passed to execute()` |

@@ -23,12 +23,12 @@ from pietto.compiler import compile_sql
 # the helper's), and a source of another family that it already refuses.
 TARGETS = {
     "postgres": (
-        "18.6",
+        "18.7",
         {"Int": "pg_int8", "Text": "pg_text", "Bool": "pg_bool", "Float": "pg_float8"},
         "duckdb.arrow",
     ),
     "mysql": (
-        "8.4.12",
+        "8.4.13",
         {
             "Int": "my_bigint",
             "Text": "my_varchar",

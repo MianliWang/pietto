@@ -13,8 +13,8 @@ pietto contract draft --project . --dialect postgres --from catalog.json \
 pietto contract check --project . --emission-contract contract.json --against catalog.json
 ```
 
-- `snapshot-query` prints one read-only catalog query for PostgreSQL 18.6,
-  MySQL 8.4.12, DuckDB 2.0.1 or SQLite 3.53.1. Your own client runs it (its
+- `snapshot-query` prints one read-only catalog query for PostgreSQL 18.7,
+  MySQL 8.4.13, DuckDB 2.0.1 or SQLite 3.53.1. Your own client runs it (its
   `--help` gives each client's line, which asks for UTF-8); its one JSON
   value is a `pietto.catalog-snapshot.v1` snapshot of the relations,
   ordered columns with exact types, collations, validated NOT NULL, keys,

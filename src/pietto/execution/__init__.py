@@ -1,5 +1,5 @@
 """Public execution: compile a project query, run it explicitly on
-PostgreSQL 18.6 through the PostgreSQL rows route and read typed Arrow batches.
+PostgreSQL 18.7 through the PostgreSQL rows route and read typed Arrow batches.
 
     query = compile_query(project, module=..., kind=..., name=...,
                           dialect="postgres", emission_contract=...)

@@ -146,7 +146,7 @@ _ENVIRONMENT = {
         ("identifier_case", "lower_case_table_names=0"),
     ),
 }
-_RELEASE = {"postgres": "18.6", "mysql": "8.4.12"}
+_RELEASE = {"postgres": "18.7", "mysql": "8.4.13"}
 CONFIGURATION = 'schema_version = 2\n\n[sources]\ninclude = ["*.pietto"]\n'
 
 

@@ -1757,7 +1757,7 @@ def test_postgres_and_mysql_refuse_a_duckdb_source_as_another_family(
     document = contract(entry)
     document["target"] = {
         "family": dialect,
-        "release": {"postgres": "18.6", "mysql": "8.4.12"}[dialect],
+        "release": {"postgres": "18.7", "mysql": "8.4.13"}[dialect],
     }
     results = []
     for connector in ("duckdb.arrow", control):

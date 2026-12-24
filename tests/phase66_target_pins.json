@@ -9,23 +9,23 @@
   "targets": {
     "postgres": {
       "repository": "docker.io/library/postgres",
-      "tag": "18.6-bookworm",
-      "release": "18.6",
-      "index_digest": "sha256:1c59e2c3c818eaa0f0628f695b36e7c9e362d6b219b36a54a32df645cbd7e1af",
-      "platform_digest": "sha256:a10c981235b4f635e65df0cfb66a5598064628128505dbc6a3ed4ca303717521",
-      "config_digest": "sha256:f372eda99ac2ea249c3dce566dcdf468397035371284d2cf2103b4bc52b3b39e",
-      "server_version": "18.6",
-      "package_version": "18.6-1.pgdg12+2"
+      "tag": "18.7-bookworm",
+      "release": "18.7",
+      "index_digest": "sha256:d010eedf02d9fddccef1645e12d6ea4154b2b412606e130bc2149740613fcbc0",
+      "platform_digest": "sha256:6cac465fdb2d06f43c6ea5460c735aeab0040349dde4999a13b5f50ac48cf774",
+      "config_digest": "sha256:5b9bcddf45e758327235af3257ad7bab2dcccd904a35e8e3c1028d1b5238aafa",
+      "server_version": "18.7",
+      "package_version": "18.7-1.pgdg12+5"
     },
     "mysql": {
       "repository": "container-registry.oracle.com/mysql/community-server",
-      "tag": "8.4.12",
-      "release": "8.4.12",
+      "tag": "8.4.13.1",
+      "release": "8.4.13",
       "index_digest": null,
-      "platform_digest": "sha256:7dcc4add9183664de3a214daf85a50c3ba6cccfd7534f700b6561bf5b41885be",
-      "config_digest": "sha256:c9570e7b94230d3717b88a334acaea49a4fe6b162f68a8f2927eaaf866b7f867",
-      "server_version": "8.4.12",
-      "package_version": "8.4.12"
+      "platform_digest": "sha256:c01dbe11c31f1a0c417eac202afbfba98b2a6fdbfd023eabe4f50c326f1ff55c",
+      "config_digest": "sha256:ae93f087d16bdd2e7aa2f446557f410416f91fd80c061f4fc62f1cd6f15f4bed",
+      "server_version": "8.4.13",
+      "package_version": "8.4.13.1"
     }
   }
 }

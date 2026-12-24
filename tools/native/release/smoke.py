@@ -28,7 +28,7 @@ PROJECT = {
     "contract.json": json.dumps(
         {
             "format": "pietto.emission-contract.v1",
-            "target": {"family": "postgres", "release": "18.6"},
+            "target": {"family": "postgres", "release": "18.7"},
             "sources": [
                 {
                     "selector": {

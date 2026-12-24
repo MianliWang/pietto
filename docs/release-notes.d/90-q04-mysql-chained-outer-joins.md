@@ -1,9 +1,9 @@
 ### Return the right rows on MySQL from a relation with an outer JOIN and another JOIN
 
-MySQL 8.4.12 could repeat or lose rows, without an error, of a relation whose SQL
-holds an outer JOIN, or a `not any` or `not in` filter, beside another JOIN when an
-outer JOIN, a test or a `let` reads that relation. Here one of two people, of a
-team other than 3, came twice:
+MySQL 8.4.12 and 8.4.13 can repeat or lose rows, without an error, of a relation
+whose SQL holds an outer JOIN, or a `not any` or `not in` filter, beside another
+JOIN when an outer JOIN, a test or a `let` reads that relation. Here one of two
+people, of a team other than 3, came twice:
 
 ```pietto
 table scored:

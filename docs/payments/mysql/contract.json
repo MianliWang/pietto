@@ -84,6 +84,6 @@
   ],
   "target": {
     "family": "mysql",
-    "release": "8.4.12"
+    "release": "8.4.13"
   }
 }

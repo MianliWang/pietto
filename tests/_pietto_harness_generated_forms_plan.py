@@ -160,7 +160,7 @@ class Plan:
 
 # ---- the MySQL sessions ----
 
-# The switches of MySQL 8.4.12, at their defaults.
+# The switches of MySQL 8.4.13, at their defaults.
 SWITCHES = {
     item.partition("=")[0]: item.partition("=")[2]
     for item in (

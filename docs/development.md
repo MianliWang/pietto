@@ -635,6 +635,15 @@ unregistered difference fails the Gate 2. The comparison's tool and the stored
 bytes come from the sandbox at a commit that the Gate 2 records, and a local
 change to them there fails the comparison.
 
+Where Pietto accepts another server release than `0.2.3` did, the two change
+places in each contract that a cell reads, and back again wherever the cell
+prints a release, so that every other byte still compares
+(`tests/_pietto_harness_conformance_compare.py`). The Rust tests keep the
+releases of `0.2.3` instead, through `pietto-observe`'s test-only feature
+`forge-release`: its recorded fixtures name them, many only inside a digest.
+The server cells below, which compare with a live `0.2.3`, stay on its
+servers for the same reason, PostgreSQL 18.6 and MySQL 8.4.12.
+
 From L3 Gate 2 builds its native wheel by the release recipe: in the PyPA
 `manylinux_2_28` image pinned by digest, which only the lead pulls, from a
 clean export of the candidate with `SOURCE_DATE_EPOCH` its commit's time,
@@ -668,8 +677,8 @@ records and server logs must equal the `0.2.3` oracle's, run by up to
 three PostgreSQL and two MySQL workers, each a campaign of its own that
 holds one of its engine's slot locks. The probes cell runs the tree's execution probes on the
 wheel, in fresh prefixes made from the lock's exact wheels under CPython
-3.13.13, those that need a server against the pinned PostgreSQL 18.6 and
-MySQL 8.4.12 images under PL.14's slot locks, each family judged by its
+3.13.13, those that need a server against the pinned PostgreSQL 18.7 and
+MySQL 8.4.13 images under PL.14's slot locks, each family judged by its
 own checker, and every family must be accepted: the six families of
 `tests/_pietto_execution_api_probe.py`, among them `postgres_tls`, the
 TLS cells of both PostgreSQL routes with two CAs and three server
@@ -960,7 +969,7 @@ Natural CI's `Qualified 3.13` job runs the file in its environment with the
 admits no skip in it; every other CI job that runs it asserts the refusal.
 
 `tests/fixtures/sqlite/postgres_replay_v1.json` keeps the PostgreSQL byte
-replay (D78.08): the rows that one campaign on the pinned PostgreSQL 18.6
+replay (D78.08): the rows that one campaign on a PostgreSQL 18.6
 image returned for the PostgreSQL bytes of every law cell and golden
 statement, each program with `sqlite.table` swapped for `postgres.table`.
 It holds each entry's statement sha256, columns, type OIDs, rows and
@@ -1349,7 +1358,7 @@ shape. Receipt v3 keeps its format: the observer writes a PostgreSQL array as on
 `null` cell), and the strict reader refuses any other cell. The target denominator is 72
 cases and 235 public documents per target (229 API-generated and 6 console documents):
 PostgreSQL 201 VERIFIED, 25 BLOCKED and 3 INPUT_REJECTED; MySQL 182 VERIFIED, 44 BLOCKED
-and 3 INPUT_REJECTED. The variants need a fresh full PostgreSQL 18.6 target run (D71.11).
+and 3 INPUT_REJECTED. The variants need a fresh full PostgreSQL 18.7 target run (D71.11).
 
 The retained-collection case `L_retained_collection` adds two PostgreSQL
 programs over three separately authored relations: cross-module Unnest retaining
@@ -1583,7 +1592,7 @@ the S18 wheelhouse and runs the database-free cases installed: among them the
 bundle records, loaded facts and refusals, the export and load under a stray
 `*.dist-info`, a code change through a copied and edited `pietto` package, and
 a loaded bundle refused in the core prefix. `postgres` (row
-4: Docker and the pinned PostgreSQL 18.6 image) sets up the server as
+4: Docker and the pinned PostgreSQL 18.7 image) sets up the server as
 documented (the relation, the reader role and its `\password` verifier, TLS
 on, the `hostssl` and loopback `host` lines first), adds one role per refused
 authentication method, then runs the documented example as written (TLS,
@@ -1599,7 +1608,7 @@ directory and runs it step by step (values 1 and 3, a refused role, the
 reader's `SELECT` revoked and granted again, a refused value), and runs the
 documented `bundle_query.py`. Natural CI runs the offline
 tests of these two families only; its `Qualified 3.13` job runs one shape of
-the joint acceptance below on PostgreSQL 18.6. Both families run on the exact candidate wheel before the Slice's
+the joint acceptance below on PostgreSQL 18.7. Both families run on the exact candidate wheel before the Slice's
 Gate 2 seal, and again whenever any of their inputs changes:
 `src/pietto/execution`, `project_public_execution`, the PostgreSQL rows owner,
 the shared request and environment checks in `project_execution` (including

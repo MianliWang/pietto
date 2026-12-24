@@ -84,11 +84,10 @@ change clause.
 The `duckdb_arrow` and `sqlite_file` routes stay alpha, with
 `DuckDBArrowInput` and `SQLiteFileInput`. A `0.2.x` release may change their
 route limits, such as DuckDB's capture limits and `memory_limit`, their
-`detail` words and session settings, add a qualified release or build to
-the one set of accepted releases of their family, and add optional
-request inputs. Their route names, existing request fields and their types,
-the error classes and `PIE-R` codes of their refusals, `ResultBatch` and the
-result contract stay.
+`detail` words and session settings, accept a newer qualified release or
+build of their family in place of today's, and add optional request inputs.
+Their route names, existing request fields and their types, the error classes
+and `PIE-R` codes of their refusals, `ResultBatch` and the result contract stay.
 
 Saved results, relay, jobs and R2 stay alpha: `save`, `SaveReply`,
 `SaveCloseHandle`, `SavedBatch`, `SavedRead`, `SavedReadEnd`,
@@ -119,8 +118,8 @@ requalifies the sources on every attempt, but it cannot verify that the operator
 keeps the premise, and it does not claim that native definitions stay unchanged
 for the attempt's whole lifetime.
 
-Execution covers `postgres_rows` and `postgres_adbc`, against PostgreSQL 18.6,
-and `mysql_rows`, against MySQL 8.4.12. Both PostgreSQL routes use the same
+Execution covers `postgres_rows` and `postgres_adbc`, against PostgreSQL 18.7,
+and `mysql_rows`, against MySQL 8.4.13. Both PostgreSQL routes use the same
 explicit TCP inputs and deployment premise; `postgres_adbc` selects only its
 pinned ADBC driver closure. `duckdb_arrow` runs one limited query in process
 over the Arrow tables that you supply, on DuckDB `2.0.1`, with no connection or
@@ -156,9 +155,9 @@ Linux-only (see [Known limitations](#known-limitations)).
 
 | Route | Selected target and dependencies | Explicit prerequisites | Qualified native evidence | Not claimed |
 | --- | --- | --- | --- | --- |
-| `postgres_rows` | PostgreSQL 18.6; `pyarrow==26.0.1`; the client is built into the wheel (`0.2.3` and earlier connect through `psycopg[binary]`: `3.3.9`, and the published `0.1.10` selects `3.3.5` and `26.0.0`, and `0.1.11` to `0.2.2` select `3.3.8`) | One TCP host, `PostgresAccess`, `PostgresDeploymentPremise`, and SCRAM-SHA-256; TLS `require`, or `verify-full` against a caller-supplied `ca_file`. | Linux x86-64, CPython 3.13.13 with 3.3.5/26.0.0; the new pins passed the maintenance runs listed above. | Windows native execution; another PostgreSQL release, libpq closure or TLS profile (client certificates, revocation lists, `verify-ca`, a system CA store). |
-| `mysql_rows` | MySQL 8.4.12; `pyarrow==26.0.1`; the client is built into the wheel (`0.2.3` and earlier connect through `mysql-connector-python==26.10.0`, and the published `0.1.10` selects PyArrow `26.0.0`) | One TCP host, `MySQLAccess`, `MySQLDeploymentPremise`, and caller-supplied CA with certificate and server-identity verification. | Linux x86-64, CPython 3.13.13 with 26.0.0; the new pin passed the maintenance runs listed above. | Windows native execution; another MySQL release, connector version or provider profile. |
-| `postgres_adbc` | PostgreSQL 18.6; `adbc-driver-postgresql==1.13.0`, whose driver library the ADBC driver manager built into the wheel loads; `pyarrow==26.0.1` (`0.2.3` and earlier also select `adbc-driver-manager==1.13.0`, and the published `0.1.10` selects PyArrow `26.0.0`) | PostgreSQL TCP access, deployment premise, SCRAM profile with the same two TLS profiles as `postgres_rows`, and the selected driver closure. | Linux x86-64, CPython 3.13.13 with 26.0.0; the new pin passed the maintenance runs listed above. | Windows native execution; another ADBC/libpq closure, PostgreSQL release, TLS profile or platform. |
+| `postgres_rows` | PostgreSQL 18.7; `pyarrow==26.0.1`; the client is built into the wheel (`0.2.3` and earlier connect through `psycopg[binary]`: `3.3.9`, and the published `0.1.10` selects `3.3.5` and `26.0.0`, and `0.1.11` to `0.2.2` select `3.3.8`) | One TCP host, `PostgresAccess`, `PostgresDeploymentPremise`, and SCRAM-SHA-256; TLS `require`, or `verify-full` against a caller-supplied `ca_file`. | Linux x86-64, CPython 3.13.13 with 3.3.5/26.0.0; the new pins passed the maintenance runs listed above, on PostgreSQL 18.6; on PostgreSQL 18.7, the receipt [PostgreSQL 18.7](spec/support-matrix-v1.md#feature-and-historical-receipts). | Windows native execution; another PostgreSQL release, libpq closure or TLS profile (client certificates, revocation lists, `verify-ca`, a system CA store). |
+| `mysql_rows` | MySQL 8.4.13; `pyarrow==26.0.1`; the client is built into the wheel (`0.2.3` and earlier connect through `mysql-connector-python==26.10.0`, and the published `0.1.10` selects PyArrow `26.0.0`) | One TCP host, `MySQLAccess`, `MySQLDeploymentPremise`, and caller-supplied CA with certificate and server-identity verification. | Linux x86-64, CPython 3.13.13 with 26.0.0; the new pin passed the maintenance runs listed above, on MySQL 8.4.12; on MySQL 8.4.13, the receipt [MySQL 8.4.13](spec/support-matrix-v1.md#feature-and-historical-receipts). | Windows native execution; another MySQL release, connector version or provider profile. |
+| `postgres_adbc` | PostgreSQL 18.7; `adbc-driver-postgresql==1.13.0`, whose driver library the ADBC driver manager built into the wheel loads; `pyarrow==26.0.1` (`0.2.3` and earlier also select `adbc-driver-manager==1.13.0`, and the published `0.1.10` selects PyArrow `26.0.0`) | PostgreSQL TCP access, deployment premise, SCRAM profile with the same two TLS profiles as `postgres_rows`, and the selected driver closure. | Linux x86-64, CPython 3.13.13 with 26.0.0; the new pin passed the maintenance runs listed above, on PostgreSQL 18.6; on PostgreSQL 18.7, the receipt [PostgreSQL 18.7](spec/support-matrix-v1.md#feature-and-historical-receipts). | Windows native execution; another ADBC/libpq closure, PostgreSQL release, TLS profile or platform. |
 | `duckdb_arrow` | DuckDB `2.0.1` in process, built into the wheel; `pyarrow==26.0.1` (`0.2.3` selects `duckdb==2.0.1` and the published `0.2.2` `duckdb==2.0.0`) | A query compiled with `--dialect duckdb` and `premise=None`. Supply `DuckDBArrowInput(name, table)` or a tuple with one input per key. Use `access=()` for verified table-free VALUES. | Linux x86-64, CPython 3.13.13 with the locked closure: the in-process native matrices of Phase79 S06 for B1, T06 for B2's first tier and U06 for its second tier, every unit accepted on its first attempt on 2026-11-14 (D79.07), 2026-11-16 (PL.47) and 2026-11-18, on `duckdb` `2.0.0`; preregistration v8's run of that matrix on `2.0.1` (every unit accepted on its first attempt on 2026-11-27), these on CPython 3.13.13 and 3.12.13 with the Python route of `0.2.x`; preregistration v10's run of its public sub-cases on `0.2.4`'s native wheel on CPython 3.13.13 (its one unit accepted on its first attempt on 2026-12-09); and the `arrow-ready` cell of natural CI on CPython 3.13 and 3.14. | Any form beyond the [DuckDB Arrow route](spec/duckdb-arrow-route-v1.md); another DuckDB release, Windows, macOS and platforms other than Linux x86-64 with glibc 2.28 or later. |
 | `sqlite_file` | SQLite `3.53.1` with the measured source id and compile options, in process through the wheel's own SQLite; `pyarrow==26.0.1` | A query compiled with `--dialect sqlite` and `premise=None`. Pass `SQLiteFileInput(path)` even for table-free VALUES. Each source must map to a `STRICT` table. | Linux x86-64 under CPython 3.13.13, qualified by the route's native cells ([SQLite project mode](spec/sqlite-project-v1.md#qualification)). | Any other SQLite build or platform, which `execute()` refuses; the library's memory safety on a malformed file; any form beyond [SQLite project mode](spec/sqlite-project-v1.md). |
 
@@ -260,7 +259,7 @@ table active_items:
 ```json
 {
   "format": "pietto.emission-contract.v1",
-  "target": {"family": "postgres", "release": "18.6"},
+  "target": {"family": "postgres", "release": "18.7"},
   "sources": [{
     "selector": {"module": "main.pietto", "kind": "source", "name": "items"},
     "relation": {"namespace": "fixture", "name": "items"},
@@ -2110,7 +2109,7 @@ states every rule; in short:
 
 ### MySQL rows
 
-`mysql_rows` accepts only a query compiled for MySQL 8.4.12 and an explicit
+`mysql_rows` accepts only a query compiled for MySQL 8.4.13 and an explicit
 `MySQLAccess` plus `MySQLDeploymentPremise`. It has no fallback to a PostgreSQL
 route, cursor API or whole-result materializer.
 
@@ -2147,12 +2146,13 @@ route, cursor API or whole-result materializer.
   `internal_tmp_mem_storage_engine` set to `MEMORY` fails as it opens, before
   any source is read, with `PIE-R3999` and the detail `session_context_mismatch`:
   with `MEMORY` tables MySQL 8.4.12 lost rows of a FULL JOIN over a relation
-  that it stores, and no hint sets this variable for an account without
-  `SESSION_VARIABLES_ADMIN` or `SYSTEM_VARIABLES_ADMIN`. The default `TempTable`
-  tables lose such rows too once a table leaves memory, as it does when it
-  outgrows `tmp_table_size` or with `big_tables` on, so Pietto writes a copy of
-  such a relation for each of two reads, and refuses more reads, when it
-  compiles the statement
+  that it stores, 8.4.12 and 8.4.13 can fail with error 1062 where a DISTINCT
+  or GROUP BY meets both zeros of a `Float`, and no hint sets this variable for
+  an account without `SESSION_VARIABLES_ADMIN` or `SYSTEM_VARIABLES_ADMIN`. On
+  8.4.12 the default `TempTable` tables lose such rows too once a table leaves
+  memory, as it does when it outgrows `tmp_table_size` or with `big_tables` on,
+  so Pietto writes a copy of such a relation for each of two reads, and refuses
+  more reads, when it compiles the statement
   ([MySQL relations that a statement reads twice](language.md#mysql-relations-that-a-statement-reads-twice)).
 - **Views and tables as sources.** Each attempt reads `SHOW CREATE VIEW` for
   every source that is a view and every view that such a view reads, and
@@ -2469,7 +2469,7 @@ or a successful semantic check alone establishes none of those premises.
   column by the type of the temporary table that holds it wherever MySQL
   materializes a step, such as DISTINCT, GROUP BY, a set, a window, a join, a
   lateral read or a derived table with LIMIT. The rows route takes the
-  descriptions that MySQL 8.4.12 gives: `TINYINT`, `INT` or `BIGINT` for a
+  descriptions that MySQL 8.4.13 gives: `TINYINT`, `INT` or `BIGINT` for a
   computed `Bool`; `SMALLINT`, `INT` or `BIGINT` for a computed `Int` whose
   compiled range fits; `TEXT` or a longer text type for `Text`, and `CHAR` for
   `Text` computed from `CHAR(n)` columns; and `BLOB` for
@@ -2607,7 +2607,7 @@ or a successful semantic check alone establishes none of those premises.
   cleanup facts. A deadline and server-side statement limit remain separate, and
   neither bounds a server or network that stops responding.
 - The real-database witness of the PostgreSQL routes uses CPython 3.13.13 on
-  Linux x86-64 and PostgreSQL 18.6 with TLS, channel binding and
+  Linux x86-64 and PostgreSQL 18.7 with TLS, channel binding and
   SCRAM-SHA-256, with and without `ca_file` on both routes, and the loopback
   `sslmode="disable"` case; other interpreters, platforms, server
   versions and setups are not covered by it.

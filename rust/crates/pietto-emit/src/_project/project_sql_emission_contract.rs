@@ -85,7 +85,10 @@ pub const MAX_NODES: i64 = 32768;
 pub const MAX_PARAMETERS: i64 = 65535;
 
 /// py: `_project/project_sql_emission_contract.py:41`
-pub const RELEASES: &[(&str, &str)] = &[("postgres", "18.6"), ("mysql", "8.4.12")];
+pub const RELEASES: &[(&str, &str)] = &[
+    ("postgres", pietto_observe::postgres_release!()),
+    ("mysql", pietto_observe::mysql_release!()),
+];
 
 /// py: `_project/project_sql_emission_contract.py:42`
 pub const CODES: &[(&str, &str)] = &[

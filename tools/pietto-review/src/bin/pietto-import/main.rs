@@ -48,8 +48,8 @@ fn field(v: &Value) -> R<&str> {
 fn sources(text: &str, dialect: &str) -> R<Vec<Source>> {
     let c = input::parse(text.as_bytes())?;
     let release = match dialect {
-        "postgres" => "18.6",
-        "mysql" => "8.4.12",
+        "postgres" => "18.7",
+        "mysql" => "8.4.13",
         "sqlite" => "3.53.1",
         "duckdb" => "2.0.1",
         _ => return Err("sql_dialect"),

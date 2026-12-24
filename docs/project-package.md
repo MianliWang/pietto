@@ -1392,8 +1392,8 @@ for selectors, SQL literal limits and an example.
 
 ### Emission contract values
 
-The contract `target` is `{"family": "postgres", "release": "18.6"}`,
-`{"family": "mysql", "release": "8.4.12"}`,
+The contract `target` is `{"family": "postgres", "release": "18.7"}`,
+`{"family": "mysql", "release": "8.4.13"}`,
 `{"family": "duckdb", "release": "2.0.1"}` or
 `{"family": "sqlite", "release": "3.53.1"}`. Its family must equal `--dialect`,
 or the command fails with `emission_contract_schema`; another release is
@@ -1560,7 +1560,7 @@ in that order. The contract maps them to `item_id` and `item_label`.
 ```json
 {
   "format": "pietto.emission-contract.v1",
-  "target": {"family": "mysql", "release": "8.4.12"},
+  "target": {"family": "mysql", "release": "8.4.13"},
   "sources": [{
     "selector": {"module": "main.pietto", "kind": "source", "name": "items"},
     "relation": {"namespace": "fixture", "name": "items"},
@@ -2122,8 +2122,8 @@ direct keys. Every comparison, `in` and `not in` of `Float` values
 emits on both dialects; MySQL compares the sums of its operands with zero where
 it may look one of them up in a temporary table, and the column otherwise
 ([Float values](language.md#mysql-float-equality)).
-On MySQL 8.4.12, DISTINCT, GROUP BY and UNION DISTINCT kept
-`-0.0` and `0.0` apart beside a `VARCHAR(1000)` or wider key, and INTERSECT and
+On MySQL 8.4.12 and 8.4.13, DISTINCT, GROUP BY and UNION DISTINCT kept
+`-0.0` and `0.0` apart beside a `VARCHAR(1000)` key, and INTERSECT and
 EXCEPT compared them as different values. So a Float
 [key](language.md#mysql-float-keys) and a Float
 [set](language.md#mysql-float-sets) are grouped by `x + 0e0`, one key

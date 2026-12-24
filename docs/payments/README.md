@@ -10,8 +10,8 @@ missing amount. Keep both files unchanged. Choose one module that exports
 
 | Target | Binding | Physical input | Contract |
 | --- | --- | --- | --- |
-| PostgreSQL | [postgres](postgres/binding.pietto) | `app.payments` with signed `bigint` columns | [18.6](postgres/contract.json) |
-| MySQL | [mysql](mysql/binding.pietto) | `app.payments` with signed `bigint` columns | [8.4.12](mysql/contract.json) |
+| PostgreSQL | [postgres](postgres/binding.pietto) | `app.payments` with signed `bigint` columns | [18.7](postgres/contract.json) |
+| MySQL | [mysql](mysql/binding.pietto) | `app.payments` with signed `bigint` columns | [8.4.13](mysql/contract.json) |
 | DuckDB | [duckdb](duckdb/binding.pietto) | Arrow input named `payments` with signed 64-bit columns | [2.0.1](duckdb/contract.json) |
 | SQLite | [sqlite](sqlite/binding.pietto) | `main.payments` with integer storage | [3.53.1](sqlite/contract.json) |
 

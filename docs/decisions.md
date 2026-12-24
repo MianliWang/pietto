@@ -4045,3 +4045,34 @@ in the same way.
   end of the relation. Each is right too, but MySQL then builds the whole relation
   for one key: 14.3 s in place of 1 ms over 500,000 rows. `x <=> y AND x IS NOT NULL`
   reads `x` twice for nothing more.
+
+
+## The accepted server releases, 2026-12-23
+
+The owner approved two recommendations of 2026-12-23. V5-8: PostgreSQL 18.7
+replaces 18.6 as the one release that Pietto accepts. V5-11: MySQL 8.4.13.1
+replaces 8.4.12; that server calls itself 8.4.13, and so does a contract.
+
+- One release of each is accepted, not a set. A contract that names 18.6 or
+  8.4.12 is BLOCKED with `target_release_mismatch`, and every PostgreSQL and
+  MySQL route refuses a server of the old release before a statement of the user
+  runs.
+- PostgreSQL moves for two faults that 18.7 repairs. With 18.6 the SQL that
+  Pietto emits could return wrong rows for three outer JOINs with a constant
+  test, and for a JOIN of a table with itself on a unique key. Pietto does not
+  work around them, for a server of 18.7 needs no such SQL, so the SQL text stays
+  as it was.
+- The refusal of `first_value`, `last_value` and `nth_value` with EXCLUDE TIES
+  stays: 18.7 reads them as 18.6 does.
+- MySQL moves with it, so that one validation covers both. No statement that was
+  right on 8.4.12 was wrong on 8.4.13.1. Every form of SQL that avoids a fault of
+  MySQL stays: 8.4.13.1 repairs one of them in part, the lost rows of a second
+  read of a stored relation, and a copy for each of two reads is right on both.
+- A move needs what the policy's section
+  [Target releases and pins](spec/compatibility-policy-v1.md#target-releases-and-pins)
+  lists, run on the new release. The support matrix says for each receipt which
+  release it ran on.
+
+This replaces PL.101 (2), "only add, never replace", and the rule of that
+section which followed from it. V5-11 also overtakes the last line of V5-8, by
+which MySQL stayed at 8.4.12. Their text stays as it was written.

@@ -539,7 +539,7 @@ def _contract(
     """The physical columns of `orders`, one of them not mapped; `customers` is left out."""
     return {
         "format": "pietto.emission-contract.v1",
-        "target": {"family": "postgres", "release": "18.6"},
+        "target": {"family": "postgres", "release": "18.7"},
         "sources": [
             {
                 "selector": {"module": module, "kind": "source", "name": "orders"},

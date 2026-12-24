@@ -22,7 +22,7 @@ def report():
         "otel_unselected": native.CP312_WRAPT,
         "identity": {
             "interpreter": ["CPython", "3.13.13", "Linux"],
-            "server": "8.4.12",
+            "server": "8.4.13",
             "wheel_sha256": origin,
             "origins": {"pietto": origin},
             "drivers": {"pyarrow": "26.0.1"},

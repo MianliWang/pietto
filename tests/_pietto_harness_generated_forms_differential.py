@@ -3,7 +3,7 @@
 For a seed of the narrow profile of tests/_pietto_harness_generated_forms.py,
 whose forms PostgreSQL and MySQL projects both open, ``rows`` draws the rows of
 the sources ``t`` and ``u`` within the emission contract's domains. The
-campaign loads them into one owned PostgreSQL 18.6 and one owned MySQL 8.4.12
+campaign loads them into one owned PostgreSQL 18.7 and one owned MySQL 8.4.13
 container, compiles the case with ``compile_query`` for each target and runs
 it through the public ``execute()`` on ``postgres_rows`` and ``mysql_rows``.
 ``compare`` then holds each public result to the generator's oracle, its

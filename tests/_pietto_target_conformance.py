@@ -166,15 +166,15 @@ def load_pins(path: Path) -> tuple[dict[str, Any], str]:
     expected = {
         "postgres": (
             "docker.io/library/postgres",
-            "18.6-bookworm",
-            "18.6",
-            "18.6-1.pgdg12+2",
+            "18.7-bookworm",
+            "18.7",
+            "18.7-1.pgdg12+5",
         ),
         "mysql": (
             "container-registry.oracle.com/mysql/community-server",
-            "8.4.12",
-            "8.4.12",
-            "8.4.12",
+            "8.4.13.1",
+            "8.4.13",
+            "8.4.13.1",
         ),
     }
     for target, pin in value["targets"].items():
@@ -901,9 +901,9 @@ def verify_environment(value: dict[str, Any], target: str, pin: dict[str, Any]) 
         raise ValueError("environment correspondence mismatch")
     if target == "postgres":
         if (
-            values[0].split()[0] != "18.6"
-            or values[1] != "180006"
-            or not values[2].startswith("PostgreSQL 18.6 ")
+            values[0].split()[0] != "18.7"
+            or values[1] != "180007"
+            or not values[2].startswith("PostgreSQL 18.7 ")
             or pin["package_version"] not in values[2]
             or values[3:7] != ["UTF8", "UTF8", "UTC", "10s"]
             or values[7] != "pietto_manager"
@@ -913,7 +913,7 @@ def verify_environment(value: dict[str, Any], target: str, pin: dict[str, Any]) 
     elif (
         values[:6]
         != [
-            "8.4.12",
+            "8.4.13",
             "MySQL Community Server - GPL",
             "x86_64",
             "Linux",

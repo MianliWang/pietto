@@ -14,8 +14,8 @@ CONNECTORS = {
     "sqlite": 'sqlite.table("t")',
 }
 RELEASES = {
-    "postgres": "18.6",
-    "mysql": "8.4.12",
+    "postgres": "18.7",
+    "mysql": "8.4.13",
     "duckdb": "2.0.1",
     "sqlite": "3.53.1",
 }

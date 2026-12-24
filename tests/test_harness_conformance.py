@@ -263,6 +263,55 @@ def test_the_bundle_masks_hide_only_a_well_formed_bundle(
     assert fields(stdout, stderr={"bytes": 0, "sha256": "0" * 64}) == [*whole, None]
 
 
+@pytest.mark.parametrize("server", range(2), ids=("postgres", "mysql"))
+def test_the_two_releases_of_a_server_change_places_and_nothing_else(server) -> None:
+    """The exchange takes no other text: not another release, not a digit more, not the same
+    digits of a value, and nothing of an engine whose release did not move."""
+
+    old, new = compare._MOVED[server]
+    family, product = ((b"postgres", b"PostgreSQL"), (b"mysql", b"MySQL"))[server]
+    for text in (
+        b'{"target": {"family": "duckdb", "release": "2.0.1"}}',
+        b'{"release": "%b5"}' % old,
+        b'{"release": "1%b"}' % old,
+        b'{"version": "%b"}' % old,
+        b'where price > %b or note == "%b"' % (old, old),
+        b'the reviewed duckdb release is "2.0.1"',
+        b"%b %b0, %b %b" % (product, old, product, old[:-3]),
+    ):
+        assert compare.read_release(text) == compare.printed_release(text) == text
+    for text in (
+        b'{"release": "%b"}',
+        b'"{\\"release\\":\\"%b\\"}"',
+        b"the reviewed " + family + b' release is "%b"',
+        b"Query(dialect='" + family + b"', release='%b')",
+        b"target: " + family + b" %b\n",
+        b"step.4.repr %d\n'%%b'\n" % (len(old) + 2),
+        b"use " + product + b" %b",
+    ):
+        assert compare.printed_release(text % new) == text % old
+        assert compare.printed_release(text % old) == text % new
+
+
+def test_a_cell_equals_its_stored_outcome_through_the_exchange_alone(
+    cells, tmp_path
+) -> None:
+    """A PostgreSQL cell; every MySQL cell with SQL has a row of the register."""
+
+    (old, new), *_ = compare._MOVED
+    ident = next(i for i in cells.ids if i.startswith("project.emit.postgres::text::"))
+    want = cells.index[ident]["stdout"]["sha256"]
+    current, blobs = run.run_cell(cells, sys.executable, ident, tmp_path / "w")
+    assert current["stdout"]["sha256"] == want
+    printed = compare.printed_release(blobs[want])  # as Pietto printed it
+    assert printed.count(new) > blobs[want].count(new)
+    named = b"target: postgres " + new
+    assert named in printed
+    for wrong in (old, b"18.8", b"18.77", b"17.7"):
+        damaged = printed.replace(named, b"target: postgres " + wrong)
+        assert compare.sha(compare.printed_release(damaged)) != want, wrong
+
+
 def _one_finding(cells, register, all_ids, ident: str) -> dict:
     record = cells.index[ident]
     damaged = {**record, "stdout": {**record["stdout"], "sha256": "0" * 64}}

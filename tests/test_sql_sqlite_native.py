@@ -4520,7 +4520,7 @@ def _order_avgs(values: Sequence[object]) -> list[list[str]]:
 
 
 def _pg_contract(fixture: str) -> dict[str, Any]:
-    """A fixture's PostgreSQL 18.6 contract (R1): its SQLite contract entry
+    """A fixture's PostgreSQL 18.7 contract (R1): its SQLite contract entry
     with each storage and text domain restated for PostgreSQL, in schema
     `public`; selector, names, nullability, ranges and premises unchanged."""
 
@@ -4528,7 +4528,7 @@ def _pg_contract(fixture: str) -> dict[str, Any]:
 
 
 def _pg_join_contract(fixture: str) -> dict[str, Any]:
-    """A JOIN fixture's PostgreSQL 18.6 contract (R3): R1's rule on each of
+    """A JOIN fixture's PostgreSQL 18.7 contract (R3): R1's rule on each of
     its two sources."""
 
     return _pg_document(*_join_sources(fixture))
@@ -4553,7 +4553,7 @@ def _pg_document(*entries: dict[str, Any]) -> dict[str, Any]:
     )
     return {
         "format": "pietto.emission-contract.v1",
-        "target": {"family": "postgres", "release": "18.6"},
+        "target": {"family": "postgres", "release": "18.7"},
         "sources": list(entries),
         "environment": [project_files.statement(*item) for item in settings],
     }
@@ -4623,7 +4623,10 @@ def _pg_bind(
             continue
         contract = contract_of(cell.fixture)
         if cell.fixture in replay["fixtures"]:
-            assert replay["fixtures"][cell.fixture]["postgres_contract"] == contract
+            # The replays were captured on 18.6, the release accepted then; all else is equal.
+            captured = {"family": "postgres", "release": "18.6"}
+            saved = replay["fixtures"][cell.fixture]["postgres_contract"]
+            assert saved == {**contract, "target": captured}
         program = cell.program.replace('sqlite.table("', 'postgres.table("')
         root = project_files.write(tmp_path / str(index), program, contract, "")
         status, document = _compile(root, "postgres")

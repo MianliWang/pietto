@@ -235,7 +235,7 @@ def _bikes_contract(module: str, family: str) -> str:
     for source in contract["sources"]:
         source["selector"]["module"] = module
     if family == "mysql":
-        contract["target"] = {"family": "mysql", "release": "8.4.12"}
+        contract["target"] = {"family": "mysql", "release": "8.4.13"}
         for source in contract["sources"]:
             for field in source["fields"]:
                 rep = field["representation"]

@@ -610,7 +610,7 @@ def emission_contract(target: str, module: str = "main.pietto") -> str:
             "format": "pietto.emission-contract.v1",
             "target": {
                 "family": target,
-                "release": "18.6" if target == "postgres" else "8.4.12",
+                "release": "18.7" if target == "postgres" else "8.4.13",
             },
             "sources": [
                 source("rows", (("id", False), ("other", True))),

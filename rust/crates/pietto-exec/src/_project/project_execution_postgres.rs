@@ -1106,7 +1106,7 @@ impl PostgresExecution {
             "on",
         ];
         let digits = |value: &Native| matches!(value, Native::Str(s) if s.as_str().is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())));
-        if !matches!(&context[0], Native::Int(n) if int(n) == Some(180_006))
+        if !matches!(&context[0], Native::Int(n) if int(n) == Some(pietto_emit::release::POSTGRES_VERSION_NUM))
             || !text(&context[1], &access.database)
             || !text(&context[2], &access.user)
             || !text(&context[3], &access.user)
@@ -2094,7 +2094,7 @@ impl PostgresExecution {
     }
 }
 
-/// `connection.info.server_version`: libpq's integer of `server_version` (`180006` for 18.6).
+/// `connection.info.server_version`: libpq's integer of `server_version` (`180007` for 18.7).
 fn server_version(connection: &Connection) -> Option<i64> {
     let text = connection.parameter_status("server_version")?;
     let mut parts = (text.split(|c: char| !c.is_ascii_digit())).filter(|p| !p.is_empty());
@@ -2105,7 +2105,7 @@ fn server_version(connection: &Connection) -> Option<i64> {
     Some(major * 10000 + minor)
 }
 
-/// `family * 10000 + minor` of the artifact's `release` ("18.6").
+/// `family * 10000 + minor` of the artifact's `release` ("18.7").
 fn release_version(release: &str) -> Result<i64, OwnerError> {
     // Python's `map(int, release.split("."))` unpacked into two names.
     let parts: Vec<&str> = release.split('.').collect();

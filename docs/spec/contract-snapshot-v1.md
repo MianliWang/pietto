@@ -376,4 +376,8 @@ own kinds, `emission_contract_read`, `emission_contract_schema` and
 `--write`, and `snapshot_format_mismatch`, `snapshot_dialect_mismatch`,
 `snapshot_limit_exceeded`, `draft_input_not_admitted`, `draft_input_mismatch`
 and `draft_relation_conflict`. A project that does not check prints its
-diagnostics. Both cases exit 2.
+diagnostics. Both cases exit 2. A contract that names another release than the
+[accepted one](support-matrix-v1.md#targets-and-accepted-releases) is
+`emission_contract_schema`: change its `release` first. Neither command
+compares the server version in a snapshot with the accepted release, so take
+the snapshot from a server of that release.

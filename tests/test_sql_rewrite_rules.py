@@ -1,12 +1,12 @@
 """Rules R1 and R3 of rewrite rule set v1 (docs/language.md, Rewrite rules).
 
-With ``rewrite_rules="v1"`` a PostgreSQL 18.6 emission writes each top-level
+With ``rewrite_rules="v1"`` a PostgreSQL 18.7 emission writes each top-level
 WHERE ``x not in r`` whose premises hold as R1's guarded NOT EXISTS reads of
 ``r``'s block, and each ``select distinct`` whose input a key makes distinct
 in every database state as R3's plain SELECT, and keeps every other site and
 every other statement as ``off`` writes it, byte for byte. The bag/NULL
 oracle's lemmas are tests/test_repo_relational_algebra.py's; the PostgreSQL
-18.6 on/off differential is tests/_pietto_harness_rewrite_differential.py's.
+18.7 on/off differential is tests/_pietto_harness_rewrite_differential.py's.
 """
 
 from __future__ import annotations

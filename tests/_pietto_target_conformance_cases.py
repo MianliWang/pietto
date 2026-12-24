@@ -1902,7 +1902,7 @@ def parameter_expectation(target, variant):
 def fixed_metadata(target, *, named):
     tags = emission.FIXED_NAMED_TAGS if named else emission.FIXED_TAGS
     # Every Text anchor result, empty or not and whichever literal policy
-    # produced it, is VAR_STRING on the pinned MySQL 8.4.12; the CAST target
+    # produced it, is VAR_STRING on the pinned MySQL 8.4.13; the CAST target
     # spelling is not the protocol result type.
     mapping = (
         {"Bool": 16, "Int": 20, "Float": 701, "Text": 25}

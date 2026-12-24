@@ -192,7 +192,7 @@ def test_project_default_json_preserve_is_the_installed_api_artifact(
     }
     assert document["target"] == {
         "family": target,
-        "release": "18.6" if target == "postgres" else "8.4.12",
+        "release": "18.7" if target == "postgres" else "8.4.13",
         "environment": json.loads(item["contract"])["environment"],
     }
     # Explicit spellings, option order and `--` select the same document.
@@ -649,7 +649,7 @@ REWRITES_REFUSED = "rewrite_rules_not_admitted"
 def refused_rewrites_hint(target: str) -> str:
     return (
         f"{target} emission takes --rewrite-rules off only;"
-        " rewrite rules are reviewed for PostgreSQL 18.6"
+        " rewrite rules are reviewed for PostgreSQL 18.7"
     )
 
 
@@ -1401,7 +1401,7 @@ def test_strict_contract_input_and_target_agreement(
         item["contract"].encode().replace(b'"scan"', '"scán"'.encode("latin-1")),
         encoded({**contract, "extra": 1}),
         encoded({k: v for k, v in contract.items() if k != "environment"}),
-        encoded({**contract, "target": {"family": target, "release": " 18.6"}}),
+        encoded({**contract, "target": {"family": target, "release": " 18.7"}}),
     ):
         code, out, err = with_bytes(data)
         assert (code, err) == (2, ""), data[:40]
@@ -2290,7 +2290,7 @@ def _reasons_contract(**changes: Any) -> dict[str, Any]:
     }
     contract: dict[str, Any] = {
         "format": "pietto.emission-contract.v1",
-        "target": {"family": "postgres", "release": "18.6"},
+        "target": {"family": "postgres", "release": "18.7"},
         "sources": [
             {
                 "selector": {
@@ -2445,7 +2445,7 @@ def test_blockers_name_their_own_reason_place_and_remedy(tmp_path: Path) -> None
         1,
         "pietto.sql-emission.v1 BLOCKED\n"
         "blocker PIE-B1003 UNSUPPORTED_RULE: target_release_mismatch\n"
-        '  hint: the reviewed postgres release is "18.6"\n'
+        '  hint: the reviewed postgres release is "18.7"\n'
         "blocker PIE-B1004 MISSING_EVIDENCE: client_encoding_premise_missing\n"
         '  hint: add {"key":"client_encoding","scope":"statement","value":"UTF8"}'
         ' to "environment"\n',

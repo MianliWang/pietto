@@ -17,7 +17,7 @@ pietto export-cube --project ROOT --emission-contract FILE
                    [--module MODULE] [--kind {source,table,query}] [--name NAME]
 ```
 
-The PostgreSQL 18.6 contract is read as for
+The PostgreSQL 18.7 contract is read as for
 [project emission](project-cli-json-v2.md#project-invocation). For example,
 to export only a query named `recent_orders`, run
 

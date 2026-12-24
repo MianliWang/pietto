@@ -13,10 +13,16 @@ workspace = true
 
 [features]
 forge-counters = []
+# Test builds keep the server releases of 0.2.3 (`release`), which its recorded fixtures name.
+forge-release = []
 
 [dependencies]
 indexmap = "=2.14.2"
 pyvalue = { path = "../pyvalue" }
+
+[dev-dependencies]
+# Test builds name the server releases of 0.2.3 (`pietto_observe::release`).
+pietto-observe = { path = ".", features = ["forge-release"] }
 
 [[test]]
 name = "integration"

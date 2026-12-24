@@ -204,5 +204,5 @@ no wheel. `sqlparser`, which they share with `pietto contract draft`, is:
 | Provenance records and short signature fragments of pgvector, pg_trgm, ltree and PostGIS | `docs/spec/phase57-*.md`, `tests/test_project_extension_*.py`, `tests/test_semantic_extension_catalog.py` | pgvector v0.8.6; PostgreSQL REL_18_6; PostGIS 3.6.4 | `LICENSES/pgvector-0.8.6.txt`, `LICENSES/PostgreSQL-18.6.txt`, `LICENSES/PostGIS-3.6.4-LICENSE.txt`, `LICENSES/PostGIS-3.6.4-COPYING.txt` |
 
 Container images and drivers that tests pull at run time (for example
-`postgres:18.6-bookworm` and the MySQL 8.4.12 community server image) are
+`postgres:18.7-bookworm` and the MySQL 8.4.13 community server image) are
 referenced by digest only and are not part of any Pietto distribution.

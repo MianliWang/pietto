@@ -1055,6 +1055,7 @@ dependencies = [
  "pietto-ir",
  "pietto-lsp",
  "pietto-metadata",
+ "pietto-observe",
  "pietto-package",
  "pietto-project",
  "pietto-project-base",
@@ -1280,6 +1281,7 @@ dependencies = [
  "pietto-emit",
  "pietto-exec",
  "pietto-jobs",
+ "pietto-observe",
  "pietto-plan",
  "pietto-project-base",
  "pietto-project-core",
@@ -1351,6 +1353,7 @@ name = "pietto-observe"
 version = "0.0.0"
 dependencies = [
  "indexmap",
+ "pietto-observe",
  "pyvalue",
 ]
 

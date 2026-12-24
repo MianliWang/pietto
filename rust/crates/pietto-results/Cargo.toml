@@ -33,6 +33,8 @@ pyvalue = { path = "../pyvalue" }
 
 
 [dev-dependencies]
+# Test builds name the server releases of 0.2.3 (`pietto_observe::release`).
+pietto-observe = { path = "../pietto-observe", features = ["forge-release"] }
 # The recorded compiled descriptions of the fixtures (`recorded_payload`).
 pietto-project-base = { path = "../pietto-project-base", features = ["forge-records"] }
 # `_rebatch`'s concatenation in the interop test (already in the lock through arrow-ipc).

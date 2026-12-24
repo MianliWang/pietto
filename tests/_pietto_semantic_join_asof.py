@@ -166,7 +166,7 @@ def project_contract(target: str = "postgres") -> str:
     return json.dumps(
         {
             "format": "pietto.emission-contract.v1",
-            "target": {"family": target, "release": "18.6" if pg else "8.4.12"},
+            "target": {"family": target, "release": "18.7" if pg else "8.4.13"},
             "sources": [
                 {
                     "selector": {"module": "main.pietto", "kind": "source", "name": n},

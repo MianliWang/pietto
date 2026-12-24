@@ -212,8 +212,8 @@ identifies the database or namespace. No server is contacted to check it.
 
 | Command | Contract release | Argument | Physical input in SQL |
 | --- | --- | --- | --- |
-| `postgres` | 18.6 | Database name | `schema.table` or `database.schema.table` with matching database |
-| `mysql` | 8.4.12 | Database name | `database.table` |
+| `postgres` | 18.7 | Database name | `schema.table` or `database.schema.table` with matching database |
+| `mysql` | 8.4.13 | Database name | `database.table` |
 | `duckdb` | 2.0.1 | `arrow` | Bare registration name |
 | `sqlite` | 3.53.1 | `main` | `main.table` |
 

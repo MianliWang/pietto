@@ -890,7 +890,7 @@ def refused(
         "format": "pietto.emission-contract.v1",
         "target": {
             "family": target,
-            "release": ("18.6", "8.4.12", "2.0.1", "3.53.1")[at],
+            "release": ("18.7", "8.4.13", "2.0.1", "3.53.1")[at],
         },
         "sources": sources,
         "environment": [

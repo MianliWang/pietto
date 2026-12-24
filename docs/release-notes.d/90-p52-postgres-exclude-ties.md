@@ -1,6 +1,6 @@
 ### Refuse the EXCLUDE TIES frames that PostgreSQL misreads
 
-PostgreSQL 18.6 reads `first_value`, `last_value` and `nth_value` with
+PostgreSQL 18.6 and 18.7 read `first_value`, `last_value` and `nth_value` with
 `exclude ties` as if the current row were in the frame. Over a `rows` frame
 that leaves it out, such as `rows between 1 following and unbounded following
 exclude ties`, a query passed `check`, emitted SQL and returned NULL or the

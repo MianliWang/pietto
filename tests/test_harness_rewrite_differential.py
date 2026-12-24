@@ -1,7 +1,7 @@
 """The rewrite rule set's on/off differential: its cases, SQL and comparison.
 
 The campaign of tests/_pietto_harness_rewrite_differential.py runs only
-explicitly, under ``engine-slot postgres``, against an owned PostgreSQL 18.6
+explicitly, under ``engine-slot postgres``, against an owned PostgreSQL 18.7
 container. These tests open no database and need no Docker: they keep the
 registered cases inside the contract's domain, check that each one compiles
 under both rule sets with its rule's form only under ``v1`` (each profile

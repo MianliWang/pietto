@@ -567,7 +567,7 @@ def verify(report):
                 )
             resource = report["resources"][target]
             require(
-                ("18.6" if target == "postgres" else "8.4.12")
+                ("18.7" if target == "postgres" else "8.4.13")
                 in resource["server_version"][0][0],
                 "actual pinned source server version",
             )

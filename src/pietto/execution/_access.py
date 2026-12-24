@@ -20,7 +20,7 @@ __all__ = [
 
 @dataclass(frozen=True, slots=True, eq=False)
 class PostgresAccess:
-    """Explicit connection input for one PostgreSQL 18.6 server.
+    """Explicit connection input for one PostgreSQL 18.7 server.
 
     ``host`` is one TCP host name or IP address: a Unix-socket directory
     (leading ``/``), an abstract socket (leading ``@``) or a host list (a
@@ -105,7 +105,7 @@ class PostgresDeploymentPremise:
 
 @dataclass(frozen=True, slots=True, eq=False)
 class MySQLAccess:
-    """Explicit connection input for one MySQL 8.4.12 server.
+    """Explicit connection input for one MySQL 8.4.13 server.
 
     ``host`` is one TCP host name or IP address. Unix-socket and host-list
     forms are refused. ``ca_file`` is the explicit trust anchor; Pietto always

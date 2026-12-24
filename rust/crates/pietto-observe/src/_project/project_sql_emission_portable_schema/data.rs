@@ -131,7 +131,7 @@ pub const RULES: &[&str] = &["R01", "R02", "R03", "R04", "R05", "R06", "R07", "R
 
 pub const TAGS: &[&str] = &["Bool", "Int", "Float", "Text", "Decimal", "Date", "Timestamp", "UUID"];
 
-pub const FAMILIES: &[(&str, &str)] = &[("postgres", "18.6"), ("mysql", "8.4.12")];
+pub const FAMILIES: &[(&str, &str)] = &[("postgres", crate::postgres_release!()), ("mysql", crate::mysql_release!())];
 
 pub const QUOTES: &[(&str, &str)] = &[("postgres", "\""), ("mysql", "`")];
 

@@ -35,6 +35,8 @@ pietto-diag = { path = "../pietto-diag" }
 pyvalue = { path = "../pyvalue" }
 
 [dev-dependencies]
+# Test builds name the server releases of 0.2.3 (`pietto_observe::release`).
+pietto-observe = { path = "../pietto-observe", features = ["forge-release"] }
 pietto-project = { path = "../pietto-project", features = ["forge-counters"] }
 # The completed builder's call counter (lane l5fp-pcore1's CLI forge rows).
 pietto-project-core = { path = "../pietto-project-core", features = ["forge-counters"] }

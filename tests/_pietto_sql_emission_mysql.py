@@ -108,7 +108,7 @@ class _Mysql(_State):
         """The CTEs that MySQL would run once per row of an outer JOIN, a test or a let that
         reads them while their SQL holds an outer JOIN and another JOIN, semijoins among
         them, or an antijoin and a JOIN, once MySQL has merged each CTE that it can and
-        that keeps no LIMIT: MySQL 8.4.12 returns wrong rows there. In the order of the
+        that keeps no LIMIT: MySQL 8.4.12 and 8.4.13 return wrong rows there. In the order of the
         WITH list; the JOINs of one that is found run once, so they count in no later
         one."""
 
@@ -358,9 +358,9 @@ class _Mysql(_State):
         through two copies of its SQL: a read through a merged CTE counts once for each read
         of it, and a copy is a read where it stands. A copied CTE is a UNION, a set read as
         groups or holds no parameter, and nothing reads it by name. MySQL 8.4.12 loses
-        rows of a second read of such a table once it leaves memory; it computes each copy
-        apart, as it computes each read of a relation that it merges: one that stays
-        ``apart`` from a LATERAL table is copied for each of up to 61 reads."""
+        rows of a second read of such a table once it leaves memory, 8.4.13 does not; both
+        compute each copy apart, as they compute each read of a relation that they merge:
+        one that stays ``apart`` from a LATERAL table is copied for each of up to 61 reads."""
 
         def stored(name):
             body = self.row_ctes[name]

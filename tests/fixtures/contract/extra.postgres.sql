@@ -1,4 +1,4 @@
--- The relations of snapshot.postgres.json outside the schema public, for PostgreSQL 18.6.
+-- The relations of snapshot.postgres.json outside the schema public, for PostgreSQL 18.7.
 CREATE SCHEMA extra;
 CREATE TABLE extra.edge (
   id bigint PRIMARY KEY,

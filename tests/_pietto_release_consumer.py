@@ -62,7 +62,7 @@ FLOAT = {"kind": "finite_float", "format": "binary64"}
 TARGETS = {
     "postgres": (
         'postgres.table("fixture.items")',
-        {"family": "postgres", "release": "18.6"},
+        {"family": "postgres", "release": "18.7"},
         {"namespace": "fixture", "name": "items"},
         "relation_rows",
         ("pg_int8", "pg_text", "pg_int8", "pg_float8"),

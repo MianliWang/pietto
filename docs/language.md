@@ -1480,8 +1480,8 @@ GROUP BY, DISTINCT and PARTITION BY over a Float keep the target's own clause
 on PostgreSQL, DuckDB and SQLite, which puts `-0.0` and `0.0` in one group and
 shows one member's sign as the key.
 
-<a id="mysql-float-keys"></a>**MySQL's `Float` keys.** MySQL 8.4.12 can keep
-`-0.0` and `0.0` apart in an internal temporary table: beside a
+<a id="mysql-float-keys"></a>**MySQL's `Float` keys.** MySQL 8.4.12
+and 8.4.13 can keep `-0.0` and `0.0` apart in an internal temporary table: beside a
 `VARCHAR(1000)` or wider key, and in a session that sets
 `internal_tmp_mem_storage_engine` to `MEMORY`, which is not the default. So the
 MySQL SQL of both modes gives such a table one zero:
@@ -1555,8 +1555,8 @@ keeps its column. Any other ordering comparison finds nothing by its bits and
 keeps the column.
 
 <a id="a-float-equality-that-mysql-answers-from-an-index"></a>**A `Float` equality
-that MySQL answers from an index.** MySQL 8.4.12 keeps `-0.0` and `0.0` as two keys of an index. Where it reads an
-index backwards for an ORDER BY, or looks a MIN or a MAX up in one, an equality
+that MySQL answers from an index.** MySQL 8.4.12 and 8.4.13 keep `-0.0` and `0.0` as two keys of an index. Where
+they read an index backwards for an ORDER BY, or look a MIN or a MAX up in one, an equality
 with one zero misses rows that hold the other zero, without an error. In a
 statement with an `order by`, a `min` or a `max`, in any of its relations, both modes
 therefore write a test that a `Float` equals a value which can be zero in another way
@@ -3113,6 +3113,7 @@ plan. They matter only where a session or the server turns one off, as MySQL
 
 - With `derived_merge=off` MySQL stores every relation, and a statement that
   reads one twice loses rows: 56,431 rows instead of 76,286 on one large set.
+  MySQL 8.4.13 gave all of them.
 - With `firstmatch=off` it gives wrong rows for a `NOT EXISTS` condition that it
   plans as a semijoin.
 
@@ -3181,8 +3182,8 @@ check.
 
 ### MySQL relations with an outer JOIN and another JOIN
 
-MySQL 8.4.12 can return wrong rows, without an error, where it runs the JOINs of
-a relation again for each row of the relation that reads it. When the JOINs
+MySQL 8.4.12 and 8.4.13 can return wrong rows, without an error, where they run
+the JOINs of a relation again for each row of the relation that reads it. When the JOINs
 hold an outer JOIN, or a `not any(...)` or `not in` filter, which MySQL runs as an
 antijoin, and at least one other JOIN, the first row of a run can be the last one
 of the run before, so rows are repeated or lost. Here one of two people, of a
@@ -3254,9 +3255,9 @@ JOIN prevented the wrong rows in all measurements, but another index did not.
 
 ### MySQL JOINs beside a LATERAL table
 
-MySQL 8.4.12 can return wrong rows, without an error, where a statement JOINs
-tables beside a LATERAL table that it does not merge, which is each one whose SQL
-ends in a `LIMIT`:
+MySQL 8.4.12 and 8.4.13 can return wrong rows, without an error, where a
+statement JOINs tables beside a LATERAL table that they do not merge, which is
+each one whose SQL ends in a `LIMIT`:
 
 - a joined `let` with `capture` lines and a `limit`;
 - a joined `let` with `capture` lines and no limit that Pietto ends in
@@ -3369,7 +3370,7 @@ A second declaration under another name is a relation of its own.
 
 ### MySQL equalities over the rows of an outer JOIN
 
-MySQL 8.4.12 can lose a condition of an outer JOIN, and returns rows that the JOIN
+MySQL 8.4.12 and 8.4.13 can lose a condition of an outer JOIN, and return rows that the JOIN
 does not hold, without an error, where a reader compares two columns of the
 relation by equality: one of the side whose row may be missing, and one from
 outside that side. This query asks for the tickets of each team's lead, once for
@@ -3455,8 +3456,11 @@ grouping, DISTINCT, a limit or windows, a set operation, `values` or an output
 with an `any` that reads, or stands beside, a column of its row that is not a
 constant in one temporary table for the whole statement. Once that table leaves
 memory, as it does when it outgrows `tmp_table_size` or with `big_tables` on,
-MySQL 8.4.12 loses rows of a second read of it or fails with error 1146;
-`intersect` and `except` lost rows or failed with error 1030 even in memory. A
+MySQL 8.4.12 loses rows of a second read of it or fails with error 1146. MySQL
+8.4.13 keeps the rows but can still fail with that error: it did with a
+`tmp_table_size` of up to 9 KiB, and at any size while other sessions held the
+server's `temptable_max_ram`. On both, `intersect` and `except` lost rows or
+failed with error 1030 even in memory, and Pietto writes the same SQL for both. A
 project writes a FULL JOIN as a set operation of its own
 ([MySQL project FULL JOIN](#mysql-project-full-join)) and the windows of a
 relation with a `sum` window of an `Int` in a derived table that MySQL computes
@@ -7929,7 +7933,7 @@ is one of the forms only under all of these conditions:
   both `true`, and `environment` declares the three statement premises
   below. The forms hold no placeholder, so they need no
   `parameter_protocol`. The `target` is `{"family": "mysql", "release":
-  "8.4.12"}`; the [MySQL contract example](project-package.md#emission-contract-values)
+  "8.4.13"}`; the [MySQL contract example](project-package.md#emission-contract-values)
   shows the rest of the file.
 
 ```json
@@ -9495,7 +9499,7 @@ bounds are `unbounded` or `current row` as the RANGE frame of the same bounds,
 which holds the same rows: without an offset both units take whole groups of
 peers.
 
-PostgreSQL 18.6 reads `first_value`, `last_value` and `nth_value` with EXCLUDE
+PostgreSQL 18.6 and 18.7 read `first_value`, `last_value` and `nth_value` with EXCLUDE
 TIES as if every frame held the current row. Over a ROWS frame that leaves it
 out they can give NULL or a wrong row, or fail with SQLSTATE XX000 (`cannot
 fetch row before WindowObject's mark position`). PostgreSQL emission refuses
@@ -9743,7 +9747,7 @@ caller asks for a rewrite rule set: `--rewrite-rules v1` in either
 `compile_all_sql` ([Python compile API](spec/python-compile-api-v1.md)).
 `--rewrite-rules off`, the default, is the default compile.
 
-- **Where.** A rule set applies to PostgreSQL 18.6 project emission only. A
+- **Where.** A rule set applies to PostgreSQL 18.7 project emission only. A
   MySQL, DuckDB or SQLite emission with a value other than `off` is BLOCKED
   with PIE-B1003 `rewrite_rules_not_admitted` at the statement,
   beside its other blockers ([diagnostics](spec/diagnostics.md)). The option

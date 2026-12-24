@@ -1015,6 +1015,12 @@ _TWICE = {
         "    left join p on p.id == lhs.key\n    select a = lhs.id, b = p.mark",
         "copied",
     ),
+    "every_row_thrice": (
+        "from lhs\n"
+        + "".join(f"    let {a} = marks\n    left join {a} on True\n" for a in "uvw")
+        + "    select a = lhs.id, b = u.mark, c = v.mark, d = w.mark",
+        ("outer_relation_read_limit_exceeded", "marks"),
+    ),
     "limit": (
         _FULL.format(a="x", table="limited", key="id")
         + "    select a = lhs.id, b = x.key",
@@ -1174,8 +1180,11 @@ def test_mysql_copies_a_stored_relation_that_a_statement_reads_twice(
     detail, table = expected
     (blocker,) = doc["blockers"]
     assert (blocker["code"], blocker["subject"]["detail"]) == ("PIE-B1003", detail)
-    # `float intersect` above: a set whose rows hold a Float has its copy.
-    assert "an INTERSECT or EXCEPT whose rows hold no Float," in blocker["suggestion"]
+    if shape != "every_row_thrice":
+        # `float intersect` above: a set whose rows hold a Float has its copy.
+        told = "an INTERSECT or EXCEPT whose rows hold no Float,"
+        assert told in blocker["suggestion"]
+    assert "8.4.13 can still fail with error 1146" in blocker["suggestion"]
     lines = probe.join_witness(target, body)["source"].splitlines()
     declared = lines.index(f"table {table}:") + 1
     related = [item["line"] for item in blocker["related"] if item is not None]
@@ -1428,7 +1437,7 @@ _RERUN = {
 def test_mysql_computes_once_a_relation_that_it_would_run_again(
     tmp_path, target, shape
 ):
-    """MySQL 8.4.12 can return wrong rows where it runs the SQL of a relation with an
+    """MySQL 8.4.12 and 8.4.13 can return wrong rows where they run the SQL of a relation with an
     outer JOIN or a `not any` filter beside another JOIN once per row of an outer JOIN, a
     test or a let that reads it: such a relation ends in a LIMIT that keeps every row, so
     MySQL computes it once.
@@ -1451,6 +1460,7 @@ def test_mysql_computes_once_a_relation_that_it_would_run_again(
         else "outer_join_chain_read_limit_exceeded",
     )
     if expected not in {"asked", "shared"}:
+        assert "MySQL 8.4.12 and 8.4.13 can return" in blocker["suggestion"]
         assert "MySQL compute the relation once" in blocker["suggestion"]
     lines = probe.join_witness(target, body)["source"].splitlines()
     declared = lines.index(f"table {expected}:") + 1
@@ -1594,7 +1604,7 @@ _BESIDE = "c.id == lhs.key and not any(r.key == c.id for r in rhs)"
 def test_mysql_compares_a_not_any_beside_an_any_that_it_may_run_again(
     tmp_path, target, query, compared
 ):
-    """MySQL 8.4.12 also returns wrong rows where it runs the antijoin of a `not any` beside
+    """MySQL 8.4.12 and 8.4.13 also return wrong rows where they run the antijoin of a `not any` beside
     the semijoin of an `any` once per outer row. No relation holds the JOINs of a test's own
     condition, or of a let's WHERE, so the `not any` compares with 1 there and is no JOIN."""
     doc = public(emit(tmp_path, target, f"{_CHAINED}query result:\n    {query}\n"))

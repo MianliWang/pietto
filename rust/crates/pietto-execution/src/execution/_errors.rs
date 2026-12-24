@@ -125,7 +125,13 @@ pub const CODES: &[(&str, &[&str])] = &[
         "PIE-R2005",
         &[
             "TARGET_VERSION",
-            "the server is not the selected route's pinned version (PostgreSQL 18.6 or MySQL 8.4.12)",
+            concat!(
+                "the server is not the selected route's pinned version (PostgreSQL ",
+                pietto_emit::postgres_release!(),
+                " or MySQL ",
+                pietto_emit::mysql_release!(),
+                ")"
+            ),
         ],
     ),
     (

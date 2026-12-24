@@ -14,7 +14,7 @@ query price_changes:
     select orders.id, orders.price, before = old.price
 ```
 
-MySQL 8.4.12 compares `-0.0` and `0.0` as equal, but finds a `Float` in a
+MySQL 8.4 compares `-0.0` and `0.0` as equal, but finds a `Float` in a
 temporary table in `MEMORY` by its bits. A row could then stay unmatched, and a
 semijoin could return one twice, without an error. Where MySQL may look a value
 up in such a table, both modes now compare `x + 0e0` with `y + 0e0`, which are

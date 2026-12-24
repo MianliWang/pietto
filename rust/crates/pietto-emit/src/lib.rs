@@ -15,6 +15,8 @@ macro_rules! name_debug {
     };
 }
 
+pub use pietto_observe::{mysql_release, postgres_release, release};
+
 pub mod _project;
 pub mod frames;
 pub mod moved;

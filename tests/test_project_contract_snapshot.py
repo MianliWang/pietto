@@ -242,7 +242,7 @@ def test_a_snapshot_lists_each_relation_once(tmp_path: Path):
 
 
 def test_the_postgresql_query_reads_the_recorded_catalog(tmp_path: Path):
-    """The query that `snapshot-query` prints, run by the pinned PostgreSQL 18.6 over the DDL of
+    """The query that `snapshot-query` prints, run by the pinned PostgreSQL 18.7 over the DDL of
     the recorded relations, returns their snapshot. Only where engine-slot postgres holds a slot."""
     import _pietto_target_conformance_resources as resources
 

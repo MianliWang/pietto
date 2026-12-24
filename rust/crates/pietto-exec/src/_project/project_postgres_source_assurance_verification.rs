@@ -387,7 +387,7 @@ pub fn verify_catalog(
     const SETTINGS: [&str; 7] = ["on", "UTF8", "pg_catalog", "UTC", "1", "ISO, MDY", "on"];
     need(
         context.len() == 19
-            && is_int(&context[0], 180_006)
+            && is_int(&context[0], pietto_emit::release::POSTGRES_VERSION_NUM)
             && context[9..16]
                 .iter()
                 .zip(SETTINGS)

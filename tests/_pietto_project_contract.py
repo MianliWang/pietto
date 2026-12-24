@@ -1,5 +1,5 @@
 """Shared inputs of the `pietto contract` owners: the four catalog snapshots measured on
-PostgreSQL 18.6, MySQL 8.4.12, DuckDB 2.0.1 and SQLite 3.53.1 (TPC-H as the compete model's
+PostgreSQL 18.7, MySQL 8.4.13, DuckDB 2.0.1 and SQLite 3.53.1 (TPC-H as the compete model's
 hand contracts describe it, keys and foreign keys included, plus a table of edge cases;
 `extra.postgres.sql` makes PostgreSQL's), and a two-source project over them."""
 

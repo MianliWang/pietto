@@ -3,7 +3,7 @@ operation on every route over one declarative shape table; importing acquires
 nothing.
 
 Run explicitly where the premises hold (Validation Runner Acceptance R4 row 4:
-Docker with the pinned PostgreSQL 18.6 and MySQL 8.4.12 images, nothing
+Docker with the pinned PostgreSQL 18.7 and MySQL 8.4.13 images, nothing
 pulled):
 
     python tests/_pietto_execution_joint_acceptance.py run --directory NEW \\

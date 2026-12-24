@@ -1599,7 +1599,8 @@ def test_mysql_copies_a_relation_that_a_full_join_reads_twice(
     expected = (
         "MySQL SQL emission is not implemented for RelationIR: result. Its SQL reads "
         "relation kept more than once, and MySQL keeps that relation in one temporary "
-        "table for the whole statement"
+        "table for the whole statement: MySQL 8.4.12 loses rows of a second read once "
+        "that table leaves memory, and 8.4.13 can still fail with error 1146. "
     )
     assert any(message.startswith(expected) for message in messages) == (copies is None)
     assert run.code == (1 if copies is None else 0), run.json
@@ -1854,7 +1855,7 @@ ANY = "    from users\n    where {}any(c.age == users.age{} for c in {})\n" + RE
 def test_mysql_computes_once_a_relation_that_it_would_run_again(
     tmp_path: Path, body: str, limits: int | None
 ) -> None:
-    """MySQL 8.4.12 can return wrong rows where it runs the SQL of a relation with an
+    """MySQL 8.4.12 and 8.4.13 can return wrong rows where they run the SQL of a relation with an
     outer JOIN or a `not any` filter beside another JOIN, a required `any` among them, once
     per row of an outer JOIN or an `any` that reads it: such a relation ends in a LIMIT that keeps every
     row, as does each copy of it for two reads, and a third read is refused."""
@@ -1864,7 +1865,10 @@ def test_mysql_computes_once_a_relation_that_it_would_run_again(
     if limits is None:
         (message,) = [item["message"] for item in run.json["diagnostics"]]
         assert "Its SQL reads relation chained more than once" in message
-        assert "where it computes such a relation once per outer row" in message
+        assert (
+            "MySQL 8.4.12 and 8.4.13 can return wrong rows where they compute such a relation"
+            in message
+        )
         assert "declare the relation again under another name" in message
         return
     assert run.code == 0, run.json
@@ -1947,7 +1951,7 @@ def test_a_float_keeps_its_type_through_the_table_of_the_inputs_before_a_join(
 def test_mysql_compares_a_not_any_beside_an_any_that_it_may_run_again(
     tmp_path: Path, condition: str, compared: int
 ) -> None:
-    """MySQL 8.4.12 returns wrong rows too where it runs the antijoin of a `not any` beside
+    """MySQL 8.4.12 and 8.4.13 return wrong rows too where they run the antijoin of a `not any` beside
     the semijoin of an `any` once per outer row: in a test's own condition, which no
     relation holds, the `not any` compares with 1, so MySQL makes no antijoin of it."""
     body = ANY.format("", f" and {condition}", "users")

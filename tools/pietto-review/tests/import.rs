@@ -822,7 +822,7 @@ fn snapshot_comparison_distinguishes_missing_evidence_from_unaffected_keys() {
     w.write("later.json", &next.to_string());
     assert_eq!(w.ok(WITH_KEYS)["affected_keys"], json!([other, key]));
     next = new;
-    next["target"]["release"] = json!("18.7");
+    next["target"]["release"] = json!("17.0");
     w.write("later.json", &next.to_string());
     assert_eq!(w.ok(WITH_KEYS)["affected_keys"], json!([other, key]));
     w.write("keys.json", &json!([key, key]).to_string());

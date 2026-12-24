@@ -96,7 +96,7 @@ def check(report: Any) -> dict[str, str]:
     need(report.get("status") == "PASS", "STATUS")
     identity = document(report.get("identity"), "IDENTITY")
     need(identity.get("interpreter") == ["CPython", "3.13.13", "Linux"], "INTERPRETER")
-    need(identity.get("server") == "8.4.12", "SERVER")
+    need(identity.get("server") == "8.4.13", "SERVER")
     need(identity.get("wheel_sha256") == report.get("wheel_sha256"), "WHEEL")
     origins = document(identity.get("origins"), "ORIGINS")
     # The client is built into the wheel (l5depsdrop): the prefix holds no
@@ -803,7 +803,7 @@ table result:
     )
     contract = {
         "format": "pietto.emission-contract.v1",
-        "target": {"family": "mysql", "release": "8.4.12"},
+        "target": {"family": "mysql", "release": "8.4.13"},
         "sources": [
             {
                 "selector": {"module": "main.pietto", "kind": "source", "name": "rows"},
@@ -881,7 +881,7 @@ query result:
     )
     contract = {
         "format": "pietto.emission-contract.v1",
-        "target": {"family": "mysql", "release": "8.4.12"},
+        "target": {"family": "mysql", "release": "8.4.13"},
         "sources": [
             {
                 "selector": {"module": "main.pietto", "kind": "source", "name": "rows"},
@@ -1840,7 +1840,7 @@ def campaign(
                 relay,
             )
         report["identity"] = main["identity"] | {
-            "server": "8.4.12",
+            "server": "8.4.13",
             "wheel_sha256": sha256(wheel),
         }
         report["telemetry"] = main["telemetry"]

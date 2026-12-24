@@ -1,4 +1,4 @@
-"""Installed-consumer and real PostgreSQL 18.6 witnesses of the public
+"""Installed-consumer and real PostgreSQL 18.7 witnesses of the public
 execution alpha; importing acquires nothing.
 
 Run explicitly where the premises hold (Validation Runner Acceptance R4 row 7
@@ -2331,9 +2331,10 @@ elif config["case"] in ("active_cancel", "active_server_timeout"):
     worker.start()
     if sys.stdin.readline() != "go\n":
         raise SystemExit("ADBC_CANCEL_GO")
-    go.set()
-    # The active statement is observed by the server (pg_stat_activity), not here.
+    # Read before `go`: `closed` waits for the lock that next() holds. The active statement
+    # is observed by the server (pg_stat_activity), not here.
     active_record = {"attempt": handle.attempt, "closed": handle.closed}
+    go.set()
     print(json.dumps({"active": active_record}), flush=True)
     if config["case"] == "active_cancel":
         if sys.stdin.readline() != "cancel\n":
@@ -2471,7 +2472,7 @@ def postgres_adbc_native(directory, *, wheel, interpreter, house_root=None, cach
     global WITNESS
     import _pietto_execution_pg_witness as pg_witness
 
-    """A distinct installed ADBC witness against the PostgreSQL 18.6 fixture.
+    """A distinct installed ADBC witness against the PostgreSQL 18.7 fixture.
 
     The ordinary ``postgres_adbc`` consumer family remains service-free.  This
     one proves the selected candidate wheel can perform the public TCP SCRAM

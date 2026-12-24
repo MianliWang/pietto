@@ -4161,11 +4161,11 @@ pub fn _subtract_position_span(
     .collect()
 }
 
-/// native: whether PostgreSQL 18.6 misreads `function` over a ROWS frame with EXCLUDE TIES. The
-/// bounds are distances from the current row, None where unbounded; `position` is `nth_value`'s,
-/// and 1 also stands for one that only the execution knows. PostgreSQL's value functions count
-/// the current row in every such frame. Over one that leaves it out they give NULL or a wrong
-/// row, or fail (XX000), unless the frame holds too few rows for that to show.
+/// native: whether PostgreSQL 18.6 and 18.7 misread `function` over a ROWS frame with EXCLUDE
+/// TIES. The bounds are distances from the current row, None where unbounded; `position` is
+/// `nth_value`'s, and 1 also stands for one that only the execution knows. PostgreSQL's value
+/// functions count the current row in every such frame. Over one that leaves it out they give NULL
+/// or a wrong row, or fail (XX000), unless the frame holds too few rows for that to show.
 pub fn postgres_misreads_ties(
     function: &str,
     position: i128,

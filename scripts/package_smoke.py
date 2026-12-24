@@ -60,7 +60,7 @@ table active_items:
 """
 PROJECT_EMIT_CONTRACT = """{
   "format": "pietto.emission-contract.v1",
-  "target": {"family": "postgres", "release": "18.6"},
+  "target": {"family": "postgres", "release": "18.7"},
   "sources": [{
     "selector": {"module": "main.pietto", "kind": "source", "name": "items"},
     "relation": {"namespace": "fixture", "name": "items"},

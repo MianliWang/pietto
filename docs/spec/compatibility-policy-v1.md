@@ -237,23 +237,28 @@ states the whole rule.
 
 ## Target releases and pins
 
-From the freeze release `0.2.3`, each SQL family has one set of accepted
-target releases. At the freeze each set holds one release: PostgreSQL
-18.6, MySQL 8.4.12, DuckDB 2.0.1 and SQLite 3.53.1
-([emission contract values](../project-package.md#emission-contract-values)).
-A later `0.2.x` release adds a release to a set only after requalifying
-it, with its receipts, and never replaces one. An emission contract names
-one release; the SQL for a release added later equals the frozen release's
-byte for byte unless an explicit later decision allows a difference, which
-the notes of the release that adds it then state; and the emitted JSON
-reports the release that the contract names.
-The mechanism that accepts several releases comes with the first such
-addition.
+Each SQL family has one accepted target release. The freeze release
+`0.2.3` accepted PostgreSQL 18.6, MySQL 8.4.12, DuckDB 2.0.1 and SQLite
+3.53.1; the [emission contract
+values](../project-package.md#emission-contract-values) state today's. A
+later release may replace one by a newer release of the same series.
+Before a server's release is accepted, these have run on it and passed:
+the [explicit target
+conformance](../development.md#explicit-target-conformance), and for
+each execution route of its family the execution probes, those of TLS
+among them, the live row cases and the joint acceptance ([native
+validation](../development.md#native-validation)). Another receipt of
+the [support matrix](support-matrix-v1.md#receipts) names the release
+that it ran on until it runs again. An emission contract that names the
+old release is then BLOCKED with `PIE-B1003` `target_release_mismatch`,
+whose hint names the accepted one, and an execution route refuses a
+server of the old release. The release notes state the move, what a
+contract's author changes, and each difference in the SQL.
 
 Within `0.2.x` an existing extra's exact pin may move once the cells of the
 [support matrix](support-matrix-v1.md) that it covers are requalified; the
 release notes' upgrade section lists the move, and no API or output
-changes. The `duckdb` pin moves only with a DuckDB release added as above.
+changes. The `duckdb` pin moves only with DuckDB's accepted release, as above.
 
 ## Alpha surfaces
 

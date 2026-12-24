@@ -816,7 +816,7 @@ def contract(form=0, physical=None, names=None):
             }
             for source, table in zip(sources, tables, strict=True)
         ],
-        "target": {"family": "mysql", "release": "8.4.12"},
+        "target": {"family": "mysql", "release": "8.4.13"},
     }
 
 

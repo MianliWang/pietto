@@ -1600,7 +1600,7 @@ pub mod seam {
     }
 }
 
-/// The artifact's `release` ("18.6").
+/// The artifact's `release` ("18.7").
 pub(crate) fn release(request: &ExecutionRequest) -> String {
     use crate::py::ArtifactFields;
     match request.artifact.fields() {

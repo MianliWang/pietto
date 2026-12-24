@@ -26,6 +26,7 @@ pub mod semantic {
 }
 
 pub(crate) mod pyobj;
+pub mod release;
 pub(crate) mod text;
 
 /// Static witnesses of forged-input tests the Rust types exclude (L5, lane l5fp-front2):
