@@ -161,7 +161,11 @@ two or more times is a shared computation, written `AS MATERIALIZED`. A
 JOIN stage that reads such a stage is written `AS MATERIALIZED` too, so
 that DuckDB keeps the written join order there. So is a stage that computes
 `row_number()`, since DuckDB otherwise joins the rows that a later `where`
-keeps to a second read of the table. DuckDB inlines every other
+keeps to a second read of the table. And so is a stage that a `where` reads by a
+value that would hold more than 100 columns: DuckDB writes a condition over the
+stages below it with each value in full, so that ten queries that each read the value
+of the one before three times, such as `0 if x < 0 else 9 if x > 9 else x`, would make
+59,049 reads of it. DuckDB inlines every other
 stage. Each stage selects only the columns that a later stage reads, in
 their order, or its first column when no later stage reads one. A stage
 with `select distinct`, a set operation other than `union all` and a VALUES

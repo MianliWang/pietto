@@ -10,6 +10,10 @@ use pietto_plan::_project::project_sql_plan::{ProjectSQLDefinition, ProjectSQLSe
 use pietto_plan::_project::project_sql_plan_windows::ProjectSQLWindow;
 use pietto_project_core::_project::window_semantics::WindowDependencyRole as Role;
 
+/// The most columns that a condition reads once it is written over the stages that DuckDB
+/// inlines. 256 reads cost a million rows about 0.1 s, and storing two columns 0.01 s.
+const INLINED_READS: usize = 100;
+
 type IdRef = Arc<Ref>;
 
 #[derive(PartialEq, Eq, Clone)]
@@ -1531,12 +1535,53 @@ impl Builder<'_> {
         self.ctes.push((name.into(), at, joined));
         self.syntax(id, " AS MATERIALIZED (");
     }
-    /// A CTE that two or more fragments after it read, a stage that numbers its rows, and a
-    /// JOIN stage over a CTE of the first kind keep `AS MATERIALIZED (`: the first is a shared
-    /// computation, and the last keeps DuckDB from joining two reads of it first. DuckDB
-    /// inlines any other CTE.
+    /// Adds to `stored` the CTEs that a `where` reads by a value which would hold more than
+    /// `INLINED_READS` columns with the stages below it written out. DuckDB pushes the condition
+    /// down through each stage that it inlines and writes the stage's value for each read of
+    /// it, so a chain of stages that each read the value before twice doubles it at each.
+    fn store_deep(&self, stored: &mut HashSet<usize>) {
+        // The stage of each column, and how many columns its value reads in full.
+        let mut held: HashMap<&str, (usize, usize)> = HashMap::new();
+        for (stage, (_, at, _)) in self.ctes.iter().enumerate() {
+            let mut depth = 0;
+            let body = self.statement.code.iter().skip(*at).take_while(|f| {
+                if f.kind == "syntax" {
+                    depth += f.text.matches('(').count();
+                    depth = depth.saturating_sub(f.text.matches(')').count());
+                }
+                depth > 0
+            });
+            let body: Vec<&Fragment> = body.collect();
+            let clause = body.iter().position(|f| f.role == "where");
+            let (outputs, clause) = body.split_at(clause.unwrap_or(body.len()));
+            let read = |held: &HashMap<_, _>, stored: &HashSet<_>, f: &Fragment| {
+                let name = f.text.rsplit('.').next().unwrap_or_default();
+                let (from, reads) = held.get(name).copied().unwrap_or((stage, 1));
+                (from, if stored.contains(&from) { 1 } else { reads })
+            };
+            let columns = clause.iter().filter(|f| f.role == "column");
+            let tested: Vec<_> = columns.map(|f| read(&held, stored, f)).collect();
+            let all = (tested.iter()).fold(0_usize, |all, (_, reads)| all.saturating_add(*reads));
+            if all > INLINED_READS.max(2 * tested.len()) {
+                stored.extend((tested.iter()).filter_map(|(from, n)| (*n > 1).then_some(*from)));
+            }
+            let mut reads = 0_usize;
+            for f in outputs {
+                if f.role == "column" {
+                    reads = reads.saturating_add(read(&held, stored, f).1);
+                } else if f.role == "label" {
+                    held.insert(&f.text, (stage, reads.max(1)));
+                    reads = 0;
+                }
+            }
+        }
+    }
+    /// A CTE that two or more fragments after it read, a stage that numbers its rows, a
+    /// JOIN stage over a CTE of the first kind and one of `store_deep` keep `AS MATERIALIZED (`:
+    /// the first is a shared computation, and the third keeps DuckDB from joining two reads of
+    /// it first. DuckDB inlines any other CTE.
     fn fence(&mut self) {
-        let code = &mut self.statement.code;
+        let code = &self.statement.code;
         // The definition and at least two reads.
         let shared: HashSet<&str> = self
             .ctes
@@ -1549,12 +1594,17 @@ impl Builder<'_> {
                     .is_some()
             })
             .collect();
-        for (name, at, joined) in &self.ctes {
-            if !shared.contains(name.as_str())
-                && !joined
-                    .iter()
-                    .any(|j| j == name || shared.contains(j.as_str()))
-                && let Some(fence) = code.get_mut(*at)
+        let mut stored: HashSet<usize> = (self.ctes.iter().enumerate())
+            .filter(|(_, (name, _, joined))| {
+                shared.contains(name.as_str())
+                    || (joined.iter()).any(|j| j == name || shared.contains(j.as_str()))
+            })
+            .map(|(stage, _)| stage)
+            .collect();
+        self.store_deep(&mut stored);
+        for (stage, (_, at, _)) in self.ctes.iter().enumerate() {
+            if !stored.contains(&stage)
+                && let Some(fence) = self.statement.code.get_mut(*at)
             {
                 fence.text = " AS (".into();
             }

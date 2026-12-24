@@ -7,9 +7,10 @@ scale 1, six JOIN stages each stored all 6,001,215 `lineitem` rows before the
 `where` removed most of them, and the statement held 2.6 GiB of buffers
 (21 MiB without the fences). A stage is now `AS MATERIALIZED` only when
 later stages read it two or more times, when it computes `row_number()`, since
-DuckDB otherwise joins the kept rows to a second read of the table, or when it
+DuckDB otherwise joins the kept rows to a second read of the table, when it
 is a JOIN stage that reads a stage of the first kind, which keeps its written
-join order; DuckDB inlines the others. Each stage also selects only the
+join order, or when a `where` reads a value of it that would hold more than 100
+columns with the stages below it written out; DuckDB inlines the others. Each stage also selects only the
 columns that a later stage reads,
 or its first column when none is read. A stage with `select distinct`, a set
 operation other than `union all` and a VALUES source keep all their columns,

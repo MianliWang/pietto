@@ -464,7 +464,8 @@ def fenced_ctes(document: dict[str, Any]) -> dict[str, bool]:
     """Each CTE of a staged statement, read from its tokens alone, and whether
     it is `AS MATERIALIZED (`. Asserts the route page's rules for multiple
     stages: a CTE that two or more later tokens read, a JOIN stage over one,
-    and a stage that numbers its rows is fenced, and no other is; and a later token reads every column of
+    a stage that numbers its rows, and one that a `where` reads by a value of more
+    than 100 columns is fenced, and no other is; and a later token reads every column of
     a stage, but in a stage of one column and in one that keeps its columns:
     DISTINCT, an ordering by position, a set other than UNION ALL, VALUES."""
     sql = document["sql"].encode()
@@ -485,12 +486,38 @@ def fenced_ctes(document: dict[str, Any]) -> dict[str, bool]:
     reads = {
         n: sum(t == n and r == "relation" for t, _, r in tokens) - 1 for n in found
     }
-    for name, (fenced, body, end) in found.items():
+    stored = set()
+    for name, (_, body, _) in found.items():
         joined = any(k == "syntax" and " JOIN " in t for t, k, _ in body)
         inputs = [t for t, _, r in body if r == "relation"]
         shared = reads[name] > 1 or joined and any(reads.get(t, 0) > 1 for t in inputs)
-        numbers = any(t.startswith("row_number(") for t, _, _ in body)
-        assert fenced == (shared or numbers), (name, document["sql"])
+        if shared or any(t.startswith("row_number(") for t, _, _ in body):
+            stored.add(name)
+    # The stage of a column, and the columns of the stored stages that its value reads.
+    held: dict[str, tuple[str, int]] = {}
+
+    def width(column: str) -> int:
+        stage, columns = held.get(column.split(".")[-1], ("", 1))
+        return 1 if stage in stored else columns
+
+    for name, (_, body, _) in found.items():
+        where = (
+            [r for _, _, r in body].index("where")
+            if ("where" in {r for _, _, r in body})
+            else len(body)
+        )
+        tested = [t for t, _, r in body[where:] if r == "column"]
+        if sum(map(width, tested)) > max(100, 2 * len(tested)):
+            deep = {held[t.split(".")[-1]][0] for t in tested if width(t) > 1}
+            stored |= deep
+        columns = 0
+        for text, _, role in body[:where]:
+            if role == "column":
+                columns += width(text)
+            elif role == "label":
+                held[text], columns = (name, max(columns, 1)), 0
+    for name, (fenced, body, end) in found.items():
+        assert fenced == (name in stored), (name, document["sql"])
         keeps = any(
             r in ("distinct", "order_key")
             or (r == "set_operation" and t.strip() != "UNION ALL")

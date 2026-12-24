@@ -3163,12 +3163,24 @@ def test_a_window_default_meets_a_computed_int(tmp_path: Path) -> None:
     assert doc["columns"][1]["nullable"] is False
 
 
+def _clamped(steps: int, condition: str) -> str:
+    """Queries that each read the value of the one before three times."""
+    clamp = "0 if amount < 0 else 100 if amount > 100 else amount"
+    chain = "".join(
+        f"table s{n}:\n    from s{n - 1}\n    select id, amount = {clamp}\n\n"
+        for n in range(1, steps + 1)
+    )
+    first = "table s0:\n    from orders\n    select id, amount\n\n"
+    return f"{first}{chain}table result:\n    from s{steps}\n{condition}    select id\n"
+
+
 _TOP = "table top:\n    from orders\n"
 _FROM_TOP = "    limit 2\n\ntable result:\n    from top\n    select id\n"
 # Staged statements whose CTE fences and columns follow their reads: a stage
 # read once is inlined, one read twice is fenced, as is a JOIN stage over it
 # on either side, and a stage selects only what a later stage reads, but for
-# DISTINCT, an ordering by position and a set other than UNION ALL. `emit`
+# DISTINCT, an ordering by position and a set other than UNION ALL. A stage is
+# fenced too where a filter over it would write more than 100 columns. `emit`
 # checks every staged statement against these rules (`fenced_ctes`); here
 # each also has its count of fences.
 STAGED_FENCES = {
@@ -3197,6 +3209,15 @@ STAGED_FENCES = {
         "table result:\n    from twice\n    select id\n",
         1,
     ),
+    "deep_filter": (_clamped(5, "    where amount > 1\n"), 1),
+    "deep_filters": (
+        _clamped(5, "    where amount > 1\n").replace(
+            "    from s4\n", "    from s4\n    where amount < 9\n"
+        ),
+        1,
+    ),
+    "shallow_filter": (_clamped(4, "    where amount > 1\n"), 0),
+    "deep_without_a_filter": (_clamped(9, ""), 0),
     "union_distinct": (set_read_in_part("union distinct"), 0),
     "except_all": (set_read_in_part("except all"), 0),
     "intersect_all": (set_read_in_part("intersect all"), 0),
