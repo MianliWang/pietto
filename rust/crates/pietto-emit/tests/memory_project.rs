@@ -227,14 +227,20 @@ fn the_payments_example_emits_alike_from_its_canonical_closure() {
     if !example.is_dir() {
         return;
     }
-    for (dialect, ..) in TARGETS {
+    for (dialect, release, ..) in TARGETS {
         let root = scratch();
         for path in ["pietto.toml", "types.pietto", "report.pietto"] {
             std::fs::copy(example.join(path), root.join(path)).expect("copy");
         }
-        for path in ["binding.pietto", "contract.json"] {
-            std::fs::copy(example.join(dialect).join(path), root.join(path)).expect("copy");
-        }
+        let binding = "binding.pietto";
+        std::fs::copy(example.join(dialect).join(binding), root.join(binding)).expect("copy");
+        // The example names the accepted releases, a Rust test build has 0.2.3's (`forge-release`).
+        let contract = std::fs::read_to_string(example.join(dialect).join("contract.json"));
+        let contract = contract.expect("a contract");
+        let (before, value) = contract.split_once("\"release\": \"").expect("a release");
+        let (_, after) = value.split_once('"').expect("its end");
+        let contract = format!("{before}\"release\": \"{release}\"{after}");
+        std::fs::write(root.join("contract.json"), contract).expect("write");
         assert_eq!(compare_project(&root), 1, "{dialect}");
     }
 }
