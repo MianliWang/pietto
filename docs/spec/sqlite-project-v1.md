@@ -2,18 +2,18 @@
 
 ## Status
 
-Pietto 0.2.7 emits SQL for SQLite 3.53.1 from a schema 2 or 4 project.
+Pietto 0.2.8 emits SQL for SQLite 3.53.1 from a schema 2 or 4 project.
 See [admission](#admission) for project queries, [single files](#single-files)
 for the smaller single-file language and [change reports](cli-json-v1.md#emit-change)
 for SQL that Pietto never runs.
 
 The alpha [`sqlite_file` route](#execution) executes compiled project
-queries on one existing file. Install `pietto[arrow]==0.2.7`. Even a
+queries on one existing file. Install `pietto[arrow]==0.2.8`. Even a
 query that reads only [literal rows](#literal-relations-and-projected-inputs)
 needs a checked file. The route limits the file and its WAL to 128 MiB
 together. Review the [file checks and side effects](#attempt) before use.
 
-| Question | Scope in 0.2.7 |
+| Question | Scope in 0.2.8 |
 | --- | --- |
 | Which engine does the contract name? | SQLite `3.53.1`. A different release gives `PIE-B1003` `target_release_mismatch` at emission. |
 | Which builds were measured? | The [support matrix](support-matrix-v1.md#targets-and-accepted-releases) gives the source ID and distinguishes the interpreter's SQLite for SQL tests from the wheel's SQLite for execution. Both have 46 compile options. Their `COMPILER` entries differ. |
@@ -1132,7 +1132,7 @@ statement that joins sources without aggregating checks no key.
 The [support matrix](support-matrix-v1.md#receipts) records the original
 SQLite cases and the native-wheel requalification separately. The
 original Python implementation ran SQLite tests on CPython 3.13.13 and
-3.12.13. The published 0.2.7 wheels require CPython 3.13 or later. The
+3.12.13. The wheels from 0.2.4 on require CPython 3.13 or later. The
 earlier 3.12 evidence applies to the original implementation only.
 
 Two kinds of tests run under the [qualified 3.13 job](../../.github/workflows/ci.yml)

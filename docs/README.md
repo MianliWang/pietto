@@ -31,7 +31,7 @@ integers while its sum exceeds the result type.
 
 - **Installed package.** Use `pietto --version`. Match it to the
   [release notes](release-notes.md), [upgrade guide](upgrading.md) and
-  [release evidence](releases/0.2.7.md). The [support matrix](spec/support-matrix-v1.md)
+  [release evidence of 0.2.7](releases/0.2.7.md). The [support matrix](spec/support-matrix-v1.md)
   distinguishes a published file from a tested combination.
 - **Current checkout.** [Status](status.md) identifies the last publication.
   [Pending notes](release-notes.d/) describe changes between releases.

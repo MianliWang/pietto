@@ -2,16 +2,16 @@
 
 ## Status
 
-Pietto 0.2.7 emits DuckDB query SQL for schema 2 and 4 projects. A
+Pietto 0.2.8 emits DuckDB query SQL for schema 2 and 4 projects. A
 single-file query cannot target DuckDB. [Change reports](cli-json-v1.md#emit-change)
 can target DuckDB from a file or a project. Pietto never applies a change.
 
 The alpha [`duckdb_arrow` route](#execute-api) runs one compiled project
-query in memory. Install `pietto[execute-duckdb]==0.2.7`. The wheel
+query in memory. Install `pietto[execute-duckdb]==0.2.8`. The wheel
 includes DuckDB 2.0.1 and the extra installs `pyarrow==26.0.1`.
 A separate Python `duckdb` package has no role in execution.
 
-| Question | Scope in 0.2.7 |
+| Question | Scope in 0.2.8 |
 | --- | --- |
 | What can I read? | [Typed VALUES and Arrow tables](#admission). Supply one input per distinct key, or `access=()` for no physical inputs. The route copies the named columns. |
 | What can I express? | For joins, filters and grouping see [Admission](#admission). For windows, ordered aggregates, local relations and set operations see [Multiple stages](#multiple-stages). [Arithmetic](#arithmetic) gives the overflow checks. |
@@ -36,7 +36,7 @@ contract stay ([execution](../execution.md)).
 The [support matrix](support-matrix-v1.md#receipts) records the DuckDB
 v10 run on the native wheel on 9 December 2026. The receipt covers
 its own cases and identifies two differences from the Python implementation.
-It predates the 0.2.7 additions. See the [SQL tests](../../tests/test_sql_duckdb_emission.py)
+It predates the additions of 0.2.7 and 0.2.8. See the [SQL tests](../../tests/test_sql_duckdb_emission.py)
 and [execution tests](../../tests/test_execution_api_duckdb_arrow.py) for
 current examples. The Arrow readiness checks on 3.13 and 3.14 cover a
 subset of queries. Passing them does not qualify a new platform.

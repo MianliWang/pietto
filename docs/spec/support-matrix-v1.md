@@ -2,10 +2,11 @@
 
 ## Status
 
-**Pietto 0.2.7 shipped as a public alpha on 16 December 2026.** The [release record](../decisions.md#publication-of-027-2026-12-16)
-identifies the release commit and its checks. The [GitHub pre-release](https://github.com/MianliWang/pietto/releases/tag/v0.2.7)
-and [PyPI](https://pypi.org/project/pietto/0.2.7/) carry four native wheels.
-Pin `pietto==0.2.7` and check `pietto --version`. Without the pin, a
+**This page describes the public alpha candidate Pietto 0.2.8.** Once it is published, its [GitHub pre-release](https://github.com/MianliWang/pietto/releases/tag/v0.2.8)
+and [PyPI](https://pypi.org/project/pietto/0.2.8/) carry four native wheels with their [checksums](https://github.com/MianliWang/pietto/releases/download/v0.2.8/SHA256SUMS).
+The last published release is [0.2.7](https://github.com/MianliWang/pietto/releases/tag/v0.2.7), of 16 December 2026
+([release record](../decisions.md#publication-of-027-2026-12-16)).
+Pin `pietto==0.2.8` and check `pietto --version`. Without the pin, a
 machine that cannot use a native wheel may install the older pure Python
 release `0.2.3`.
 
@@ -27,6 +28,15 @@ This page is the authority for support claims under the
 [capability guide](../capabilities.md) describes example queries.
 [Refusals](#refusals) explains which historical examples enter the contract.
 A skipped test or a development build alone cannot qualify a release.
+
+### What 0.2.8 adds
+
+| Surface | Scope | Evidence and limits |
+| --- | --- | --- |
+| Database servers | PostgreSQL 18.7 and MySQL 8.4.13 in place of 18.6 and 8.4.12 | [Targets and accepted releases](#targets-and-accepted-releases). |
+| MySQL answers | Repairs of rows that MySQL gave wrong or lost without an error | [Release notes](../release-notes.md), [upgrade checklist](../upgrading.md#results-that-change). |
+| Expressions and columns | One `Decimal` type on every database, constants and parameters in projects, `varchar`, `char(n)` and MySQL `TEXT` columns | [Numeric guide](../numeric-types.md), [language](../language.md), [Features by target](#features-by-target). |
+| Commands | `explain --lineage`, alpha; [`pietto contract`](contract-snapshot-v1.md), alpha; [`check` blocks](../language.md) | The rows under [Features by target](#features-by-target) name their receipts. |
 
 ### What shipped in 0.2.7
 
@@ -80,7 +90,7 @@ Usage text follows the [CLI rules for the running interpreter](python-compile-ap
 
 Compiler and CLI coverage includes `check`, `emit-sql`, `fmt` and `explain`
 for files and projects, `migrate` for files, `pietto.compiler` and the
-diagnostic protocol of `lsp`. For additions in `0.2.7` use the scope and
+diagnostic protocol of `lsp`. For additions in `0.2.7` and `0.2.8` use the scope and
 tests under [Features by target](#features-by-target) and [Receipts](#receipts).
 Platform-specific restrictions below also apply. An unlisted combination
 is unverified.
@@ -104,11 +114,11 @@ detect every directory race
 The package's classifiers name Linux and Windows and no other operating
 system; the macOS arm64 wheel adds none, since macOS is not verified.
 
-Development wheels add the [`analytics` extra](../interop.md#installing).
+Version 0.2.8 adds the [`analytics` extra](../interop.md#installing).
 It selects the same pins as `arrow` and the five `interop-*` extras together,
 without the PostgreSQL ADBC driver. The individual qualifications above
 remain unchanged. There is no separate qualification for the combined
-environment. The 0.2.7 release uses the individual extras.
+environment.
 
 ## Targets and accepted releases
 
@@ -164,7 +174,7 @@ When an existing extra's pin may move is the compatibility policy's.
 | [`emit-change`](cli-json-v1.md#emit-change) | One named change in a file or selected project module | Same | Same, including single files | Same |
 | [Recursive `let`](../language.md#recursive-relation-lets) over literals | Single file and explicit-module project | Explicit-module project | Explicit-module project | Explicit-module project |
 | Recursive `let` over source columns | Explicit-module project, `union all limit` with depth 0–8 | Same | Same | Unsupported. The generated joins and set operation are outside project admission. |
-| [`capabilities --project`](capability-report-v1.md) | One schema 2 query and its contract | Same | Same in development, usage error on 0.2.7 | Same in development, usage error on 0.2.7 |
+| [`capabilities --project`](capability-report-v1.md) | One schema 2 query and its contract | Same | Same from 0.2.8, usage error on 0.2.7 | Same from 0.2.8, usage error on 0.2.7 |
 | `--rewrite-rules v1` of project `emit-sql`, `compile_sql` and `compile_all_sql` | alpha ([rewrite rules](../language.md#rewrite-rules), Rewrites); rule set `v1` holds R1, `not in` as guarded NOT EXISTS reads, and R3, a DISTINCT over distinct input as a plain SELECT | unsupported: BLOCKED `PIE-B1003` `rewrite_rules_not_admitted` | as MySQL | as MySQL |
 | [Cube export](cube-export-v1.md) | alpha, stdout YAML on Linux x86-64 (Cube 1.8) | unsupported | unsupported | unsupported |
 | [`pietto contract`](contract-snapshot-v1.md) `snapshot-query`, `draft`, `check` | alpha: the catalog query run with `psql` in the pinned image; draft and check of its snapshot (Contract snapshots); draft from a `pg_dump` schema dump (Contract inputs) | alpha: as PostgreSQL, with `mysql` and `mysqldump` | alpha: the query run through DuckDB's Python API (the `duckdb` client is not measured); draft from `EXPORT DATABASE`, dbt artifacts, Arrow IPC and Parquet (Contract inputs) | alpha: the query run through Python's `sqlite3` (the `sqlite3` client is not measured); draft from the text that its `.schema` prints, taken from `sqlite_schema` |

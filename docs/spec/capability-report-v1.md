@@ -42,7 +42,7 @@ options, unsupported choices, positional arguments and
 other options such as `--all` or `--output` are usage errors. They give exit 2,
 usage information on stderr and empty stdout.
 
-The development version adds DuckDB and SQLite. The released 0.2.7 command
+Version 0.2.8 added DuckDB and SQLite. The 0.2.7 command
 accepts PostgreSQL and MySQL. A legacy-flat project (schema 1)
 or package root (schema 4) reaches project loading and gives a JSON report
 with `INPUT_REJECTED`, `check.ok` set to `null` and `config_schema` in

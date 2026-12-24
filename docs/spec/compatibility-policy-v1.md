@@ -175,7 +175,7 @@ From `0.2.4`, these Python names are public:
 - `pietto.parser_api.parse_source(source)`, with the `.diagnostics` of its
   result.
 - `pietto.sql`: `SqlArtifact`, `SqlArtifactKind` and `SqlResult`. No public
-  function of `0.2.4`, `0.2.5`, `0.2.6` or `0.2.7` returns them.
+  function of `0.2.4`, `0.2.5`, `0.2.6`, `0.2.7` or `0.2.8` returns them.
 - `pietto.interop`: `to_pandas`, `to_polars`, `to_numpy`, `to_scipy_csr`,
   `plot_line` and `plot_scatter`. The seventh function, `to_scipy_coo`,
   joins them from `0.2.7`

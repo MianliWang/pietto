@@ -183,7 +183,7 @@ licenses, Pietto takes the one named first.
 ## GitHub source archive
 
 The archive of a tagged release contains the whole repository tree: everything
-listed above, plus the following. GitHub's automatic `v0.2.7` source tar.gz
+listed above, plus the following. GitHub's automatic `v0.2.8` source tar.gz
 contains `tools/`, `tests/` and `docs/`. Pietto publishes wheels only on PyPI. The existing `v0.1.1`
 archive belongs to its published commit and remains its own historical artifact.
 The Pietto logo artwork it contains in `docs/assets/brand/` is © Mianli Wang,

@@ -1,6 +1,6 @@
 # Capabilities by mode and target
 
-Use this guide to see what **Pietto 0.2.7** can check and emit. For the
+Use this guide to see what **Pietto 0.2.8** can check and emit. For the
 builds, interpreters and execution routes covered by tests, use the
 [support matrix](spec/support-matrix-v1.md). The [language reference](language.md)
 and each target's contract give the full rules. These tables describe
@@ -13,7 +13,7 @@ examples. Combining two supported forms can require additional evidence.
 | Check Pietto source | `check FILE` or `check --project ROOT` | Checks the file or project before target SQL generation. |
 | Generate query SQL for one file | `emit-sql FILE --dialect DIALECT` | [PostgreSQL and MySQL](#postgresql-and-mysql) or [SQLite](#sqlite-single-files). DuckDB requires a project. |
 | Generate project SQL | [`emit-sql --project ROOT`](project-package.md#project-sql-emission) | All four targets with a matching emission contract. Use the [Python compile API](spec/python-compile-api-v1.md) for the same documents. |
-| Check one query against a contract | [`capabilities --project ROOT`](spec/capability-report-v1.md) | All four targets in explicit-module projects (`schema_version = 2`). The 0.2.7 wheel supports PostgreSQL and MySQL for this command. |
+| Check one query against a contract | [`capabilities --project ROOT`](spec/capability-report-v1.md) | All four targets in explicit-module projects (`schema_version = 2`). |
 | Review a change | [`emit-change`](spec/cli-json-v1.md#emit-change) | One named change in one file or project module. All four dialects, including DuckDB for a single file. |
 | Run a project query | [`compile_query` and `execute`](execution.md) | PostgreSQL or MySQL connections, [DuckDB over Arrow](#duckdb-local-path), or [SQLite over a checked file](#sqlite-projects). |
 

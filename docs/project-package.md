@@ -700,7 +700,7 @@ the root and finally the optional root pin. Leaving the old model pin in
 
 ## Fetching dependencies
 
-**Choose download locations before enabling `--sources`.** In 0.2.7 this
+**Choose download locations before enabling `--sources`.** In 0.2.8 this
 flag lets dependency manifests name HTTPS hosts. A name can resolve to an
 internal or loopback address. To keep control of the destinations, use
 only `--from`. Review the CA roots before allowing manifest locations.
@@ -2450,10 +2450,10 @@ for compiler-only use. A platform without a matching wheel may otherwise
 resolve to 0.2.3. Check the [platform matrix](spec/support-matrix-v1.md#interpreters-and-platforms).
 
 For an optional extra, put its name in brackets
-before the version pin, for example `pietto[arrow]==0.2.7`.
+before the version pin, for example `pietto[arrow]==0.2.8`.
 Since `0.2.0` the extras
 include the five `interop-*` extras of [Python interoperability](interop.md#installing),
-each installed beside `arrow`, as in `pip install "pietto[arrow,interop-pandas]==0.2.7"`,
+each installed beside `arrow`, as in `pip install "pietto[arrow,interop-pandas]==0.2.8"`,
 and `execute-duckdb` for the [DuckDB Arrow route](execution.md#duckdb-arrow-route),
 which includes the Arrow pin.
 The compiler and CLI are verified with CPython 3.13 and 3.14 on Linux
@@ -2481,17 +2481,17 @@ no sdist.
 Offline or behind a restricted network, the core package installs from its
 one wheel, since it needs no other distribution: check the wheel as above
 and install it with, for example,
-`pip install --no-index pietto-0.2.7-cp313-abi3-manylinux_2_28_x86_64.whl`.
+`pip install --no-index pietto-0.2.8-cp313-abi3-manylinux_2_28_x86_64.whl`.
 An extra also needs its pinned
 packages: download them with the wheel on a machine that reaches PyPI, for
 the target's platform and interpreter, and install from that directory on
 the target:
 
 ```bash
-pip download "pietto[arrow]==0.2.7" --only-binary=:all: --python-version 3.13 \
+pip download "pietto[arrow]==0.2.8" --only-binary=:all: --python-version 3.13 \
     --implementation cp --platform manylinux_2_28_x86_64 \
     --platform manylinux_2_17_x86_64 -d wheelhouse
-pip install --no-index --find-links wheelhouse "pietto[arrow]==0.2.7"
+pip install --no-index --find-links wheelhouse "pietto[arrow]==0.2.8"
 ```
 
 The `--platform` options name the target's platform tags: on Linux x86-64
@@ -2506,9 +2506,9 @@ checkout of the release tag
 supported install path, and offline it needs the Rust crates fetched in
 advance.
 
-[Upgrading](upgrading.md) lists what changes from `0.2.2` to `0.2.7`, each
+[Upgrading](upgrading.md) lists what changes from `0.2.2` to `0.2.8`, each
 item with the release that made it.
-Version `0.2.7` rejects bundles and saved jobs produced by `0.2.6` or earlier
+Version `0.2.8` rejects bundles and saved jobs produced by `0.2.7` or earlier
 by code identity; Pietto neither migrates nor rewrites those bytes, so retained
 state needs its matching old environment (see
 [execution](execution.md#known-limitations)). The Pietto extension for VS Code
@@ -2528,8 +2528,8 @@ or its baseline fingerprint and refuses `0.1.10`.
 
 `0.1.11` changed compiled version marks once, from
 `(7, 1, 7, 1)` to `(8, 1, 8, 1)`, and `0.1.12`, `0.2.0`, `0.2.1`, `0.2.2`,
-`0.2.3`, `0.2.4`, `0.2.5`, `0.2.6` and `0.2.7` keep them. Keep an exact `pietto==0.2.6`
-environment for retained `0.2.6` bundles and saved jobs. The new environment refuses incompatible
+`0.2.3`, `0.2.4`, `0.2.5`, `0.2.6`, `0.2.7` and `0.2.8` keep them. Keep an exact `pietto==0.2.7`
+environment for retained `0.2.7` bundles and saved jobs. The new environment refuses incompatible
 records with a typed
 failure and does not migrate or rewrite them. Recompile from original
 source, contracts and parameters to create new records in that environment.

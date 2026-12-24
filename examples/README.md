@@ -1,7 +1,7 @@
 # Pietto by example
 
 Run these commands from the repository root with the
-[0.2.7 wheel](../README.md#install) or a [matching local build](../docs/development.md#install-from-a-checkout).
+[0.2.8 wheel](../README.md#install) or a [matching local build](../docs/development.md#install-from-a-checkout).
 No database is needed. Start with [one file](#single-files), try
 [two join mistakes](#which-customers-should-stay), or choose a project
 for [PostgreSQL](#postgresql), [MySQL](#mysql), [DuckDB](#duckdb) or [SQLite](#sqlite).
@@ -11,7 +11,7 @@ to see which files change when the data moves.
 **Using Pietto 0.2.6?** Try the [quick start](../README.md#quick-start),
 [active email addresses](queries/active_user_emails.pietto) or the
 `check` and `emit-sql` commands for [PostgreSQL order totals](#postgresql).
-Use 0.2.7 for the other commands.
+Use 0.2.8 for the other commands.
 
 ## Single files
 
