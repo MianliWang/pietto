@@ -7,6 +7,7 @@ from pathlib import Path
 from _pietto_sql_mysql_case import mysql_lower
 import _pietto_cli_public as cli_public
 import pytest
+from _pietto_sql_emission_pushed import misread_equalities
 
 SOURCE = (
     "shape User:\n"
@@ -2269,3 +2270,218 @@ def test_mysql_derived_tables_take_no_name_of_a_relation(
     sql = run.json["artifacts"][-1]["sql"]
     assert f") AS `{name}2`" in sql
     assert f") AS `{name}`" not in sql
+
+
+PUSHED = """shape Item:
+    id: Int
+    a: Int | None
+    b: Int | None
+    k: Int | None
+source t: Item = mysql.table("t")
+source u: Item = mysql.table("u")
+source v: Item = mysql.table("v")
+"""
+JOINED = """    from t
+    let j = v
+    inner join j on t.k == j.k
+    let r = u
+    {} join r on t.a == r.b
+"""
+OUTPUTS = "        i = t.id\n        jb = j.b\n        rb = r.b\n"
+COUNTED = "        n = count(){}\n"
+KEPT = r"(?:`\w+`\.)?`{}`\)? {}COALESCE\(((?:`\w+`\.)?`{}`), \1\)"
+TESTED = "query q:\n    from g\n    where {}\n    select:\n        i\n"
+READ_IT = TESTED.format("jb == rb")
+GROUPED = "table g:\n{}    group by t.id, j.b, r.b\n    select:\n" + OUTPUTS
+GROUPED += COUNTED.format("")
+# MySQL refills the asof JOIN's table for each row, so the JOINs before it stand apart.
+TIMED = """shape Timed:
+    id: Int
+    kind: Int
+    day: Timestamp
+shape Price:
+    price_key = unique(kind, day)
+    kind: Int
+    day: Timestamp
+source s: Timed = mysql.table("s")
+source p: Price = mysql.table("p")
+query q:
+    from s
+    {} join t on t.a == s.kind
+    {} join u on u.a == t.b
+    asof left join p on p.kind == s.kind and p.day <= s.day
+    where {}
+    select:
+        i = s.id
+        day = p.day
+"""
+
+
+@pytest.mark.parametrize(
+    ("source", "held"),
+    [
+        *(
+            pytest.param(
+                GROUPED.format(JOINED.format("left")) + TESTED.format(test),
+                held,
+                id=test,
+            )
+            for test, held in {
+                "jb == rb": ("jb", "= ", "rb"),
+                "not jb != rb": ("jb", "<> ", "rb"),
+                "jb in (rb)": ("jb", r"IN \(", "rb"),
+                "jb == rb or 1 == 2": ("jb", "= ", "rb"),
+                "+jb == rb": ("jb", "= ", "rb"),
+                "jb != rb": None,
+                "jb in (rb, 3)": None,
+            }.items()
+        ),
+        pytest.param(
+            GROUPED.format(JOINED.format("left"))
+            + "query q:\n    from t\n    where any(z.jb == z.rb and z.i == t.id for z in g)\n"
+            "    select:\n        id\n",
+            ("jb", "= ", "rb"),
+            id="in an any",
+        ),
+        pytest.param(
+            GROUPED.format(JOINED.format("left"))
+            + "query q:\n    from t\n    let z = g\n    inner join z on z.i == t.id and z.jb == z.rb\n"
+            "    select:\n        i = t.id\n",
+            ("jb", "= ", "rb"),
+            id="in an on",
+        ),
+        pytest.param(
+            GROUPED.format(JOINED.format("right")) + TESTED.format("rb == jb"),
+            ("rb", "= ", "jb"),
+            id="right",
+        ),
+        pytest.param(
+            GROUPED.format(JOINED.format("left")).replace("table g", "table h")
+            + "table g:\n    from h\n    group by i, jb, rb\n    select:\n        i\n        jb\n"
+            f"        rb\n        m = count()\n{READ_IT}",
+            ("jb", "= ", "rb"),
+            id="a relation between",
+        ),
+        pytest.param(
+            GROUPED.format(JOINED.format("left"))
+            + f"    order by i\n    limit 9\n{READ_IT}",
+            None,
+            id="limited",
+        ),
+        pytest.param(
+            f"query q:\n{JOINED.format('full')}    where j.b == r.b\n    select:\n"
+            "        i = t.id\n",
+            ("__pietto_full_1", "= ", "__pietto_full_2"),
+            id="full",
+        ),
+        pytest.param(
+            f"table g:\n{JOINED.format('left')}    select:\n{OUTPUTS}"
+            f"{COUNTED.format(' window(partition by r.b, j.b)')}{READ_IT}",
+            ("jb", "= ", "rb"),
+            id="partition keys",
+        ),
+        pytest.param(
+            f"query q:\n{JOINED.format('left')}    select:\n{OUTPUTS}"
+            f"{COUNTED.format(' window(partition by r.b, j.b)')}"
+            "    qualify n > 0 and jb == rb\n",
+            ("jb", "= ", "rb"),
+            id="qualify",
+        ),
+        pytest.param(
+            "table c:\n    from u\n    group by b\n    select:\n        b\n        n = count()\n"
+            f"table g:\n{JOINED.format('left').replace('r = u', 'r = c')}"
+            "    group by t.id, j.b, r.n\n    select:\n        i = t.id\n        jb = j.b\n"
+            f"        rb = r.n\n{COUNTED.format('')}{READ_IT}",
+            ("jb", "= ", "rb"),
+            id="a count of another relation",
+        ),
+        pytest.param(
+            "table c:\n    from u\n    select:\n        b\n        a = a + 0\n"
+            "table g:\n    from t\n    let r = c\n    full join r on t.a == r.b\n"
+            "    let w = v\n    left join w on t.k == w.k\n    group by t.id, r.a, w.b\n"
+            "    select:\n        i = t.id\n        jb = r.a\n        rb = w.b\n"
+            f"{COUNTED.format('')}{READ_IT}",
+            ("jb", "= ", "rb"),
+            id="a computed column of a full join",
+        ),
+        pytest.param(
+            f"table g:\n{JOINED.format('left')}    select:\n{OUTPUTS}"
+            f"{COUNTED.format(' window(partition by j.b)')}{READ_IT}",
+            None,
+            id="no partition key",
+        ),
+        pytest.param(
+            f"table g:\n{JOINED.format('left')}    select:\n{OUTPUTS}"
+            f"{COUNTED.format(' window(partition by r.b, j.b)')}    qualify n > 0\n{READ_IT}",
+            None,
+            id="qualified",
+        ),
+        pytest.param(
+            "table c:\n    from u\n    select:\n        b\n        a = 1 if a is None else a\n"
+            f"query q:\n{JOINED.format('left').replace('r = u', 'r = c')}    select:\n{OUTPUTS}"
+            f"{COUNTED.format(' window(partition by r.b, j.b, t.a, r.a)')}"
+            "    qualify n > 0 and jb == rb and t.a == r.a\n",
+            None,
+            id="a limited qualify",
+        ),
+        pytest.param(
+            f"table g:\n{JOINED.format('left')}    select:\n"
+            f"{OUTPUTS.replace('t.id', 't.id + 0')}query q:\n    from t\n"
+            "    where any(z.jb == z.rb and z.i == t.id for z in g)\n    select:\n        id\n",
+            None,
+            id="a limited relation in an any",
+        ),
+        *(
+            pytest.param(
+                "table c:\n    from t\n    select:\n        id\n        b\n        k\n"
+                "        a = a + 0\ntable g:\n    from c\n    let r = u\n"
+                "    left join r on c.b == r.b\n    let s = v\n    left join s on r.k == s.k\n"
+                "    let w = v\n    right join w on s.a == w.b\n"
+                f"    group by c.id, {one}, {other}\n    select:\n        i = c.id\n"
+                f"        jb = {one}\n        rb = {other}\n{COUNTED.format('')}"
+                + TESTED.format("rb == jb"),
+                held,
+                id=f"{one} and {other} after a chain of joins",
+            )
+            for one, other, held in (
+                ("c.k", "s.b", None),
+                ("c.a", "w.a", ("rb", "= ", "jb")),
+            )
+        ),
+        pytest.param(
+            f"table g:\n{JOINED.format('left')}    select:\n{OUTPUTS}{READ_IT}",
+            None,
+            id="merged",
+        ),
+        pytest.param(
+            TIMED.format("left", "inner", "u.b == t.k"),
+            ("__pietto_chain_3", "= ", "__pietto_chain_4"),
+            id="in a derived table that ends in HAVING TRUE",
+        ),
+        pytest.param(
+            TIMED.format("inner", "left", "t.k == u.b"),
+            None,
+            id="in a derived table that ends in a LIMIT",
+        ),
+        pytest.param(
+            GROUPED.format(JOINED.format("inner")) + READ_IT,
+            None,
+            id="no outer join",
+        ),
+    ],
+)
+def test_mysql_keeps_the_test_of_an_outer_join_beside_an_equality_that_it_pushes(
+    tmp_path: Path, source: str, held: tuple[str, str, str] | None
+) -> None:
+    """MySQL 8.4.12 pushes `jb = rb` into the stored relation, where it then drops the test of
+    `t.a` from the LEFT JOIN on `t.a = r.b`: `COALESCE(rb, rb) = jb` is no such equality."""
+    run = cli_public.emit_sql(tmp_path, PUSHED + source, "mysql", "--format", "json")
+
+    assert run.code == 0, run.json
+    sql = run.json["artifacts"][-1]["sql"]
+    assert sql.count("COALESCE(") == (held is not None)
+    assert misread_equalities(sql) == ([(1, 1)] if held else [])
+    if held:
+        assert re.search(KEPT.format(*held), sql), sql
+        plain = re.sub(r"COALESCE\((`[^)]*`), \1\)", r"\1", sql)
+        assert misread_equalities(plain) == [(1, None)]

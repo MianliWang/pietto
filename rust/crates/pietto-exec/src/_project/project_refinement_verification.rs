@@ -10,6 +10,7 @@
     clippy::upper_case_acronyms,
     clippy::enum_variant_names
 )] // Python names kept (RS-6)
+#![allow(clippy::mutable_key_type)] // plan objects hash by identity (their address), not by interior state
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -23,6 +24,7 @@ use pietto_emit::_project::project_sql_emission_inspection::{
     InspectionColumn, last_columns, unit_columns,
 };
 use pietto_emit::_project::project_sql_emission_joins::{JoinBody, JoinOutput};
+use pietto_emit::_project::project_sql_emission_pushed::page_equalities;
 use pietto_emit::_project::project_sql_emission_rendering::{
     Kept, MysqlNeeds, ZeroTest, mysql_hint, mysql_needs, reads_in_order,
 };
@@ -58,7 +60,7 @@ use crate::_project::project_execution_source::requirement_state;
 use crate::_project::project_guard_program::{NativeGuardStatement, column_label};
 use crate::_project::project_refinement::{
     RefinedQuery, UnitRefinement, conjuncts, existence_reads, existence_test, same_states,
-    verify_sources,
+    statement_units, verify_sources,
 };
 use crate::_project::project_refinement_lowering::relocated;
 use crate::_project::project_refinement_order::{
@@ -2041,6 +2043,8 @@ pub struct _Bytes<'a> {
     /// that `reads_in_order`, where a test of a Float for zero has a form of its own.
     kept: Kept,
     in_order: bool,
+    /// The equalities that the page writer coalesces an operand of, on MySQL.
+    pushed: HashMap<Arc<SQLOperation>, usize>,
     /// The project arena the originals' operators and literals live in (empty when compiled).
     arena: Arc<Ast>,
 }
@@ -2074,6 +2078,16 @@ impl<'a> _Bytes<'a> {
             ArtifactFields::Project(a) => a.arena.clone(),
             ArtifactFields::Compiled(_) => Arc::new(Ast::default()),
         };
+        // A guard statement over fragments of the emitted SQL has their equalities as they are.
+        let page = match native {
+            Native::Refinement(_) => true,
+            Native::Guard(guard) => guard.statement.program.refinement.is_some(),
+        };
+        let pushed = if page && fields.family() == "mysql" {
+            page_equalities(&arena, statement_units(artifact))
+        } else {
+            HashMap::new()
+        };
         Ok(Self {
             native,
             artifact,
@@ -2095,6 +2109,7 @@ impl<'a> _Bytes<'a> {
                 .map(|u| u.server_index)
                 .max()
                 .unwrap_or(0),
+            pushed,
             arena,
         })
     }
@@ -2225,6 +2240,13 @@ impl<'a> _Bytes<'a> {
         self.scalar(ScalarNode::Row(value), alias)
     }
 
+    /// An operand of a comparison, coalesced where MySQL would misread the equality.
+    fn operand(&mut self, value: &RowValue, pushed: bool, alias: &str) -> Result<(), Raised> {
+        self.take(if pushed { "COALESCE(" } else { "" })?;
+        self.scalar(ScalarNode::Row(value), alias)?;
+        self.take(if pushed { ")" } else { "" })
+    }
+
     fn scalar(&mut self, value: ScalarNode<'_>, alias: &str) -> Result<(), Raised> {
         let kept = self.kept;
         self.kept = match &value {
@@ -2302,7 +2324,8 @@ impl<'a> _Bytes<'a> {
                         .operands
                         .first()
                         .ok_or_else(|| Raised::new("IndexError", "tuple index out of range"))?;
-                    self.scalar(ScalarNode::Row(first), alias)?;
+                    let pushed = self.pushed.get(operation).copied();
+                    self.operand(first, pushed == Some(0), alias)?;
                     let Some(operator) = self.operator(operation)? else {
                         return Err(Raised::value_error("REFINEMENT_SCALAR_OPERATOR"));
                     };
@@ -2321,7 +2344,7 @@ impl<'a> _Bytes<'a> {
                         .operands
                         .get(1)
                         .ok_or_else(|| Raised::new("IndexError", "tuple index out of range"))?;
-                    self.scalar(ScalarNode::Row(second), alias)?;
+                    self.operand(second, pushed == Some(1), alias)?;
                 }
                 self.take(")")?;
             }

@@ -22,6 +22,7 @@ pub mod project_sql_emission_levels;
 pub mod project_sql_emission_lineage;
 pub mod project_sql_emission_nested;
 pub mod project_sql_emission_paired;
+pub mod project_sql_emission_pushed;
 pub mod project_sql_emission_rendering;
 pub mod project_sql_emission_results;
 pub mod project_sql_emission_rows;

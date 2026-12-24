@@ -1261,17 +1261,7 @@ pub fn _render_mysql_qualify_relation(
         false,
         derived,
     )?;
-    // MySQL may push the predicate into the derived table (`Column::limited`).
-    let reader = emission.facts.reader(relation, "");
-    let limited = (relation.qualify.iter()).any(|item| {
-        _field_refs(&[&item.expression]).iter().any(|field| {
-            let output = (relation.projections.iter())
-                .find(|output| field.field.is_none() && output.name.as_ref() == Some(&field.name));
-            let read = ExpressionIR::FieldRefIR(field.clone());
-            let column = reader.output(output.map_or(&read, |output| &output.expression), false);
-            !column.limited.is_empty()
-        })
-    });
+    let limited = emission.facts.reader(relation, "").limits_qualify();
     let selected = names
         .iter()
         .map(|name| Ok(format!("    {}", quote(name, "select-list alias")?)))

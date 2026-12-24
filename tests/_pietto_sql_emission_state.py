@@ -72,6 +72,7 @@ class _State:
     equality_casts: Any
     equality_side: Any
     equated: Any
+    equality_coalesces: Any
     every_row: Any
     evidence: Any
     evidence_item: Any

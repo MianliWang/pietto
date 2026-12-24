@@ -13,15 +13,15 @@ use pietto_exec::_project::project_refinement_rendering::{
 use pietto_exec::_project::project_refinement_verification::{
     page_syntax, verify_native, verify_refinement,
 };
-use pietto_exec::py::SelectOrSetQuery;
+use pietto_exec::py::{ArtifactFields, SelectOrSetQuery};
 use pietto_results::_project::project_result_output::{Column, source_read_columns};
 use pyvalue::hashlib::sha256_hexdigest;
 
 use super::common::{
-    copy_native, copy_query, copy_unit, keys, refined_of, render_of, rewrite_cte, select_of,
-    with_select,
+    copy_native, copy_query, copy_unit, keys, refined, refined_of, render_of, rewrite_cte,
+    select_of, with_select,
 };
-use crate::forge::{artifact, capabilities};
+use crate::forge::{artifact, capabilities, fixture};
 
 fn same_column(a: &Column, b: &Column) -> bool {
     match (a, b) {
@@ -433,6 +433,57 @@ fn test_mysql_nullable_join_input_retains_bijective_materialization() {
         assert!(select_of(cte).expect("a Select").distinct);
         let damaged = rewrite_cte(&query, position, with_select(cte, |s| s.distinct = false));
         assert_py_err!(verify_refinement(&damaged), ["ValueError"]);
+    }
+}
+
+/// MySQL drops the test of an outer JOIN beside an equality of two columns that it pushes into a
+/// relation over that JOIN. A page coalesces one of the two where its own relations need that: it
+/// stores the NULL-extended input of a JOIN, and computes some windows beside the rows.
+#[test]
+fn a_mysql_page_coalesces_a_column_of_an_equality_that_mysql_pushes() {
+    let (base, contract, policy) = fixture("bag/mysql");
+    let named = r#""environment":[{"key":"identifier_case","scope":"statement","value":"lower_case_table_names=0"},"#;
+    let contract = contract.replace(r#""environment":["#, named);
+    let head = base.split("table result:").next().expect("prefix");
+    let relation = |select: &str, more: &str| {
+        format!(
+            "{head}table s:\n    from rows\n    let j = rows\n    \
+             inner join j on rows.money == j.money\n    let r = rows\n    \
+             left join r on rows.id == r.id\n    {select}:\n        a = rows.id\n        \
+             x = j.id\n        y = r.id\n{more}"
+        )
+    };
+    let read = "table result:\n    from s\n    where x == y\n    select:\n        a\n";
+    let extended = "table result:\n    from rows\n    let z = s\n    left join z on z.a == rows.id\n    \
+                    where z.x == z.y\n    select:\n        a = rows.id\n        b = z.a\n";
+    let window = "        n = first_value(rows.id) window(partition by rows.id order by rows.id)\n";
+    for (source, emitted, page) in [
+        (relation("select distinct", "") + read, 1, 1),
+        (relation("select", "") + extended, 0, 1),
+        (relation("select", window) + read, 0, 1),
+        (relation("select", "") + read, 0, 0),
+    ] {
+        let query = refined(&source, &contract, policy);
+        let rendered = match query.original.fields() {
+            ArtifactFields::Project(artifact) => &artifact.rendered.sql,
+            ArtifactFields::Compiled(artifact) => &artifact.rendered.sql,
+        };
+        let count = |sql: &[u8]| String::from_utf8_lossy(sql).matches(" = COALESCE(").count();
+        assert_eq!(count(rendered), emitted, "{source}");
+        let native = render_of(&query.statement, &query.original);
+        verify_native(&native, &query, None, None, None).expect("the page");
+        assert_eq!(count(&native.sql), page, "{source}");
+        if page == 1 {
+            let sql = String::from_utf8(native.sql.clone()).expect("UTF-8");
+            let (before, after) = sql.split_once("COALESCE(").expect("the form");
+            let mut plain = copy_native(&native);
+            plain.sql = (before.to_owned() + &after.replacen(')', "", 1)).into_bytes();
+            assert_py_err!(
+                verify_native(&plain, &query, None, None, None),
+                ["ValueError"],
+                "^REFINEMENT_NATIVE_SQL$"
+            );
+        }
     }
 }
 

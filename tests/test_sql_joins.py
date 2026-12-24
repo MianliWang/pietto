@@ -808,6 +808,12 @@ _EQUAL_FLOATS = {
         "    select:\n        r = filled.z\n",
         2,
     ),
+    # MySQL misreads no equality of two sums over an outer JOIN, so none is coalesced.
+    "two sides of a FULL JOIN": (
+        "    from sa\n    full join sb on sa.rid == sb.rid\n"
+        "    where sa.ratio == sb.ratio\n    select:\n        r = sa.ratio\n",
+        2,
+    ),
     "any beside a stored literal": (
         "    from few\n    where any(o.rid == few.rid and few.z == 0.0 for o in sb)\n"
         "    select:\n        r = few.z\n",
@@ -1598,6 +1604,206 @@ def test_mysql_compares_a_not_any_beside_an_any_that_it_may_run_again(
     assert " LIMIT 18446744073709551615" not in doc["sql"]
 
 
+# A relation that MySQL stores over an outer JOIN, and conditions of its reader.
+_OUTER = """from lhs
+    let j = lhs
+    inner join j on lhs.id == j.id
+    let r = rhs
+    {} join r on lhs.key == r.key
+    """
+_OUTPUTS = """select{}:
+        a = lhs.id
+        ja = j.key
+        la = lhs.key
+        rk = r.key
+        ri = r.id
+"""
+_RANKED = "        n = rank() window(partition by {} order by lhs.id)"
+_OVER_OUTER = {
+    "grouped": _OUTER.format("left")
+    + "group by lhs.id, j.key, lhs.key, r.key, r.id\n    "
+    + _OUTPUTS.format("")
+    + "        n = count()",
+    "window": _OUTER.format("left")
+    + _OUTPUTS.format("")
+    + _RANKED.format("lhs.id, j.key, lhs.key, r.key, r.id"),
+    "distinct": _OUTER.format("left") + _OUTPUTS.format(" distinct"),
+    "right": _OUTER.format("right") + _OUTPUTS.format(" distinct"),
+    "full": _OUTER.format("full") + _OUTPUTS.format(""),
+    "inner": _OUTER.format("inner") + _OUTPUTS.format(" distinct"),
+    "merged": _OUTER.format("left") + _OUTPUTS.format(""),
+    "limited": _OUTER.format("left")
+    + _OUTPUTS.format("")
+    + "    order by lhs.id, r.id\n    limit 9",
+    "partly": _OUTER.format("left") + _OUTPUTS.format("") + _RANKED.format("j.key"),
+    "any": _OUTER.format("left")
+    + _OUTPUTS.format("")
+    + "        n = any(x.id == lhs.id for x in rhs)",
+}
+_OVER_OUTER["regrouped"] = (
+    "from m\n    group by a, ja, la, rk, ri\n    select:\n        a\n        ja\n"
+    f"        la\n        rk\n        ri\n        n = count()\ntable m:\n    {_OVER_OUTER['grouped']}"
+)
+_OVER_OUTER |= {
+    operation: f"{operation}:\n        from m\n        from m\ntable m:\n    {_OVER_OUTER['merged']}"
+    for operation in (
+        "union all",
+        "union distinct",
+        "intersect all",
+        "intersect distinct",
+        "except distinct",
+    )
+}
+# The `let` captures a column of the FULL JOIN, which its own LEFT JOIN writes as an IF.
+_OVER_OUTER["captured"] = """let kept:
+        capture r
+        from rhs
+        where rhs.id == r.id
+        select:
+            rk = r.key
+            ri = rhs.id
+    from lhs
+    let r = rhs
+    full join r on lhs.key == r.key
+    let z = kept
+    left join z on True
+    select:
+        a = lhs.id
+        ja = lhs.key
+        rk = z.rk
+        ri = z.ri
+"""
+_OVER_OUTER["handed on"] = _OVER_OUTER["captured"].replace(
+    "left join z on True", "inner join z on lhs.key == z.rk"
+)
+# The JOINs before the LATERAL table stand in a relation that ends in HAVING TRUE.
+_OVER_OUTER["apart"] = """let low:
+        capture j
+        from rhs
+        where rhs.id == j.id
+        select v = rhs.key
+        order by:
+            rhs.id
+        limit 1
+    from lhs
+    let r = rhs
+    left join r on lhs.key == r.key
+    let j = lhs
+    inner join j on r.id == j.id
+    let l = low
+    left join l on True
+    where j.key == r.key
+    select:
+        a = lhs.id
+        v = l.v
+"""
+_TESTING = "from s\n    where {}\n    select a"
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    ("stored", "query", "held"),
+    [
+        *(
+            pytest.param(stored, _TESTING.format("ja == rk"), held, id=stored)
+            for stored, held in {
+                "grouped": "{} = COALESCE({})",
+                "window": "{} = COALESCE({})",
+                "distinct": "{} = COALESCE({})",
+                "full": "{} = COALESCE({})",
+                "right": "COALESCE({}) = {}",
+                "any": "{} = COALESCE({})",
+                "regrouped": "{} = COALESCE({})",
+                "union all": "{} = COALESCE({})",
+                "union distinct": "{} = COALESCE({})",
+                "intersect all": None,
+                "intersect distinct": None,
+                "except distinct": None,
+                "captured": None,
+                "inner": None,
+                "merged": None,
+                "limited": None,
+                "partly": None,
+            }.items()
+        ),
+        *(
+            pytest.param("full", _TESTING.format(test), held, id=test)
+            for test, held in {
+                "rk == ja": "COALESCE({}) = {}",
+                "not ja != rk": "{} <> COALESCE({})",
+                "ja in (rk)": "{} IN (COALESCE({}))",
+                "not rk not in (ja)": "COALESCE({}) NOT IN ({})",
+                "ja == rk or 1 == 2": "{} = COALESCE({})",
+                "ja == +rk": "{} = COALESCE((+{}))",
+                "ja != rk": None,
+                "ja <= rk": None,
+                "ja in (rk, 3)": None,
+                "rk == 5 and ja == 5": None,
+                "ja == rk + 0": None,
+                "ja == la": None,
+                "ri == rk": None,
+                "(ja == rk) == True": None,
+            }.items()
+        ),
+        pytest.param(
+            "full",
+            "from rhs\n    where any(z.ja == z.rk and z.a == rhs.id for z in s)\n    select id",
+            "{} = COALESCE({})",
+            id="in an any",
+        ),
+        pytest.param(
+            "handed on",
+            "from s\n    select a",
+            "{} = COALESCE({})",
+            id="in an on beside a captured column",
+        ),
+        pytest.param(
+            "apart",
+            "from s\n    select a",
+            "{} = COALESCE({})",
+            id="over joins kept apart from a lateral table",
+        ),
+        pytest.param(
+            "full",
+            "from w\n    select id, n\ntable w:\n    from rhs\n    select:\n        id\n"
+            "        n = any(z.ja == z.rk and z.a == rhs.id for z in s)",
+            "{} = COALESCE({})",
+            id="in an any of an output",
+        ),
+        pytest.param(
+            "full",
+            "from rhs\n    let z = s\n"
+            "    inner join z on z.a == rhs.id and z.ja == z.rk\n    select id = rhs.id",
+            "{} = COALESCE({})",
+            id="in an on",
+        ),
+    ],
+)
+def test_mysql_keeps_the_test_of_an_outer_join_beside_an_equality_that_it_pushes(
+    tmp_path, target, stored, query, held
+):
+    """MySQL 8.4.12 pushes a condition into a relation that it stores once it has turned the outer
+    JOINs there that it can into inner ones. An equality of a column of the NULL-extended side
+    with another column then costs the JOIN its own test, so that column stands in a COALESCE."""
+    body = f"table s:\n    {_OVER_OUTER[stored]}\nquery result:\n    {query}\n"
+    doc = public(emit(tmp_path, target, body))
+    assert doc["status"] == "VERIFIED", (doc["blockers"], doc["diagnostics"])
+    opened = [
+        item for item in doc["ranges"] if item["role"] == "equality_coalesce_open"
+    ]
+    assert len(opened) == (target == "mysql" and held is not None)
+    if opened:
+        assert held is not None
+        text = re.escape(held).replace(r"\{\}", r"`\w+`\.`\w+`")
+        assert re.search(rf"\({text}\)", doc["sql"]), doc["sql"]
+        for form in ("", "IFNULL("):
+            forms = {"equality_coalesce_open": form}
+            if not form:
+                forms["equality_coalesce_close"] = ""
+            with pytest.raises(ValueError):
+                public(reformed(doc, forms))
+
+
 _UNMATCHED_HEADER = """shape Row:
     id: Int
     key: Int | None
@@ -2180,6 +2386,21 @@ def _typed(directory, target, body):
         directory, {"main.pietto": source}, json.dumps(contract)
     )
     return public(outcome), probe.file_emits(source, target)
+
+
+def test_mysql_coalesces_no_side_of_an_equality_that_it_reads_through_a_cast(tmp_path):
+    """The CAST of two Decimals leaves MySQL no equality of two columns to misread."""
+    body = (
+        "table s:\n    from lhs\n    let r = rhs\n    left join r on lhs.id == r.id\n"
+        "    select distinct a = lhs.id, fee = lhs.fee, cost = r.cost\n"
+        "query result:\n    from s\n    where fee == cost\n    select a\n"
+    )
+    doc, _ = _typed(tmp_path, "mysql", body)
+    assert doc["status"] == "VERIFIED", doc["blockers"]
+    assert "COALESCE(" not in doc["sql"]
+    assert re.search(r"\(CAST\(\S+ AS DECIMAL\(\d+,3\)\) = \S+\)", doc["sql"]), doc[
+        "sql"
+    ]
 
 
 # Forms over types that no query of a project takes in them, and those that one takes.

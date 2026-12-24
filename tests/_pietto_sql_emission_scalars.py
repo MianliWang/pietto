@@ -541,7 +541,7 @@ class _Scalars(_State):
         """One operand of a test, and the close of its CAST but for the DATETIME(6) of a
         MySQL Date, which marks the operand."""
         operand, cast = self.equality_side(
-            original, lambda: self.row_parse(block, port_kind)
+            original, lambda: self.coalesced_operand(block, port_kind, original)
         )
         if self.family == "mysql" and cast == " AS DATETIME(6))":
             return {**operand, "stamped": True}, None
@@ -627,6 +627,20 @@ class _Scalars(_State):
             ("decimal", original, opened["start"], closed["end"])
         )
         return {**node, "decimal_cast": (guarded, cast)}
+
+    def coalesced_operand(self, block, port_kind, original):
+        """A value, or the column of an equality in a COALESCE of its own
+        (`misread_equalities`)."""
+        if self.peek() != "equality_coalesce_open":
+            return self.row_parse(block, port_kind)
+        self.equality_coalesces += 1
+        opened, _ = self.take("syntax", "equality_coalesce_open", "COALESCE(", original)
+        operand = self.row_parse(block, port_kind)
+        closed, _ = self.take("syntax", "equality_coalesce_close", ")", original)
+        self.expected_ranges.append(
+            ("equality_coalesce", original, opened["start"], closed["end"])
+        )
+        return operand
 
     def null_cast_operand(self, block, port_kind, original):
         """One typed NULL operand of Int arithmetic, CAST to the target's
@@ -1364,7 +1378,7 @@ class _Scalars(_State):
                 original,
                 "membership_operator",
                 lambda _: self.equality_side(
-                    original, lambda: self.row_parse(block, port_kind)
+                    original, lambda: self.coalesced_operand(block, port_kind, original)
                 ),
             )
             token = spelled

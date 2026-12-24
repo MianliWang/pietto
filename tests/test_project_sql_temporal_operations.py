@@ -267,8 +267,9 @@ def test_a_civil_literal_is_read_in_every_clause_and_replayed(tmp_path, target):
 
 
 def test_a_date_beside_a_timestamp_is_cast_wherever_mysql_tests_the_pair(tmp_path):
-    """A JOIN condition over the rows of a relation, a relation filter and the
-    condition of an aggregate; the replay refuses the bare Date."""
+    """A JOIN condition over the rows of a relation, a relation filter, the
+    condition of an aggregate and an equality over the rows of an outer JOIN,
+    which needs no COALESCE beside the cast; the replay refuses the bare Date."""
     joined = _emitted(
         tmp_path / "joined",
         "mysql",
@@ -285,7 +286,17 @@ def test_a_date_beside_a_timestamp_is_cast_wherever_mysql_tests_the_pair(tmp_pat
         "        n = sum(1 for x in group if x.ts == x.d2)\n",
         entry="query result:",
     )
+    paired = _emitted(
+        tmp_path / "paired",
+        "mysql",
+        "    from pairs\n    where d == ts\n    select:\n        n\n",
+        entry="table pairs:\n    from rows\n    let r = rows\n"
+        "    left join r on r.id == rows.id\n    group by rows.d, r.ts\n"
+        "    select:\n        d = rows.d\n        ts = r.ts\n"
+        "        n = count()\n\nquery result:",
+    )
     for public, tests in (
+        (paired, ("(CAST(`s2`.`c0` AS DATETIME(6)) = `s2`.`c1`)",)),
         (
             joined,
             (

@@ -278,6 +278,12 @@ fn render_units(w: &mut _Writer<'_>, units: &[Unit]) -> Raises<()> {
         w.equated = equated_types(w.ast, units);
         (w.markers, w.stored, w.apart) = null_extensions(w.ast, units, &w.nullable);
         w.readers = stored_readers(units, &w.stored, &w.apart);
+        // A copy ends in a LIMIT too, and so does an INTERSECT or EXCEPT that MySQL computes.
+        let counted = (units.iter())
+            .filter(|unit| matches!(unit, Unit::Set(body) if sets::mysql_counted(w, body)));
+        let limited = (w.stored.iter()).chain(&w.copied).chain(counted);
+        let limited = limited.cloned().collect();
+        w.pushed = pushed_equalities(w.ast, units, &limited, &w.apart, &w.markers);
     }
     if !cte_units.is_empty() {
         let scope = w.scope()?;

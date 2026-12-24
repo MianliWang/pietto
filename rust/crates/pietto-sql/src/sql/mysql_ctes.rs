@@ -138,7 +138,7 @@ fn condition_joins(
 /// A CTE that MySQL does not merge, and the name of one of its columns.
 type CteColumn = (Arc<SymbolId>, String);
 
-fn digest(value: &impl Hash) -> u64 {
+pub(super) fn digest(value: &impl Hash) -> u64 {
     let mut digest = DefaultHasher::new();
     value.hash(&mut digest);
     digest.finish()
@@ -252,6 +252,8 @@ impl Ctes {
         // After them: a sum with zero gives MySQL no column to look up by.
         equalities_apart(&mut written);
         memberships_apart(&mut written);
+        // Last: `equalities_apart` looks for equalities of two columns.
+        self.pushes_apart(&mut written);
         Ok(written)
     }
 
@@ -324,12 +326,7 @@ impl Ctes {
             ctes: self,
             relation,
             from,
-            chains: (self
-                .chains(relation, false, &|input| self.joins(input))
-                .0
-                .iter())
-            .map(|(position, _)| *position)
-            .collect(),
+            chains: self.chains(relation, false, &|input| self.joins(input)).0,
             removed: HashMap::new(),
             rejected: HashSet::new(),
             keys: OnceCell::new(),
@@ -985,11 +982,12 @@ impl Laterals {
 /// A relation as a reader of the described relations that it reads.
 pub struct Reader<'a> {
     ctes: &'a Ctes,
-    relation: &'a RelationIR,
+    pub(super) relation: &'a RelationIR,
     /// The alias of the FROM input of a relation without JOINs.
     from: &'a str,
-    /// The positions of its JOINs whose earlier inputs a derived table holds (`Ctes::chains`).
-    chains: Vec<usize>,
+    /// The positions of its JOINs whose earlier inputs a derived table holds, and whether that
+    /// ends in a LIMIT (`Ctes::chains`).
+    pub(super) chains: Vec<(usize, bool)>,
     /// The inputs whose left-out rows a condition removes (`Reader::removed`).
     removed: HashMap<usize, Option<usize>>,
     /// The outer JOINs below whose left-out rows a condition removes, as `Column::nulls` knows
@@ -1137,7 +1135,7 @@ impl Reader<'_> {
     /// Whether the derived table of a chain before one of the first `joins` JOINs, or before the
     /// next, holds the input.
     fn in_chain(&self, input: usize, joins: usize) -> bool {
-        (self.chains.iter()).any(|&position| input <= position && position <= joins)
+        (self.chains.iter()).any(|&(position, _)| input <= position && position <= joins)
     }
 
     /// An output as a column of the relation's readers.
@@ -1408,6 +1406,22 @@ impl Reader<'_> {
         found
     }
 
+    /// Whether the derived table of its QUALIFY ends in a LIMIT, since MySQL may push the predicate
+    /// into that (`Column::limited`).
+    pub(super) fn limits_qualify(&self) -> bool {
+        let outputs = &self.relation.projections;
+        self.relation.qualify.iter().any(|item| {
+            _field_refs(&[&item.expression]).iter().any(|field| {
+                let output = (outputs.iter()).find(|output| {
+                    field.field.is_none() && output.name.as_ref() == Some(&field.name)
+                });
+                let read = ExpressionIR::FieldRefIR(field.clone());
+                let column = self.output(output.map_or(&read, |output| &output.expression), false);
+                !column.limited.is_empty()
+            })
+        })
+    }
+
     /// The CTEs that MySQL must not merge into the relation, and those that it must not push a
     /// condition of the relation into.
     fn apart(&self) -> (HashSet<Arc<SymbolId>>, HashSet<Arc<SymbolId>>) {
@@ -1462,7 +1476,7 @@ impl Reader<'_> {
     }
 
     /// The output that a bare key names, as an ORDER BY or QUALIFY key may, else the key.
-    fn named<'b>(&'b self, key: &'b ExpressionIR) -> &'b ExpressionIR {
+    pub(super) fn named<'b>(&'b self, key: &'b ExpressionIR) -> &'b ExpressionIR {
         let ExpressionIR::FieldRefIR(field) = key else {
             return key;
         };
@@ -2114,15 +2128,27 @@ fn placeless(expression: &ExpressionIR) -> ExpressionIR {
 /// The GROUP BY keys of a relation and the PARTITION BY keys of the windows in its outputs, each
 /// `placeless`.
 fn grouping_keys(relation: &RelationIR) -> HashSet<ExpressionIR> {
-    let mut found: HashSet<_> = relation.group_keys.iter().map(placeless).collect();
     let outputs = relation.projections.iter().map(|item| &item.expression);
-    for item in source_order(outputs.cloned().collect()) {
+    let windows = partition_keys(outputs).into_iter().flatten();
+    (relation.group_keys.iter())
+        .map(placeless)
+        .chain(windows.map(|key| placeless(&key)))
+        .collect()
+}
+
+/// The PARTITION BY keys of the windows in some expressions; None without a window.
+pub(super) fn partition_keys<'a>(
+    expressions: impl Iterator<Item = &'a ExpressionIR>,
+) -> Option<Vec<ExpressionIR>> {
+    let mut found = None;
+    for item in source_order(expressions.cloned().collect()) {
         let spec = match &item {
             ExpressionIR::WindowCallIR(call) => &call.spec,
             ExpressionIR::AggregateWindowCallIR(call) => &call.spec,
             _ => continue,
         };
-        found.extend(spec.partition_by.iter().map(placeless));
+        let keys = spec.partition_by.iter().cloned();
+        found.get_or_insert_with(Vec::new).extend(keys);
     }
     found
 }
@@ -2133,7 +2159,7 @@ fn is_equality(node: &ComparisonIR) -> bool {
 }
 
 /// The input of its relation that a field reads, or None without JOINs.
-fn input_ordinal(field: &FieldRefIR) -> Option<usize> {
+pub(super) fn input_ordinal(field: &FieldRefIR) -> Option<usize> {
     let input = field.field.as_ref()?.input?;
     usize::try_from(input).ok()
 }
@@ -2199,7 +2225,7 @@ fn counts_by_index(relation: &RelationIR) -> bool {
 }
 
 /// `COALESCE(x, x)`, which is `x` but to MySQL no column of an index.
-fn coalesced(value: &ExpressionIR) -> ExpressionIR {
+pub(super) fn coalesced(value: &ExpressionIR) -> ExpressionIR {
     coalesce(vec![value.clone(), value.clone()])
 }
 

@@ -3012,6 +3012,8 @@ twice is refused (PIE-B1000), as its two copies could pick different tied rows
 A QUALIFY relation's CTE ends with `LIMIT 18446744073709551615` (see
 [Single files and projects](#single-files-and-projects)), and so may the
 derived table ([Relations of a file on MySQL](#relations-of-a-file-on-mysql)).
+A condition that compares a field of one side with one of the other by equality
+[coalesces one of them](#mysql-equalities-over-the-rows-of-an-outer-join).
 Each later FULL JOIN
 writes its derived table, which holds the earlier ones, in both branches, so
 the SQL doubles with each FULL JOIN; MySQL emulates at most 8 in one relation
@@ -3053,8 +3055,11 @@ non-null key yield six rows. A NULL key on each side adds two unmatched
 rows. Where each condition is `same_value`, a matched row can have only NULL
 keys, so the second branch reads one generated row beside the left input,
 ``CROSS JOIN (SELECT 1 AS `c0`) AS `m` ``, and tests that value, which is NULL
-in an unmatched row alone; a NULL key on each side then matches. Each later JOIN reads the published columns of the previous stage.
-A FULL JOIN reads it in both branches, so the SELECTs that MySQL makes of the
+in an unmatched row alone; a NULL key on each side then matches. Each later JOIN
+reads the published columns of the previous stage, and a
+later condition that compares a field of one side with one of the other by equality
+[coalesces one of them](#mysql-equalities-over-the-rows-of-an-outer-join).
+A FULL JOIN reads that stage in both branches, so the SELECTs that MySQL makes of the
 SQL double, and a query with an 11th FULL JOIN is
 [too large for the server](#statements-too-large-for-the-server).
 
@@ -3159,7 +3164,11 @@ stores. A statement that reads a view made from Pietto's SQL runs under its
 session's switches: with one of the first two off it can give the wrong rows
 above, and at MySQL's defaults it can fail where the view holds an INTERSECT or
 EXCEPT. Put the same hint right after the `SELECT` of the statement that reads
-the view; it holds for the view's body too.
+the view; it holds for the view's body too. The hint does not help where that
+statement compares two columns of the view by equality and the view holds an outer
+JOIN: write the comparison as
+[the section on such equalities](#mysql-equalities-over-the-rows-of-an-outer-join)
+says.
 
 The hint does not cover internal temporary tables in `MEMORY`: a session that
 sets `internal_tmp_mem_storage_engine` to it can lose rows of a FULL JOIN over a
@@ -3356,6 +3365,86 @@ SQL of the relation itself holds a parameter, which a copy would repeat, and
 where [the next section](#mysql-relations-that-a-statement-reads-twice) refuses it
 for a relation that MySQL stores anyway, such as one with a test in its `select`.
 A second declaration under another name is a relation of its own.
+
+### MySQL equalities over the rows of an outer JOIN
+
+MySQL 8.4.12 can lose a condition of an outer JOIN, and returns rows that the JOIN
+does not hold, without an error, where a reader compares two columns of the
+relation by equality: one of the side whose row may be missing, and one from
+outside that side. This query asks for the tickets of each team's lead, once for
+each member whom the lead mentors, and MySQL returned the tickets of every mentor:
+
+```pietto
+shape Team:
+    id: Int
+    lead: Int
+
+shape Person:
+    id: Int
+    team: Int
+    mentor: Int
+
+shape Ticket:
+    id: Int
+    person: Int
+
+source teams: Team = mysql.table("teams")
+
+source people: Person = mysql.table("people")
+
+source tickets: Ticket = mysql.table("tickets")
+
+query result:
+    from teams
+    inner join people on teams.id == people.team
+    full join tickets on teams.lead == tickets.person
+    where people.mentor == tickets.person
+    select team = teams.id, ticket = tickets.id
+```
+
+MySQL moves the WHERE into the SELECTs of the FULL JOIN after it has decided
+that the outer JOIN there stays one. It then takes `mentor` and `person` for one
+column in the ON as well, and the hash JOIN tests one against the other and
+`lead` never. On MySQL, `emit-sql` therefore writes the column of the side whose
+row may be missing as `COALESCE(x)`, in a single file as `COALESCE(x, x)`, which
+is its value: `mentor = COALESCE(person)`. MySQL still moves that condition and
+those beside it into the relation, but no longer takes the two for one column.
+
+It does so for `==` and for `in` with one option, and for `!=` and `not in` with
+one option under a `not`, also within `and`, `or` and `not`, in a WHERE, an ON, a
+QUALIFY, an `any(...)` or the HAVING of a project, where both operands are columns
+that MySQL reads from one relation which it stores and into which it moves
+conditions:
+
+- a FULL JOIN, a `union`, or an `intersect` or `except` with a Float column;
+- a `select distinct` or an output with an `any`;
+- a relation with grouping, where both are keys of the group;
+- a relation with windows, where both are in a `partition by`;
+- a relation that ends in `HAVING TRUE` [beside a LATERAL
+  table](#mysql-joins-beside-a-lateral-table).
+
+A column counts through each relation that hands it on unchanged, and so does an
+outer JOIN in what the stored relation reads. A relation with a `limit` takes no
+condition of its reader, and neither does another `intersect` or `except`, nor a
+relation that a project
+[reads twice](#mysql-relations-that-a-statement-reads-twice), so equalities over it
+keep their SQL, as do `same_value`, a comparison with a literal, a parameter or
+a computed value, one that has a CAST or ` + 0e0` for its types, other comparisons,
+and every condition over inner JOINs alone.
+The form does not depend on indexes or on the values of parameters, which Pietto
+does not know, so it also stands where MySQL would have read the plain equality
+right. Grouped rows that such an equality reads without another condition took
+7.0 s in place of 5.1 s, over 500,000 rows; with a condition on a key they took
+the same time. The statements that `save_recoverable` and `recover` make of a query
+have the same form, wherever their own relations need it.
+
+Pietto cannot tell a MySQL view from a table, so it writes `x == y` over two
+columns of one source as it stands. Where that source is a view that holds a FULL
+JOIN, or another outer JOIN under a `UNION`, a `GROUP BY`, a `DISTINCT` or a window,
+as a view made from Pietto's SQL may, MySQL returns the same wrong rows to every
+client that compares the two columns. Write the comparison over such a view as
+`mentor == coalesce(person, person)`, with the column of the side whose row may be
+missing in the call.
 
 ### MySQL relations that a statement reads twice
 

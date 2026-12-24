@@ -4008,3 +4008,37 @@ SELECT id FROM t WHERE x = 0e0 ORDER BY id DESC;  -- 4, 2 and not 4, 2, 1
   pages that `pietto-exec` writes. Each verifier derives a form again from what it reads.
   The guard statement keeps `=`: it reads each source through a relation that MySQL
   stores whole, where no index of a table answers a test.
+## MySQL equalities over the rows of an outer JOIN, 2026-12-22
+
+A defect repair under PL.150: MySQL 8.4.12 answered statements of released
+versions with wrong rows and no error. 8.4.13 and 8.4.13.1 answer the reduced SQL
+in the same way.
+
+- The reduced SQL, with default settings and no index on `r.b`:
+  `SELECT * FROM (SELECT t.id, j.b AS x, r.b AS y FROM t JOIN j ON t.k = j.k LEFT
+  JOIN r ON t.a = r.b UNION ALL SELECT ...) AS g WHERE x = y` returns rows with
+  `t.a <> r.b`. MySQL makes outer JOINs inner before it pushes the condition into
+  the derived table. Its multiple equality of the ON then takes `x` in, so the ON
+  becomes `t.a = j.b`, and the hash JOIN writes `j.b = r.b` for that. `EXPLAIN` shows
+  no test of `t.a`.
+- One table outside the NULL-extended side is enough where the ON holds two
+  equalities and the reader two; UNION, GROUP BY, DISTINCT and windows are alike,
+  and so is a relation between the two. A LIMIT, `block_nested_loop=off` and
+  `derived_condition_pushdown=off` avoid it; none of the 21 other settings tested
+  did. An index on the compared column of the NULL-extended table avoided it
+  only where no other condition, such as `y IN (1, 3)`, read a range of it.
+- MySQL SQL coalesces the operand of the NULL-extended side in each equality that
+  can come to stand beside such a JOIN. One function names these statements for
+  single files, for the renderer and the verifier of projects and for the pages of
+  recovery, whose relations are their own; the tests find them from the SQL text
+  alone. A page stores the input whose row may be missing, and MySQL looks that up
+  by a key that it makes itself, so the released pages lost the test only over
+  columns too long for one (1,000 bytes, which `VARCHAR(250)` in utf8mb4 reaches):
+  with `VARCHAR(1000)` one gave 583 rows for 39.
+- Two columns of one source keep their SQL, also where the source is a view with
+  such a JOIN: Pietto cannot tell a view from a table, and the form over every
+  table would change the SQL of ordinary filters. The page says what to write.
+- Not taken: `derived_condition_pushdown=off` for the statement, or a LIMIT at the
+  end of the relation. Each is right too, but MySQL then builds the whole relation
+  for one key: 14.3 s in place of 1 ms over 500,000 rows. `x <=> y AND x IS NOT NULL`
+  reads `x` twice for nothing more.

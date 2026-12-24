@@ -108,7 +108,7 @@ impl RowBytes<'_> {
     }
 
     /// MySQL's table of an INTERSECT or EXCEPT, which keeps the rows that the set removes.
-    fn keeps_removed_rows(&self, unit: &SetBody) -> bool {
+    pub(super) fn keeps_removed_rows(&self, unit: &SetBody) -> bool {
         use SetOperationKind::{Except, Intersect};
         self.family == "mysql" && matches!(unit.kind, Intersect | Except) && !self.grouped(unit)
     }

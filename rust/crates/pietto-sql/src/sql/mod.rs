@@ -11,6 +11,7 @@ pub mod mysql_expressions;
 pub mod mysql_laterals;
 pub mod mysql_paired;
 pub mod mysql_pairs;
+pub mod mysql_pushed;
 pub mod mysql_relations;
 pub mod mysql_render;
 pub mod mysql_times;

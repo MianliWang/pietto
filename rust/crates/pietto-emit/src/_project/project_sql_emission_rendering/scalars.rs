@@ -256,7 +256,7 @@ impl<'a> _Writer<'a> {
         }
         let civil = rows::civil_cast(self.ast, self.family(), value, position);
         if !civil && (position != 0 || !rows::int8_widened(self.ast, self.family(), value)) {
-            return self.scalar(operand, alias);
+            return self.column_apart(value, position, alias);
         }
         let start = self.offset;
         let reference = Subject::from(value.original.original_ref());
@@ -276,6 +276,22 @@ impl<'a> _Writer<'a> {
         self.scalar(operand, alias)?;
         self.syntax(suffix, close, &reference)?;
         self.enclose(role, &reference, start);
+        Ok(())
+    }
+
+    /// An operand of a comparison without a cast, coalesced where MySQL would misread the
+    /// equality of two columns (`pushed_equalities`).
+    fn column_apart(&mut self, value: &SQLOperation, position: usize, alias: &str) -> Raises<()> {
+        let operand = (value.operands.get(position)).ok_or_else(|| unrenderable("operand"))?;
+        if self.pushed.get(value) != Some(&position) {
+            return self.scalar(operand, alias);
+        }
+        let start = self.offset;
+        let reference = Subject::from(value.original.original_ref());
+        self.syntax("COALESCE(", "equality_coalesce_open", &reference)?;
+        self.scalar(operand, alias)?;
+        self.syntax(")", "equality_coalesce_close", &reference)?;
+        self.enclose("equality_coalesce", &reference, start);
         Ok(())
     }
 
@@ -728,12 +744,13 @@ impl<'a> _Writer<'a> {
                 self.enclose("conditional", &reference, start);
                 return Ok(());
             }
-            ("membership", [operand, rest @ ..]) => {
+            ("membership", [_, rest @ ..]) => {
                 let negated = value.original.negated(ast);
                 if rest.is_empty() {
                     let constant = if negated { "TRUE" } else { "FALSE" };
                     self.syntax(constant, "membership_constant", &reference)?;
                 } else if test != ZeroTest::Plain {
+                    self.pushed.remove(value);
                     let operator = membership(negated);
                     self.syntax("(", "membership_open", &reference)?;
                     let role = "membership_operator";
@@ -744,17 +761,20 @@ impl<'a> _Writer<'a> {
                 } else {
                     let zeroed = self.zeroed(value);
                     let casts = rows::equality_operands(ast, family, value);
+                    if zeroed || casts.iter().any(Option::is_some) {
+                        self.pushed.remove(value);
+                    }
                     self.syntax("(", "membership_open", &reference)?;
-                    self.equality_side(casts[0], &reference, |w| w.scalar(operand, alias))?;
+                    let side = |w: &mut Self, at| w.column_apart(value, at, alias);
+                    self.equality_side(casts[0], &reference, |w| side(w, 0))?;
                     self.canonical_zero(zeroed, &reference)?;
                     let operator = if negated { " NOT IN (" } else { " IN (" };
                     self.syntax(operator, "membership_operator", &reference)?;
-                    for (position, operand) in rest.iter().enumerate() {
-                        if position > 0 {
+                    for (position, cast) in casts.iter().enumerate().skip(1) {
+                        if position > 1 {
                             self.syntax(", ", "membership_separator", &reference)?;
                         }
-                        let cast = casts[position + 1];
-                        self.equality_side(cast, &reference, |w| w.scalar(operand, alias))?;
+                        self.equality_side(*cast, &reference, |w| side(w, position))?;
                         self.canonical_zero(zeroed, &reference)?;
                     }
                     self.syntax("))", "membership_close", &reference)?;
@@ -823,6 +843,10 @@ impl<'a> _Writer<'a> {
             .ok_or_else(|| unrenderable("operation"))?;
         let zeroed = matches!(operator, "==" | "!=") && self.zeroed(value);
         let casts = rows::equality_operands(ast, family, value);
+        // A CAST or the sum with zero leaves MySQL no equality of two columns.
+        if zeroed || test != ZeroTest::Plain || casts.iter().any(Option::is_some) {
+            self.pushed.remove(value);
+        }
         self.syntax("(", roles[0], &reference)?;
         if test != ZeroTest::Plain {
             self.float_equality(test, operator, [0, 1], roles[1], &reference, |w, side| {

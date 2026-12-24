@@ -267,6 +267,19 @@ pub fn existence_reads(ast: &Ast, value: &RowValue) -> Vec<Arc<SQLBlockRead>> {
         .collect()
 }
 
+/// The relations of the emitted statement in order; none for a single SELECT without them.
+pub(crate) fn statement_units(artifact: &Artifact) -> &[Unit] {
+    match artifact.fields() {
+        ArtifactFields::Project(base) => match &base.ast {
+            Q::SQLSelect(_) => &[],
+            Q::SQLRowQuery(q) => &q.bodies,
+            Q::SQLJoinQuery(q) => &q.units,
+            Q::CompiledSQLQuery(q) => &q.units,
+        },
+        ArtifactFields::Compiled(base) => &base.ast.units,
+    }
+}
+
 /// py: `_project/project_refinement.py:181`
 /// R2 has no proven row coordinates for an expression block read yet, except a `[not] any(...)`
 /// conjunct of a WHERE (`existence_test`), which only filters the rows it keeps, as a semi or
@@ -274,15 +287,11 @@ pub fn existence_reads(ast: &Ast, value: &RowValue) -> Vec<Arc<SQLBlockRead>> {
 /// such a read, is checked first; the refusal precedes any connection.
 pub fn refuse_block_reads(artifact: &Artifact) -> Result<(), ValueError> {
     let empty = Ast::default();
-    let (units, arena) = match artifact.fields() {
-        ArtifactFields::Project(base) => match &base.ast {
-            Q::SQLSelect(_) => return Ok(()),
-            Q::SQLRowQuery(q) => (&q.bodies[..], &*base.arena),
-            Q::SQLJoinQuery(q) => (&q.units[..], &*base.arena),
-            Q::CompiledSQLQuery(q) => (&q.units[..], &*base.arena),
-        },
+    let units = statement_units(artifact);
+    let arena = match artifact.fields() {
+        ArtifactFields::Project(base) => &*base.arena,
         // A compiled AST's originals read no project arena.
-        ArtifactFields::Compiled(base) => (&base.ast.units[..], &empty),
+        ArtifactFields::Compiled(_) => &empty,
     };
     let refined: Vec<Arc<SQLBlockRead>> = (units.iter())
         .filter_map(|unit| match unit {

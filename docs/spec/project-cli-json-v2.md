@@ -1095,6 +1095,13 @@ that repeat those of the relation's CTE, each with its own range, then
 `terminal_column` tokens and `copy_columns_close` (`)`). The CTE stays in the
 `WITH` list.
 
+A MySQL equality that would make MySQL lose the condition of an outer JOIN
+([why](../language.md#mysql-equalities-over-the-rows-of-an-outer-join)) writes
+one of its two columns as `COALESCE(...)`, with the additive `ranges` roles
+`expression_range` role `equality_coalesce` and `syntax` roles
+`equality_coalesce_open` (`COALESCE(`) and `equality_coalesce_close` (`)`), all with
+the comparison or the `in` as subject.
+
 On MySQL a `row_number`, `rank`, `dense_rank` or `ntile` window is written
 `CAST(ROW_NUMBER() OVER (...) AS SIGNED)` (`RANK`, `DENSE_RANK`,
 `NTILE(n)`), as MySQL returns each as `BIGINT UNSIGNED`, which a binary `+`,

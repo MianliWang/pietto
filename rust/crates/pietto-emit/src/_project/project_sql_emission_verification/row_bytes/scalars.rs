@@ -95,7 +95,7 @@ impl RowBytes<'_> {
     ) -> Check<()> {
         let operand = value.operands.get(position).ok_or("IndexError")?;
         if !_civil_cast(self.ast, self.family, value, position) {
-            return self.scalar(operand, alias);
+            return self.column_apart(value, position, alias);
         }
         let start = self.t.offset;
         let reference = sub(value.original.original_ref());
@@ -167,6 +167,28 @@ impl RowBytes<'_> {
         if zeroed {
             self.syn("float_comparison_zero", subject, " + 0e0")?;
         }
+        Ok(())
+    }
+
+    /// An operand without a cast: of a MySQL equality of two columns that the server would misread
+    /// once it pushes it into their relation, the column that an outer JOIN there may leave out
+    /// stands in a COALESCE.
+    fn column_apart(
+        &mut self,
+        value: &Arc<SQLOperation>,
+        position: usize,
+        alias: &str,
+    ) -> Check<()> {
+        let operand = value.operands.get(position).ok_or("IndexError")?;
+        if self.pushed.get(value) != Some(&position) {
+            return self.scalar(operand, alias);
+        }
+        let start = self.t.offset;
+        let reference = sub(value.original.original_ref());
+        self.syn("equality_coalesce_open", &reference, "COALESCE(")?;
+        self.scalar(operand, alias)?;
+        self.syn("equality_coalesce_close", &reference, ")")?;
+        self.span("equality_coalesce", &reference, start);
         Ok(())
     }
 
@@ -644,6 +666,7 @@ impl RowBytes<'_> {
                 return Ok(());
             }
             "membership" if test != ZeroTest::Plain => {
+                self.pushed.remove(value);
                 let negated = value.original.negated(ast);
                 let operator = if negated { "!=" } else { "==" };
                 self.syn("membership_open", &reference, "(")?;
@@ -709,16 +732,20 @@ impl RowBytes<'_> {
                     } else {
                         vec![None; operands.len()]
                     };
+                    if zeroed || casts.iter().any(Option::is_some) {
+                        self.pushed.remove(value);
+                    }
                     self.syn("membership_open", &reference, "(")?;
-                    self.equality_side(casts[0], &reference, |r| r.scalar(at(0)?, alias))?;
+                    let side = |r: &mut Self, at| r.column_apart(value, at, alias);
+                    self.equality_side(casts[0], &reference, |r| side(r, 0))?;
                     self.zero(zeroed, &reference)?;
                     let operator = if negated { " NOT IN (" } else { " IN (" };
                     self.syn("membership_operator", &reference, operator)?;
-                    for (position, operand) in operands.iter().skip(1).enumerate() {
-                        if position > 0 {
+                    for (position, cast) in casts.iter().enumerate().skip(1) {
+                        if position > 1 {
                             self.syn("membership_separator", &reference, ", ")?;
                         }
-                        self.equality_side(casts[1], &reference, |r| r.scalar(operand, alias))?;
+                        self.equality_side(*cast, &reference, |r| side(r, position))?;
                         self.zero(zeroed, &reference)?;
                     }
                     self.syn("membership_close", &reference, "))")?;
@@ -822,6 +849,10 @@ impl RowBytes<'_> {
         } else {
             vec![None; operands.len()]
         };
+        // A CAST or the sum with zero leaves MySQL no equality of two columns.
+        if zeroed || test != ZeroTest::Plain || casts.iter().any(Option::is_some) {
+            self.pushed.remove(value);
+        }
         self.syn(roles[0], &reference, "(")?;
         if test != ZeroTest::Plain {
             self.float_equality(test, operator, roles[1], &reference, |r, side| {

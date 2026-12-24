@@ -43,6 +43,7 @@ use crate::_project::project_sql_emission_joins::{
 use crate::_project::project_sql_emission_nested::{
     self as collecting, CollectLateral, CollectOrdinal,
 };
+use crate::_project::project_sql_emission_pushed::{page_equalities, pushed_equalities};
 use crate::_project::project_sql_emission_results::{self as resulting, RowResultBody};
 use crate::_project::project_sql_emission_rows::{
     self as rows, PlanRef, RowValue, SQLBlockRead, SQLBlockTarget, SQLListOperation, SQLOperation,
@@ -269,6 +270,8 @@ pub struct _Writer<'a> {
     stored: HashSet<Unit>,
     /// `laterals_apart` of a MySQL statement.
     apart: HashMap<Unit, bool>,
+    /// `pushed_equalities` of a MySQL statement.
+    pushed: HashMap<Arc<SQLOperation>, usize>,
     /// `nullable_units` of a MySQL statement, and its `mysql_copies`.
     nullable: HashSet<Unit>,
     copied: HashSet<Unit>,
@@ -385,6 +388,7 @@ impl<'a> _Writer<'a> {
             markers: HashMap::new(),
             stored: HashSet::new(),
             apart: HashMap::new(),
+            pushed: HashMap::new(),
             nullable: HashSet::new(),
             copied: HashSet::new(),
             readers: HashSet::new(),
@@ -515,6 +519,13 @@ impl<'a> _Writer<'a> {
     pub fn read_text_sources(&mut self) {
         self.text_sources = true;
         self.char_sources = false;
+    }
+
+    /// Writes the values of a page of recovery, whose relations pietto-exec makes of `units`.
+    pub fn read_page(&mut self, units: &[Unit]) {
+        if self.family() == "mysql" {
+            self.pushed = page_equalities(self.ast, units);
+        }
     }
 
     /// Opens and closes the cast of `rows::char_field`, when `char` says the read needs one.

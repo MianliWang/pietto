@@ -33,6 +33,7 @@ use crate::_project::project_execution_binding_verification::{
     UseOwner, artifact_arguments, use_owner,
 };
 use crate::_project::project_guard_program::{GuardControl, GuardStatement};
+use crate::_project::project_refinement::statement_units;
 use crate::py::{
     ArtifactFields, EmissionArtifactOrCompiledEmissionArtifact as Artifact, IntOrExpr,
     SelectOrSetQuery, ValueError,
@@ -1161,6 +1162,7 @@ fn render_in(
     }
     w.read_text_sources();
     w.in_order = in_order;
+    w.read_page(statement_units(artifact));
     let mut r = Renderer {
         w,
         subject,

@@ -97,7 +97,7 @@ pub fn _set_operand_select(
 
 /// Whether MySQL computes this set as an INTERSECT or EXCEPT, in a table that keeps the
 /// removed rows beside a hidden counter.
-fn mysql_counted(w: &_Writer<'_>, unit: &SetBody) -> bool {
+pub(super) fn mysql_counted(w: &_Writer<'_>, unit: &SetBody) -> bool {
     w.family() == "mysql" && unit.kind != SetOperationKind::Union && !grouped_set(w, unit)
 }
 

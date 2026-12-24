@@ -26,6 +26,7 @@ from _pietto_sql_emission_joins import _Joins
 from _pietto_sql_emission_laterals import _Laterals
 from _pietto_sql_emission_mysql import _Mysql
 from _pietto_sql_emission_parameters import _fixed_payload, decoded_arguments
+from _pietto_sql_emission_pushed import misread_equalities
 from _pietto_sql_emission_requirements import _decode_row_denominators
 from _pietto_sql_emission_results import _Results
 from _pietto_sql_emission_scalars import _Scalars
@@ -375,6 +376,7 @@ class _FixedDecoder(
         self.rowless_tests: list[dict[str, Any]] = []
         # Those over a let that reads the tested row and that MySQL does not merge.
         self.stored_tests: list[dict[str, Any]] = []
+        self.equality_coalesces = 0
         self.inline_depth = [0]
         self.conditions: list[tuple[Any, Any, str | None, bool, str]] = []
         # The types of two columns that `=` or `<>` compares, one of which can be NULL, and
@@ -568,6 +570,14 @@ class _FixedDecoder(
                 "tests compare with 1 exactly inside a MySQL outer JOIN, beside a semijoin "
                 "or over rows that MySQL stores for each tested row",
             )
+        misread = (
+            misread_equalities(self.document["sql"]) if self.family == "mysql" else []
+        )
+        _need(
+            len(misread) == self.equality_coalesces
+            and all(needed == held for needed, held in misread),
+            "a COALESCE stands exactly in an equality that MySQL would misread",
+        )
         if self.family == "mysql":
             self.kept_relations()
         _need(

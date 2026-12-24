@@ -7,6 +7,7 @@ use crate::_project::project_sql_emission_ast::{
 };
 use crate::_project::project_sql_emission_joins::{NATIVE_KINDS, SENTINEL, null_rejected_ports};
 use crate::_project::project_sql_emission_nested::{CollectLateral, CollectOrdinal};
+use crate::_project::project_sql_emission_pushed::pushed_equalities;
 use crate::_project::project_sql_emission_rendering::{
     MysqlNeeds, OPERATORS, laterals_apart, limited_units, operator_token,
 };
@@ -114,6 +115,7 @@ pub(super) fn verify(
         markers: HashMap::new(),
         stored: HashSet::new(),
         apart: HashMap::new(),
+        pushed: HashMap::new(),
         body: 0,
         names: HashMap::new(),
         reads: Vec::new(),
@@ -149,6 +151,21 @@ pub(super) fn verify(
         stored.extend(limited_units(&r.apart));
         (r.markers, _) = extended_values(ast, units, &r.extended, &stored);
         r.kept = kept_rows(units, &stored, &r.apart);
+        // A relation that is read by a copy ends in a LIMIT too, and so does an INTERSECT or
+        // EXCEPT in whose table MySQL keeps the removed rows.
+        let copies = rendered
+            .events
+            .iter()
+            .filter(|event| event.role == "copy_open");
+        let mut limited = stored.clone();
+        for unit in ctes {
+            let subject = unit_subject(unit)?;
+            let removed = matches!(unit, Unit::Set(body) if r.keeps_removed_rows(body));
+            if removed || copies.clone().any(|copy| copy.subject == subject) {
+                limited.insert(unit.clone());
+            }
+        }
+        r.pushed = pushed_equalities(ast, units, &limited, &r.apart, &r.markers);
         r.stored = stored;
         r.equated = equated_types(ast, units);
     }
@@ -248,6 +265,8 @@ struct RowBytes<'a> {
     stored: HashSet<Unit>,
     /// `laterals_apart`: the units that end in that LIMIT or in HAVING TRUE.
     apart: HashMap<Unit, bool>,
+    /// `pushed_equalities` of a MySQL statement.
+    pushed: HashMap<Arc<SQLOperation>, usize>,
     /// The CTE whose body is read (the final body: the CTE count), each CTE's position by its
     /// name, and the CTEs that each body reads by name or by a copy of their SQL.
     body: usize,
