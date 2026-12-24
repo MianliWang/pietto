@@ -69,6 +69,5 @@ literals of a statement before it builds it: when they alone pass the
 has the one blocker PIE-B1007 `sql_byte_limit_exceeded` or
 `artifact_byte_limit_exceeded`, where it could list others before. The measure
 holds the literal arguments of window functions, such as the default of a `lag`
-or `lead`, and on DuckDB the literals of outputs that its SQL drops. So a query
-whose unread window outputs hold more than 8 MiB of literals stays refused on DuckDB,
-as in 0.2.7.
+or `lead`. It leaves out the literals of outputs that DuckDB's SQL drops because
+nothing reads them.

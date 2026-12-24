@@ -946,9 +946,9 @@ read. The SQL holds its text at each read, so a statement whose `Text` literals
 alone pass the `sql_bytes` limit, 8 MiB, is refused before it is built
 (PIE-B1007 `sql_byte_limit_exceeded`; with bound values,
 `artifact_byte_limit_exceeded`), as its only blocker. The arguments of a window
-function count too, such as the default of a `lag` or `lead`. On DuckDB, whose
-SQL drops the outputs that nothing reads, the literals of those outputs count as
-well: Pietto writes them all once to find the ones that are read.
+function count too, such as the default of a `lag` or `lead`. The literals of
+outputs that nothing reads count only where the SQL holds them: DuckDB's SQL
+drops such outputs, so they do not count there.
 
 A constant is one value for the whole project, chosen when the SQL is
 compiled. A value that changes from one execution to the next is a query

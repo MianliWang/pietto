@@ -381,8 +381,7 @@ fn one(code: &str, detail: &str) -> Vec<Arc<Blocker>> {
 
 /// The size limit that the texts of the plan's Text literals pass by themselves. A read of a
 /// constant shares its text up to the plan; the SQL tree copies it for each read, which could
-/// take gigabytes before the SQL is measured. DuckDB's unread outputs count too: its first pass
-/// writes them all to find those that are read.
+/// take gigabytes before the SQL is measured.
 pub(crate) fn literal_text_excess(
     ast: &Ast,
     plan: &ProjectSQLPlan,

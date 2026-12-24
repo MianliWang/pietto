@@ -352,10 +352,11 @@ _READS = {
     + "".join(
         f"        c{i} = lag(s, 1, long) window(order by id)\n" for i in range(17)
     ),
-    # DuckDB's statement drops the columns that nothing reads; they count all the same.
-    "unread": "table p:\n    from t\n    select:\n        id\n"
+    # DuckDB writes one query of several relations in stages.
+    "stages": "table p:\n    from t\n    select:\n        id\n"
     + "".join(f"        c{i} = long\n" for i in range(17))
-    + "\nquery q:\n    from p\n    where id > 0\n    select:\n        id\n",
+    + "\nquery q:\n    from p\n    where id > 0\n    select:\n        id\n"
+    + "".join(f"        c{i}\n" for i in range(17)),
 }
 
 
@@ -369,7 +370,7 @@ _READS = {
         ("postgres", "preserve", "window", "sql_byte_limit_exceeded"),
         ("mysql", "preserve", "window", "sql_byte_limit_exceeded"),
         ("duckdb", "preserve", "window", "sql_byte_limit_exceeded"),
-        ("duckdb", "preserve", "unread", "sql_byte_limit_exceeded"),
+        ("duckdb", "preserve", "stages", "sql_byte_limit_exceeded"),
     ],
 )
 def test_the_reads_of_a_long_text_are_measured_before_the_statement_is_built(
@@ -403,3 +404,82 @@ def test_the_reads_of_a_long_text_are_measured_before_the_statement_is_built(
 
     assert blockers("y") == [("PIE-B1004", "operator_environment_premise_missing")]
     assert blockers("y" * (1 << 20)) == [("PIE-B1007", detail)]
+
+
+_LONG = "".join(f"        c{i} = long\n" for i in range(17))
+_WINDOWS = "".join(
+    f"        c{i} = lag(s, 1, long) window(order by id)\n" for i in range(17)
+)
+_UNREAD = {
+    "let": (
+        "query q:\n    from t\n"
+        + "".join(f"    let v{i} = long\n" for i in range(17))
+        + "    select:\n        id\n",
+        0,
+    ),
+    "earlier query": (
+        f"query p:\n    from t\n    select:\n        id\n{_LONG}"
+        "\nquery q:\n    from p\n    select:\n        id\n",
+        0,
+    ),
+    "window default": (
+        f"query p:\n    from t\n    select:\n        id\n{_WINDOWS}"
+        "\nquery q:\n    from p\n    select:\n        id\n",
+        0,
+    ),
+    "joined": (
+        f"query p:\n    from t\n    select:\n        id\n{_LONG}"
+        "\nquery q:\n    from t\n    inner join p on p.id == t.id\n"
+        "    select:\n        id = t.id\n",
+        0,
+    ),
+    "one is read": (
+        f"query p:\n    from t\n    select:\n        id\n{_LONG}"
+        "\nquery q:\n    from p\n    select:\n        id\n        c3\n",
+        1,
+    ),
+}
+
+
+@pytest.mark.parametrize("form", _UNREAD)
+def test_duckdb_counts_the_long_texts_that_its_sql_holds(
+    tmp_path: Path, form: str
+) -> None:
+    """17 MiB of outputs that nothing reads refuse no statement; its own size does."""
+    query, held = _UNREAD[form]
+    source = f'{table("duckdb")}long: Text = "x"\n\n{query}'
+    root = write_project(tmp_path / "project", {"main.pietto": source}, "duckdb")
+    path = root / "contract.json"
+    contract = json.loads(path.read_text(encoding="utf-8"))
+
+    def emit(limit: int) -> dict[str, Any]:
+        limited = {
+            "key": "resource_limits",
+            "scope": "statement",
+            "value": {"sql_bytes": limit},
+        }
+        environment = [*contract["environment"], limited]
+        path.write_text(
+            json.dumps({**contract, "environment": environment}), encoding="utf-8"
+        )
+        emission = compile_sql(
+            root,
+            module="main.pietto",
+            kind="query",
+            name="q",
+            dialect="duckdb",
+            emission_contract="contract.json",
+            constants={"long": "y" * (1 << 20)},
+        )
+        return json.loads(emission.document)
+
+    whole = emit(8 << 20)
+    assert whole["status"] == "VERIFIED", whole["blockers"]
+    sql = whole["sql"]
+    assert sql.count("y" * (1 << 20)) == held
+    assert emit(len(sql))["sql"] == sql
+    (blocker,) = emit(len(sql) - 1)["blockers"]
+    assert (blocker["code"], blocker["subject"]["detail"]) == (
+        "PIE-B1007",
+        "sql_byte_limit_exceeded",
+    )

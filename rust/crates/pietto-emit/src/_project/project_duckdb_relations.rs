@@ -162,6 +162,13 @@ impl DuckDBStages {
     pub(super) fn width(&self) -> i64 {
         self.width
     }
+    /// The bytes that the literals take in the SQL. The fragments share a long text; the SQL
+    /// holds it once for each.
+    pub(super) fn literal_bytes(&self) -> i64 {
+        (self.code.iter().filter(|f| f.kind == "literal"))
+            .map(|f| f.text.len() as i64)
+            .sum()
+    }
     pub(super) fn counts(&self) -> &[(IdRef, CountBounds)] {
         &self.counts
     }
@@ -359,8 +366,9 @@ struct Builder<'a> {
     computed: bool,
     // Whether an operand is written again, after the read that raises its own failures.
     unguarded: bool,
-    // The SQL of each text: every call of a `def` shares its texts, and so do their fragments,
-    // which are all built before the limit of the SQL is tested.
+    // The SQL of each text that was read: every call of a `def` shares its texts, and so do their
+    // fragments, which are all built before the limit of the SQL is tested. A text is checked and
+    // written once.
     texts: HashMap<*const str, Arc<str>>,
 }
 impl Builder<'_> {
@@ -451,6 +459,12 @@ impl Builder<'_> {
         };
         let literal = self.values.ast.get(id);
         let value = &literal.value;
+        if let LiteralValue::Str(text) = value
+            && let Some(known) = self.texts.get(&Arc::as_ptr(text)).cloned()
+        {
+            self.part(owner, "literal", "literal", known);
+            return Some(Shape::new("Text", false));
+        }
         let val = py_value(value);
         if !literal_holds(&val) {
             if matches!(value, LiteralValue::Str(text) if text.contains('\0')) {
@@ -470,18 +484,12 @@ impl Builder<'_> {
             shape.bounds = Some((n, n));
             shape.written = Some(sql::written_digits(&val));
         }
-        let written = || -> Arc<str> {
-            let (start, text, end) = sql::_literal(&val);
-            format!("{start}{text}{end}").into()
-        };
-        let text = match value {
-            LiteralValue::Str(text) => {
-                let known = self.texts.entry(Arc::as_ptr(text));
-                known.or_insert_with(written).clone()
-            }
-            _ => written(),
-        };
-        self.part(owner, "literal", "literal", text);
+        let (start, text, end) = sql::_literal(&val);
+        let written: Arc<str> = format!("{start}{text}{end}").into();
+        if let LiteralValue::Str(text) = value {
+            self.texts.insert(Arc::as_ptr(text), written.clone());
+        }
+        self.part(owner, "literal", "literal", written);
         Some(shape)
     }
     fn parameter(&mut self, owner: &IdRef, parameter: &ProjectSQLQueryParameter) -> Option<Shape> {

@@ -4618,13 +4618,18 @@ pub fn emit_duckdb_sql(
         ))];
         Ok(Arc::new(outcome))
     };
-    let limits = ResourceLimits::route(COLUMNS, MAX_PARAMETERS).bound(&contract.premises);
-    if let PlanOrUnavailable::ProjectSQLPlan(plan) = &checked.plan
-        && let Some(detail) = literal_text_excess(ast, plan, &limits)
-    {
+    let rules = _Rules::new(ast, checked, &contract, policy, rewrites)?;
+    // Stages hold only the outputs that are read; the plan holds them all.
+    let excess = match (&rules.stages, &rules.plan) {
+        (Some(stages), _) => {
+            (stages.literal_bytes() > rules.limits.sql_bytes).then_some("sql_byte_limit_exceeded")
+        }
+        (None, Some(plan)) => literal_text_excess(ast, plan, &rules.limits),
+        (None, None) => None,
+    };
+    if let Some(detail) = excess {
         return blocked("PIE-B1007", detail);
     }
-    let rules = _Rules::new(ast, checked, &contract, policy, rewrites)?;
     let blockers = rules.blockers();
     if !blockers.is_empty() {
         let mut outcome = DuckDBEmission::new("BLOCKED", diagnostics);
