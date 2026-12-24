@@ -84,8 +84,8 @@ In a project query with a JOIN and GROUP BY, a window may read a name that
 is both an output and a field of the inputs, such as
 `rank() window(order by cat)` with `cat = max(a.price)`, or with `cat = a.cat`
 where both inputs have a `cat`. `check --project` accepted it and took the
-output without a word; `emit-sql` then wrote SQL that reads the output, or
-failed with PIE-B1008 `internal_lineage_mismatch`. The check now refuses the
+output without a word; `emit-sql` then wrote SQL that reads the output. The
+check now refuses the
 name at the read, as it does in a single file and in a project query without a
 JOIN: PIE-S2335 where several inputs have the field
 (`Ambiguous field: cat; write a.cat or b.cat`), PIE-S2102 where one input has

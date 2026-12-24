@@ -17,8 +17,8 @@ blockers of a JOIN and the INNER JOIN below; the message, the JSON `suggestion`
   None`; for another argument with a type, the staging query alone. An
   argument without a type gets the cause that PIE-S2105 gives outside an
   aggregate, such as a `/` that reads a `Decimal`, a `Decimal` beside a
-  `Float` or the two types of a conditional's branches (`sum(p if flag else
-  0)`), and the message says that no sum or average of it exists yet.
+  `Float` or the two types of a conditional's branches (`sum(x if flag else
+  0)` of a `Float` `x`), and the message says that no sum or average of it exists yet.
 - PIE-S2314 names an alias with the type it stands for
   (`got Money (Decimal(15, 2))`, in single files and projects) and, for a
   `Float` or `Decimal` generator sum, the staged column
@@ -71,7 +71,7 @@ blockers of a JOIN and the INNER JOIN below; the message, the JSON `suggestion`
   `Decimal` field. It names the single file for the rest.
 - Each refusal of a FULL JOIN `on` says which `==` and `same_value` tests of fields
   the target takes, and names a key that is `None` where a test over one side fails and,
-  for any other condition, a `union all`. For two types, which no project
+  for any other condition, a `union all`. For two types that no project
   compares, it names a header parameter in place of a literal, and the single file.
 - An INNER JOIN whose `on` tests a column that an earlier query computes by a
   comparison, `and`, `or`, `matches(...)` or arithmetic, or by a conditional with

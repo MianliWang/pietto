@@ -12,10 +12,11 @@ the place and the way past each word.
 
 The codes, reasons, order, locations, exit codes, JSON members and
 the SQL are unchanged, but for the refusals of "A refused form is named by its
-clause" below. **A script that compares a detail word must use the new
+clause" below and for a literal as the value of a window, which was PIE-B1001 and is
+PIE-B1003. **A script that compares a detail word must use the new
 one; the old words have no alias.** `pietto capabilities` still gives
 `unsupported` only for a FULL JOIN that MySQL has no rule for. The details of
-execution errors (`PIE-R`) keep their words.
+execution errors (`PIE-R`) have new words too, in a table of their own.
 
 - A word that starts with `internal_` names a check of Pietto's own records
   that failed. Beside another blocker it is most often a consequence of that
@@ -73,9 +74,7 @@ unless a table of former words has it on the left.
 | `count_distinct_argument_outside_reviewed_int_domain` | `count_distinct_argument_type_not_admitted` |
 | `count_distinct_tuple_not_admitted_on_target` | `count_distinct_tuple_not_admitted` |
 | `date_trunc_unit_not_a_static_supported_text` | `date_trunc_unit_not_admitted` |
-| `decimal_comparison_parameter_conflict` | `decimal_comparison_parameters_conflict` |
 | `decimal_direct_source_operands_required` | `decimal_operand_not_admitted` |
-| `decimal_result_outside_physical_range` | `decimal_result_out_of_range` |
 | `decimal_source_carrier_missing` | `decimal_field_storage_missing` |
 | `distinct` | `distinct_evidence_missing` |
 | `distinct_field_comparison_domain_unsupported` | `distinct_field_not_admitted` |
@@ -201,7 +200,6 @@ unless a table of former words has it on the left.
 | `relation_membership_width_not_one` | `membership_relation_width_mismatch` |
 | `representation_not_in_initial_domain` | `field_storage_not_admitted` |
 | `rewrite_rules_not_admitted_on_target` | `rewrite_rules_not_admitted` |
-| `round_result_outside_physical_range` | `round_result_out_of_range` |
 | `round_scale_not_a_static_supported_int` | `round_digits_not_admitted` |
 | `row_domain_matches_declaration_required` | `row_domain_premise_missing` |
 | `row_expression_not_admitted_in_slice6` | the word of the clause, such as `where_predicate_not_admitted` |
@@ -266,7 +264,6 @@ unless a table of former words has it on the left.
 | `window_default_integer_out_of_signed64_range` | `window_default_out_of_range` |
 | `window_default_literal_kind_not_realized_yet` | `window_default_not_admitted` |
 | `window_default_static_evidence_missing` | `window_default_static_value_missing` |
-| `window_first_value_exclude_ties_approved_non_support_on_postgres` | `window_first_value_exclude_ties_not_admitted` |
 | `window_frame_bound_evidence_missing` | `window_frame_bound_missing` |
 | `window_frame_exclusion_approved_non_support_on_mysql` | `window_frame_exclusion_not_admitted` |
 | `window_frame_exclusion_approved_non_support_on_postgres` | `window_frame_exclusion_not_admitted` |
@@ -282,8 +279,6 @@ unless a table of former words has it on the left.
 | `window_from_last_approved_non_support_in_phase66` | `window_from_last_not_admitted` |
 | `window_function_not_promised_in_phase66` | `window_function_not_admitted` |
 | `window_ignore_nulls_approved_non_support_in_phase66` | `window_ignore_nulls_not_admitted` |
-| `window_last_value_exclude_ties_approved_non_support_on_postgres` | `window_last_value_exclude_ties_not_admitted` |
-| `window_nth_value_exclude_ties_approved_non_support_on_postgres` | `window_nth_value_exclude_ties_not_admitted` |
 | `window_offset_static_evidence_missing` | `window_offset_static_value_missing` |
 | `window_order_comparison_domain_unsupported` | `window_order_key_not_admitted` |
 | `window_order_direction_evidence_missing` | `window_order_direction_missing` |
@@ -298,5 +293,6 @@ unless a table of former words has it on the left.
 | `window_result_logical_type_evidence_missing` | `window_result_type_missing` |
 | `window_value_argument_evidence_missing` | `window_value_argument_type_missing` |
 | `window_value_domain_out_of_storage_range` | `window_value_out_of_range` |
+| `window_value_outside_pre_window_input` | `window_value_not_admitted` |
 | `zero_column_stage_not_admitted_on_target` | `stage_columns_missing` |
 | `zero_physical_source_not_admitted_on_target` | `physical_source_missing` |

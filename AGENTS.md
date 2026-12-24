@@ -148,7 +148,8 @@ commands, diagnostics, and commit messages in English.
   build configuration that
   [native validation](docs/development.md#native-validation) lists; the glue
   `.py` files the build hashes; `grammar/Pietto.g4` and `tools/parser_oracle/`;
-  the checks' own tools; and the divergence register.
+  the checks' own tools; the divergence register; and the database servers'
+  pins, `tests/phase66_target_pins.json`.
 - Current CI may own independent auxiliary checks as specified by the active
   dispatch. Publication/Git infrastructure needs a depth-one validation.
 - Natural CI owns final Python 3.13 and 3.14 coverage in two workflows, each

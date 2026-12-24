@@ -42,7 +42,7 @@ new `detail` `lpad_result_limit_exceeded` on `postgres_rows` and
 PostgreSQL's own error, without a `detail`.
 
 Some projects ended `emit-sql` and `compile_query` with a panic of the compiler
-instead of SQL or a diagnostic, in 0.2.6 too. They now have an answer:
+instead of SQL or a diagnostic, in 0.2.7 too. They now have an answer:
 
 - On PostgreSQL, `replace` calls inside each other whose longest possible text
   has more characters than a 128-bit number can count, such as twelve over texts

@@ -41,7 +41,7 @@ Upgrading: a top-level line that starts `check NAME:` was a syntax error and is
 now a check block; `check` stays a name everywhere else, such as a field or a
 shape's `check(...)` item. Recovery from a syntax error now resumes at a `check`
 where a declaration may start, as at any other declaration keyword, so such a
-file can report a later error that 0.2.3 did not reach, such as a missing
+file can report a later error that earlier releases did not reach, such as a missing
 `select:` clause.
 
 A `schema_version = 1` project is now held to the single-file limits: 450 nested

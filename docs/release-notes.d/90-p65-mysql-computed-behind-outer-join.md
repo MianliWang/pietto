@@ -33,7 +33,7 @@ PIE-R3004 like any read past the limit, with a PIE-R5001 cleanup failure where
 the cleanup's own read is then refused. Such values include a long text
 in a `NOT NULL` column on `mysql_rows`, a catalog value on `postgres_rows`, a key-scan value, which is
 new with `verify_keys`, and a guard statement's argument, such as a long text
-parameter. `0.2.3` gave the unclassified PIE-R3999 for a catalog value, for a
+parameter. Earlier releases gave the unclassified PIE-R3999 for a catalog value, for a
 guard statement's argument, for a session-context value on `mysql_rows`
 (measured at budgets of 1 to 32 bytes) and for that text, where it also rolled
 the attempt back. The read just before COMMIT, the epoch read of `mysql_rows`
@@ -41,12 +41,12 @@ and the context read of `postgres_rows` and `postgres_adbc`, now also fails the
 attempt with PIE-R3004 when it crosses `max_bytes`, after the delivered batches
 and without COMMIT. The same read before the ROLLBACK of an early `close()`
 raises nothing, sends no ROLLBACK, and is `outcome.primary` PIE-R3004
-(`0.2.3`: PIE-R3006 for both).
+(before: PIE-R3006 for both).
 
 On `mysql_rows` `max_rows` no longer counts the rows of catalog reads, so
-`max_rows=1` takes a query with `limit 1`, which `0.2.3` refused with PIE-R3004.
+`max_rows=1` takes a query with `limit 1`, which was refused with PIE-R3004.
 A handle closed after the one batch that held every row now has the `end`
-`STOPPED_EARLY`, as on the PostgreSQL routes, where `0.2.3` said `FAILED` without
+`STOPPED_EARLY`, as on the PostgreSQL routes, where it was `FAILED` without
 a `primary`.
 
 Other targets keep their SQL. MySQL statements without such a value behind an

@@ -580,9 +580,10 @@ hashes into its code identity; the root `.gitignore`, which maturin's walk of
 `scripts/gen_parser_tables.py`, `scripts/gen_vocabulary.py` and
 `scripts/vendor_duckdb.py`, with the `tools/parser_oracle/` they read,
 `grammar/Pietto.g4`, the source of the oracle parser that it holds, and
-`uv.lock`, which locks the tools; and the full-corpus comparison's
-divergence register,
-`tests/conformance/register.toml`. As the generated, golden and package checks
+`uv.lock`, which locks the tools; the full-corpus comparison's divergence
+register, `tests/conformance/register.toml`; and
+`tests/phase66_target_pins.json`, which names the servers that the cells with
+a server run. As the generated, golden and package checks
 do, they join the one authoritative validation on the integration host, with
 the Rust toolchain that `rust-toolchain.toml` pins and a C/C++ compiler,
 whenever a candidate's tree differs in that closure from its base, the

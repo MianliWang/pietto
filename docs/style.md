@@ -988,7 +988,7 @@ Not this (each is refused with a hint or a diagnostic):
 ## A project query's parameters
 
 A project query parameter is declared with the type of the field it is
-compared with; a Decimal one with that field's precision and scale (this
+compared with; a Decimal one also with a precision and scale (this
 example is a project form, so a single file reports PIE-S2346 for each
 parameter):
 
@@ -1012,13 +1012,10 @@ Not this:
 - `day: Date(1)`, `name: Text(20)`, `doc: Json`: a bare `Date` or `Text`; Json
   has no parameter (PIE-S2353).
 - `day: Text` compared with a `Date` field: declare `day: Date` (PIE-S2105).
-- `floor: Decimal(10, 2)` compared with a `Decimal(9, 2)` field: the same
-  precision and scale (PIE-B1005 at `emit-sql`); and `amount + floor`: compare,
-  do not compute (PIE-B1003).
-- a UUID parameter on MySQL, or a Decimal, Date or Timestamp one outside the
-  positions that
-  [Query header parameters](language.md#query-header-parameters-in-explicit-module-projects)
-  lists: emit with `--dialect postgres` (PIE-B1003 at each declaration).
+- a parameter as the digits of `round`, as the unit of `date_trunc` or alone as
+  a GROUP BY key: the list of
+  [places where a parameter cannot stand](language.md#where-a-parameter-cannot-stand)
+  gives the code and the way for each.
 - `parameters={"day": "2024-01-31"}`, `date(999, 12, 31)`, a `date` for a
   `Timestamp`, an aware `datetime`, `Decimal("10.001")` for `Decimal(9, 2)`,
   `Decimal("NaN")`, `10`, a UUID's text: pass the exact Python type within

@@ -1,9 +1,9 @@
 ### Aggregate over FULL and RIGHT JOINs in single files
 
 A single file now proves that an aggregate over an outer JOIN reads each row
-once by the same rule as a project. These aggregates, plain or inside a
-composition such as `coalesce(sum(x), 0)`, were PIE-S2381 there and now
-check and emit SQL:
+once by the same rule as a project. These aggregates were PIE-S2381 there and
+now check and emit SQL. Inside a composition such as `coalesce(sum(x), 0)` they
+were emitted before without this proof, and have it now:
 
 - of the many side of a FULL JOIN:
 

@@ -87,6 +87,7 @@ New refusals name what a database would lose without an error:
 | PIE-S2343 of a computed `Decimal` operand | `a Decimal without a known precision and scale` | `a computed Decimal, whose digits a set operation does not read` |
 | `failure.detail` of a value past its type | `None` | `decimal_overflow` where nothing else in the statement can fail so |
 
-PIE-B1005 `decimal_comparison_parameters_conflict`, PIE-B1002
-`decimal_result_out_of_range` and PIE-B1002 `round_result_out_of_range`, which
-other notes of this release name, no longer occur.
+PIE-B1005 `decimal_comparison_parameter_conflict`, PIE-B1002
+`decimal_result_outside_physical_range` and PIE-B1002
+`round_result_outside_physical_range` no longer occur, so they have no new detail
+word.

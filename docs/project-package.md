@@ -1790,10 +1790,9 @@ exact numbers that MySQL cannot keep apart has the second detail too: where the
 type that holds both needs more than 65 digits and the side with the most decimal
 places already has 65.
 
-PostgreSQL admits a Decimal parameter wherever it admits a Decimal field in this
-arithmetic and in comparisons. MySQL allows an Int parameter in arithmetic with
-a Decimal value, but a Decimal parameter must meet the narrower
-[MySQL parameter rules](language.md#query-header-parameters-in-explicit-module-projects).
+PostgreSQL and MySQL admit an Int or a Decimal parameter wherever they admit a
+field of its type in this arithmetic and in comparisons, but for the
+[places where a parameter cannot stand](language.md#where-a-parameter-cannot-stand).
 A `None` operand of Decimal arithmetic is refused with `PIE-B1003`
 `decimal_operand_not_admitted`. Project
 Decimal division and project Decimal average remain refused. These rules apply
@@ -2324,9 +2323,11 @@ query orders_and_customers:
   header parameter puts `k` in a `let` block and JOINs make the rows of that
   block, the FULL JOIN reads one more block, which only selects the columns of
   the first.
-- No query of a project compares two types but a Date and a Timestamp, Decimals
-  of two precisions or scales, such as `amount > 1.5`, or, on MySQL, two Float
-  fields. A header parameter of the field's type can stand for that literal in `k`.
+- No PostgreSQL or MySQL query of a project compares two types, but for a Date
+  with a Timestamp, either of them with a Text literal that writes its value in
+  full, and a Decimal with an Int or a Decimal of other digits. A number
+  with a decimal point, as in `amount > 1.5`, is a Float. A header parameter of the
+  field's type can stand for that literal in `k`.
   Otherwise emit from a single file. It takes a FULL JOIN on Int fields of its two
   sides, such as `k`, and no `union all`. For a test over both sides, a query
   pairs their unique keys first, as `pairs` does here:
@@ -2426,9 +2427,9 @@ query unvisited_orders(low: Int):
 - `distinct` keeps one row for each unique key, so the block selects that key.
   Rows without one are numbered first, as above, but not on MySQL before a FULL
   JOIN, which reads each side twice.
-- MySQL takes no Float column beside another column in `distinct`. There
-  `qualify row_number() window(partition by id order by id) == 1` stands in its
-  place.
+- MySQL takes no result of `stddev`, `pstdev`, `variance` or `pvariance` beside
+  another column in `distinct`. There `qualify row_number() window(partition by id order by id) == 1`
+  stands in its place.
 - For `not any(...)` the test for `None` needs a column that is never `None` in
   a match, as above.
 
@@ -2439,8 +2440,9 @@ in-list, a chained comparison, a conditional or a cast wherever it has a
 condition, but for the `on` of a FULL JOIN, which takes only `==` and
 `same_value` between fields.
 
-Some types pass in no query of a project: Decimals of two precisions or scales
-in one form. A single file emits them, unless the source uses a form that it
+Some types pass in no PostgreSQL or MySQL query of a project: an Int beside a
+Float, such as `quantity + 1.5`, and a Decimal compared with a Float, such as
+`amount > 1.5`. A single file emits them, unless the source uses a form that it
 refuses, such as an imported name, a header parameter or a set operation.
 
 ## Installing a release

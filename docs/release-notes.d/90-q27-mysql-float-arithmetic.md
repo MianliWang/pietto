@@ -65,8 +65,9 @@ What stays refused on MySQL:
   MySQL stores, such as a grouped or limited one, PIE-B1003
   `relation_read_limit_exceeded`. Select the read as a column of a table first, or of
   a relation `let`, which holds no `any` and no read of a relation with `capture` lines;
-- what MySQL refuses of any computed `Float`, each by its own rule: most
-  GROUP BY keys, DISTINCT and window keys;
+- arithmetic and a sign over a `percent_rank` or `cume_dist` result of another
+  relation, PIE-B1003 `float_operand_not_admitted`, `float_division_not_admitted` or
+  `sign_operand_type_mismatch`, which PostgreSQL projects take;
 - R2 (`save_recoverable`, `recover`) of any of these forms, PIE-R1004
   `recovery_form_not_admitted`.
 

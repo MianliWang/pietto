@@ -23,7 +23,7 @@ with that query's blockers.
 
 `check --project` ended in an internal error when a module that declares or
 imports a `relationship` had a window over a computed key, such as
-`row_number() window(order by id + 1)`, and the query stood without a JOIN.
+`row_number() window(order by id + 1)`, in a query with `qualify` and no JOIN.
 Every table and query of the project was then refused with
 `Project planning roots are unavailable.` The window key keeps its place
 beside the relationship now, in `select` and in `qualify`.

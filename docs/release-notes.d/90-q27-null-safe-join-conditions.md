@@ -15,6 +15,10 @@ query matched:
         new_id = new.id
 ```
 
+Here `region` and `day` are `Int`. A FULL JOIN takes `same_value` between fields of the
+types that it takes for `==`: `Int` alone in a single file, `Int` or `Float` in a
+PostgreSQL project.
+
 Before, a PostgreSQL or MySQL project took it in a few fixed statements and
 refused the others with PIE-B1003 `join_on_expression_not_admitted`, and a
 single file refused it in a FULL JOIN with PIE-B1000 (PIE-S2385 in `check`). A

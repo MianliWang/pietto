@@ -22,7 +22,7 @@ the text or the copy that passes it is made, and its message names it.
 | SQLite, a long `where` with JOIN conditions or key tests in a `having` | SQL that SQLite refuses with `Expression tree is too large` | `PIE-B1000`, in a project `PIE-B1007` `generated_structure_limit_exceeded` |
 | `export-queries` past the 16 MiB document limit, with a null-safe JOIN, `Float` arithmetic or a `Float` group key on MySQL | a defect in Pietto | `PIE-B1007` `artifact_byte_limit_exceeded` |
 | `export-queries` of a query whose module holds many short comments | refused, as the formatted text passes 1 MiB | exported |
-| `lag(1)` and the other value windows over a literal, PostgreSQL and MySQL projects | an `internal_*` word, called a defect | `PIE-B1003` `window_value_not_admitted` |
+| `lag(1)` and the other value windows over a literal, PostgreSQL and MySQL projects | `PIE-B1001` `window_value_outside_pre_window_input` | `PIE-B1003` `window_value_not_admitted` |
 | `mysql_rows` with `max_rows=1` and a result of one row | `PIE-R3004` | the row |
 | `mysql_rows` closed after the one batch that held every row | `FAILED` without a primary error | `STOPPED_EARLY` |
 

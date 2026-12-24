@@ -31,7 +31,8 @@ MySQL projects now emit a `Float` `/` of two finite `DOUBLE` values wherever a
 value may stand; they were BLOCKED with PIE-B1003 `float_division_not_admitted`.
 An operand that reads a header parameter, a bind-safe `?` or another relation other
 than by `scalar r.field` stays refused, since the guard writes each operand again,
-as the entry on `Float` arithmetic states, and so does one whose relation MySQL stores.
+as the entry on `Float` arithmetic states, and so does one whose relation MySQL stores,
+and one that is a `percent_rank` or `cume_dist` result.
 
 A `Float` operation that fails at run time is still `PIE-R3003`, and its
 `detail` now names what failed on `postgres_rows`, `postgres_adbc`,

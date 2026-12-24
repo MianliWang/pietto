@@ -939,7 +939,7 @@ constant, as in `max(cutoff)` and `lag(cutoff, 1)` (PIE-S2104 or PIE-S2315).
 refuses one that selects a `Timestamp` constant or a value computed from such
 constants alone, such as `date_trunc("minute", since)`, as it refuses a
 PostgreSQL `Timestamp` parameter there (PIE-R1004 `QUERY_NOT_EXECUTABLE`,
-detail `MEANING_OUTPUT`).
+detail `parameter_output_not_admitted`).
 
 A long `Text` constant costs its length once in `check`, however often it is
 read. The SQL holds its text at each read, so a statement whose `Text` literals
@@ -1662,7 +1662,9 @@ emits `Float` `+`, `-`, `*` and the signs wherever PostgreSQL does, in a project
 and in a single file: in a SELECT item, a `let`, a WHERE, a JOIN's `on`, an
 ORDER BY key (in a project, one that names a `let`), a `qualify`, a function or
 aggregate argument or a `def`, over any relation, nested in one another and beside any
-other form (`x + y`, `-(x * y) - 1.0`, `let t = x * 2.0`, `where t + y > 0.0`). In an
+other form (`x + y`, `-(x * y) - 1.0`, `let t = x * 2.0`, `where t + y > 0.0`), but for
+a `percent_rank` or `cume_dist` result as an operand in a project, PIE-B1003
+`float_operand_not_admitted`, with a sign `sign_operand_type_mismatch`. In an
 earlier release a project admitted a list of statements only. So does a
 [key](#mysql-float-keys) of GROUP BY, DISTINCT or a window that such an operation computes.
 
@@ -4952,13 +4954,12 @@ query neighbours(step: Int, fill: Int):
 | an ORDER BY key such as `amount + k` whose value is not selected | PIE-B1003 `order_expression_not_admitted` (`order_key_not_admitted` on DuckDB and SQLite) | the [key's own calculation](#sources-and-relations) takes a written number; select the value (`fee = amount + k`) and order by its name, which PostgreSQL, MySQL and DuckDB admit |
 | the digits of `round(x, digits)` | PIE-S2104 | the digits give the result's type |
 | the unit of `date_trunc(unit, x)` | PIE-S2104 | the unit selects the SQL |
-| a value of a window function (`lag(k, 1)`) on PostgreSQL and MySQL, but for `Int` and `Float` | PIE-B1003 `window_parameter_not_admitted` | every row would have the same value; a literal value is refused there too, with PIE-B1001 `window_value_outside_pre_window_input` |
+| a value of a window function (`lag(k, 1)`) on PostgreSQL and MySQL, but for `Int` and `Float` | PIE-B1003 `window_parameter_not_admitted` | every row would have the same value; a literal value is refused there too, with PIE-B1003 `window_value_not_admitted` |
 | a value of a window function on SQLite | PIE-B1003 `window_not_admitted` | SQLite takes a field there, and no literal either |
 | the default of `lag` and `lead` on PostgreSQL and MySQL, but for `Int` and `Text` | PIE-B1003 `window_default_not_admitted` | as a literal default of these types |
 | a `Date` or `Timestamp` default of `lag` and `lead` on SQLite | PIE-B1003 `window_not_admitted` | the default must be an `Int`, `Float`, `Text` or `Bool` |
 | an operand of a `Float` `*` or `/` on MySQL | PIE-B1003 `float_operand_parameter_not_admitted` | the [guard](#mysql-float-arithmetic-cell) of the operation writes each operand several times; name the parameter in a `let` (`let r = rate`), which the guard can read again; beside an aggregate, select the aggregate in a relation `let` and name the parameter where the query reads that `let` |
 | an operand of an `Int` `/` or `%` on MySQL in which the parameter can hide a NULL or a failure, such as `a / (b - n)` | PIE-B1003 `binary_operator_not_admitted` | the [guard](#int-division) reads the parameter once; name the operand in a `let` |
-| a `Float` GROUP BY key on MySQL that a parameter computes, such as `x + k` | PIE-B1003 `group_key_type_not_admitted` | the [key's rule](#float-values) takes a written number |
 | the number of a MySQL `sum` form that admits one number alone, such as `having paid >= 0` over a conditional sum | PIE-B1004 `sum_range_proof_missing` | the [form](#mysql-project-sumint-forms) admits no other literal either |
 | a column of a MySQL set operation whose width a parameter gives, such as `coalesce(note, k)` or `substr(note, 1, n)` | PIE-B1003 `set_column_parameter_width_not_admitted` | every side must have one physical type, and the width is the bound value's; compute the value after the set operation |
 | a `Decimal` parameter, or a value computed from one, as a column of `select distinct` or of a set operation | PIE-S2339, PIE-S2343 `decimal_parameters_missing_or_unpropagated` | only a column of a source brings a checked precision and scale there, so every computed `Decimal` is refused |
@@ -5221,7 +5222,7 @@ chain, in a form that keeps the values apart:
 Where no type of 65 digits holds both sides, as for a `Decimal(38, 0)` beside a
 `Decimal(38, 30)`, the project's side has 65 digits. The result stays exact, but
 MySQL warns of a value past them, and `mysql_rows` fails for a warning, with
-`MYSQL_PROTOCOL_STATUS`. Beside a `Decimal(65, 30)` even that type could make two
+`internal_protocol_status`. Beside a `Decimal(65, 30)` even that type could make two
 values equal, so a project refuses the equality with
 `decimal_digits_limit_exceeded`.
 
@@ -6112,7 +6113,7 @@ without a shape, is rendered `CAST(x AS text)`, since `||` of a `jsonb`, an
 array or a `bytea` value is no text concatenation. Single-file MySQL SQL
 renders `CONCAT(a, b, c)`. PostgreSQL project SQL (`emit-sql --project`)
 gives the result the arguments' one Text profile and a width of the sum of
-their widths (a `None` argument adds none, and a binding gives `call_signature_not_admitted`), as the width of a
+their widths (a `None` argument adds none, and a binding gives the width of a
 parameter); it refuses `concat` of only `None` values (PIE-B1003
 `call_signature_not_admitted`). MySQL projects also require a common
 text profile and a known total width: a column of an earlier stage whose
@@ -6324,10 +6325,6 @@ query reminders:
     from earliest
     select id, again = add_months(due, 1)
 ```
-
-MySQL projects do not admit a conditional whose value is a `Date`, such as
-`add_months(due, 1) if year(due) < 9999 else None` (PIE-B1003); the other
-targets do.
 
 PostgreSQL and DuckDB have later dates and MySQL gives NULL, so the SQL checks
 the range itself. The two servers write a table's columns into each read of

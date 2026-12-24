@@ -1,8 +1,8 @@
 ### Draft contracts from schema dumps, dbt, Arrow and Parquet files
 
-`pietto contract draft --from` read only a catalog snapshot, which someone
-with access to the database had to take. It now also reads files that state
-a part of one, each recognized by its content:
+`pietto contract draft --from`, new in this release, reads a catalog snapshot,
+which someone with access to the database has to take. It also reads files that
+state a part of one, each recognized by its content:
 
 - a schema dump of `--dialect`: `pg_dump --schema-only`,
   `mysqldump --no-data --databases`, DuckDB's `EXPORT DATABASE`, SQLite's
@@ -28,10 +28,9 @@ its database on all four targets.
 See [offline contracts](../spec/contract-snapshot-v1.md#other-inputs).
 
 **Compatibility.** These are alpha surfaces. The error kind
-`draft_input_not_admitted` is new, and a `--from` file that is neither JSON
-nor a schema dump now has it in place of `snapshot_format_mismatch`. The
-first line of a drafted module and the notes of a relation that no input has
-say "input" where they said "snapshot", since the file may be another one.
+`draft_input_not_admitted` refuses a `--from` file that is neither JSON nor a
+schema dump. The first line of a drafted module and the notes of a relation
+that no input has say "input", since the file may be no snapshot.
 A new module's review has one item for the columns of one type that a shape
 leaves out, with the columns in `related`. A key whose name is a keyword or
 a field of the shape is named after its columns, and columns whose types

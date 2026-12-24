@@ -53,7 +53,6 @@ gives each word's codes, its meaning, where the value or setting is that it name
 | `DUCKDB_ARROW_SCHEMA` | `source_schema_mismatch`; `source_null_found` for a NULL, `source_value_out_of_range` for a value outside its domain, `source_key_duplicate` for a repeated key |
 | `DUCKDB_BUNDLE_ENTRY` | `bundle_dialect_not_admitted` |
 | `DUCKDB_DRIVER_PROFILE` | `driver_profile_mismatch` |
-| `DUCKDB_FLOAT_DIVISION_BY_ZERO` | `float_division_by_zero` |
 | `DUCKDB_FLOAT_OVERFLOW` | `float_overflow` |
 | `DUCKDB_FLOAT_UNDERFLOW` | `float_underflow` |
 | `DUCKDB_RESULT_CHECK` | `result_value_mismatch` |
@@ -95,7 +94,6 @@ gives each word's codes, its meaning, where the value or setting is that it name
 | `MYSQL_SOURCE_UNIQUE` | `source_key_duplicate` |
 | `MYSQL_TABLE_FUNCTION_ROUTE` | `table_function_not_admitted` |
 | `MYSQL_TRANSACTION_LIFETIME` | `deadline_limit_exceeded` when the deadline ended the session, else `internal_transaction_lifetime` |
-| `MYSQL_VIEW_COMPUTED_COLUMN` | `view_computed_column_not_admitted` |
 | `MYSQL_VIEW_DEFINITION_SIZE` | `view_definition_limit_exceeded` |
 | `MYSQL_VIEW_DEPENDENCY_CYCLE` | `view_cycle_found` |
 | `MYSQL_VIEW_EDGE_LIMIT` | `view_edge_limit_exceeded` |
