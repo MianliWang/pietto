@@ -11,7 +11,7 @@ use crate::sql::expressions::{_builtin_type_name, _signed_int_literal};
 use crate::sql::mysql_pairs::Operand;
 
 /// The digits of a value beside a Decimal; None where they are not known.
-fn operand(expression: &ExpressionIR) -> Option<DecimalType> {
+pub(crate) fn operand(expression: &ExpressionIR) -> Option<DecimalType> {
     if expression.is_null_literal() {
         return Some(NULL);
     }
@@ -72,13 +72,18 @@ fn computed(expression: &ExpressionIR) -> Option<Computed> {
     }
 }
 
-fn summand(expression: &ExpressionIR) -> Option<&ExpressionIR> {
+pub(crate) fn summand(expression: &ExpressionIR) -> Option<&ExpressionIR> {
     let (function, arguments) = match expression {
         ExpressionIR::AggregateCallIR(call) => (&call.function, &call.arguments),
         ExpressionIR::AggregateWindowCallIR(call) => (&call.function, &call.arguments),
         _ => return None,
     };
     arguments.first().filter(|_| function == "sum")
+}
+
+/// The type of a Decimal operation, where its digits are known.
+pub(crate) fn operation_type(expression: &ExpressionIR) -> Option<DecimalType> {
+    computed(expression).map(|computed| computed.digits)
 }
 
 /// The type that an operation must fit or fail: its exact value can need more digits.
@@ -173,11 +178,12 @@ pub(crate) fn mysql_words(
     operator: &str,
     left: &ExpressionIR,
     right: &ExpressionIR,
+    digits: impl Fn(&ExpressionIR) -> Option<DecimalType>,
     source_column: impl Fn(&ExpressionIR) -> bool,
 ) -> Option<i64> {
     let words = |digits: i64| digits.max(0).saturating_add(8) / 9;
     let digits = |value: &ExpressionIR| {
-        let digits = operand(value)?;
+        let digits = digits(value)?;
         let integer = digits.precision - digits.scale;
         let mut read = value;
         loop {

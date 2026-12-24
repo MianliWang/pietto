@@ -143,6 +143,231 @@ def test_a_decimal_total_is_converted_and_mysql_tests_one_past_its_type(
     ) in sql[1][2]
 
 
+INT_SUMS = """table g:
+    from orders
+    group by paid
+    select:
+        paid
+        price = max(price)
+        amount = max(amount)
+        n = count()
+        total = sum(amount)
+
+table r:
+    from orders
+    select:
+        price
+        running = sum(amount) window(order by id)
+
+table w:
+    from g
+    select:
+        paid
+        total
+        value = price * total
+        most = max(total, 5)
+
+"""
+
+
+def test_mysql_tests_a_decimal_that_reads_a_sum_of_ints(tmp_path: Path) -> None:
+    """MySQL computes a `sum` of Ints as a DECIMAL, which can pass the 19 digits that the type
+    counts for an Int: its CAST would clamp the value, without an error."""
+    types = {
+        ("g", "price * total"): ("31, 2", True),
+        ("g", "total + price"): ("22, 2", True),
+        ("g", "price - -total"): ("22, 2", True),
+        ("g", "price * abs(total)"): ("31, 2", True),
+        ("g", "price * (total * amount)"): ("31, 2", True),
+        ("g", "price * (total - n)"): ("31, 2", True),
+        ("g", "price * coalesce(amount, total)"): ("31, 2", True),
+        ("g", "price * min(total, amount)"): ("31, 2", True),
+        ("g", "-(price * total)"): ("31, 2", True),
+        ("g", "price * total + 1"): ("32, 2", True),
+        ("g", "round(price * total, 1)"): ("31, 1", True),
+        ("g", "coalesce(price, total)"): ("21, 2", True),
+        ("g", "price if paid else total"): ("21, 2", True),
+        ("g", "max(price, total)"): ("21, 2", True),
+        ("orders", "max(price) * sum(amount)"): ("31, 2", True),
+        ("r", "price * running"): ("31, 2", True),
+        ("w", "value * most"): ("38, 2", True),
+        # A value that its type holds.
+        ("g", "price * amount"): ("31, 2", False),
+        ("g", "price * (n * n)"): ("31, 2", False),
+        ("g", "price * n"): ("31, 2", False),
+        ("g", "price * (total % amount)"): ("31, 2", False),
+        ("g", "price * (total / 2)"): ("31, 2", False),
+        ("g", "nullif(price, total)"): ("21, 2", False),
+        # The column of `w` fails for a value past its type.
+        ("w", "value + 1"): ("32, 2", False),
+    }
+    for (relation, expression), (digits, tested) in types.items():
+        group = "    group by paid\n" if relation == "orders" else ""
+        body = f"query q:\n    from {relation}\n{group}    select v = {expression}\n"
+        run = _emit(tmp_path, "mysql", INT_SUMS + body)
+        assert run.code == 0, (expression, run.out)
+        sql = run.json["artifacts"][-1]["sql"].rpartition("\n)\n")[2]
+        sql = sql or run.json["artifacts"][-1]["sql"]
+        end = f"AS JSON), '$' RETURNING DECIMAL({digits}) ERROR ON ERROR)"
+        assert ((end if tested else f" AS DECIMAL({digits}))") + " AS `v`") in sql, sql
+        assert sql.count("JSON_VALUE(") == tested, sql
+        postgres = _emit(tmp_path, "postgres", INT_SUMS + body)
+        assert f" AS pg_catalog.numeric({digits})) AS " in postgres.text, expression
+
+
+def test_mysql_keeps_every_digit_of_a_decimal_that_reads_a_product_of_columns(
+    tmp_path: Path,
+) -> None:
+    """A view can hold an Int column as a DECIMAL, a table as a BIGINT UNSIGNED: MySQL then
+    computes a product of two past the 19 digits that the type counts, and the CAST has more."""
+    body = """table a:
+    from orders
+    select:
+        paid
+        price
+        whole
+        n = amount * id
+        x = price * (amount * id)
+
+"""
+    types = {
+        ("orders", "price * (amount * id)"): (50, True),
+        ("orders", "price * (-amount * id)"): (50, True),
+        ("orders", "price + amount * id"): (41, True),
+        ("orders", "coalesce(price, amount * id)"): (40, True),
+        # A `/` of BIGINT UNSIGNED columns has up to 20 digits, but no more than its dividend.
+        ("orders", "price * (amount * id / amount)"): (32, True),
+        ("orders", "price * (amount / 2)"): (31, True),
+        ("orders", "price * amount"): (31, True),
+        ("orders", "coalesce(None + amount, price)"): (21, True),
+        # MySQL stores 65 digits, and no type tests the total of an average.
+        ("orders", "price * (amount * id * id)"): (31, False),
+        ("orders", "price * (amount * id * 1000000000)"): (31, False),
+        ("a", "price * n"): (50, True),
+        ("a", "x + 1"): (51, True),
+        ("a", "x - x"): (51, True),
+    }
+    for (relation, expression), (digits, cast) in types.items():
+        query = f"query q:\n    from {relation}\n    select v = {expression}\n"
+        run = _emit(tmp_path, "mysql", body + query)
+        assert run.code == 0, (expression, run.out)
+        sql = run.json["artifacts"][-1]["sql"].rpartition("\n)\n")[2]
+        end = f"DECIMAL({digits}, 2)" + (")" if cast else " ERROR ON ERROR)")
+        assert end + " AS `v`" in sql, sql
+        assert sql.count("JSON_VALUE(") == (not cast), sql
+    # 58 digits and 57.
+    for factor, tested in (("10000000", True), ("1000000", False)):
+        table = f"table b:\n    from orders\n    select paid, price, id, m = amount * {factor}\n\n"
+        query = "query q:\n    from b\n    group by paid\n    select paid, v = avg(price * (m * id))\n"
+        run = _emit(tmp_path, "mysql", table + query)
+        assert run.code == 0, run.out
+        assert ("AVG(JSON_VALUE(" in run.json["artifacts"][-1]["sql"]) == tested
+    # MySQL's hash of an equality clamps to the wider of two types, and `x` passes its own.
+    for value, bounds in (("x", True), ("price", False)):
+        query = f"query q:\n    from orders\n    where any(o.{value} == orders.price for o in a)\n    select id\n"
+        run = _emit(tmp_path, "mysql", body + query)
+        assert run.code == 0, run.out
+        assert (" <= " in run.json["artifacts"][-1]["sql"]) == bounds, run.out
+
+
+def test_mysql_tests_a_value_of_group_keys(tmp_path: Path) -> None:
+    body = """query q:
+    from g
+    where n > 1
+    group by paid, price, total
+    select:
+        paid
+        value = price * total
+        rows = count()
+    order by value
+
+query kept:
+    from g
+    group by paid, price, total
+    select:
+        paid
+        value = price * total
+        rows = count()
+    having paid
+"""
+    run = _emit(tmp_path, "mysql", INT_SUMS + body)
+    assert run.code == 0, run.out
+    sql = {item["name"]: item["sql"] for item in run.json["artifacts"]}
+    tested = "AS JSON), '$' RETURNING DECIMAL(31, 2) ERROR ON ERROR)"
+    assert f"JSON_VALUE(CAST(`price` * `total` {tested} AS `value`" in sql["q"]
+    # After the HAVING, as each value that holds an aggregate.
+    kept = f"JSON_VALUE(CAST(MIN(`price`) * MIN(`total`) {tested} AS `value`"
+    assert kept in sql["kept"]
+
+
+def test_mysql_tests_an_operation_only_where_it_cannot_compute_or_store_it(
+    tmp_path: Path,
+) -> None:
+    body = """query q:
+    from g
+    where price * total > 3
+    select paid
+    order by price * total
+
+query lost:
+    from g
+    where price * (total * total) > 3
+    select paid
+
+query added:
+    from orders
+    select value = sum(price * (amount * amount))
+
+table joined:
+    from orders
+    left join g on orders.paid == g.paid
+    where orders.id > 0
+    select:
+        id = orders.id
+        value = orders.price * g.total
+
+query read:
+    from joined
+    where value > 3
+    select id
+
+table kept:
+    from g
+    where n > 1
+    select:
+        paid
+        value = price * total
+
+query read_kept:
+    from kept
+    where value > 3
+    select paid
+"""
+    run = _emit(tmp_path, "mysql", INT_SUMS + body)
+    assert run.code == 0, run.out
+    sql = {item["name"]: item["sql"] for item in run.json["artifacts"]}
+    # MySQL compares and sorts 50 digits as they are.
+    assert "JSON_VALUE(" not in sql["q"]
+    # It stores at most 65 and multiplies in nine groups of nine.
+    assert (
+        "JSON_VALUE(CAST(`price` * (`total` * `total`) AS JSON), '$' "
+        "RETURNING DECIMAL(31, 2) ERROR ON ERROR) > 3"
+    ) in sql["lost"]
+    # A product of two BIGINTs has at most 19 digits, so its SUM stays within 65.
+    assert "SUM((`price` * (`amount` * `amount`)))" in sql["added"]
+    # A row that the table leaves out fails nothing, though MySQL may test the value first: a
+    # guard stands around the test, not in it.
+    tested = "AS JSON), '$' RETURNING DECIMAL(31, 2) ERROR ON ERROR)"
+    product = "`orders`.`price` * `g`.`total`"
+    assert (
+        f"IF(`orders`.`id` > 0, JSON_VALUE(CAST({product} {tested}, "
+        f"CAST(({product}) * 0 AS DECIMAL(31, 2)))"
+    ) in sql["read"]
+    assert (
+        f"CASE WHEN (`n` > 1) THEN JSON_VALUE(CAST(`price` * `total` {tested} ELSE NULL"
+    ) in sql["read_kept"]
+
+
 NAMED = {
     # An Int literal that is written in the operation counts its digits, a sign none.
     "{m} + 5": (13, 2),

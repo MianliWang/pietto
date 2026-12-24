@@ -20,8 +20,8 @@ gives `+`, `-`, `*`, `coalesce`, a conditional, `abs`, `nullif`, `round`,
 narrower side for `%`, and for a column of another relation those of the
 expression that writes it. A computed `Decimal` counts no more than the digits
 of its type, at most 38 unless a wider field gives more, since its SQL fails
-for a value past it: `sum(price * (1 - discount) * (1 + tax))` over
-`Decimal(15, 2)` fields is emitted. A sum or average of a value of any other
+for a value past it, unless the value itself reads a `sum` of `Int` values:
+`sum(price * (1 - discount) * (1 + tax))` over `Decimal(15, 2)` fields is emitted. A sum or average of a value of any other
 kind is refused too. A bare `Decimal` declares no digits and adds none, so a sum or
 average of a value that reads one, such as `coalesce(plain, a)`, keeps its
 SQL unless the rest of the value already passes these limits, as it does

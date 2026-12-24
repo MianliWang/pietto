@@ -37,7 +37,16 @@ query charges:
 SQL converts each selected result to its type, also in single files, so every
 client reads the same digits. MySQL's `CAST` would clamp a value that is too wide
 without an error, so MySQL SQL converts one that may be with `JSON_VALUE(... ERROR
-ON ERROR)`, which reads it once and fails with error 1690.
+ON ERROR)`, which reads it once and fails with error 1690. In a single file that
+includes a value that reads a `sum` of `Int` values, such as `price * ks` with
+`ks = sum(j)`, since MySQL computes that sum as a `DECIMAL` that can pass 64 bits.
+A view's `Int` column can be a `DECIMAL` too, so there `price * (qty * days)` over source
+columns gets a `CAST` with all the digits that it can have. A source column whose own
+value passes signed 64 bits, such as a view's `SUM` or a `BIGINT UNSIGNED`, is no `Int`,
+and beside it MySQL still cuts the `Decimal` with only a warning. MySQL
+computes the outputs of a relation with a `qualify` before it knows which rows stay, so
+a value past its type fails the statement also in a row that the `qualify` leaves out.
+Compute it in a relation that reads the kept rows.
 
 MySQL SQL no longer finds two unlike numbers equal. In a JOIN, `in` over a query
 or `any(...)` without an index, MySQL 8.4 compares a `Decimal(12, 0)` with a

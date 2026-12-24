@@ -26,9 +26,10 @@ use crate::sql::joins::{
 };
 use crate::sql::mysql_ctes::{Ctes, map_fields};
 use crate::sql::mysql_expressions::{
-    _is_integer_division, canonical_key, has_inexact_float_arithmetic, hold_numbers,
-    hold_outer_join, hold_times, holds_outer_join, is_double_key, is_mysql_double,
-    mysql_float_fields, mysql_rounded_float_fields, output_sql, render_mysql_aggregate_window_call,
+    _is_integer_division, NOT_SHOWN, TESTED, authored, canonical_key, cast_type,
+    has_inexact_float_arithmetic, held_digits, hold_numbers, hold_outer_join, hold_times,
+    holds_outer_join, is_double_key, is_mysql_double, mysql_float_fields,
+    mysql_rounded_float_fields, output_sql, render_mysql_aggregate_window_call,
     render_mysql_expression, render_mysql_window_call, render_mysql_window_components, types_times,
     with_reader,
 };
@@ -165,7 +166,7 @@ pub fn refuse_clamped_sums(
                 _ => count(argument),
             };
             let values = match counted {
-                Ok((precision, _)) if precision > limit => {
+                Ok((precision, ..)) if precision > limit => {
                     format!("values of up to {precision} digits")
                 }
                 Ok(_) => continue,
@@ -229,7 +230,13 @@ pub fn refuse_inexact_decimals(
                     if (read.field.as_ref().and_then(|field| field.owner.as_ref()))
                         .is_some_and(|owner| !relations.contains_key(owner)))
             };
-            let words = decimals::mysql_words(operator, &node.left, &node.right, source_column);
+            let words = decimals::mysql_words(
+                operator,
+                &node.left,
+                &node.right,
+                decimals::operand,
+                source_column,
+            );
             if let Some(words @ 10..) = words {
                 return Err(mysql_error(format!(
                     "MySQL computes Decimals in nine words of nine digits and loses decimal places without an error past them: this `{operator}` needs {words}; {ROUND}"
@@ -240,8 +247,35 @@ pub fn refuse_inexact_decimals(
     Ok(())
 }
 
-/// What `value_digits` finds: (p, s), or Err for a value that it does not count.
-type Counted = Result<(i64, i64), ()>;
+/// The Ints in a value that MySQL may compute as a DECIMAL, which can pass 64 bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum WideInts {
+    None,
+    /// Source columns: a view can hold one as a DECIMAL, a table as a BIGINT UNSIGNED.
+    Columns,
+    /// A `sum` of Ints.
+    Sums,
+}
+
+/// What `value_digits` finds: (p, s) and the Ints that MySQL may compute as a DECIMAL; Err for a
+/// value that it does not count.
+pub(crate) type Counted = Result<(i64, i64, WideInts), ()>;
+
+/// `value_digits` of an expression that is being written, whose columns `held_digits` holds.
+pub(crate) fn digits_written(expression: &ExpressionIR) -> Counted {
+    let (declared, relations) = (DeclaredDigits::new(), Relations::new());
+    value_digits(expression, &declared, &relations, &mut HashMap::new())
+}
+
+/// `digits_written` of an output column, which has its Pietto type or fails, or has the digits
+/// that `cast_type` gives it.
+pub(crate) fn column_digits(expression: &ExpressionIR) -> Counted {
+    let typed = decimals::output_type(expression);
+    match typed.and_then(|typed| Some((typed, cast_type(expression, typed)?))) {
+        Some((typed, cast)) if cast != typed => Ok((cast.precision, cast.scale, WideInts::Columns)),
+        _ => narrower(typed, digits_written(expression)),
+    }
+}
 
 /// native: an upper bound (p, s) of a Decimal or Int value, at most p - s integer digits at a
 /// MySQL scale of at most s: that of `own_digits`, or the type that its SQL gives it and fails
@@ -260,7 +294,7 @@ fn narrower(typed: Option<DecimalType>, own: Counted) -> Counted {
     match (typed, own) {
         (None, own) => own,
         (Some(typed), Ok(own)) if own.0 < typed.precision => Ok(own),
-        (Some(typed), _) => Ok((typed.precision, typed.scale)),
+        (Some(typed), _) => Ok((typed.precision, typed.scale, WideInts::None)),
     }
 }
 
@@ -274,18 +308,21 @@ fn own_digits(
     relations: &Relations,
     outputs: &mut HashMap<OutputKey, Counted>,
 ) -> Counted {
+    if let Some(held) = held_digits(expression) {
+        return held;
+    }
     let mut count = |item: &ExpressionIR| value_digits(item, declared, relations, outputs);
     match expression {
         ExpressionIR::FieldRefIR(read) => {
             let field = read.field.as_ref().ok_or(())?;
             let owner = field.owner.as_ref().ok_or(())?;
             if let Some(found) = declared.get(&(owner.name.clone(), field.name.clone())) {
-                return Ok((found.precision, found.scale));
+                return Ok((found.precision, found.scale, WideInts::None));
             }
             let Some(relation) = relations.get(owner) else {
                 // A source field that declares no digits, a bare `Decimal`.
                 return match _builtin_type_name(expression) {
-                    Some("Decimal") => Ok((0, 0)),
+                    Some("Decimal") => Ok((0, 0, WideInts::None)),
                     _ => Err(()),
                 };
             };
@@ -306,32 +343,61 @@ fn own_digits(
             found
         }
         ExpressionIR::LiteralIR(literal) => match literal.value {
-            StaticValue::Int(value) => Ok((value.unsigned_abs().to_string().len() as i64, 0)),
-            StaticValue::None => Ok((0, 0)),
+            StaticValue::Int(value) => {
+                let digits = value.unsigned_abs().to_string().len() as i64;
+                Ok((digits, 0, WideInts::None))
+            }
+            StaticValue::None => Ok((0, 0, WideInts::None)),
             _ => Err(()),
         },
-        ExpressionIR::UnaryIR(unary) if matches!(unary.operator.as_str(), "+" | "-") => {
+        ExpressionIR::UnaryIR(unary)
+            if matches!(unary.operator.as_str(), "+" | "-" | NOT_SHOWN) =>
+        {
             count(&unary.operand)
         }
-        // MySQL's DIV gives a BIGINT or fails, whatever its operands.
-        ExpressionIR::BinaryIR(_) if _is_integer_division(expression) => Ok((19, 0)),
+        ExpressionIR::UnaryIR(unary) if unary.operator == TESTED => {
+            let digits = expression.value_type().digits.0.ok_or(())?;
+            Ok((digits.precision, digits.scale, WideInts::None))
+        }
+        // MySQL's DIV gives a BIGINT or fails, whatever its operands: of a BIGINT UNSIGNED, which
+        // a source column can be, one of up to 20 digits, but no more than its dividend has.
+        ExpressionIR::BinaryIR(binary) if _is_integer_division(expression) => {
+            let (dividend, divisor) = (count(&binary.left), count(&binary.right));
+            let is_wide = |side| matches!(side, Ok((_, _, WideInts::Columns)));
+            Ok(if is_wide(dividend) || is_wide(divisor) {
+                let digits = dividend.map_or(20, |(precision, ..)| precision.min(20));
+                (digits, 0, WideInts::Columns)
+            } else {
+                (19, 0, WideInts::None)
+            })
+        }
+        // An operation on None is None.
+        ExpressionIR::BinaryIR(binary)
+            if binary.left.is_null_literal() || binary.right.is_null_literal() =>
+        {
+            Ok((0, 0, WideInts::None))
+        }
         ExpressionIR::BinaryIR(binary) => {
-            let ((p1, s1), (p2, s2)) = (count(&binary.left)?, count(&binary.right)?);
-            let scale = s1.max(s2);
-            match binary.operator.as_str() {
+            let ((p1, s1, i1), (p2, s2, i2)) = (count(&binary.left)?, count(&binary.right)?);
+            let (scale, ints) = (s1.max(s2), i1.max(i2));
+            let (precision, scale) = match binary.operator.as_str() {
                 // Relations that each square a value double its digits; a bound far past every
                 // limit stands for a larger one.
                 "*" => {
                     let sum = |a: i64, b: i64| (a + b).min(1 << 60);
                     let scale = sum(s1, s2);
-                    Ok((sum(p1 - s1, p2 - s2) + scale, scale))
+                    (sum(p1 - s1, p2 - s2) + scale, scale)
                 }
-                "+" | "-" => Ok(((p1 - s1).max(p2 - s2) + 1 + scale, scale)),
+                "+" | "-" => ((p1 - s1).max(p2 - s2) + 1 + scale, scale),
                 // A remainder is below its divisor and at most its dividend (T8), so an Int sum,
                 // a MySQL DECIMAL(41, 0), can give one of more than 19 digits.
-                "%" => Ok(((p1 - s1).min(p2 - s2) + scale, scale)),
-                _ => Err(()),
-            }
+                "%" => ((p1 - s1).min(p2 - s2) + scale, scale),
+                _ => return Err(()),
+            };
+            // Of two BIGINTs MySQL gives a BIGINT or fails.
+            let bigint = ints == WideInts::None && _builtin_type_name(expression) == Some("Int");
+            let precision = if bigint { precision.min(19) } else { precision };
+            Ok((precision, scale, ints))
         }
         ExpressionIR::ConditionalIR(branches) => {
             widest([&branches.when_true, &branches.when_false].map(count))
@@ -348,16 +414,16 @@ fn own_digits(
                     _ => return Err(()),
                 };
                 // Rounding to fewer places may carry into one more integer digit.
-                let (p, s) = count(value)?;
+                let (p, s, ints) = count(value)?;
                 Ok(if places >= s {
-                    (p, s)
+                    (p, s, ints)
                 } else {
                     let places = places.max(0);
-                    (p - s + 1 + places, places)
+                    (p - s + 1 + places, places, ints)
                 })
             }
             // Every other call of an Int, such as `len` or `year`, is a BIGINT or narrower.
-            _ if _builtin_type_name(expression) == Some("Int") => Ok((19, 0)),
+            _ if _builtin_type_name(expression) == Some("Int") => Ok((19, 0, WideInts::None)),
             _ => Err(()),
         },
         ExpressionIR::WindowCallIR(call) => {
@@ -368,7 +434,7 @@ fn own_digits(
                 }
                 ("first_value" | "last_value" | "nth_value", [value, ..]) => count(value),
                 // A rank or bucket is cast to a BIGINT.
-                _ if _builtin_type_name(expression) == Some("Int") => Ok((19, 0)),
+                _ if _builtin_type_name(expression) == Some("Int") => Ok((19, 0, WideInts::None)),
                 _ => Err(()),
             }
         }
@@ -383,20 +449,20 @@ fn own_digits(
                 function.as_str(),
                 "count" | "count_distinct" | "count_distinct_tuple" | "filtered_count"
             ) {
-                return Ok((19, 0));
+                return Ok((19, 0, WideInts::None));
             }
             let [argument] = arguments.as_slice() else {
                 return Err(());
             };
-            let (p, s) = count(argument)?;
+            let (p, s, ints) = count(argument)?;
             match function.as_str() {
-                // Fewer than 2^63 rows add at most 19 digits.
-                "sum" => Ok((p + 19, s)),
-                "min" | "max" => Ok((p, s)),
+                // Fewer than 2^63 rows add at most 19 digits. A SUM of Ints is a DECIMAL.
+                "sum" => Ok((p + 19, s, WideInts::Sums)),
+                "min" | "max" | "group_key" => Ok((p, s, ints)),
                 // shortcut: AVG's scale at MySQL's default div_precision_increment of 4; a
                 // session with a larger one can clamp a sum or an average of such averages, as
                 // docs/language.md says, until an exact average replaces AVG.
-                "avg" => Ok((p + 4, s + 4)),
+                "avg" => Ok((p + 4, s + 4, WideInts::None)),
                 _ => Err(()),
             }
         }
@@ -407,13 +473,14 @@ fn own_digits(
 /// MySQL types a CASE, a COALESCE and the value and default of a LAG or LEAD by the most integer
 /// digits and the largest scale of their values; a None adds neither.
 fn widest(values: impl IntoIterator<Item = Counted>) -> Counted {
-    let (mut digits, mut scale) = (0, 0);
+    let (mut digits, mut scale, mut ints) = (0, 0, WideInts::None);
     for value in values {
-        let (p, s) = value?;
+        let (p, s, wide) = value?;
+        ints = ints.max(wide);
         digits = digits.max(p - s);
         scale = scale.max(s);
     }
-    Ok((digits + scale, scale))
+    Ok((digits + scale, scale, ints))
 }
 
 /// py: `sql/mysql_relations.py:99`: a minimal relation, defining the relations it reads as
@@ -569,7 +636,7 @@ fn relation_sql(
     let grouped = !relation.group_keys.is_empty();
     // The keys of a DISTINCT are `mysql_ctes`'s own.
     if grouped && relation.distinct.is_none() {
-        validate_grouped_relation(relation, &MYSQL)?;
+        validate_grouped_relation(&authored(relation), &MYSQL)?;
     }
     let mut relation = read_group_keys(&keep_groups(relation), emission);
     let named_decision = decide_named_window_lowering(&relation, WindowTargetDialect::Mysql)?;

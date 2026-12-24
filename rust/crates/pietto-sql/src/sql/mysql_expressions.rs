@@ -44,12 +44,13 @@ use crate::sql::failures::{
 };
 use crate::sql::joins::{ConditionOf, compared_existence};
 use crate::sql::mysql_pairs::{Operand, PairTest, again, bounded, pair_test};
+use crate::sql::mysql_relations::{Counted, WideInts, column_digits, digits_written};
 use crate::sql::mysql_render::{
     MYSQL_ROW_AFTER, MYSQL_ROW_BEFORE, mysql_error, quote, quote_qualified_identifier,
     render_literal,
 };
 use crate::sql::mysql_times::{Spellings, needs_types, read_time, spellings};
-use crate::sql::relations::{Relations, is_window, source_order};
+use crate::sql::relations::{Relations, is_window, relation_expressions, source_order};
 use crate::sql::render::{self, EXPRESSION_OVER_LIMIT, SqlError, SqlResultOf, dropped};
 use crate::sql::window_strategy::{
     MYSQL_EXCLUDE_REFUSAL, MYSQL_GROUPS_OFFSET_REFUSAL, WindowTargetDialect,
@@ -229,6 +230,9 @@ pub struct Facts {
     /// Decimal field has its declared digits, and a Float that an output computes from exact
     /// numbers is a DECIMAL.
     numbers: HashMap<(String, String), Operand>,
+    /// The digits of the Int and Decimal columns, in a file that `computes_ints`.
+    digits: HashMap<(String, String), Counted>,
+    computes_ints: bool,
     /// How each relation writes its texts beside times, and whether those of the statement being
     /// written need their types.
     times: HashMap<Arc<SymbolId>, Spellings>,
@@ -281,13 +285,22 @@ pub fn hold_numbers<'a>(
     owner: &str,
     columns: impl IntoIterator<Item = (&'a str, &'a ExpressionIR)>,
 ) -> bool {
-    let found: Vec<_> = (columns.into_iter())
-        .filter(|(_, value)| matches!(_builtin_type_name(value), Some("Decimal" | "Float")))
-        .map(|(name, value)| ((owner.to_owned(), name.to_owned()), number(value)))
-        .collect();
+    let (mut numbers, mut digits) = (Vec::new(), Vec::new());
+    for (name, value) in columns {
+        let column = || (owner.to_owned(), name.to_owned());
+        if matches!(_builtin_type_name(value), Some("Decimal" | "Float")) {
+            numbers.push((column(), number(value)));
+        }
+        if computes_ints() && (is_builtin(value, "Int") || is_builtin(value, "Decimal")) {
+            digits.push((column(), column_digits(value)));
+        }
+    }
     FACTS.with_borrow_mut(|facts| {
-        (found.into_iter()).fold(false, |new, (column, operand)| {
+        let new = (numbers.into_iter()).fold(false, |new, (column, operand)| {
             facts.numbers.insert(column, operand) != Some(operand) || new
+        });
+        (digits.into_iter()).fold(new, |new, (column, digits)| {
+            facts.digits.insert(column, digits) != Some(digits) || new
         })
     })
 }
@@ -302,6 +315,15 @@ pub fn file_facts(relations: &Relations, declared: Option<&DeclaredDigits>) -> F
                 (field.clone(), Operand::Decimal(digits))
             })
             .collect(),
+        digits: (declared.into_iter().flatten())
+            .map(|(field, held)| {
+                let digits = (held.precision, held.scale, WideInts::Columns);
+                (field.clone(), Ok(digits))
+            })
+            .collect(),
+        computes_ints: (relations.values())
+            .flat_map(|relation| source_order(relation_expressions(relation)))
+            .any(|item| is_builtin(&item, "Int") && computes_int(&item)),
         times: (relations.iter())
             .map(|(symbol, relation)| (symbol.clone(), spellings(relation)))
             .collect(),
@@ -412,7 +434,7 @@ pub fn render_mysql_expression(expression: &ExpressionIR) -> SqlResultOf<String>
 pub fn _render_mysql_expression(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String> {
     let before = READS_KEYS.get();
     READS_KEYS.set(reads_keys(expression, before));
-    let sql = render::expression(over_limit, || match decimals::checked(expression) {
+    let sql = render::expression(over_limit, || match mysql_checked(expression) {
         // A window call is an output column alone, so `output_sql` guards it.
         Some(digits) if !is_window(expression) => {
             let sql = expression_sql(expression, false)?;
@@ -459,17 +481,106 @@ fn guarded_decimal(value: &str, DecimalType { precision, scale }: DecimalType) -
     )
 }
 
+/// The digits of values that MySQL adds up within the 65 that it stores, fewer than 10^8 of them,
+/// as the running total of an AVG does, which no type tests.
+const ADDED_DIGITS: i64 = 57;
+
+/// `decimals::checked`, and the type of an operation whose digits pass what MySQL computes, past
+/// which it drops decimal places, or `ADDED_DIGITS`.
+fn mysql_checked(expression: &ExpressionIR) -> Option<DecimalType> {
+    if matches!(expression, ExpressionIR::UnaryIR(unary) if unary.operator == TESTED) {
+        return expression.value_type().digits.0;
+    }
+    decimals::checked(expression).or_else(|| {
+        let digits = decimals::operation_type(expression).filter(|_| computes_ints())?;
+        let count = |value: &ExpressionIR| {
+            let (precision, scale, _) = digits_written(value).ok()?;
+            Some(DecimalType { precision, scale })
+        };
+        let fits = count(expression).is_some_and(|digits| digits.precision <= ADDED_DIGITS)
+            && match expression {
+                ExpressionIR::BinaryIR(node) => {
+                    decimals::mysql_words(&node.operator, &node.left, &node.right, count, |_| false)
+                        .is_some_and(|words| words <= 9)
+                }
+                _ => true,
+            };
+        (!fits).then_some(digits)
+    })
+}
+
+/// The type to which a CAST converts an output column of the type `digits` and clamps no value. A
+/// Decimal type counts 19 digits for an Int, and MySQL computes a `sum` of Ints, and may compute a
+/// product of source columns, as a DECIMAL that passes them. None where the value reads such a sum,
+/// or needs more digits than MySQL stores: its conversion must be tested.
+pub(crate) fn cast_type(expression: &ExpressionIR, digits: DecimalType) -> Option<DecimalType> {
+    if !computes_ints() {
+        return Some(digits);
+    }
+    let (precision, scale, ints) = digits_written(expression).ok()?;
+    let whole = precision - scale;
+    if whole <= digits.precision - digits.scale {
+        return Some(digits);
+    }
+    let precision = whole + digits.scale;
+    (ints == WideInts::Columns && precision <= 65).then_some(DecimalType {
+        precision,
+        ..digits
+    })
+}
+
+/// Whether the conversion of an output column can fail.
+fn output_raises(expression: &ExpressionIR) -> bool {
+    mysql_checked(expression).is_none()
+        && decimals::output_type(expression)
+            .is_some_and(|digits| cast_type(expression, digits).is_none())
+}
+
+/// The relation with the operator `TESTED` on each output whose conversion can fail, so that
+/// `mysql_guards` guards it. MySQL computes an aggregate and a window after every condition of the
+/// relation, and `output_sql` tests them.
+pub fn test_outputs(relation: &mut Arc<RelationIR>) {
+    let raises = |value: &ExpressionIR| {
+        output_raises(value)
+            && !source_order(vec![value.clone()])
+                .any(|item| matches!(item, ExpressionIR::AggregateCallIR(_)) || is_window(&item))
+    };
+    if !(relation.projections.iter()).any(|item| raises(&item.expression)) {
+        return;
+    }
+    for item in &mut Arc::make_mut(relation).projections {
+        if raises(&item.expression) {
+            let tested = marked(TESTED, &item.expression);
+            Arc::make_mut(item).expression = tested;
+        }
+    }
+}
+
+/// The relation without what `test_outputs` adds to it.
+pub fn authored(relation: &RelationIR) -> RelationIR {
+    let mut relation = relation.clone();
+    for item in &mut relation.projections {
+        if let ExpressionIR::UnaryIR(unary) = &item.expression
+            && unary.operator == TESTED
+        {
+            let output = unary.operand.clone();
+            Arc::make_mut(item).expression = output;
+        }
+    }
+    relation
+}
+
 /// The SQL of an output column: a computed Decimal has its Pietto type, not MySQL's own of the
 /// arithmetic, the CASE and the SUM.
 pub(crate) fn output_sql(expression: &ExpressionIR, sql: String) -> String {
-    match (
-        decimals::output_type(expression),
-        decimals::checked(expression),
-    ) {
+    match (decimals::output_type(expression), mysql_checked(expression)) {
         (None, _) => sql,
         (Some(digits), Some(_)) if is_window(expression) => guarded_decimal(&sql, digits),
         (Some(_), Some(_)) => sql,
-        (Some(digits), None) => decimal_cast(&sql, digits),
+        (Some(digits), None) => match cast_type(expression, digits) {
+            Some(cast) => decimal_cast(&sql, cast),
+            None => guarded_decimal(&sql, digits),
+        },
     }
 }
 
@@ -664,6 +775,9 @@ fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String
                     format!("{} BETWEEN {} AND {}", sql[0], sql[1], sql[2])
                 })?
             }
+        }
+        ExpressionIR::UnaryIR(unary) if unary.operator == TESTED => {
+            return _render_mysql_expression(&unary.operand, false);
         }
         ExpressionIR::UnaryIR(unary) if unary.operator == NOT_SHOWN => {
             let outer = UNSHOWN.replace(true);
@@ -940,8 +1054,13 @@ fn number(expression: &ExpressionIR) -> Operand {
     if _is_mysql_double(expression, false, &mut HashMap::new()) {
         return Operand::Double;
     }
+    // A column with the digits of a `cast_type` has more than its type.
+    let holds = |(precision, scale)| {
+        !computes_ints()
+            || digits_written(expression).is_ok_and(|(most, at, _)| most - at <= precision - scale)
+    };
     match decimals::exact(expression) {
-        Some(digits @ Operand::Decimal(Some(_))) => digits,
+        Some(Operand::Decimal(Some(digits))) if holds(digits) => Operand::Decimal(Some(digits)),
         _ => held_number(expression).unwrap_or(Operand::Decimal(None)),
     }
 }
@@ -963,11 +1082,34 @@ fn compares_as_double(arguments: &[ExpressionIR], argument: &ExpressionIR) -> bo
 
 /// What MySQL compares a Decimal or Float column as, where its type alone does not say it.
 fn held_number(expression: &ExpressionIR) -> Option<Operand> {
+    held(expression, |facts| &facts.numbers)
+}
+
+/// The digits of a column, where `hold_numbers` holds them.
+pub(crate) fn held_digits(expression: &ExpressionIR) -> Option<Counted> {
+    held(expression, |facts| &facts.digits)
+}
+
+fn held<T: Copy>(
+    expression: &ExpressionIR,
+    of: impl Fn(&Facts) -> &HashMap<(String, String), T>,
+) -> Option<T> {
     let (owner, name) = column(expression)?;
     FACTS.with_borrow(|facts| {
         let owner = owner.map_or(&facts.reader, |owner| &owner.name);
-        (facts.numbers.get(&(owner.clone(), name.to_owned()))).copied()
+        of(facts).get(&(owner.clone(), name.to_owned())).copied()
     })
+}
+
+fn computes_ints() -> bool {
+    FACTS.with_borrow(|facts| facts.computes_ints)
+}
+
+/// Whether MySQL may compute an Int as a DECIMAL that passes 64 bits (`WideInts`).
+fn computes_int(expression: &ExpressionIR) -> bool {
+    decimals::summand(expression).is_some()
+        || matches!(expression, ExpressionIR::BinaryIR(node)
+            if matches!(node.operator.as_str(), "+" | "-" | "*"))
 }
 
 /// The name of a column and the relation that owns it, None for the one being written.
@@ -1035,10 +1177,13 @@ fn divides_guarded(expression: &ExpressionIR) -> bool {
 }
 
 /// The operator of a value for a row that no reader shows (`unshown`).
-const NOT_SHOWN: &str = "not_shown";
+pub const NOT_SHOWN: &str = "not_shown";
 
 /// Columns by the relation that owns them, each with the name of the one that takes its place.
 pub type Unshown = HashMap<(Arc<SymbolId>, String), String>;
+
+/// The operator of an output that its type may not hold (`test_outputs`).
+pub const TESTED: &str = "tested";
 
 thread_local! {
     /// Whether SQL repeats an operand, whose own operations then stand without their guards.
@@ -1132,7 +1277,7 @@ pub fn fails_itself(expression: &ExpressionIR) -> bool {
 /// value. One of `lower` and `upper` fails only past max_allowed_packet.
 pub fn raises_itself(expression: &ExpressionIR) -> bool {
     let is = |name| is_builtin(expression, name);
-    decimals::checked(expression).is_some()
+    mysql_checked(expression).is_some()
         || match expression {
             ExpressionIR::BinaryIR(binary) => match binary.operator.as_str() {
                 "/" | "%" if is("Int") => {
@@ -1211,11 +1356,15 @@ fn guarded_quotient([left, right]: [&str; 2], [x, y]: [&str; 2]) -> String {
 /// where the value is NULL for a missing row, by which MySQL joins a LEFT JOIN as an inner one. It
 /// neither fails nor warns, since the MySQL route refuses a warning: what could computes with zeros.
 pub fn unshown(value: &ExpressionIR) -> ExpressionIR {
+    marked(NOT_SHOWN, value)
+}
+
+fn marked(operator: &str, operand: &ExpressionIR) -> ExpressionIR {
     ExpressionIR::UnaryIR(Arc::new(UnaryIR {
-        span: value.span().clone(),
-        value_type: value.value_type().clone(),
-        operator: NOT_SHOWN.to_owned(),
-        operand: value.clone(),
+        span: operand.span().clone(),
+        value_type: operand.value_type().clone(),
+        operator: operator.to_owned(),
+        operand: operand.clone(),
     }))
 }
 

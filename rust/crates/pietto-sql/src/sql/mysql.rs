@@ -8,7 +8,7 @@ use pietto_ir::ir::model::{DefinitionIR, ScriptIR};
 use pietto_semantic::semantic::model::DeclaredDigits;
 
 use crate::sql::model::{SqlArtifact, SqlArtifactKind, SqlResult};
-use crate::sql::mysql_expressions::{file_facts, with_facts};
+use crate::sql::mysql_expressions::{file_facts, test_outputs, with_facts};
 use crate::sql::mysql_relations::{
     MySqlEmission, adds_window_doubles, refuse_clamped_sums, refuse_inexact_decimals,
     render_mysql_relation,
@@ -68,6 +68,7 @@ fn emit(
         }
     }
     let mut facts = file_facts(&relations, digits);
+    with_facts(&mut facts, || relations.values_mut().for_each(test_outputs));
     let mut emission = MySqlEmission::new(asof_beside_full);
     let mut artifacts = Vec::new();
     let mut diagnostics = Vec::new();
@@ -76,6 +77,8 @@ fn emit(
         let DefinitionIR::RelationIR(relation) = definition else {
             continue;
         };
+        // As `test_outputs` leaves it.
+        let relation = relations.get(&relation.symbol).unwrap_or(relation);
         let rendered = with_facts(&mut facts, || {
             statement(emitted, limit, || {
                 render_mysql_relation(relation, &sources, &relations, &mut emission, true, None)

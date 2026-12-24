@@ -5447,8 +5447,31 @@ target's own type.
 MySQL's `CAST` would clamp a value that is too wide, so MySQL SQL converts a
 value that may be with `JSON_VALUE(CAST(price * rate AS JSON), '$' RETURNING
 DECIMAL(38, 4) ERROR ON ERROR)`, which reads it once, keeps every digit and
-raises error 1690 past the type. Over 1,000,000 rows of MySQL 8.4.12, `max` of
-such a product took 0.61 s, and 0.36 s without the conversion. MySQL also holds
+raises error 1690 past the type. In a single file it does so too for a selected
+value that reads a `sum` of `Int` values, such as `price * ks` with `ks = sum(j)`:
+MySQL computes that sum as a `DECIMAL`, which can pass the 19 digits that the type
+counts for an `Int`. A condition or a sort key compares such a product as it is, but
+where its digits may pass 57 or the nine groups named below: of values of 57 digits MySQL
+adds up fewer than 10^8 within the 65 that it stores. A
+project's `sum` of an `Int` fails outside signed 64 bits.
+
+Nor does a single file say whether MySQL holds an `Int` column as a `BIGINT`: a view's
+`SUM` is a `DECIMAL`, and a column can be `UNSIGNED`. MySQL then computes an
+`Int` `+`, `-` or `*` past 64 bits without an error. A selected value that reads such an
+operation over source columns therefore gets all the digits that it can have: with
+`price: Decimal(12, 2)`, `price * (qty * days)` is a `Decimal(31, 2)` and its SQL
+``CAST(`price` * (`qty` * `days`) AS DECIMAL(50, 2))``, which takes no longer. Past 57
+digits, as in `price * (qty * days * boxes)`, it is tested like a value
+that reads a `sum`. Each column itself must hold signed 64-bit values, as an
+[`Int`](numeric-types.md) does: beside a larger one, which a view's `SUM` or a
+`BIGINT UNSIGNED` can hold, MySQL's `CAST` cuts the `Decimal` with no more than
+warning 1264. A `nullif` of an `Int` and a `Decimal` stays an integer in MySQL, so over
+`UNSIGNED` columns `nullif(qty, price) * days` past signed 64 bits comes out 2^64 too
+small without an error; `nullif(coalesce(qty, price), price) * days` is right.
+Over 1,000,000 rows of
+MySQL 8.4.12, `max` of `price * rate` took 0.61 s, and 0.36 s without the
+conversion. MySQL tests such a value again for each place of a statement that reads its
+column: with five of them a statement took twice as long. MySQL also holds
 at most 30 decimal places, and it drops decimal places without an error from a
 `+`, `-` or `*` whose digits fill more than nine groups of nine. Both are
 refused: PIE-B1000 in a single file, and in a project PIE-B1002
@@ -5822,6 +5845,9 @@ whether the statement fails for a row that they remove:
   where each column that this JOIN reads of it can be None or can fail itself;
 - in a single file, one before a `group by` key that can fail, in a relation that
   has windows over its groups;
+- a `qualify`: MySQL computes each output, with its check, before it knows which rows
+  the window keeps. Select the operands there and compute the value in a relation
+  that reads it;
 - one past the first 200 or so names, constants and operations that MySQL makes
   of the filters once it has merged the relations.
 
@@ -8688,14 +8714,19 @@ of one with more than 61 digits, and a statement that reads a relation with
 such a sum or average. A computed `Decimal` has no more digits than its
 [type](numeric-types.md#computing-with-money), since its SQL fails for a value
 past it: so `sum(price * (1 - discount) * (1 + tax))` over `Decimal(15, 2)`
-fields adds values of at most 38 digits. Where that type is not known or the
-count below gives fewer digits, the count holds.
+fields adds values of at most 38 digits. Where that type is not known, the value
+itself reads a `sum` of `Int` values or the count below gives fewer digits, the
+count holds; a column of an earlier relation has the digits of its type.
 The argument has the `p` digits of a `Decimal(p, s)`
 field, also through a type alias, 19 for an `Int` field, another `Int` call
 such as `len`, an `Int` `/`, which MySQL writes as `DIV`, and a rank such as
 `rank()`, and as many as an integer literal writes. `a * b` has the digits of
 both sides, `a + b` and `a - b` one more than the wider integer part plus the
-larger scale, and `a % b` the narrower integer part plus the larger scale. A
+larger scale, and `a % b` the narrower integer part plus the larger scale. An
+`Int` `+`, `-` or `*` counts at most 19, unless it reads a `sum` of `Int` values:
+over `BIGINT` columns MySQL fails past 64 bits. Over a view's `DECIMAL` columns, which do
+not, a `sum` that MySQL clamped fails as one past its type, and a grouped `avg` adds
+values of at most 57 digits, so that it needs 10^8 rows or more to clamp a total. A
 `coalesce`, a conditional, and a `lag` or `lead` with its default have the
 widest integer part plus the largest scale of their values, where `None` adds
 nothing. A unary `-`, `abs`, `nullif`, `first_value`, `last_value` and
