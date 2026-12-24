@@ -1063,6 +1063,112 @@ def test_a_reader_keeps_the_meaning_of_the_relations_it_reads(
     assert names == limited
 
 
+SCORED = SOURCE.replace("    age: Int\n", "    age: Int\n    score: Float\n")
+_SCORES = "((`o`.`score` >= `users`.`score`) AND (`o`.`score` <= `users`.`score`)) AND ((`o`.`score` + 0.0) = (`users`.`score` + 0.0))"
+_SUMS = "(`_pietto_value_1`.`score` + 0.0) = (`users`.`score` + 0.0)"
+_AGE = "CAST(`age` AS DOUBLE)"
+
+
+@pytest.mark.parametrize(
+    ("body", "tail", "plain", "written"),
+    [
+        # Two columns: the range for an index AND the sums for a hash JOIN.
+        (
+            "    let o = users\n    left join o on o.score == users.score\n",
+            "    order by users.age desc\n",
+            "`o`.`score` = `users`.`score`",
+            _SCORES,
+        ),
+        # In an `any` they are sums in every statement (`Ctes::zeros_apart`).
+        (
+            "    where any(o.score == users.score for o in users)\n",
+            "    order by users.age\n",
+            _SUMS,
+            _SUMS,
+        ),
+        (
+            "    where not any(o.age == users.age and o.score == 0.0 for o in users)\n",
+            "    order by users.age\n",
+            "`.`score` = 0.0",
+            "(`_pietto_value_1`.`score` >= 0.0) AND (`_pietto_value_1`.`score` <= 0.0)",
+        ),
+        # An Int column, which MySQL converts.
+        (
+            "    where score == age\n",
+            "    order by users.age\n",
+            f"`score` = {_AGE}",
+            f"((`score` >= {_AGE}) AND (`score` <= {_AGE})) AND ((`score` + 0.0) = CAST((`age` + 0.0) AS DOUBLE))",
+        ),
+        # Any other value that reads a row.
+        (
+            "    where score == abs(score)\n",
+            "    order by users.age\n",
+            "`score` = ABS(`score`)",
+            "(`score` + 0.0) = (ABS(`score`) + 0.0)",
+        ),
+    ],
+)
+def test_a_float_equality_of_rows_compares_values_where_an_index_is_read_in_order(
+    tmp_path: Path, body: str, tail: str, plain: str, written: str
+) -> None:
+    """Where MySQL reads one row of a table first, it looks the other column up by its
+    value, and for an ORDER BY by the bits of its zero."""
+    found = []
+    for end in ("", tail):
+        source = f"{SCORED}query result:\n    from users\n{body}    select r = users.age\n{end}"
+        run = cli_public.emit_sql(tmp_path, source, "mysql", "--format", "json")
+        assert run.code == 0, run.json
+        found.append(" ".join(run.json["artifacts"][-1]["sql"].split()))
+    bare, ordered = found
+    assert plain in bare and " >= " not in bare
+    assert (" + 0.0" in bare) == (plain == written)
+    assert written in ordered and (plain == written or plain not in ordered)
+
+
+def test_a_qualify_and_a_relation_below_test_a_float_for_zero_as_their_reader_does(
+    tmp_path: Path,
+) -> None:
+    """The statement counts: MySQL merges the relations that it reads in order. It stores
+    the rows that the QUALIFY tests, which compares a sum in both."""
+    source = (
+        SCORED
+        + "table zeros:\n    from users\n    where score == 0.0\n    select:\n        age\n"
+        "        held = score\n        n = row_number() window(order by age)\n"
+        "    qualify score == 0.0 and n == 1\n"
+        "query result:\n    from zeros\n    select high = {}\n"
+    )
+    for item, bounds in (("count()", 0), ("max(age)", 1)):
+        run = cli_public.emit_sql(
+            tmp_path, source.format(item), "mysql", "--format", "json"
+        )
+        assert run.code == 0, run.json
+        sql = run.json["artifacts"][-1]["sql"]
+        assert (sql.count(">= 0.0"), sql.count("= 0.0")) == (bounds, 2 + bounds)
+        assert sql.count(" + 0.0) = 0.0") == 1
+
+
+@pytest.mark.parametrize(
+    ("key", "having", "ranged"),
+    [
+        ("age", "n > 1", False),
+        ("age", "x > 1", True),
+        ("coalesce(age, 0)", "n > 1", True),
+    ],
+)
+def test_a_group_key_that_mysql_reads_by_min_counts_as_a_min(
+    tmp_path: Path, key: str, having: str, ranged: bool
+) -> None:
+    source = (
+        SCORED
+        + f"query result:\n    from users\n    let x = {key}\n    where score == 0.0\n"
+        f"    group by:\n        x\n    select:\n        x\n        n = count()\n    having {having}\n"
+    )
+    run = cli_public.emit_sql(tmp_path, source, "mysql", "--format", "json")
+
+    assert run.code == 0, run.json
+    assert (">= 0.0" in run.json["artifacts"][-1]["sql"]) == ranged
+
+
 @pytest.mark.parametrize("place", ("where", "inner join t on t.age == users.age and"))
 @pytest.mark.parametrize(
     ("condition", "limited"),

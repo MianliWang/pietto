@@ -234,6 +234,7 @@ pub fn _unit_select(w: &mut _Writer<'_>, unit: &Unit) -> Raises<()> {
         }
     };
     let place = std::mem::replace(&mut w.place, place);
+    let kept = std::mem::replace(&mut w.kept, Kept::Any);
     match unit {
         Unit::Join(unit) => _join_select(w, unit),
         Unit::Result(unit) => _result_select(w, unit),
@@ -242,6 +243,7 @@ pub fn _unit_select(w: &mut _Writer<'_>, unit: &Unit) -> Raises<()> {
         Unit::Row(unit) => _row_select(w, unit),
     }?;
     w.place = place;
+    w.kept = kept;
     if w.stored.contains(unit) {
         // MySQL's largest LIMIT keeps every row, and MySQL merges no relation with a LIMIT.
         w.syntax(
@@ -301,8 +303,9 @@ fn render_units(w: &mut _Writer<'_>, units: &[Unit]) -> Raises<()> {
     _unit_select(w, final_body)
 }
 
-/// `render_units`, written again with MySQL's copies when the statement needs them, and with the
-/// hint of a window or set that its SELECT, which takes the hint first, writes.
+/// `render_units`, written again with MySQL's copies when the statement needs them, with the
+/// hint of a window or set that its SELECT, which takes the hint first, writes, and with the tests
+/// of a Float for zero that an index may answer where the statement reads one in order.
 fn render_all<'a>(make: impl Fn() -> _Writer<'a>, units: &[Unit]) -> Raises<_Writer<'a>> {
     let mut w = make();
     render_units(&mut w, units)?;
@@ -317,12 +320,14 @@ fn render_all<'a>(make: impl Fn() -> _Writer<'a>, units: &[Unit]) -> Raises<_Wri
     } else {
         HashSet::new()
     };
-    if copied.is_empty() && w.hinted == w.needs {
+    let in_order = w.zero_tests && reads_in_order(&w.chunks);
+    if copied.is_empty() && w.hinted == w.needs && !in_order {
         return Ok(w);
     }
     let needs = w.needs;
     let mut w = make();
     w.needs = needs;
+    w.in_order = in_order;
     w.copied = copied;
     render_units(&mut w, units)?;
     Ok(w)

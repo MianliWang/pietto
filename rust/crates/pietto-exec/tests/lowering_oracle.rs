@@ -9,6 +9,8 @@
 //! round 4 of lane marker refused, are dropped from the fixtures by hand; five of them now read a
 //! copy of the relation for each read, which these oracle facts do not hold.
 //! The fixtures' MySQL facts hold the statement's optimizer hint, added by hand.
+//! So do the two of `F_float_values/fc_where` the tests of a Float for zero as the emitted SQL has
+//! them.
 #![allow(clippy::arc_with_non_send_sync)] // syntax holds non-Sync plan values; the test is single-threaded
 
 use std::path::PathBuf;

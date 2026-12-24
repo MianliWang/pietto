@@ -1541,7 +1541,9 @@ that row's relation.
 
 In a project `x in r` and `x not in r` always compare the sums, also for a
 literal `x`. Any other equality over the rows of source tables, joined or not,
-compares the columns, so MySQL can use an index on them. That includes, in an
+compares the columns, so MySQL can use an index on them, but for the
+[tests of a zero](#a-float-equality-that-mysql-answers-from-an-index) in a statement
+with an order. That includes, in an
 `any(...)` or a let, the rows of the source table that it reads beside a
 constant: `o.x == 0.0` in `any(o.id == a.id and o.x == 0.0 for o in b)`. MySQL
 uses no index for a sum: an `any(o.x == a.x for o in b)` reads all rows of `b`
@@ -1550,6 +1552,60 @@ of an `Int` or `Text` key where there is one, or compare in a JOIN. Write a test
 of the row outside before the `any`: `a.x == 0.0 and any(o.id == a.id for o in b)`
 keeps its column. Any other ordering comparison finds nothing by its bits and
 keeps the column.
+
+<a id="a-float-equality-that-mysql-answers-from-an-index"></a>**A `Float` equality
+that MySQL answers from an index.** MySQL 8.4.12 keeps `-0.0` and `0.0` as two keys of an index. Where it reads an
+index backwards for an ORDER BY, or looks a MIN or a MAX up in one, an equality
+with one zero misses rows that hold the other zero, without an error. In a
+statement with an `order by`, a `min` or a `max`, in any of its relations, both modes
+therefore write a test that a `Float` equals a value which can be zero in another way
+(a project writes the sums with `0e0`):
+
+| Test, in a place that keeps or drops rows | MySQL SQL |
+| --- | --- |
+| a column beside a constant which is zero or which MySQL computes: `x == 0.0`, `x in (0.0,)`, `not (x != 0.0)`, `same_value(x, 0.0)`, `x == abs(0.0)` | `x >= 0.0 AND x <= 0.0` |
+| in a project, a column beside a header parameter, or beside a literal that `bind-safe` makes a `?`: `x == wanted` | `x IN (?, NULL)` |
+| two columns, as in a JOIN: `o.x == t.x` | `o.x >= t.x AND o.x <= t.x AND o.x + 0.0 = t.x + 0.0` |
+| any other pair of which one reads a row: `coalesce(x, 1.5) == 0.0`, `x == abs(y)`, `same_value(x, y)`, `same_value(x, nullif(0.0, 0.0))` | `COALESCE(x, 1.5) + 0.0 = 0.0 + 0.0` |
+| a range whose bounds can be one zero: `0.0 <= x <= 0.0`, `0.0 <= x <= y` | `x >= 0.0 AND x <= y` |
+| such a range of a computed value that reads a row or, in a project, of one with a header parameter: `0.0 <= abs(x) <= 0.0`, `x <= wanted <= y` | `ABS(x) BETWEEN 0.0 AND 0.0 + 0.0` |
+
+A test that compares the sums [already](#mysql-float-equality), such as `x in r` in a
+project or two columns in an `any(...)`, keeps them.
+
+A place keeps or drops rows where it is a `where`, a JOIN's `on`, a `qualify`, the
+condition of an `any(...)` or, in a project, a `having`, also under `and`, `or` and
+`not` there. The order of a window counts in a project. In a single file a computed
+group key counts, and a key that a `having` reads, for MySQL can read either by a MIN.
+
+Two bounds need not be written alike to be one value for MySQL: it computes both, or it
+merges a relation that gives one column two names. So a range keeps its BETWEEN only
+where a bound is a literal other than zero or holds a header parameter, as in
+`0.0 <= x <= 5.0`. Everything else keeps its SQL too: a test with another literal, such
+as `x == 5.0`, `x != 0.0`, a single inequality, a test that is a SELECT item or an
+argument, and every statement without such an order.
+
+A sum uses no index. The other forms use one of the column, but MySQL then reads every
+row that holds the value, also for a MIN or a MAX, and sorts what it finds: over 500,000
+rows, `max(id)` takes 0.3 ms with 400 zeros and 18 ms with 50,000. A header parameter,
+and a literal that `bind-safe` makes a `?`, pays this for each value and not only for a
+zero, since one text serves all. Where 50,000 rows hold `5.0`, `max(id)` where
+`x == wanted` takes 14 ms and not the 0.1 of a lookup. An index `(x, created)` no longer
+gives the latest of these rows without a sort: 18 ms and not 1.5. An interval lookup
+`lo <= wanted <= hi` uses no index of `hi`.
+
+In a single file a source without a shape does not say which columns are Floats. Such a
+column counts as one beside a number, a text that reads as zero, such as `"0"`, or a
+column that a relation below computes as such a number or text, as `zero = 0.0` and
+`off = "0"`. It can also be a date, a YEAR or an ENUM, whose sum is another value. So no
+sum reads it in an equality: `x == zero` is the range `x >= zero AND x <= zero` alone, and
+`same_value(x, zero)` that range `OR (x IS NULL AND zero IS NULL)`. Two columns of no stated
+type keep `a = b`, for they may be texts. A range of one between two different numbers keeps
+its BETWEEN, `x BETWEEN 0 AND (zero + 0.0)`. One has no form where only one bound is a
+number, or between two different text literals, as in `"0" <= x <= "0.0"`.
+
+A source table of `ENGINE=MEMORY` with an index on the `Float` still finds a zero by its
+bits, in every statement, also in one without an order. Pietto cannot tell such a table.
 
 MySQL project emission emits a Float key of GROUP BY, `select distinct`,
 `partition by` and a window's `order by` wherever PostgreSQL project emission

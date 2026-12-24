@@ -18,7 +18,8 @@ use std::sync::Arc;
 use pietto_ast::ast_nodes::Ast;
 use pietto_emit::_project::project_sql_emission_aggregation::AggregateValueColumn;
 use pietto_emit::_project::project_sql_emission_rendering::{
-    _Writer, _aggregate_value, MysqlNeeds, SQLSizeLimit, Subject, mysql_hint, spaced,
+    _Writer, _aggregate_value, Kept, MysqlNeeds, SQLSizeLimit, Subject, mysql_hint, reads_in_order,
+    spaced,
 };
 use pietto_emit::_project::project_sql_emission_rows::{RowValue, SQLOperation, SQLParameterRead};
 use pietto_emit::_project::project_sql_emission_windows::{SPELLING, WindowColumn};
@@ -112,6 +113,15 @@ impl Expr {
             kind: kind.to_owned(),
             args,
         })
+    }
+
+    /// The answers for which the parts of this value keep a row, by those for which it does.
+    pub fn kept(&self, kept: Kept) -> Kept {
+        match self.kind.as_str() {
+            "and" | "or" | "original_scalar" => kept,
+            "not" => kept.negated(),
+            _ => Kept::Any,
+        }
     }
 }
 
@@ -688,11 +698,27 @@ impl Renderer<'_, '_> {
         }
     }
 
+    /// A WHERE or an ON, which keeps a row where its value is TRUE.
+    fn condition(&mut self, value: Option<&Arc<Expr>>) -> Result<(), Raised> {
+        let kept = std::mem::replace(&mut self.w.kept, Kept::True);
+        self.expression(value)?;
+        self.w.kept = kept;
+        Ok(())
+    }
+
     fn expression(&mut self, value: Option<&Arc<Expr>>) -> Result<(), Raised> {
         let Some(value) = value else {
             return Err(refused("REFINEMENT_EXPRESSION"));
         };
         let (k, a) = (value.kind.as_str(), &value.args);
+        let kept = self.w.kept;
+        self.w.kept = value.kept(kept);
+        self.kept_expression(k, a)?;
+        self.w.kept = kept;
+        Ok(())
+    }
+
+    fn kept_expression(&mut self, k: &str, a: &[Arg]) -> Result<(), Raised> {
         let sub = |i: usize| Self::arg_expr(a, i, k);
         match k {
             "ref" => {
@@ -994,7 +1020,7 @@ impl Renderer<'_, '_> {
                 self.source(Some(&join.right))?;
                 if join.kind != "CROSS" {
                     self.emit(" ON ")?;
-                    self.expression(join.condition.as_ref())?;
+                    self.condition(join.condition.as_ref())?;
                 }
                 self.emit(")")?;
             }
@@ -1043,7 +1069,7 @@ impl Renderer<'_, '_> {
         }
         if let Some(condition) = &value.r#where {
             self.emit(" WHERE ")?;
-            self.expression(Some(condition))?;
+            self.condition(Some(condition))?;
         }
         if !value.groups.is_empty() {
             self.emit(" GROUP BY ")?;
@@ -1077,7 +1103,8 @@ impl Renderer<'_, '_> {
 
 /// py: `_project/project_refinement_rendering.py:193`
 /// Render checked syntax with distinct original-slot and page-use domains; `clock` is the
-/// statement time an R2 page binds at every `now()` read.
+/// statement time an R2 page binds at every `now()` read. As an emitted statement, one that reads
+/// an index in order is written again with its tests of a Float for zero.
 pub fn render(
     statement: &Arc<Statement>,
     artifact: &Artifact,
@@ -1085,6 +1112,24 @@ pub fn render(
     _guards: Option<&GuardStatement>,
     clock: Option<&PyValue>,
 ) -> Result<NativeStatement, Raised> {
+    let written = |in_order| render_in(statement, artifact, page_values, _guards, clock, in_order);
+    let (native, zero_tests) = written(false)?;
+    if zero_tests && reads_in_order(&native.sql) {
+        return Ok(written(true)?.0);
+    }
+    Ok(native)
+}
+
+/// `render`, and whether a test of a Float for zero has another form in a statement that reads an
+/// index `in_order`.
+fn render_in(
+    statement: &Arc<Statement>,
+    artifact: &Artifact,
+    page_values: &[PyValue],
+    _guards: Option<&GuardStatement>,
+    clock: Option<&PyValue>,
+    in_order: bool,
+) -> Result<(NativeStatement, bool), Raised> {
     let fields = artifact.fields();
     let family = fields.family();
     if clock.is_some() && (_guards.is_some() || family != "postgres") {
@@ -1115,6 +1160,7 @@ pub fn render(
         w.clock_index = Some(clock_index);
     }
     w.read_text_sources();
+    w.in_order = in_order;
     let mut r = Renderer {
         w,
         subject,
@@ -1197,10 +1243,11 @@ pub fn render(
     if sql.len() as i64 > r.w.limit {
         return Err(Raised::new(SQLSizeLimit::CLASS, "SQL byte limit exceeded."));
     }
-    Ok(NativeStatement {
+    let native = NativeStatement {
         statement: statement.clone(),
         sql,
         uses,
         arguments,
-    })
+    };
+    Ok((native, r.w.zero_tests))
 }

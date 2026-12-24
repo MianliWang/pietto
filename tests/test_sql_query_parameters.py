@@ -24,6 +24,7 @@ from typing import Any, NamedTuple
 
 import pytest
 
+import _pietto_sql_emission as probe
 import _pietto_sql_emission_public as emission_public
 from _pietto_sql_query_parameters import (
     COPIED_COPY,
@@ -626,6 +627,162 @@ def test_nested_calls_reach_a_limit_before_they_are_written(
         assert (status, details) == ("VERIFIED", [])
     else:
         assert (status, details) == ("BLOCKED", [refusal])
+
+
+@pytest.mark.parametrize(
+    ("header", "condition", "plain", "written"),
+    [
+        (
+            "wanted: Float",
+            "x == wanted",
+            "`s0`.`x` = CAST(? AS DOUBLE)",
+            "`s0`.`x` IN (CAST(? AS DOUBLE), NULL)",
+        ),
+        (
+            "wanted: Float | None",
+            "wanted is None or wanted == x",
+            "CAST(? AS DOUBLE) = `s0`.`x`",
+            "`s0`.`x` IN (CAST(? AS DOUBLE), NULL)",
+        ),
+        (
+            "wanted: Float",
+            "not (x not in (wanted,))",
+            "`s0`.`x` NOT IN (CAST(? AS DOUBLE))",
+            "`s0`.`x` NOT IN (CAST(? AS DOUBLE), NULL)",
+        ),
+        # The value can be zero for one run and not for another.
+        (
+            "zero: Bool",
+            "x == (0.0 if zero else 5.0)",
+            "`s0`.`x` = (CASE WHEN",
+            "`s0`.`x` IN ((CASE WHEN",
+        ),
+        (
+            "wanted: Float",
+            "coalesce(x, 1.5) == wanted",
+            "CAST(1.5e0 AS DOUBLE)) = CAST(? AS DOUBLE)",
+            "CAST(1.5e0 AS DOUBLE)) + 0e0 = CAST(? AS DOUBLE) + 0e0",
+        ),
+        # The bounds of a range can be one zero to MySQL; its value stands once, too.
+        (
+            "wanted: Float",
+            "coalesce(x, 0.0) <= wanted <= coalesce(x, 9.5)",
+            "(CAST(? AS DOUBLE) BETWEEN COALESCE(",
+            "`x`, CAST(9.5e0 AS DOUBLE)) + 0e0)",
+        ),
+        (
+            "wanted: Float",
+            "x <= wanted <= x",
+            "(CAST(? AS DOUBLE) BETWEEN `s0`.`x` AND `s0`.`x`)",
+            "(CAST(? AS DOUBLE) BETWEEN `s0`.`x` AND `s0`.`x` + 0e0)",
+        ),
+        (
+            "wanted: Float | None",
+            "0.0 <= coalesce(x, wanted) <= 0.0",
+            " BETWEEN CAST(0.0e0 AS DOUBLE) AND CAST(0.0e0 AS DOUBLE))",
+            " BETWEEN CAST(0.0e0 AS DOUBLE) AND CAST(0.0e0 AS DOUBLE) + 0e0)",
+        ),
+        # No row of a value alone is lost, and MySQL takes no two bound values for one.
+        ("wanted: Float", "x != wanted", "`s0`.`x` <> CAST(? AS DOUBLE)", ""),
+        ("wanted: Float", "not (x == wanted)", "`s0`.`x` = CAST(? AS DOUBLE)", ""),
+        (
+            "low: Float, top: Float",
+            "low <= x <= top",
+            "`s0`.`x` BETWEEN CAST(? AS DOUBLE) AND CAST(? AS DOUBLE)",
+            "",
+        ),
+    ],
+)
+def test_mysql_tests_a_float_for_a_bound_value_by_a_range_where_an_index_is_read_in_order(
+    tmp_path, header, condition, plain, written
+):
+    """A bound value can be zero, which MySQL then looks up by its bits. Its `?` still
+    stands once."""
+    found = []
+    for tail in (
+        "select id",
+        "select id\n    order by id desc",
+        "select high = max(id)",
+    ):
+        probe.temporal_project(
+            tmp_path,
+            "mysql",
+            f"    from rows\n    where {condition}\n    {tail}\n",
+            fields=(("id", "Int", False), ("x", "Float", True)),
+            entry=f"query result({header}):",
+            representations={
+                "x": {
+                    "storage": {"kind": "my_double"},
+                    "nullable": True,
+                    "domain": probe.FINITE_FLOAT,
+                }
+            },
+            environment=(
+                {
+                    "key": "parameter_protocol",
+                    "scope": "statement",
+                    "value": "mysql_prepared",
+                },
+            ),
+        )
+        data = compile_sql(
+            tmp_path,
+            module="main.pietto",
+            kind="query",
+            name="result",
+            dialect="mysql",
+            emission_contract="contract.json",
+        ).document
+        result = emission_public.decode_public(data)
+        assert result["status"] == "VERIFIED", result
+        found.append(result["sql"])
+    bare, *ordered = found
+    assert plain in bare
+    assert all((written or plain) in sql for sql in ordered)
+    assert bare.count("?") == ordered[0].count("?") == ordered[1].count("?")
+
+
+@pytest.mark.parametrize(
+    ("condition", "written"),
+    [
+        ("x == {}", "(`s0`.`x` IN (CAST(? AS DOUBLE), NULL))"),
+        ("x in ({},)", "(`s0`.`x` IN (CAST(? AS DOUBLE), NULL))"),
+        ("x <= {} <= x", "(CAST(? AS DOUBLE) BETWEEN `s0`.`x` AND `s0`.`x` + 0e0)"),
+    ],
+)
+def test_mysql_writes_one_text_for_each_value_of_a_bound_float_literal(
+    tmp_path, condition, written
+):
+    """A run may bind another value than the literal, zero as well."""
+    texts = set()
+    for index, literal in enumerate(("0.0", "5.0")):
+        _, data = probe.temporal_case(
+            tmp_path / str(index),
+            "mysql",
+            f"    from rows\n    where {condition.format(literal)}\n"
+            "    select id\n    order by id desc\n",
+            "bind_safe_literals",
+            fields=(("id", "Int", False), ("x", "Float", True)),
+            representations={
+                "x": {
+                    "storage": {"kind": "my_double"},
+                    "nullable": True,
+                    "domain": probe.FINITE_FLOAT,
+                }
+            },
+            environment=(
+                {
+                    "key": "parameter_protocol",
+                    "scope": "statement",
+                    "value": "mysql_prepared",
+                },
+            ),
+        )
+        document = emission_public.decode_public(data)
+        assert document["status"] == "VERIFIED", document
+        texts.add(document["sql"])
+    (sql,) = texts
+    assert written in sql
 
 
 def _respaced(document: dict[str, Any], at: int, more: int) -> dict[str, Any]:

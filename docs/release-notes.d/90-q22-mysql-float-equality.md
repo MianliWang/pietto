@@ -25,7 +25,9 @@ row outside an `any(...)`: `any(o.id == a.id and a.x == 0.0 for o in b)` in a
 project, and with `Float(0)` in a single file, there also beside an `Int` or a
 `Decimal` of that row. They now compare such sums too, also of the constant,
 which can be `-0.0`.
-Other comparisons over the rows of source tables keep the columns as before. Details:
+Other comparisons over the rows of source tables keep the columns, but for
+[those with a zero beside an order](../language.md#a-float-equality-that-mysql-answers-from-an-index).
+Details:
 [Float values](../language.md#mysql-float-equality).
 
 **The text of a MySQL query with such a comparison changes, and its rows can:**

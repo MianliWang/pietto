@@ -248,6 +248,8 @@ pub fn render_guard(statement: &Arc<GuardStatement>) -> Result<NativeGuardStatem
                 ArtifactFields::Compiled(a) => _Writer::compiled(&empty, &a.request),
             };
             writer.read_text_sources();
+            // Not `in_order`: no index of a table answers a test here, for every relation that the
+            // statement reads is stored whole by its `MAX(1) OVER ()`.
             _join_condition(&mut writer, unit)?;
             let leaves = match &unit.predicate {
                 Some(predicate) => _parameters(predicate)?,

@@ -69,6 +69,10 @@ pub(in crate::_project) fn operator_token(node: &SQLOperation, operator: &str) -
 /// What gives both zeros of a Float one value, so that MySQL finds one by the other in a
 /// semijoin and in a relation that it stores.
 const CANONICAL_ZERO: &str = " + 0e0";
+/// The operator of `in` or `not in` of one value.
+fn membership(negated: bool) -> &'static str {
+    if negated { "!=" } else { "==" }
+}
 
 impl<'a> _Writer<'a> {
     /// Whether the operands of an equality take canonical zeros: a MySQL Float one that reads a
@@ -88,6 +92,21 @@ impl<'a> _Writer<'a> {
                             .iter()
                             .flat_map(rows::value_nodes)
                             .any(|n| relation(&n))))
+    }
+
+    /// Whether the values of a range take canonical zeros. MySQL finds the rows of a range of one
+    /// value by that value, those of a source table only where the bounds are constants. In a stored
+    /// one it also finds a row by a value that the range holds between two of its columns.
+    fn zeroed_range(&self, value: &SQLOperation) -> bool {
+        let operands = value.operands.as_slice();
+        let ("between", [operand, low, high]) = (value.kind.as_str(), operands) else {
+            return false;
+        };
+        let bounds = !rows::_reads_row(low) && !rows::_reads_row(high);
+        self.float_zeros(Some(operand))
+            && operands.iter().any(rows::_reads_row)
+            && (self.place.over_stored
+                || (bounds || self.place.outside_stored) && self.reads_outside(operands))
     }
 
     /// Whether these values, in the test of a relation read, read another row than that
@@ -233,7 +252,7 @@ impl<'a> _Writer<'a> {
             && rows::decimal_computed(self.ast, self.family(), nested)
                 .is_none_or(|computed| !computed.checked)
         {
-            return self.operation(nested, alias, self.offset);
+            return self.operation(nested, alias, self.offset, ZeroTest::Plain);
         }
         let civil = rows::civil_cast(self.ast, self.family(), value, position);
         if !civil && (position != 0 || !rows::int8_widened(self.ast, self.family(), value)) {
@@ -366,11 +385,26 @@ impl<'a> _Writer<'a> {
                 (self.compared).extend(joined.into_iter().map(|(read, _)| read));
             }
         }
-        self.scalar(value, alias)
+        let kept = std::mem::replace(&mut self.kept, Kept::True);
+        self.scalar(value, alias)?;
+        self.kept = kept;
+        Ok(())
     }
 
     /// py: line 563: one admitted tree; a reference with its own scope reads that relation.
     pub fn scalar(&mut self, value: &RowValue, alias: &str) -> Raises<()> {
+        let kept = self.kept;
+        self.kept = match value {
+            RowValue::SQLOperation(operation) if operation.kind == "logical" => kept,
+            RowValue::SQLOperation(operation) if operation.kind == "not" => kept.negated(),
+            _ => Kept::Any,
+        };
+        self.kept_value(value, alias, kept)?;
+        self.kept = kept;
+        Ok(())
+    }
+
+    fn kept_value(&mut self, value: &RowValue, alias: &str, kept: Kept) -> Raises<()> {
         if let Some(index) = self.clock_index
             && let RowValue::SQLOperation(operation) = value
             && now(value)
@@ -379,6 +413,9 @@ impl<'a> _Writer<'a> {
         }
         let start = self.offset;
         let value = match value {
+            RowValue::SQLBlockRead(read) if matches!(read.kind.as_str(), "in" | "not_in") => {
+                return self.block_membership(read, alias);
+            }
             RowValue::SQLBlockRead(read) => return self.block_read(read, alias),
             RowValue::SQLListOperation(operation) => return self.list_operation(operation, alias),
             RowValue::SQLCapturedReference(captured) => {
@@ -429,7 +466,14 @@ impl<'a> _Writer<'a> {
         };
         match rows::decimal_conversion(self.ast, self.family(), value) {
             Some(computed) => self.decimal(value, computed, alias, start),
-            None => self.operation(value, alias, start),
+            None => {
+                let test = if self.zeroed(value) || self.zeroed_range(value) {
+                    ZeroTest::Plain
+                } else {
+                    self.operation_zeros(value, kept)
+                };
+                self.operation(value, alias, start, test)
+            }
         }
     }
 
@@ -474,14 +518,126 @@ impl<'a> _Writer<'a> {
             (["CAST(".to_owned(), close], roles)
         };
         self.syntax(&open, roles[0], &reference)?;
-        self.operation(value, alias, self.offset)?;
+        self.operation(value, alias, self.offset, ZeroTest::Plain)?;
         self.syntax(&close, roles[1], &reference)?;
         self.enclose("decimal", &reference, start);
         Ok(())
     }
 
+    /// The `zero_test` of an equality of two Floats, `Plain` for anything else.
+    fn operation_zeros(&mut self, value: &SQLOperation, kept: Kept) -> ZeroTest {
+        let (operator, left, right) = match (value.kind.as_str(), value.operands.as_slice()) {
+            ("comparison", [left, right]) => match value.original.operator(self.ast) {
+                Some(operator @ ("==" | "!=")) => (operator, left, right),
+                _ => return ZeroTest::Plain,
+            },
+            ("membership", [left, right]) => {
+                (membership(value.original.negated(self.ast)), left, right)
+            }
+            ("scalar_call", [left, right])
+                if value.original.callee_name() == Some("same_value") =>
+            {
+                ("same_value", left, right)
+            }
+            ("between", [tested, low, high]) => {
+                let [value, low, high] = [tested, low, high].map(|part| self.zero_operand(part));
+                let float = self.float_zeros(Some(tested));
+                return self.ordered_test(float, range_test(kept, value, low, high));
+            }
+            _ => return ZeroTest::Plain,
+        };
+        let float = self.float_zeros(Some(left));
+        let operands = [self.zero_operand(left), self.zero_operand(right)];
+        self.zeros(float, operator, kept, operands)
+    }
+
+    /// The `zero_test` of an equality, when the statement reads an index in order.
+    pub(super) fn zeros(
+        &mut self,
+        float: bool,
+        operator: &str,
+        kept: Kept,
+        [left, right]: [Operand; 2],
+    ) -> ZeroTest {
+        let float = float && self.family() == "mysql";
+        self.ordered_test(float, zero_test(operator, kept, left, right))
+    }
+
+    fn ordered_test(&mut self, float: bool, test: ZeroTest) -> ZeroTest {
+        self.zero_tests |= float && test != ZeroTest::Plain;
+        if float && self.in_order {
+            test
+        } else {
+            ZeroTest::Plain
+        }
+    }
+
+    fn zero_operand(&self, value: &RowValue) -> Operand {
+        match value {
+            RowValue::SQLStageReference(_) | RowValue::SQLCapturedReference(_) => Operand::Field,
+            RowValue::SQLNull(_) => Operand::Nonzero,
+            _ if rows::_reads_row(value) => Operand::Row,
+            // The literal of a `?` is only its default.
+            _ if rows::mysql_reads_slot(value) => Operand::Slot,
+            _ => match rows::_float_literal_value(self.ast, value) {
+                Some(0.0) => Operand::Zero,
+                Some(_) => Operand::Nonzero,
+                None => Operand::Constant,
+            },
+        }
+    }
+
+    /// An equality of two sides, each written by `write`, as `test` says; `role` is that of its
+    /// operators.
+    pub(super) fn float_equality<S: Copy>(
+        &mut self,
+        test: ZeroTest,
+        operator: &str,
+        [left, right]: [S; 2],
+        role: &str,
+        subject: &Subject,
+        mut write: impl FnMut(&mut Self, S) -> Raises<()>,
+    ) -> Raises<()> {
+        let (equal, low, joined, high, listed) = match operator {
+            "!=" => (" <> ", " < ", " OR ", " > ", " NOT IN ("),
+            "same_value" => (" <=> ", " >= ", " AND ", " <= ", " IN ("),
+            _ => (" = ", " >= ", " AND ", " <= ", " IN ("),
+        };
+        if let ZeroTest::Listed { reversed } = test {
+            write(self, if reversed { right } else { left })?;
+            self.syntax(listed, role, subject)?;
+            write(self, if reversed { left } else { right })?;
+            return self.syntax(", NULL)", "float_comparison_null", subject);
+        }
+        if matches!(test, ZeroTest::Bounds | ZeroTest::Join) {
+            write(self, left)?;
+            self.syntax(low, role, subject)?;
+            write(self, right)?;
+            self.syntax(joined, "float_comparison_bound", subject)?;
+            write(self, left)?;
+            self.syntax(high, role, subject)?;
+            write(self, right)?;
+            if test == ZeroTest::Bounds {
+                return Ok(());
+            }
+            self.syntax(joined, "float_comparison_bound", subject)?;
+        }
+        let zeroed = test != ZeroTest::Plain;
+        write(self, left)?;
+        self.canonical_zero(zeroed, subject)?;
+        self.syntax(equal, role, subject)?;
+        write(self, right)?;
+        self.canonical_zero(zeroed, subject)
+    }
+
     /// `scalar` of one `SQLOperation`.
-    fn operation(&mut self, value: &SQLOperation, alias: &str, start: i64) -> Raises<()> {
+    fn operation(
+        &mut self,
+        value: &SQLOperation,
+        alias: &str,
+        start: i64,
+        test: ZeroTest,
+    ) -> Raises<()> {
         let ast = self.ast;
         let family = self.family();
         let reference = Subject::from(value.original.original_ref());
@@ -520,7 +676,7 @@ impl<'a> _Writer<'a> {
                 self.enclose("is_null", &reference, start);
                 return Ok(());
             }
-            ("between", [operand, low, high]) => {
+            ("between", [_, low, _]) => {
                 // PostgreSQL takes a COLLATE in the lower bound only inside parentheses.
                 let collated = match low {
                     RowValue::SQLAnchor(anchor) => anchor.physical_type == "pg_text",
@@ -532,16 +688,21 @@ impl<'a> _Writer<'a> {
                 } else {
                     (" BETWEEN ", " AND ")
                 };
-                // MySQL finds the rows of a range of one value by that value, those of a source
-                // table only where the bounds are constants. In a stored one it also finds a
-                // row by a value that the range holds between two of its columns.
-                let bounds = !rows::_reads_row(low) && !rows::_reads_row(high);
-                let zeroed = self.float_zeros(Some(operand))
-                    && operands.iter().any(rows::_reads_row)
-                    && (self.place.over_stored
-                        || (bounds || self.place.outside_stored) && self.reads_outside(operands));
+                let zeroed = self.zeroed_range(value);
                 let casts = rows::equality_operands(ast, family, value);
                 self.syntax("(", "between_open", &reference)?;
+                if test == ZeroTest::Bounds {
+                    self.operand(value, 0, alias)?;
+                    self.syntax(" >= ", "between_operator", &reference)?;
+                    self.operand(value, 1, alias)?;
+                    self.syntax(" AND ", "float_comparison_bound", &reference)?;
+                    self.operand(value, 0, alias)?;
+                    self.syntax(" <= ", "between_operator", &reference)?;
+                    self.operand(value, 2, alias)?;
+                    self.syntax(")", "between_close", &reference)?;
+                    self.enclose("between", &reference, start);
+                    return Ok(());
+                }
                 self.equality_side(casts[0], &reference, |w| w.ordered(value, 0, alias))?;
                 self.canonical_zero(zeroed, &reference)?;
                 self.syntax(open, "between_operator", &reference)?;
@@ -550,11 +711,12 @@ impl<'a> _Writer<'a> {
                 self.syntax(close, "between_separator", &reference)?;
                 self.equality_side(casts[2], &reference, |w| w.ordered(value, 2, alias))?;
                 self.canonical_zero(zeroed, &reference)?;
+                self.canonical_zero(test == ZeroTest::Zeros, &reference)?;
                 self.syntax(")", "between_close", &reference)?;
                 self.enclose("between", &reference, start);
                 return Ok(());
             }
-            ("scalar_call", _) => return self.scalar_call(value, alias, start),
+            ("scalar_call", _) => return self.scalar_call(value, alias, start, test),
             ("conditional", [yes, test, no]) => {
                 self.syntax("(CASE WHEN ", "conditional_open", &reference)?;
                 self.scalar(test, alias)?;
@@ -571,6 +733,14 @@ impl<'a> _Writer<'a> {
                 if rest.is_empty() {
                     let constant = if negated { "TRUE" } else { "FALSE" };
                     self.syntax(constant, "membership_constant", &reference)?;
+                } else if test != ZeroTest::Plain {
+                    let operator = membership(negated);
+                    self.syntax("(", "membership_open", &reference)?;
+                    let role = "membership_operator";
+                    self.float_equality(test, operator, [0, 1], role, &reference, |w, side| {
+                        w.operand(value, side, alias)
+                    })?;
+                    self.syntax(")", "membership_close", &reference)?;
                 } else {
                     let zeroed = self.zeroed(value);
                     let casts = rows::equality_operands(ast, family, value);
@@ -654,6 +824,14 @@ impl<'a> _Writer<'a> {
         let zeroed = matches!(operator, "==" | "!=") && self.zeroed(value);
         let casts = rows::equality_operands(ast, family, value);
         self.syntax("(", roles[0], &reference)?;
+        if test != ZeroTest::Plain {
+            self.float_equality(test, operator, [0, 1], roles[1], &reference, |w, side| {
+                w.operand(value, side, alias)
+            })?;
+            self.syntax(")", roles[2], &reference)?;
+            self.enclose(roles[3], &reference, start);
+            return Ok(());
+        }
         let ordered = value.kind == "comparison" && matches!(operator, "<" | "<=" | ">" | ">=");
         let side = if ordered {
             Self::ordered

@@ -162,6 +162,7 @@ impl<'a> _Writer<'a> {
         value: &SQLOperation,
         alias: &str,
         start: i64,
+        test: ZeroTest,
     ) -> Raises<()> {
         let family = self.family();
         let reference = Subject::from(value.original.original_ref());
@@ -508,6 +509,13 @@ impl<'a> _Writer<'a> {
                     }
                     side(self, 1)?;
                     self.syntax(&format!(", {b}))"), "scalar_call_close", &reference)?;
+                } else if test != ZeroTest::Plain {
+                    let role = "scalar_call_separator";
+                    self.syntax("(", "scalar_call_open", &reference)?;
+                    self.float_equality(test, name, [0, 1], role, &reference, |w, side| {
+                        w.operand(value, side, alias)
+                    })?;
+                    self.syntax(")", "scalar_call_close", &reference)?;
                 // A sum with zero gives MySQL no column to look up by.
                 } else if !zeroed && beside_equality(self.ast, &self.equated, operands) {
                     self.syntax("(COALESCE(", "scalar_call_open", &reference)?;

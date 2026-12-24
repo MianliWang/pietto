@@ -512,6 +512,58 @@ pub(super) fn _reads_slot(value: &RowValue) -> bool {
     }
 }
 
+pub(super) fn is_float(ast: &Ast, value: &RowValue) -> bool {
+    rows::realization_of(ast, value, "mysql").tag == "Float"
+}
+
+/// How a MySQL statement that `reads_in_order` writes an equality or a range of Floats in a place
+/// where rows are `kept`.
+pub fn _zero_test(ast: &Ast, kept: Kept, value: &rows::SQLOperation) -> ZeroTest {
+    let operands = &value.operands[..];
+    if !(operands.first()).is_some_and(|operand| is_float(ast, operand)) {
+        return ZeroTest::Plain;
+    }
+    let kind = |operand| zero_operand(ast, operand);
+    let (operator, left, right) = match (value.kind.as_str(), operands) {
+        ("between", [value, low, high]) => {
+            return range_test(kept, kind(value), kind(low), kind(high));
+        }
+        ("comparison", [left, right]) => (
+            value.original.operator(ast).unwrap_or_default(),
+            left,
+            right,
+        ),
+        // `in` of one option.
+        ("membership", [left, right]) if value.original.negated(ast) => ("!=", left, right),
+        ("membership", [left, right]) => ("==", left, right),
+        ("scalar_call", [left, right]) => (
+            value.original.callee_name().unwrap_or_default(),
+            left,
+            right,
+        ),
+        _ => return ZeroTest::Plain,
+    };
+    match operator {
+        "==" | "!=" | "same_value" => zero_test(operator, kept, kind(left), kind(right)),
+        _ => ZeroTest::Plain,
+    }
+}
+
+pub(super) fn zero_operand(ast: &Ast, operand: &RowValue) -> Operand {
+    match operand {
+        RowValue::SQLStageReference(_) | RowValue::SQLCapturedReference(_) => Operand::Field,
+        RowValue::SQLNull(_) => Operand::Nonzero,
+        _ if _reads_row(operand) => Operand::Row,
+        // Another value can be bound in place of the literal of a `?`.
+        _ if _reads_slot(operand) => Operand::Slot,
+        _ => match _float_literal_value(ast, operand) {
+            Some(0.0) => Operand::Zero,
+            Some(_) => Operand::Nonzero,
+            None => Operand::Constant,
+        },
+    }
+}
+
 /// Whether a row value holds the body of a let with capture lines, whose `?` `_reads_slot` does
 /// not see.
 fn _reads_inline(value: &RowValue) -> bool {

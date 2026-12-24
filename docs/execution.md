@@ -2592,7 +2592,9 @@ or a successful semantic check alone establishes none of those premises.
   `recover` makes the check also when its restated values or parameters
   cannot bind. This check does not apply to ordinary execution, an ordinary
   `save`, bundles or PostgreSQL, and R2 of a MySQL query that `0.1.11`
-  compiled does not change.
+  compiled does not change, but for one repair: every page has an order, so it
+  tests a `Float` for a value that can be zero
+  [as an emitted statement with an order does](language.md#a-float-equality-that-mysql-answers-from-an-index).
 - R2 refines a `where any(...)` or `where not any(...)` test, the rewrite of
   a retired `semi join` or `anti join`, as the JOIN it replaces only when it
   is an AND-composed part of a WHERE. `save_recoverable` and `recover` refuse

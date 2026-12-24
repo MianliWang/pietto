@@ -383,17 +383,23 @@ class _FixedDecoder(
         self.equated: set[str] = set()
         self.same_values: list[tuple[set[str], bool]] = []
         # Where each expression starts, and the MySQL Float equalities that read rows: their
-        # start, whether they compare canonical zeros, whether they compare two row reads,
+        # start, the form in which they stand and the one of ``zero_form``, whether they compare two
+        # row reads,
         # whether they read another relation and whether they are a range with a row in a
         # bound.
         self.expression_starts: dict[int, int] = {}
-        self.float_equalities: list[tuple[int, bool, bool, bool, bool]] = []
+        self.float_equalities: list[
+            tuple[int, str | None, str | None, bool, bool, bool]
+        ] = []
         self.condition_cte: list[str | None] = [None]
         self.outer_on = [False]
 
         self.parsed_occurrences = {}
         # Whether the test of a MySQL guard is read, in which no Int `/` or `%` has its own.
         self.in_guard_test = False
+        # Whether the place of the value being read keeps a row where it is true (1) or false
+        # (-1), or neither alone.
+        self.kept = 0
 
         self.row_counts = {
             "projection": 0,

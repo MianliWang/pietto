@@ -50,6 +50,7 @@ class _State:
     column: Any
     columns: Any
     compared: Any
+    compared_pair: Any
     compared_tests: Any
     condition_cte: Any
     condition_parse: Any
@@ -119,6 +120,7 @@ class _State:
     join_relation: Any
     join_select: Any
     joined: Any
+    kept: Any
     key: Any
     kept_relations: Any
     keys: Any
@@ -170,10 +172,12 @@ class _State:
     provenance: Any
     r: Any
     read_cte: Any
+    reads_in_order: Any
     recomputed: Any
     ref: Any
     repeated_tokens: Any
     requirement: Any
+    rereader: Any
     rerun_ctes: Any
     rule_compared: Any
     result_allocations: Any
@@ -289,3 +293,5 @@ class _State:
     window_realization: Any
     window_specification_parse: Any
     within: Any
+    zero_form: Any
+    zero_kind: Any

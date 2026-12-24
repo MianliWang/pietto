@@ -20,11 +20,12 @@ use std::sync::Arc;
 
 use pietto_ir::ir::model::{
     _field_refs, BinaryIR, CallIR, ComparisonIR, ExistsIR, ExpressionIR, FieldId, FieldRefIR,
-    FieldRefRewrite, JoinIR, JoinKindIR, LiteralIR, MembershipIR, NamedWindowLocalSpecIR,
+    FieldRefRewrite, IsNullIR, JoinIR, JoinKindIR, LiteralIR, MembershipIR, NamedWindowLocalSpecIR,
     NullabilityIR, RelationIR, StaticValue, SymbolId, SymbolNamespace, TypeKindIR, TypeRefIR,
     field_rewrite, rewrite_local_spec,
 };
 
+use crate::sql::expressions::_builtin_type_name;
 use crate::sql::joins::{_exists_keyword, ConditionOf, full_join_key, joined_tests, rowless};
 use crate::sql::mysql_expressions::{
     _FUNCTION_ARITIES, is_choice, is_computed_once, is_mysql_double, render_mysql_expression,
@@ -32,6 +33,7 @@ use crate::sql::mysql_expressions::{
 };
 use crate::sql::mysql_laterals::{Select, kept_apart};
 use crate::sql::mysql_relations::{_join_aliases, _relation_input_sql};
+use crate::sql::mysql_zeros::{Kept, Operand, ZeroTest, range_test, zero_test};
 use crate::sql::relations::{
     _exists_reads, _relation_uses_qualified_fields, Relations, Sources, casefold, generated,
     is_window, relation_expressions, source_order,
@@ -63,6 +65,8 @@ struct Described {
     /// Whether MySQL merges its CTE into a reader.
     merges: bool,
     columns: HashMap<String, Column>,
+    /// The types of its outputs that `Ctes::type_of` finds.
+    types: HashMap<String, Stated>,
     /// The CTEs that MySQL must not merge into it.
     kept: HashSet<Arc<SymbolId>>,
     /// The CTEs that MySQL must not push its conditions into.
@@ -244,7 +248,8 @@ impl Ctes {
         }
         self.hashes_apart(&mut written);
         self.zeros_apart(&mut written);
-        // After it: a sum with zero gives MySQL no column to look up by.
+        self.zeros_in_order(&mut written);
+        // After them: a sum with zero gives MySQL no column to look up by.
         equalities_apart(&mut written);
         memberships_apart(&mut written);
         Ok(written)
@@ -288,6 +293,14 @@ impl Ctes {
         let columns = (written.projections.iter())
             .filter_map(|item| Some((item.name.clone()?, reader.output(&item.expression, merges))))
             .collect();
+        let types = (written.projections.iter())
+            .filter_map(|item| {
+                Some((
+                    item.name.clone()?,
+                    self.type_of(&written, &item.expression)?,
+                ))
+            })
+            .collect();
         let (kept, limited) = reader.apart();
         let (reads, compared) = (reader.reads(), reader.compared());
         let fixed = reader.fixed();
@@ -296,6 +309,7 @@ impl Ctes {
             relation: written,
             merges,
             columns,
+            types,
             kept,
             limited,
             reads,
@@ -711,6 +725,91 @@ impl Ctes {
             }
         }
     }
+
+    /// Write the equalities of a Float with a value that can be zero so that MySQL answers none from an
+    /// index that it reads in order (`mysql_zeros`): the SQL of the relations holds an ORDER BY, a MIN
+    /// or a MAX. `mysql_relations::read_group_keys` can write a MIN for a computed key and for a key
+    /// that a HAVING reads.
+    fn zeros_in_order(&self, statement: &mut [Arc<RelationIR>]) {
+        let ordered = |item: &Arc<RelationIR>| {
+            let mut parts = item.projections.iter().map(|item| &item.expression);
+            let mut keys = item.group_keys.iter();
+            let having = item.result_predicate.as_ref();
+            !item.order_by.is_empty()
+                || keys.any(|key| !matches!(key, ExpressionIR::FieldRefIR(_)))
+                || having.is_some_and(|item| reads_column(&item.expression))
+                || item.joins.iter().any(|join| join.latest.is_some())
+                || parts.any(|output| {
+                    source_order(vec![output.clone()]).any(|item| {
+                        matches!(item, ExpressionIR::AggregateCallIR(call)
+                            if matches!(call.function.as_str(), "min" | "max"))
+                    })
+                })
+        };
+        if !statement.iter().any(ordered) {
+            return;
+        }
+        for item in statement {
+            // Its clauses read its own outputs by name alone.
+            let name = item.name.clone();
+            with_reader(&name, || {
+                let mut apart = (**item).clone();
+                let type_of = |part: &ExpressionIR| self.type_of(item, part);
+                let qualify = apart.qualify.take().map(|mut item| {
+                    let part = &mut Arc::make_mut(&mut item).expression;
+                    *part = zero_tests(part, &type_of, Kept::True);
+                    item
+                });
+                for place in places(&mut apart) {
+                    match place {
+                        // An `any` in it has a condition of its own.
+                        Place::Expression(part) => *part = zero_tests(part, &type_of, Kept::Any),
+                        Place::Condition(part, _) => *part = zero_tests(part, &type_of, Kept::True),
+                        Place::Field(_) | Place::Window(_) => {}
+                    }
+                }
+                apart.qualify = qualify;
+                if apart != **item {
+                    *item = Arc::new(apart);
+                }
+            });
+        }
+    }
+
+    /// The type of an expression of `relation`, None where the source of a column does not state
+    /// it. A reader of a relation over such a source knows the type of none of its outputs.
+    fn type_of(&self, relation: &RelationIR, expression: &ExpressionIR) -> Option<Stated> {
+        match _builtin_type_name(expression) {
+            Some("Text") if zero_operand(expression) == Operand::Zero => {
+                return Some(Stated::ZeroText);
+            }
+            Some("Float") => return Some(Stated::Float),
+            Some("Int" | "Decimal") => return Some(Stated::Number),
+            Some("Any") => {}
+            None if expression.value_type().canonical_kind == TypeKindIR::Unknown => {}
+            _ => return Some(Stated::Other),
+        }
+        let (target, name) = match expression {
+            ExpressionIR::FieldRefIR(field) => {
+                let input = input_ordinal(field).and_then(|input| relation.inputs.get(input));
+                let target = input.map_or(&relation.source.target, |input| &input.target);
+                (target, &field.name)
+            }
+            ExpressionIR::AnyFieldIR(field) => (&field.relation, &field.name),
+            _ => return None,
+        };
+        self.described.get(target)?.types.get(name).copied()
+    }
+}
+
+/// What the type of a value is to a test for zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stated {
+    Float,
+    Number,
+    /// A text literal that reads as zero. MySQL takes it for the number beside a Float.
+    ZeroText,
+    Other,
 }
 
 /// Reads the relations of a statement as the SELECTs of `mysql_laterals`: the inputs through each
@@ -2397,21 +2496,207 @@ fn zeros_apart(
         return apart;
     }
     apart.map_expression_fields(|item| {
-        if !is_mysql_double(item) {
-            return item.clone();
+        if is_mysql_double(item) {
+            canonical_zero(item)
+        } else {
+            item.clone()
         }
-        ExpressionIR::BinaryIR(Arc::new(BinaryIR {
-            span: item.span().clone(),
-            value_type: item.value_type().clone(),
-            left: item.clone(),
-            operator: "+".to_owned(),
-            right: ExpressionIR::LiteralIR(Arc::new(LiteralIR {
-                span: item.span().clone(),
-                value_type: item.value_type().clone(),
-                value: StaticValue::Float(0.0),
-            })),
-        }))
     })
+}
+
+/// An expression with each equality of a Float in it written as its `zero_test`.
+fn zero_tests(
+    expression: &ExpressionIR,
+    type_of: &dyn Fn(&ExpressionIR) -> Option<Stated>,
+    kept: Kept,
+) -> ExpressionIR {
+    let inside = match expression {
+        ExpressionIR::ExistsIR(_) => Kept::True,
+        ExpressionIR::BinaryIR(node) if matches!(&*node.operator, "and" | "or") => kept,
+        ExpressionIR::UnaryIR(node) if node.operator == "not" => kept.negated(),
+        _ => Kept::Any,
+    };
+    let apart = expression.map_expression_fields(|part| zero_tests(part, type_of, inside));
+    let negated = |test: bool| if test { "!=" } else { "==" };
+    let (operator, left, right, range) = match &apart {
+        ExpressionIR::ComparisonIR(node) if is_equality(node) => {
+            (&*node.operator, &node.left, &node.right, None)
+        }
+        ExpressionIR::MembershipIR(node) if node.options.len() == 1 => {
+            (negated(node.negated), &node.value, &node.options[0], None)
+        }
+        ExpressionIR::CallIR(call) if call.callee == "same_value" && call.arguments.len() == 2 => {
+            ("same_value", &call.arguments[0], &call.arguments[1], None)
+        }
+        ExpressionIR::BetweenIR(node) => ("==", &node.value, &node.lower, Some(node)),
+        _ => return apart,
+    };
+    // A column of no stated type may be a Float beside a number, or beside a text that reads as
+    // one. Two of them may be texts, which have no sum.
+    let upper = range.map_or(right, |node| &node.upper);
+    let types = [left, right, upper].map(type_of);
+    let [value_type, bound_type, upper_type] = types;
+    let is_float = |item: &ExpressionIR, stated: Option<Stated>, other: Option<Stated>| {
+        let number = matches!(
+            other,
+            Some(Stated::Float | Stated::Number | Stated::ZeroText)
+        );
+        reads_column(item) && (stated == Some(Stated::Float) || stated.is_none() && number)
+    };
+    let reads_float = is_float(left, value_type, bound_type)
+        || is_float(left, value_type, upper_type)
+        || is_float(right, bound_type, value_type)
+        || is_float(upper, upper_type, value_type);
+    // A number, a text and a column of no stated type are not one value. The sum of a date, which
+    // the column can be, compares otherwise than the date.
+    let kind = |stated| match stated {
+        Some(Stated::Float) => Some(Stated::Number),
+        _ => stated,
+    };
+    // Nor has a text between two of them one type with both.
+    let mixed = range.is_some() && value_type == Some(Stated::ZeroText);
+    if !reads_float || mixed || kind(bound_type) != kind(upper_type) {
+        return apart;
+    }
+    let is_text = types.contains(&Some(Stated::ZeroText));
+    let untyped = types.contains(&None);
+    // `Ctes::zeros_apart` has written it as sums, or as one beside a number that is no DOUBLE.
+    let sides = [left, right, upper];
+    if !untyped
+        && sides.iter().any(|item| is_zero_sum(item))
+        && (sides.iter()).all(|item| is_zero_sum(item) || !is_mysql_double(item))
+    {
+        return apart;
+    }
+    let binary = |left: ExpressionIR, operator: &str, right: ExpressionIR| {
+        ExpressionIR::BinaryIR(Arc::new(BinaryIR {
+            span: apart.span().clone(),
+            value_type: apart.value_type().clone(),
+            left,
+            operator: operator.to_owned(),
+            right,
+        }))
+    };
+    let compare = |left: &ExpressionIR, operator: &str, right: &ExpressionIR| {
+        ExpressionIR::ComparisonIR(Arc::new(ComparisonIR {
+            span: apart.span().clone(),
+            value_type: apart.value_type().clone(),
+            left: left.clone(),
+            operator: operator.to_owned(),
+            right: right.clone(),
+        }))
+    };
+    let is_null = |value: &ExpressionIR| {
+        ExpressionIR::IsNullIR(Arc::new(IsNullIR {
+            span: apart.span().clone(),
+            value_type: apart.value_type().clone(),
+            value: value.clone(),
+            negated: false,
+        }))
+    };
+    let (low, joined, high) = match operator {
+        "!=" => ("<", "or", ">"),
+        _ => (">=", "and", "<="),
+    };
+    let bounded = || {
+        binary(
+            compare(left, low, right),
+            joined,
+            compare(left, high, upper),
+        )
+    };
+    let [value, bound] = [left, right].map(zero_operand);
+    if let Some(node) = range {
+        let top = zero_operand(upper);
+        let alike = unqualified(right) == unqualified(upper);
+        return match range_test(kept, value, bound, top) {
+            ZeroTest::Plain => apart,
+            ZeroTest::Bounds if !untyped => bounded(),
+            // MySQL takes a BETWEEN of one bound twice for an equality, but not one of two texts
+            // such as '0' and '0.0', between which it compares a date otherwise than with each.
+            _ if is_text && !alike && [bound, top] == [Operand::Zero; 2] => apart,
+            _ if is_text || value_type.is_none() && alike => bounded(),
+            // The parts of one BETWEEN have one type, by which MySQL compares a text as a number.
+            _ => {
+                let mut node = (**node).clone();
+                node.upper = canonical_zero(upper);
+                ExpressionIR::BetweenIR(Arc::new(node))
+            }
+        };
+    }
+    match zero_test(operator, kept, value, bound) {
+        ZeroTest::Plain => apart,
+        ZeroTest::Bounds => bounded(),
+        // A column of no stated type can be a DATETIME, a YEAR, an ENUM or a JSON value, whose sum
+        // is another value. No JOIN reads one, so none loses its hash.
+        _ if untyped && operator == "same_value" => {
+            let nulls = binary(is_null(left), "and", is_null(right));
+            binary(bounded(), "or", nulls)
+        }
+        _ if untyped => bounded(),
+        ZeroTest::Join => {
+            let zeros = compare(&canonical_zero(left), "==", &canonical_zero(right));
+            binary(bounded(), joined, zeros)
+        }
+        ZeroTest::Listed { .. } | ZeroTest::Zeros => match &apart {
+            ExpressionIR::CallIR(_) => apart.map_expression_fields(canonical_zero),
+            _ => compare(&canonical_zero(left), operator, &canonical_zero(right)),
+        },
+    }
+}
+
+/// Whether an expression is a `canonical_zero`.
+fn is_zero_sum(value: &ExpressionIR) -> bool {
+    matches!(value, ExpressionIR::BinaryIR(node) if node.operator == "+"
+        && matches!(&node.right, ExpressionIR::LiteralIR(zero) if zero.value == StaticValue::Float(0.0)))
+}
+
+/// `value + 0.0`, which is 0.0 for both zeros.
+fn canonical_zero(value: &ExpressionIR) -> ExpressionIR {
+    ExpressionIR::BinaryIR(Arc::new(BinaryIR {
+        span: value.span().clone(),
+        value_type: value.value_type().clone(),
+        left: value.clone(),
+        operator: "+".to_owned(),
+        right: ExpressionIR::LiteralIR(Arc::new(LiteralIR {
+            span: value.span().clone(),
+            value_type: value.value_type().clone(),
+            value: StaticValue::Float(0.0),
+        })),
+    }))
+}
+
+/// A single file has no bound value.
+fn zero_operand(value: &ExpressionIR) -> Operand {
+    let mut literal = value;
+    while let ExpressionIR::UnaryIR(node) = literal
+        && matches!(&*node.operator, "-" | "+")
+    {
+        literal = &node.operand;
+    }
+    match literal {
+        ExpressionIR::LiteralIR(node) => {
+            let number = match &node.value {
+                StaticValue::Int(0) => Some(0.0),
+                StaticValue::Str(text) => text.trim().parse().ok(),
+                value => value.binary64(),
+            };
+            if number == Some(0.0) {
+                Operand::Zero
+            } else {
+                Operand::Nonzero
+            }
+        }
+        _ if matches!(
+            value,
+            ExpressionIR::FieldRefIR(_) | ExpressionIR::AnyFieldIR(_)
+        ) =>
+        {
+            Operand::Field
+        }
+        _ if reads_column(value) => Operand::Row,
+        _ => Operand::Constant,
+    }
 }
 
 fn reads_column(expression: &ExpressionIR) -> bool {

@@ -279,7 +279,8 @@ class _Mysql(_State):
         through relations that it merges; in a relation read, a semi or anti JOIN or a LATERAL
         body where it reads another row than that relation's, or two; and where it compares two
         row reads, one of another relation. A range, which can be one of one value, counts as an
-        equality with a constant; with a row in a bound, for stored rows alone."""
+        equality with a constant; with a row in a bound, for stored rows alone. Elsewhere it
+        has the form of ``zero_form``."""
         # The CTEs, and the open relation reads and LATERAL bodies by their place, that read a
         # stored relation; the alias whose rows a read or a semi JOIN tests; and each read of a
         # field or a relation, a field by its alias.
@@ -337,7 +338,7 @@ class _Mysql(_State):
             ):
                 kept.add(body[-1])
         ends = {start: end for _, _, start, end in self.expected_ranges}
-        for start, zeroed, pair, reads, band in self.float_equalities:
+        for start, form, ordered, pair, reads, band in self.float_equalities:
             end = ends[start]
             _, body, test = places[bisect_right(places, start, key=itemgetter(0)) - 1]
             tested = test or bool(body[1:])
@@ -347,11 +348,9 @@ class _Mysql(_State):
             outside = None in read or alias is not None and read != {alias}
             if band and kept.isdisjoint(body[:-1]):
                 outside = False
-            _need(
-                zeroed
-                == (body[-1] in kept or tested and (pair or outside) or pair and reads),
-                "canonical Float zeros",
-            )
+            if body[-1] in kept or tested and (pair or outside) or pair and reads:
+                ordered = "zeros"
+            _need(form == ordered, "canonical Float zeros")
 
     def stored_read_twice(self, apart):
         """Whether the statement reads a CTE that MySQL stores in one temporary table with

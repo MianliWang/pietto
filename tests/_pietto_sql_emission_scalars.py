@@ -139,6 +139,9 @@ def reads_column(node):
     return node["kind"] == "reference"
 
 
+RELATION_READS = {"exists", "scalar", "relation_membership"}
+
+
 class _Scalars(_State):
     def expression_ref(self, positional, allow_seen=False):
         """The expression a token declares.
@@ -663,15 +666,155 @@ class _Scalars(_State):
         self.expected_ranges.append(("cast", original, opened["start"], closed["end"]))
         return operand, null, True
 
+    def rereader(self):
+        """A reader of values that the SQL writes again, which count once."""
+        null_positions = [*self.null_expression_positions]
+        unseen = set(self.seen_expressions), dict(self.seen_sites)
+        self.null_expression_positions = iter(null_positions)
+
+        def again(parse):
+            held = (
+                self.seen_expressions,
+                self.seen_sites,
+                self.scalar_nodes,
+                self.null_expression_positions,
+            )
+            self.seen_expressions, self.seen_sites = set(unseen[0]), dict(unseen[1])
+            self.null_expression_positions = iter(null_positions)
+            result = parse()
+            (
+                self.seen_expressions,
+                self.seen_sites,
+                self.scalar_nodes,
+                self.null_expression_positions,
+            ) = held
+            return result
+
+        return again
+
+    def compared_pair(self, original, role, read):
+        """Two values with their CASTs, each read by `read` with its side, and the operator
+        between them. MySQL
+        may answer an equality of a Float from an index by the bytes of the key, so it stands
+        there as one of these forms, which ``zero_form`` checks: as `zeros` (``a + 0e0 = b +
+        0e0``), as `bounds` (``a >= b AND a <= b``), as both (`join`) or `listed`
+        (``a IN (b, NULL)``)."""
+        reread = self.rereader()
+
+        def written_again(token, zeroed=False):
+            for side in (0, 1):
+                again = reread(lambda: read(side))
+                _need(
+                    encoded(again) == encoded(values[side])
+                    and self.canonical_zero(original) == zeroed,
+                    "a Float equality of one pair",
+                )
+                if side == 0:
+                    self.take("syntax", role, token, original)
+
+        values = [read(0)]
+        zeroed = self.canonical_zero(original)
+        _, token = self.take("syntax", role, subject=original)
+        values.append(read(1))
+        _need(self.canonical_zero(original) == zeroed, "canonical zero of each value")
+        if zeroed:
+            return values, token, "zeros"
+        if self.peek() == "float_comparison_null":
+            self.take("syntax", "float_comparison_null", ", NULL)", original)
+            _need(token in {" IN (", " NOT IN ("}, "listed Float")
+            # The column stands first, whichever side of the test it is.
+            values.sort(key=lambda item: self.node_expression(item[0])["position"])
+            return values, " = " if token == " IN (" else " <> ", "listed"
+        if self.peek() != "float_comparison_bound":
+            return values, token, None
+        _need(token in {" >= ", " < "}, "bounds of a Float")
+        joined, second, token = {
+            " >= ": (" AND ", " <= ", " = "),
+            " < ": (" OR ", " > ", " <> "),
+        }[token]
+        self.take("syntax", "float_comparison_bound", joined, original)
+        written_again(second)
+        if self.peek() != "float_comparison_bound":
+            return values, token, "bounds"
+        self.take("syntax", "float_comparison_bound", joined, original)
+        written_again(token, True)
+        return values, token, "join"
+
+    def zero_kind(self, node):
+        """What a side of a Float equality is to MySQL's lookup of a zero."""
+        if node["kind"] in {"reference", "capture"}:
+            return "field"
+        if _holds(
+            node, lambda item: item["kind"] in {"reference", "capture"} | RELATION_READS
+        ):
+            return "row"
+        # The literal of a `?` is only its default.
+        if _holds(node, _reads_slot):
+            return "slot"
+        if node["kind"] != "constant":
+            return "constant"
+        value = node["value"]["value"]
+        return "nonzero" if value is None or value else "zero"
+
+    def reads_in_order(self):
+        """Whether MySQL may read an index of the statement in the order of its key."""
+        return any(word in self.sql for word in (b"ORDER BY", b"MIN(", b"MAX("))
+
+    def zero_form(self, node, tag):
+        """The form that the place of a Float equality of MySQL calls for: its own where the
+        statement reads no index in order, where a row is not kept for its answer alone, and
+        where no zero is compared."""
+        values = node["operands"]
+        operator = node.get("operator") or node.get("name")
+        if node["kind"] == "membership":
+            operator = " <> " if node["negated"] else " = "
+        one = node["kind"] != "membership" or len(values) == 2
+        kinds = [self.zero_kind(item) for item in values]
+        if node["kind"] == "between":
+            operator = " = "
+        rows, pair = {"field", "row"}, sorted(kinds)
+        if (
+            self.family != "mysql"
+            or tag != "Float"
+            or not one
+            or not self.reads_in_order()
+            or node["kept"] != {" = ": 1, "same_value": 1, " <> ": -1}.get(operator)
+            or "nonzero" in kinds
+        ):
+            expected = None
+        elif node["kind"] == "between":
+            # A range is an equality where its two bounds are one value to MySQL.
+            value, *bounds = kinds
+            if "slot" in bounds or not (value in rows or {*bounds} <= rows):
+                expected = None
+            else:
+                expected = "upper" if value in {"row", "slot"} else "bounds"
+        elif not rows & {*kinds}:
+            expected = None
+        elif kinds == ["field"] * 2 and operator == " = ":
+            expected = "join"
+        elif pair == ["field", "zero"]:
+            expected = "bounds"
+        elif operator == "same_value":
+            # Two NULLs are the same value: a computed one may be NULL.
+            expected = "zeros"
+        elif pair == ["constant", "field"]:
+            expected = "bounds"
+        elif pair == ["field", "slot"]:
+            expected = "listed"
+        else:
+            expected = "zeros"
+        if expected == "zeros" and node["kind"] == "membership":
+            return "equality"
+        return expected
+
     def guarded_division(self, block, port_kind, original, start):
         """MySQL's Int `/` or `%`, whose zero divisor fails unless the dividend is NULL:
         a CASE that tests both operands, or, as a `?` stands once, a COALESCE of the
         value and the failure, which tests what makes an operand NULL."""
         _need(self.family == "mysql" and not self.in_guard_test, "guarded Int division")
         fails = f" IS NOT NULL THEN {MYSQL_ZERO_DIVISOR}"
-        null_positions = [*self.null_expression_positions]
-        unseen = set(self.seen_expressions), dict(self.seen_sites)
-        self.null_expression_positions = iter(null_positions)
+        reread = self.rereader()
 
         def read(side):
             if side:
@@ -684,23 +827,9 @@ class _Scalars(_State):
 
         def again(parse, test=True):
             """A read of what the guard's result reads too, which counts there."""
-            held = (
-                self.seen_expressions,
-                self.seen_sites,
-                self.scalar_nodes,
-                self.null_expression_positions,
-            )
-            self.seen_expressions, self.seen_sites = set(unseen[0]), dict(unseen[1])
-            self.null_expression_positions = iter(null_positions)
             self.in_guard_test = test
-            result = parse()
+            result = reread(parse)
             self.in_guard_test = False
-            (
-                self.seen_expressions,
-                self.seen_sites,
-                self.scalar_nodes,
-                self.null_expression_positions,
-            ) = held
             return result
 
         tests, arms = [], []
@@ -753,8 +882,7 @@ class _Scalars(_State):
             _holds(
                 item,
                 lambda node: (
-                    node.get("guarded") is True
-                    or node["kind"] in {"exists", "scalar", "relation_membership"}
+                    node.get("guarded") is True or node["kind"] in RELATION_READS
                 ),
             )
             for item in operands
@@ -785,7 +913,6 @@ class _Scalars(_State):
             "operands": operands,
             "widened": widened,
             "null_casts": [left_cast, right_cast],
-            "zeros": [False, False],
             "casts": [None, None],
             "guarded": True,
         }
@@ -849,33 +976,32 @@ class _Scalars(_State):
             "relation_membership",
         } or any(self.reads_row(item) for item in node.get("operands", ()))
 
-    def float_equality(self, node, tags):
-        """Record where MySQL compares a Float of a row by equality or tests its range, and
-        whether as ``x + 0e0``: ``canonical_zeros`` checks it once every relation is known."""
-        zeros = node.get("zeros", ())
+    def float_equality(self, node, tag):
+        """Check the form of a test that MySQL may answer by a zero of a Float: ``zero_form``'s,
+        but where a value is looked up in a table that MySQL fills for the statement. This is
+        recorded, for ``canonical_zeros`` decides it once every relation is known."""
+        form, ordered = node["zeros"], self.zero_form(node, tag)
         # A range is an equality of the value that it tests, where its bounds are one value.
         operands, band = node["operands"], node["kind"] == "between"
         rows = [self.reads_row(item) for item in operands]
-        zeroed = any(zeros)
-        _need(not zeroed or all(zeros), "canonical zero of each operand")
         if (
             self.family == "mysql"
-            and zeros
-            and tags[0] == "Float"
+            and tag == "Float"
             and node.get("operator", " = ") in {" = ", " <> "}
             and any(rows)
         ):
             self.float_equalities.append(
                 (
                     self.expression_starts[node["expression"]["position"]],
-                    zeroed,
+                    form,
+                    ordered,
                     not band and rows[0] and any(rows[1:]),
                     any(self.reads_relation(item) for item in operands),
                     band and any(rows[1:]),
                 )
             )
         else:
-            _need(not zeroed, "canonical zero outside a Float equality of rows")
+            _need(form == ordered, "the form of a Float equality")
 
     def reads_relation(self, node):
         return node["kind"] in {"exists", "scalar", "relation_membership"} or any(
@@ -906,7 +1032,13 @@ class _Scalars(_State):
 
     def row_parse(self, block, port_kind="stage_port", repeated=False):
         start = self.cursor
+        # Whether a row is kept where the value is true (1) or false (-1), or neither alone.
+        kept, role = self.kept, self.peek()
+        self.kept = {"binary_open": kept, "not_open": -kept}.get(role, 0)
         node = self._row_parse(block, port_kind, repeated=repeated)
+        self.kept = kept
+        if "zeros" in node:
+            node["kept"] = kept
         expression = node.get("expression")
         if expression is None and node["kind"] == "constant":
             expression = node["value"]["expression"]
@@ -959,7 +1091,9 @@ class _Scalars(_State):
         """The condition of an ON or a WHERE that MySQL runs `once`, of a `test`, or of an
         ON or a WHERE in SQL that MySQL may `rerun` for each outer row."""
         begin = len(self.compared_tests)
+        kept, self.kept = self.kept, 1
         node = self.row_parse(block, port_kind)
+        self.kept = kept
         test = place == "test"
         self.conditions.append(
             (
@@ -1108,7 +1242,6 @@ class _Scalars(_State):
                 "operands": reads[:2],
                 "widened": False,
                 "null_casts": [False, False],
-                "zeros": [False, False],
                 "casts": [None, None],
                 "guarded": True,
             }
@@ -1149,10 +1282,29 @@ class _Scalars(_State):
             return {"kind": "not", "expression": original, "operands": [operand]}
         if role == "between_open":
             self.take("syntax", "between_open", "(", original)
+            reread = self.rereader()
             value, value_cast = self.tested_operand(block, port_kind, original)
             zeros = [self.canonical_zero(original)]
             _, text = self.take("syntax", "between_operator", subject=original)
             low, low_cast = self.tested_operand(block, port_kind, original)
+            if text == " >= ":
+                self.take("syntax", "float_comparison_bound", " AND ", original)
+                again = reread(lambda: self.tested_operand(block, port_kind, original))
+                _need(
+                    encoded(again) == encoded((value, value_cast)) and not any(zeros),
+                    "a range of one value",
+                )
+                self.take("syntax", "between_operator", " <= ", original)
+                high, high_cast = self.tested_operand(block, port_kind, original)
+                closed, _ = self.take("syntax", "between_close", ")", original)
+                self.expected_ranges.append(("between", original, start, closed["end"]))
+                return {
+                    "kind": "between",
+                    "expression": original,
+                    "zeros": "bounds",
+                    "operands": [value, low, high],
+                    "casts": [value_cast, low_cast, high_cast],
+                }
             # PostgreSQL's lower bound is a b_expr: no COLLATE outside parentheses.
             collated = self.lexical[self.cursor - 1][1].endswith(' COLLATE "C"')
             _need(
@@ -1164,12 +1316,14 @@ class _Scalars(_State):
             self.take("syntax", "between_separator", separator, original)
             high, high_cast = self.tested_operand(block, port_kind, original)
             zeros.append(self.canonical_zero(original))
+            # The sum of the upper bound alone keeps MySQL from taking the two for one value.
+            _need(zeros in ([zeros[0]] * 3, [False, False, True]), "range zeros")
             closed, _ = self.take("syntax", "between_close", ")", original)
             self.expected_ranges.append(("between", original, start, closed["end"]))
             return {
                 "kind": "between",
                 "expression": original,
-                "zeros": zeros,
+                "zeros": "zeros" if zeros[0] else "upper" if zeros[2] else None,
                 "operands": [value, low, high],
                 "casts": [value_cast, low_cast, high_cast],
             }
@@ -1206,24 +1360,35 @@ class _Scalars(_State):
             }
         if role == "membership_open":
             self.take("syntax", "membership_open", "(", original)
-
-            def operand():
-                return self.row_parse(block, port_kind)
-
-            first, cast = self.equality_side(original, operand)
-            operands, casts = [first], [cast]
-            zeros = [self.canonical_zero(original)]
-            _, token = self.take("syntax", "membership_operator", subject=original)
+            pair, spelled, zeros = self.compared_pair(
+                original,
+                "membership_operator",
+                lambda _: self.equality_side(
+                    original, lambda: self.row_parse(block, port_kind)
+                ),
+            )
+            token = spelled
+            if spelled in {" = ", " <> "}:
+                # `in` of one option, written as the equality that it is.
+                _need(zeros is not None, "membership spelling")
+                token = " NOT IN (" if spelled == " <> " else " IN ("
+                zeros = "equality" if zeros == "zeros" else zeros
             _need(token in {" IN (", " NOT IN ("}, "membership spelling")
-            while True:
-                option, cast = self.equality_side(original, operand)
-                operands.append(option)
-                casts.append(cast)
-                zeros.append(self.canonical_zero(original))
-                if self.peek() != "membership_separator":
-                    break
+            while self.peek() == "membership_separator":
+                _need(token == spelled, "membership spelling")
                 self.take("syntax", "membership_separator", ", ", original)
-            closed, _ = self.take("syntax", "membership_close", "))", original)
+                pair.append(
+                    self.equality_side(
+                        original, lambda: self.row_parse(block, port_kind)
+                    )
+                )
+                _need(
+                    self.canonical_zero(original) == (zeros == "zeros"),
+                    "canonical zero of each value",
+                )
+            operands, casts = map(list, zip(*pair, strict=True))
+            closing = "))" if token == spelled else ")"
+            closed, _ = self.take("syntax", "membership_close", closing, original)
             self.expected_ranges.append(("membership", original, start, closed["end"]))
             return {
                 "kind": "membership",
@@ -1291,7 +1456,7 @@ class _Scalars(_State):
                 },
             }[self.family]
             stand_ins = None
-            coalesced, zeros = False, []
+            coalesced, zeros = False, None
             if opening == "ROUND(" and self.family == "mysql":
                 operands = [self.row_parse(block, port_kind)]
                 if self.peek() == "scalar_call_separator":
@@ -1487,15 +1652,25 @@ class _Scalars(_State):
                     )
                 else:
                     stand_ins = [first, close]
-                name, zeros = "same_value", [False, False]
+                name = "same_value"
+            elif opening == "(" and self.family == "mysql":
+                pair, token, zeros = self.compared_pair(
+                    original,
+                    "scalar_call_separator",
+                    lambda _: self.tested_operand(block, port_kind, original),
+                )
+                operands, casts = map(list, zip(*pair, strict=True))
+                _need(
+                    token == (" = " if zeros == "bounds" else " <=> "),
+                    "same_value spelling",
+                )
+                name, close = "same_value", ")"
             elif opening == "(":
                 # PostgreSQL concat, same_value and matches differ at the separator.
                 first, cast = self.tested_operand(block, port_kind, original)
                 operands, casts = [first], [cast]
-                zeros = [self.canonical_zero(original)]
                 if (
-                    self.family == "postgres"
-                    and self.cursor < len(self.lexical)
+                    self.cursor < len(self.lexical)
                     and self.lexical[self.cursor][1] == " || "
                 ):
                     while self.peek() == "scalar_call_separator":
@@ -1504,8 +1679,7 @@ class _Scalars(_State):
                     _need(len(operands) >= 2, "concat arity")
                     name, close = "concat", ")"
                 elif (
-                    self.family == "postgres"
-                    and self.cursor < len(self.lexical)
+                    self.cursor < len(self.lexical)
                     and self.lexical[self.cursor][1] == " ~ "
                 ):
                     self.take("syntax", "scalar_call_separator", " ~ ", original)
@@ -1515,15 +1689,12 @@ class _Scalars(_State):
                     self.take(
                         "syntax",
                         "scalar_call_separator",
-                        " IS NOT DISTINCT FROM "
-                        if self.family == "postgres"
-                        else " <=> ",
+                        " IS NOT DISTINCT FROM ",
                         original,
                     )
                     second, cast = self.tested_operand(block, port_kind, original)
                     operands.append(second)
                     casts.append(cast)
-                    zeros.append(self.canonical_zero(original))
                     name, close = "same_value", ")"
             elif opening == "REGEXP_LIKE(" and self.family == "mysql":
                 first = self.row_parse(block, port_kind)
@@ -1673,7 +1844,6 @@ class _Scalars(_State):
                 "expression": original,
                 "name": name,
                 "operands": operands,
-                "zeros": zeros,
                 "casts": casts,
                 "widened": name == "abs" and widened,
                 "stand_ins": stand_ins,
@@ -1681,6 +1851,7 @@ class _Scalars(_State):
                 "text_cast": close
                 if opening in {"CAST(CAST(NULLIF(", "CAST(CONCAT(", "CAST(REPLACE("}
                 else None,
+                **({"zeros": zeros} if name == "same_value" else {}),
             }
         if role == "exists_open":
             # An existence read of one complete named producer terminal; a
@@ -1908,22 +2079,23 @@ class _Scalars(_State):
             }
         _need(role in {"binary_open", "comparison_open"}, "row expression node")
         self.take("syntax", role, "(", original)
-        left, left_cast = self.null_cast_operand(block, port_kind, original)
-        widened = False
-        casts = [None, None]
+        widened = left_cast = right_cast = decimal = False
+        zeros, casts = None, [None, None]
         if role == "comparison_open":
-            left, casts[0] = self.tested_operand(block, port_kind, original)
-        elif not left_cast:
-            left, widened = self.widened_operand(block, port_kind, original)
-        zeros = [self.canonical_zero(original)]
-        operator_role = self.peek()
-        _, token = self.take("syntax", operator_role, subject=original)
-        if role == "comparison_open":
-            right_cast = decimal = False
-            right, casts[1] = self.tested_operand(block, port_kind, original)
+            operator_role = "comparison_operator"
+            pair, token, zeros = self.compared_pair(
+                original,
+                operator_role,
+                lambda _: self.tested_operand(block, port_kind, original),
+            )
+            (left, right), casts = map(list, zip(*pair, strict=True))
         else:
+            left, left_cast = self.null_cast_operand(block, port_kind, original)
+            if not left_cast:
+                left, widened = self.widened_operand(block, port_kind, original)
+            operator_role = self.peek()
+            _, token = self.take("syntax", operator_role, subject=original)
             right, right_cast, decimal = self.right_operand(block, port_kind, original)
-        zeros.append(self.canonical_zero(original))
         if operator_role == "comparison_operator" and token in {" LIKE ", " NOT LIKE "}:
             self.take("syntax", "comparison_escape", " ESCAPE '!'", original)
         closing = "binary_close" if role == "binary_open" else "comparison_close"
@@ -1965,7 +2137,7 @@ class _Scalars(_State):
             "operands": [left, right],
             "widened": widened,
             "null_casts": [left_cast, right_cast],
-            "zeros": zeros,
+            **({"zeros": zeros} if kind == "comparison" else {}),
             "casts": casts,
         }
 
@@ -2307,6 +2479,7 @@ class _Scalars(_State):
                 node["operands"][0], incoming, alias, owner, scopes, context
             )
             column = node["column"]
+            self.zero_form(node, left["tag"])
 
             def text_carrier(item):
                 # The family's one admitted Text profile at any width its
@@ -2435,7 +2608,8 @@ class _Scalars(_State):
         ]
         self.civil_operands(node, operands)
         tags = tuple(item["tag"] for item in operands)
-        self.float_equality(node, tags)
+        if "zeros" in node:
+            self.float_equality(node, tags[0])
         # Upstream NULL evidence is preserved, never strengthened here: an operator
         # result is not independently derivable, so it stays None and only a claim
         # of NON_NULL over a nullable operand is rejected later.
@@ -2908,7 +3082,7 @@ class _Scalars(_State):
                         "null-safe key constants",
                     )
                 # MySQL has no column to look up by where both operands take the zero.
-                if not any(node["zeros"]):
+                if node["zeros"] is None:
                     self.same_values.append((columns(0, 1), node["coalesced"]))
                 return self.row_bool(False)
             if (

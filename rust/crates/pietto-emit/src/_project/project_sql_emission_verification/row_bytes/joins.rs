@@ -40,34 +40,35 @@ impl RowBytes<'_> {
                 self.syn("equality_separator", &reference, " AND ")?;
             }
             let start = self.t.offset;
-            let zeroed = self.family == "mysql"
-                && (self.kept_here || self.tested.is_some())
-                && item.right.realization().tag == "Float";
             let casts = decimals::equality(
                 self.family,
                 &[item.left.realization(), item.right.realization()],
             )?;
-            self.syn("equality_open", &reference, "(")?;
-            for (index, (scope, port, read)) in [
+            let sides = [
                 (&item.left_scope, &item.left_port, &item.left),
                 (&item.right_scope, &item.right_port, &item.right),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                if index > 0 {
-                    self.syn("equality_operator", &reference, " = ")?;
-                }
+            ];
+            let float = self.family == "mysql" && item.right.realization().tag == "Float";
+            let test = if float && (self.kept_here || self.tested.is_some()) {
+                ZeroTest::Zeros
+            } else if self.in_order && float {
+                zero_test("==", Kept::True, Operand::Field, Operand::Field)
+            } else {
+                ZeroTest::Plain
+            };
+            self.syn("equality_open", &reference, "(")?;
+            let role = "equality_operator";
+            self.float_equality(test, "==", role, &reference, |r, side| {
+                let (scope, port, read) = sides[side];
                 let scope = scope.as_ref().ok_or("AttributeError: scope")?;
-                self.equality_side(casts[index], &reference, |r| {
+                r.equality_side(casts[side], &reference, |r| {
                     r.char_open(read.char_source(), &reference)?;
                     r.ident("equality_scope", &sub(port), &scope.name)?;
                     r.syn("equality_qualifier", &reference, ".")?;
                     r.ident("equality_column", &sub(&read.terminal), &read.name)?;
                     r.char_close(read.char_source(), &reference)
-                })?;
-                self.zero(zeroed, &reference)?;
-            }
+                })
+            })?;
             self.syn("equality_close", &reference, ")")?;
             self.span("relationship_equality", &reference, start);
             written += 1;

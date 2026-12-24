@@ -1721,3 +1721,13 @@ that of the column between or before them. A MySQL DISTINCT with a Float has no
 for each output, with the `syntax` roles `distinct_separator` (`, `) and
 `distinct_qualifier` (`.`) and the `identifier` roles `distinct_scope` and
 `distinct_column`.
+
+Elsewhere, where a MySQL statement holds an ORDER BY, a `MIN` or a `MAX`, a test
+that a Float equals a value which can be zero
+[is written another way](../language.md#a-float-equality-that-mysql-answers-from-an-index):
+as `(x >= v AND x <= v)`, as `(x IN (v, NULL))` where `v` is a parameter, as a
+comparison of two sums `x + 0e0`, or a range as `(v BETWEEN x AND y + 0e0)`. Its
+additive `ranges` roles, whose subject is that of the test, are the `syntax` roles
+`float_comparison_bound` (` AND `, or ` OR ` between `<` and `>`),
+`float_comparison_null` (`, NULL)`) and `float_comparison_zero` (` + 0e0`).
+An operand that such a form writes twice has a range for each place.

@@ -7,9 +7,6 @@ impl<'a> _Writer<'a> {
     /// py: line 379: `EXISTS (SELECT 1 FROM <producer> AS <alias>)`, `(EXISTS (...) = 1)` when
     /// `compared`, or, for a scalar read, `(SELECT <alias>.<column> FROM <producer> AS <alias>)`.
     pub fn block_read(&mut self, value: &SQLBlockRead, alias: &str) -> Raises<()> {
-        if matches!(value.kind.as_str(), "in" | "not_in") {
-            return self.block_membership(value, alias);
-        }
         let start = self.offset;
         let reference = Subject::from(value.original.original_ref());
         let target = &value.target;
@@ -132,7 +129,7 @@ impl<'a> _Writer<'a> {
     /// py: line 424: `(<v> [NOT] IN (SELECT <e>.<c> FROM <producer> AS <e>))`, in `(... = 1)` when
     /// `compared`; the producer is a top-level CTE, a qualified source or a capturing let's
     /// inline chain.
-    pub fn block_membership(&mut self, value: &SQLBlockRead, alias: &str) -> Raises<()> {
+    pub(super) fn block_membership(&mut self, value: &SQLBlockRead, alias: &str) -> Raises<()> {
         if matches!(self.request, WriterRequest::Project(request) if value.guarded(request)) {
             return self.guarded_not_in(value, alias);
         }
@@ -178,7 +175,7 @@ impl<'a> _Writer<'a> {
     /// `(NOT EXISTS (SELECT 1 FROM <producer> AS <e> WHERE <e>.<c> = <v>) AND NOT EXISTS (SELECT 1
     /// FROM <producer> AS <e> WHERE <e>.<c> IS NULL) AND (<v> IS NOT NULL OR NOT EXISTS (SELECT 1
     /// FROM <producer> AS <e>)))`, each read over the producer's own CTE or source.
-    pub fn guarded_not_in(&mut self, value: &SQLBlockRead, alias: &str) -> Raises<()> {
+    fn guarded_not_in(&mut self, value: &SQLBlockRead, alias: &str) -> Raises<()> {
         let start = self.offset;
         let reference = Subject::from(value.original.original_ref());
         let [operand] = value.operands.as_slice() else {

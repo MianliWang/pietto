@@ -23,14 +23,16 @@ use pietto_emit::_project::project_sql_emission_inspection::{
     InspectionColumn, last_columns, unit_columns,
 };
 use pietto_emit::_project::project_sql_emission_joins::{JoinBody, JoinOutput};
-use pietto_emit::_project::project_sql_emission_rendering::{MysqlNeeds, mysql_hint, mysql_needs};
+use pietto_emit::_project::project_sql_emission_rendering::{
+    Kept, MysqlNeeds, ZeroTest, mysql_hint, mysql_needs, reads_in_order,
+};
 use pietto_emit::_project::project_sql_emission_results::RowResultUse;
 use pietto_emit::_project::project_sql_emission_rows::{
     Realization, RowValue, SQLBlockRead, SQLOperation, StageColumn, char_column, int_of,
     realization_of,
 };
 use pietto_emit::_project::project_sql_emission_sets::SetBody;
-use pietto_emit::_project::project_sql_emission_verification::value_spaces;
+use pietto_emit::_project::project_sql_emission_verification::{_zero_test, value_spaces};
 use pietto_emit::_project::project_sql_emission_windows::WindowColumn;
 use pietto_emit::py::{
     BoolOrStr, ResultColumnOrResultGroupColumn as ResultCol,
@@ -2035,6 +2037,10 @@ pub struct _Bytes<'a> {
     /// What the statement read so far holds that its MySQL hint tells, and what the hint told.
     needs: MysqlNeeds,
     hinted: Option<MysqlNeeds>,
+    /// The answer for which the place at hand keeps a row, and whether this is a MySQL statement
+    /// that `reads_in_order`, where a test of a Float for zero has a form of its own.
+    kept: Kept,
+    in_order: bool,
     /// The project arena the originals' operators and literals live in (empty when compiled).
     arena: Arc<Ast>,
 }
@@ -2081,6 +2087,8 @@ impl<'a> _Bytes<'a> {
             misspaced: spaces.is_some_and(|spaces| spaces.is_none()),
             needs: MysqlNeeds::default(),
             hinted: None,
+            kept: Kept::Any,
+            in_order: fields.family() == "mysql" && reads_in_order(native.sql()),
             base: fields
                 .parameter_uses()
                 .iter()
@@ -2218,6 +2226,24 @@ impl<'a> _Bytes<'a> {
     }
 
     fn scalar(&mut self, value: ScalarNode<'_>, alias: &str) -> Result<(), Raised> {
+        let kept = self.kept;
+        self.kept = match &value {
+            ScalarNode::Row(RowValue::SQLOperation(operation)) if operation.kind == "logical" => {
+                kept
+            }
+            _ => Kept::Any,
+        };
+        self.kept_scalar(value, alias, kept)?;
+        self.kept = kept;
+        Ok(())
+    }
+
+    fn kept_scalar(
+        &mut self,
+        value: ScalarNode<'_>,
+        alias: &str,
+        kept: Kept,
+    ) -> Result<(), Raised> {
         use pietto_plan::_project::project_sql_emission_parameters::{
             anchor_suffix, literal_token, sign_open, tag_of, value_nodes,
         };
@@ -2241,6 +2267,11 @@ impl<'a> _Bytes<'a> {
                 self.take(&anchor_suffix("pg_timestamp", None)?)?;
             }
             ScalarNode::Row(RowValue::SQLOperation(operation)) => {
+                let test = if self.in_order && operation.kind == "comparison" {
+                    _zero_test(&self.arena, kept, operation)
+                } else {
+                    ZeroTest::Plain
+                };
                 if operation.kind != "sign" {
                     self.take("(")?;
                 }
@@ -2260,6 +2291,11 @@ impl<'a> _Bytes<'a> {
                         " IS NOT NULL"
                     } else {
                         " IS NULL"
+                    })?;
+                } else if test != ZeroTest::Plain {
+                    let operator = self.operator(operation)?.unwrap_or_default();
+                    self.float_equality(test, &operator, |bytes, side| {
+                        bytes.scalar(ScalarNode::Row(&operation.operands[side]), alias)
                     })?;
                 } else {
                     let first = operation
@@ -2386,6 +2422,42 @@ impl<'a> _Bytes<'a> {
         Ok(())
     }
 
+    /// An equality of the sides 0 and 1, which `read` reads, as `test` says.
+    fn float_equality(
+        &mut self,
+        test: ZeroTest,
+        operator: &str,
+        mut read: impl FnMut(&mut Self, usize) -> Result<(), Raised>,
+    ) -> Result<(), Raised> {
+        let (equal, low, joined, high, listed) = match operator {
+            "!=" => (" <> ", " < ", " OR ", " > ", " NOT IN ("),
+            _ => (" = ", " >= ", " AND ", " <= ", " IN ("),
+        };
+        let mut pair = |sides: [usize; 2], operator: &str, close: &str| {
+            read(self, sides[0])?;
+            self.take(operator)?;
+            read(self, sides[1])?;
+            self.take(close)
+        };
+        match test {
+            ZeroTest::Listed { reversed } => {
+                let sides = if reversed { [1, 0] } else { [0, 1] };
+                return pair(sides, listed, ", NULL)");
+            }
+            ZeroTest::Bounds => {
+                pair([0, 1], low, joined)?;
+                return pair([0, 1], high, "");
+            }
+            ZeroTest::Join => {
+                pair([0, 1], low, joined)?;
+                pair([0, 1], high, joined)?;
+            }
+            ZeroTest::Plain => return pair([0, 1], equal, ""),
+            ZeroTest::Zeros => {}
+        }
+        pair([0, 1], &format!(" + 0e0{equal}"), " + 0e0")
+    }
+
     fn list_exprs(&mut self, items: &[Arc<Expr>], separator: &str) -> Result<(), Raised> {
         for (i, item) in items.iter().enumerate() {
             if i > 0 {
@@ -2429,12 +2501,28 @@ impl<'a> _Bytes<'a> {
         }
     }
 
+    /// A WHERE or an ON, which keeps a row where its value is TRUE.
+    pub(crate) fn condition(&mut self, value: Option<&Arc<Expr>>) -> Result<(), Raised> {
+        let kept = std::mem::replace(&mut self.kept, Kept::True);
+        self.expression(value)?;
+        self.kept = kept;
+        Ok(())
+    }
+
     /// py: line 1294
     pub fn expression(&mut self, value: Option<&Arc<Expr>>) -> Result<(), Raised> {
         let Some(value) = value else {
             return _need(false, "EXPRESSION");
         };
         let (kind, args) = (value.kind.as_str(), &value.args);
+        let kept = self.kept;
+        self.kept = value.kept(kept);
+        self.kept_expression(kind, args)?;
+        self.kept = kept;
+        Ok(())
+    }
+
+    fn kept_expression(&mut self, kind: &str, args: &[Arg]) -> Result<(), Raised> {
         let shape = || Raised::new("TypeError", &format!("refinement {kind} arguments"));
         match kind {
             "ref" => {
@@ -2727,7 +2815,7 @@ impl<'a> _Bytes<'a> {
                 self.source(Some(&join.right))?;
                 if join.kind != "CROSS" {
                     self.take(" ON ")?;
-                    self.expression(join.condition.as_ref())?;
+                    self.condition(join.condition.as_ref())?;
                 }
                 self.take(")")
             }
@@ -2774,7 +2862,7 @@ impl<'a> _Bytes<'a> {
         self.source(value.source.as_ref())?;
         if let Some(condition) = &value.r#where {
             self.take(" WHERE ")?;
-            self.expression(Some(condition))?;
+            self.condition(Some(condition))?;
         }
         if !value.groups.is_empty() {
             self.take(" GROUP BY ")?;

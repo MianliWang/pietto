@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::_project::project_sql_emission_verification::scalars::{
-    _divides_guarded, _holds_guard, _null_tests, _reads_slot,
+    _divides_guarded, _holds_guard, _null_tests, _reads_slot, _zero_test,
 };
 
 /// A MySQL guard after its opening: each operand's position and the text after it.
@@ -66,7 +66,7 @@ impl RowBytes<'_> {
             return Ok(());
         }
         if let Some(inner) = decimals::bare(self.ast, self.family, value, operand) {
-            return self.operation(inner, alias, start);
+            return self.operation(inner, alias, start, ZeroTest::Plain);
         }
         if position != 0 || !_int8_widened(self.ast, self.family, &whole) {
             return self.civil_operand(value, position, alias);
@@ -125,6 +125,22 @@ impl RowBytes<'_> {
                 || pair && (self.tested.is_some() || value.operands.iter().any(read)))
     }
 
+    /// Whether a range must hold canonical zeros. One of one value finds the rows of a table by that
+    /// value, and those of a kept one by a value between two of its columns. One of a source
+    /// table's rows needs two constants for that.
+    fn zeroed_range(&self, value: &SQLOperation) -> bool {
+        let operands = &value.operands;
+        let ("between", [tested, low, high]) = (value.kind.as_str(), operands.as_slice()) else {
+            return false;
+        };
+        let band = _reads_row(low) || _reads_row(high);
+        self.float(tested)
+            && operands.iter().any(_reads_row)
+            && (self.kept_here
+                || (self.kept_outside || !band)
+                    && operands.iter().any(|operand| self.crosses(operand)))
+    }
+
     /// Whether a value in the test of a relation read does not stay within that relation's row.
     pub(super) fn crosses(&self, value: &RowValue) -> bool {
         let Some(tested) = &self.tested else {
@@ -169,11 +185,91 @@ impl RowBytes<'_> {
                 }
             }
         }
-        self.scalar(value, alias)
+        let answer = std::mem::replace(&mut self.answer, Kept::True);
+        self.scalar(value, alias)?;
+        self.answer = answer;
+        Ok(())
     }
 
+    /// A value: AND and OR keep a row for the answers that their own place does, NOT for the
+    /// opposite, and no other value tells its reader which.
     pub(super) fn scalar(&mut self, value: &RowValue, alias: &str) -> Check<()> {
         let _frame = crate::frames::enter("scalar");
+        let answer = self.answer;
+        let test = match value {
+            RowValue::SQLOperation(operation)
+                if self.in_order && !self.zeroed(operation) && !self.zeroed_range(operation) =>
+            {
+                _zero_test(self.ast, answer, operation)
+            }
+            _ => ZeroTest::Plain,
+        };
+        self.answer = match value {
+            RowValue::SQLOperation(operation) => match operation.kind.as_str() {
+                "logical" => answer,
+                "not" => answer.negated(),
+                _ => Kept::Any,
+            },
+            _ => Kept::Any,
+        };
+        self.tested_scalar(value, alias, test)?;
+        self.answer = answer;
+        Ok(())
+    }
+
+    /// An equality of the sides 0 and 1, which `read` reads, as `test` says.
+    pub(super) fn float_equality(
+        &mut self,
+        test: ZeroTest,
+        operator: &str,
+        role: &str,
+        subject: &RenderSubject,
+        mut read: impl FnMut(&mut Self, usize) -> Check<()>,
+    ) -> Check<()> {
+        let unequal = operator == "!=";
+        let equal = match operator {
+            "!=" => " <> ",
+            "same_value" => " <=> ",
+            _ => " = ",
+        };
+        match test {
+            ZeroTest::Listed { reversed } => {
+                read(self, usize::from(reversed))?;
+                self.syn(role, subject, if unequal { " NOT IN (" } else { " IN (" })?;
+                read(self, usize::from(!reversed))?;
+                return self.syn("float_comparison_null", subject, ", NULL)");
+            }
+            ZeroTest::Bounds | ZeroTest::Join => {
+                let (low, joined, high) = if unequal {
+                    (" < ", " OR ", " > ")
+                } else {
+                    (" >= ", " AND ", " <= ")
+                };
+                read(self, 0)?;
+                self.syn(role, subject, low)?;
+                read(self, 1)?;
+                self.syn("float_comparison_bound", subject, joined)?;
+                read(self, 0)?;
+                self.syn(role, subject, high)?;
+                read(self, 1)?;
+                if test == ZeroTest::Bounds {
+                    return Ok(());
+                }
+                self.syn("float_comparison_bound", subject, joined)?;
+            }
+            ZeroTest::Plain | ZeroTest::Zeros => {}
+        }
+        for side in 0..2 {
+            if side == 1 {
+                self.syn(role, subject, equal)?;
+            }
+            read(self, side)?;
+            self.zero(test != ZeroTest::Plain, subject)?;
+        }
+        Ok(())
+    }
+
+    fn tested_scalar(&mut self, value: &RowValue, alias: &str, test: ZeroTest) -> Check<()> {
         let start = self.t.offset;
         match value {
             RowValue::SQLListOperation(v) => self.list_operation(v, alias, start),
@@ -207,7 +303,7 @@ impl RowBytes<'_> {
             RowValue::SQLParameterRead(v) => self.parameter_read(v),
             RowValue::SQLOperation(v) => match decimals::conversion(self.ast, self.family, v) {
                 Some(digits) => self.decimal(v, digits, alias, start),
-                None => self.operation(v, alias, start),
+                None => self.operation(v, alias, start, test),
             },
             RowValue::SQLNull(v) => self.constant(&Chain::SQLNull(v.clone())),
             RowValue::SQLAnchor(v) => self.constant(&Chain::SQLAnchor(v.clone())),
@@ -277,7 +373,7 @@ impl RowBytes<'_> {
         } else {
             self.syn("decimal_cast_open", &reference, "CAST(")?;
         }
-        self.operation(value, alias, self.t.offset)?;
+        self.operation(value, alias, self.t.offset, ZeroTest::Plain)?;
         if guarded {
             let close =
                 format!(" AS JSON), '$' RETURNING DECIMAL({precision},{scale}) ERROR ON ERROR)");
@@ -488,7 +584,13 @@ impl RowBytes<'_> {
         Ok(())
     }
 
-    fn operation(&mut self, value: &Arc<SQLOperation>, alias: &str, start: i64) -> Check<()> {
+    fn operation(
+        &mut self,
+        value: &Arc<SQLOperation>,
+        alias: &str,
+        start: i64,
+        test: ZeroTest,
+    ) -> Check<()> {
         let ast = self.ast;
         let pg = self.pg();
         let reference = sub(value.original.original_ref());
@@ -528,6 +630,31 @@ impl RowBytes<'_> {
                 self.span("is_null", &reference, start);
                 return Ok(());
             }
+            "between" if test == ZeroTest::Bounds => {
+                self.syn("between_open", &reference, "(")?;
+                self.operand(value, 0, alias)?;
+                self.syn("between_operator", &reference, " >= ")?;
+                self.operand(value, 1, alias)?;
+                self.syn("float_comparison_bound", &reference, " AND ")?;
+                self.operand(value, 0, alias)?;
+                self.syn("between_operator", &reference, " <= ")?;
+                self.operand(value, 2, alias)?;
+                self.syn("between_close", &reference, ")")?;
+                self.span("between", &reference, start);
+                return Ok(());
+            }
+            "membership" if test != ZeroTest::Plain => {
+                let negated = value.original.negated(ast);
+                let operator = if negated { "!=" } else { "==" };
+                self.syn("membership_open", &reference, "(")?;
+                let role = "membership_operator";
+                self.float_equality(test, operator, role, &reference, |r, side| {
+                    r.operand(value, side, alias)
+                })?;
+                self.syn("membership_close", &reference, ")")?;
+                self.span("membership", &reference, start);
+                return Ok(());
+            }
             "between" => {
                 // A PostgreSQL Text constant or parameter ends in a COLLATE, which a lower
                 // bound, a `b_expr`, holds only inside parentheses.
@@ -541,15 +668,7 @@ impl RowBytes<'_> {
                 } else {
                     (" BETWEEN ", " AND ")
                 };
-                // A range of one value finds the rows of a table by that value, and those of a
-                // kept one by a value between two of its columns.
-                // One of a source table's rows needs two constants for that.
-                let band = _reads_row(at(1)?) || _reads_row(at(2)?);
-                let zeroed = self.float(at(0)?)
-                    && operands.iter().any(_reads_row)
-                    && (self.kept_here
-                        || (self.kept_outside || !band)
-                            && operands.iter().any(|operand| self.crosses(operand)));
+                let zeroed = self.zeroed_range(value);
                 let casts = self.equality_operands(value)?;
                 self.syn("between_open", &reference, "(")?;
                 self.equality_side(casts[0], &reference, |r| r.ordered(value, 0, alias))?;
@@ -560,11 +679,12 @@ impl RowBytes<'_> {
                 self.syn("between_separator", &reference, separator)?;
                 self.equality_side(casts[2], &reference, |r| r.ordered(value, 2, alias))?;
                 self.zero(zeroed, &reference)?;
+                self.zero(test == ZeroTest::Zeros, &reference)?;
                 self.syn("between_close", &reference, ")")?;
                 self.span("between", &reference, start);
                 return Ok(());
             }
-            "scalar_call" => return self.scalar_call(value, alias, start),
+            "scalar_call" => return self.scalar_call(value, alias, start, test),
             "conditional" => {
                 self.syn("conditional_open", &reference, "(CASE WHEN ")?;
                 self.scalar(at(1)?, alias)?;
@@ -703,6 +823,14 @@ impl RowBytes<'_> {
             vec![None; operands.len()]
         };
         self.syn(roles[0], &reference, "(")?;
+        if test != ZeroTest::Plain {
+            self.float_equality(test, operator, roles[1], &reference, |r, side| {
+                r.operand(value, side, alias)
+            })?;
+            self.syn(roles[2], &reference, ")")?;
+            self.span(roles[3], &reference, start);
+            return Ok(());
+        }
         self.equality_side(casts[0], &reference, |r| side(r, value, 0, alias))?;
         self.zero(zeroed, &reference)?;
         self.syn(

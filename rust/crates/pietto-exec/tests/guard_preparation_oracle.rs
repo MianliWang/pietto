@@ -1724,3 +1724,44 @@ mod runtime {
         eprintln!("guard runtime: {scenarios} scenarios, {checked} operations equal");
     }
 }
+
+/// A MySQL guard statement holds a `MAX(` and an order, but reads no index of a table for a test:
+/// its probe keeps the `=` of a Float beside a zero, and its reader takes it.
+#[test]
+fn a_mysql_guard_keeps_its_equality_of_a_float_and_a_zero() {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let data = std::fs::read_to_string(manifest.join("tests/fixtures/guard_preparation.jsonl"))
+        .expect("fixture");
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("guard_float_zero");
+    let _ = std::fs::remove_dir_all(&root);
+    let int = r#"{\"kind\":\"int_range\",\"max\":\"9007199254740993\",\"min\":\"-9007199254740993\"},\"nullable\":true,\"storage\":{\"kind\":\"my_bigint\"}"#;
+    let float = r#"{\"format\":\"binary64\",\"kind\":\"finite_float\"},\"nullable\":true,\"storage\":{\"kind\":\"my_double\"}"#;
+    let line = (data.lines())
+        .find(|line| line.contains(r#""name": "bag_one""#) && line.contains("my_bigint"))
+        .expect("bag_one mysql");
+    assert_eq!(line.matches(int).count(), 2);
+    let line = (line.replace(int, float))
+        .replace("key: Int | None", "key: Float | None")
+        .replace("on lhs.id == r.id", "on lhs.id == r.id and r.key == 0.0");
+    let record = loads(&PyStr::from(line.as_str()), &mut Hooks::default()).expect("record");
+    let (ast, verified, contract) = planned(&record, &root, "a Float guard");
+    let prepared =
+        prepare_guarded(&ast, &verified, contract.as_bytes(), None, None).expect("prepared");
+    let program = prepare_program(&prepared, None, None).expect("program");
+    for kind in ["guard", "combined"] {
+        let statement = statement_for(&program, kind, None).expect("statement");
+        let native = render_guard(&statement).expect("render");
+        verify_native_guard(&native).expect(kind);
+        let sql = String::from_utf8(native.sql.clone()).expect("UTF-8");
+        let test = "(`m1`.`key value` = CAST(0.0e0 AS DOUBLE))";
+        // In the guard and in the data.
+        assert_eq!(sql.matches(test).count(), 2, "{kind}: {sql}");
+        for table in ["phase66 lhs é", "phase66 rhs é"] {
+            let read = format!(
+                "MAX(1) OVER () AS `__pietto_guard_materialization` FROM `phase66`.`{table}` AS `s`)"
+            );
+            assert_eq!(sql.matches(&read).count(), 1, "{kind}: {sql}");
+            assert_eq!(sql.matches(table).count(), 1, "{kind}: {sql}");
+        }
+    }
+}

@@ -860,6 +860,82 @@ def test_the_replay_refuses_a_bare_float_where_mysql_may_store_one(tmp_path, sha
         public(reformed(doc, {"float_comparison_zero": ""}))
 
 
+_FLOAT = {
+    "storage": {"kind": "my_double"},
+    "nullable": True,
+    "domain": probe.FINITE_FLOAT,
+}
+_ONE_ROW = """    let one:
+        from rows
+        where id == 1
+        select x
+    from rows
+    where {}
+"""
+
+
+@pytest.mark.parametrize("policy", ("preserve_literals", "bind_safe_literals"))
+@pytest.mark.parametrize(
+    ("body", "bound", "written"),
+    [
+        (_ONE_ROW.format("x in one"), {}, "`x` + 0e0 IN (SELECT `e0`.`c0` + 0e0 FROM"),
+        (
+            _ONE_ROW.format("not (x not in one)"),
+            {},
+            "`x` + 0e0 NOT IN (SELECT `e0`.`c0` + 0e0 FROM",
+        ),
+        # A literal that a `?` holds stands once: a list with a NULL is a range too.
+        (
+            "    let o = rows\n    left join o on o.id == rows.id and 0.0 == o.x\n",
+            {"0": "`m1`.`x` IN (CAST(? AS DOUBLE), NULL)"},
+            "(CAST(0.0e0 AS DOUBLE) >= `m1`.`x` AND CAST(0.0e0 AS DOUBLE) <= `m1`.`x`)",
+        ),
+        (
+            "    from rows\n    where any(o.id == rows.id and o.x in (0.0,) for o in rows)\n",
+            {"0": "`e0`.`x` IN (CAST(? AS DOUBLE), NULL)"},
+            "(`e0`.`x` >= CAST(0.0e0 AS DOUBLE) AND `e0`.`x` <= CAST(0.0e0 AS DOUBLE))",
+        ),
+    ],
+)
+def test_mysql_finds_both_zeros_of_a_float_where_it_reads_an_index_in_order(
+    tmp_path, body, bound, written, policy
+):
+    """MySQL looks a zero up by its bits for an ORDER BY, a MIN or a MAX. The replay
+    derives the form of each such test and refuses the test without it."""
+    body = (
+        body
+        if "    from rows\n    where" in body
+        else body.replace("    let o", "    from rows\n    let o")
+    )
+    if bound and policy == "bind_safe_literals":
+        written = bound["0"]
+    for tail, forms in (("", 0), ("    order by rows.id desc\n    limit 5\n", 1)):
+        _, data = probe.temporal_case(
+            tmp_path,
+            "mysql",
+            body + "    select r = rows.id\n" + tail,
+            policy,
+            fields=(("id", "Int", False), ("x", "Float", True)),
+            representations={"x": _FLOAT},
+            environment=(
+                {
+                    "key": "parameter_protocol",
+                    "scope": "statement",
+                    "value": "mysql_prepared",
+                },
+            ),
+        )
+        doc = public(data)
+        assert doc["status"] == "VERIFIED", doc
+        # The two values of a membership read are sums in every statement.
+        always = " IN (SELECT" in written
+        assert doc["sql"].count(written) == (1 if always else forms)
+    for role, text in (("float_comparison_zero", ""), ("float_comparison_null", ")")):
+        if any(item["role"] == role for item in doc["ranges"]):
+            with pytest.raises(ValueError):
+                public(reformed(doc, {role: text}))
+
+
 _STORED = """table limited:
     from rhs
     select id, key

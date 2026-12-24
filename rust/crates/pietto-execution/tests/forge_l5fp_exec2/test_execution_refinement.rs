@@ -108,23 +108,38 @@ fn supported() -> Vec<CompiledValue> {
         .collect()
 }
 
-/// `live_refinement(project, name, kind=, parameters=)`: the R2 refinement of the compiled live
-/// PostgreSQL query bound to its literal values and `parameters`, without preparation's last
-/// first-page check.
+/// `live_refinement(project, name, kind=, parameters=)` on PostgreSQL.
 fn live_refinement(
     project: &Path,
     name: &str,
     kind: &str,
     parameters: &[(&str, i64)],
 ) -> Result<Arc<RefinedQuery>, Raised> {
+    let values = (parameters.iter()).map(|(k, v)| (*k, PyValue::Int(PyInt::from(*v))));
+    refinement(
+        project,
+        name,
+        (kind, "postgres", "preserve"),
+        values.collect(),
+    )
+}
+
+/// The R2 refinement of the compiled live query, a (kind, dialect, literal policy), bound to its
+/// literal values and `parameters`, without preparation's last first-page check.
+fn refinement(
+    project: &Path,
+    name: &str,
+    (kind, dialect, policy): (&str, &str, &str),
+    parameters: Vec<(&str, PyValue)>,
+) -> Result<Arc<RefinedQuery>, Raised> {
     let query = compile_query(
         &s(project.to_str().expect("UTF-8")),
         &s("main.pietto"),
         &s(kind),
         &s(name),
-        &s("postgres"),
+        &s(dialect),
         &s("contract.json"),
-        &s("preserve"),
+        &s(policy),
         &supported(),
     )
     .unwrap_or_else(|_| panic!("compile_query {name}"));
@@ -144,10 +159,10 @@ fn live_refinement(
             (slot.clone(), value)
         })
         .collect();
-    let supplied: IndexMap<String, PyValue> = (parameters.iter())
-        .map(|(k, v)| ((*k).to_owned(), PyValue::Int(PyInt::from(*v))))
+    let supplied: IndexMap<String, PyValue> = (parameters.into_iter())
+        .map(|(k, v)| (k.to_owned(), v))
         .collect();
-    let named = named_values(template, (!parameters.is_empty()).then_some(&supplied))?;
+    let named = named_values(template, (!supplied.is_empty()).then_some(&supplied))?;
     let binding = bind_values(template, &literals, Some(&named))?;
     let inputs: Vec<_> = (binding.artifact.fields().sources().iter())
         .map(|source| R2SourceInput {
@@ -375,4 +390,109 @@ fn a_page_of_float_totals_is_read() {
         verify_native(&native, &query, None, Some(2), None),
         "REFINEMENT_NATIVE_SQL",
     );
+}
+
+/// A page reads an index in order, for its MAX or for the order of its keys, and MySQL then looks
+/// a zero up by its bits: the page writes a test of a Float for zero as the emitter does, and its
+/// reader takes no other text for it.
+#[test]
+fn a_mysql_page_tests_a_float_for_zero_by_value() {
+    let field = |ordinal: u8, name: &str, nullable: bool, representation: &str| {
+        format!(
+            r#"{{"ordinal": {ordinal}, "name": "{name}", "column": "{name}", "representation": {{"nullable": {nullable}, {representation}}}}}"#
+        )
+    };
+    let int = r#""storage": {"kind": "my_bigint"}, "domain": {"kind": "int_range", "min": "0", "max": "100"}"#;
+    let float = r#""storage": {"kind": "my_double"}, "domain": {"kind": "finite_float", "format": "binary64"}"#;
+    let fields = [
+        field(0, "id", false, int),
+        field(1, "x", true, float),
+        field(2, "y", true, float),
+    ];
+    let contract = [
+        r#"{"format": "pietto.emission-contract.v1", "target": {"family": "mysql", "release": "8.4.12"}, "sources": [{"selector": {"module": "main.pietto", "kind": "source", "name": "items"}, "relation": {"namespace": "fixture", "name": "items"}, "scan": "relation_rows", "fields": ["#,
+        &fields.join(", "),
+        r#"], "premises": [{"key": "row_domain_matches", "scope": "source", "value": true}, {"key": "read_only_object", "scope": "source", "value": true}]}], "environment": [{"key": "client_encoding", "scope": "statement", "value": "utf8mb4"}, {"key": "operator_environment", "scope": "statement", "value": "builtin_only"}, {"key": "identifier_case", "scope": "statement", "value": "lower_case_table_names=0"}, {"key": "parameter_protocol", "scope": "statement", "value": "mysql_prepared"}]}"#,
+    ]
+    .concat();
+    let zero = "CAST(0.0e0 AS DOUBLE)";
+    let bounds = format!("`s0`.`x` >= {zero} AND `s0`.`x` <= {zero}");
+    let plain = format!("`s0`.`x` = {zero}");
+    let (listed, bound) = (
+        "`s0`.`x` IN (CAST(? AS DOUBLE), NULL)",
+        "`s0`.`x` = CAST(? AS DOUBLE)",
+    );
+    let wanted = || vec![("wanted", PyValue::Float(-0.0))];
+    let rows = "    select:\n        id\n";
+    let highest = "    select:\n        high = max(id)\n";
+    for (condition, body, policy, parameters, written, plain) in [
+        ("x == 0.0", rows, "preserve", vec![], &*bounds, &*plain),
+        ("x == 0.0", highest, "preserve", vec![], &bounds, &plain),
+        (
+            "id > 1 and x == 0.0",
+            highest,
+            "preserve",
+            vec![],
+            &bounds,
+            &plain,
+        ),
+        ("x == 0.0", rows, "bind-safe", vec![], listed, bound),
+        ("x == wanted", rows, "preserve", wanted(), listed, bound),
+        ("x == wanted", highest, "preserve", wanted(), listed, bound),
+        (
+            "x == y",
+            rows,
+            "preserve",
+            vec![],
+            "`s0`.`x` >= `s0`.`y` AND `s0`.`x` <= `s0`.`y` AND `s0`.`x` + 0e0 = `s0`.`y` + 0e0",
+            "`s0`.`x` = `s0`.`y`",
+        ),
+        // No zero is compared, or no row is kept for the equality.
+        (
+            "x == 5.0",
+            highest,
+            "preserve",
+            vec![],
+            "`s0`.`x` = CAST(5.0e0 AS DOUBLE)",
+            "",
+        ),
+        (
+            "x != 0.0",
+            highest,
+            "preserve",
+            vec![],
+            "`s0`.`x` <> CAST(0.0e0 AS DOUBLE)",
+            "",
+        ),
+    ] {
+        let (kind, header) = match parameters.is_empty() {
+            true => ("table", "table found:"),
+            false => ("query", "query found(wanted: Float):"),
+        };
+        let project = now_project("", &contract);
+        let text = format!(
+            "shape Item:\n    id: Int\n    x: Float | None\n    y: Float | None\n\n\
+             source items: Item = mysql.table(\"fixture.items\")\n\n\
+             {header}\n    from items\n    where {condition}\n{body}"
+        );
+        std::fs::write(project.join("main.pietto"), text).expect("main.pietto");
+        let query = refinement(&project, "found", (kind, "mysql", policy), parameters)
+            .unwrap_or_else(|raised| panic!("{condition}: {raised:?}"));
+        let first = frontier(&query);
+        for start in [None, Some(first.as_slice())] {
+            let (statement, controls) = page_syntax(&query, start, 2).expect("page");
+            let mut native = render(&Arc::new(statement), &query.original, &controls, None, None)
+                .expect("render");
+            verify_native(&native, &query, start, Some(2), None).expect(condition);
+            let sql = String::from_utf8(native.sql.clone()).expect("UTF-8");
+            assert_eq!(sql.matches(written).count(), 1, "{condition}: {sql}");
+            if !plain.is_empty() {
+                native.sql = sql.replace(written, plain).into_bytes();
+                check(
+                    verify_native(&native, &query, start, Some(2), None),
+                    "REFINEMENT_NATIVE_SQL",
+                );
+            }
+        }
+    }
 }

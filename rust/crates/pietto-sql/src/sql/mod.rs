@@ -14,6 +14,7 @@ pub mod mysql_pairs;
 pub mod mysql_relations;
 pub mod mysql_render;
 pub mod mysql_times;
+pub mod mysql_zeros;
 pub mod postgres;
 pub mod relations;
 pub mod render;

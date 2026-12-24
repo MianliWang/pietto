@@ -46,39 +46,46 @@ pub fn _join_condition(w: &mut _Writer<'_>, unit: &JoinBody) -> Raises<()> {
             w.syntax(" AND ", "equality_separator", &reference)?;
         }
         let start = w.offset;
-        let zeroed = (w.place.read || w.place.over_stored)
-            && w.family() == "mysql"
-            && item.left.realization().tag == "Float";
-        let sides = [item.left.realization(), item.right.realization()];
-        let casts = rows::equality_types(w.family(), &[sides[0], sides[1]])
-            .map_err(|_| unrenderable("JOIN equality types"))?;
-        w.syntax("(", "equality_open", &reference)?;
-        for (index, (scope, port, read)) in [
+        let sides = [
             (&item.left_scope, &item.left_port, &item.left),
             (&item.right_scope, &item.right_port, &item.right),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if index > 0 {
-                w.syntax(" = ", "equality_operator", &reference)?;
-            }
-            let scope = scope
-                .as_ref()
-                .ok_or_else(|| unrenderable("JOIN equality scope"))?;
-            w.equality_side(casts[index], &reference, |w| {
-                w.char_open(read.char_source(), &reference)?;
-                w.identifier(&scope.name, "equality_scope", &Subject::from(port))?;
-                w.syntax(".", "equality_qualifier", &reference)?;
-                w.identifier(
-                    &read.name,
-                    "equality_column",
-                    &Subject::from(&read.terminal),
-                )?;
-                w.char_close(read.char_source(), &reference)
-            })?;
-            w.canonical_zero(zeroed, &reference)?;
-        }
+        ];
+        let float = item.left.realization().tag == "Float";
+        let test = if float && w.family() == "mysql" && (w.place.read || w.place.over_stored) {
+            ZeroTest::Zeros
+        } else {
+            w.zeros(float, "==", Kept::True, [Operand::Field; 2])
+        };
+        let casts = rows::equality_types(
+            w.family(),
+            &[item.left.realization(), item.right.realization()],
+        )
+        .map_err(|_| unrenderable("JOIN equality types"))?;
+        w.syntax("(", "equality_open", &reference)?;
+        w.float_equality(
+            test,
+            "==",
+            [0, 1],
+            "equality_operator",
+            &reference,
+            |w, side| {
+                let (scope, port, read) = sides[side];
+                let scope = scope
+                    .as_ref()
+                    .ok_or_else(|| unrenderable("JOIN equality scope"))?;
+                w.equality_side(casts[side], &reference, |w| {
+                    w.char_open(read.char_source(), &reference)?;
+                    w.identifier(&scope.name, "equality_scope", &Subject::from(port))?;
+                    w.syntax(".", "equality_qualifier", &reference)?;
+                    w.identifier(
+                        &read.name,
+                        "equality_column",
+                        &Subject::from(&read.terminal),
+                    )?;
+                    w.char_close(read.char_source(), &reference)
+                })
+            },
+        )?;
         w.syntax(")", "equality_close", &reference)?;
         w.enclose("relationship_equality", &reference, start);
         written += 1;

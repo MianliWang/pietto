@@ -199,15 +199,15 @@ class _Joins(_State):
                 "relationship equality subject kind",
             )
             start = open_token["start"]
-            left, left_cast = self.equality_side(
-                match, lambda: self.join_equality_side(scopes, match)
+            pair, token, zeros = self.compared_pair(
+                match,
+                "equality_operator",
+                lambda _: self.equality_side(
+                    match, lambda: self.join_equality_side(scopes, match)
+                ),
             )
-            zeroed = self.canonical_zero(match)
-            self.take("syntax", "equality_operator", " = ", match)
-            right, right_cast = self.equality_side(
-                match, lambda: self.join_equality_side(scopes, match)
-            )
-            _need(self.canonical_zero(match) == zeroed, "relationship canonical zeros")
+            (left, right), casts = zip(*pair, strict=True)
+            _need(token == " = ", "a relationship equality")
             closed, _ = self.take("syntax", "equality_close", ")", match)
             _need(
                 left["alias"] != right["alias"],
@@ -219,13 +219,15 @@ class _Joins(_State):
                 "relationship equality type pair",
             )
             self.equality_casts(
-                [side["read"]["realization"] for side in (left, right)],
-                [left_cast, right_cast],
+                [side["read"]["realization"] for side in (left, right)], [*casts]
             )
             if self.family == "mysql" and left["read"]["realization"]["tag"] == "Float":
-                self.float_equalities.append((start, zeroed, True, False, False))
+                ordered = "join" if self.reads_in_order() else None
+                self.float_equalities.append(
+                    (start, zeros, ordered, True, False, False)
+                )
             else:
-                _need(not zeroed, "canonical zero outside a Float equality of rows")
+                _need(zeros is None, "canonical zero outside a Float equality of rows")
             if left["read"]["realization"]["tag"] in {"Timestamp", "Date", "UUID"}:
                 _need(
                     left["read"]["realization"]["storage"]

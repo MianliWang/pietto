@@ -467,7 +467,7 @@ impl<'a> _Read<'a> {
                     vec![Arg::Value(predicate.clone()), Arg::Str(String::new())],
                 ));
             }
-            self.bytes.expression(Some(&conjunction(predicates)))?;
+            self.bytes.condition(Some(&conjunction(predicates)))?;
             let control = |i: usize| {
                 (statement.controls.get(i).cloned())
                     .ok_or_else(|| Raised::new("IndexError", "tuple index out of range"))

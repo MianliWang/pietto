@@ -3960,3 +3960,51 @@ only the SQL that a single file emits for MySQL changes.
   `YYYY-MM-DD`, is right as well and changes every `Timestamp` test. A cast of
   the text keeps `24:00:00` and an offset wrong. A refusal takes away valid
   queries.
+
+## MySQL reads of a `Float` zero from an index, 2026-12-22
+
+A repair of an existing defect under PL.150: the answer was wrong. It adds no
+form, no diagnostic code and no option.
+
+MySQL 8.4.12, at its default settings, loses rows in this script, with no error
+or warning:
+
+```sql
+CREATE TABLE t (id BIGINT PRIMARY KEY, x DOUBLE, KEY kx (x));
+INSERT INTO t VALUES (1, -0e0), (2, 0e0), (3, 1e0), (4, -0e0);
+SELECT MAX(id), COUNT(*) FROM t WHERE x = 0e0;  -- NULL, 0 and not 4, 3
+SELECT id FROM t WHERE x = 0e0 ORDER BY id DESC;  -- 4, 2 and not 4, 2, 1
+```
+
+- The keys of `-0.0` and `0.0` differ in their bytes. Two readers compare the
+  bytes: a lookup of one key read backwards for an order, and the lookup of a
+  MIN or a MAX before execution. A range of the key, a lookup read forwards, a
+  hash and a computed test were right in every plan tried. This comes from plans
+  and rows; nobody read the server's source for it.
+- The tests that MySQL turns into such a lookup are `=`, `<=>`, IN of one value, NOT
+  of `<>` and BETWEEN of one value twice, alone or under AND, OR and NOT, and
+  whatever they become once the server has folded constants and carried a
+  value from one column to another. So a test keeps its SQL only where a literal
+  other than zero, its place or the statement rules a lookup of a zero out.
+- MySQL takes a BETWEEN for an equality once its two bounds are one value to it. That
+  is not the same as one text: after a merge two names of one column are one value, and
+  so are two computed constants, as `abs(0.0)` and `coalesce(0.0, 1.5)`. So a range has
+  a form unless a bound is another literal or holds a `?`.
+- The range `x >= v AND x <= v` is the smallest text that no reader mistakes and
+  an index still answers. A `?` of a project stands once, so there it is `x IN (v,
+  NULL)`, and `v BETWEEN x AND y + 0e0` for a range of `v`. Two columns take the range
+  and the sums `x + 0e0 = y + 0e0`: the range alone has no hash JOIN, the sums alone no
+  index.
+- `same_value` with a value that may be NULL takes the sums, for a range and an IN find no
+  two NULLs.
+- The cost is accepted, for a missing row is worse: a MIN or a MAX reads each row that
+  holds the value, where the old plan read one key. A `?` pays it for each value, also for
+  one that is no zero and for which the old plan was right, since a run may bind a zero to
+  the same text.
+- A column of a source without a shape takes no sum in an equality. It can be a DATETIME, a
+  YEAR, an ENUM or a JSON value, whose sum is another value; the range compares each as
+  `=` does.
+- One module, `mysql_zeros` of `pietto-sql`, holds the rule for both modes and for the
+  pages that `pietto-exec` writes. Each verifier derives a form again from what it reads.
+  The guard statement keeps `=`: it reads each source through a relation that MySQL
+  stores whole, where no index of a table answers a test.

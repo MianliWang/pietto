@@ -70,6 +70,7 @@ use pietto_plan::_project::project_sql_plan_values::{
     ProjectSQLValuesBody, ProjectSQLValuesColumn,
 };
 use pietto_plan::_project::project_sql_plan_windows::ProjectSQLWindowPolicy;
+use pietto_sql::sql::mysql_zeros::{Kept, Operand, ZeroTest, range_test, zero_test};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -123,7 +124,7 @@ pub use scalars::{
     _civil_cast, _decimal_operand_origin, _float_carrier, _float_literal_value, _int8_widened,
     _mysql_remainder_operands, _null_cast, _operand_children, _order_key, _reads_row,
     _row_realization, _target_checked, _temporal_carrier, _uuid_carrier, _verify_list_operation,
-    _verify_row_value, _verify_value, TARGET_CHECKED, resolved_row_realization,
+    _verify_row_value, _verify_value, _zero_test, TARGET_CHECKED, resolved_row_realization,
 };
 use scalars::{_failure_evidence, _verify_repeat, chain_of, same_chain};
 pub use select::{verify_requirements, verify_sql_ast, verify_sql_bytes};

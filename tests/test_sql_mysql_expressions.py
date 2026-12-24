@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import itertools
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -10,6 +12,7 @@ from _pietto_sql_emission_document import MYSQL_HINT
 from _pietto_sql_mysql_case import mysql_lower, mysql_upper
 import _pietto_cli_public as cli_public
 import _pietto_sql_emission as probe
+import _pietto_sql_emission_public as emission_public
 import pietto.sql as sql_api
 
 SHAPE = (
@@ -333,6 +336,293 @@ def test_comparison_ir_maps_approved_operators(
     operator: str, expected: str, tmp_path: Path
 ) -> None:
     assert _where(tmp_path, f"count {operator} 1").endswith(f"\nWHERE {expected}")
+
+
+FLOAT_FIELDS = (("id", "Int", False), ("ratio", "Float", True), ("rate", "Float", True))
+DOUBLE = {
+    "storage": {"kind": "my_double"},
+    "nullable": True,
+    "domain": {"kind": "finite_float", "format": "binary64"},
+}
+# A condition of a Float; how MySQL's SQL of a single file writes it beside an ORDER BY, a MIN or
+# a MAX, and how that of a project does, `0` for a zero and None where it stays as it is.
+ZERO_TESTS = {
+    "ratio == 0.0": (
+        "(`ratio` >= 0.0) AND (`ratio` <= 0.0)",
+        "(ratio >= 0 AND ratio <= 0)",
+    ),
+    "0.0 == ratio": (
+        "(0.0 >= `ratio`) AND (0.0 <= `ratio`)",
+        "(0 >= ratio AND 0 <= ratio)",
+    ),
+    "ratio == -0.0": (
+        "(`ratio` >= (-0.0)) AND (`ratio` <= (-0.0))",
+        "(ratio >= (-0) AND ratio <= (-0))",
+    ),
+    "not (ratio != 0.0)": (
+        "NOT ((`ratio` < 0.0) OR (`ratio` > 0.0))",
+        "(NOT (ratio < 0 OR ratio > 0))",
+    ),
+    "ratio in (0.0,)": (
+        "(`ratio` >= 0.0) AND (`ratio` <= 0.0)",
+        "(ratio >= 0 AND ratio <= 0)",
+    ),
+    "not (ratio not in (0.0,))": (
+        "NOT ((`ratio` < 0.0) OR (`ratio` > 0.0))",
+        "(NOT (ratio < 0 OR ratio > 0))",
+    ),
+    "same_value(ratio, 0.0)": (
+        "(`ratio` >= 0.0) AND (`ratio` <= 0.0)",
+        "(ratio >= 0 AND ratio <= 0)",
+    ),
+    "0.0 <= ratio <= 0.0": (
+        "(`ratio` >= 0.0) AND (`ratio` <= 0.0)",
+        "(ratio >= 0 AND ratio <= 0)",
+    ),
+    # A constant that MySQL computes can be zero.
+    "ratio == abs(0.0)": (
+        "(`ratio` >= ABS(0.0)) AND (`ratio` <= ABS(0.0))",
+        "(ratio >= ABS(0) AND ratio <= ABS(0))",
+    ),
+    # ... or NULL, and two NULLs are the same value.
+    "same_value(ratio, nullif(0.0, 0.0))": (
+        "((`ratio` + 0.0) <=> (NULLIF(0.0, 0.0) + 0.0))",
+        "(ratio + 0e0 <=> NULLIF(0, 0) + 0e0)",
+    ),
+    "same_value(ratio, coalesce(None, nullif(1.5, 1.5)))": (
+        "((`ratio` + 0.0) <=> (COALESCE(NULL, NULLIF(1.5, 1.5)) + 0.0))",
+        "(ratio + 0e0 <=> COALESCE(NULL, NULLIF(1.5, 1.5)) + 0e0)",
+    ),
+    # Two bounds that differ here can be one value to MySQL: two computed constants, or two
+    # columns of a relation that it merges.
+    "coalesce(0.0, 1.5) <= ratio <= abs(0.0)": (
+        "(`ratio` >= COALESCE(0.0, 1.5)) AND (`ratio` <= ABS(0.0))",
+        "(ratio >= COALESCE(0, 1.5) AND ratio <= ABS(0))",
+    ),
+    "0.0 <= ratio <= rate": (
+        "(`ratio` >= 0.0) AND (`ratio` <= `rate`)",
+        "(ratio >= 0 AND ratio <= rate)",
+    ),
+    "coalesce(ratio, 0.0) <= 0.0 <= coalesce(rate, 9.5)": (
+        "(0.0 >= COALESCE(`ratio`, 0.0)) AND (0.0 <= COALESCE(`rate`, 9.5))",
+        "(0 >= COALESCE(ratio, 0) AND 0 <= COALESCE(rate, 9.5))",
+    ),
+    # A computed value stands once.
+    "0.0 <= abs(ratio) <= 0.0": (
+        "ABS(`ratio`) BETWEEN 0.0 AND (0.0 + 0.0)",
+        "(ABS(ratio) BETWEEN 0 AND 0 + 0e0)",
+    ),
+    # MySQL drops the constant part of an OR, and with it what hides the equality.
+    "ratio == 0.0 or (rate == 0.0 and 1 == 2)": (
+        "((`ratio` >= 0.0) AND (`ratio` <= 0.0)) OR "
+        "(((`rate` >= 0.0) AND (`rate` <= 0.0)) AND (1 = 2))",
+        "((ratio >= 0 AND ratio <= 0) OR ((rate >= 0 AND rate <= 0) AND (1 = 2)))",
+    ),
+    # A computed value, which an index of the expression can hold.
+    "coalesce(ratio, 1.5) == 0.0": (
+        "(COALESCE(`ratio`, 1.5) + 0.0) = (0.0 + 0.0)",
+        "(COALESCE(ratio, 1.5) + 0e0 = 0 + 0e0)",
+    ),
+    # No zero is compared, no index answers it, or MySQL computes the test.
+    "ratio == 5.0": None,
+    "ratio in (0.0, 5.0)": None,
+    "0.0 <= ratio <= 5.0": None,
+    "rate <= ratio <= 5.0": None,
+    "ratio <= 5.0 <= ratio": None,
+    "ratio <= 0.0": None,
+    "ratio != 0.0": None,
+    "not (ratio == 0.0)": None,
+    "not (0.0 <= ratio <= 0.0)": None,
+    "(ratio == 0.0) == True": None,
+    "coalesce(ratio == 0.0, False)": None,
+    "ratio == 0.0 if id == 1 else rate == 0.0": None,
+    "nullif(ratio, 0.0) is None": None,
+    "id == 0": None,
+}
+# How a statement reads the rows, and whether MySQL can read an index in order for it.
+_ORDERED = {
+    "    select id\n": False,
+    "    select n = count()\n": False,
+    "    select distinct id\n": False,
+    "    select id\n    order by id desc\n    limit 5\n": True,
+    "    select id\n    order by id\n": True,
+    "    select high = max(id)\n": True,
+    "    select low = min(rate)\n": True,
+}
+
+
+def _float_conditions(directory: Path, condition: str, single: bool) -> list[str]:
+    """The WHERE of each statement of `_ORDERED` with `condition`."""
+    found = []
+    for index, tail in enumerate(_ORDERED):
+        body = f"    where {condition}\n{tail}"
+        if single:
+            shape = "".join(
+                f"    {name}: {kind}{' | None' if nullable else ''}\n"
+                for name, kind, nullable in FLOAT_FIELDS
+            )
+            run = cli_public.emit_sql(
+                directory,
+                f'shape T:\n{shape}source t: T = mysql.table("t")\n'
+                f"table q:\n    from t\n{body}",
+                "mysql",
+                "--format",
+                "json",
+            )
+            assert run.code == 0, run.out
+            sql = " ".join(run.json["artifacts"][0]["sql"].split())
+            sql = sql.split(" WHERE ", 1)[1].split(" ORDER BY ")[0]
+        else:
+            _, data = probe.temporal_case(
+                directory / str(index),
+                "mysql",
+                "    from rows\n" + body,
+                fields=FLOAT_FIELDS,
+                representations={"ratio": DOUBLE, "rate": DOUBLE},
+            )
+            document = emission_public.decode_public(data)
+            assert document["status"] == "VERIFIED", document
+            sql = document["sql"].split(" WHERE ", 1)[1]
+            # Up to the `)` of the CTE.
+            depth = itertools.accumulate((c == "(") - (c == ")") for c in sql)
+            sql = sql[: next(i for i, held in enumerate(depth) if held < 0)]
+            for held, text in (
+                ("`s0`.`ratio`", "ratio"),
+                ("`s0`.`rate`", "rate"),
+                ("`s0`.`id`", "id"),
+                ("CAST(0.0e0 AS DOUBLE)", "0"),
+            ):
+                sql = sql.replace(held, text)
+            sql = re.sub(
+                r"CAST\((\d(?:\.\d)?)(?:e0)? AS (?:DOUBLE|SIGNED)\)", r"\1", sql
+            )
+        found.append(sql.removesuffix("\n"))
+    return found
+
+
+@pytest.mark.parametrize("single", [True, False], ids=["single file", "project"])
+@pytest.mark.parametrize("condition", ZERO_TESTS)
+def test_a_float_is_tested_for_zero_by_value_where_an_index_is_read_in_order(
+    tmp_path: Path, condition: str, single: bool
+) -> None:
+    """MySQL looks a zero up by its bits for an ORDER BY, a MIN or a MAX, and then loses the
+    rows of the other zero. A range compares the values."""
+    forms = ZERO_TESTS[condition]
+    found = _float_conditions(tmp_path, condition, single)
+    ordered = {
+        sql for sql, order in zip(found, _ORDERED.values(), strict=True) if order
+    }
+    (plain,) = {*found} - ordered if forms else {*found}
+    if forms is None:
+        assert ordered == {plain}
+    else:
+        assert ordered == {forms[0] if single else forms[1]}
+        assert " >= " not in plain and " + 0" not in plain and " < " not in plain
+
+
+@pytest.mark.parametrize(
+    ("condition", "expected"),
+    [
+        ("ratio == 0", "(`ratio` >= 0) AND (`ratio` <= 0)"),
+        ("ratio == 0.0", "(`ratio` >= 0.0) AND (`ratio` <= 0.0)"),
+        # One BETWEEN compares all three in one type, which two tests may not. One bound written
+        # twice makes an equality.
+        ("0 <= ratio <= 0", "(`ratio` >= 0) AND (`ratio` <= 0)"),
+        ("0 <= ratio <= 0.0", "`ratio` BETWEEN 0 AND (0.0 + 0.0)"),
+        ("0 <= ratio <= 5", "`ratio` BETWEEN 0 AND 5"),
+        # Two dates beside a 0 are compared as dates, and a bound of no type is not that 0.
+        ("0 <= ratio <= rate", "`ratio` BETWEEN 0 AND `rate`"),
+        ("rate <= ratio <= 0", "`ratio` BETWEEN `rate` AND 0"),
+        ("ratio == 5", "`ratio` = 5"),
+        # MySQL reads a text beside a Float as a number.
+        ('ratio == "0"', "(`ratio` >= '0') AND (`ratio` <= '0')"),
+        ('ratio in ("-0.0",)', "(`ratio` >= '-0.0') AND (`ratio` <= '-0.0')"),
+        ('"0" <= ratio <= "0"', "(`ratio` >= '0') AND (`ratio` <= '0')"),
+        # Two texts are two values to MySQL, and a date between them no date beside each.
+        ('"0" <= ratio <= "0.0"', "`ratio` BETWEEN '0' AND '0.0'"),
+        ('"0" <= ratio <= 0', "`ratio` BETWEEN '0' AND 0"),
+        ('rate <= "0" <= ratio', "'0' BETWEEN `rate` AND `ratio`"),
+        # A computed value of such a column has no stated type either.
+        (
+            "coalesce(ratio, None) == 0",
+            "(COALESCE(`ratio`, NULL) >= 0) AND (COALESCE(`ratio`, NULL) <= 0)",
+        ),
+        (
+            'coalesce(ratio, None) == "0"',
+            "(COALESCE(`ratio`, NULL) >= '0') AND (COALESCE(`ratio`, NULL) <= '0')",
+        ),
+        (
+            '"0" <= coalesce(ratio, None) <= "0"',
+            "(COALESCE(`ratio`, NULL) >= '0') AND (COALESCE(`ratio`, NULL) <= '0')",
+        ),
+        (
+            'coalesce(ratio, "1") == "0"',
+            "(COALESCE(`ratio`, '1') >= '0') AND (COALESCE(`ratio`, '1') <= '0')",
+        ),
+        # No Float compares with these.
+        ('ratio == "a"', "`ratio` = 'a'"),
+        ("ratio == False", "`ratio` = FALSE"),
+        ("ratio == rate", "`ratio` = `rate`"),
+    ],
+)
+def test_a_column_of_no_stated_type_is_tested_for_zero_as_a_float_is(
+    tmp_path: Path, condition: str, expected: str
+) -> None:
+    run = cli_public.emit_sql(
+        tmp_path,
+        'source t = mysql.table("t")\n'
+        f"table q:\n    from t\n    where {condition}\n    select id\n    order by id desc\n",
+        "mysql",
+        "--format",
+        "json",
+    )
+    assert run.code == 0, run.out
+    assert f"\nWHERE {expected}\nORDER BY" in run.json["artifacts"][0]["sql"]
+
+
+@pytest.mark.parametrize(
+    ("condition", "expected"),
+    [
+        ("ratio == zero", "(`ratio` >= `zero`) AND (`ratio` <= `zero`)"),
+        ("ratio in (zero,)", "(`ratio` >= `zero`) AND (`ratio` <= `zero`)"),
+        (
+            "not (ratio != zero)",
+            "NOT ((`ratio` < `zero`) OR (`ratio` > `zero`))",
+        ),
+        (
+            "same_value(ratio, zero)",
+            "((`ratio` >= `zero`) AND (`ratio` <= `zero`)) OR "
+            "((`ratio` IS NULL) AND (`zero` IS NULL))",
+        ),
+        ("zero <= ratio <= zero", "(`ratio` >= `zero`) AND (`ratio` <= `zero`)"),
+        ("0.0 <= ratio <= zero", "`ratio` BETWEEN 0.0 AND (`zero` + 0.0)"),
+        ("ratio == word", "`ratio` = `word`"),
+        ("word <= ratio <= word", "`ratio` BETWEEN `word` AND `word`"),
+        ("ratio == ratio2", "`ratio` = `ratio2`"),
+    ],
+)
+@pytest.mark.parametrize("zero", ["0.0", "0", "abs(0.0)", "1 - 1"])
+def test_a_constant_of_a_relation_over_a_source_without_a_shape_can_be_zero(
+    tmp_path: Path, condition: str, expected: str, zero: str
+) -> None:
+    """MySQL merges the relations and finds the constant, of which the file states a type only
+    where it writes it."""
+    run = cli_public.emit_sql(
+        tmp_path,
+        'source t = mysql.table("t")\n'
+        "table below:\n    from t\n    select:\n        id\n        ratio\n"
+        f'        ratio2 = ratio\n        zero = {zero}\n        word = "a"\n'
+        "table middle:\n    from below\n    select:\n        id\n        ratio\n"
+        "        ratio2\n        zero\n        word\n"
+        f"query q:\n    from middle\n    where {condition}\n    select id\n"
+        "    order by id desc\n",
+        "mysql",
+        "--format",
+        "json",
+    )
+    assert run.code == 0, run.out
+    (sql,) = (a["sql"] for a in run.json["artifacts"] if a["name"] == "q")
+    assert f"\nWHERE {expected}\nORDER BY" in sql
 
 
 @pytest.mark.parametrize(
@@ -1115,3 +1405,44 @@ def test_a_char_column_gives_no_answer_out_of_its_index(
         assert char == varchar.replace(plain, plain.replace(read, wrapped))
     else:
         assert char == varchar
+
+
+@pytest.mark.parametrize(
+    ("condition", "value"),
+    [
+        # `created + 0.0` of a DATETIME is 20240101000000, `flag + 0.0` of an ENUM its ordinal.
+        ("created == {}", "20240101"),
+        ("created in ({},)", "20240101"),
+        ("not (created != {})", "20240101"),
+        ("same_value(created, {})", "20240101"),
+        ("same_value(coalesce(created, None), {})", "20240101"),
+        ("{0} <= created <= {0}", "20240101"),
+        ("flag == {}", '"0"'),
+        ("flag in ({},)", '"0"'),
+        ("same_value(flag, {})", '"0"'),
+        ("{0} <= flag <= {0}", '"0"'),
+        ("{0} <= coalesce(flag, None) <= {0}", '"0"'),
+    ],
+)
+def test_no_sum_reads_a_column_that_can_be_a_date_or_an_enum(
+    tmp_path: Path, condition: str, value: str
+) -> None:
+    """The value of a relation below is a number, or a text that reads as one, and says nothing
+    of the column beside it, which a source without a shape leaves open."""
+    run = cli_public.emit_sql(
+        tmp_path,
+        'source t = mysql.table("t")\n'
+        "table below:\n    from t\n    select:\n        id\n        created\n        flag\n"
+        f"        k = {value}\n"
+        f"query q:\n    from below\n    where {condition.format('k')}\n    select id\n"
+        "    order by id desc\n",
+        "mysql",
+        "--format",
+        "json",
+    )
+    assert run.code == 0, run.out
+    (sql,) = (a["sql"] for a in run.json["artifacts"] if a["name"] == "q")
+    where = sql.split("\nWHERE ")[-1].split("\nORDER BY")[0]
+    assert "+" not in where and "`k`" in where
+    # Nor is one looked up in an index by its bits, for it can be a Float too.
+    assert not re.search(r" (=|<=>|<>|IN|BETWEEN) ", where), where

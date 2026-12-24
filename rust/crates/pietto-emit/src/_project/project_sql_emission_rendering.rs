@@ -63,6 +63,8 @@ use pietto_sql::sql::mysql_laterals::{self, COPIES, KEPT_APART, Select};
 pub use pietto_sql::sql::mysql_render::{
     MYSQL_HINT, MYSQL_PINS, MysqlNeeds, mysql_hint, mysql_needs,
 };
+pub use pietto_sql::sql::mysql_zeros::{Kept, ZeroTest, reads_in_order};
+use pietto_sql::sql::mysql_zeros::{Operand, range_test, zero_test};
 use pietto_sql::sql::server_limits::value_spaces;
 
 mod aggregates;
@@ -287,6 +289,12 @@ pub struct _Writer<'a> {
     testing: bool,
     /// Whether a MySQL guard repeats an operand, whose products and quotients then stand bare.
     repeating: bool,
+    /// The answers for which the place at hand keeps a row; whether the statement
+    /// `reads_in_order`, so that a MySQL Float equality takes its `zero_test`; and whether one
+    /// written so far has a test other than its plain one.
+    pub kept: Kept,
+    pub in_order: bool,
+    pub zero_tests: bool,
 }
 
 /// Where a MySQL statement compares two Floats, which says whether it writes `x + 0e0`.
@@ -388,6 +396,9 @@ impl<'a> _Writer<'a> {
             text_sources: false,
             testing: false,
             repeating: false,
+            kept: Kept::Any,
+            in_order: false,
+            zero_tests: false,
         }
     }
 

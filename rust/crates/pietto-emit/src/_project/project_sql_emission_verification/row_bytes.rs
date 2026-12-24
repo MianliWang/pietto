@@ -22,6 +22,7 @@ use crate::_project::project_sql_emission_windows::{
 };
 use pietto_ast::ast_nodes::{AuthoredJoinKind, SetOperationKind, SetOperationQuantifier};
 use pietto_sql::sql::mysql_laterals::COPIES;
+use pietto_sql::sql::mysql_zeros::reads_in_order;
 
 mod aggregates;
 mod calls;
@@ -129,6 +130,8 @@ pub(super) fn verify(
         char_sources: rows::char_sources(family, sources),
         testing: false,
         repeating: false,
+        answer: Kept::Any,
+        in_order: family == "mysql" && reads_in_order(&rendered.sql),
     };
     let (last, ctes) = units.split_last().ok_or("IndexError")?;
     r.names = (ctes.iter().enumerate())
@@ -273,6 +276,10 @@ struct RowBytes<'a> {
     testing: bool,
     /// Whether the test of a MySQL guard is read, in which no product or quotient has its own.
     repeating: bool,
+    /// The answer for which the place at hand keeps a row, and whether a MySQL statement
+    /// `reads_in_order`, where an equality of two Floats is written as its `zero_test` says.
+    answer: Kept,
+    in_order: bool,
 }
 
 impl RowBytes<'_> {
@@ -452,6 +459,7 @@ impl RowBytes<'_> {
     fn unit_select(&mut self, unit: &Unit) -> Check<()> {
         let body = _inline_body(unit).then_some(Tested::Body);
         let outside = self.enter(self.reads_kept(unit), body);
+        let answer = std::mem::replace(&mut self.answer, Kept::Any);
         match unit {
             Unit::Join(u) => self.join_select(u),
             Unit::Result(u) => self.result_select(u),
@@ -460,6 +468,7 @@ impl RowBytes<'_> {
             Unit::Row(u) => self.select(u),
         }?;
         (self.kept_here, self.kept_outside, self.tested) = outside;
+        self.answer = answer;
         if self.stored.contains(unit) {
             let limit = " LIMIT 18446744073709551615";
             self.syn("every_row", &unit_subject(unit)?, limit)?;

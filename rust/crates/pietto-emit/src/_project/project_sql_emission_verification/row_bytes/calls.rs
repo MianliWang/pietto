@@ -120,6 +120,7 @@ impl RowBytes<'_> {
         value: &Arc<SQLOperation>,
         alias: &str,
         start: i64,
+        test: ZeroTest,
     ) -> Check<()> {
         let reference = sub(value.original.original_ref());
         let operands = &value.operands;
@@ -444,6 +445,13 @@ impl RowBytes<'_> {
                         self.syn(between, &reference, &format!(", {left}) = COALESCE("))?;
                         side(self, 1)?;
                         self.syn("scalar_call_close", &reference, &format!(", {right}))"))?;
+                    }
+                    _ if test != ZeroTest::Plain => {
+                        self.syn("scalar_call_open", &reference, "(")?;
+                        self.float_equality(test, "same_value", between, &reference, |r, side| {
+                            r.civil_operand(value, side, alias)
+                        })?;
+                        self.syn("scalar_call_close", &reference, ")")?;
                     }
                     // An index lookup by one column would stand for an equality of the two.
                     _ if !zeroed && beside_equality(self.ast, &self.equated, operands) => {
