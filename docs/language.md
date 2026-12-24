@@ -5183,6 +5183,17 @@ the same with or without `NO_BACKSLASH_ESCAPES` and compares under the
 column's collation as any other literal. Another Text literal stays in single
 quotes with each `'` doubled.
 
+<a id="mysql-texts-of-one-statement"></a>MySQL compares two texts that come from
+no column under the collation of the connection, which for an ordinary client
+ignores case and accents, also where it asks whether two constants or two
+expressions of one statement are the same. The SQL of a single file can
+therefore give other rows where two of its Text literals differ only in case or
+accents, even over columns in `utf8mb4_0900_bin`: MySQL reads `"A" <= a <= "a"`
+as `a = 'A'`, and takes `coalesce(b, "a")` and `coalesce(b, "A")` for one
+`group by` key. Run such a statement over a connection whose collation compares
+code points, `SET NAMES utf8mb4 COLLATE utf8mb4_0900_bin`. Project SQL gives the
+right rows over every connection.
+
 Arithmetic (`+ - * / %` and unary `+`/`-`), `not`, `and`, `or`, comparisons,
 `like`/`not like`, inclusive comparison chains, `in`, the arguments of the scalar functions
 listed below, of the aggregates and of `lag`, `lead`, `first_value`,

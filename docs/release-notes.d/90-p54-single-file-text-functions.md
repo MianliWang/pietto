@@ -19,6 +19,9 @@ relation of a file, which gave PIE-S2345, works too. `check` now refuses such a
 quotient beside a plain field without `group by` (PIE-S2312), as it does the
 aggregate itself.
 
+`check --project` no longer ends in an internal error for a JOIN over a relation
+that computes with two aggregates, such as `max(n) - min(n)`.
+
 Some calls write an operand more than once, so nested ones, such as `lpad` or
 a MySQL `starts_with`, could fill the memory while a file's SQL was written.
 One expression now stops at the 64 MiB that a whole file can have (PIE-B1000).
