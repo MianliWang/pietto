@@ -98,6 +98,18 @@ READINGS = (
             ["COUNT(DISTINCT `x` + 0e0, `id`) AS `n`", "COUNT(DISTINCT `x`) AS `one`"],
             id="count_distinct",
         ),
+        # MySQL reads an exponent as a DOUBLE, so a key over an Int is one.
+        pytest.param(
+            "    let z = id * -0.00001\n    group by z, k\n    select k, n = count()\n",
+            ["GROUP BY\n    `id` * (-1e-05) + 0e0,\n    `k`"],
+            id="group by a number of an exponent",
+        ),
+        pytest.param(
+            "    let z = id * -0.00001\n    select:\n        id\n"
+            "        r = rank() window(partition by z order by k)\n",
+            ["OVER (PARTITION BY (`id` * (-1e-05)) + 0e0 ORDER BY `k` ASC)"],
+            id="partition by a number of an exponent",
+        ),
     ],
 )
 def test_mysql_gives_a_float_key_one_zero(
@@ -113,6 +125,45 @@ def test_mysql_gives_a_float_key_one_zero(
     assert "DISTINCT\n" not in artifact["sql"]
 
 
+@pytest.mark.parametrize(
+    ("value", "double"),
+    [
+        ("pvariance(half)", True),
+        ("min(half)", False),
+        ("lag(half, 1, 0.00001) window(order by id)", True),
+        ("lag(half, 1, 0.5) window(order by id)", False),
+        ("half + None if id > 1 else half", True),
+        ("nullif(0.5, x)", False),
+        ("nullif(half, nullif(0.5, x))", True),
+    ],
+)
+def test_mysql_gives_a_computed_float_key_one_zero_where_it_is_a_double(
+    tmp_path: Path, value: str, double: bool
+) -> None:
+    """The type that MySQL gives a column of a relation decides, not that of PostgreSQL: only
+    a DOUBLE has a -0.0, and a DECIMAL would turn into one."""
+    start = READINGS.removesuffix("query result:\n    from readings\n")
+    groups = "    group by k\n" if value.endswith("(half)") else ""
+    run = cli_public.emit_sql(
+        tmp_path,
+        start + "table a:\n    from readings\n    select id, x, k, half = id * 0.5\n"
+        f"table b:\n    from a\n{groups}    select:\n        k\n        v = {value}\n"
+        "query grouped:\n    from b\n    group by v, k\n    select v, k, n = count()\n"
+        "query counted:\n    from b\n    select n = count_distinct(v, k)\n"
+        "query ranked:\n    from b\n    select r = rank() window(partition by v order by k)\n",
+        "mysql",
+        "--format",
+        "json",
+    )
+    assert run.code == 0, run.json
+    grouped, counted, ranked = (item["sql"] for item in run.json["artifacts"][-3:])
+    key = "`v` + 0e0" if double else "`v`"
+    assert ("ANY_VALUE(`v`) AS `v`" in grouped) == double
+    assert f"GROUP BY\n    {key},\n    `k`" in grouped
+    assert f"COUNT(DISTINCT {key}, `k`)" in counted
+    assert f"PARTITION BY {key} ORDER BY" in ranked
+
+
 LOUD = """table loud:
     from users
     select:
@@ -120,6 +171,12 @@ LOUD = """table loud:
         mail = email
         age
 """
+# An `any` that reads no column of the query around it.
+APART = "any(u.age == 3 for u in users)"
+APART_SQL = (
+    "EXISTS (SELECT 1 FROM `app`.`users` AS `_pietto_value_1` "
+    "WHERE `_pietto_value_1`.`age` = 3)"
+)
 MARKED = """table marked:
     from users
     select:
@@ -671,6 +728,50 @@ def without_copies(sql: str) -> str:
                     "a GROUP BY key and its output",
                     "    from marked\n    let z = nullif(-one, age)\n    group by z\n    select z, n = count()\n",
                     "GROUP BY\n    COALESCE(NULLIF((CAST(0 AS SIGNED) - `one`), `age`))",
+                ),
+                (
+                    "a constant that an any picks",
+                    f"    from marked\n    where nullif(half if {APART} else 2.5, score) is None\n    select age\n",
+                    f"WHERE COALESCE(NULLIF(CAST((CASE WHEN {APART_SQL} THEN `half` ELSE 2.5 END) AS DOUBLE), `score`)) IS NULL",
+                ),
+                (
+                    "a constant that a not any picks",
+                    f"    from marked\n    where nullif(half if not {APART} else 2.5, score) is not None\n    select age\n",
+                    f"WHERE COALESCE(NULLIF(CAST((CASE WHEN (NOT {APART_SQL}) THEN `half` ELSE 2.5 END) AS DOUBLE), `score`)) IS NOT NULL",
+                ),
+                (
+                    "an any that reads another constant",
+                    "    from marked\n    where nullif(half if any(o.score == marked.plain for o in marked) else 2.5, score) is None\n    select age\n",
+                    "WHERE COALESCE(NULLIF(CAST((CASE WHEN EXISTS (SELECT 1 FROM `marked` AS `_pietto_value_1` WHERE "
+                    "(`_pietto_value_1`.`score` + 0.0) = CAST(`marked`.`plain` AS DOUBLE)) THEN `half`",
+                ),
+                (
+                    "a constant that an any picks, in an on",
+                    "    from users\n    let m = marked\n    left join m on users.email == m.email and "
+                    f"nullif(m.half if {APART} else 2.5, m.score) is None\n    select age = users.age\n",
+                    f"AND (COALESCE(NULLIF(CAST((CASE WHEN {APART_SQL} THEN `m`.`half` ELSE 2.5 END) AS DOUBLE), `m`.`score`)) IS NULL)",
+                ),
+                (
+                    "a constant that an any picks, in a condition",
+                    f"    from marked\n    select age, a = 1 if nullif(half if {APART} else 2.5, score) is None else 2\n",
+                    f"CASE WHEN (COALESCE(NULLIF(CAST((CASE WHEN {APART_SQL} THEN `half` ELSE 2.5 END) AS DOUBLE), `score`)) IS NULL) THEN 1",
+                ),
+                (
+                    "a constant that an any picks, in a key",
+                    f"    from marked\n    let z = nullif(half if {APART} else 2.5, score) is None\n"
+                    "    group by z\n    select z, n = count()\n    having n > 1\n",
+                    f"GROUP BY\n    COALESCE(NULLIF(CAST((CASE WHEN {APART_SQL} THEN `half` ELSE 2.5 END) AS DOUBLE), `score`)) IS NULL\n",
+                ),
+                (
+                    "a constant that an any picks, in a qualify",
+                    f"    from marked\n    let known = {APART}\n    select:\n        age\n        r = rank() window(order by age)\n"
+                    "    qualify nullif(half if known else 2.5, score) is None\n",
+                    f"COALESCE(NULLIF(CAST((CASE WHEN {APART_SQL} THEN `__pietto_qualify_0` ELSE 2.5 END) AS DOUBLE), `__pietto_qualify_1`)) IS NULL",
+                ),
+                (
+                    "unchanged: an any that reads the row",
+                    "    from marked\n    where nullif(half if any(u.age == marked.age for u in users) else 2.5, score) is None\n    select age\n",
+                    "`marked`.`age`) THEN `half` ELSE 2.5 END) AS DOUBLE), `score`) IS NULL",
                 ),
                 (
                     "unchanged: a literal of the relation below",
@@ -1476,6 +1577,24 @@ query result:
         (
             "    where any(o.id == a.id and a.x == 0.0 for o in b)\n    select id\n",
             "`a`.`x` = 0.0",
+        ),
+        # A number of an exponent is a DOUBLE, but as a literal alone it is no zero.
+        (
+            "    where any(o.y == a.id * -0.00001 for o in b)\n    select id\n",
+            "`y` + 0.0) = ((`a`.`id` * (-1e-05)) + 0.0)",
+        ),
+        (
+            "    where any(o.id == a.id and a.x == 0.00001 for o in b)\n    select id\n",
+            "`a`.`x` = 1e-05",
+        ),
+        # An `any` before a JOIN is one too, and keeps a DECIMAL that it computes as a DOUBLE.
+        *(
+            (
+                f"    where {test}(o.id * 0.5 == a.x for o in b)\n    let p = b\n"
+                "    inner join p on p.id == a.id\n    select a.id\n",
+                "CAST((`_pietto_any_1`.`id` * 0.5) AS DOUBLE) = (`a`.`x` + 0.0)",
+            )
+            for test in ("any", "not any")
         ),
         # So an Int and a Decimal of that row, but not those of the row that it tests.
         (

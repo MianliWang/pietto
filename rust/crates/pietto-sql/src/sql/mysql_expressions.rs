@@ -34,9 +34,9 @@ use pietto_semantic::semantic::decimal_types::DecimalType;
 
 use crate::sql::decimals;
 use crate::sql::expressions::{
-    _approved_round_scale, _builtin_type_name, _has_builtin_type, _same_value_type,
-    _signed_int_literal, int_value, null_number_operand_sql, one_character_text_literal,
-    render_group_test, totals_float,
+    _approved_round_scale, _builtin_type_name, _has_builtin_type, _is_always_null,
+    _same_value_type, _signed_int_literal, int_value, null_number_operand_sql,
+    one_character_text_literal, render_group_test, totals_float,
 };
 use crate::sql::failures::{
     MYSQL_DATE_RAISE, MYSQL_FLOAT_DIVISION_BY_ZERO, MYSQL_FLOAT_UNDERFLOW,
@@ -241,6 +241,8 @@ thread_local! {
     static FACTS: RefCell<Facts> = RefCell::default();
     /// Whether MySQL may answer a test that stands here from a key or a hash (`reads_keys`).
     static READS_KEYS: Cell<bool> = const { Cell::new(true) };
+    /// Whether the condition being written can be one of a semijoin.
+    static SEMIJOIN: Cell<bool> = const { Cell::new(false) };
 }
 
 /// `render` with `facts` at hand.
@@ -249,6 +251,14 @@ pub fn with_facts<T>(facts: &mut Facts, render: impl FnOnce() -> T) -> T {
     swap();
     let rendered = render();
     swap();
+    rendered
+}
+
+/// `render` in the condition of an existence test.
+pub fn with_semijoin<T>(render: impl FnOnce() -> T) -> T {
+    let before = SEMIJOIN.replace(true);
+    let rendered = render();
+    SEMIJOIN.set(before);
     rendered
 }
 
@@ -484,7 +494,7 @@ fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String
                 }
             };
             let predicate = compared_existence(&exists.predicate, false, ConditionOf::Any);
-            let predicate = _render_mysql_expression(&predicate, false)?;
+            let predicate = with_semijoin(|| _render_mysql_expression(&predicate, false))?;
             return Ok(format!(
                 "EXISTS (SELECT 1 FROM {} AS {} WHERE {predicate})",
                 quote_qualified_identifier(&parts)?,
@@ -778,6 +788,16 @@ pub(crate) fn tested(
     let form = (operands[1..].iter())
         .map(|beside| pair(test, operands[0], beside))
         .find(|form| *form != PairTest::Plain);
+    // MySQL stores the rows of a semijoin by what an equality compares, computed in place too, and
+    // finds no DECIMAL by a DOUBLE that equals it past 2^53. `NOT (a <> b)` is an equality to it.
+    let is_row =
+        |operand: &&ExpressionIR| !is_literal(operand) && !is_computed_once(operand, &|_| false);
+    let is_double = |operand: &&ExpressionIR| compared(operand) == Some(Operand::Double);
+    let mixed = || operands.iter().any(is_double) && !operands.iter().all(is_double);
+    let form = form.or_else(|| {
+        let stored = reads_keys && SEMIJOIN.get() && matches!(test, "==" | "!=");
+        (stored && operands.iter().all(is_row) && mixed()).then_some(PairTest::Double)
+    });
     // The copies of the operands that the forms below write.
     let copies = match form {
         Some(PairTest::Bounds) if reads_keys => 3 - usize::from(test == "!="),
@@ -928,7 +948,7 @@ fn column(expression: &ExpressionIR) -> Option<(Option<&SymbolId>, &str)> {
     }
 }
 
-fn is_literal(expression: &ExpressionIR) -> bool {
+pub fn is_literal(expression: &ExpressionIR) -> bool {
     literal_value(expression).is_some() || number_literal(expression).is_some()
 }
 
@@ -2225,11 +2245,17 @@ pub fn is_computed_once(
     expression: &ExpressionIR,
     constant: &dyn Fn(&ExpressionIR) -> bool,
 ) -> bool {
+    let mut own = Vec::new();
     !matches!(expression, ExpressionIR::LiteralIR(_))
         && (_ir_nodes(vec![expression.clone()]).iter()).all(|node| match node {
+            // An `any` reads its own rows once: only a column outside it can change its answer.
+            ExpressionIR::ExistsIR(any) => {
+                own.push(any.binding.clone());
+                true
+            }
+            ExpressionIR::AnyFieldIR(field) if own.contains(&field.binding) => true,
             ExpressionIR::FieldRefIR(_) | ExpressionIR::AnyFieldIR(_) => constant(node),
-            ExpressionIR::ExistsIR(_)
-            | ExpressionIR::AggregateCallIR(_)
+            ExpressionIR::AggregateCallIR(_)
             | ExpressionIR::AggregateWindowCallIR(_)
             | ExpressionIR::WindowCallIR(_) => false,
             _ => true,
@@ -2352,11 +2378,18 @@ pub fn is_mysql_double(expression: &ExpressionIR) -> bool {
 /// 8.4 keeps -0.0 apart from 0.0 in some of its temporary tables, beside a wide key and in the
 /// MEMORY engine; the sum is 0.0 for both. A COUNT(DISTINCT a) alone never told them apart.
 pub fn canonical_key(key: &ExpressionIR, sql: String) -> String {
-    if is_mysql_double(key) {
+    if is_double_key(key) {
         format!("{sql} + 0e0")
     } else {
         sql
     }
+}
+
+/// native: whether MySQL holds a Float key as a DOUBLE, which it also does over a literal that is
+/// written with an exponent. PostgreSQL reads that literal as numeric, so `is_mysql_double`, which
+/// `round` asks about both targets, does not count it.
+pub fn is_double_key(key: &ExpressionIR) -> bool {
+    _is_mysql_double(key, false, &mut HashMap::new())
 }
 
 /// py: `sql/mysql_expressions.py:1220`: `is_mysql_double`, recording each node it decides in
@@ -2403,18 +2436,14 @@ fn _mysql_double_parts(expression: &ExpressionIR, both: bool) -> Result<bool, Ve
     if !is_builtin(expression, "Float") {
         return Ok(false);
     }
+    // A NULL of another type that `_number_operand` casts, beside a Float.
+    let cast = |part: &ExpressionIR| {
+        !both
+            && matches!(_builtin_type_name(part), Some("Int" | "Decimal"))
+            && _is_always_null(part)
+    };
     match expression {
-        // Numeric in PostgreSQL only: MySQL adds up DOUBLEs and reads an exponent as one.
-        ExpressionIR::AggregateCallIR(call)
-            if !both && totals_float(&call.function, &call.arguments) =>
-        {
-            Ok(true)
-        }
-        ExpressionIR::AggregateWindowCallIR(call)
-            if !both && totals_float(&call.function, &call.arguments) =>
-        {
-            Ok(true)
-        }
+        // Numeric in PostgreSQL only: MySQL reads an exponent as a DOUBLE.
         ExpressionIR::LiteralIR(literal) if !both => {
             Ok(render_literal(&literal.value).is_ok_and(|sql| sql.contains('e')))
         }
@@ -2424,33 +2453,66 @@ fn _mysql_double_parts(expression: &ExpressionIR, both: bool) -> Result<bool, Ve
             Some(Operand::Decimal(_))
         )),
         ExpressionIR::CastIR(_) => Ok(true),
-        ExpressionIR::UnaryIR(unary) => Err(vec![unary.operand.clone()]),
-        ExpressionIR::BinaryIR(binary) => Err(vec![binary.left.clone(), binary.right.clone()]),
-        ExpressionIR::ConditionalIR(conditional) => Err(vec![
-            conditional.when_true.clone(),
-            conditional.when_false.clone(),
-        ]),
+        ExpressionIR::UnaryIR(_) | ExpressionIR::BinaryIR(_) => {
+            // MySQL computes arithmetic on a NULL as a DOUBLE, whether `_number_operand` casts the
+            // NULL or not.
+            let null = |operand: &&ExpressionIR| match operand {
+                // A part that finds its own NULL.
+                ExpressionIR::UnaryIR(_) | ExpressionIR::BinaryIR(_)
+                    if is_builtin(operand, "Float") =>
+                {
+                    false
+                }
+                _ => _is_always_null(operand),
+            };
+            let operands = expression.expression_fields();
+            if !both && operands.iter().any(null) {
+                return Ok(true);
+            }
+            Err(operands.into_iter().cloned().collect())
+        }
+        ExpressionIR::ConditionalIR(conditional) => {
+            let branches = [&conditional.when_true, &conditional.when_false];
+            if branches.into_iter().any(cast) {
+                return Ok(true);
+            }
+            Err(branches.map(Clone::clone).to_vec())
+        }
         ExpressionIR::CallIR(call)
             if matches!(call.callee.as_str(), "abs" | "coalesce" | "round") =>
         {
+            if call.arguments.iter().any(cast) {
+                return Ok(true);
+            }
             Err(call.arguments.clone())
         }
         ExpressionIR::CallIR(call) if call.callee == "nullif" => {
-            // Beside a number that is a DOUBLE on MySQL only, the first one keeps its type.
-            if both || call.arguments.get(1).is_some_and(is_mysql_double) {
-                Err(call.arguments.clone())
-            } else {
-                Err(call.arguments.iter().take(1).cloned().collect())
+            // MySQL gives the type of the first one, as it is written (`compares_as_double`).
+            let first = call.arguments.first();
+            if first.is_some_and(cast) {
+                return Ok(true);
             }
+            let kept =
+                first.is_some_and(|first| is_literal(first) || is_computed_once(first, &|_| false));
+            if both {
+                return Err(call.arguments.clone());
+            }
+            if !kept && call.arguments.get(1).is_some_and(is_mysql_double) {
+                return Ok(true);
+            }
+            Err(first.into_iter().cloned().collect())
         }
         ExpressionIR::AggregateCallIR(_) | ExpressionIR::AggregateWindowCallIR(_) => {
-            let arguments = match expression {
-                ExpressionIR::AggregateCallIR(call) => &call.arguments,
-                ExpressionIR::AggregateWindowCallIR(call) => &call.arguments,
+            let (function, arguments) = match expression {
+                ExpressionIR::AggregateCallIR(call) => (&call.function, &call.arguments),
+                ExpressionIR::AggregateWindowCallIR(call) => (&call.function, &call.arguments),
                 _ => unreachable!(),
             };
+            // Numeric in PostgreSQL only: MySQL computes a total or a spread as a DOUBLE.
+            let computed =
+                totals_float(function, arguments) || lookup(_SPREAD_AGGREGATES, function).is_some();
             // Both targets read the Int of an avg as a DOUBLE.
-            if arguments.iter().any(|part| is_builtin(part, "Int")) {
+            if !both && computed || arguments.iter().any(|part| is_builtin(part, "Int")) {
                 return Ok(true);
             }
             Err(arguments.clone())
@@ -2459,7 +2521,8 @@ fn _mysql_double_parts(expression: &ExpressionIR, both: bool) -> Result<bool, Ve
             if matches!(call.identity.name.as_str(), "percent_rank" | "cume_dist") {
                 return Ok(true);
             }
-            Err(call.arguments.iter().take(1).cloned().collect())
+            // The default of a lag or lead is one of its values.
+            Err(call.arguments.clone())
         }
         _ => Ok(false),
     }

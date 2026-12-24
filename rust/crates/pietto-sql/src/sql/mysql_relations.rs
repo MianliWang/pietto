@@ -26,7 +26,7 @@ use crate::sql::joins::{
 use crate::sql::mysql_ctes::{Ctes, map_fields};
 use crate::sql::mysql_expressions::{
     _is_integer_division, canonical_key, has_inexact_float_arithmetic, hold_numbers, hold_times,
-    is_mysql_double, mysql_float_fields, mysql_rounded_float_fields, output_sql,
+    is_double_key, is_mysql_double, mysql_float_fields, mysql_rounded_float_fields, output_sql,
     render_mysql_aggregate_window_call, render_mysql_expression, render_mysql_window_call,
     render_mysql_window_components, types_times, with_reader,
 };
@@ -668,11 +668,11 @@ fn read_group_keys(relation: &Arc<RelationIR>, emission: &MySqlEmission) -> Arc<
     let is_key = |field: &Arc<FieldRefIR>| {
         (relation.group_keys.iter()).any(|key| {
             matches!(key, ExpressionIR::FieldRefIR(known) if known.field == field.field)
-                && !is_mysql_double(key)
+                && !is_double_key(key)
         })
     };
     let keys: Vec<&ExpressionIR> = (relation.group_keys.iter())
-        .filter(|key| is_mysql_double(key) || !_field_refs(&[key]).iter().all(is_key))
+        .filter(|key| is_double_key(key) || !_field_refs(&[key]).iter().all(is_key))
         .collect();
     let having = (relation.result_predicate.as_ref())
         .map(|item| read_keys(&item.expression, &keys, true))
@@ -696,7 +696,7 @@ fn read_group_keys(relation: &Arc<RelationIR>, emission: &MySqlEmission) -> Arc<
         source_order(vec![key.clone()]).any(|item| matches!(item, ExpressionIR::ExistsIR(_)))
     };
     let item = |expression: &ExpressionIR| {
-        if keys.contains(&expression) && !has_any(expression) && !is_mysql_double(expression) {
+        if keys.contains(&expression) && !has_any(expression) && !is_double_key(expression) {
             expression.clone()
         } else {
             read_keys(expression, &keys, false)
@@ -762,7 +762,7 @@ fn read_keys(expression: &ExpressionIR, keys: &[&ExpressionIR], having: bool) ->
         _ => *key == expression,
     });
     if is_key {
-        let shown = !having && is_mysql_double(expression);
+        let shown = !having && is_double_key(expression);
         return ExpressionIR::AggregateCallIR(Arc::new(AggregateCallIR {
             span: expression.span().clone(),
             value_type: expression.value_type().clone(),

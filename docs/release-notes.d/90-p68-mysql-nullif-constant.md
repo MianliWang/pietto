@@ -18,3 +18,8 @@ that reads it and finds the constant again. So with `k = -1.5` in such a table,
 `k = -1.5` or `k = 1.5` also `nullif(k + 1.0, ratio)`. This holds through
 several tables and in an `any`, such as
 `any(nullif(r.k, r.ratio) is None for r in rates)`.
+
+MySQL also computes an `any` once that reads no column of the query around it, or
+only such constants. The first value of
+`nullif(k if any(r.id == 3 for r in rates) else 2.5, ratio)` is therefore a constant
+too, and is written in the same form.

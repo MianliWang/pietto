@@ -11,6 +11,7 @@ use pietto_ir::ir::model::{
 };
 
 use crate::sql::expressions::{refuse_text_null_condition, render_expression_sql};
+use crate::sql::mysql_expressions::with_semijoin;
 use crate::sql::render::{SqlError, SqlResultOf, quote_identifier, value_error};
 
 /// py: `sql/joins.py:28`
@@ -134,12 +135,12 @@ pub fn render_join_sql(
             } else if target.native_full {
                 (target.render)(condition)?
             } else {
-                let of = if _exists_keyword(kind).is_none() {
-                    ConditionOf::Statement
+                let render = |of| (target.render)(&compared_existence(condition, outer && on, of));
+                if _exists_keyword(kind).is_none() {
+                    render(ConditionOf::Statement)?
                 } else {
-                    ConditionOf::Rerun
-                };
-                (target.render)(&compared_existence(condition, outer && on, of))?
+                    with_semijoin(|| render(ConditionOf::Rerun))?
+                }
             });
         }
         let joined = &inputs[join.target_input as usize];

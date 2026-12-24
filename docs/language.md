@@ -1534,8 +1534,8 @@ a range too, because a constant can be `-0.0`. A single file also compares a
 Float with an Int or a Decimal column, which it
 [casts to DOUBLE](#mysql-comparisons-of-two-types), and adds zero to the Float
 alone: in an `any(...)` also to a constant such as `-Float(0)` beside such a column
-of the row outside. A DECIMAL has no `-0.0`, so a Float literal, which a single
-file writes as one, takes no zero, nor does a Float that MySQL computes as one.
+of the row outside. A DECIMAL has no `-0.0`, so a Float that MySQL computes as
+one takes no zero, nor does a Float literal, as a single file writes `0.0` as one.
 MySQL makes no semijoin table with such a literal as the key of a Float, so in an
 `any(...)` of a single file the row outside keeps its column where it is compared
 with literals alone, unless MySQL stores that row's relation.
@@ -5722,12 +5722,20 @@ that are one `DOUBLE` in more than one way.
 | `Any` and `Any`, `Int`, `Decimal`, `Date`, `Timestamp` or a `Text` literal that starts as a number or a time and is not one of digits and `-` alone, such as `"2024-01-31 10:00:00"` | `a = b AND COALESCE(a = b)` | `COALESCE(a <> b)` |
 
 A `Float` counts here as what MySQL computes. A `Float` field is a DOUBLE, and so
-is a value computed from one, a `nullif` with one, a `Float(...)` cast, an `avg`
-of an `Int`, a `sum` or `avg` of a `Float` and a value computed with a literal
-below 0.0001 or from 10000000000000000.0 on, which MySQL reads as a DOUBLE. A `Float` that a table
-computes from other numbers, such as `amount = cents * 0.01` or `rate = 0.1`, is a
-DECIMAL, as it is `numeric` in PostgreSQL: it follows the first row beside an
-`Int`, a `Decimal` or another such `Float`, and is itself cast beside a DOUBLE.
+is a value computed from one, a `Float(...)` cast, an `avg` of an `Int`, a `sum`,
+`avg`, `stddev`, `pstdev`, `variance` or `pvariance` of a `Float`, arithmetic on
+`None`, a `lag` or `lead` whose default is one, and a value computed with a literal
+whose size, without its sign, is below 0.0001 or from 10000000000000000.0 on, `0.0`
+excepted, which MySQL reads as a DOUBLE. A `Float` that a table computes from other
+numbers, such as `amount = cents * 0.01` or `rate = 0.1`, or a `min` or `max` of such
+a `Float`, is a DECIMAL, as it is `numeric` in PostgreSQL: it follows the first row
+beside an `Int`, a `Decimal` or another such `Float`, and is itself cast beside a
+DOUBLE. One that the test computes in place, as in `cents * 0.01 == price`, takes
+that cast only where an `any(...)` tests it with `==`, `!=` or an `in` or `not in` of
+one value: MySQL can store the rows by it, also for `not (a != b)`, an equality to it.
+A `nullif` has the type of its first value, which is cast to DOUBLE where it
+reads a column and the second value is a `Float` field or computed from one. The
+[`Float` keys](#mysql-float-keys) follow the same types.
 
 An `in` or `not in` of one option and a chain whose two bounds are written
 alike follow the same rows, since MySQL reads them as `=` or `<>`, and so does
@@ -6602,7 +6610,9 @@ form, as it casts both values to one type. MySQL
 [merges a table](#relations-of-a-file-on-mysql) without groups, a limit or
 windows into the query that reads it, so its column `k = -1.5` is such a
 constant there too, also through further tables and in an `any`: `nullif(k, x)`
-gets the form, and so does `nullif(k + 1.0, x)`, also for `k = 1.5`.
+gets the form, and so does `nullif(k + 1.0, x)`, also for `k = 1.5`. An `any` that
+reads no other column of the query is computed once as well, so
+`nullif(k if any(r.id == 3 for r in rates) else 2.5, x)` gets the form too.
 
 `in`/`not in`, `not`,
 conditional expressions, `like`/`not like` with `ESCAPE '!'`, and inclusive comparison chains

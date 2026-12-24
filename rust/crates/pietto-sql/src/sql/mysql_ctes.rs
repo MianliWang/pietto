@@ -28,8 +28,8 @@ use pietto_ir::ir::model::{
 use crate::sql::expressions::_builtin_type_name;
 use crate::sql::joins::{_exists_keyword, ConditionOf, full_join_key, joined_tests, rowless};
 use crate::sql::mysql_expressions::{
-    _FUNCTION_ARITIES, is_choice, is_computed_once, is_mysql_double, render_mysql_expression,
-    with_reader,
+    _FUNCTION_ARITIES, is_choice, is_computed_once, is_double_key, is_literal,
+    render_mysql_expression, with_reader,
 };
 use crate::sql::mysql_laterals::{Select, kept_apart};
 use crate::sql::mysql_relations::{_join_aliases, _relation_input_sql};
@@ -1255,8 +1255,10 @@ impl Reader<'_> {
             ExpressionIR::FieldRefIR(_) | ExpressionIR::AnyFieldIR(_) => {
                 matches!(constant(first), Some((_, false)))
             }
+            // `render_mysql_expression` does it for one that reads no column.
             _ => {
-                reads_column(first) && is_computed_once(first, &|column| constant(column).is_some())
+                !is_computed_once(first, &|_| false)
+                    && is_computed_once(first, &|column| constant(column).is_some())
             }
         };
         (computed && is_type(&call.value_type, &["Int", "Float"])).then(|| {
@@ -1462,7 +1464,7 @@ impl Reader<'_> {
         let partitions = (windows.iter())
             .flat_map(|window| &window_spec_of(window).partition_by)
             .map(|key| self.named(key))
-            .filter(|key| is_mysql_double(key));
+            .filter(|key| is_double_key(key));
         let keys: Vec<_> = relation.group_keys.iter().chain(partitions).collect();
         self.alike(&keys, &mut kept);
         if relation.qualify.is_none() {
@@ -2104,7 +2106,7 @@ fn is_single(relation: &RelationIR) -> bool {
 /// BY, which gives the Float one zero.
 fn grouped_distinct(relation: &Arc<RelationIR>) -> Arc<RelationIR> {
     let outputs = || relation.projections.iter().map(|item| &item.expression);
-    if relation.distinct.is_none() || !outputs().any(is_mysql_double) {
+    if relation.distinct.is_none() || !outputs().any(is_double_key) {
         return relation.clone();
     }
     let mut grouped = (**relation).clone();
@@ -2480,6 +2482,7 @@ fn zeros_apart(
         return apart;
     }
     let outside = |item: &&ExpressionIR| own.is_some_and(|own| own.reads_outside(item));
+    let double = has_two_zeros;
     let over_stored = |item: &ExpressionIR| {
         over_stored || matches!(own, Some(Own::Any(_, true))) && outside(&item)
     };
@@ -2487,10 +2490,8 @@ fn zeros_apart(
     // it looks the row outside up by any DOUBLE, a constant -0.0 among them, but no DOUBLE by a
     // DECIMAL, as which it reads a literal.
     let equal = |values: &[&ExpressionIR]| {
-        let floats: Vec<_> = (values.iter())
-            .filter(|item| is_mysql_double(item))
-            .collect();
-        let beside = |item: &&ExpressionIR| floats.len() > usize::from(is_mysql_double(item));
+        let floats: Vec<_> = (values.iter()).filter(|item| double(item)).collect();
+        let beside = |item: &&ExpressionIR| floats.len() > usize::from(double(item));
         floats.iter().any(|item| reads_column(item))
             && (values.iter().any(|item| over_stored(item))
                 || values.iter().filter(|item| reads_column(item)).count() > 1)
@@ -2522,12 +2523,18 @@ fn zeros_apart(
         return apart;
     }
     apart.map_expression_fields(|item| {
-        if is_mysql_double(item) {
+        if double(item) {
             canonical_zero(item)
         } else {
             item.clone()
         }
     })
+}
+
+/// Whether MySQL can keep -0.0 for a number: it holds it as a DOUBLE. One that is written as a
+/// number can be no zero but `0.0`, which MySQL reads as a DECIMAL.
+fn has_two_zeros(value: &ExpressionIR) -> bool {
+    !is_literal(value) && is_double_key(value)
 }
 
 /// An expression with each equality of a Float in it written as its `zero_test`.
@@ -2590,7 +2597,7 @@ fn zero_tests(
     let sides = [left, right, upper];
     if !untyped
         && sides.iter().any(|item| is_zero_sum(item))
-        && (sides.iter()).all(|item| is_zero_sum(item) || !is_mysql_double(item))
+        && (sides.iter()).all(|item| is_zero_sum(item) || !has_two_zeros(item))
     {
         return apart;
     }

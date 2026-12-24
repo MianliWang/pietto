@@ -35,6 +35,8 @@ SHAPE = (
     'source t: T = mysql.table("t")\n'
 )
 
+_SPREADS = ("stddev", "variance", "pvariance", "pstdev")
+
 # Every letter whose upper-case pair is longer in UTF-8 under MySQL's 0900 collations.
 UPPER_CUTS = "ȿɀɐɑɒɜɡɥɦɪɫɬɱɽʇʝʞ"
 
@@ -250,6 +252,12 @@ def test_contains_searches_a_literal_under_the_collation_of_the_column(
         (
             'nullif(len("ab"), count) is not None',
             "COALESCE(NULLIF(CHAR_LENGTH('ab'), `count`)) IS NOT NULL",
+        ),
+        # So is an `any` that reads no column of the row.
+        (
+            "nullif(-1.5 if any(r.id == 3 for r in t) else 2.5, ratio) is None",
+            "COALESCE(NULLIF((CASE WHEN EXISTS (SELECT 1 FROM `t` AS `_pietto_value_1` WHERE "
+            "`_pietto_value_1`.`id` = 3) THEN (-1.5) ELSE 2.5 END), `ratio`)) IS NULL",
         ),
         # A literal, a value of the row and a value that is no number need no COALESCE.
         ("nullif(1.5, ratio) is None", "NULLIF(1.5, `ratio`) IS NULL"),
@@ -718,6 +726,33 @@ _HALF = "2024-01-31 23:59:59.5"
             "(1 if age == ratio else 0) == 1",
             "(CASE WHEN (CAST(`age` AS DOUBLE) = `ratio`) THEN 1 ELSE 0 END) = 1",
         ),
+        # In a semijoin a DECIMAL Float is a key where it is computed in place, too.
+        (
+            "any(r.age * 0.5 == t.ratio for r in t)",
+            "EXISTS (SELECT 1 FROM `t` AS `_pietto_value_1` WHERE "
+            "CAST((`_pietto_value_1`.`age` * 0.5) AS DOUBLE) = (`t`.`ratio` + 0.0))",
+        ),
+        (
+            "any(r.id == 1 and t.ratio in (r.age * 0.5,) for r in t)",
+            "EXISTS (SELECT 1 FROM `t` AS `_pietto_value_1` WHERE (`_pietto_value_1`.`id` = 1)"
+            " AND ((`t`.`ratio` + 0.0) IN (CAST((`_pietto_value_1`.`age` * 0.5) AS DOUBLE))))",
+        ),
+        # NOT makes an equality of these, so `!=` is cast wherever it stands in an `any`.
+        (
+            "any(not (r.age * 0.5 != t.ratio) for r in t)",
+            "EXISTS (SELECT 1 FROM `t` AS `_pietto_value_1` WHERE NOT "
+            "(CAST((`_pietto_value_1`.`age` * 0.5) AS DOUBLE) <> (`t`.`ratio` + 0.0)))",
+        ),
+        (
+            "any(not (t.ratio not in (r.age * 0.5,)) for r in t)",
+            "EXISTS (SELECT 1 FROM `t` AS `_pietto_value_1` WHERE NOT "
+            "((`t`.`ratio` + 0.0) NOT IN (CAST((`_pietto_value_1`.`age` * 0.5) AS DOUBLE))))",
+        ),
+        (
+            "any(r.age * 0.5 != t.ratio for r in t)",
+            "EXISTS (SELECT 1 FROM `t` AS `_pietto_value_1` WHERE "
+            "CAST((`_pietto_value_1`.`age` * 0.5) AS DOUBLE) <> (`t`.`ratio` + 0.0))",
+        ),
     ],
 )
 def test_two_types_are_compared_where_a_key_cannot_round_them(
@@ -771,6 +806,29 @@ def test_two_types_are_compared_where_a_key_cannot_round_them(
         ),
         ("coalesce(at != ts, False)", "COALESCE((`at` <> `ts`), FALSE)"),
         ("(code == cost) == (age > 1)", "(`code` = `cost`) = (`age` > 1)"),
+        # A semijoin stores its rows by no range, by no constant and by no test in a value.
+        *(
+            (
+                f"any({test} for r in t)",
+                f"EXISTS (SELECT 1 FROM `t` AS `_pietto_value_1` WHERE {sql})",
+            )
+            for test, sql in (
+                (
+                    "r.age * 0.5 <= t.ratio",
+                    "(`_pietto_value_1`.`age` * 0.5) <= `t`.`ratio`",
+                ),
+                (
+                    "r.id == t.id and r.ratio == 0.5 + 0.5",
+                    "(`_pietto_value_1`.`id` = `t`.`id`)"
+                    " AND (`_pietto_value_1`.`ratio` = (0.5 + 0.5))",
+                ),
+                (
+                    "(1 if r.age * 0.5 == t.ratio else 0) == 1",
+                    "(CASE WHEN ((`_pietto_value_1`.`age` * 0.5) = (`t`.`ratio` + 0.0)) "
+                    "THEN 1 ELSE 0 END) = 1",
+                ),
+            )
+        ),
     ],
 )
 def test_a_pair_that_no_key_rounds_keeps_its_one_test(
@@ -1040,6 +1098,66 @@ def test_a_float_output_is_compared_as_the_number_that_mysql_computes(
     )
     assert run.code == 0, run.out
     assert expected in run.json["artifacts"][-1]["sql"]
+
+
+@pytest.mark.parametrize(
+    ("value", "double"),
+    [
+        *((f"{name}(half)", False) for name in ("min", "max")),
+        *((f"{name}(half)", True) for name in ("sum", "avg", *_SPREADS)),
+        ("min(half) window(partition by age)", False),
+        ("first_value(half) window(order by id)", False),
+        ("nth_value(half, 2) window(order by id)", False),
+        ("lag(half) window(order by id)", False),
+        ("lag(half, 1, 0.5) window(order by id)", False),
+        ("lead(half, 1, None) window(order by id)", False),
+        # MySQL gives a lag or lead the type of both its values.
+        ("lag(half, 1, 0.00001) window(order by id)", True),
+        ("lead(half, 1, 10000000000000000.0) window(order by id)", True),
+        ("lag(half, 1, ratio) window(order by id)", True),
+        ("lag(ratio, 1, half) window(order by id)", True),
+        # Arithmetic on a NULL is a DOUBLE, and so is a NULL that Pietto casts to one.
+        ("half + None", True),
+        ("-(None - half)", True),
+        ("half * (age + None)", True),
+        ("coalesce(half, age + None)", True),
+        ("half if age > 1 else age + None", True),
+        ("half if age > 1 else None", False),
+        ("coalesce(half, None, half)", False),
+        # A nullif has the type of its first value, and a constant stays as it is written.
+        ("nullif(half, ratio)", True),
+        ("nullif(0.5, ratio)", False),
+        ("nullif(0.5 + 0.5, ratio)", False),
+        ("nullif(0.00001, ratio)", True),
+        # Such a constant beside a DOUBLE is one to PostgreSQL, so a column is cast beside it.
+        ("nullif(half, nullif(0.5, ratio))", True),
+        ("nullif(half, abs(coalesce(nullif(0.5, ratio), 1.5)))", True),
+        ("nullif(0.5, nullif(0.5, ratio))", False),
+        ("nullif(half, nullif(0.5, 1.5))", False),
+    ],
+)
+def test_a_float_column_is_read_as_the_type_that_mysql_gives_it(
+    value: str, double: bool, tmp_path: Path
+) -> None:
+    """An Int beside a DOUBLE column needs its cast: MySQL finds another row by a rounded key
+    without it. Beside a DECIMAL column the cast would round the Int."""
+    grouped = value.endswith("(half)")
+    groups = "    group by:\n        count\n" if grouped else ""
+    run = cli_public.emit_sql(
+        tmp_path,
+        SHAPE
+        + "table a:\n    from t\n    select:\n        id\n        age\n        count\n"
+        + "        ratio\n        half = age * 0.5\n"
+        + f"table b:\n    from a\n{groups}    select:\n        count\n        k = {value}\n"
+        + "table c:\n    from b\n    select:\n        count\n        k\n"
+        + "query q:\n    from c\n    where k >= count\n    select:\n        count\n",
+        "mysql",
+        "--format",
+        "json",
+    )
+    assert run.code == 0, run.out
+    beside = "CAST(`count` AS DOUBLE)" if double else "`count`"
+    assert run.json["artifacts"][-1]["sql"].endswith(f"\nWHERE `k` >= {beside}")
 
 
 @pytest.mark.parametrize("beside", ["cost", "ratio", "code"])
