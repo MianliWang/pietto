@@ -21,7 +21,6 @@ use arrow_array::types::{
 };
 use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchOptions, make_array, new_empty_array};
 use arrow_data::ArrayData;
-use arrow_data::transform::MutableArrayData;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 
 use crate::execution::_access::{CallerTable, DuckDBArrowInput, ExecutionLimits};
@@ -409,15 +408,12 @@ pub fn _copy(column: &[ArrayRef], data_type: &DataType) -> Result<ArrayRef, Box<
     } else {
         let chunks: Vec<ArrayData> = column.iter().map(|chunk| chunk.to_data()).collect();
         let rows = chunks.iter().map(ArrayData::len).sum();
-        let mut copy = MutableArrayData::new(chunks.iter().collect(), false, rows);
+        // No memory for the copy, or an offset overflow, which the byte limit keeps away.
+        let failed = |_| Box::new(Raised::new(EXECUTION_ERROR, "DUCKDB_ARROW_CAPTURE_COPY"));
+        let mut copy =
+            duckdb_result::copy_of(chunks.iter().collect(), false, rows).map_err(failed)?;
         for (index, chunk) in chunks.iter().enumerate() {
-            // An offset overflow is PyArrow's `ArrowInvalid` (the byte limit keeps it away).
-            copy.try_extend(index, 0, chunk.len()).map_err(|error| {
-                Box::new(Raised::new(
-                    ("pyarrow.lib", "ArrowInvalid"),
-                    &error.to_string(),
-                ))
-            })?;
+            copy.try_extend(index, 0, chunk.len()).map_err(failed)?;
         }
         make_array(copy.freeze())
     };

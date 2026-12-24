@@ -5651,16 +5651,13 @@ pub fn derive_compiled_semantics(
                         Err(value_type) => value_type,
                     };
                     if candidate.kind == ValueTypeKind::Known {
-                        resolved.push(Arc::clone(&candidate.resolved_type));
+                        resolved.push(candidate);
                     }
                 }
-                let Some(first) = resolved.first() else {
+                let Some(common) = _common_type(&resolved) else {
                     return _compiled_fail("COMPILED_NULL_CONTEXT");
                 };
-                if resolved[1..].iter().any(|item| item != first) {
-                    return _compiled_fail("COMPILED_NULL_CONTEXT");
-                }
-                typed = _retyped(first, EffectiveNullability::Nullable);
+                typed = _retyped(common, EffectiveNullability::Nullable);
                 origin = "literal".to_owned();
                 realized = physical_required.then(|| {
                     let typed_null: crate::ports::RealizationDict = [(
@@ -7553,17 +7550,13 @@ pub fn verify_compiled_semantics(
                         Err(value_type) => value_type,
                     };
                     if candidate.kind == ValueTypeKind::Known {
-                        resolved.push(Arc::clone(&candidate.resolved_type));
+                        resolved.push(candidate);
                     }
                 }
-                let Some(first) = resolved.first() else {
+                let Some(common) = _common_type(&resolved) else {
                     return _compiled_fail("COMPILED_SEMANTIC_NULL");
                 };
-                need(
-                    resolved[1..].iter().all(|item| item == first),
-                    "SEMANTIC_NULL",
-                )?;
-                typed = _retyped(first, EffectiveNullability::Nullable);
+                typed = _retyped(common, EffectiveNullability::Nullable);
                 origin = "literal".to_owned();
                 realization = physical_required.then(|| {
                     let typed_null = _str_dict(&[("kind", "typed_null")]);

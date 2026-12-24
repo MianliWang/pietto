@@ -18,8 +18,11 @@ a type alias, 19 for an `Int`, a count and an `Int` `/`, those that MySQL
 gives `+`, `-`, `*`, `coalesce`, a conditional, `abs`, `nullif`, `round`,
 `lag`, `lead`, `first_value`, `last_value` and `nth_value`, those of the
 narrower side for `%`, and for a column of another relation those of the
-expression that writes it. A sum or average of a value of any other kind is
-refused too. A bare `Decimal` declares no digits and adds none, so a sum or
+expression that writes it. A computed `Decimal` counts no more than the digits
+of its type, at most 38 unless a wider field gives more, since its SQL fails
+for a value past it: `sum(price * (1 - discount) * (1 + tax))` over
+`Decimal(15, 2)` fields is emitted. A sum or average of a value of any other
+kind is refused too. A bare `Decimal` declares no digits and adds none, so a sum or
 average of a value that reads one, such as `coalesce(plain, a)`, keeps its
 SQL unless the rest of the value already passes these limits, as it does
 for a `Decimal(60, 0)` field `a`; MySQL can still clamp the SQL it keeps

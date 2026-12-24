@@ -20,7 +20,8 @@ query labels:
 
 You no longer write a `let` for the calculated text. MySQL computes it once.
 A `BIGINT` width, which a PostgreSQL project takes, is still refused, now with
-PIE-B1002 `lpad_width_out_of_range` in place of PIE-B1003.
+PIE-B1002 `lpad_width_out_of_range` in place of PIE-B1003. So is a width that no
+value of its header parameter brings into the range, such as `width + w`.
 
 MySQL's own `LPAD` returns NULL when the result is larger than the server
 accepts, from 16,777,217 characters at the default setting. That turned a bad

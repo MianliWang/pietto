@@ -2292,8 +2292,7 @@ fn postgres_premise_schemas_match_the_oracle() {
 }
 
 /// l3dropfix: the postgres_rows attempt's own thread as the shell reads it (`take_thread`): the
-/// deadline timer `pietto-deadline-<attempt>` (a renamed `threading.Timer`, daemon as its opener),
-/// taken once, whose receiver disconnects when the timer's thread ends. The server here accepts
+/// deadline timer (a `threading.Timer`, daemon as its opener), taken once, whose receiver disconnects when the timer's thread ends. The server here accepts
 /// and never answers, so the timer fires (0.5 s) while the startup still waits (connect timeout
 /// 2 s) and the attempt fails at that timeout; no thread is left behind.
 #[test]
@@ -2358,14 +2357,7 @@ fn postgres_deadline_timer_thread() {
     let outcome = handle.outcome();
     assert!(handle.closed() && outcome.deadline_expired, "{outcome:?}");
     let thread = handle._owner.take_thread().expect("the timer ran");
-    assert_eq!(
-        (thread.name, thread.named, thread.daemon),
-        (
-            Some("pietto-deadline-".to_owned() + &handle.attempt()),
-            false,
-            false
-        )
-    );
+    assert!(!thread.daemon);
     assert_eq!(
         thread.ended.recv_timeout(std::time::Duration::ZERO),
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected),

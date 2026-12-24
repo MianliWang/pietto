@@ -6193,7 +6193,9 @@ width gives `None` there too. It refuses a width with no value in the signed
 text (PIE-B1003 `call_signature_not_admitted`).
 MySQL project SQL takes the same texts, and widths that are proven in the signed
 32-bit range, and refuses with the same words; any other width, such as an `Int`
-field stored as `BIGINT`, is `lpad_width_out_of_range` there. It writes the form
+field stored as `BIGINT`, is `lpad_width_out_of_range` there, also where a header
+parameter is added to it, as in `lpad(s, n + w, "0")`: no value of `w` brings that
+width into the range. It writes the form
 of a single file. A computed text or width, such as `lower(s)`
 or another `lpad`, becomes a column of a derived table, so that MySQL computes
 it once:
@@ -8273,7 +8275,12 @@ single-file MySQL `sum` of a `Decimal` whose argument has more than 46 digits,
 with or without `group by` and over a window, and a grouped `avg` of one are
 refused with PIE-B1000, as are an `avg` without `group by` and a window `avg`
 of one with more than 61 digits, and a statement that reads a relation with
-such a sum or average. The argument has the `p` digits of a `Decimal(p, s)`
+such a sum or average. A computed `Decimal` has no more digits than its
+[type](numeric-types.md#computing-with-money), since its SQL fails for a value
+past it: so `sum(price * (1 - discount) * (1 + tax))` over `Decimal(15, 2)`
+fields adds values of at most 38 digits. Where that type is not known or the
+count below gives fewer digits, the count holds.
+The argument has the `p` digits of a `Decimal(p, s)`
 field, also through a type alias, 19 for an `Int` field, another `Int` call
 such as `len`, an `Int` `/`, which MySQL writes as `DIV`, and a rank such as
 `rank()`, and as many as an integer literal writes. `a * b` has the digits of

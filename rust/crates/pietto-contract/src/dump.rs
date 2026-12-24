@@ -38,6 +38,8 @@ const MAX_WORK: usize = 5_000_000;
 const NTH: u32 = 24;
 /// The largest number that a type's parentheses hold (PostgreSQL character varying takes 10485760).
 const MAX_LENGTH: i64 = 4_294_967_295;
+/// The bytes of PostgreSQL's longest name.
+const MOST: usize = 63;
 /// The word of a relation whose columns the input does not state.
 pub const UNSTATED: &str = "source_column_unrepresentable";
 
@@ -82,7 +84,8 @@ struct Key {
     declared: Declared,
     /// The text gives no name.
     made: bool,
-    /// SQLite's plain indexes are kept too: the route refuses a table over some of them.
+    /// Plain indexes are kept too: SQLite's route refuses a table over some of them, and on the
+    /// others their names count for those of the keys.
     unique: bool,
     /// Each part's column, `None` for an expression, and whether it is a prefix.
     parts: Vec<(Option<String>, bool)>,
@@ -112,8 +115,8 @@ impl Key {
 
     /// Whether PostgreSQL can rest a foreign key to these columns on the index.
     fn carries(&self, columns: &BTreeSet<&String>) -> bool {
-        // PostgreSQL's keys are all unique.
-        !self.partial
+        self.unique
+            && !self.partial
             && self.deferred == (false, false)
             && self.parts.len() == columns.len()
             && plain(self).all(|column| columns.contains(column))
@@ -154,8 +157,10 @@ struct Table {
     places: HashMap<String, usize>,
     keys: Vec<Key>,
     foreign: Vec<Foreign>,
-    /// The names of both, each with the number from which `free` goes on.
+    /// The names of both, as the target compares them, each with the number from which `free` goes
+    /// on. MySQL's foreign keys have names of their own.
     names: HashMap<String, usize>,
+    foreign_names: HashMap<String, usize>,
     /// The tables whose partition or inheritance child it is.
     parents: Vec<Name>,
     /// Why the dump does not state its columns.
@@ -179,7 +184,7 @@ impl Table {
     /// A statement at the line, if any, changed it through a table above it.
     fn changed(&mut self, line: Option<usize>) {
         if let Some(line) = line {
-            let why = changed(&self.name, line);
+            let why = changed("ALTER TABLE", &self.name, line);
             self.unstated.get_or_insert(why);
             self.spread = self.spread.max(line);
         }
@@ -775,7 +780,10 @@ struct Reader<'a> {
     path: Vec<String>,
     /// By the name as the target compares it.
     tables: BTreeMap<Name, Table>,
-    /// The table of each index that a `CREATE INDEX` made.
+    /// The temporary tables, views and indexes, whose names hide the others (`hidden`).
+    temporary: HashSet<Name>,
+    /// The table of each index that has a name in its schema: those of `CREATE INDEX` and
+    /// PostgreSQL's constraints.
     indexes: HashMap<Name, Name>,
     /// Each table's partitions and inheritance children, with the lines that make them so.
     children: HashMap<Name, BTreeMap<Name, usize>>,
@@ -824,6 +832,7 @@ pub fn read_dump(data: &[u8], dialect: &str) -> Result<Snapshot, DraftError> {
         dialect,
         path: first_path(dialect),
         tables: BTreeMap::new(),
+        temporary: HashSet::new(),
         indexes: HashMap::new(),
         children: HashMap::new(),
         columns: 0,
@@ -1067,12 +1076,55 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// The name in `temporary` of a temporary relation that this name finds first; no table has
+    /// one like it. MySQL finds it with its database before it too.
+    fn hidden(&self, namespace: Option<String>, name: String) -> Name {
+        let schema = namespace.or_else(|| self.path.first().cloned());
+        let schema = schema.filter(|_| self.mysql()).unwrap_or_default();
+        self.fold(&(format!("\0{schema}"), name))
+    }
+
+    /// A temporary relation gets this name. What a later statement changes is its or, once it is
+    /// gone with its transaction or session, that of another table with the name.
+    fn hide(&mut self, hidden: Name) {
+        self.work += self.tables.len() + self.indexes.len();
+        let schema = hidden.0.strip_prefix('\0').filter(|_| self.mysql());
+        let indexes = self.indexes.iter().filter(|_| schema.is_none());
+        let indexes = indexes.filter(|(index, _)| index.1 == hidden.1);
+        let holders: HashSet<Name> = indexes.map(|(_, on)| on.clone()).collect();
+        for (name, table) in &mut self.tables {
+            let own = name.1 == hidden.1 && schema.is_none_or(|schema| schema == name.0);
+            if own || holders.contains(name) {
+                table.unstated.get_or_insert(shared(&table.name));
+            }
+        }
+        self.temporary.insert(hidden);
+    }
+
     /// The key in `tables` of the relation whose name comes next.
     fn relation(&self, c: &mut Cursor<'_, '_>) -> Read<Name> {
-        let alone = c.clone().qualified()?.0.is_none();
+        let mut own = c.clone();
+        let (namespace, name) = own.qualified()?;
+        let alone = namespace.is_none();
+        // DuckDB finds `main.name` too, but not `database.main.name`.
+        let main = self.duckdb()
+            && own.at == c.at + 3
+            && (namespace.as_ref()).is_some_and(|n| n.eq_ignore_ascii_case("main"));
+        if alone || main || self.mysql() {
+            let hidden = self.hidden(namespace, name);
+            if self.temporary.contains(&hidden) {
+                *c = own;
+                return Ok(hidden);
+            }
+        }
         let written = self.fold(&self.written(c)?);
         let found = alone.then(|| self.look_up(&written.1, None)).flatten();
         Ok(found.unwrap_or(written))
+    }
+
+    /// Whether the schema has a relation of this name. MySQL's indexes are none.
+    fn taken(&self, name: &Name) -> bool {
+        self.tables.contains_key(name) || (!self.mysql() && self.indexes.contains_key(name))
     }
 
     /// The table or index of a name without a schema: that of the first schema in the path that
@@ -1080,14 +1132,13 @@ impl<'a> Reader<'a> {
     fn look_up(&self, name: &str, own: Option<&Name>) -> Option<Name> {
         self.path.iter().find_map(|schema| {
             let name = self.fold(&(schema.clone(), name.to_owned()));
-            let known = self.tables.contains_key(&name) || self.indexes.contains_key(&name);
-            (known || own == Some(&name)).then_some(name)
+            (self.taken(&name) || own == Some(&name)).then_some(name)
         })
     }
 
     /// Whether two names of columns or indexes are one: PostgreSQL alone compares letter case.
     fn same(&self, a: &str, b: &str) -> bool {
-        a == b || (!self.postgres() && a.eq_ignore_ascii_case(b))
+        a == b || (!self.postgres() && self.place(a) == self.place(b))
     }
 
     fn skipped(&mut self, statement: &Statement<'_>, action: Option<&Token<'_>>) {
@@ -1191,6 +1242,10 @@ impl<'a> Reader<'a> {
         {
             self.path = first_path(self.dialect);
             true
+        } else if self.postgres()
+            && let Some(tokens) = into(&c)
+        {
+            self.create(&mut self.cursor(&tokens), statement)?
         } else if self.postgres() && c.eat(&["SELECT"]) {
             // pg_dump: SELECT pg_catalog.set_config('search_path', '', false)
             let _ = c.eat(&["PG_CATALOG"]) && c.mark('.');
@@ -1290,6 +1345,9 @@ impl<'a> Reader<'a> {
 
     /// Drop a relation with its partitions and inheritance children.
     fn remove(&mut self, name: Name) {
+        if self.temporary.remove(&name) {
+            return;
+        }
         let mut gone = vec![name];
         while let Some(name) = gone.pop() {
             if let Some(table) = self.tables.remove(&name) {
@@ -1334,11 +1392,14 @@ impl<'a> Reader<'a> {
 
     fn dropped(&mut self, c: &mut Cursor<'_, '_>) -> Read<bool> {
         let _ = c.eat(&["MATERIALIZED"]) || c.eat(&["FOREIGN"]);
+        let temporary = self.mysql() && c.eat(&["TEMPORARY"]);
         if c.eat(&["TABLE"]) || c.eat(&["VIEW"]) {
             let _ = c.eat(&["IF", "EXISTS"]);
             for mut item in c.items() {
                 let name = self.relation(&mut item)?;
-                self.remove(name);
+                if !temporary || self.temporary.contains(&name) {
+                    self.remove(name);
+                }
             }
             return Ok(true);
         }
@@ -1363,20 +1424,44 @@ impl<'a> Reader<'a> {
                 let on = if item.eat(&["ON"]) {
                     Some(self.relation(&mut item)?)
                 } else {
-                    self.indexes.get(&self.relation(&mut index)?).cloned()
+                    let index = self.relation(&mut index)?;
+                    if self.temporary.remove(&index) {
+                        continue;
+                    }
+                    self.indexes.get(&index).cloned()
                 };
                 let Some(on) = on else {
+                    self.unknown_index(&name, None);
                     continue;
                 };
                 let Some(mut table) = self.tables.remove(&on) else {
                     continue;
                 };
                 self.work += table.work();
-                let at = table.keys.iter().rposition(|k| self.same(&k.name, &name));
+                // PostgreSQL drops no index of a constraint.
+                let at = table.keys.iter().rposition(|k| {
+                    self.same(&k.name, &name) && (!self.postgres() || k.declared == Declared::Index)
+                });
+                // The index that MySQL makes for a foreign key has a name too, which counts for
+                // those that it makes after it. Without a primary key the columns stay NOT NULL.
+                if self.mysql()
+                    && !at.is_some_and(|at| {
+                        let key = &table.keys[at];
+                        key.declared != Declared::Primary && (!key.made || table.foreign.is_empty())
+                    })
+                {
+                    let why = changed("DROP INDEX", &table.name, self.line);
+                    table.unstated.get_or_insert(why);
+                    self.tables.insert(on, table);
+                    sure = false;
+                    continue;
+                }
                 let key = at.map(|at| (table.keys.remove(at), at));
                 let mut resting = HashMap::new();
                 if let Some((key, at)) = &key {
-                    table.names.remove(&key.name);
+                    // The names that are free now start at their first numbers again.
+                    table.names.remove(&self.place(&key.name));
+                    table.names.values_mut().for_each(|n| *n = 0);
                     let index = self.fold(&(on.0.clone(), key.name.clone()));
                     self.indexes.remove(&index);
                     let (before, behind) = table.keys.split_at(*at);
@@ -1390,7 +1475,10 @@ impl<'a> Reader<'a> {
                     }
                     found = true;
                 }
-                self.tables.insert(on, table);
+                self.tables.insert(on.clone(), table);
+                if key.as_ref().is_some_and(|(key, _)| key.made) {
+                    self.unknown_index(&name, Some(&on));
+                }
                 if let Some((key, _)) = key.filter(|_| cascade) {
                     sure &= self.drop_foreign(&resting, &key);
                 }
@@ -1398,6 +1486,38 @@ impl<'a> Reader<'a> {
             return Ok(found && sure);
         }
         Ok(false)
+    }
+
+    /// PostgreSQL drops or renames an index by a name that the server gave to one of `on`, or that
+    /// no index here has. The server takes the first number that no relation of the schema has,
+    /// those that are not read included: so it may be any whose name differs in the number. The
+    /// name of an index over an expression is not read, but for the table's before it.
+    fn unknown_index(&mut self, name: &str, on: Option<&Name>) {
+        if !self.postgres() {
+            return;
+        }
+        let base = |name: &str| {
+            name.trim_end_matches(|c: char| c.is_ascii_digit())
+                .to_owned()
+        };
+        let (whole, full, name) = (name.len() < MOST, name, base(name));
+        let mut other = false;
+        for table in self.tables.values_mut() {
+            self.work += table.work();
+            let made = |k: &&Key| k.made && k.declared == Declared::Index;
+            let mut keys = table.keys.iter().filter(made);
+            other |= full.starts_with(&format!("{}_", table.name.1))
+                && (keys.clone()).any(|k| k.parts.iter().any(|(column, _)| column.is_none()));
+            // A name that is cut has less room before a longer number.
+            if keys.any(|k| k.unique && (!whole || base(&k.name) == name)) {
+                let why = changed("statement", &table.name, self.line);
+                table.unstated.get_or_insert(why);
+            }
+        }
+        if other && let Some(table) = on.and_then(|on| self.tables.get_mut(on)) {
+            let why = changed("statement", &table.name, self.line);
+            table.unstated.get_or_insert(why);
+        }
     }
 
     /// The tables of a schema or database.
@@ -1475,7 +1595,10 @@ impl<'a> Reader<'a> {
                 let rested = if let Some(n) = found {
                     let key = table.keys.remove(n);
                     table.names.remove(&key.name);
-                    self.indexes.remove(&(child.0.clone(), key.name.clone()));
+                    let index = (child.0.clone(), key.name.clone());
+                    if self.indexes.get(&index) == Some(child) {
+                        self.indexes.remove(&index);
+                    }
                     let (before, behind) = table.keys.split_at(n);
                     let rested = key.rested_on(key.only, before, behind);
                     at = place(&key);
@@ -1545,6 +1668,11 @@ impl<'a> Reader<'a> {
 
     /// Give a table, or on PostgreSQL an index, its new name; false when the text has neither.
     fn rename(&mut self, from: &Name, to: Name) -> Read<bool> {
+        if self.temporary.remove(from) {
+            let hidden = self.hidden(Some(to.0), to.1);
+            self.hide(hidden);
+            return Ok(true);
+        }
         let name = self.fold(&to);
         if !self.tables.contains_key(from) {
             return Ok(self.postgres() && self.rename_index(from, name));
@@ -1576,7 +1704,9 @@ impl<'a> Reader<'a> {
         for key in &table.keys {
             let old = self.fold(&(from.0.clone(), key.name.clone()));
             let new = (name.0.clone(), old.1.clone());
-            if self.indexes.remove(&old).is_some() {
+            // Another table's index may have the name that this one was given.
+            if self.indexes.get(&old) == Some(from) {
+                self.indexes.remove(&old);
                 self.indexes.insert(new.clone(), name.clone());
             }
             if new != old {
@@ -1584,8 +1714,9 @@ impl<'a> Reader<'a> {
             }
         }
         // DuckDB renames no table that another one references, and a foreign key of the table to
-        // itself keeps the old name there. SQLite's old mode moves none while it checks none.
-        if !(self.duckdb() || (self.legacy && !self.foreign_keys))
+        // itself keeps the old name there. SQLite's old mode moves none while it checks none, and
+        // MySQL none to a table whose engine keeps no foreign keys.
+        if !(self.duckdb() || table.foreign_ignored || (self.legacy && !self.foreign_keys))
             && let Some(number) = self.numbers.remove(from)
         {
             // A foreign key may name the new table already.
@@ -1593,6 +1724,7 @@ impl<'a> Reader<'a> {
             self.joined[number.min(other)] = number.max(other);
             self.numbers.insert(name.clone(), number.max(other));
         }
+        let hidden = self.hidden(Some(to.0.clone()), to.1.clone());
         let old = std::mem::replace(&mut table.name, to);
         if self.mysql() {
             // The server gives the names that it made for foreign keys the new table's.
@@ -1600,7 +1732,7 @@ impl<'a> Reader<'a> {
             for key in &mut table.foreign {
                 if let Some(n) = key.name.strip_prefix(&made) {
                     key.name = format!("{}_ibfk_{n}", table.name.1);
-                    table.names.entry(key.name.clone()).or_default();
+                    table.foreign_names.entry(key.name.clone()).or_default();
                 }
             }
         }
@@ -1608,37 +1740,37 @@ impl<'a> Reader<'a> {
             let new = format!("{}.{}", table.name.0, table.name.1);
             *why = why.replacen(&format!("{}.{}", old.0, old.1), &new, 1);
         }
+        if self.temporary.contains(&hidden) {
+            table.unstated.get_or_insert(shared(&table.name));
+        }
         self.tables.insert(name, table);
         Ok(true)
     }
 
     fn rename_index(&mut self, from: &Name, to: Name) -> bool {
-        let mut on = self.indexes.remove(from);
-        if on.is_none() {
-            // `indexes` does not hold those of constraints.
-            let tables = self.tables.range((from.0.clone(), String::new())..);
-            for (name, table) in tables.take_while(|(name, _)| name.0 == from.0) {
-                self.work += 1 + table.keys.len();
-                if table.keys.iter().any(|k| k.name == from.1) {
-                    on = Some(name.clone());
-                    break;
-                }
-            }
-        }
-        let Some(on) = on else {
+        let Some(on) = self.indexes.remove(from) else {
+            self.unknown_index(&from.1, None);
             return false;
         };
+        let hidden = self.hidden(None, to.1.clone());
         let Some(table) = self.tables.get_mut(&on) else {
             return false;
         };
         self.work += table.keys.len();
-        let Some(key) = table.keys.iter_mut().find(|k| k.name == from.1) else {
+        let Some(key) = table.keys.iter_mut().rfind(|k| k.name == from.1) else {
             return false;
         };
         key.name.clone_from(&to.1);
+        let made = std::mem::take(&mut key.made);
         table.names.remove(&from.1);
         table.names.entry(to.1.clone()).or_default();
-        self.indexes.insert(to.clone(), on);
+        if self.temporary.contains(&hidden) {
+            table.unstated.get_or_insert(shared(&table.name));
+        }
+        self.indexes.insert(to.clone(), on.clone());
+        if made {
+            self.unknown_index(&from.1, Some(&on));
+        }
         self.move_attached(from, to);
         true
     }
@@ -1656,11 +1788,11 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// MySQL's `RENAME TABLE a TO b, ...`.
+    /// MySQL's `RENAME TABLE a TO b, ...`, which finds no temporary table.
     fn rename_tables(&mut self, c: &Cursor<'_, '_>) -> Read<bool> {
         let mut found = true;
         for mut item in c.items() {
-            let from = self.relation(&mut item)?;
+            let from = self.written(&mut item)?;
             if !item.eat(&["TO"]) {
                 return Ok(false);
             }
@@ -1708,6 +1840,7 @@ impl<'a> Reader<'a> {
         let _ = c.eat(&["GLOBAL"]) || c.eat(&["LOCAL"]);
         let temporary = c.eat(&["TEMP"]) || c.eat(&["TEMPORARY"]);
         let _ = c.eat(&["UNLOGGED"]) || c.eat(&["RECURSIVE"]);
+        let _ = self.mysql() && (c.eat(&["FULLTEXT"]) || c.eat(&["SPATIAL"]));
         let kind = if c.eat(&["TABLE"]) {
             RelationKind::Table
         } else if c.eat(&["FOREIGN", "TABLE"]) {
@@ -1726,19 +1859,26 @@ impl<'a> Reader<'a> {
             }
             return Ok(false);
         };
+        let exists = c.eat(&["IF", "NOT", "EXISTS"]);
+        let (namespace, own) = c.clone().qualified()?;
+        let session = if self.postgres() { "pg_temp" } else { "temp" };
+        let temporary = temporary
+            || (!self.mysql()
+                && (namespace.as_ref()).is_some_and(|n| n.eq_ignore_ascii_case(session)));
+        let hidden = self.hidden(namespace, own);
         // No session but the one that made it reads a temporary relation.
         if temporary {
+            self.hide(hidden);
             return Ok(false);
         }
-        let exists = c.eat(&["IF", "NOT", "EXISTS"]);
         let written = self.written(c)?;
         let name = self.fold(&written);
         let label = format!("{}.{}", written.0, written.1);
         let view = matches!(kind, RelationKind::View | RelationKind::MaterializedView);
+        if exists && self.taken(&name) {
+            return Ok(true);
+        }
         if self.tables.contains_key(&name) {
-            if exists {
-                return Ok(true);
-            }
             if !replace {
                 return Err(format!("{label} is created twice"));
             }
@@ -1755,7 +1895,9 @@ impl<'a> Reader<'a> {
             places: HashMap::new(),
             keys: Vec::new(),
             foreign: Vec::new(),
-            names: HashMap::new(),
+            // A column of this name gives its key another one.
+            names: HashMap::from_iter(self.mysql().then(|| ("primary".to_owned(), 0))),
+            foreign_names: HashMap::new(),
             parents: Vec::new(),
             unstated: None,
             spread: 0,
@@ -1775,14 +1917,32 @@ impl<'a> Reader<'a> {
             }
             self.body(&mut table, c)
                 .map_err(|what| format!("the table {label}: {what}"))?;
+            if self.postgres() {
+                // No row of a new table breaks a NOT VALID one.
+                for key in &mut table.foreign {
+                    key.valid = key.enforced;
+                }
+            }
+        }
+        if self.temporary.contains(&hidden) {
+            table.unstated.get_or_insert(shared(&table.name));
         }
         for parent in &table.parents {
             self.join(parent, &name, self.line);
         }
         self.number(&mut table.foreign);
         self.columns += table.fields.len();
+        self.index_keys(&name, &table.keys);
         self.tables.insert(name, table);
         Ok(true)
+    }
+
+    /// PostgreSQL's constraints have indexes with names in the schema.
+    fn index_keys(&mut self, on: &Name, keys: &[Key]) {
+        for key in keys.iter().filter(|_| self.dialect == "postgres") {
+            let index = (on.0.clone(), key.name.clone());
+            self.indexes.insert(index, on.clone());
+        }
     }
 
     /// What follows the name of a `CREATE TABLE`.
@@ -1805,7 +1965,7 @@ impl<'a> Reader<'a> {
             }
             table.fields.clear();
             table.places.clear();
-            Self::merge(table);
+            self.merge(table);
             if c.has(&["PARTITION", "BY"]) {
                 table.kind = RelationKind::PartitionedTable;
             }
@@ -1858,14 +2018,14 @@ impl<'a> Reader<'a> {
             }
         }
         if self.postgres() {
-            Self::merge(table);
+            self.merge(table);
         }
         Ok(())
     }
 
     /// PostgreSQL makes one index for the equal keys of one `CREATE TABLE`: the primary key's,
     /// or the first one's. It has the first name that the text gives.
-    fn merge(table: &mut Table) {
+    fn merge(&self, table: &mut Table) {
         let mut keys = std::mem::take(&mut table.keys);
         keys.sort_by_key(|k| k.declared != Declared::Primary);
         let (mut found, stated) = (HashMap::new(), keys.len());
@@ -1897,7 +2057,7 @@ impl<'a> Reader<'a> {
                 table.names.remove(&key.name);
             }
             for key in keys.iter_mut().filter(|k| k.made) {
-                key.name = Self::index_name(table, key.declared, &key.parts, &key.include);
+                key.name = self.index_name(table, key.declared, &key.parts, &key.include);
                 table.names.entry(key.name.clone()).or_default();
             }
             table.keys = keys;
@@ -1976,6 +2136,7 @@ impl<'a> Reader<'a> {
             &["WITH"],
             &["USING", "INDEX", "TABLESPACE"],
             &["USING"],
+            &["TYPE"],
             &["ON", "CONFLICT"],
             &["COMMENT"],
             &["KEY_BLOCK_SIZE"],
@@ -2001,9 +2162,14 @@ impl<'a> Reader<'a> {
                 return Ok(true);
             }
         }
-        if c.eat(&["PRIMARY", "KEY"]) || c.is("UNIQUE") {
+        let plain = self.mysql() && c.any(&["KEY", "INDEX", "FULLTEXT", "SPATIAL"]);
+        if plain || c.eat(&["PRIMARY", "KEY"]) || c.is("UNIQUE") {
             let mut nulls = false;
-            let declared = if c.eat(&["UNIQUE"]) {
+            let declared = if plain {
+                let _ = c.eat(&["FULLTEXT"]) || c.eat(&["SPATIAL"]);
+                let _ = c.eat(&["KEY"]) || c.eat(&["INDEX"]);
+                Declared::Index
+            } else if c.eat(&["UNIQUE"]) {
                 let _ = self.mysql() && (c.eat(&["KEY"]) || c.eat(&["INDEX"]));
                 nulls = c.eat(&["NULLS", "NOT", "DISTINCT"]);
                 let _ = c.eat(&["NULLS", "DISTINCT"]);
@@ -2016,7 +2182,7 @@ impl<'a> Reader<'a> {
                     let own = c.name()?;
                     symbol = Some(own);
                 }
-                if c.eat(&["USING"]) {
+                if c.eat(&["USING"]) || c.eat(&["TYPE"]) {
                     c.name()?;
                 }
             }
@@ -2028,6 +2194,10 @@ impl<'a> Reader<'a> {
             self.key(table, symbol, declared, parts, include, only)?;
             if let Some(key) = table.keys.last_mut() {
                 (key.nulls, key.deferred) = (nulls, Self::deferred(c));
+                key.unique = !plain;
+            }
+            if plain {
+                c.at = c.tokens.len();
             }
             return Ok(true);
         }
@@ -2053,7 +2223,6 @@ impl<'a> Reader<'a> {
             };
         }
         if c.is("CHECK")
-            || (self.mysql() && c.any(&["KEY", "INDEX", "FULLTEXT", "SPATIAL"]))
             || (self.postgres()
                 && c.is("EXCLUDE")
                 && (c
@@ -2125,30 +2294,31 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// A free name for a key or foreign key of `table`, as the server makes one from a number
+    /// A free name for a key or foreign key beside `names`, as the server makes one from a number
     /// that is empty at first.
-    fn free(table: &mut Table, first: usize, make: impl Fn(&str) -> String) -> String {
+    fn free(
+        names: &mut HashMap<String, usize>,
+        first: usize,
+        make: impl Fn(&str) -> String,
+    ) -> String {
         let base = make("");
-        if first > 0 && !table.names.contains_key(&base) {
+        if first > 0 && !names.contains_key(&base) {
             return base;
         }
         // Each turn passes one taken name, so the search ends.
-        let mut n = first
-            .max(1)
-            .max(table.names.get(&base).copied().unwrap_or(0));
+        let mut n = first.max(1).max(names.get(&base).copied().unwrap_or(0));
         let mut name = make(&n.to_string());
-        while table.names.contains_key(&name) {
+        while names.contains_key(&name) {
             n += 1;
             name = make(&n.to_string());
         }
-        table.names.insert(base, n + 1);
+        names.insert(base, n + 1);
         name
     }
 
     /// PostgreSQL's name for a key or foreign key: the names of the table and of the columns,
     /// the longer one cut first, so that the whole has 63 bytes, and what the key is.
     fn made(table: &mut Table, columns: &[&str], what: &str) -> String {
-        const MOST: usize = 63;
         fn cut(text: &str, most: usize) -> &str {
             let mut end = most.min(text.len());
             while !text.is_char_boundary(end) {
@@ -2167,7 +2337,7 @@ impl<'a> Reader<'a> {
             joined.push_str(column);
         }
         let own = table.name.1.clone();
-        Self::free(table, 1, |n| {
+        Self::free(&mut table.names, 1, |n| {
             let between = usize::from(!joined.is_empty());
             let room = MOST.saturating_sub(what.len() + n.len() + 1 + between);
             let (mut first, mut second) = (own.len(), joined.len());
@@ -2185,8 +2355,9 @@ impl<'a> Reader<'a> {
     }
 
     /// PostgreSQL's name for an index: it counts the columns of INCLUDE, and one that repeats
-    /// has a number.
+    /// has a number. No other relation of the schema has the name.
     fn index_name(
+        &self,
         table: &mut Table,
         declared: Declared,
         parts: &[(Option<String>, bool)],
@@ -2204,11 +2375,22 @@ impl<'a> Reader<'a> {
             }
             found.push(own);
         }
-        let found: Vec<&str> = found.iter().map(String::as_str).collect();
-        match declared {
-            Declared::Primary => Self::made(table, &[], "pkey"),
-            Declared::Unique => Self::made(table, &found, "key"),
-            Declared::Index => Self::made(table, &found, "idx"),
+        let mut found: Vec<&str> = found.iter().map(String::as_str).collect();
+        let what = match declared {
+            Declared::Primary => "pkey",
+            Declared::Unique => "key",
+            Declared::Index => "idx",
+        };
+        if declared == Declared::Primary {
+            found.clear();
+        }
+        loop {
+            let own = Self::made(table, &found, what);
+            if !self.taken(&(table.name.0.clone(), own.clone())) {
+                return own;
+            }
+            // Each turn passes one of those names.
+            table.names.entry(own).or_default();
         }
     }
 
@@ -2235,7 +2417,13 @@ impl<'a> Reader<'a> {
                 table.name.0, table.name.1
             ));
         }
-        let columns: Vec<&str> = parts.iter().filter_map(|(c, _)| c.as_deref()).collect();
+        if let Some(symbol) = &symbol
+            && self.mysql()
+            && declared != Declared::Primary
+            && table.names.contains_key(&self.place(symbol))
+        {
+            return Err(format!("two keys have the name {symbol}"));
+        }
         let made = symbol.is_none();
         let own = match (self.dialect, declared) {
             ("mysql", Declared::Primary) => "PRIMARY".to_owned(),
@@ -2244,15 +2432,22 @@ impl<'a> Reader<'a> {
                 // `settle` names DuckDB's, which hold the table's last name.
                 _ if self.duckdb() => String::new(),
                 (Some(symbol), _) => symbol,
-                _ if self.mysql() => Self::free(table, 2, |n| {
-                    let first = columns.first().unwrap_or(&"");
-                    let gap = if n.is_empty() { "" } else { "_" };
-                    format!("{first}{gap}{n}")
-                }),
-                _ => Self::index_name(table, declared, &parts, &include),
+                _ if self.mysql() => {
+                    let whole = parts.iter().all(|(column, _)| column.is_some());
+                    let first = (parts.first().filter(|_| whole))
+                        .and_then(|(column, _)| column.as_deref())
+                        .unwrap_or("functional_index");
+                    let base = self.place(first);
+                    let own = Self::free(&mut table.names, 2, |n| {
+                        let gap = if n.is_empty() { "" } else { "_" };
+                        format!("{base}{gap}{n}")
+                    });
+                    format!("{first}{}", own.strip_prefix(&base).unwrap_or_default())
+                }
+                _ => self.index_name(table, declared, &parts, &include),
             },
         };
-        table.names.entry(own.clone()).or_default();
+        table.names.entry(self.place(&own)).or_default();
         table.keys.push(Key {
             name: own,
             made,
@@ -2338,13 +2533,20 @@ impl<'a> Reader<'a> {
             // `settle` names DuckDB's, which holds the referenced columns.
             _ if self.duckdb() => String::new(),
             Some(symbol) => symbol,
-            _ if self.mysql() => Self::free(table, 0, |n| format!("{name}_ibfk_{n}")),
+            _ if self.mysql() => {
+                Self::free(&mut table.foreign_names, 0, |n| format!("{name}_ibfk_{n}"))
+            }
             _ => {
                 let named: Vec<&str> = columns.iter().map(String::as_str).collect();
                 Self::made(table, &named, "fkey")
             }
         };
-        table.names.entry(own.clone()).or_default();
+        let names = if self.mysql() {
+            &mut table.foreign_names
+        } else {
+            &mut table.names
+        };
+        names.entry(own.clone()).or_default();
         table.foreign.push(Foreign {
             name: own,
             columns,
@@ -2413,10 +2615,12 @@ impl<'a> Reader<'a> {
         table.places.get(&self.place(column)).copied()
     }
 
-    /// A column's name as the target compares it.
+    /// The name of a column or key as the target compares it: MySQL knows the case of all letters.
     fn place(&self, column: &str) -> String {
         if self.postgres() {
             column.to_owned()
+        } else if self.mysql() {
+            column.to_lowercase()
         } else {
             column.to_ascii_lowercase()
         }
@@ -2455,6 +2659,11 @@ impl<'a> Reader<'a> {
             invisible: false,
         };
         let (mut own_charset, mut symbol, mut binary) = (None, None, false);
+        let keys = table.keys.len();
+        // MySQL makes one key of a word that a column repeats.
+        let again = |table: &Table, declared| {
+            self.mysql() && table.keys[keys..].iter().any(|k| k.declared == declared)
+        };
         while c.peek().is_some() {
             if c.eat(&["CONSTRAINT"]) {
                 symbol = Some(c.name()?);
@@ -2464,6 +2673,9 @@ impl<'a> Reader<'a> {
             if c.eat(&["NOT", "NULL"]) {
                 field.not_null = true;
                 field.no_inherit = c.eat(&["NO", "INHERIT"]);
+            } else if self.mysql() && c.eat(&["NULL"]) {
+                // The last word holds.
+                field.not_null = false;
             } else if c.eat(&["NULL"])
                 || c.eat(&["NOT", "DEFERRABLE"])
                 || c.eat(&["DEFERRABLE"])
@@ -2483,6 +2695,9 @@ impl<'a> Reader<'a> {
                     c.skip();
                 }
             } else if c.eat(&["PRIMARY", "KEY"]) || (self.mysql() && c.eat(&["KEY"])) {
+                if again(table, Declared::Primary) {
+                    continue;
+                }
                 let descending = self.sqlite() && c.eat(&["DESC"]);
                 let _ = self.sqlite() && c.eat(&["ASC"]);
                 let parts = vec![(Some(name.clone()), false)];
@@ -2492,6 +2707,9 @@ impl<'a> Reader<'a> {
                 }
             } else if c.eat(&["UNIQUE"]) {
                 let _ = self.mysql() && c.eat(&["KEY"]);
+                if again(table, Declared::Unique) {
+                    continue;
+                }
                 let nulls = c.eat(&["NULLS", "NOT", "DISTINCT"]);
                 let _ = c.eat(&["NULLS", "DISTINCT"]);
                 let parts = vec![(Some(name.clone()), false)];
@@ -2534,7 +2752,7 @@ impl<'a> Reader<'a> {
             } else if self.mysql() && c.eat(&["UNICODE"]) {
                 own_charset = Some("ucs2".to_owned());
             } else if self.mysql() && c.eat(&["AUTO_INCREMENT"]) {
-                // It is NOT NULL, also when the column says NULL.
+                // NOT NULL, but for a NULL behind it.
                 field.not_null = true;
             } else if self.mysql() && c.eat(&["ON", "UPDATE"]) {
                 c.name()?;
@@ -2644,7 +2862,7 @@ impl<'a> Reader<'a> {
     /// `[UNIQUE] INDEX ... ON table (...)`.
     fn index(&mut self, c: &mut Cursor<'_, '_>, line: usize) -> Read<bool> {
         let unique = c.eat(&["UNIQUE"]);
-        if !c.eat(&["INDEX"]) || self.duckdb() || !(unique || self.sqlite()) {
+        if !c.eat(&["INDEX"]) || self.duckdb() {
             return Ok(false);
         }
         let _ = c.eat(&["CONCURRENTLY"]);
@@ -2653,7 +2871,7 @@ impl<'a> Reader<'a> {
         if !c.is("ON") {
             symbol = Some(c.qualified()?.1);
         }
-        if c.eat(&["USING"]) {
+        if c.eat(&["USING"]) || (self.mysql() && c.eat(&["TYPE"])) {
             c.name()?;
         }
         if !c.eat(&["ON"]) {
@@ -2661,6 +2879,13 @@ impl<'a> Reader<'a> {
         }
         let only = c.eat(&["ONLY"]);
         let name = self.relation(c)?;
+        if self.temporary.contains(&name) {
+            // The server finds it before another one with its name, too.
+            if let Some(symbol) = symbol.filter(|_| !self.mysql()) {
+                self.hide(self.hidden(None, symbol));
+            }
+            return Ok(false);
+        }
         if c.eat(&["USING"]) {
             c.name()?;
         }
@@ -2692,11 +2917,19 @@ impl<'a> Reader<'a> {
                 }
             }
         }
-        if exists
-            && let Some(symbol) = &symbol
-            && table.keys.iter().any(|k| self.same(&k.name, symbol))
+        let own = symbol.as_ref().filter(|_| !self.mysql());
+        if let Some(index) = own.map(|own| self.fold(&(name.0.clone(), own.clone())))
+            && self.taken(&index)
         {
-            return Ok(true);
+            // One that the server named has another name in truth, and one of a table that is not
+            // followed is gone, or the text would fail here.
+            let on = self.indexes.get(&index).and_then(|on| self.tables.get(on));
+            let free = on.is_some_and(|on| {
+                on.unstated.is_some() || on.keys.iter().any(|k| k.made && k.name == index.1)
+            });
+            if exists || !free {
+                return Ok(exists);
+            }
         }
         let Some(mut table) = self.tables.remove(&name) else {
             return Ok(false);
@@ -2712,10 +2945,15 @@ impl<'a> Reader<'a> {
                 key.name = own;
             }
             let index = self.fold(&(name.0.clone(), key.name.clone()));
+            let hidden = self.hidden(None, index.1.clone());
+            if !self.mysql() && self.temporary.contains(&hidden) {
+                table.unstated.get_or_insert(shared(&table.name));
+            }
             self.indexes.insert(index, name.clone());
         }
         self.tables.insert(name, table);
-        made.map(|()| true)
+        // The review names PostgreSQL's plain ones, of which the draft holds nothing.
+        made.map(|()| unique || !self.postgres())
     }
 
     fn alter(&mut self, c: &mut Cursor<'_, '_>, statement: &Statement<'_>) -> Read<()> {
@@ -2724,10 +2962,13 @@ impl<'a> Reader<'a> {
         let name = self.relation(c)?;
         c.mark('*');
         let Some(mut table) = self.tables.remove(&name) else {
-            // PostgreSQL gives an index its new name here too.
-            let read = match self.renamed(&name, &mut c.clone()) {
-                Ok(Some(to)) => self.rename(&name, to)?,
-                _ => false,
+            // PostgreSQL gives an index its new name here too, and MySQL a temporary table with
+            // its other changes.
+            let mut items = c.items().into_iter().rev();
+            let to = items.find_map(|mut item| self.renamed(&name, &mut item).ok()?);
+            let read = match to {
+                Some(to) => self.rename(&name, to)?,
+                None => false,
             };
             if !read {
                 self.skipped(statement, c.peek());
@@ -2735,6 +2976,7 @@ impl<'a> Reader<'a> {
             return Ok(());
         };
         let mut renamed = None;
+        let keys = table.keys.len();
         let stated = table.unstated.clone();
         self.columns -= table.fields.len();
         for mut action in c.items() {
@@ -2753,7 +2995,7 @@ impl<'a> Reader<'a> {
                 self.skipped(statement, first.as_ref());
             }
             if matches!(read, Action::Unknown | Action::Below) {
-                table.unstated = Some(changed(&table.name, self.line));
+                table.unstated = Some(changed("ALTER TABLE", &table.name, self.line));
             }
             if matches!(read, Action::Below) && !only {
                 table.spread = self.line;
@@ -2761,6 +3003,7 @@ impl<'a> Reader<'a> {
         }
         table.unstated = stated.or(table.unstated);
         self.columns += table.fields.len();
+        self.index_keys(&name, table.keys.get(keys..).unwrap_or_default());
         self.tables.insert(name.clone(), table);
         if let Some(to) = renamed {
             self.rename(&name, to)?;
@@ -2787,7 +3030,11 @@ impl<'a> Reader<'a> {
             let (keys, foreign) = (table.keys.len(), table.foreign.len());
             let mut own = c.clone();
             if own.eat(&["CONSTRAINT"]) {
-                own.name()?;
+                let symbol = own.name()?;
+                // `UNIQUE USING INDEX` is not read, but gives the index this name.
+                if self.postgres() && own.has(&["USING", "INDEX"]) {
+                    self.indexes.insert((name.0.clone(), symbol), name.clone());
+                }
             }
             let null = (own.eat(&["NOT", "NULL"]) && !own.has(&["NOT", "VALID"]))
                 || (own.is("PRIMARY") && table.kind != RelationKind::PartitionedTable);
@@ -3059,7 +3306,7 @@ impl<'a> Reader<'a> {
                         && *from <= line
                         && passed.insert(child.clone())
                     {
-                        let why = changed(&table.name, line);
+                        let why = changed("ALTER TABLE", &table.name, line);
                         table.unstated.get_or_insert(why);
                         open.push(child.clone());
                     }
@@ -3342,7 +3589,7 @@ impl<'a> Reader<'a> {
         let mut unstated = Vec::new();
         let mut keyed = false;
         for table in self.tables.values() {
-            keyed |= table.unstated.is_none() && !table.keys.is_empty();
+            keyed |= table.unstated.is_none() && table.keys.iter().any(|k| k.unique);
             if let Some(why) = &table.unstated {
                 unstated.push(Relation {
                     namespace: table.name.0.clone(),
@@ -3426,13 +3673,50 @@ fn names(list: &Cursor<'_, '_>) -> Read<Vec<String>> {
 }
 
 /// Why the columns of a table that an `ALTER TABLE` changed are not stated.
-fn changed(name: &Name, line: usize) -> String {
+fn changed(what: &str, name: &Name, line: usize) -> String {
     format!(
-        "the ALTER TABLE at line {} changes {}.{} in a way that is not read",
+        "the {what} at line {} changes {}.{} in a way that is not read",
         line >> NTH,
         name.0,
         name.1
     )
+}
+
+/// Why a table states no columns that has the name of a temporary relation, or an index with one.
+fn shared(name: &Name) -> String {
+    format!(
+        "{}.{}, or an index of it, has the name of a temporary table, view or index too, and a \
+         statement may change either",
+        name.0, name.1
+    )
+}
+
+/// `[TEMP] TABLE name AS` for PostgreSQL's `SELECT ... INTO [TEMP] [TABLE] name ...`, which makes
+/// the table that a `CREATE TABLE name AS SELECT ...` makes.
+fn into<'a>(c: &Cursor<'_, 'a>) -> Option<Vec<Token<'a>>> {
+    let mut c = c.clone();
+    while c.mark('(') {}
+    if !c.any(&["SELECT", "WITH"]) || !c.seek(&["SELECT"]) {
+        return None;
+    }
+    while c.seek(&["INTO"]) {
+        // `AS into` and `t.into` are names.
+        let before = c.tokens.get(c.at.checked_sub(2)?)?;
+        if before.is("AS") || *before == Token::Mark('.') {
+            continue;
+        }
+        let start = c.at;
+        while c.any(&["LOCAL", "GLOBAL", "TEMP", "TEMPORARY", "UNLOGGED"]) {
+            c.at += 1;
+        }
+        let kind = &c.tokens[start..c.at];
+        let _ = c.eat(&["TABLE"]);
+        let name = c.at;
+        c.qualified().ok()?;
+        let name = &c.tokens[name..c.at];
+        return Some([kind, &[Token::Word("TABLE")], name, &[Token::Word("AS")]].concat());
+    }
+    None
 }
 
 /// SQLite's rowid alias.
@@ -3526,7 +3810,7 @@ fn postgres_facts(
     });
     let mut constraints: Vec<(&str, Value)> = Vec::new();
     let mut indexes: Vec<(&str, Value)> = Vec::new();
-    for key in &table.keys {
+    for key in table.keys.iter().filter(|k| k.unique) {
         if key.declared == Declared::Index {
             let expressions = key.parts.iter().any(|(c, _)| c.is_none());
             indexes.push((
@@ -3642,7 +3926,7 @@ fn mysql_facts(table: &Table) -> Value {
         ])
     });
     let mut indexes = Vec::new();
-    for key in &table.keys {
+    for key in table.keys.iter().filter(|k| k.unique) {
         for (i, (column, prefix)) in key.parts.iter().enumerate() {
             indexes.push(object([
                 ("name", string(&key.name)),
@@ -4634,7 +4918,13 @@ mod tests {
                 own,
                 true,
             ),
-            // One that can wait carries no foreign key.
+            // One that is not unique, or can wait, carries no foreign key.
+            (
+                plain,
+                format!("CREATE INDEX j ON a (u); {i} {key} DROP INDEX i CASCADE;"),
+                none,
+                true,
+            ),
             (
                 plain,
                 format!("ALTER TABLE a ADD UNIQUE (u) DEFERRABLE; {i} {key} DROP INDEX i CASCADE;"),
@@ -4899,6 +5189,458 @@ mod tests {
         let snapshot = read_dump(text, "postgres").unwrap();
         let (_, why) = snapshot.relations[0].unreadable.clone().unwrap();
         assert!(why.contains("changes public.b in a way"), "{why}");
+    }
+
+    /// The names that MySQL 8.4.12 gives: a plain key has one too, letter case makes no other, and
+    /// a number that is free again is taken again.
+    #[test]
+    fn mysql_counts_the_names_of_all_keys() {
+        const LEFT: &str = "t(b bigint, c bigint)";
+        for (keys, statements, found) in [
+            ("KEY b (c), UNIQUE (b)", "", "b_2(b)"),
+            ("KEY (b), UNIQUE (b), UNIQUE (b, c)", "", "b_2(b) b_3(b, c)"),
+            (
+                "KEY (b), UNIQUE (b), UNIQUE (b, c)",
+                "DROP INDEX b_2 ON t",
+                "b_3(b, c)",
+            ),
+            (
+                "UNIQUE KEY B (c), UNIQUE (b)",
+                "DROP INDEX b ON t",
+                "b_2(b)",
+            ),
+            (
+                "UNIQUE KEY `É` (c), UNIQUE KEY e (b)",
+                "DROP INDEX é ON t",
+                "e(b)",
+            ),
+            (
+                "FULLTEXT INDEX b (c), SPATIAL KEY (b), UNIQUE (b)",
+                "",
+                "b_3(b)",
+            ),
+            (
+                "INDEX ((b + 1)), UNIQUE (b, (c + 1)), UNIQUE (b)",
+                "",
+                "b(b) functional_index_2?(b)",
+            ),
+            (
+                "UNIQUE (b)",
+                "CREATE INDEX b_2 ON t (c); ALTER TABLE t ADD UNIQUE (b, c)",
+                "b(b) b_3(b, c)",
+            ),
+            (
+                "UNIQUE (b), KEY (b)",
+                "DROP INDEX b_2 ON t; ALTER TABLE t ADD UNIQUE (b, c)",
+                "b(b) b_2(b, c)",
+            ),
+            ("KEY i (c), UNIQUE (b)", "DROP INDEX I ON t", "b(b)"),
+            // `TYPE` is the older `USING`.
+            (
+                "KEY k TYPE BTREE (c), UNIQUE KEY u TYPE BTREE (b), UNIQUE (c) TYPE BTREE",
+                "CREATE UNIQUE INDEX i TYPE BTREE ON t (b, c)",
+                "c(c) i(b, c) u(b)",
+            ),
+        ] {
+            let text = format!("USE d; CREATE TABLE t (b bigint, c bigint, {keys}); {statements};");
+            assert_eq!(
+                read("mysql", &text).unwrap(),
+                [format!("{LEFT} {found}")],
+                "{text}"
+            );
+        }
+        let text = "USE d; CREATE TABLE t (`primary` bigint, UNIQUE (`primary`));";
+        assert_eq!(
+            read("mysql", text).unwrap(),
+            ["t(primary bigint) primary_2(primary)"]
+        );
+        // A column that repeats a word has one key of it.
+        let text = "USE d; CREATE TABLE t (a bigint PRIMARY KEY KEY, b bigint UNIQUE UNIQUE KEY,
+            c bigint, KEY b_2 (c)); ALTER TABLE t MODIFY b bigint UNIQUE;";
+        assert_eq!(
+            read("mysql", text).unwrap(),
+            ["t(a bigint!, b bigint, c bigint) PRIMARY(a) b(b) b_3(b)"]
+        );
+        for keys in [
+            "b bigint UNIQUE, UNIQUE KEY B (c)",
+            "b bigint, KEY k (b), KEY k (c)",
+        ] {
+            let text = format!("USE d; CREATE TABLE t (c bigint, {keys});");
+            let error = read("mysql", &text).unwrap_err();
+            assert!(error.contains("two keys have the name"), "{error}");
+        }
+    }
+
+    /// An index that is dropped by a name that the text does not decide leaves no key.
+    #[test]
+    fn a_dropped_index_that_is_not_known_leaves_the_columns_unstated() {
+        for (dialect, text) in [
+            // The index of the foreign key has the name b, or the UNIQUE has it.
+            (
+                "mysql",
+                "CREATE TABLE a (b bigint, c bigint, UNIQUE (b), FOREIGN KEY (b, c) REFERENCES p (b, c));
+                DROP INDEX b ON a;",
+            ),
+            ("mysql", "CREATE TABLE a (b bigint UNIQUE); DROP INDEX i ON a;"),
+            ("mysql", "CREATE TABLE a (b bigint PRIMARY KEY); DROP INDEX `PRIMARY` ON a;"),
+            // The index over an expression has the first name.
+            (
+                "postgres",
+                "CREATE TABLE a (b bigint); CREATE INDEX ON a ((b::text)); CREATE UNIQUE INDEX ON a (b);
+                DROP INDEX a_b_idx1;",
+            ),
+            (
+                "postgres",
+                "CREATE TABLE a (b bigint); CREATE INDEX ON a ((b::text)); CREATE UNIQUE INDEX ON a (b);
+                DROP INDEX a_b_idx;",
+            ),
+            (
+                "postgres",
+                "CREATE TABLE a (b bigint); CREATE INDEX ON a ((b::text)); CREATE UNIQUE INDEX ON a (b);
+                CREATE UNIQUE INDEX ON a (b) WHERE b > 0; DROP INDEX a_b_idx1;",
+            ),
+            (
+                "postgres",
+                "CREATE TABLE a (b bigint); CREATE INDEX ON a ((b::text)); CREATE UNIQUE INDEX ON a (b);
+                ALTER INDEX a_b_idx1 RENAME TO i; DROP INDEX i;",
+            ),
+        ] {
+            let text = if dialect == "mysql" { format!("USE d; {text}") } else { text.to_owned() };
+            assert_eq!(read(dialect, &text).unwrap(), ["a()"], "{text}");
+        }
+        let text = "CREATE TABLE a (b bigint); CREATE UNIQUE INDEX ON a (b); DROP INDEX other_idx;";
+        assert_eq!(read("postgres", text).unwrap(), ["a(b bigint) a_b_idx(b)"]);
+    }
+
+    /// PostgreSQL's relations of one schema share their names: an index that the text does not
+    /// name takes the first one that is free, and `IF NOT EXISTS` finds the index of any table.
+    #[test]
+    fn postgres_indexes_share_the_names_of_their_schema() {
+        const TABLES: &str =
+            "CREATE TABLE a (u bigint, v bigint); CREATE TABLE b (u bigint, v bigint);";
+        const NAMED: &str = "CREATE UNIQUE INDEX a_u_idx ON b (v); CREATE UNIQUE INDEX ON a (u);";
+        for (text, a, b) in [
+            (NAMED.to_owned(), " a_u_idx1(u)", " a_u_idx(v)"),
+            (format!("{NAMED} DROP INDEX a_u_idx;"), " a_u_idx1(u)", ""),
+            (
+                format!("{NAMED} ALTER INDEX a_u_idx RENAME TO q; DROP INDEX q;"),
+                " a_u_idx1(u)",
+                "",
+            ),
+            (
+                format!("{NAMED} ALTER TABLE a RENAME TO c; ALTER TABLE c RENAME TO a; DROP INDEX a_u_idx;"),
+                " a_u_idx1(u)",
+                "",
+            ),
+            // The name is free for the text, so the server gave the index of `a` another one.
+            (
+                "CREATE UNIQUE INDEX ON a (u); CREATE UNIQUE INDEX a_u_idx ON b (v); ALTER TABLE a
+                RENAME TO c; ALTER TABLE c RENAME TO a; DROP INDEX a_u_idx;"
+                    .to_owned(),
+                " a_u_idx(u)",
+                "",
+            ),
+            (
+                "ALTER TABLE b ADD CONSTRAINT a_u_idx UNIQUE (v); CREATE UNIQUE INDEX ON a (u);
+                DROP INDEX a_u_idx1;"
+                    .to_owned(),
+                "",
+                " a_u_idx(v)",
+            ),
+            (
+                "ALTER TABLE b ADD CONSTRAINT a_u_key UNIQUE (v); ALTER TABLE a ADD UNIQUE (u);
+                ALTER INDEX a_u_key RENAME TO q;"
+                    .to_owned(),
+                " a_u_key1(u)",
+                " q(v)",
+            ),
+            (
+                "CREATE UNIQUE INDEX ON a (u); CREATE UNIQUE INDEX a_u_idx ON a (v);
+                ALTER INDEX a_u_idx RENAME TO q;"
+                    .to_owned(),
+                " a_u_idx(u) q(v)",
+                "",
+            ),
+            // The server drops no index of a constraint.
+            (
+                "ALTER TABLE a ADD CONSTRAINT k UNIQUE (u); DROP INDEX k;".to_owned(),
+                " k(u)",
+                "",
+            ),
+            // Plain indexes have names too.
+            (
+                "CREATE INDEX ON a (u); CREATE UNIQUE INDEX ON a (u); DROP INDEX a_u_idx1;".to_owned(),
+                "",
+                "",
+            ),
+            (
+                "CREATE INDEX i ON a (u); CREATE UNIQUE INDEX IF NOT EXISTS i ON b (v);".to_owned(),
+                "",
+                "",
+            ),
+            (
+                "CREATE INDEX i ON a (u); DROP INDEX i; CREATE UNIQUE INDEX IF NOT EXISTS i ON b (v);"
+                    .to_owned(),
+                "",
+                " i(v)",
+            ),
+            (
+                "CREATE UNIQUE INDEX i ON a (u); CREATE UNIQUE INDEX IF NOT EXISTS i ON b (v);".to_owned(),
+                " i(u)",
+                "",
+            ),
+            (
+                "ALTER TABLE a ADD CONSTRAINT i UNIQUE (u); CREATE UNIQUE INDEX IF NOT EXISTS i ON b (v);"
+                    .to_owned(),
+                " i(u)",
+                "",
+            ),
+            (
+                "CREATE UNIQUE INDEX IF NOT EXISTS a ON b (v);".to_owned(),
+                "",
+                "",
+            ),
+            // The second one fails on the server.
+            (
+                "CREATE UNIQUE INDEX i ON a (u); CREATE UNIQUE INDEX i ON b (v);".to_owned(),
+                " i(u)",
+                "",
+            ),
+        ] {
+            assert_eq!(
+                read("postgres", &format!("{TABLES} {text}")).unwrap(),
+                [
+                    format!("a(u bigint, v bigint){a}"),
+                    format!("b(u bigint, v bigint){b}")
+                ],
+                "{text}"
+            );
+        }
+        // A partition's are named in the order of its table's, and the review speaks of keys alone.
+        let text = "CREATE TABLE t (u bigint) PARTITION BY RANGE (u); CREATE TABLE a (u bigint);
+            CREATE INDEX ON t (u); CREATE UNIQUE INDEX ON t (u);
+            ALTER TABLE t ATTACH PARTITION a DEFAULT;";
+        let found = read("postgres", text).unwrap();
+        assert_eq!(
+            found,
+            ["a(u bigint) a_u_idx1(u)", "t(u bigint) t_u_idx1(u)"]
+        );
+        let text = format!("{TABLES} CREATE INDEX ON a (u);");
+        let review = read_dump(text.as_bytes(), "postgres").unwrap().review;
+        assert!(
+            review
+                .iter()
+                .all(|item| item.detail == "ddl_statement_not_admitted")
+        );
+        let text = format!(
+            "{TABLES} CREATE UNIQUE INDEX i ON a (u); ALTER TABLE a ADD CONSTRAINT j UNIQUE USING INDEX i;
+            CREATE UNIQUE INDEX IF NOT EXISTS j ON b (v);"
+        );
+        let found = read("postgres", &text).unwrap();
+        assert_eq!(found, ["a()", "b(u bigint, v bigint)"]);
+        // The dropped column took its index along.
+        let text = format!(
+            "{TABLES} CREATE UNIQUE INDEX i ON a (v); ALTER TABLE a DROP COLUMN v;
+            CREATE UNIQUE INDEX i ON b (v);"
+        );
+        let found = read("postgres", &text).unwrap();
+        assert_eq!(found, ["a()", "b(u bigint, v bigint) i(v)"]);
+        let text = "CREATE TABLE a (u INT); CREATE TABLE b (u INT); CREATE INDEX i ON a (u);
+            CREATE UNIQUE INDEX IF NOT EXISTS I ON b (u);";
+        assert_eq!(read("sqlite", text).unwrap(), ["a(u INT)", "b(u INT)"]);
+    }
+
+    /// PostgreSQL's `SELECT ... INTO` makes a table, whose columns the text does not state.
+    #[test]
+    fn a_select_into_makes_a_table() {
+        const T: &str = "CREATE TABLE t (id bigint NOT NULL, z bigint);";
+        const INDEX: &str = "CREATE UNIQUE INDEX i ON t (z); ALTER TABLE t ALTER z SET NOT NULL;";
+        for select in [
+            "SELECT 1 AS id, 2 AS z INTO TEMP t",
+            "SELECT 1 AS into, x.into INTO TEMPORARY TABLE t FROM x",
+            "WITH q AS (SELECT 1 AS id) SELECT id INTO LOCAL TEMP t FROM q",
+            "(SELECT 1 AS id INTO pg_temp.t)",
+        ] {
+            let text = format!("{T} {select}; {INDEX}");
+            assert_eq!(read("postgres", &text).unwrap(), ["t()"], "{select}");
+        }
+        for select in [
+            "SELECT 1 AS id INTO b",
+            "SELECT 1 AS id INTO UNLOGGED TABLE b UNION ALL SELECT 2",
+        ] {
+            let text = format!(
+                "{T} {select}; CREATE TABLE IF NOT EXISTS b (id bigint PRIMARY KEY, u bigint UNIQUE);"
+            );
+            let whole = ["b()", "t(id bigint!, z bigint)"];
+            assert_eq!(read("postgres", &text).unwrap(), whole, "{select}");
+        }
+        for other in [
+            "WITH q AS (SELECT 1 AS id) INSERT INTO t SELECT id FROM q",
+            "SELECT 1 AS into, x.into FROM x",
+            "SELECT (SELECT 1) AS id FROM t",
+        ] {
+            let whole = ["t(id bigint!, z bigint)"];
+            assert_eq!(
+                read("postgres", &format!("{T} {other};")).unwrap(),
+                whole,
+                "{other}"
+            );
+        }
+    }
+
+    /// The index of a temporary table is found before another one with its name.
+    #[test]
+    fn a_temporary_tables_index_hides_the_others_with_its_name() {
+        const P: &str = "CREATE TABLE p (a bigint); CREATE TABLE q (a bigint);";
+        const OWN: &str = "CREATE UNIQUE INDEX i ON p (a);";
+        const TEMPORARY: &str = "CREATE TEMP TABLE x (a bigint); CREATE UNIQUE INDEX i ON x (a);";
+        for dialect in ["postgres", "sqlite"] {
+            for text in [
+                format!("{OWN} {TEMPORARY} DROP INDEX i;"),
+                format!("{OWN} {TEMPORARY} DROP INDEX i; DROP INDEX i;"),
+                format!("{TEMPORARY} {OWN} DROP INDEX i;"),
+            ] {
+                let found = read(dialect, &format!("{P} {text}")).unwrap().join("; ");
+                assert_eq!(
+                    found.to_lowercase(),
+                    "p(); q(a bigint)",
+                    "{dialect}: {text}"
+                );
+            }
+        }
+        for text in [
+            format!("{OWN} {TEMPORARY} ALTER INDEX i RENAME TO j; DROP INDEX i;"),
+            "CREATE UNIQUE INDEX j ON p (a); CREATE TEMP TABLE x (a bigint); CREATE INDEX i ON x (a);
+            ALTER INDEX i RENAME TO j; ALTER INDEX j RENAME TO k;"
+                .to_owned(),
+            format!("{TEMPORARY} CREATE UNIQUE INDEX j ON p (a); ALTER INDEX j RENAME TO i; DROP TABLE x;
+                DROP INDEX i;"),
+        ] {
+            let found = read("postgres", &format!("{P} {text}")).unwrap();
+            assert_eq!(found, ["p()", "q(a bigint)"], "{text}");
+        }
+    }
+
+    /// The name of a temporary index that is dropped is free for others.
+    #[test]
+    fn a_dropped_temporary_index_hides_none() {
+        let text = "CREATE TABLE p (a bigint); CREATE TEMP TABLE x (a bigint);
+            CREATE UNIQUE INDEX i ON x (a); DROP INDEX i; CREATE UNIQUE INDEX i ON p (a);";
+        assert_eq!(read("postgres", text).unwrap(), ["p(a bigint) i(a)"]);
+    }
+
+    /// A temporary table is found before another one with its name.
+    #[test]
+    fn a_temporary_table_hides_the_others_with_its_name() {
+        const TEMPORARY: &str = "CREATE TEMPORARY TABLE t (a bigint);";
+        const INDEX: &str = "CREATE UNIQUE INDEX i ON t (a);";
+        for (dialect, before) in [
+            ("postgres", ""),
+            ("mysql", "USE d;"),
+            ("duckdb", ""),
+            ("sqlite", ""),
+        ] {
+            let own = format!("{before} CREATE TABLE t (a bigint); CREATE TABLE u (a bigint);");
+            for text in [
+                format!("{own} {TEMPORARY} {INDEX}"),
+                format!(
+                    "{before} {TEMPORARY} CREATE TABLE t (a bigint); CREATE TABLE u (a bigint); {INDEX}"
+                ),
+                // The rows of a table that is dropped here may be the other's.
+                format!("{own} {TEMPORARY} DROP TABLE t; {INDEX}"),
+                format!("{own} {TEMPORARY} ALTER TABLE t RENAME TO w;"),
+                format!(
+                    "{own} CREATE TEMPORARY TABLE w (a bigint); ALTER TABLE w RENAME TO t; {INDEX}"
+                ),
+            ] {
+                let found = read(dialect, &text).unwrap().join("; ").to_lowercase();
+                assert_eq!(found, "t(); u(a bigint)", "{dialect}: {text}");
+            }
+            // One that is gone hides none.
+            let text = format!("{before} {TEMPORARY} DROP TABLE t; CREATE TABLE t (a bigint);");
+            let found = read(dialect, &text).unwrap().join("; ").to_lowercase();
+            assert_eq!(found, "t(a bigint)", "{dialect}");
+        }
+        let text = "USE d; CREATE TABLE t (a bigint); DROP TEMPORARY TABLE IF EXISTS t;
+            CREATE TEMPORARY TABLE e.t (a bigint); CREATE UNIQUE INDEX i ON d.t (a);";
+        assert_eq!(read("mysql", text).unwrap(), ["t(a bigint) i(a)"]);
+        let own = "CREATE TABLE c (u bigint); CREATE TEMP TABLE b (u bigint);";
+        for (name, found) in [
+            ("main.b", "c()"),
+            ("memory.main.b", "c(u bigint, y bigint)"),
+        ] {
+            let text =
+                format!("{own} ALTER TABLE {name} RENAME TO c; ALTER TABLE c ADD COLUMN y bigint;");
+            let whole = read("duckdb", &text).unwrap().join("; ");
+            assert_eq!(whole.to_lowercase(), found, "{name}");
+        }
+        // `RENAME TABLE` finds no temporary table, and `ALTER TABLE` renames one that it changes.
+        let own = "USE d; CREATE TABLE t (a bigint); CREATE TABLE u (a bigint);
+            CREATE TEMPORARY TABLE t (a bigint);";
+        for (statements, found) in [
+            (
+                "RENAME TABLE t TO w; CREATE TABLE t (a bigint UNIQUE);",
+                ["t()", "u(a bigint)", "w()"].as_slice(),
+            ),
+            (
+                "ALTER TABLE t RENAME TO u, ADD UNIQUE (a); CREATE UNIQUE INDEX i ON u (a);",
+                &["t()", "u()"],
+            ),
+        ] {
+            let text = format!("{own} {statements}");
+            assert_eq!(read("mysql", &text).unwrap(), found, "{statements}");
+        }
+        // A table that gets the name of a temporary one, too: no statement says when that is gone.
+        for (dialect, before) in [
+            ("postgres", ""),
+            ("mysql", "USE d;"),
+            ("duckdb", ""),
+            ("sqlite", ""),
+        ] {
+            let text = format!(
+                "{before} CREATE TABLE u (a bigint); {TEMPORARY} ALTER TABLE u RENAME TO t;"
+            );
+            let found = read(dialect, &text).unwrap().join("; ").to_lowercase();
+            assert_eq!(found, "t()", "{dialect}");
+        }
+        // Table names differ in letter case on MySQL alone.
+        let text = "USE d; CREATE TABLE t (a bigint); CREATE TEMPORARY TABLE T (a bigint);";
+        assert_eq!(read("mysql", text).unwrap(), ["t(a bigint)"]);
+        let text = "CREATE TABLE t (a int); CREATE TEMPORARY TABLE T (a int);";
+        assert_eq!(read("sqlite", text).unwrap(), ["t()"]);
+        let text = "CREATE TABLE temp.t (a int); CREATE TABLE u (a int);";
+        assert_eq!(read("sqlite", text).unwrap(), ["u(a INT)"]);
+    }
+
+    #[test]
+    fn the_last_word_of_a_mysql_column_says_whether_it_takes_null() {
+        let text = "USE d; CREATE TABLE t (a int NOT NULL NULL, b int NULL NOT NULL,
+            c int NULL AUTO_INCREMENT UNIQUE);
+            CREATE TABLE u (a int AUTO_INCREMENT NULL UNIQUE);";
+        assert_eq!(
+            read("mysql", text).unwrap(),
+            ["t(a int, b int!, c int!) c(c)", "u(a int) a(a)"]
+        );
+    }
+
+    /// A new table has no row that breaks a key which is NOT VALID.
+    #[test]
+    fn a_foreign_key_of_a_new_table_is_valid() {
+        let of = |text: &str| read("postgres", text).unwrap().pop().unwrap();
+        let table = "CREATE TABLE p (a int PRIMARY KEY); CREATE TABLE t (a int";
+        let key = "FOREIGN KEY (a) REFERENCES p";
+        assert_eq!(
+            of(&format!("{table}, {key} NOT VALID);")),
+            "t(a integer) t_a_fkey(a) -> p"
+        );
+        assert_eq!(
+            of(&format!("{table}, {key} NOT ENFORCED);")),
+            "t(a integer) t_a_fkey?(a) -> p"
+        );
+        assert_eq!(
+            of(&format!("{table}); ALTER TABLE t ADD {key} NOT VALID;")),
+            "t(a integer) t_a_fkey?(a) -> p"
+        );
     }
 
     /// A new name is one of the path's first schema, and any other is looked up along the path.

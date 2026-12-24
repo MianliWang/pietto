@@ -19,7 +19,7 @@ from _pietto_project_package import _TreePackage, _write_package_tree
 from _pietto_project_package_compilation import QUERIES as PACKAGE_QUERIES
 from _pietto_project_package_compilation import SHOP, tree
 import pietto.cli as cli
-from pietto.compiler import lineage
+from pietto.compiler import compile_sql, lineage
 
 _CONFIG = 'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n'
 
@@ -654,6 +654,67 @@ def test_the_contract_of_every_target_names_its_columns(target: str) -> None:
     found = _physical(document)
     assert code == 0 and found
     assert found.items() <= expected.items()
+
+
+@pytest.mark.parametrize(
+    ("target", "query", "field", "output"),
+    [
+        ("postgres", "order_totals", "qty", "total_cents"),
+        ("mysql", "balances", "seq", "balance_cents"),
+        ("duckdb", "wait_summary", "wait_minutes", "measured"),
+        ("sqlite", "event_calendar", "id", "event_hour"),
+    ],
+)
+def test_a_window_that_nothing_uses_changes_neither_lineage_nor_sql(
+    tmp_path: Path, target: str, query: str, field: str, output: str
+) -> None:
+    """`check` takes any name in such a window, so the lineage has to take it too."""
+    example = Path(__file__).parents[1] / "examples" / "projects" / target
+    files = {path.name: path.read_text(encoding="utf-8") for path in example.iterdir()}
+
+    def results(name: str, windows: str) -> tuple[str, str, list[Any]]:
+        head, start, rest = files["main.pietto"].partition("    from ")
+        source, line, rest = rest.partition("\n")
+        root = tmp_path / name
+        root.mkdir()
+        text = head + start + source + line + windows + rest
+        _project(root, {**files, "main.pietto": text})
+        emitted = compile_sql(
+            root,
+            module="main.pietto",
+            kind="query",
+            name=query,
+            dialect=target,
+            emission_contract="contract.json",
+        )
+        assert emitted.status == "VERIFIED", emitted.document
+        _, text, _ = _run("explain", "--lineage", "--project", str(root))
+        _, document = _json("--project", str(root))
+        reads = [
+            [(read["id"], read["target"]) for read in relation["reads"]]
+            for relation in document["relations"]
+        ]
+        return json.loads(emitted.document)["sql"], text, reads
+
+    without = results("none", "")
+    for number, windows in enumerate(
+        [
+            "    let win = window(partition by nope)\n",
+            f"    let win = window(partition by {field} order by nope desc)\n",
+            f"    let one = window(partition by {field}, nope)\n"
+            f"    let two = window one (order by {field}, nope)\n",
+        ]
+    ):
+        assert results(str(number), windows) == without, windows
+    # The document has the reads of a window whose names are known, as an output is over groups.
+    for number, windows in enumerate(
+        [
+            f"    let win = window(order by {output})\n",
+            "    let one = window(partition by nope)\n"
+            f"    let two = window one (order by {field})\n",
+        ]
+    ):
+        assert results(f"known{number}", windows)[:2] == without[:2], windows
 
 
 def test_a_dependency_source_has_the_physical_column_of_its_module(

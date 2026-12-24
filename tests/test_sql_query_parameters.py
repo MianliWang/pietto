@@ -576,6 +576,37 @@ def test_a_date_list_takes_a_parameter_beside_a_full_date_text(tmp_path, target)
     assert "a Text literal writes its value in full" in blocker["suggestion"]
 
 
+@pytest.mark.parametrize(
+    "width,admitted",
+    [
+        ("k", True),
+        ("k + 1", True),
+        ("k if a > 1 else 9", True),
+        # The contract states a narrow range for `a`.
+        ("a + k", True),
+        # A binding of 0 gives a width of 0.
+        ("len(s) * k", True),
+        ("len(s) + k", False),
+        ("-(k - len(s))", False),
+        ("coalesce(k, len(s))", False),
+        ("k if a > 1 else len(s)", False),
+    ],
+)
+def test_an_lpad_width_that_no_binding_brings_into_range_is_refused(
+    tmp_path, width, admitted
+):
+    """MySQL takes a width that is proven in 32 bits, and a `len` is a BIGINT: the binding
+    refused every value of `k`."""
+    clauses = f'    select:\n        id\n        z = lpad(s, {width}, "0")\n'
+    result = _scalar_result(tmp_path / "pg", "postgres", "(k: Int)", clauses)
+    assert result["status"] == "VERIFIED"
+    result = _scalar_result(tmp_path / "my", "mysql", "(k: Int)", clauses)
+    if admitted:
+        assert result["status"] == "VERIFIED"
+    else:
+        assert _blocked(result) == [("PIE-B1002", "lpad_width_out_of_range")]
+
+
 @pytest.mark.parametrize("target", ["postgres", "mysql"])
 @pytest.mark.parametrize("operator", ["+", "-", "*"])
 def test_an_order_name_reads_an_output_that_a_parameter_computes(

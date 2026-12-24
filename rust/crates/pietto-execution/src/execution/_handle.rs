@@ -301,15 +301,10 @@ impl Managed {
 
 /// The thread an opened attempt's Python owner started (the deadline `threading.Timer`, MySQL's
 /// control `Thread`). It held the owner until it ended, so a dropped handle kept its session until
-/// then and interpreter exit waited for it: the shell starts a Python thread so named that holds
-/// the handle until `ended` disconnects.
+/// then and interpreter exit waited for it: the shell starts a Python thread that holds the handle
+/// until `ended` disconnects.
 #[derive(Debug)]
 pub struct OwnerThread {
-    /// The name set on the thread: given to `Thread(name=...)` when `named` (MySQL's control
-    /// thread), else set on a `threading.Timer()` that threading's counter first named `Thread-N`;
-    /// `None` keeps that name (DuckDB's timer).
-    pub name: Option<String>,
-    pub named: bool,
     /// `timer.daemon = True` (DuckDB's); the others inherit the opening thread's flag.
     pub daemon: bool,
     /// Disconnects when the owner's own thread ends.
@@ -453,8 +448,6 @@ impl OwnerMethods for DuckDBAttempt {
             .timer_end
             .take()?;
         Some(OwnerThread {
-            name: None,
-            named: false,
             daemon: true,
             ended,
         })
@@ -579,10 +572,8 @@ impl RouteAttempt for PostgresExecution {
         self.__exit__(error.map(OwnerError::Raised).as_ref());
     }
     fn take_timer(&mut self) -> Option<OwnerThread> {
-        let (name, ended) = PostgresExecution::take_timer(self)?;
+        let ended = PostgresExecution::take_timer(self)?;
         Some(OwnerThread {
-            name: Some(name),
-            named: false,
             daemon: false,
             ended,
         })
@@ -616,10 +607,8 @@ impl RouteAttempt for PostgresADBCExecution {
         self.__exit__(error.map(OwnerError::Raised).as_ref());
     }
     fn take_timer(&mut self) -> Option<OwnerThread> {
-        let (name, ended) = PostgresADBCExecution::take_timer(self)?;
+        let ended = PostgresADBCExecution::take_timer(self)?;
         Some(OwnerThread {
-            name: Some(name),
-            named: false,
             daemon: false,
             ended,
         })
@@ -649,10 +638,8 @@ impl RouteAttempt for MySQLExecution {
         self.__exit__(error.map(MySQLError::Raised).as_ref());
     }
     fn take_timer(&mut self) -> Option<OwnerThread> {
-        let (name, ended) = MySQLExecution::take_timer(self)?;
+        let ended = MySQLExecution::take_timer(self)?;
         Some(OwnerThread {
-            name: Some(name),
-            named: true,
             daemon: false,
             ended,
         })

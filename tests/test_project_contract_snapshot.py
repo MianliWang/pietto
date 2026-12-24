@@ -171,6 +171,13 @@ KEYS = {
         "t: Text",
         True,
     ),
+    # A foreign key of extra.tree itself rests on this index.
+    "postgres unique index": (
+        "postgres",
+        'postgres.table("extra.tree")',
+        "id: Int",
+        True,
+    ),
     "mysql unique key beside a prefix one": (
         "mysql",
         'mysql.table("extra.edge")',

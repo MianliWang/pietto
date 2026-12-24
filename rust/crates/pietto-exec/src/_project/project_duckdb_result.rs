@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use arrow_array::{Array, ArrayRef, RecordBatch, make_array};
 use arrow_data::ArrayData;
-use arrow_data::transform::MutableArrayData;
+use arrow_data::transform::{Capacities, MutableArrayData};
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef, TimeUnit};
 use pietto_emit::_project::project_duckdb_emission::DuckDBExecutionFacts;
 use pietto_plan::_project::project_sql_plan::Raised;
@@ -144,7 +144,7 @@ impl Table {
             .map(|chunks| {
                 // arrow-rs needs a bitmap when an input carries one, even with no NULL in it.
                 let bitmap = chunks.iter().any(|c| c.nulls().is_some());
-                let mut out = MutableArrayData::new(chunks.iter().collect(), bitmap, length);
+                let mut out = copy_of(chunks.iter().collect(), bitmap, length)?;
                 for (i, chunk) in chunks.iter().enumerate() {
                     out.try_extend(i, 0, chunk.len())?;
                 }
@@ -199,6 +199,32 @@ fn referenced(array: &ArrayRef) -> usize {
     validity + values
 }
 
+/// The copy that the rows of `chunks` are written to, with the room for `rows` of them and for
+/// their text: arrow-rs panics where a buffer that has to grow finds no memory.
+///
+/// # Errors
+/// arrow-rs's `MemoryError` where there is no such room.
+pub fn copy_of(
+    chunks: Vec<&ArrayData>,
+    nulls: bool,
+    rows: usize,
+) -> Result<MutableArrayData<'_>, ArrowError> {
+    let text = |chunk: &&ArrayData| match chunk.data_type() {
+        DataType::Utf8 | DataType::Binary => {
+            let offsets = chunk.buffer::<i32>(0);
+            offsets
+                .get(chunk.len())
+                .map(|end| (end - offsets[0]) as usize)
+        }
+        _ => None,
+    };
+    let room = match chunks.iter().filter_map(text).sum() {
+        0 => Capacities::Array(rows),
+        bytes => Capacities::Binary(rows, Some(bytes)),
+    };
+    MutableArrayData::try_with_capacities(chunks, nulls, room)
+}
+
 /// The rows of `chunks` as one array laid out as DuckDB's Arrow appender writes a reader's batch:
 /// fresh buffers from offset 0, and a validity bitmap even where no row is NULL (Arrow C++ keeps
 /// it and `nbytes` counts it), the bits after the last row set, as are a boolean's values'.
@@ -216,7 +242,7 @@ pub fn appended(chunks: &[&ArrayData]) -> Result<ArrayData, ArrowError> {
         .as_ref()
         .is_some_and(|kind| arrow_data::layout(kind).can_contain_null_mask);
     let rows = if masked { 8 * used + 1 } else { length };
-    let mut out = MutableArrayData::new(chunks.to_vec(), masked, rows);
+    let mut out = copy_of(chunks.to_vec(), masked, rows)?;
     for (i, chunk) in chunks.iter().enumerate() {
         out.try_extend(i, 0, chunk.len())?;
     }

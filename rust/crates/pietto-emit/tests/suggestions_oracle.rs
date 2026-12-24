@@ -203,12 +203,12 @@ fn named_way(code: &str, detail: &str, family: Option<&str>) -> Option<String> {
                  since`; otherwise, {SINGLE_FILE}."
             ),
             "between_types_not_admitted" => format!(
-                "Give every value of the range one type and carrier. Beside a Date or Timestamp, a Text \
+                "Give every value of the range one type and carrier, or mix Decimal and Int. Beside a Date or Timestamp, a Text \
                  literal writes its value in full, such as \"2024-03-01\" or \"2024-03-01 12:30:00\". \
                  Otherwise, {SINGLE_FILE}."
             ),
             "membership_types_not_admitted" => format!(
-                "Give every value of a list one type and carrier. Beside a Date or Timestamp, a Text \
+                "Give every value of a list one type and carrier, or mix Decimal and Int. Beside a Date or Timestamp, a Text \
                  literal writes its value in full, such as \"2024-03-01\" or \"2024-03-01 12:30:00\". A \
                  relation read takes a value of its column's type: to filter by a literal write `where \
                  any(r.day == \"2024-03-01\" for r in days)`, not `\"2024-03-01\" in days`. Otherwise, \

@@ -934,7 +934,8 @@ once, and it is copied once (D79.19, D79.29).
    disjoint from the caller's; a copy that shares one breaks an internal
    invariant, not a rule about the input, so `execute()` refuses it with the
    unclassified `PIE-R1999` `capture_copy_failed`, which is not one of
-   the input refusals above. The Rust reader builds a fresh array from
+   the input refusals above, as it does where there is no memory for the
+   copy. The Rust reader builds a fresh array from
    the selected chunks with Arrow's `MutableArrayData`.
 
 6. **Declared keys.** A JOIN with an aggregate, or any aggregate with

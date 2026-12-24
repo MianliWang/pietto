@@ -92,7 +92,8 @@ const POSTGRES: &str = r"SELECT pg_catalog.json_build_object(
         FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
         WHERE i.indrelid = c.oid AND i.indisunique
           AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k
-                          WHERE k.conindid = i.indexrelid AND k.conrelid = c.oid)), '[]'::pg_catalog.json)
+                          WHERE k.conindid = i.indexrelid AND k.conrelid = c.oid
+                            AND k.contype IN ('p', 'u', 'x'))), '[]'::pg_catalog.json)
     ) ORDER BY n.nspname, c.relname)
     FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
     WHERE {schemas} AND c.relkind IN ('r', 'p', 'v', 'm', 'f')), '[]'::pg_catalog.json))

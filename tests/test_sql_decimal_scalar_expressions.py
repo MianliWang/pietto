@@ -324,6 +324,36 @@ def _project(root: Path, target: str, body: str) -> dict[str, Any]:
     return document
 
 
+@pytest.mark.parametrize("target", ["postgres", "mysql"])
+@pytest.mark.parametrize(
+    "condition",
+    [
+        "price in (1, None)",
+        "price not in (n, None, amount)",
+        "coalesce(None, n, price) == amount",
+    ],
+)
+def test_a_none_beside_decimals_and_ints_can_be_executed(
+    tmp_path: Path, target: str, condition: str
+) -> None:
+    """The `None` has the one type of the others, for the compiled query too."""
+    from pietto.execution import compile_query
+
+    root = tmp_path / "project"
+    body = f"query q:\n    from t\n    where {condition}\n    select id\n"
+    _project(root, target, body)
+    query = compile_query(
+        root,
+        module="main.pietto",
+        kind="query",
+        name="q",
+        dialect=target,
+        emission_contract="contract.json",
+    )
+    assert query.emission is not None
+    assert json.loads(query.emission)["status"] == "VERIFIED"
+
+
 @pytest.mark.parametrize("target", ["postgres", "mysql", "duckdb"])
 def test_a_project_decimal_has_the_type_of_a_single_file(
     tmp_path: Path, target: str

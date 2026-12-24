@@ -30,6 +30,10 @@ ALTER TABLE extra.edge ADD CONSTRAINT edge_d_unique UNIQUE NULLS NOT DISTINCT (d
 CREATE TABLE extra.child (id bigint PRIMARY KEY, edge_id bigint, edge_t text COLLATE "C");
 ALTER TABLE extra.child ADD CONSTRAINT child_edge_nv FOREIGN KEY (edge_id) REFERENCES extra.edge (id) NOT VALID;
 ALTER TABLE extra.child ADD CONSTRAINT child_edge_ne FOREIGN KEY (edge_t) REFERENCES extra.edge (t) NOT ENFORCED;
+-- A key by a plain unique index, on which a foreign key of its own table rests.
+CREATE TABLE extra.tree (id bigint NOT NULL, up bigint);
+CREATE UNIQUE INDEX tree_id ON extra.tree (id);
+ALTER TABLE extra.tree ADD CONSTRAINT tree_up FOREIGN KEY (up) REFERENCES extra.tree (id);
 CREATE VIEW extra.v_edge AS SELECT id, t FROM extra.edge;
 CREATE MATERIALIZED VIEW extra.mv AS SELECT id FROM extra.edge;
 CREATE SCHEMA "o'dd\sch";

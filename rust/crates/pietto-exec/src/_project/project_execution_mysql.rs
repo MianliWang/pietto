@@ -1289,11 +1289,10 @@ impl MySQLExecution {
         self._controller.as_ref().is_none_or(MySQLControl::joined)
     }
 
-    /// The control thread's name and a receiver that disconnects when it ends, once: the shell's
-    /// Python thread of that name holds the owner until then, as the control `Thread` did.
-    pub fn take_timer(&mut self) -> Option<(String, std::sync::mpsc::Receiver<()>)> {
-        let controller = self._controller.as_mut()?;
-        Some((controller.name.clone(), controller.ended.take()?))
+    /// A receiver that disconnects when the control thread ends, once: the shell's Python thread
+    /// holds the owner until then, as the control `Thread` did.
+    pub fn take_timer(&mut self) -> Option<std::sync::mpsc::Receiver<()>> {
+        self._controller.as_mut()?.ended.take()
     }
 
     /// py: line 629

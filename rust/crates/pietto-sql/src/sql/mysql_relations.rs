@@ -16,6 +16,7 @@ use pietto_ir::ir::model::{
     TypeKindIR, WindowOrderItemIR, WindowSpecIR, WindowUseKindIR,
 };
 use pietto_semantic::_generated_names::generated_name;
+use pietto_semantic::semantic::decimal_types::DecimalType;
 use pietto_semantic::semantic::model::DeclaredDigits;
 
 use crate::sql::decimals;
@@ -240,11 +241,31 @@ pub fn refuse_inexact_decimals(
 type Counted = Result<(i64, i64), ()>;
 
 /// native: an upper bound (p, s) of a Decimal or Int value, at most p - s integer digits at a
-/// MySQL scale of at most s, by MySQL's own typing of each kind: a declared source field's, or
-/// the bound of the expression that writes a relation's output (each counted once in
-/// `outputs`, Err while it is counted). A bare `Decimal` field counts (0, 0), so the bound of a
-/// value that reads one is a lower bound of MySQL's.
+/// MySQL scale of at most s: that of `own_digits`, or the type that its SQL gives it and fails
+/// past (`guarded_decimal`) where this one is narrower.
 fn value_digits(
+    expression: &ExpressionIR,
+    declared: &DeclaredDigits,
+    relations: &Relations,
+    outputs: &mut HashMap<OutputKey, Counted>,
+) -> Counted {
+    let own = own_digits(expression, declared, relations, outputs);
+    narrower(decimals::checked(expression), own)
+}
+
+fn narrower(typed: Option<DecimalType>, own: Counted) -> Counted {
+    match (typed, own) {
+        (None, own) => own,
+        (Some(typed), Ok(own)) if own.0 < typed.precision => Ok(own),
+        (Some(typed), _) => Ok((typed.precision, typed.scale)),
+    }
+}
+
+/// `value_digits` by MySQL's own typing of each kind: a declared source field's, or the bound of
+/// the expression that writes a relation's output (each counted once in `outputs`, Err while it
+/// is counted). A bare `Decimal` field counts (0, 0), so the bound of a value that reads one is a
+/// lower bound of MySQL's.
+fn own_digits(
     expression: &ExpressionIR,
     declared: &DeclaredDigits,
     relations: &Relations,
@@ -273,7 +294,11 @@ fn value_digits(
             let output = (relation.projections.iter())
                 .find(|item| item.name.as_deref() == Some(&field.name))
                 .ok_or(())?;
-            let found = value_digits(&output.expression, declared, relations, outputs);
+            // The column of a computed Decimal is converted to its type.
+            let found = narrower(
+                decimals::output_type(&output.expression),
+                value_digits(&output.expression, declared, relations, outputs),
+            );
             outputs.insert(key, found);
             found
         }

@@ -1411,8 +1411,14 @@ impl<'a> LineageBuilder<'a> {
             positions.push(position);
         }
         for window in select.named_windows {
-            if let Some(spec) = ast.get(*window).spec {
-                self.window_spec_reads(&mut cx, spec, registry)?;
+            // The check takes any name in a window that no call uses, where it reads nothing; a
+            // call that uses the window fails on such a name by itself.
+            let before = registry.reads.len();
+            if let Some(spec) = ast.get(*window).spec
+                && self.window_spec_reads(&mut cx, spec, registry).is_err()
+            {
+                registry.reads.truncate(before);
+                registry.skipped.extend(census(ast, spec.raw()));
             }
         }
         cx.outputs_visible = true;

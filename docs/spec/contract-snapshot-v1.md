@@ -125,8 +125,13 @@ the SQL mode `REAL_AS_FLOAT`, which `ANSI` includes, and has no storage under
 a mode that the text does not decide, `ALTER TABLE` adds the keys and
 constraints that a dump writes after its tables, MySQL ignores a `REFERENCES`
 that stands behind a column and, on MyISAM, each foreign key, and an unnamed
-key gets the server's name, as far as the table's own names decide it.
-PostgreSQL makes one key of the equal keys of one `CREATE TABLE`. A partition
+key gets the server's name, as far as the text decides it: on PostgreSQL the
+names of all tables and indexes of the schema count for that, and on MySQL
+those of the table's keys, in any letter case. Indexes that are not `UNIQUE`
+have such names too. A `CREATE INDEX IF NOT EXISTS` whose name an index of
+the schema has makes none. PostgreSQL makes one key of the equal keys of one
+`CREATE TABLE`, and takes a foreign key there as valid, also a `NOT VALID` one,
+since the table has no row yet. A partition
 takes the keys, the foreign keys and the NOT NULL of the table it is created
 in or attached to; one that is detached keeps the keys that its own
 statements give it. A new name of a table, a view, an index or a PostgreSQL
@@ -147,8 +152,9 @@ can stand in another order than a snapshot drafts them in; beside a snapshot
 they stand in the order of the input named first. What the dump leaves open
 is in the review: each kind of statement it is not read from
 (`ddl_statement_not_admitted`, with the lines), the columns of a view, a
-materialized view or an inheritance child, which a dump states only as a
-query or in another table, a MySQL text column whose character set neither it
+materialized view, a table that `CREATE TABLE ... AS` or PostgreSQL's
+`SELECT ... INTO` makes or an inheritance child, which a dump states only as
+a query or in another table, a MySQL text column whose character set neither it
 nor its table states, and, on PostgreSQL, the database's default collation
 and the partitions and inheritance children that a dump of some tables
 (`pg_dump -t`) leaves out. A `CHECK`, a `DEFAULT` and a storage option, such
@@ -156,7 +162,16 @@ as `WITH (fillfactor = 70)`, are not in the review, since a contract states
 none of them. A table that an `ALTER TABLE` changes in a way
 that is not read, such as `DROP COLUMN` or `RENAME COLUMN`, is listed without
 its columns, as are its partitions and inheritance children, and a
-`CREATE TABLE` that cannot be read refuses the dump.
+`CREATE TABLE` that cannot be read refuses the dump. A table is also listed
+without its columns where a temporary table or view of the text has its name,
+or a temporary table's index that the text names has that of one of its
+indexes, since the server finds the temporary one first, and where a
+`DROP INDEX` or, on PostgreSQL, an `ALTER INDEX ... RENAME` may have named one
+of its keys by a name that the text does not decide: that of an index which
+the server named beside one whose name is not read, such as an index over an
+expression on PostgreSQL and the index of a foreign key on MySQL. There a
+`DROP INDEX` of the primary key, or of a key that the table does not have,
+does it too.
 
 **dbt.** The catalog's `errors` must be empty, its relations must all be
 in the manifest, and the manifest's adapter must be the target's.
@@ -308,8 +323,8 @@ differently, are refused (`draft_input_mismatch`).
   `;`; anything but a SELECT, and a construct that is not followed, refuses
   the draft with `draft_input_not_admitted`. The limits are 1 MiB a file,
   10,000,000 output columns over all files and, a statement, 10,000 tokens,
-  128 joins, a comma of FROM being one, 50 nested levels and 100,000 output
-  columns, to which NATURAL and USING add each pair of columns that they
+  128 joins, and in one FROM 128 with its commas, 50 nested levels and 100,000
+  output columns, to which NATURAL and USING add each pair of columns that they
   compare. An existing source's entry has its shape's fields, whatever the
   queries read.
 - **`--write`** writes the contract, two spaces a level, and the module,

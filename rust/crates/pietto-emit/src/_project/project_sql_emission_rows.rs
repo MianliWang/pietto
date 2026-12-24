@@ -11948,6 +11948,14 @@ pub fn _scalar_call(
         // As CONCAT, a REPLACE that can add characters.
         return Err(("PIE-B1004", "text_replace_result_bound_missing"));
     }
+    if family == "mysql"
+        && symbol.name == "lpad"
+        && realized[1].binding
+        && least_spread(ast, family, &values[1]) > u32::MAX.into()
+    {
+        // No value of the parameter brings the width within int4.
+        return Err(("PIE-B1002", "lpad_width_out_of_range"));
+    }
     let mut repeats = Vec::new();
     for (position, again) in written_operand_order(
         family,
@@ -11976,6 +11984,29 @@ pub fn _scalar_call(
         repeats,
         realization: checked,
     })))
+}
+
+/// How far apart the ends of an Int's range are at least, whatever its header parameters are
+/// bound to: a product is 0 beside one that is 0.
+fn least_spread(ast: &Ast, family: &str, value: &RowValue) -> u64 {
+    let own = realization_of(ast, value, family);
+    if !own.binding {
+        return proven_int_bounds(&own).map_or(0, |(low, high)| high.abs_diff(low));
+    }
+    match value {
+        RowValue::SQLOperation(operation)
+            if matches!(operation.kind.as_str(), "sign" | "conditional")
+                || operation.kind == "arithmetic"
+                    && operation.original.operator(ast) != Some("*")
+                || operation.original.callee_name() == Some("coalesce") =>
+        {
+            (operation.operands.iter())
+                .map(|operand| least_spread(ast, family, operand))
+                .max()
+                .unwrap_or(0)
+        }
+        _ => 0,
+    }
 }
 
 /// py: `_project/project_sql_emission_rows.py:9304`

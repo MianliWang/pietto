@@ -6,7 +6,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use pyo3::IntoPyObjectExt;
-use pyo3::exceptions::PyTypeError;
+use pyo3::exceptions::{PyMemoryError, PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyCapsule, PyDict, PyFloat, PyInt, PyString, PyTuple};
 
@@ -739,7 +739,8 @@ pub(crate) struct ResultHandle {
     inner: Arc<core::ResultHandle>,
     /// The `weakref.finalize` that the attempt's arming holds (py `self._finalizer`).
     finalizer: Mutex<Option<Py<PyAny>>>,
-    /// The running [`Holder`] thread, joined once the attempt closed (py `self._timer.join`).
+    /// The handle of the running [`Holder`] thread, joined once the attempt closed (py
+    /// `self._timer.join`).
     thread: Mutex<Option<Py<PyAny>>>,
 }
 
@@ -769,24 +770,14 @@ impl ResultHandle {
         drop(finalizer);
         let inner = this.inner.clone();
         if let Some(owned) = py.detach(move || inner._owner.take_thread()) {
-            let keywords = PyDict::new(py);
-            let held = Holder(Mutex::new(Some((this.inner.clone(), owned.ended))));
-            keywords.set_item("target", held)?;
-            if owned.named {
-                keywords.set_item("name", &owned.name)?;
+            match Self::hold(py, this.inner.clone(), owned) {
+                Ok(thread) => *lock(&this.thread) = Some(thread.unbind()),
+                // No thread or memory is left: the attempt runs on, and its finalizer closes it.
+                Err(error)
+                    if error.is_instance_of::<PyRuntimeError>(py)
+                        || error.is_instance_of::<PyMemoryError>(py) => {}
+                Err(error) => return Err(error),
             }
-            let thread = py
-                .import("threading")?
-                .getattr("Thread")?
-                .call((), Some(&keywords))?;
-            if let Some(name) = owned.name.filter(|_| !owned.named) {
-                thread.setattr("name", name)?;
-            }
-            if owned.daemon {
-                thread.setattr("daemon", true)?;
-            }
-            thread.call_method0("start")?;
-            *lock(&this.thread) = Some(thread.unbind());
         }
         if !armed {
             // Taken out first: the join waits for a thread that takes the GIL to end. The owner
@@ -797,6 +788,25 @@ impl ResultHandle {
             }
         }
         Ok(())
+    }
+
+    /// Start the [`Holder`] thread as `threading.Thread.start()` does, which exit waits for unless
+    /// it is a daemon, but without that method's wait: a thread that finds no memory for its first
+    /// Python frame never says that it runs, so the wait has no end.
+    fn hold<'py>(
+        py: Python<'py>,
+        attempt: Arc<core::ResultHandle>,
+        owned: core::OwnerThread,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        // `threading.Thread` takes the flag from the thread that starts it.
+        let opener = py.import("threading")?.call_method0("current_thread")?;
+        let daemon = owned.daemon || opener.getattr("daemon")?.is_truthy()?;
+        let keywords = PyDict::new(py);
+        keywords.set_item("daemon", daemon)?;
+        let held = Holder(Mutex::new(Some((attempt, owned.ended))));
+        py.import("_thread")?
+            .getattr("start_joinable_thread")?
+            .call((held,), Some(&keywords))
     }
 
     /// A step of the attempt without the GIL, then the arming mirrored.

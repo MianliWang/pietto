@@ -2086,11 +2086,10 @@ impl PostgresExecution {
         self._timer.as_ref().map(|t| t.name.as_str())
     }
 
-    /// The deadline timer's name and a receiver that disconnects when its thread ends, once: the
-    /// shell's Python thread of that name holds the owner until then, as `threading.Timer` did.
-    pub fn take_timer(&mut self) -> Option<(String, mpsc::Receiver<()>)> {
-        let timer = self._timer.as_mut()?;
-        Some((timer.name.clone(), timer.ended.take()?))
+    /// A receiver that disconnects when the deadline timer's thread ends, once: the shell's
+    /// Python thread holds the owner until then, as `threading.Timer` did.
+    pub fn take_timer(&mut self) -> Option<mpsc::Receiver<()>> {
+        self._timer.as_mut()?.ended.take()
     }
 }
 

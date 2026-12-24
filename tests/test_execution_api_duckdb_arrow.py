@@ -5,6 +5,7 @@ reason where it is not installed; the engine is compiled in (l5depsdrop)."""
 
 from __future__ import annotations
 
+import _thread
 import copy
 import ctypes
 import dataclasses
@@ -14,6 +15,7 @@ import operator
 import pickle
 import subprocess
 import sys
+
 from datetime import UTC, date, datetime
 from decimal import Decimal, localcontext
 from pathlib import Path
@@ -864,6 +866,103 @@ def test_the_capture_refuses_every_forged_table_before_any_session(
         assert refused == ("PIE-R1002", detail), name
     admitted = orders(pa, ((1, 5, "é" * 100, True, -0.0),))
     _handle(pa, query, admitted, parameters={"min_amount": 1}).close()
+
+
+_WITHOUT_ROOM = """
+import resource, sys
+from pathlib import Path
+import pyarrow as pa
+from _pietto_execution_duckdb import compiled, orders
+from pietto import execution
+
+def run(table):
+    access = execution.DuckDBArrowInput("orders", table)
+    with execution.execute(query, route="duckdb_arrow", access=access, premise=None) as result:
+        return sum(pa.record_batch(batch).num_rows for batch in result)
+
+body = "query result:\\n    from orders\\n    select id, note, ok\\n    order by note, id\\n"
+query = compiled(Path(sys.argv[1]) / "p", body)
+rows, copies, width, room = map(int, sys.argv[2:])
+small = orders(pa)
+notes = ("x" * width if n % 7 else None for n in range(rows))
+large = orders(pa, tuple((n, 5, note, n % 2 == 0, 1.5) for n, note in enumerate(notes)))
+large = pa.concat_tables([large] * copies)
+print(run(small))
+pages = int(Path("/proc/self/statm").read_text().split()[0])
+limit = pages * resource.getpagesize() + (room << 10)
+resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+try:
+    print("ok", run(large))
+except execution.ExecutionError as error:
+    print(type(error).__name__, error.code, error.detail)
+except MemoryError:
+    print("MemoryError")
+print(run(small))
+"""
+
+
+def _without_room(tmp_path: Path, *numbers: int) -> str:
+    """What a result over a table of `rows` times `copies` rows, with notes of `width` letters,
+    ends with where the process may map `room` KiB more; the process goes on as before."""
+    _engine()
+    done = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            _WITHOUT_ROOM,
+            tmp_path,
+            *map(str, numbers),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        cwd=Path(__file__).parent,
+    )
+    assert done.returncode == 0, done.stderr
+    before, end, again = done.stdout.splitlines()
+    assert before == again != "0"
+    return end
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="RLIMIT_AS bounds a Linux process")
+def test_a_capture_that_finds_no_memory_for_its_copy_is_a_typed_failure(
+    tmp_path: Path,
+) -> None:
+    end = _without_room(tmp_path, 100_000, 10, 100, 64 << 10)
+    assert end == "RequestRejected PIE-R1999 capture_copy_failed"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="RLIMIT_AS bounds a Linux process")
+@pytest.mark.parametrize("room", (-512, -256, -128))
+def test_a_result_ends_where_its_thread_finds_no_memory(
+    tmp_path: Path, room: int
+) -> None:
+    """The system gives the thread, but not the memory of its first Python frame."""
+    end = _without_room(tmp_path, 20_000, 45, 44, room)
+    assert end.split()[0] in {"ok", "RequestRejected", "AttemptFailed", "MemoryError"}
+
+
+@pytest.mark.parametrize(
+    "error", (RuntimeError("can't start new thread"), MemoryError())
+)
+def test_a_result_needs_no_thread_of_python(
+    filtered_query: execution.CompiledQuery,
+    monkeypatch: pytest.MonkeyPatch,
+    error: Exception,
+) -> None:
+    """The thread only stands in for the reader's: a process that has none left gets its rows."""
+    pa = _engine()
+    arguments: Any = {"parameters": {"min_amount": 1}}
+    expected = _rows(_handle(pa, filtered_query, **arguments))
+    asked = []
+
+    def start(*_arguments: object, **_options: object) -> None:
+        asked.append(error)
+        raise error
+
+    monkeypatch.setattr(_thread, "start_joinable_thread", start)
+    assert _rows(_handle(pa, filtered_query, **arguments)) == expected != []
+    assert asked == [error]
 
 
 def test_an_int_outside_the_declared_range_is_refused(tmp_path: Path) -> None:

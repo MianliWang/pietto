@@ -373,7 +373,8 @@ query grand28:
 def test_mysql_refuses_a_decimal_sum_that_mysql_may_clamp(tmp_path: Path) -> None:
     # MySQL 8.4.12 clamps a stored DECIMAL total at 65 digits without an error: a grouped SUM's
     # or AVG's running total, a window SUM, a SUM in a CTE. Values of at most 46 digits keep
-    # every total of fewer than 2^63 rows within 65.
+    # every total of fewer than 2^63 rows within 65. The SQL of a computed value fails past its
+    # type, which has at most 38 digits unless a wider field gives more.
     path = cli_public.source(tmp_path, _WIDE_DECIMAL_SUMS)
 
     run = cli_public.run("emit-sql", path, "--dialect", "mysql", "--format", "json")
@@ -386,14 +387,18 @@ def test_mysql_refuses_a_decimal_sum_that_mysql_may_clamp(tmp_path: Path) -> Non
         "whole_avg61",
         "window_avg61",
         "product46",
+        "product47",
+        "plus47",
         "bare",
         "running40",
         "running_avg42",
         "renamed",
         "computed",
+        "from_computed",
         "daily27",
         "grand27",
         "daily28",
+        "grand28",
     ]
     # An AVG has 4 more decimal places than its values: values of at most 61 digits keep
     # it within 65, also where a window or a CTE stores it.
@@ -407,13 +412,9 @@ def test_mysql_refuses_a_decimal_sum_that_mysql_may_clamp(tmp_path: Path) -> Non
         ("window_avg62", average),
         ("average62", average),
         ("read_average62", average),
-        ("product47", _sum_clamp("a SUM", 47)),
-        ("plus47", _sum_clamp("a SUM", 47)),
         ("aliased", _sum_clamp("a SUM", 60)),
         ("running_avg43", _sum_clamp("a SUM", 47)),
         ("from_renamed", _sum_clamp("a SUM", 47)),
-        ("from_computed", _sum_clamp("a SUM", 47)),
-        ("grand28", _sum_clamp("a SUM", 47)),
     ]
     assert [item["message"] for item in run.json["diagnostics"]] == [
         f"MySQL SQL emission is not implemented for RelationIR: {name}. {reason}"
@@ -427,6 +428,23 @@ def test_mysql_refuses_a_decimal_sum_that_mysql_may_clamp(tmp_path: Path) -> Non
         "    `k` AS `k`,\n    JSON_VALUE(CAST(SUM(`a46`) AS JSON), '$' "
         "RETURNING DECIMAL(46, 2) ERROR ON ERROR) AS `total`\n"
         "FROM `h`\nGROUP BY\n    `k`"
+    )
+    # What each `SUM` adds has its type, and fails past it.
+    assert (
+        "SUM(JSON_VALUE(CAST(`a28` * `k` AS JSON), '$' "
+        "RETURNING DECIMAL(38, 2) ERROR ON ERROR))" in sql["product47"]
+    )
+    assert (
+        "SUM(JSON_VALUE(CAST(`a46` + `a27` AS JSON), '$' "
+        "RETURNING DECIMAL(46, 2) ERROR ON ERROR))" in sql["plus47"]
+    )
+    assert (
+        "JSON_VALUE(CAST(`a28` * `k` AS JSON), '$' "
+        "RETURNING DECIMAL(38, 2) ERROR ON ERROR) AS `x`" in sql["from_computed"]
+    )
+    assert (
+        "JSON_VALUE(CAST(SUM(`a28`) AS JSON), '$' "
+        "RETURNING DECIMAL(38, 2) ERROR ON ERROR) AS `total`" in sql["grand28"]
     )
     assert (
         " OVER (ORDER BY `k` ASC) AS JSON), '$' "
@@ -598,9 +616,10 @@ def test_mysql_counts_the_digits_of_a_computed_value_before_summing_it(
     # MySQL types a COALESCE, CASE, LAG or LEAD by its widest integer part and largest scale,
     # ABS, NULLIF and the other value windows as their value, ROUND to fewer places with one
     # more integer digit, and an Int call, an Int DIV, a COUNT or a rank as a BIGINT; a
-    # remainder is no wider than either side (T8), and of two Int sums wider than a BIGINT. A
-    # bare Decimal adds no digits: a value that reads one keeps native SUM (T14) unless the
-    # rest of it passes 46 digits.
+    # remainder is no wider than either side (T8), and of two Int sums wider than a BIGINT. The
+    # type that the SQL gives the value counts instead where it has fewer digits, as that of
+    # `round47` has 46. A bare Decimal adds no digits: a value that reads one keeps native SUM
+    # (T14) unless the rest of it passes 46 digits.
     queries = "".join(
         f"\nquery {column}:\n    from {table}\n    group by k\n    select:\n"
         f"        k\n        total = sum({column})\n"
@@ -615,29 +634,19 @@ def test_mysql_counts_the_digits_of_a_computed_value_before_summing_it(
     refused = {
         "keyed_total": _sum_clamp("a SUM", 60),
         "running60": _sum_clamp("a SUM", 60),
-        # An average of group totals of 46 digits: 65.
-        "running_mean65": _AVERAGE_CLAMP.format(values="values of up to 65 digits"),
         "coalesce60": _sum_clamp("a SUM", 60),
-        "coalesce62": _sum_clamp("a SUM", 62),
+        "coalesce62": _sum_clamp("a SUM", 60),
         "branch60": _sum_clamp("a SUM", 60),
-        "branch62": _sum_clamp("a SUM", 62),
+        "branch62": _sum_clamp("a SUM", 60),
         "abs60": _sum_clamp("a SUM", 60),
         "round60": _sum_clamp("a SUM", 60),
-        "round47": _sum_clamp("a SUM", 47),
         "carry47": _sum_clamp("a SUM", 47),
         "lag60": _sum_clamp("a SUM", 60),
-        "lag62": _sum_clamp("a SUM", 62),
+        "lag62": _sum_clamp("a SUM", 60),
         "first60": _sum_clamp("a SUM", 60),
         "nullif60": _sum_clamp("a SUM", 60),
-        "len47": _sum_clamp("a SUM", 47),
-        "quotient47": _sum_clamp("a SUM", 47),
-        "remainder47": _sum_clamp("a SUM", 47),
         "bare60": _sum_clamp("a SUM", 60),
         "bare61": _sum_clamp("a SUM", 61),
-        "rank47": _sum_clamp("a SUM", 47),
-        "filtered47": _sum_clamp("a SUM", 47),
-        "pairs47": _sum_clamp("a SUM", 47),
-        "totals65": _sum_clamp("a SUM", 65),
     }
     # With the two warnings of `k / 2`, which truncates.
     assert sorted(run.codes) == ["PIE-B1000"] * len(refused) + ["PIE-S2106"] * 2
@@ -656,23 +665,32 @@ def test_mysql_counts_the_digits_of_a_computed_value_before_summing_it(
         "grouped",
         "counted",
         "keyed",
+        "running_mean65",
         "coalesce46",
         "branch46",
         "abs46",
         "round46",
+        "round47",
         "lag46",
         "nullif27",
         "len46",
+        "len47",
         "quotient46",
+        "quotient47",
         "divisor29",
         "dividend29",
+        "remainder47",
         "bare27",
         "rank46",
+        "rank47",
         "filtered46",
+        "filtered47",
         "pairs46",
+        "pairs47",
+        "totals65",
     ]
     # A total that its type may be too short for is tested; a bare Decimal has none.
-    for name in list(sql)[5:]:
+    for name in list(sql)[6:]:
         total = f"SUM(`{name}`)"
         tested = f"JSON_VALUE(CAST({total} AS JSON), '$' RETURNING DECIMAL("
         assert (f"{total} AS `total`" if name == "bare27" else tested) in sql[name]

@@ -292,15 +292,16 @@ fn test_malformed_hand_built_sum_avg_ir_fails_closed_with_pie_b1000() {
 
 /// No Python test: every Decimal or Int value of single-file MySQL SQL is counted, so no source
 /// reaches the refusal of a value whose digits `emit_mysql_file` does not count. An `Int` field
-/// that `digits` leaves out stands for one: a sum or average of it, also through a `coalesce`
-/// beside a counted value, is refused; with its 19 digits each keeps its SQL.
+/// that `digits` leaves out stands for one beside a bare `Decimal`, whose results have no type: a
+/// sum or average of it, also through a `coalesce`, is refused; with its 19 digits each keeps its
+/// SQL.
 #[test]
 fn mysql_refuses_a_decimal_total_of_a_value_whose_digits_it_does_not_count() {
     use pietto_semantic::semantic::model::{DecimalPrecisionScale, DeclaredDigits};
     use pietto_sql::sql::mysql::emit_mysql_file;
 
     let script_ir = compile(
-        "shape Row:\n    id: Int\n    k: Int\n    a: Decimal(27, 2)\n    row_key = unique(id)\n\n\
+        "shape Row:\n    id: Int\n    k: Int\n    a: Decimal\n    row_key = unique(id)\n\n\
          source h: Row = mysql.table(\"h\")\n\n\
          table t:\n    from h\n    select:\n        id\n        v = a * k\n        \
          w = coalesce(a * k, a)\n\n\
@@ -316,7 +317,7 @@ fn mysql_refuses_a_decimal_total_of_a_value_whose_digits_it_does_not_count() {
             })
             .collect()
     };
-    let refused = emit_mysql_file(&script_ir, &digits(&[("a", 27, 2)])).expect("a MySQL result");
+    let refused = emit_mysql_file(&script_ir, &digits(&[])).expect("a MySQL result");
     let values = "values whose digits Pietto does not count";
     let sum = format!(
         "MySQL stores a Decimal sum in at most 65 digits and clamps a larger total without an error: a SUM in its SQL adds {values}, and only values of at most 46 digits keep every total within 65; no MySQL form of such a sum exists yet"
@@ -333,8 +334,7 @@ fn mysql_refuses_a_decimal_total_of_a_value_whose_digits_it_does_not_count() {
             format!("MySQL SQL emission is not implemented for RelationIR: {name}. {reason}")
         })
     );
-    let kept = emit_mysql_file(&script_ir, &digits(&[("a", 27, 2), ("k", 19, 0)]))
-        .expect("a MySQL result");
+    let kept = emit_mysql_file(&script_ir, &digits(&[("k", 19, 0)])).expect("a MySQL result");
     assert!(kept.diagnostics.is_empty(), "{:?}", kept.diagnostics);
     let names: Vec<_> = kept.artifacts.iter().map(|a| a.name.as_str()).collect();
     assert_eq!(names, ["t", "product", "either", "mean"]);
