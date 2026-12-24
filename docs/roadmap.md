@@ -166,7 +166,7 @@ package-compilation work package PC and its package-root completion PC2
 (PL.156 (2)), was published on 2026-12-11 (PL.157), and `0.2.6`, which
 carries the repairs that the external review of `0.2.5` asked for
 (PL.161 (8)), on 2026-12-13 (PL.162). The [0.2.7 release](release-notes.md#reviewing-changes-and-migrating-reports--027)
-followed on 2026-12-16. The extension follows
+followed on 2026-12-16 and the [0.2.8 release](release-notes.md#reliable-mysql-answers-and-wider-sql-coverage--028) on 2026-12-24. The extension follows
 its own version line.
 
 `0.2.0` requires PostgreSQL and MySQL within the MySQL cadence below, one

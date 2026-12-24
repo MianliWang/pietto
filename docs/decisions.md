@@ -4485,3 +4485,17 @@ computed column of a LEFT JOIN took up to 244 times as long as in `0.2.7`.
 - Not taken: `IF(<column> IS NULL, <column> <> <column>, <value>)`, which also lets
   MySQL plan the inner JOIN. It is longer than the bare form, keeps the type for some
   types only, and failed in a FULL JOIN as the bare form did.
+
+## Publication of 0.2.8, 2026-12-24
+
+See the [release record](releases/0.2.8.md) for the exact tree and tag,
+the final counts, failed predecessors, elapsed times and wheel digests.
+
+The owner approved the GitHub pre-release and PyPI wheels on 2026-12-23
+without a second look at the checksums, provided that every rule of the
+release section of `AGENTS.md` holds. Release
+[`231462a9a`](https://github.com/MianliWang/pietto/commit/231462a9a1ec571f546f64cd6069382a050f9572) passed release Gate 2 and
+[CI](https://github.com/MianliWang/pietto/actions/runs/51496651107), [macOS fetch](https://github.com/MianliWang/pietto/actions/runs/51496651214), [Windows and macOS](https://github.com/MianliWang/pietto/actions/runs/51496650700), [Release wheels](https://github.com/MianliWang/pietto/actions/runs/51496654251).
+The Linux x86-64 wheel matched the validated wheel and two independent
+local rebuilds. Both channels returned the four files listed in the
+[checksums](https://github.com/MianliWang/pietto/releases/download/v0.2.8/SHA256SUMS).

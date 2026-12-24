@@ -1,7 +1,7 @@
 # Status
 
-Start with the [documentation guide](README.md). For `0.2.7`, the last published release, the
-[publication record](releases/0.2.7.md) identifies the final tree,
+Start with the [documentation guide](README.md). For `0.2.8`, the
+[publication record](releases/0.2.8.md) identifies the final tree,
 test counts, artifacts and CI runs. For later changes see the
 [roadmap](roadmap.md#tentative-later-ownership) and [pending notes](release-notes.d/).
 
@@ -10,8 +10,7 @@ See the [support matrix](spec/support-matrix-v1.md) for current coverage.
 
 | Item | State |
 | --- | --- |
-| Repository package and CLI | `0.2.8` public alpha candidate. Check the [GitHub pre-release](https://github.com/MianliWang/pietto/releases/tag/v0.2.8) and [PyPI](https://pypi.org/project/pietto/0.2.8/) for publication. See the [release notes](release-notes.md) and [upgrade checklist](upgrading.md). |
-| Previous release | `0.2.7` public alpha, published on 2026-12-16 from [`0b11f5c31`](https://github.com/MianliWang/pietto/commit/0b11f5c31661cf941358ae4f88b17d8423a47664). The [GitHub pre-release](https://github.com/MianliWang/pietto/releases/tag/v0.2.7) and [PyPI](https://pypi.org/project/pietto/0.2.7/) carry the same four wheels. See the [release notes](release-notes.md), [upgrade checklist](upgrading.md) and [platform receipts](spec/support-matrix-v1.md). |
+| Repository package and CLI | `0.2.8` public alpha, published on 2026-12-24 from [`231462a9a`](https://github.com/MianliWang/pietto/commit/231462a9a1ec571f546f64cd6069382a050f9572). The [GitHub pre-release](https://github.com/MianliWang/pietto/releases/tag/v0.2.8) and [PyPI](https://pypi.org/project/pietto/0.2.8/) carry the same four wheels. See the [release notes](release-notes.md), [upgrade checklist](upgrading.md) and [platform receipts](spec/support-matrix-v1.md). |
 | VS Code extension | [Extension commit `15404eac`](https://github.com/MianliWang/pietto-vscode-extension/commit/15404eac982ddf322accf3d34acde1469e43fdd7) synchronizes the vocabulary, highlighting and snippets with Pietto `0.2.7`. [CI](https://github.com/MianliWang/pietto-vscode-extension/actions/runs/49889649582) covers Pietto `0.1.10` through `0.1.12` and `0.2.0` through `0.2.7`, with Windows host tests on `0.2.7`. The extension version stays at `0.4.0`. No new VSIX or Marketplace release accompanied this update. |
 
 ## Recent milestones

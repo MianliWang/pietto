@@ -2,10 +2,9 @@
 
 ## Status
 
-**This page describes the public alpha candidate Pietto 0.2.8.** Once it is published, its [GitHub pre-release](https://github.com/MianliWang/pietto/releases/tag/v0.2.8)
+**Pietto 0.2.8 shipped as a public alpha on 24 December 2026.** The [release record](../decisions.md#publication-of-028-2026-12-24)
+identifies the release commit and its checks. The [GitHub pre-release](https://github.com/MianliWang/pietto/releases/tag/v0.2.8)
 and [PyPI](https://pypi.org/project/pietto/0.2.8/) carry four native wheels with their [checksums](https://github.com/MianliWang/pietto/releases/download/v0.2.8/SHA256SUMS).
-The last published release is [0.2.7](https://github.com/MianliWang/pietto/releases/tag/v0.2.7), of 16 December 2026
-([release record](../decisions.md#publication-of-027-2026-12-16)).
 Pin `pietto==0.2.8` and check `pietto --version`. Without the pin, a
 machine that cannot use a native wheel may install the older pure Python
 release `0.2.3`.
@@ -29,7 +28,7 @@ This page is the authority for support claims under the
 [Refusals](#refusals) explains which historical examples enter the contract.
 A skipped test or a development build alone cannot qualify a release.
 
-### What 0.2.8 adds
+### What shipped in 0.2.8
 
 | Surface | Scope | Evidence and limits |
 | --- | --- | --- |

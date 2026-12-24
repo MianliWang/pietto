@@ -30,8 +30,8 @@ unpacked on Linux x86-64. This release has no PyPI source distribution.
 Without the pin, pip may select 0.2.3 on unsupported systems, including
 CPython 3.12 and free-threaded builds such as 3.14t. Windows support covers
 compilation on 3.13 only. The arm64 wheels are unverified.
-Check [platform support](https://github.com/MianliWang/pietto/blob/v0.2.8/docs/spec/support-matrix-v1.md#interpreters-and-platforms)
-and [upgrade steps](https://github.com/MianliWang/pietto/blob/v0.2.8/docs/upgrading.md).
+Check [platform support](https://github.com/MianliWang/pietto/blob/main/docs/spec/support-matrix-v1.md#interpreters-and-platforms)
+and [upgrade steps](https://github.com/MianliWang/pietto/blob/main/docs/upgrading.md).
 
 ## Quick start
 
@@ -77,31 +77,31 @@ NULLs. With no amounts to sum, SQL returns `NULL`.
 | 1 | 1200, 800 | 2 | 2000 |
 | 2 | None | 0 | NULL |
 
-[Try two mistakes](https://github.com/MianliWang/pietto/blob/v0.2.8/examples/README.md#which-customers-should-stay)
+[Try two mistakes](https://github.com/MianliWang/pietto/blob/main/examples/README.md#which-customers-should-stay)
 that drop customers or double-count credit.
 
 ## Next steps
 
-- [Run examples](https://github.com/MianliWang/pietto/tree/v0.2.8/examples) for all four targets,
+- [Run examples](https://github.com/MianliWang/pietto/tree/main/examples) for all four targets,
   including finite recursion and `emit-change` for reviewing DDL and DML.
   Pietto never applies those changes.
-- [Browse the guides](https://github.com/MianliWang/pietto/blob/v0.2.8/docs/README.md)
+- [Browse the guides](https://github.com/MianliWang/pietto/blob/main/docs/README.md)
   for project contracts, dialect differences and Python execution. DuckDB
   requires a project. For Arrow, pandas and NumPy together, install
   `pietto[arrow,interop-pandas,interop-numpy]==0.2.8`.
-  See [all five analysis libraries](https://github.com/MianliWang/pietto/blob/v0.2.8/docs/interop.md#installing)
+  See [all five analysis libraries](https://github.com/MianliWang/pietto/blob/main/docs/interop.md#installing)
   for the combined installation.
-- [Release notes](https://github.com/MianliWang/pietto/blob/v0.2.8/docs/release-notes.md)
+- [Release notes](https://github.com/MianliWang/pietto/blob/main/docs/release-notes.md)
   cover `capabilities`, `fetch`, `export-dbt` and `export-cube`.
-- [SQL migration and MCP tools](https://github.com/MianliWang/pietto/tree/v0.2.8/tools/pietto-review)
+- [SQL migration and MCP tools](https://github.com/MianliWang/pietto/tree/main/tools/pietto-review)
   are Linux experiments built separately from source.
 
 ## License
 
-Pietto's code uses the [MIT License](https://github.com/MianliWang/pietto/blob/v0.2.8/LICENSE).
+Pietto's code uses the [MIT License](https://github.com/MianliWang/pietto/blob/main/LICENSE).
 Third-party material in the wheels and the source archive is listed
-in [THIRD_PARTY_NOTICES.md](https://github.com/MianliWang/pietto/blob/v0.2.8/THIRD_PARTY_NOTICES.md),
+in [THIRD_PARTY_NOTICES.md](https://github.com/MianliWang/pietto/blob/main/THIRD_PARTY_NOTICES.md),
 with the original license texts in
-[LICENSES/](https://github.com/MianliWang/pietto/tree/v0.2.8/LICENSES).
+[LICENSES/](https://github.com/MianliWang/pietto/tree/main/LICENSES).
 The Pietto logo artwork in `docs/assets/brand/` is © Mianli Wang, all rights
 reserved, and is not covered by the MIT License that applies to the code.
