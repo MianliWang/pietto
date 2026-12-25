@@ -128,7 +128,7 @@ Releases = "https://github.com/MianliWang/pietto/releases"
 
 [build-system]
 # The native wheel is the default artifact; maturin comes from ci/maturin-requirements.txt, by hash.
-requires = ["maturin==1.16.0"]
+requires = ["maturin==1.17.0"]
 build-backend = "maturin"
 
 [dependency-groups]
