@@ -32,6 +32,13 @@ for [GHSA-rr9w-vmjp-9cg9](https://github.com/python-pillow/Pillow/security/advis
 Install the development headers for JPEG and zlib first (on Ubuntu,
 `libjpeg-dev` and `zlib1g-dev`). The uv constraint and Matplotlib smoke
 test pin the archive by SHA-256. Only the plot test builds this dependency.
+On Ubuntu without system install privileges, prefix the build or validation
+command with `bash ci/with-pillow-headers.sh`, as the two package jobs do.
+If a compile and link check fails, it downloads matching development
+packages from the configured APT repositories, extracts them for that
+command and checks the headers and libraries again. The installed versions
+of `libjpeg-turbo8` and `zlib1g` must be available in the package indexes.
+
 The published wheel's extras still use the user's package index. They do
 not carry the checkout constraint. When the fixed release reaches PyPI,
 restore the registry lock and wheel hashes and remove the temporary source
@@ -515,6 +522,15 @@ takes it to other machines. A slower program is a finding for the change, not a
 gate of Gate 2 or of CI, and its times are development evidence only.
 
 ## Native validation
+
+Before starting a full run, check the external comparison tools against
+the last accepted run. The corpus reader must understand the candidate's
+register selectors. Check the execution and engine harnesses' PyArrow pins
+and the offline probe wheelhouse against the candidate's `arrow` extra
+and the wheel hash in `uv.lock`. A stale harness can cause a dependency
+refusal even when the candidate environment has the right wheel. For the
+plotting check, verify the [Pillow build prerequisites](#install-from-a-checkout)
+on the runner with a cold cache.
 
 From the `0.2.4` switch, Pietto is the Rust workspace `rust/` under the glue
 package `src/pietto`, and `pyproject.toml` builds its one wheel with maturin,

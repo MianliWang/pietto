@@ -1207,6 +1207,33 @@ def test_every_python_job_installs_the_run_wheel_never_the_project() -> None:
         assert "--no-install-project" in text and "uv build" not in text
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Ubuntu package jobs")
+def test_pillow_build_uses_ready_headers_or_stops_before_a_failed_install(
+    tmp_path: Path,
+) -> None:
+    # Keep the probe and package manager local, even on a minimal runner.
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    for name, body in {
+        "cc": 'if [[ $1 == -print-multiarch ]]; then echo test; else exit "$PROBE"; fi',
+        "dpkg-query": "echo 1",
+        "apt-get": "exit 73",
+    }.items():
+        tool = tools / name
+        tool.write_text(f"#!/bin/bash\n{body}\n", encoding="utf-8")
+        tool.chmod(0o755)
+    wrapper = REPO_ROOT / "ci/with-pillow-headers.sh"
+    env = dict(os.environ, PATH=f"{tools}:{os.environ['PATH']}", TMPDIR=str(tmp_path))
+    for probe, expected in [("0", 42), ("1", 73)]:
+        result = subprocess.run(
+            ["bash", str(wrapper), "bash", "-c", "exit 42"],
+            env=dict(env, PROBE=probe),
+            check=False,
+        )
+        assert result.returncode == expected
+        assert list(tmp_path.iterdir()) == [tools]
+
+
 def test_ci_invokes_only_the_accepted_release_readiness_commands() -> None:
     workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
     assert workflow.count(" --common") == 1

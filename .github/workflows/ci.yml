@@ -123,7 +123,7 @@ jobs:
           echo "UV_NO_SYNC=1" >> "$GITHUB_ENV"
       - name: Smoke test installed package
         run: |
-          uv run python scripts/package_smoke.py --native-wheel "$RUNNER_TEMP"/wheel/*.whl \
+          bash ci/with-pillow-headers.sh uv run python scripts/package_smoke.py --native-wheel "$RUNNER_TEMP"/wheel/*.whl \
             --dist-dir "$RUNNER_TEMP/result-dist" \
             --extra-env "$RUNNER_TEMP/arrow-ready" \
             --extra-env "interop-pandas=$RUNNER_TEMP/interop-pandas" \
@@ -546,7 +546,7 @@ jobs:
           echo "UV_NO_SYNC=1" >> "$GITHUB_ENV"
       - name: Smoke test installed package
         run: |
-          uv run python scripts/package_smoke.py --native-wheel "$RUNNER_TEMP"/wheel/*.whl \
+          bash ci/with-pillow-headers.sh uv run python scripts/package_smoke.py --native-wheel "$RUNNER_TEMP"/wheel/*.whl \
             --dist-dir "$RUNNER_TEMP/result-dist" \
             --extra-env "$RUNNER_TEMP/arrow-ready" \
             --extra-env "interop-pandas=$RUNNER_TEMP/interop-pandas" \

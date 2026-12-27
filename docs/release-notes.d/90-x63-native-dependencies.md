@@ -18,5 +18,7 @@ maturin 1.17.0 and development checks use Ruff 0.17.8.
 The checkout and the Matplotlib CI check build Pillow from the
 [upstream fix for GHSA-rr9w-vmjp-9cg9](https://github.com/python-pillow/Pillow/pull/10641).
 The installation check requires one matching Pillow constraint and rejects
-missing or conflicting pins. See [development](../development.md) for the headers this needs. Installing
-Pietto from a wheel still resolves Pillow from the user's package index.
+missing or conflicting pins. The Ubuntu package jobs can now use temporary
+[JPEG and zlib headers](../development.md#install-from-a-checkout) without
+installing system packages. Installing Pietto from a wheel still resolves
+Pillow from the user's package index.
