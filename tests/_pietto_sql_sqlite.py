@@ -1018,6 +1018,29 @@ query kept:
 """
 
 
+GROUPS_BY_CUSTOMER_AND_CODE = (
+    "from refunds",
+    "group by cust, code",
+    "select cust, code, last = max(sale)",
+)
+CUSTOMER_PAGE = (
+    "from sales",
+    "inner join joined on joined.cust == sales.cust",
+    "select a = sales.id, b = joined.last, c = sales.prod",
+    "order by a, b desc",
+    "limit 1",
+)
+
+
+def check_customer_page(sql: str) -> None:
+    """Two groups can match one sale. Only the second sort key chooses the page."""
+    assert "NULLS LAST," in sql.rsplit("ORDER BY", 1)[1]
+    with closing(sqlite3.connect(":memory:")) as connection:
+        shop(connection, 300, key=True, indexed=True)
+        connection.execute("INSERT INTO refunds VALUES (99, 999, 0, 'other')")
+        assert connection.execute(sql).fetchall() == [(0, 999, 0)]
+
+
 def shop_body(result: tuple[str, ...], joined: tuple[str, ...]) -> str:
     return "".join(
         f"query {name}:\n" + "".join(f"    {clause}\n" for clause in clauses) + "\n"

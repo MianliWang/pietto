@@ -1765,11 +1765,17 @@ _WITH_PROD = ("from sales", "left join prod on prod.id == sales.prod")
             (),
             "OVER (ORDER BY +`sales`.`id` ASC",
         ),
-        # It keeps that order for the product alone, where each row finds one of every table.
+        # No later key can break a tie after the two single-row lookups.
         (
             ("from sales", _OF_PROD, _OF_TOTALS, _IDS, "order by a, b", "limit 10"),
             (),
-            "ORDER BY +`sales`.`id` ASC",
+            "ORDER BY `sales`.`id` ASC NULLS LAST LIMIT 10",
+        ),
+        # The groups can drive this lookup. Keep the + for sparse matches.
+        (
+            ("from sales", _OF_TOTALS, _IDS, "order by a, b", "limit 1000"),
+            (),
+            "ORDER BY +`sales`.`id` ASC NULLS LAST LIMIT 1000",
         ),
     ],
 )
@@ -1813,6 +1819,68 @@ def test_a_file_keeps_an_order_that_sqlite_can_use(
 ) -> None:
     page = (*result, "order by a, b", "limit 10")
     assert "+`" not in _shop_sql(tmp_path, capsys, page, joined)
+
+
+def test_a_file_keeps_the_full_order_of_several_groups_per_key(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sql = _shop_sql(
+        tmp_path, capsys, sqlite.CUSTOMER_PAGE, sqlite.GROUPS_BY_CUSTOMER_AND_CODE
+    )
+    sqlite.check_customer_page(sql)
+
+
+@pytest.mark.parametrize(
+    ("first", "header"),
+    [
+        ("sales.cust", sqlite.SHOP_HEADER),
+        ("sales.id", sqlite.SHOP_HEADER.replace("id: Int", "id: Int | None", 1)),
+        ("sales.id", sqlite.SHOP_HEADER.replace("unique(id)", "unique(id, prod)", 1)),
+    ],
+)
+def test_a_file_keeps_ties_of_a_page_without_a_non_null_single_key(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], first: str, header: str
+) -> None:
+    page = (
+        "from sales",
+        _OF_TOTALS,
+        _IDS.replace("sales.id", first),
+        "order by a, b desc",
+        "limit 7",
+    )
+    totals = "query totals:\n    from refunds\n    group by cust\n    select cust, last = max(sale)\n\n"
+    sql = " ".join(
+        _last_sql(tmp_path, capsys, totals + sqlite.shop_body(page, ()), header).split()
+    )
+    assert ", `totals`.`last` DESC" in sql.rsplit("ORDER BY", 1)[1]
+
+
+@pytest.mark.parametrize(
+    ("join", "value", "limit"),
+    [
+        (_OF_TOTALS.replace("inner", "left"), "totals.last", 7),
+        (_OF_TOTALS, "totals.last + sales.prod", 7),
+        (_OF_TOTALS, "totals.last", 1001),
+        ("inner join refunds on refunds.cust == sales.cust", "refunds.sale", 7),
+    ],
+)
+def test_a_file_keeps_the_full_order_outside_a_small_page_of_plain_lookups(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    join: str,
+    value: str,
+    limit: int,
+) -> None:
+    page = (
+        "from sales",
+        join,
+        _IDS.replace("totals.last", value),
+        "order by a, b",
+        f"limit {limit}",
+    )
+    assert (
+        "NULLS LAST," in _shop_sql(tmp_path, capsys, page, ()).rsplit("ORDER BY", 1)[1]
+    )
 
 
 @pytest.mark.parametrize(

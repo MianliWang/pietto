@@ -1124,6 +1124,7 @@ impl _Statement<'_> {
             behind,
             lookup,
             hidden,
+            page_by_key,
         }: &JoinOrder,
         (looped, listed): (&[(i64, bool)], bool),
         casts: &dyn Fn(&str) -> bool,
@@ -1351,7 +1352,11 @@ impl _Statement<'_> {
                 })
                 .collect();
             let turned = self.turned(group, &order);
-            let first = group.is_empty() && self.takes_product(&order, early);
+            // Only remove the + if the first table already drives every lookup.
+            // A small group can otherwise find a few matches by index much
+            // sooner than a scan of the first table in page order.
+            let fixed = *page_by_key && behind.len() == relation.joins.len();
+            let first = !fixed && group.is_empty() && self.takes_product(&order, early);
             let turned = turned.or(first.then_some(0));
             let items = relation.order_by.iter().enumerate().map(|(at, item)| {
                 let value = order_value(relation, &item.expression);
@@ -1387,10 +1392,12 @@ impl _Statement<'_> {
                 let sort = if sort { "+" } else { "" };
                 Ok(format!("    {sort}{}", self.order_item(item, keys)?))
             });
-            lines.extend([
-                "ORDER BY".to_owned(),
-                items.collect::<SqlResultOf<Vec<_>>>()?.join(",\n"),
-            ]);
+            // Check every authored key even when only the first needs to be written.
+            let mut items = items.collect::<SqlResultOf<Vec<_>>>()?;
+            if *page_by_key {
+                items.truncate(1);
+            }
+            lines.extend(["ORDER BY".to_owned(), items.join(",\n")]);
         }
         lines.extend(limit_line(relation)?);
         Ok(lines.join("\n"))

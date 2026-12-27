@@ -825,6 +825,8 @@ pub struct SQLiteSelect {
     /// ([`test_groups`]).
     pub alone: bool,
     pub order_by: Vec<Arc<SQLiteKey>>,
+    /// The first column alone orders the page. Keep all the keys for planning.
+    pub page_by_key: bool,
     pub limit: Option<Arc<SQLiteLimit>>,
     pub subject: Subject,
     pub source: Subject,
@@ -992,6 +994,86 @@ impl SQLiteSelect {
     /// tests none. One of more than `EARLY` rows seldom does.
     fn early(&self) -> bool {
         (self.limit.iter()).any(|limit| !matches!(limit.value, Count::Static(n) if n > EARLY))
+    }
+
+    /// The table keys that make the first ORDER BY column sufficient for a page
+    /// ending in an inner lookup of one group. Return them in FROM order so the
+    /// caller can check each against the statement's actual premises.
+    #[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+    pub(super) fn page_keys(&self, int: impl Fn(&SQLiteColumn) -> bool) -> Option<Vec<usize>> {
+        fn plain(node: &SQLiteExpression) -> bool {
+            !matches!(
+                node,
+                E::SQLiteWindow(_)
+                    | E::SQLiteExists(_)
+                    | E::SQLiteRelationMembership(_)
+                    | E::SQLiteRelationScalar(_)
+            ) && !checks(node)
+                && _children(node).iter().all(plain)
+        }
+        let [first, _, ..] = self.order_by.as_slice() else {
+            return None;
+        };
+        if !self.early()
+            || !matches!(self.limit.as_ref()?.value, Count::Static(_))
+            || self.distinct.is_some()
+            || wrapped(self)
+            || !self.per_row()
+            || self.joins.is_empty()
+            || self
+                .order_by
+                .iter()
+                .skip(1)
+                .any(|key| !matches!(self.key(key), E::SQLiteColumn(c) if !c.converts()))
+        {
+            return None;
+        }
+        let E::SQLiteColumn(key) = self.key(first) else {
+            return None;
+        };
+        let unique = |c: &SQLiteColumn| self.unique.contains(&(c.input, c.field));
+        if key.input != 0 || !int(key) || !unique(key) {
+            return None;
+        }
+        let mut keys = vec![usize::try_from(key.field).ok()?];
+        for (alias, join) in (1..).zip(&self.joins) {
+            let E::SQLiteComparison(test) = join.on.as_ref()? else {
+                return None;
+            };
+            let (E::SQLiteColumn(a), E::SQLiteColumn(b)) = (&test.left, &test.right) else {
+                return None;
+            };
+            let (from, other) = if a.input == 0 { (a, b) } else { (b, a) };
+            if join.kind != "INNER"
+                || test.operator != "="
+                || from.input != 0
+                || other.input != count(alias)
+                || !int(from)
+                || !int(other)
+            {
+                return None;
+            }
+            if alias < self.joins.len() {
+                if !unique(other) {
+                    return None;
+                }
+                keys.push(usize::try_from(other.field).ok()?);
+                continue;
+            }
+            let (at, output) = self.relation_column(other)?;
+            let group = &self.relations.get(at)?.select;
+            if !group.reads.is_empty()
+                || !group.joins.is_empty()
+                || group.set.is_some()
+                || !group.grouping_sets.is_empty()
+                || group.group_by.len() != 1
+                || group.key_place(&group.results.get(output)?.value) != Some(0)
+                || !group.roots().iter().all(plain)
+            {
+                return None;
+            }
+        }
+        self.roots().iter().all(plain).then_some(keys)
     }
 
     /// Whether the values of each of its rows come from one row of the inputs.
@@ -8333,7 +8415,19 @@ impl<'a> Renderer<'a> {
         } else {
             r.apart.extend(turned(r.tree, &stored(r.tree), ast));
         }
-        r.keys("ORDER BY", &ast.order_by, ast.subject, " ");
+        let mut order = ast.order_by.as_slice();
+        if ast.page_by_key
+            && let [first, ..] = order
+        {
+            // Keep the original + when SQLite can start from a few groups
+            // and seek their matches instead of scanning the first table.
+            let behind = &r.written.behind[r.at()];
+            if (1..=ast.joins.len()).all(|alias| behind.contains(&alias)) {
+                r.apart.remove(&0);
+            }
+            order = std::slice::from_ref(first);
+        }
+        r.keys("ORDER BY", order, ast.subject, " ");
         if let Some(limit) = &ast.limit {
             r.emit(" LIMIT ", "syntax", "clause", limit.subject);
             r.count(&limit.value, "limit", limit.subject);
@@ -9261,6 +9355,7 @@ mod tests {
             planned_having: None,
             alone: false,
             order_by: Vec::new(),
+            page_by_key: false,
             limit: None,
             subject: 0,
             source: 0,

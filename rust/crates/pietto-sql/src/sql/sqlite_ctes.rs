@@ -1347,7 +1347,7 @@ impl<'a> Ctes<'a> {
             merged,
             recomputed,
             casts: columns.casts(&selects),
-            behind: plan.behind(file.unique),
+            behind: plan.behind(file),
             materialized,
             expected,
             columns,

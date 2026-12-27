@@ -1836,6 +1836,20 @@ For `sales.prod == prod.id` and `sales.prod == totals.prod`, the SQL can also gi
 key, the two lookups can instead share the last `ON`. This needs two plain integer
 equalities, with no other filter or check in the way.
 
+For a final page of up to 1,000 rows, a single file can write just the first
+sort column. For example, suppose `sales.id` is an `Int` with `unique(id)`
+and each sale looks up one group by `totals.cust == sales.cust`. Then
+`order by sales.id, totals.last` has no ties on `sales.id` for `totals.last`
+to settle. When the joins already keep sales first, SQLite can stop in the
+order of an index on `sales.id`. Where SQLite can start from the groups,
+the SQL keeps the `+` described above so it can seek a few matching sales.
+The lookup must be an inner equality on the group's one integer key. Each earlier join
+must also find at most one row by a non-null integer key of a table. This
+relies on the declared keys holding in the database. Running the SQL directly
+against duplicate keys can change which rows appear on the page.
+[Project SQL](spec/sqlite-project-v1.md) also requires an existing proof
+that uses each such key.
+
 A group can also meet a join through a field of its second table. When the join
 matches `sales.prod == prod.id` and an inner join to the group tests
 `totals.prod == sales.prod`, SQLite can use `totals.prod = prod.id` alongside

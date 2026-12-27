@@ -6817,8 +6817,39 @@ fn statement_of(
     }
     test_groups(&mut statement, &stages);
     show_totals(&mut statement);
+    // Inspect the original join kinds. Fencing can narrow an outer join.
+    statement.page_by_key = page_by_key(&statement, last);
     fence(&mut statement);
     Ok(statement)
+}
+
+/// Never introduce a new trust requirement to shorten an order. The file
+/// route already verifies these keys before it runs the statement.
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+fn page_by_key(statement: &SQLiteSelect, view: &_View<'_>) -> bool {
+    let int = |column: &SQLiteColumn| {
+        view.columns
+            .get(&(column.input, column.field))
+            .and_then(|at| view.ports.get(*at))
+            .and_then(|port| _type_name(port))
+            .as_deref()
+            == Some("Int")
+    };
+    let Some(keys) = statement.page_keys(int) else {
+        return false;
+    };
+    let plan = view.whole;
+    let Ok(relied) = super::project_premises::relied_keys(view.ast, plan, &[]) else {
+        return false;
+    };
+    keys.iter().enumerate().all(|(alias, field)| {
+        let Some(Input::Table(source)) = view.inputs.get(alias) else {
+            return false;
+        };
+        plan.sources.iter().zip(&relied).any(|(own, keys)| {
+            Arc::ptr_eq(&own.r#ref, &source.r#ref) && keys.iter().any(|key| key == &[*field])
+        })
+    })
 }
 
 /// One SELECT of the statement, whose clauses `subject` owns.
@@ -7139,6 +7170,7 @@ fn _select(
         planned_having: None,
         alone: false,
         order_by,
+        page_by_key: false,
         limit,
         subject,
         source: builder.number(first.id()),

@@ -1683,11 +1683,24 @@ verifier, and consumes `ProjectSQLPlan`).
   one row by a `unique` field, as `prod.id == sales.prod` does, SQLite keeps the order
   of `sales.id` for the product alone, which has no end where the rows that pass have
   no partner among the few rows. So the `+` stands there, and the query reads and
-  sorts all rows of the join.
+  sorts all rows of the join, except for a page whose first key suffices as below.
   Give a large `limit` as a number, not as a parameter. Beside a `where` that
   reads another input, as `totals.n >= 1` does, such a query reads and sorts all
   rows of the join, however small its `limit`: the fewer rows pass such a test,
   the more rows would SQLite pair with all of the few rows before it stops.
+- On a final page with a constant `limit` of at most 1,000 rows, the SQL can
+  omit later sort columns when the first column is a non-null `Int` key of the
+  first table. For example, a sale looks up a group by `sales.cust == totals.cust`
+  where `totals` groups by `cust` alone. With `unique(id)` on sales, the
+  order `sales.id desc, totals.last` needs only `sales.id desc`. This applies
+  to plain inner integer lookups of a group, optionally preceded by lookups
+  of tables by single non-null keys. The statement must already rely on each
+  table key so the file route checks it before execution. For example, if
+  the two ordered columns are the only outputs, the full order can prove
+  agreement without any key, and both columns stay in the SQL. The plan
+  retains all the authored keys in both cases. When the groups can drive
+  a lookup of a few matching rows, the first column keeps its `+` even
+  when it is the only column left in the order.
 - SQLite sorts the rows of each operand of a [set operation](#set-operations) that compares
   them, so there every column of an operand whose relation has such JOINs counts as a key.
   It writes a reader without groups and `distinct` into each operand of a `union all`, so

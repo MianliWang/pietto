@@ -5000,6 +5000,35 @@ def test_a_set_operation_pairs_no_tables_of_other_sizes(
     sqlite.grows_as_the_rows(sql)
 
 
+def test_a_page_keeps_the_full_order_of_several_groups_per_key(tmp_path: Path) -> None:
+    body = sqlite.shop_body(sqlite.CUSTOMER_PAGE, sqlite.GROUPS_BY_CUSTOMER_AND_CODE)
+    sqlite.check_customer_page(_shop_sql(tmp_path, body))
+
+
+@pytest.mark.parametrize("direction", ["asc nulls last", "desc nulls first"])
+def test_a_page_can_sort_by_a_verified_key_alone(
+    tmp_path: Path, direction: str
+) -> None:
+    # Showing the product requires the key already. Ordering just the two
+    # selected values would establish agreement without checking any key.
+    page = (
+        "from sales",
+        TOTALS,
+        f"{OF_TOTALS}, c = sales.prod",
+        f"order by a {direction}, b",
+        "limit 7",
+    )
+    sql = _shop_sql(tmp_path, sqlite.shop_body(page, ()))
+    order = sql.rsplit(" ORDER BY ", 1)[1]
+    assert order == f"+`s0`.`id` {direction.upper()} LIMIT 7"
+    with closing(sqlite3.connect(":memory:")) as connection:
+        sqlite.shop(connection, 300, key=True, indexed=True)
+        rows = connection.execute(sql).fetchall()
+        full = sql.replace(" LIMIT 7", ", 2 ASC NULLS LAST LIMIT 7")
+        assert len(rows) == 7
+        assert rows == connection.execute(full).fetchall()
+
+
 def test_a_page_of_rows_without_a_partner_makes_no_product(tmp_path: Path) -> None:
     """SQLite takes it for tables of this size after `ANALYZE`, and no row ends it by the `limit`."""
     page = ("from sales", PROD, TOTALS, 'where sales.code == "q"', OF_TOTALS)

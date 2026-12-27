@@ -16,9 +16,10 @@ use pietto_ir::ir::model::{
 use crate::sql::relations::{OuterStage, is_key, is_window, relation_expressions};
 use crate::sql::sqlite_ctes::{
     Columns, Equality, Input, Select, early, field, is_exists, joined, last_input, order_value,
+    row_wise,
 };
-use crate::sql::sqlite_relations::{checked, holds_exists, tests};
-use crate::sql::sqlite_stages::COLUMNS;
+use crate::sql::sqlite_relations::{File, checked, holds_exists, tests};
+use crate::sql::sqlite_stages::{COLUMNS, holds_window};
 
 /// The unique keys that the shapes of a file declare for its sources.
 pub(crate) type Unique = HashMap<Arc<SymbolId>, Vec<Vec<String>>>;
@@ -682,6 +683,62 @@ impl<'s, 'a> Order<'s, 'a> {
         }
     }
 
+    /// A page by a table key, with at most one matching row in each lookup. The group
+    /// has one row per joined value. No later column can break a tie, and SQLite can
+    /// stop in index order without sorting all the matches.
+    fn page_by_key(&self, at: usize, file: File<'_>) -> bool {
+        let select = &self.plan.selects[at];
+        let relation = select.relation;
+        let [first, _, ..] = relation.order_by.as_slice() else {
+            return false;
+        };
+        let Some((last, tables)) = relation.joins.split_last() else {
+            return false;
+        };
+        let key = order_value(relation, &first.expression);
+        // Require a declaration on the table itself. A reader's filter can
+        // narrow a nullable column, and an inlined relation can repeat a row.
+        let single = |node: &ExpressionIR| {
+            let Some((Input::From(input), name)) = field(node) else {
+                return false;
+            };
+            let Some(table) = select.target(input).and_then(|id| file.sources.get(id)) else {
+                return false;
+            };
+            matches!(self.place(at, node, file.unique), Some((_, true)))
+                && table
+                    .row_schema
+                    .fields
+                    .iter()
+                    .any(|f| f.name == name && f.nullability == NullabilityIR::NonNull)
+        };
+        let plain = |r: &RelationIR| {
+            r.set.is_none()
+                && !relation_expressions(r)
+                    .iter()
+                    .any(|e| checked(e) || holds_exists(e) || holds_window(e))
+        };
+        at + 1 == self.plan.selects.len()
+            && early(relation)
+            && row_wise(relation)
+            && key.value_type().canonical_name == "Int"
+            && matches!(field(key), Some((Input::From(0), _)))
+            && single(key)
+            && relation.order_by.iter().skip(1).all(|item| {
+                matches!(
+                    field(order_value(relation, &item.expression)),
+                    Some((Input::From(_), _))
+                )
+            })
+            && tables
+                .iter()
+                .all(|join| lookup(join).is_some_and(|(_, other)| single(other)))
+            && lookup(last)
+                .and_then(|(_, other)| self.plan.grouped(at, other))
+                .is_some_and(|group| plain(group.relation))
+            && plain(relation)
+    }
+
     /// The tables of which the `on` of a JOIN finds one row by a `unique` field, and the inputs that
     /// it reads for that.
     fn unique(&mut self, unique: &Unique) -> Vec<(usize, BTreeSet<usize>)> {
@@ -761,6 +818,7 @@ pub(crate) struct JoinOrder {
     pub behind: Vec<i64>,
     pub lookup: Option<Lookup>,
     pub hidden: Option<Arc<ProjectionIR>>,
+    pub page_by_key: bool,
 }
 
 impl<'s, 'a> Plan<'s, 'a> {
@@ -899,7 +957,8 @@ impl<'s, 'a> Plan<'s, 'a> {
     }
 
     /// The JOINs of each SELECT that are written as CROSS JOIN, by input.
-    pub fn behind(self, unique: &Unique) -> Vec<JoinOrder> {
+    pub fn behind(self, file: File<'_>) -> Vec<JoinOrder> {
+        let unique = file.unique;
         let mut found: Vec<Option<JoinOrder>> = vec![None; self.selects.len()];
         for at in (0..self.selects.len()).rev() {
             // One that SQLite writes into its reader stands in the order of that.
@@ -951,6 +1010,7 @@ impl<'s, 'a> Plan<'s, 'a> {
                         behind,
                         lookup,
                         hidden: None,
+                        page_by_key: order.page_by_key(part, file),
                     });
                 }
             }

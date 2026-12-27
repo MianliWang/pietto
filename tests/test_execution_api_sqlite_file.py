@@ -588,6 +588,39 @@ def _joined_database(
 
 
 @NATIVE
+def test_a_page_by_id_relies_only_on_keys_the_file_checks(tmp_path: Path) -> None:
+    page = """query result:
+    from orders
+    inner join totals on orders.amount == totals.id
+    select orders.id, totals.hi
+    order by orders.id, totals.hi
+    limit 1
+
+query totals:
+    from customers
+    group by id
+    select id, hi = max(id)
+"""
+    rows = ((1, 3, "a", 1, 1.5), (1, 1, "b", 0, 2.5))
+    duplicate = _joined_database(tmp_path / "duplicate", rows)
+    # The complete order settles the tie even for a duplicate in the file.
+    full = _joined(tmp_path / "full", page)
+    _judged(
+        _handle(full, duplicate, parameters=None),
+        [(1, 1)],
+        (("id", "int64", False), ("hi", "int64", True)),
+    )
+    # Showing a further field requires agreement on the row of orders.
+    shorter = _joined(
+        tmp_path / "short",
+        page.replace("select orders.id", "select orders.ok, orders.id"),
+    )
+    failure = _failed(_handle(shorter, duplicate, parameters=None)).failure
+    assert (failure.code, failure.detail) == (R2007, "source_key_duplicate")
+    assert (failure.relation, failure.key_fields) == (("main", "orders"), ("id",))
+
+
+@NATIVE
 def test_sqlite_file_reads_text_predicates_and_filtered_aggregates(
     tmp_path: Path,
 ) -> None:
