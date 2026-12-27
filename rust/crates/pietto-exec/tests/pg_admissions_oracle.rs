@@ -4,8 +4,8 @@
 //! `tools/exec1/dump_pg_admissions.py` (191f0eed, psycopg 3.3.9) writes every case with its inputs
 //! and facts, this test replays each one on the same server through pietto-drivers and compares.
 //! It needs the server: `tools/exec1/pg_admissions.sh` runs both sides on one container under
-//! engine-slot (`PIETTO_PG_ADMISSIONS`, `PIETTO_PG_PORT`, `PIETTO_PG_PASSWORD`) and also compares
-//! the server's statement logs; without them the test does nothing.
+//! engine-slot, supplies the projects in oracle record order (`PIETTO_PG_ADMISSION_PROJECTS`)
+//! and also compares the server's statement logs.
 #![recursion_limit = "1024"]
 
 use std::path::PathBuf;
@@ -30,13 +30,6 @@ use pyvalue::{PyInt, PyStr};
 
 const OPTIONS: &str = "-c statement_timeout=10000 -c client_encoding=UTF8 -c search_path=pg_catalog -c extra_float_digits=1 -c timezone=UTC -c standard_conforming_strings=on";
 const DEFINITION: &str = "SELECT pg_catalog.pg_get_viewdef($1::regclass,true)";
-const PROJECTS: [&str; 5] = [
-    "../pietto-emit/tests/fixtures/verification_mutants.jsonl",
-    "tests/fixtures/render_projects.jsonl",
-    "tests/fixtures/binding_projects.jsonl",
-    "tests/fixtures/compiled_binding_projects.jsonl",
-    "tests/fixtures/row_bounds_projects.jsonl",
-];
 
 fn get<'a>(value: &'a Value, name: &str) -> &'a Value {
     let Value::Object(pairs) = value else {
@@ -332,15 +325,13 @@ fn pg_admissions_match_the_oracle() {
         .parse()
         .expect("port");
     let password = std::env::var("PIETTO_PG_PASSWORD").expect("PIETTO_PG_PASSWORD");
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let projects: Vec<Value> = (PROJECTS.iter())
-        .flat_map(|name| {
-            std::fs::read_to_string(manifest.join(name))
-                .expect("projects")
-                .lines()
-                .map(|line| loads(&PyStr::from(line), &mut Hooks::default()).expect("record"))
-                .collect::<Vec<_>>()
-        })
+    // Record numbers address the oracle's five files in order, even when local fixtures change.
+    let inputs =
+        std::env::var_os("PIETTO_PG_ADMISSION_PROJECTS").expect("PIETTO_PG_ADMISSION_PROJECTS");
+    let projects: Vec<Value> = std::fs::read_to_string(inputs)
+        .expect("projects")
+        .lines()
+        .map(|line| loads(&PyStr::from(line), &mut Hooks::default()).expect("record"))
         .collect();
     let base = PathBuf::from(std::env::var("CARGO_TARGET_TMPDIR").expect("CARGO_TARGET_TMPDIR"))
         .join("pg_admissions");
@@ -354,6 +345,7 @@ fn pg_admissions_match_the_oracle() {
         let number = usize::try_from(int(get(&record, "record"))).expect("record");
         let source = &projects[number];
         let project = s(get(source, "project"));
+        assert_eq!(project, s(get(&record, "project")), "record {number}");
         let root = base.join(number.to_string());
         let Value::Object(files) = get(source, "files") else {
             panic!("files")
