@@ -1478,10 +1478,21 @@ fn a_failure_names_what_it_is_about() {
 #[cfg(unix)]
 #[test]
 fn a_budget_outside_its_bounds_has_its_own_word() {
+    use std::os::unix::fs::DirBuilderExt;
+
     use pietto_execution::execution::_reference_sink::create_reference_sink;
     use pietto_execution::execution::_workspace::create_workspace;
     use pietto_execution::py::Value;
-    let root = std::env::temp_dir().join(format!("pietto-budget-{}", std::process::id()));
+    // The parent must be private even when the runner shares its temporary directory.
+    let parent = super::test_execution_nested_relations_admission::scratch("budget");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&parent)
+        .expect("private parent");
+    let root = parent
+        .canonicalize()
+        .expect("canonical parent")
+        .join("store");
     let s = |text: &str| Value::Str(pyvalue::PyStr::from(text));
     let int = |n: i64| Value::Int(n.into());
     let path = s(root.to_str().expect("UTF-8"));
@@ -1508,6 +1519,7 @@ fn a_budget_outside_its_bounds_has_its_own_word() {
         }
     }
     assert!(!root.exists());
+    std::fs::remove_dir(parent).expect("empty parent");
 }
 
 /// A lower-case word that is not registered is Pietto's own mistake.

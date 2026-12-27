@@ -216,6 +216,8 @@ jobs:
           uv sync --locked --no-install-project
           uv pip install --python "$UV_PROJECT_ENVIRONMENT" --no-deps "$RUNNER_TEMP"/wheel/*.whl
           echo "UV_NO_SYNC=1" >> "$GITHUB_ENV"
+      - name: Use the locked SQLite for SQL tests
+        run: python scripts/ci_sqlite.py
       - name: Run complete selected runtime partition
         run: |
           uv run python scripts/ci_validation.py run --python 3.13 --partition ${{ matrix.partition }} \
@@ -637,6 +639,8 @@ jobs:
           uv sync --locked --no-install-project
           uv pip install --python "$UV_PROJECT_ENVIRONMENT" --no-deps "$RUNNER_TEMP"/wheel/*.whl
           echo "UV_NO_SYNC=1" >> "$GITHUB_ENV"
+      - name: Use the locked SQLite for SQL tests
+        run: python scripts/ci_sqlite.py
       - name: Run complete selected runtime partition
         run: |
           uv run python scripts/ci_validation.py run --python 3.14 --partition ${{ matrix.partition }} \

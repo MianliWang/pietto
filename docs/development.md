@@ -904,6 +904,14 @@ interpreter): recorded as the measured lever, not scheduled.
 
 ## SQLite target validation
 
+The Linux runtime jobs and the Windows SQL shard use
+[`scripts/ci_sqlite.py`](../scripts/ci_sqlite.py) for the standard library's
+`sqlite3`. It checks the `libsqlite3-sys` archive against `rust/Cargo.lock`
+before compiling its SQLite amalgamation into the job's temporary directory.
+Each job checks the loaded version and calls `percentile_cont` before the
+plan and value tests run. This leaves the wheel's SQLite and the independent
+qualification of the `sqlite_file` route unchanged.
+
 `tests/test_sql_sqlite_native.py` qualifies the SQL of
 [SQLite single files](language.md#sqlite-single-files) and
 [SQLite projects](language.md#sqlite-projects) in process (D78.03, PL.47).
@@ -1016,9 +1024,12 @@ Arrow-free. Without
 PyArrow, `qualified` and `report` skip these cells with the counted line
 `PIETTO_NOT_RUN sqlite-native ARROW`, while another build or platform still
 fails `qualified`. Under
-`hosted-refusal` the `native` fixture asserts the route's own refusal
-(`PIE-R2002` `engine_build_mismatch`, before any file opens) and skips the
-cell, which has nothing else to run. Each defence and value check has a
+`hosted-refusal` the `native` fixture checks the route's own refusal before
+any file opens. A different build or platform gives `PIE-R2002`
+`engine_build_mismatch`. On the measured build without PyArrow the fixture
+requires `PIE-R2001` `dependency_missing` for both a query that reads a
+table and one that reads only literals. After checking the refusal it skips
+the native cells. With both premises met the cells run. Each defence and value check has a
 cell that breaks it, on a file where a file can, and the session's cell
 checks that the attempt installs its own authorizer before `BEGIN`.
 Control cells show the harm behind several: an index that returns a row

@@ -4,6 +4,7 @@ import ast
 from copy import deepcopy
 import fnmatch
 import importlib.util
+import io
 import json
 import os
 import re
@@ -18,7 +19,7 @@ import pytest
 from pathlib import Path
 
 from _pietto_ci_workflow import job as _job
-from scripts import ci_rust_cache, ci_rust_tests, publish_release
+from scripts import ci_rust_cache, ci_rust_tests, ci_sqlite, publish_release
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW_PATH = REPO_ROOT / ".github/workflows/ci.yml"
@@ -945,6 +946,17 @@ def _expand(pattern: str) -> set[str]:
             *(_expand(pattern.replace(brace[0], o, 1)) for o in brace[1].split(","))
         )
     return {path.relative_to(REPO_ROOT).as_posix() for path in REPO_ROOT.glob(pattern)}
+
+
+def test_the_sqlite_build_checks_the_archive_before_opening_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def changed(url: str, *, timeout: int) -> io.BytesIO:
+        return io.BytesIO(b"changed archive")
+
+    monkeypatch.setattr(ci_sqlite.urllib.request, "urlopen", changed)
+    with pytest.raises(ValueError, match="differs from Cargo.lock"):
+        ci_sqlite.amalgamation()
 
 
 def test_windows_jobs_run_the_platform_neutral_areas_outside_coverage() -> None:

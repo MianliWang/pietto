@@ -3069,6 +3069,28 @@ def test_a_where_of_several_stages_takes_the_calendar_calls_of_a_select(
 
 
 @pytest.mark.parametrize(
+    ("argument", "test"),
+    [
+        ("o.day", " AND (year("),
+        ("o.at", " AND (year("),
+        ("add_months(o.day, o.id)", " IS FALSE THEN FALSE ELSE (year("),
+    ],
+)
+def test_a_year_test_keeps_the_equality_of_an_any_visible_unless_its_argument_can_fail(
+    tmp_path: Path, argument: str, test: str
+) -> None:
+    """A CASE around the equality turns a hash join into a nested loop in DuckDB."""
+    body = (
+        "query result:\n    from orders\n"
+        f"    where not any(o.id == orders.id and year({argument}) == 2024 for o in orders)\n"
+        "    select id\n"
+    )
+    status, document = emit(_typed(tmp_path / "p", body), body)
+    assert status == "VERIFIED", document
+    assert test in document["sql"]
+
+
+@pytest.mark.parametrize(
     ("clauses", "parameters", "sql"),
     (
         ("where cost > big", "", 'WHERE "c3" > "c4"'),

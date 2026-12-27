@@ -35,7 +35,7 @@ import _pietto_sql_emission_public as emission_public
 import _pietto_sql_sqlite as sqlite
 from pietto import cli
 import _pietto_project_package as package_tree
-from _pietto_cli_public import run as public_run
+from _pietto_cli_public import invalid_kind, run as public_run
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 TARGETS = ("postgres", "mysql")
@@ -671,7 +671,11 @@ def test_legacy_single_file_forms_are_unchanged(
     (
         ([], "required: --module, --kind, --name, --dialect, --emission-contract"),
         (["--module", "m", "--kind", "table", "--name", "r"], "required: --dialect"),
-        (["--kind", "view"], "(choose from table, query, check)"),
+        pytest.param(
+            ["--kind", "view"],
+            invalid_kind("view", "table", "query", "check"),
+            id="invalid-kind",
+        ),
         (["--literal-policy", "rebind"], "invalid choice"),
         (["--rewrite-rules", "v3"], "invalid choice"),
         (["--rewrite-rules", "v1", "--rewrite-rules", "v1"], "given more than once"),

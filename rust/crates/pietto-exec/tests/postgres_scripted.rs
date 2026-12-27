@@ -2150,8 +2150,8 @@ const KEY_SCAN: &str = "SELECT 1 FROM \"public\".\"phase66 parent only\" WHERE (
 const KEY_COUNT: &str = "SELECT count(*) FROM (SELECT 1 FROM \"public\".\"phase66 parent only\" WHERE (\"id\" IS NOT NULL) GROUP BY \"id\" HAVING (count(*) > 1)) AS \"d\"";
 const STATEMENT_TIMEOUT: &str = "SELECT pg_catalog.set_config('statement_timeout',$1,true)";
 
-/// Each catalog read's column types, which the `postgres_rows` owner checks on its replies
-/// (`project_postgres_source_assurance_verification::verify_native_reply`).
+/// Each catalog read's column types. The rows owner checks these on its replies and ADBC
+/// describes the statement before binding the catalog object that determines the rows.
 const CATALOG_TYPES: &[(&str, &[u32])] = &[
     ("resolve", &[INT8]),
     (
@@ -2757,15 +2757,14 @@ fn keyed_server_of(
             if held.child.is_some() {
                 w.answers.splice(0..0, child_catalog());
             }
-            if !adbc {
-                for (sql, _, rows) in &mut w.answers {
-                    let kind =
-                        (CATALOG_TYPES.iter()).find(|(k, _)| sql_of(k) == Some(sql.as_str()));
-                    if let Some((_, types)) = kind {
-                        rows.cols = (types.iter().enumerate())
-                            .map(|(i, t)| (format!("c{i}"), *t))
-                            .collect();
-                    }
+            // Empty children and rewrite replies must describe the same columns as
+            // the populated replies for an inheritance parent or a view.
+            for (sql, _, rows) in &mut w.answers {
+                let kind = (CATALOG_TYPES.iter()).find(|(k, _)| sql_of(k) == Some(sql.as_str()));
+                if let Some((_, types)) = kind {
+                    rows.cols = (types.iter().enumerate())
+                        .map(|(i, t)| (format!("c{i}"), *t))
+                        .collect();
                 }
             }
             if let Some(stale) = held.stale {

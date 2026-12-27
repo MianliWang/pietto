@@ -8,6 +8,7 @@ sees instead: the exit code and the exact stdout and stderr bytes of
 
 from __future__ import annotations
 
+import argparse
 from collections.abc import Mapping
 from contextlib import chdir, redirect_stderr, redirect_stdout
 from dataclasses import dataclass
@@ -20,6 +21,17 @@ from typing import Any
 from pietto.cli import main
 
 PROJECT_CONFIG = 'schema_version = 2\n\n[sources]\ninclude = ["*.pietto"]\n'
+
+
+def invalid_kind(value: str, *choices: str) -> str:
+    """The running interpreter's argparse decides how to quote the choices."""
+    parser = argparse.ArgumentParser(exit_on_error=False)
+    parser.add_argument("--kind", choices=choices)
+    try:
+        parser.parse_args(["--kind", value])
+    except argparse.ArgumentError as error:
+        return str(error)
+    raise AssertionError(f"--kind {value} was accepted")
 
 
 @dataclass(frozen=True)

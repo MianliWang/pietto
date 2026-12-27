@@ -117,6 +117,9 @@ jobs:
           uv sync --locked --no-install-project
           uv pip install --python "$UV_PROJECT_ENVIRONMENT" --no-deps "$RUNNER_TEMP"/wheel/*.whl
           echo "UV_NO_SYNC=1" >> "$GITHUB_ENV"
+      - name: Use the locked SQLite for SQL tests
+        if: matrix.shard == 'sql-h-z'
+        run: python scripts/ci_sqlite.py
       - name: Run one shard of the platform-neutral test areas
         env:
           SHARD: ${{ matrix.shard }}
@@ -182,6 +185,9 @@ jobs:
           uv sync --locked --no-install-project
           uv pip install --python "$UV_PROJECT_ENVIRONMENT" --no-deps "$RUNNER_TEMP"/wheel/*.whl
           echo "UV_NO_SYNC=1" >> "$GITHUB_ENV"
+      - name: Use the locked SQLite for SQL tests
+        if: matrix.shard == 'sql-h-z'
+        run: python scripts/ci_sqlite.py
       - name: Run one shard of the platform-neutral test areas
         env:
           SHARD: ${{ matrix.shard }}

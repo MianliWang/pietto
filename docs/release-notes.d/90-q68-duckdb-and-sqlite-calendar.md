@@ -38,6 +38,11 @@ query cohorts:
   decimals, so store such a value with them. Run a calendar call on SQLite
   3.46.0 or later.
 
+In a DuckDB project, a condition such as
+`o.customer_id == customers.id and year(o.day) == 1997` inside `any` keeps
+the equality visible to the planner. DuckDB can use a hash join. If the
+argument of `year` can fail, the SQL still guards it with `CASE`.
+
 A statement whose `add_months` or week leaves Pietto's calendar fails, as on
 PostgreSQL: `execute()` reports `PIE-R3003` on `duckdb_arrow` and
 `sqlite_file` with the `detail` `date_out_of_range`, or for a `Timestamp`

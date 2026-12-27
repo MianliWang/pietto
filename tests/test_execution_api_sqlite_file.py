@@ -206,7 +206,8 @@ def native(
     Elsewhere `qualified` fails it and `report` skips it with a counted
     `PIETTO_NOT_RUN sqlite-native` line, while `hosted-refusal` asserts the
     route's own refusal before any file opens and skips the cell, which has
-    nothing else to run. PyArrow is an installation premise, not the
+    nothing else to run. On a measured wheel without PyArrow this is the
+    attempt's dependency refusal. PyArrow is an installation premise, not the
     build's: without it `qualified` and `report` skip the cell with the
     counted line `PIETTO_NOT_RUN sqlite-native ARROW`, and Gate 2's
     arrow-ready run of this file qualifies the cells with no skip."""
@@ -229,9 +230,19 @@ def native(
     if sys.platform != "linux" or platform.machine() != "x86_64":
         category = "SQLITE_PLATFORM"
     if files.decide(category, declared):
-        if declared != "hosted-refusal" and importlib.util.find_spec("pyarrow") is None:
+        if importlib.util.find_spec("pyarrow") is not None:
+            return
+        if declared != "hosted-refusal":
             pytest.skip("PIETTO_NOT_RUN sqlite-native ARROW")
-        return
+        # A hosted wheel can have the measured SQLite build. Both a query
+        # reading a table and one reading only literals still require Arrow
+        # before the attempt inspects the missing file.
+        literal = _literal_relation(tmp_path_factory.mktemp("literal") / "p")
+        for query, parameters in ((filtered_query, ARGUMENTS), (literal, None)):
+            failure = _failed(_handle(query, missing, parameters=parameters)).failure
+            assert (failure.code, failure.detail) == ("PIE-R2001", "dependency_missing")
+            assert not missing.exists()
+        pytest.skip("the sqlite_file route refuses here: dependency_missing")
     assert _refusal(filtered_query, **good) == ("PIE-R2002", "engine_build_mismatch")
     assert not missing.exists()
     pytest.skip(f"the sqlite_file route refuses here: {category}")
@@ -3428,10 +3439,9 @@ def test_relations_read_parameters_and_keep_each_type(
         )
 
 
-@NATIVE
-def test_literal_relation_keeps_types_and_requires_a_real_file(tmp_path: Path) -> None:
-    query = _compiled(
-        tmp_path / "p",
+def _literal_relation(root: Path) -> execution.CompiledQuery:
+    return _compiled(
+        root,
         """query result:
     values(k: Int, label: Text | None, amount: Float | None, paid: Bool | None):
         -9223372036854775808, "é's", -0.0, False
@@ -3441,16 +3451,14 @@ def test_literal_relation_keeps_types_and_requires_a_real_file(tmp_path: Path) -
 """,
         _contract() | {"sources": []},
     )
+
+
+@NATIVE
+def test_literal_relation_keeps_types_and_requires_a_real_file(tmp_path: Path) -> None:
+    query = _literal_relation(tmp_path / "p")
     path = tmp_path / "db"
     failure = _failed(_handle(query, path, parameters=None)).failure
     assert not path.exists()
-    if importlib.util.find_spec("pyarrow") is None:
-        # A table-free query still checks its result dependency before file I/O.
-        assert (failure.code, failure.detail) == (
-            "PIE-R2001",
-            "dependency_missing",
-        )
-    _pyarrow()
     assert (failure.code, failure.detail) == (R2004, "file_type_mismatch")
     _database(path, (), "CREATE TABLE unrelated(id INTEGER)")
     _judged(

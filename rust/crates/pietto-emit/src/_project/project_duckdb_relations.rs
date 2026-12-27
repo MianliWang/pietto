@@ -1641,8 +1641,11 @@ impl<'a> Builder<'a> {
             | E::ProjectSQLBetween(_)
             | E::ProjectSQLMembership(_)
             | E::ProjectSQLConditional(_) => child_fields(value),
+            // Extracting the year of a Date or Timestamp cannot fail. Check the
+            // argument below, leaving safe correlation keys visible to DuckDB.
             _ if self.sound(value)
-                || callee_name(value).is_some_and(|name| CALLS.contains(&name)) =>
+                || callee_name(value)
+                    .is_some_and(|name| name == "year" || CALLS.contains(&name)) =>
             {
                 _operands(self.values.ast, value)
             }

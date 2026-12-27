@@ -67,7 +67,15 @@ fn export_with(
     limit: usize,
     options: &[&str],
 ) -> Run {
-    let out = scratch().join("out");
+    let parent = scratch();
+    // A legal 255-byte data test name takes the whole path beyond MAX_PATH.
+    // Use the verbatim prefix for that export on Windows.
+    let parent = if cfg!(windows) && options.contains(&"--data-tests") {
+        parent.canonicalize().expect("scratch directory")
+    } else {
+        parent
+    };
+    let out = parent.join("out");
     let shown = PyStr::from(out.to_str().expect("UTF-8"));
     let name = name.map(PyStr::from);
     let value = |option: &str| {
@@ -1710,7 +1718,21 @@ fn a_data_test_has_one_name_for_one_rule() {
     // `sales__rows.` and `.sql` take 16 of the 255 bytes.
     let longest = "k".repeat(239);
     let written = run(["rows", "rows"], ["items", "items"], &longest);
-    assert_eq!(written.exit, if writable() { 0 } else { 2 });
+    assert_eq!(
+        written.exit,
+        if writable() { 0 } else { 2 },
+        "{}",
+        written.stderr
+    );
+    if writable() {
+        assert!(
+            written
+                .out
+                .join("tests")
+                .join(format!("sales__rows.{longest}.sql"))
+                .is_file()
+        );
+    }
     let long = "k".repeat(240);
     let line = format!(
         "dbt_statement: unique rows.{long} in a.pietto becomes data test sales__rows.{long}, whose file name is longer than 255 bytes."

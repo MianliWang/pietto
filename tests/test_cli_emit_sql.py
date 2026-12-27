@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from _pietto_cli_public import invalid_kind
 import pietto.cli as cli
 
 SOURCE = (
@@ -476,9 +477,10 @@ def test_kind_check_emits_the_data_rules_in_place_of_the_queries(
             ["--kind", "check", "--name", "id"],
             "--name id: the file has no data rule, table or query of this name",
         ),
-        (
+        pytest.param(
             ["--kind", "table"],
-            "argument --kind: invalid choice: 'table' (choose from check)",
+            invalid_kind("table", "check"),
+            id="invalid-kind",
         ),
     ],
 )
