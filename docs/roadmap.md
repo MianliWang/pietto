@@ -831,8 +831,8 @@ depends on recursion, multiple providers, policies or side effects.
 | 101 | Q15 starts [models and measures](models.md) after `0.2.8` (V5-13). Require an explicit choice of grain and fan-out behavior before promoting a pattern into a shared metric. |
 | 102 | Assess nested results against reports needing more than one grain. Specify empty, NULL and ordering behavior before adding syntax. |
 | 103 | Prioritize missing expressions by blocked reports. Check source versions, target arithmetic, collation and NULL handling against native engines. |
-| 104 | Extend the [offline comparison](../tools/pietto-review/IMPORT.md#compare-two-contracts) with evidence from user model tests and reader dependencies. Verify key and nullability assumptions against permitted data. |
-| 105 | Measure whole-report effort and incorrect acceptances on held-out dbt and plain SQL repositories before expanding the [trial](phases/phase-105/route.md) to more engine versions, providers or report families. |
+| 104 | Extend the [offline contract comparison](import.md#compare-two-contracts) with evidence from user model tests and reader dependencies. Verify key and nullability assumptions against permitted data. |
+| 105 | Measure whole-report effort and incorrect acceptances on held-out dbt and plain SQL repositories before expanding [SQL import](import.md#see-what-converts) to more engine versions, providers or report families. |
 | 106 | Result browsing and multi-host presentation |
 
 ### Suggested sequence for migration evidence

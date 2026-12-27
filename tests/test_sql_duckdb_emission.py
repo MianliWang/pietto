@@ -1413,7 +1413,7 @@ def test_a_join_test_takes_a_parameter_and_no_nul_text(
         f'table result:\n    from orders\n    {join} customers.name == "a\x00b"\n'
         + tail
     )
-    status, emitted = _joined(tmp_path / "nul", body)
+    status, emitted = _joined(tmp_path / "nul-text", body)
     found = [
         (*blocker, (b["location"]["line"], b["location"]["column"]))
         for blocker, b in zip(blockers(emitted), emitted["blockers"])
@@ -4931,6 +4931,38 @@ def test_rows_without_a_partner_are_counted_in_limits_sums_and_exists(
     assert status == "VERIFIED", document
     rows = _on_tables(document, empty="empty" in join)
     assert sorted(rows) == _kept_rows(join, reader), document["sql"]
+
+
+def test_a_filtered_out_join_side_keeps_the_other_sides_totals(tmp_path: Path) -> None:
+    """An impossible remainder leaves all orders unmatched. DuckDB can
+    otherwise underestimate the sums and discard every group in HAVING."""
+    body = """table eligible:
+    from customers
+    where id % 7 == 7
+    select id
+
+table kept:
+    from orders
+    left join eligible on orders.id == eligible.id
+    select bucket = orders.amount, score = 500 if orders.id % 2 == 1 else 0, partner = eligible.id
+
+table result:
+    from kept
+    group by bucket
+    select bucket, total = sum(score), matched = sum(partner), n = count(), partners = count(partner)
+    having total > 10
+    order by bucket
+    limit 2
+"""
+    orders = [(1000 + i, 101 + i % 3, "n", True, 0.5) for i in range(64)]
+    root = write(tmp_path / "p", body, joined_contract(), JOINED_HEADER)
+    status, document = emit(root, body)
+    assert status == "VERIFIED", document
+    # Both leading buckets have eleven odd IDs. Neither has a partner.
+    assert _on_tables(document, orders) == [
+        (101, 5500, 0, 22, 0),
+        (102, 5500, 0, 21, 0),
+    ]
 
 
 @pytest.mark.parametrize("join", _KEEPING)

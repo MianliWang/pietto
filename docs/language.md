@@ -413,6 +413,10 @@ $ pietto migrate --since 0.2.8 totals.pietto > totals.new
 - The command writes `sum(x) is None` as `count(x) == 0` and
   `sum(x) is not None` as `count(x) > 0`. It keeps comments inside the
   argument, the window and the test in the printed source.
+- In `coalesce(sum(x), sum(y), 73)` over an empty input, the editor's quick
+  fix for the first sum leaves `sum(y)` unchanged, so the result is still 0.
+  To keep the old result of 73, run `pietto migrate --since 0.2.8 FILE`.
+  It guards both sums with their own counts.
 - In a `check` with `group by g`, `ensure sum(z) <= 9` stays as written when
   `z` is never None. Without `group by`, the input can be empty. Migration then
   adds `count(z)` to keep the old condition. Without a `select`, each aggregate

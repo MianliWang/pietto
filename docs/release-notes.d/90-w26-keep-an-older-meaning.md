@@ -18,6 +18,8 @@ totals.pietto:14:12  sum(fee) is 0 where it was None, over no rows or only None;
 - It finds the changes that [the language page](../language.md#keeping-an-older-meaning) lists, not every change of
   `0.2.9` and of the releases before it, and says so on stderr: these notes have them all.
 - `--list` takes several files, or `--project ROOT` for the modules of a project.
+  On Windows a module in a subdirectory now keeps its checked types, so a
+  grouped sum of a non-null column is no longer flagged for a rewrite.
 - A place stands in the list only where rows can change: `coalesce(sum(x), 0)`, `having sum(x) > 100` and
   a `sum` that `count(x) > 0` guards are left alone.
   Migration still checks a window's arguments and keys in later alternatives of

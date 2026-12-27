@@ -1,9 +1,9 @@
 # Review a converted report
 
-[`pietto import`](../../docs/import.md) of the installed CLI lists SQL files,
-converts a plain SQL file or a dbt project and compares contracts, on every platform.
-This page covers what the separate Linux binary `pietto-import` adds: the check of a
-converted directory for edits.
+The [`pietto import`](../../docs/import.md) command in the current checkout
+lists SQL files, compares contracts and compares result files. Before converting
+SQL or a dbt project, check the [platform and file system requirements](../../docs/import.md#try-one-report).
+The separate Linux binary `pietto-import` checks a converted directory for edits.
 
 The binary does not connect to a database, execute SQL
 or install anything in the source repository. Build it from the Pietto checkout
@@ -23,25 +23,13 @@ reported gaps.
 
 ## Review changes before switching
 
-The `outline` in `review.json` describes the source query as normalized
-by the parser. Read `original.sql` for exact spelling and comments.
-`blocks` lists CTE definitions in declaration order, followed by the
-outer query with `cte: null`. Each block lists every input in order,
-including repeated aliases, the join kind and `on` condition, then
-`where`, `group_by`, `select` and `order_by`. A CTE input's `cte`
-identifies its definition. For PostgreSQL and DuckDB, sort keys record direction,
-NULL placement and whether each was explicit. Row count remains unknown.
-Use the outline to compare intent with the generated SQL. It provides
-no proof of equivalence or business meaning.
-
-Choose a private, existing output parent outside the legacy repository.
-Reserve names beginning with `.pietto-` for staging.
-Keep it idle during generation. The tool refuses an existing destination.
-The candidate contains the files of
-[`pietto import convert`](../../docs/import.md#try-one-report).
-Comments remain in the saved input. SQL, identifiers, paths,
-contracts and reports may contain sensitive information. Restrict access
-and review them before sharing.
+Follow [Try one report](../../docs/import.md#try-one-report) to create the
+candidate below in a private directory outside the legacy repository.
+Keep the output parent idle during generation and reserve names beginning
+with `.pietto-` for staging.
+Read [the conversion report](../../docs/import.md#review-the-new-project)
+and compare the generated SQL with `original.sql`, including its comments.
+Keep the directory private and review its contents before sharing them.
 
 ```sh
 pietto_import changes "$work/reviews/first"

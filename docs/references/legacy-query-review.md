@@ -6,11 +6,16 @@ parameter types, schema and privileges. Keep the source query, its
 downstream interface and a rollback path. Compilation alone cannot show
 that an existing reader will see the same data.
 
-[`pietto import`](../import.md) lists the SQL files of a directory and converts
-the forms that it knows. It names the place of each construct that it refuses, and
-compares no rows.
+[`pietto import scan`](../import.md#read-an-inventory) lists the SQL files in
+a directory. [`pietto import convert`](../import.md#try-one-report) converts
+supported statements and points to constructs it refuses. Neither runs SQL.
 
 ## Compare behavior
+
+If you have both result files, [`pietto import compare-results A B`](../import.md#compare-two-results)
+compares columns by position and counts duplicate rows. It ignores row order
+and reports column name differences without treating them as unequal values.
+Check the expected ordering, labels and exact types separately.
 
 On a controlled copy with the same inputs, compare column labels in order,
 types, NULLs, duplicate counts and errors. Match rows as a multiset unless

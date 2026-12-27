@@ -944,15 +944,6 @@ S03N_FORM_SQL = {
         "WITH `p0` AS (SELECT `m0`.`id` AS `c0`, `m0`.`customer` AS `c1`, `m0`.`amount` AS `c2`, `m1`.`id` AS `c5` FROM `phase66`.`s03 orders` AS `m0` LEFT JOIN `phase66`.`s03 items` AS `m1` ON (`m1`.`order_id` = `m0`.`id`)), `p1` AS (SELECT `t0`.`c1` AS `c1`, `t0`.`c2` AS `c2`, COUNT(`t0`.`c5`) AS `c3` FROM `p0` AS `t0` GROUP BY `t0`.`c0`, `t0`.`c1`, `t0`.`c2`), `p2` AS (SELECT `t1`.`c1` AS `c1`, `t1`.`c2` AS `c2`, `t1`.`c3` AS `c3` FROM `p1` AS `t1`), `p3` AS (SELECT COALESCE(SUM(`s2`.`c2`) DIV 1, 0) AS `c1`, SUM(`s2`.`c3`) DIV 1 AS `c2` FROM `p2` AS `s2` GROUP BY `s2`.`c1`), `p4` AS (SELECT `t3`.`c1` AS `c1`, `t3`.`c2` AS `c2` FROM `p3` AS `t3`), `p5` AS (SELECT COALESCE(SUM(`s3`.`c1`) DIV 1, 0) AS `c0`, COALESCE(SUM(`s3`.`c2`) DIV 1, 0) AS `c1` FROM `p4` AS `s3`) SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ `t5`.`c0` AS `x`, `t5`.`c1` AS `y` FROM `p5` AS `t5`"
     ),
 }
-# T-1's `0` is a literal that bind_safe_literals binds, so the form opens
-# under preserve_literals alone: under bind_safe_literals it is a bind-safe `?`
-# (MC G5's), MySQL keeps main's blockers (the list's control)
-# and PostgreSQL emits main's SQL with the literal bound, this SQL.
-S03N_BOUND_SQL = {
-    "ctl_t_second_where": (
-        'WITH "p0" AS (SELECT "m0"."id" AS "c0", "m0"."customer" AS "c1", "m0"."amount" AS "c2", "m1"."id" AS "c5" FROM "public"."s03 orders" AS "m0" LEFT JOIN "public"."s03 items" AS "m1" ON ("m1"."order_id" = "m0"."id")), "p1" AS (SELECT "t0"."c1" AS "c1", "t0"."c2" AS "c2", COUNT("t0"."c5") AS "c3" FROM "p0" AS "t0" GROUP BY "t0"."c0", "t0"."c1", "t0"."c2"), "p2" AS (SELECT "t1"."c1" AS "c1", "t1"."c2" AS "c2", "t1"."c3" AS "c3" FROM "p1" AS "t1"), "p3" AS (SELECT "s2"."c1" AS "c1", "s2"."c2" AS "c2", "s2"."c3" AS "c3" FROM "p2" AS "s2" WHERE ("s2"."c3" > CAST($1 AS pg_catalog.int8))), "p4" AS (SELECT "t3"."c1" AS "c0", CAST(COALESCE(SUM(CAST("t3"."c2" AS pg_catalog.int8)), 0) AS pg_catalog.int8) AS "c1", CAST(SUM(CAST("t3"."c3" AS pg_catalog.int8)) AS pg_catalog.int8) AS "c2" FROM "p3" AS "t3" GROUP BY "t3"."c1") SELECT "t4"."c0" AS "customer", "t4"."c1" AS "revenue", "t4"."c2" AS "lines" FROM "p4" AS "t4"'
-    ),
-}
 
 
 # MC E4B: each chain's tables (its PREREG World), as (source, shape, relation,

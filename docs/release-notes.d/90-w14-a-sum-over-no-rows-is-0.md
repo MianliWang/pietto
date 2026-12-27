@@ -23,7 +23,9 @@ Where no order is above 1000 the row is `(0, 0.00, None)`. Before, it was `(0, N
   places such a sum as 0. `sum(x) is None` is never true, and `coalesce(sum(x), 5)` never gives 5: `check`
   warns of these two (PIE-S2403). To keep None, write `sum(x) if count(x) > 0 else None`;
   `pietto migrate --since 0.2.8 --list FILE` shows each place. With several alternatives, the editor
-  keeps every fallback of `coalesce` in its original order.
+  keeps every fallback of `coalesce` in its original order. The quick fix changes
+  only the first sum. Use [`migrate --since`](../language.md#keeping-an-older-meaning)
+  to check sums in the fallbacks too.
   The warning also points to a sum tested in `ensure`, including after `group by`,
   and to a grouped or window sum tested in `qualify`, including by its output alias.
   Migration leaves a zero fallback such as `+0`, `Float(0)` or `seconds(0)` alone and recognizes a matching

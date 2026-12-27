@@ -1337,7 +1337,7 @@ def apply_edit(edit: Message, root: Path) -> bytes:
     lines = old.split("\n")
     end = {"line": len(lines) - 1, "character": len(lines[-1])}
     assert one["range"] == {"start": {"line": 0, "character": 0}, "end": end}
-    path.write_text(one["newText"], encoding="utf-8")
+    path.write_bytes(one["newText"].encode("utf-8"))
     return path.read_bytes()
 
 
@@ -5208,7 +5208,12 @@ def test_a_total_that_repeats_a_row_is_written_as_two_queries(
 def test_a_sum_repair_keeps_every_fallback(tmp_path: Path, project: bool) -> None:
     root = public.project(tmp_path, {"main.pietto": NUMBERS})
     client = Editing(root, *([root] if project else []))
-    for tail in ("max(qty), 73", "max(qty), min(qty), 73", "max(qty), -1"):
+    for tail in (
+        "max(qty), 73",
+        "max(qty), min(qty), 73",
+        "max(qty), -1",
+        "sum(id), 73",
+    ):
         text = NUMBERS + selected(f"coalesce(sum(qty), {tail})")
         assert client.edit("main.pietto", text) == ["PIE-S2403"]
         [repaired] = client.repairs("main.pietto").values()

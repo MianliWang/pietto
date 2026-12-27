@@ -1151,8 +1151,9 @@ Equal results on one set of data prove nothing about other data.
 
 ## Review the new project
 
-The `outline` in each new report describes the source query as normalized
-by the parser. Read `original.sql` for exact spelling and comments.
+When present, `outline` in `review.json` describes the source query as normalized
+by the parser. It can be `null` even for a verified conversion. Read `original.sql`
+for exact spelling and comments.
 `blocks` lists CTE definitions in declaration order, followed by the
 outer query with `cte: null`. Each block lists every input in order,
 including repeated aliases, the join kind and `on` condition, then

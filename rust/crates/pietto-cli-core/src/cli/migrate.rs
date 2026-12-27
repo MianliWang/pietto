@@ -245,7 +245,8 @@ impl Input {
                     .filter(|input| _dependency_package(packages, &input.path).is_none())
                     .filter_map(|input| {
                         let source = opened_text(parsed, &input.path)?.to_owned();
-                        let parsed = parse_source(&source, Some(StrOrPath::Path(&input.path)));
+                        // TypedPlaces uses the project's slash-separated path on every host.
+                        let parsed = parse_source(&source, Some(StrOrPath::Str(&input.path)));
                         let script = parsed.ast?;
                         Some(Module {
                             path: input.path.clone(),

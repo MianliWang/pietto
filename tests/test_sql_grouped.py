@@ -911,35 +911,24 @@ def test_mysql_s03_forms_are_paired_under_other_names(tmp_path, form):
 @pytest.mark.parametrize("target", ("postgres", "mysql"))
 @pytest.mark.parametrize("form", sorted(emission_worlds.S03N_FORMS))
 def test_mysql_s03n_forms_emit_the_guarded_sum(tmp_path, form, target, policy):
-    """MC s03n: a MySQL project emits each of the list's twelve forms, Law
-    C's conditional sum with ORDER BY of its key, a plain upstream or the
-    HAVING line `paid >= 0` over the bases each names, and Law T's chains
-    over S03's T1 or T2 per-order bottom with `where lines > 0` in T1's
-    second level, a key left unselected, an unread `count()`, one more
-    field of `orders` or a scalar third level, every sum S02's guarded SUM
-    and a conditional one inside S03's COALESCE, with the SQL the list
-    predicts under both literal policies, but T-1's form, whose `0` is a
-    bind-safe `?` under bind_safe_literals: there MySQL keeps main's
-    blockers (the list's control, rule two below) and PostgreSQL binds it
-    (S03N_BOUND_SQL). PostgreSQL emits main's SQL, the twelve texts are
-    pairwise distinct per target, every reader accepts each (on PostgreSQL
-    under preserve_literals, as the G6 to G8 form tests), the INT key's
-    column is my_int (pg_int4) and every sum's my_signed_int (pg_int8), and
-    no column is ever None: a sum over no rows is 0 since 0.2.9."""
-    bound = form in emission_worlds.S03N_BOUND_SQL and policy == "bind_safe_literals"
-    if bound and target == "mysql":
-        pytest.skip("the list's control: rule two pins its refusal")
+    """Only the second-level filter binds its zero. Both targets keep the
+    conditional and grouped sums non-null under either literal policy."""
     _, outcome = emission_worlds.s03n_world(
         tmp_path, target, emission_worlds.S03N_FORMS[form], policy
     )
-    if target == "mysql" or policy == "preserve_literals":
-        public(outcome)
-    assert json.loads(outcome)["sql"] == (
-        emission_worlds.S03N_BOUND_SQL[form]
-        if bound
-        else emission_worlds.S03N_FORM_SQL[form, target]
-    )
-    document = json.loads(outcome)
+    document = public(outcome)
+    assert document["status"] == "VERIFIED"
+    expected = emission_worlds.S03N_FORM_SQL[form, target]
+    if form == "ctl_t_second_where" and policy == "bind_safe_literals":
+        marker = "?" if target == "mysql" else "$1"
+        expected = expected.replace("> CAST(0 AS ", f"> CAST({marker} AS ")
+        [fixed] = document["fixed_values"]
+        [use] = document["parameter_uses"]
+        assert (fixed["tag"], fixed["value"], fixed["slot"]) == ("Int", "0", 0)
+        assert (use["slot"], use["server_index"]) == (0, 1)
+    else:
+        assert document["fixed_values"] == document["parameter_uses"] == []
+    assert document["sql"] == expected
     # The INT key, the sums and the counts.
     assert not any(column["nullable"] for column in document["columns"])
     key, total = (

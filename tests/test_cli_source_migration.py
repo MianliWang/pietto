@@ -171,11 +171,11 @@ def _by_hand(source: str, listed: str) -> str:
 def _kept(tmp_path: Path, capsys: pytest.CaptureFixture[str], query: str) -> str:
     """The query with the meaning of 0.2.8 kept; a second run finds nothing in it."""
     path = tmp_path / "shop.pietto"
-    path.write_text(_SHOP + query, encoding="utf-8")
+    path.write_bytes((_SHOP + query).encode())
     source, listed = _since(capsys, str(path))
     assert _by_hand(_SHOP + query, listed) == source
     assert source.startswith(_SHOP)
-    path.write_text(source, encoding="utf-8")
+    path.write_bytes(source.encode())
     assert _since(capsys, "--list", str(path)) == ("", "")
     return source.removeprefix(_SHOP)
 
@@ -299,7 +299,7 @@ def test_migrate_since_keeps_a_sum_over_no_rows_none(
     ]
     assert _since(capsys, "--list", str(path)) == (listed, "")
 
-    path.write_text(source, encoding="utf-8")
+    path.write_bytes(source.encode())
     assert cli.main(["check", str(path)]) == 0
     capsys.readouterr()
     assert _since(capsys, "--list", str(path)) == ("", "")
@@ -348,6 +348,10 @@ def test_migrate_since_keeps_a_sum_over_no_rows_none(
         (
             "select s = coalesce(sum(Float(fee)), Float(1)), t = nullif(sum(fee), +1)",
             "select s = coalesce(sum(Float(fee)) if count(Float(fee)) > 0 else None, Float(1)), t = nullif(sum(fee) if count(fee) > 0 else None, +1)",
+        ),
+        (
+            "select v = coalesce(sum(id), sum(customer_id), 73)",
+            "select v = coalesce(sum(id) if count(id) > 0 else None, sum(customer_id) if count(customer_id) > 0 else None, 73)",
         ),
         (
             "group by customer_id\n    select customer_id, s = sum(fee) if count(total) > 0 else None",
@@ -500,9 +504,9 @@ check q:
     ensure {condition}
 """
     path = tmp_path / "sales.pietto"
-    path.write_text(source, encoding="utf-8")
+    path.write_bytes(source.encode())
     migrated, listed = _since(capsys, str(path))
-    path.write_text(migrated, encoding="utf-8")
+    path.write_bytes(migrated.encode())
     options = [
         "--dialect",
         "sqlite",
@@ -609,12 +613,12 @@ def test_migrate_since_checks_the_last_rewrite_before_refusing_more(
             "    select g, x = sum(x)\n"
         )
     path = tmp_path / "nested.pietto"
-    path.write_text(text, encoding="utf-8")
+    path.write_bytes(text.encode())
     if layers == 100:
         migrated, listed = _since(capsys, str(path))
         assert migrated == text.replace("sum(x)", "sum(x) if count(x) > 0 else None")
         assert _by_hand(text, listed) == migrated
-        path.write_text(migrated, encoding="utf-8")
+        path.write_bytes(migrated.encode())
         assert _since(capsys, "--list", str(path)) == ("", "")
     else:
         migrated, listed = _since(capsys, str(path), code=1)
@@ -716,14 +720,14 @@ query q:
     select g, v = coalesce(sum(x), 0, sum(y), {fallback})
 """
     path = tmp_path / "sales.pietto"
-    path.write_text(source, encoding="utf-8")
+    path.write_bytes(source.encode())
     migrated, listed = _since(capsys, str(path))
     # The plain sum is unreachable, but the window can run before coalesce.
     kept = fallback.replace("sum(y)", "(sum(y) if count(y) > 0 else None)")
     assert migrated == source.replace(fallback, kept)
     assert _by_hand(source, listed) == migrated
     assert _since(capsys, "--list", str(path)) == (listed, "")
-    path.write_text(migrated, encoding="utf-8")
+    path.write_bytes(migrated.encode())
     assert _since(capsys, "--list", str(path)) == ("", "")
     assert cli.main(["emit-sql", str(path), "--dialect", "sqlite"]) == 0
     sql = capsys.readouterr().out
@@ -760,10 +764,10 @@ query q:
 """
     path = tmp_path / "q.pietto"
     rows = {}
-    path.write_text(source, encoding="utf-8")
+    path.write_bytes(source.encode())
     kept, _ = _since(capsys, str(path))
     for name, text in [("old", source), ("kept", kept)]:
-        path.write_text(text, encoding="utf-8")
+        path.write_bytes(text.encode())
         assert cli.main(["emit-sql", str(path), "--dialect", "sqlite"]) == 0
         sql = capsys.readouterr().out
         with sqlite3.connect(":memory:") as connection:
@@ -831,6 +835,18 @@ def test_migrate_since_lists_a_project_without_its_packages(
     assert "a.pietto:2:5 PIE-S2301 error:" in errors
 
 
+def _listed_changes(path: Path, listed: str) -> list[tuple[int, str]]:
+    changes = []
+    prefix = f"{path}:"
+    for entry in listed.splitlines():
+        assert entry.startswith(prefix)
+        location, change = entry.removeprefix(prefix).split("  ", 1)
+        line, column = location.split(":")
+        assert int(column) > 0
+        changes.append((int(line), change))
+    return changes
+
+
 def test_migrate_since_lists_where_mysql_took_an_enum_by_its_letters(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -852,13 +868,12 @@ def test_migrate_since_lists_where_mysql_took_an_enum_by_its_letters(
         "    order by nullif(mood, was), id\n"
     )
     path = tmp_path / "people.pietto"
-    path.write_text(text, encoding="utf-8")
+    path.write_bytes(text.encode())
     test = "goes by the order of the enum, where MySQL went by the letters"
     key = "sorts by the order of the enum, where MySQL sorted by the letters"
     source, listed = _since(capsys, str(path))
     assert source == text
-    places = [line.split(":", 3)[1:] for line in listed.splitlines()]
-    assert [(int(line), rest.split("  ", 1)[1]) for line, rest in places] == [
+    assert _listed_changes(path, listed) == [
         (12, f'mood > "sad" {test}'),
         (12, f'"sad" <= was <= "ok" {test}'),
         (19, f"v {key}"),
@@ -902,14 +917,14 @@ def test_migrate_since_follows_an_enum_through_the_names_of_its_query(
         "    select id = plain.id, a = plain.v, b = alias.v\n    order by a, b\n"
     )
     path = tmp_path / "people.pietto"
-    path.write_text(text, encoding="utf-8")
+    path.write_bytes(text.encode())
     test = "goes by the order of the enum, where MySQL went by the letters"
     key = "sorts by the order of the enum, where MySQL sorted by the letters"
     listed = _since(capsys, "--list", str(path))[0]
-    places = [line.split(":", 3)[1:] for line in listed.splitlines()]
     lines = text.split("\n")
     assert [
-        (lines[int(line) - 1].strip(), rest.split("  ", 1)[1]) for line, rest in places
+        (lines[line - 1].strip(), change)
+        for line, change in _listed_changes(path, listed)
     ] == [
         ('having mood > "sad" and n > 1', f'mood > "sad" {test}'),
         ('where was > "sad" and "sad" <= was <= "ok"', f'was > "sad" {test}'),
@@ -999,12 +1014,11 @@ def test_migrate_since_lists_where_mysql_took_a_uuid_by_its_letters(
         "type Parent = Key\ntype Key = UUID\n"
     )
     path = tmp_path / "events.pietto"
-    path.write_text(text, encoding="utf-8")
+    path.write_bytes(text.encode())
     source, listed = _since(capsys, str(path))
     assert source == text
     change = "compares two UUIDs, where MySQL compared the bytes of one with the letters of the text"
-    places = [line.split(":", 3)[1:] for line in listed.splitlines()]
-    assert [(int(line), rest.split("  ", 1)[1]) for line, rest in places] == [
+    assert _listed_changes(path, listed) == [
         (15, f"id == FIRST {change}"),
         (15, f"was != w {change}"),
         (15, f"FIRST <= was <= FIRST {change}"),
@@ -1038,7 +1052,7 @@ query indirect:
     select id
 """
     )
-    path.write_text(mixed, encoding="utf-8")
+    path.write_bytes(mixed.encode())
     assert _since(capsys, "--list", str(path)) == (listed, "")
     assert _since(capsys, str(path)) == (mixed, listed)
 
@@ -1066,7 +1080,7 @@ query groups:
         tag == "00000000-0000-0000-0000-000000000001"
 """
     path = tmp_path / "events.pietto"
-    path.write_text(text, encoding="utf-8")
+    path.write_bytes(text.encode())
     source, listed = _since(capsys, str(path))
     assert source == text
     enum = "goes by the order of the enum, where MySQL went by the letters"
@@ -1111,7 +1125,7 @@ query other:
     select id
 """
     path = tmp_path / "events.pietto"
-    path.write_text(text, encoding="utf-8")
+    path.write_bytes(text.encode())
     source, listed = _since(capsys, str(path))
     assert source == text
     enum = "goes by the order of the enum, where MySQL went by the letters"
