@@ -102,6 +102,15 @@ commands, diagnostics, and commit messages in English.
 
 - Prefer deletion, existing code, the standard library, and the smallest
   behavior-equivalent change. Fix causal roots rather than sibling symptoms.
+- During normal Pietto development, skip further work on any issue already
+  reported to the responsible upstream maintainers or vendor. This applies
+  to all projects, including MySQL, PostgreSQL and `psql`, SQLite and DuckDB.
+  The owner's confirmation or an existing submission record is enough.
+  When needed, match the trigger and observed result against `reported` in
+  `scripts/server_faults.toml` or other available reports. A draft or a shared
+  error code alone is insufficient. Continue the original task without
+  reproducing, investigating or reporting the issue again while awaiting
+  an upstream fix. Keep regression checks enabled and flag new Pietto failures.
 - New Rust production modules and each cleaned-up scope deny
   `clippy::panic`, `clippy::unwrap_used` and `clippy::expect_used`.
   Return typed failures for invalid input or missing evidence. Keep narrow
