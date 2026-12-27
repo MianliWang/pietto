@@ -100,6 +100,12 @@ impl MySQLError {
         }
     }
 
+    /// A socket timeout can share errno 3024 with the server's statement timeout.
+    pub(super) fn socket_timeout(&self) -> bool {
+        matches!(self, Self::Driver(error)
+            if matches!(error.class, "ReadTimeoutError" | "WriteTimeoutError" | "ConnectionTimeoutError"))
+    }
+
     /// Whether the server had no memory left for a temporary table of its own, which a statement
     /// reads more than once.
     #[must_use]

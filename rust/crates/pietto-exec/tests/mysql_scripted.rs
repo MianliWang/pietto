@@ -1914,12 +1914,48 @@ fn a_second_run_has_the_deadline_and_the_cancel_of_the_attempt() {
         let mut owner = owner(&artifact, server.port, limits);
         let _ = owned.set(owner.control());
         let since = std::time::Instant::now();
-        next_err(&mut owner);
+        let error = next_err(&mut owner);
         assert!(since.elapsed() < std::time::Duration::from_secs(8));
         let terminal = if cancels { "CANCELLED" } else { "DEADLINE" };
-        assert_eq!(owner.terminal(), Some(terminal));
+        assert_eq!(owner.terminal(), Some(terminal), "{error:?}");
+        assert_eq!(owner.deadline_expired(), !cancels);
         assert_eq!(owner.outcome().notes, [SECOND_RUN]);
         assert_eq!(sent(&server, |cmd| matches!(cmd, Cmd::Execute(_))), 2);
+    }
+}
+
+/// The socket can report its timeout before the controller wakes up. Move only the
+/// owner's clock so that the two events have a fixed order, even on a busy host.
+#[test]
+fn a_driver_timeout_at_the_attempt_deadline_keeps_the_deadline() {
+    use pietto_drivers::mysql::errors::MyError;
+    use pietto_emit::_project::forge_hooks::patch;
+    use std::time::Duration;
+
+    let artifact = bag();
+    let socket = |class| MyError::client(class, Some(3024), "timed out");
+    let statement = MyError::from_server(3024, Some("HY000"), "statement timed out");
+    for (error, terminal) in [
+        (socket("ReadTimeoutError"), "DEADLINE"),
+        (socket("ConnectionTimeoutError"), "DEADLINE"),
+        (socket("WriteTimeoutError"), "DEADLINE"),
+        (statement, "FAILED"),
+    ] {
+        let server = Server::start(world(&artifact), healthy());
+        let mut owner = owner(&artifact, server.port, ExecutionLimits::default());
+        owner.open().expect("open");
+        let _moved = patch(
+            "MySQLExecution._started",
+            (|| Duration::from_secs(120)) as fn() -> Duration,
+        );
+        let class = error.class;
+        owner._failed(&error.into(), "query");
+        assert_eq!(owner.terminal(), Some(terminal), "{class}");
+        assert_eq!(owner.deadline_expired(), terminal == "DEADLINE");
+        assert_eq!(owner.outcome().cancel_requested, terminal == "DEADLINE");
+        let primary = mysql_failure(owner.outcome().primary.as_ref()).expect("driver failure");
+        assert_eq!(primary.1, class);
+        assert_eq!(primary.3, Some(3024));
     }
 }
 
@@ -1934,6 +1970,8 @@ fn a_read_past_its_wait_closes_the_connection() {
     let mut owner = owner(&artifact, server.port, ExecutionLimits::default());
     let error = next_err(&mut owner);
     assert_eq!(raised(&error).0, "ReadTimeoutError");
+    assert_eq!(owner.terminal(), Some("FAILED"));
+    assert!(!owner.deadline_expired());
     let sent = server.commands(0);
     assert!(matches!(sent.last(), Some(Cmd::Execute(_))), "{sent:#?}");
     let o = owner.outcome();

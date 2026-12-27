@@ -15,6 +15,8 @@ result.outcome.notes  # ("second_run_with_big_tables",), and () as a rule
 
 - The rows are those of the moment of the second run. An attempt with one took one to four times as
   long as an attempt in memory. `limits.seconds` bounds both runs together.
+  If a socket timeout reports the expiry before the timer wakes up, the
+  attempt still ends with `DEADLINE`. An earlier read timeout remains a failure.
 - There is one second run at most. If it fails so too, the error is the one of before and says
   `the second run with big_tables failed too`.
 - `save` and `relay_live` do the same, and `inspect_job` shows the word in the new `notes` of a

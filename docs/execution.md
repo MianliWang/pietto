@@ -1287,8 +1287,10 @@ PostgreSQL routes it is the statement timeout, `PIE-R3002`, so a `lock_timeout`
 longer than that changes nothing; the statement that returns
 [lists](#bounded-collect-and-unnest) has the time that is left instead. A statement that
 another session cancels, with `pg_cancel_backend`, has the same SQLSTATE and code.
-`mysql_rows` waits at most 10 seconds for each
-read of a query, and then the failure is `PIE-R3003` with the `detail`
+`mysql_rows` waits at most 10 seconds for each read of a query. If a socket
+timeout arrives when the attempt's own `limits.seconds` has expired, the
+attempt ends with `DEADLINE`. A read that reaches the 10 second limit while
+the attempt still has time fails with `PIE-R3003` and the `detail`
 `read_wait_limit_exceeded`. By default MySQL has no `max_execution_time` and
 waits longer than that for a lock, so a statement that sends nothing for 10
 seconds, before its first row or after some of its rows, has this word there,

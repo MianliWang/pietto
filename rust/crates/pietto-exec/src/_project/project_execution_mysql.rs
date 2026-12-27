@@ -1393,7 +1393,10 @@ impl MySQLExecution {
 
     /// py: line 593
     pub fn _failed(&mut self, error: &MySQLError, phase: &str) {
-        self._claim_terminal("FAILED");
+        // A socket timeout can reach the owner before the deadline thread wakes up.
+        if !error.socket_timeout() || self._checkpoint().is_ok() {
+            self._claim_terminal("FAILED");
+        }
         if self._primary.is_none() {
             self._primary = Some(failure(error, phase));
         }
